@@ -429,8 +429,26 @@ almost nothing for it to share.
   blocked trace to count keys. `ProgramRunner` now freezes the batch's totals (`EndGc`) first.
   Honest batch-1 allocation is **48.9 GiB** without a checkpoint (the old report said 65.9) and
   82.2 GiB with one: a whole-trace checkpoint allocates ~33 GiB, decoding every trace to objects to
-  write it. That checkpoint allocation, and the ~19 s save, are the next lever on this path (the
-  opt-in run layout writes blocks without decoding, issue #4).
+  write it.
+- **The run layout removes that cost (measured for issue #4).** With `DBSPNET_STATE_LAYOUT=runs`
+  a blocked trace checkpoints as run files written from its own blocks, with no decode. Without it,
+  `BlockedTraceCheckpoint.SaveAsync` falls back to the whole-trace decode, so issue #4's statement
+  that block-held traces "checkpoint as run chains from their own blocks either way" does not hold
+  for the default layout. Batch-1 SF=3, a checkpoint at the end of the batch, 5 runs per arm,
+  digests identical:
+
+  | | batch wall | checkpoint save | allocated | peak RSS | snapshot on disk |
+  |:--|--:|--:|--:|--:|--:|
+  | no checkpoint | 43.82 s | — | 48.92 GiB | 19.02 GiB [17.77–23.38] | — |
+  | default layout | 63.07 s | 19.04 s | 82.15 GiB | 18.90 GiB [18.05–19.81] | 4.4 GiB |
+  | `runs` | **48.69 s** | **6.44 s** | **49.91 GiB** | 21.24 GiB [17.01–23.65] | **1.4 GiB** |
+
+  The checkpoint's allocation falls from ~33 GiB to ~1 GiB, the save is 3× faster, and the
+  snapshot is 3× smaller. Live heap after the checkpoint is 5.0 GiB. The peak-RSS ranges overlap,
+  so that difference is noise. This is a first checkpoint (all base runs); later ones write only
+  the new runs. The full suite, `PersistenceConformanceTests` included, passes with the layout on
+  (3,897 passed, 1 skipped). Not measured here: the other #4 criteria (W=12 drain, Nexmark B/ev,
+  restoring an old single-stream snapshot).
 - SF=3 does not OOM on the Mac (peak RSS 17.6 GiB, 5.6 GiB live), so "the term behind the OOMs"
   does not apply at this scale.
 
