@@ -301,10 +301,9 @@ internal static class CalciteRuleCensus
                 var sites = new List<Site>();
                 foreach (var k in j.EquiKeys)
                 {
-                    // Right index is in join-output space: [left..., right...].
-                    var rightLocal = k.RightIndex - j.Left.Schema.Count;
+                    // JoinEquality indexes each side in its own schema (right[RightIndex]).
                     var leftHas = leftPred.Contains(k.LeftIndex);
-                    var rightHas = rightLocal >= 0 && rightPred.Contains(rightLocal);
+                    var rightHas = rightPred.Contains(k.RightIndex);
                     if (leftHas != rightHas)
                     {
                         sites.Add(new Site("JOIN_PUSH_TRANSITIVE_PREDICATES",
