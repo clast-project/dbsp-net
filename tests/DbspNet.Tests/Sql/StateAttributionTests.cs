@@ -111,6 +111,55 @@ public class StateAttributionTests
         Assert.Contains("intermediate join trace", report);
         Assert.Contains("NWAY_INNER_JOIN (k>=3) 1", report);
         Assert.Contains("n-way inner regions: intermediates", report);
+
+        // The runtime-type split: each intermediate trace's types add up to the part's bytes.
+        Assert.Contains("-- largest intermediate join traces, by runtime type --", report);
+        var parts = p.Circuit.CollectStateFootprint(byType: true).SelectMany(o => o.Parts).Where(x => x.Bytes > 0).ToList();
+        Assert.NotEmpty(parts);
+        Assert.All(parts, x =>
+        {
+            Assert.NotNull(x.Types);
+            Assert.Equal(x.Bytes, x.Types!.Sum(t => t.Bytes));
+            Assert.Equal(x.Objects, x.Types!.Sum(t => t.Objects));
+        });
+        Assert.All(p.Circuit.CollectStateFootprint().SelectMany(o => o.Parts), x => Assert.Null(x.Types));
+    }
+
+    [Fact]
+    public void ReadingABlockedJoinsMetrics_KeepsNoDecodedCopy()
+    {
+        // RetainedRows counts a blocked trace's keys by decoding it; the decoded copy (every cell a
+        // managed object) must not stay cached beside the blocks, or the profiler that reads the
+        // metric inflates the very state it reports.
+        using var _ = DbspNet.Core.Operators.Stateful.Blocks.TraceBlocksMode.Use(join: true, freezeEntries: 64, blockEntries: 64);
+        var p = SqlProgram.Compile(
+        [
+            "CREATE TABLE l (k INT NOT NULL, x VARCHAR NOT NULL)",
+            "CREATE TABLE r (k INT NOT NULL, y VARCHAR NOT NULL)",
+            "CREATE VIEW j AS SELECT l.x, r.y FROM l JOIN r ON l.k = r.k",
+        ], new HashSet<string>(["j"], StringComparer.Ordinal));
+        for (var i = 0; i < 2000; i++)
+        {
+            p.Table("l").Insert(i % 100, "x-" + i);
+        }
+
+        for (var i = 0; i < 100; i++)
+        {
+            p.Table("r").Insert(i, "y-" + i);
+        }
+
+        p.Step();
+
+        long Strings() => p.Circuit.CollectStateFootprint(byType: true)
+            .Where(o => o.Name.Contains("Join", StringComparison.Ordinal))
+            .SelectMany(o => o.Parts).SelectMany(x => x.Types!)
+            .Where(t => t.Type is "Utf8String" or "String").Sum(t => t.Objects);
+
+        var before = Strings();
+        var join = Assert.Single(p.Circuit.CollectStats(), s => s.Name.Contains("Join", StringComparison.Ordinal));
+        Assert.Equal(200, join.RetainedRows); // 100 keys on each side
+        Assert.Equal(before, Strings());
+        Assert.True(before < 100, $"{before} string objects in blocked join traces");
     }
 
     [Fact]

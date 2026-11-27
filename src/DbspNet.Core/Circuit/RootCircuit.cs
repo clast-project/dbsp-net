@@ -503,11 +503,12 @@ public sealed class RootCircuit
     /// graph (<see cref="StateFootprint"/>). Slow and allocating: once, after a batch, never on a
     /// timed path (docs/research-shared-arrangements-delta-joins.md §5 Phase 0).
     /// </summary>
-    public IReadOnlyList<OperatorFootprint> CollectStateFootprint()
+    /// <param name="byType">Also split each part by runtime type (<see cref="StatePart.Types"/>).</param>
+    public IReadOnlyList<OperatorFootprint> CollectStateFootprint(bool byType = false)
     {
         lock (SyncRoot)
         {
-            return StateFootprint.Collect(_operators, OperatorLabel);
+            return StateFootprint.Collect(_operators, OperatorLabel, byType);
         }
     }
 

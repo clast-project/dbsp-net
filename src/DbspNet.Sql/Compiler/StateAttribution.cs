@@ -292,7 +292,7 @@ internal static class StateAttribution
 
     private sealed record PartRow(
         int Op, string OpName, string View, string Role, string Part, long Bytes, long Rows,
-        ArrangementSite? Site, long Objects = 0);
+        ArrangementSite? Site, long Objects = 0, IReadOnlyList<TypeShare>? Types = null);
 
     /// <summary>The state attribution section of the batch profile, or null when the program was
     /// not compiled with attribution on.</summary>
@@ -315,7 +315,7 @@ internal static class StateAttribution
         var live = info.HeapSizeBytes - info.FragmentedBytes;
 
         var sw = Stopwatch.StartNew();
-        var footprints = circuit.CollectStateFootprint();
+        var footprints = circuit.CollectStateFootprint(byType: true);
         sw.Stop();
 
         var rows = new List<PartRow>();
@@ -327,7 +327,7 @@ internal static class StateAttribution
             foreach (var part in fp.Parts)
             {
                 var (role, site) = Classify(m, view, fp, tag, part.Part);
-                rows.Add(new PartRow(fp.Index, fp.Name, view, role, part.Part, part.Bytes, part.Rows, site, part.Objects));
+                rows.Add(new PartRow(fp.Index, fp.Name, view, role, part.Part, part.Bytes, part.Rows, site, part.Objects, part.Types));
             }
         }
 
@@ -362,6 +362,7 @@ internal static class StateAttribution
             sb.AppendLine(Inv($"  [{r.Op,4}] {Gib(r.Bytes),7} GiB  {r.Rows,12:N0} rows {r.Objects,12:N0} objs  {Trunc(r.OpName, 22),-22} {Trunc(r.Part, 14),-14} {Abbrev(r.Role),-8} {Trunc(r.View, 34),-34} {rel}"));
         }
 
+        AppendTypeBreakdown(sb, rows, total);
         AppendDuplicates(sb, m, rows, total, exact: true);
         AppendDuplicates(sb, m, rows, total, exact: false);
 
@@ -372,6 +373,46 @@ internal static class StateAttribution
         sb.AppendLine("===== END STATE ATTRIBUTION =====");
         return sb.ToString();
     }
+
+    // What the objects per entry are, by role and for the largest intermediate join traces. First
+    // visitor wins, so a type counted under a downstream trace is held by that trace alone: boxed
+    // cells and strings there are copies (or values computed by the join), not shared references.
+    private static void AppendTypeBreakdown(StringBuilder sb, List<PartRow> rows, long total)
+    {
+        sb.AppendLine();
+        sb.AppendLine("-- by runtime type, per role (objs/entry over parts that report entries) --");
+        foreach (var g in rows.GroupBy(r => r.Role).OrderByDescending(g => g.Sum(r => r.Bytes)).Take(5))
+        {
+            var bytes = g.Sum(r => r.Bytes);
+            var counted = g.Where(r => r.Rows > 0).ToList();
+            var entries = counted.Sum(r => r.Rows);
+            var objs = counted.Sum(r => r.Objects);
+            sb.AppendLine(Inv($"  {g.Key} — {Gib(bytes)} GiB, {PerEntry(objs, entries)} objs/entry, {PerEntry(counted.Sum(r => r.Bytes), entries)} B/entry"));
+            AppendTypes(sb, g.SelectMany(r => r.Types ?? []), counted.SelectMany(r => r.Types ?? []), entries, bytes, 10);
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("-- largest intermediate join traces, by runtime type --");
+        foreach (var r in rows.Where(r => r.Role == IntermediateJoin).OrderByDescending(r => r.Bytes).Take(8))
+        {
+            sb.AppendLine(Inv($"  [{r.Op,4}] {Trunc(r.View, 34)} {r.OpName}.{r.Part}: {Gib(r.Bytes)} GiB ({Pct(r.Bytes, total)}), {r.Rows:N0} entries, {PerEntry(r.Objects, r.Rows)} objs/entry, {PerEntry(r.Bytes, r.Rows)} B/entry"));
+            AppendTypes(sb, r.Types ?? [], r.Rows > 0 ? r.Types ?? [] : [], r.Rows, r.Bytes, 8);
+        }
+    }
+
+    private static void AppendTypes(StringBuilder sb, IEnumerable<TypeShare> all, IEnumerable<TypeShare> counted, long entries, long bytes, int top)
+    {
+        var perEntry = counted.GroupBy(t => t.Type).ToDictionary(g => g.Key, g => g.Sum(t => t.Objects), StringComparer.Ordinal);
+        foreach (var t in all.GroupBy(t => t.Type)
+                     .Select(g => (Type: g.Key, Bytes: g.Sum(t => t.Bytes), Objects: g.Sum(t => t.Objects)))
+                     .OrderByDescending(t => t.Bytes).Take(top))
+        {
+            sb.AppendLine(Inv($"      {Trunc(t.Type, 60),-60} {Gib(t.Bytes),8} GiB ({Pct(t.Bytes, bytes),6})  {t.Objects,14:N0} objs  {PerEntry(perEntry.GetValueOrDefault(t.Type), entries),7}/entry"));
+        }
+    }
+
+    private static string PerEntry(long n, long entries) =>
+        entries <= 0 ? "—" : (n / (double)entries).ToString("F2", CultureInfo.InvariantCulture);
 
     /// <summary>A join compiled under its consumer's projection (the §5.47 fold, the star join)
     /// carries the projection's tag: see through it to the join.</summary>

@@ -22,7 +22,14 @@ namespace DbspNet.Core.Circuit;
 /// <param name="Objects">Objects in that graph.</param>
 /// <param name="Rows">Entries the part holds, when it is a trace type that can say
 /// (<see cref="BlockedIndexedTrace.Entries"/>); otherwise −1.</param>
-public readonly record struct StatePart(string Part, long Bytes, long Objects, long Rows);
+/// <param name="Types">When asked for, the same bytes and objects split by runtime type, largest
+/// first. A downstream part only owns objects no earlier operator reached, so a boxed cell or
+/// string listed under an intermediate join trace is one the trace holds its own copy of, not one
+/// it shares with an upstream trace.</param>
+public readonly record struct StatePart(string Part, long Bytes, long Objects, long Rows, IReadOnlyList<TypeShare>? Types = null);
+
+/// <summary>One runtime type's share of a <see cref="StatePart"/>.</summary>
+public readonly record struct TypeShare(string Type, long Bytes, long Objects);
 
 /// <summary>One stateful operator's footprint; see <see cref="RootCircuit.CollectStateFootprint"/>.</summary>
 public readonly record struct OperatorFootprint(
@@ -46,8 +53,9 @@ internal static class StateFootprint
     private static readonly ConcurrentDictionary<Type, bool> Skip = new();
     private static readonly ConcurrentDictionary<Type, FieldInfo[]> TopFields = new();
 
-    public static List<OperatorFootprint> Collect(IReadOnlyList<IOperator> operators, Func<int, string?> label)
+    public static List<OperatorFootprint> Collect(IReadOnlyList<IOperator> operators, Func<int, string?> label, bool byType = false)
     {
+        var types = byType ? new Dictionary<Type, (long Bytes, long Objects)>() : null;
         var visited = new HashSet<object>(ReferenceEqualityComparer.Instance);
         var stack = new Stack<object>();
         var result = new List<OperatorFootprint>();
@@ -61,7 +69,8 @@ internal static class StateFootprint
 
             var parts = new List<StatePart>();
             visited.Add(op);
-            parts.Add(new StatePart("(self)", ShallowSize(op), 1, -1));
+            var self = ShallowSize(op);
+            parts.Add(new StatePart("(self)", self, 1, -1, byType ? [new TypeShare(TypeName(op.GetType()), self, 1)] : null));
             foreach (var f in FieldsOf(op.GetType()))
             {
                 var value = f.GetValue(op);
@@ -70,10 +79,11 @@ internal static class StateFootprint
                     continue;
                 }
 
-                var (bytes, objects) = Walk(value, visited, stack);
+                types?.Clear();
+                var (bytes, objects) = Walk(value, visited, stack, types);
                 if (bytes > 0)
                 {
-                    parts.Add(new StatePart(f.Name, bytes, objects, RowsOf(value)));
+                    parts.Add(new StatePart(f.Name, bytes, objects, RowsOf(value), types is null ? null : Shares(types)));
                 }
             }
 
@@ -111,7 +121,29 @@ internal static class StateFootprint
         };
     }
 
-    private static (long Bytes, long Objects) Walk(object root, HashSet<object> visited, Stack<object> stack)
+    private static List<TypeShare> Shares(Dictionary<Type, (long Bytes, long Objects)> types) =>
+        [.. types.Select(kv => new TypeShare(TypeName(kv.Key), kv.Value.Bytes, kv.Value.Objects)).OrderByDescending(t => t.Bytes)];
+
+    // A short readable name: generic arguments by their own short names, no namespaces.
+    private static string TypeName(Type t)
+    {
+        if (t.IsArray)
+        {
+            return TypeName(t.GetElementType()!) + "[]";
+        }
+
+        if (!t.IsGenericType)
+        {
+            return t.DeclaringType is { } d && t.IsNested ? TypeName(d) + "+" + t.Name : t.Name;
+        }
+
+        var name = t.Name;
+        var tick = name.IndexOf('`', StringComparison.Ordinal);
+        var head = (t.IsNested && t.DeclaringType is { } outer ? outer.Name.Split('`')[0] + "+" : "") + (tick < 0 ? name : name[..tick]);
+        return head + "<" + string.Join(",", t.GetGenericArguments().Select(TypeName)) + ">";
+    }
+
+    private static (long Bytes, long Objects) Walk(object root, HashSet<object> visited, Stack<object> stack, Dictionary<Type, (long Bytes, long Objects)>? types)
     {
         long bytes = 0, objects = 0;
         stack.Push(root);
@@ -129,8 +161,14 @@ internal static class StateFootprint
                 continue;
             }
 
-            bytes += ShallowSize(o);
+            var size = ShallowSize(o);
+            bytes += size;
             objects++;
+            if (types is not null)
+            {
+                ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(types, type, out _);
+                slot = (slot.Bytes + size, slot.Objects + 1);
+            }
             if (type.IsArray)
             {
                 PushArray((Array)o, type, stack);

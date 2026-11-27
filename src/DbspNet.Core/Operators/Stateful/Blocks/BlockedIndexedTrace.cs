@@ -278,8 +278,10 @@ internal sealed class BlockedIndexedTrace
     /// two levels counts twice).</summary>
     public long DroppedKeys { get; private set; }
 
-    /// <summary>Distinct keys with a non-zero net weight (materialises the trace).</summary>
-    public int GroupCount => Materialize().GroupCount;
+    /// <summary>Distinct keys with a non-zero net weight. Decodes the trace (it is a metric: operator
+    /// stats and profiles read it) but does not keep the decoded copy: a cached one would hold every
+    /// cell of the trace as a managed object until the next change, beside the blocks.</summary>
+    public int GroupCount => (_materialized ?? MaterializeUncached()).GroupCount;
 
     /// <summary>Whether no level holds an entry (cancelled entries in separate levels still count).</summary>
     public bool IsEmpty => _managed.Count == 0 && _runs.Count == 0;
