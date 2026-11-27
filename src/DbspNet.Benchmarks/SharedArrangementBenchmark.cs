@@ -160,8 +160,8 @@ internal static class SharedArrangementBenchmark
         _ = MeasureStep(FanOuts[^1], DeltaWidths[^1], shared: false, spine: spine);
         _ = MeasureStep(FanOuts[^1], DeltaWidths[^1], shared: true, spine: spine);
 
-        output.AppendLine("| Fan-out F | D (keys/tick) | Unshared | Shared | Speedup |");
-        output.AppendLine("|----------:|--------------:|---------:|-------:|--------:|");
+        output.AppendLine("| Fan-out F | D (keys/tick) | Unshared | Shared | Speedup | State unshared | State shared | Heap Δ unshared | Heap Δ shared |");
+        output.AppendLine("|----------:|--------------:|---------:|-------:|--------:|---------------:|-------------:|----------------:|--------------:|");
 
         foreach (var f in FanOuts)
         {
@@ -169,14 +169,15 @@ internal static class SharedArrangementBenchmark
             {
                 var unshared = MeasureStep(f, d, shared: false, spine: spine);
                 var shared = MeasureStep(f, d, shared: true, spine: spine);
-                var speedup = shared > 0 ? unshared / shared : 0.0;
+                var speedup = shared.Ns > 0 ? unshared.Ns / shared.Ns : 0.0;
 
                 Console.WriteLine(
-                    $"    F={f} D={d,-5} unshared={FmtNs(unshared)} shared={FmtNs(shared)} " +
-                    $"{BenchmarkHarness.FormatRatio(speedup).Trim()}");
+                    $"    F={f} D={d,-5} unshared={FmtNs(unshared.Ns)} shared={FmtNs(shared.Ns)} " +
+                    $"{BenchmarkHarness.FormatRatio(speedup).Trim()} state {FmtMiB(unshared.StateBytes)} → {FmtMiB(shared.StateBytes)}");
                 output.AppendLine(
-                    $"| {f,9} | {d,13} | {FmtNs(unshared)} | {FmtNs(shared)} | " +
-                    $"{BenchmarkHarness.FormatRatio(speedup).Trim()} |");
+                    $"| {f,9} | {d,13} | {FmtNs(unshared.Ns)} | {FmtNs(shared.Ns)} | " +
+                    $"{BenchmarkHarness.FormatRatio(speedup).Trim()} | {FmtMiB(unshared.StateBytes)} | {FmtMiB(shared.StateBytes)} | " +
+                    $"{FmtMiB(unshared.HeapBytes)} | {FmtMiB(shared.HeapBytes)} |");
             }
         }
 
@@ -188,8 +189,12 @@ internal static class SharedArrangementBenchmark
     /// <paramref name="d"/>-key per-tick deltas, either sharing one arrangement of
     /// <c>R</c> or giving each join a private right trace.
     /// </summary>
-    private static double MeasureStep(int f, int d, bool shared, bool spine)
+    /// <remarks>Also returns the operators' retained state (<see cref="RootCircuit.CollectStateFootprint"/>,
+    /// a deep walk) and the managed-heap growth from before the build to after warm-up (both forced full
+    /// GCs), measured once the state is back at the preloaded baseline (Phase 0 question 3).</remarks>
+    private static (double Ns, long StateBytes, long HeapBytes) MeasureStep(int f, int d, bool shared, bool spine)
     {
+        var heap0 = GC.GetTotalMemory(forceFullCollection: true);
         var (circuit, lefts, r, _) = Build(f, StateKeys, shared, spine);
 
         // D keys evenly spread over the populated keyspace, sorted.
@@ -226,6 +231,9 @@ internal static class SharedArrangementBenchmark
         // trigger a collection mid-sample (the dominant source of cell variance).
         GC.Collect(2, GCCollectionMode.Forced, blocking: true);
         GC.WaitForPendingFinalizers();
+        var heapBytes = GC.GetTotalMemory(forceFullCollection: true) - heap0;
+        var stateBytes = circuit.CollectStateFootprint().Sum(o => o.Bytes);
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true);
 
         const int samples = 41;
         var times = new List<double>(samples);
@@ -242,7 +250,8 @@ internal static class SharedArrangementBenchmark
         }
 
         times.Sort();
-        return times[times.Count / 2];
+        GC.KeepAlive(circuit);
+        return (times[times.Count / 2], stateBytes, heapBytes);
     }
 
     /// <summary>
@@ -372,6 +381,8 @@ internal static class SharedArrangementBenchmark
             }
         }
     }
+
+    private static string FmtMiB(long bytes) => $"{bytes / (1024.0 * 1024.0):F1} MiB";
 
     private static string FmtNs(double ns) =>
         ns switch

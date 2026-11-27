@@ -1,6 +1,6 @@
 # DbspNet — shared arrangement (SQL optimizer rule)
 
-Host: .NET 10.0.8, 24 cores.
+Host: .NET 10.0.15, 14 cores.
 
 ## Arrangement CSE on real SQL — F facts joined to one wide `dim`
 
@@ -10,21 +10,21 @@ Output equivalence (shared vs unshared) verified on both substrates.
 
 ### Flat substrate
 
-| Fan-out F | Unshared | Shared | Speedup |
-|----------:|---------:|-------:|--------:|
-|         2 |   36.64 ms |   36.16 ms | 1.01× |
-|         4 |   62.51 ms |   60.56 ms | 1.03× |
-|         8 |  113.89 ms |  109.52 ms | 1.04× |
+| Fan-out F | Unshared | Shared | Speedup | State unshared | State shared | Heap Δ unshared | Heap Δ shared |
+|----------:|---------:|-------:|--------:|---------------:|-------------:|----------------:|--------------:|
+|         2 |    1.88 ms |    1.71 ms | 1.10× | 12.2 MiB | 9.8 MiB | 24.9 MiB | 20.1 MiB |
+|         4 |    3.76 ms |    3.19 ms | 1.18× | 23.3 MiB | 16.1 MiB | 47.5 MiB | 33.1 MiB |
+|         8 |    7.76 ms |    6.18 ms | 1.26× | 45.5 MiB | 28.8 MiB | 92.4 MiB | 58.9 MiB |
 
 ### Spine substrate
 
-| Fan-out F | Unshared | Shared | Speedup |
-|----------:|---------:|-------:|--------:|
-|         2 |   38.84 ms |   38.05 ms | 1.02× |
-|         4 |   66.81 ms |   65.43 ms | 1.02× |
-|         8 |  118.08 ms |  115.00 ms | 1.03× |
+| Fan-out F | Unshared | Shared | Speedup | State unshared | State shared | Heap Δ unshared | Heap Δ shared |
+|----------:|---------:|-------:|--------:|---------------:|-------------:|----------------:|--------------:|
+|         2 |    2.73 ms |    2.59 ms | 1.06× | 7.5 MiB | 6.3 MiB | 15.5 MiB | 13.1 MiB |
+|         4 |    5.40 ms |    4.92 ms | 1.10× | 13.9 MiB | 10.2 MiB | 28.6 MiB | 21.3 MiB |
+|         8 |   11.63 ms |   10.32 ms | 1.13× | 26.7 MiB | 18.2 MiB | 54.7 MiB | 37.7 MiB |
 
 ## Verdict
 
-The optimizer rule routes real SQL through a single shared arrangement and the results are identical to the unshared compile (also in `ArrangementSharingTests`). The end-to-end win is small (~1–6%, growing with fan-out) — smaller than the operator-level figure (§9.5, ~1.5× at F=8) — because at the query level the deduplicated `dim` maintenance is a small fraction of per-step work: input row encoding, each fact's re-index, the UNION, projection, and output build are all per-branch and unchanged. The rule's value is making cross-operator sharing reachable from SQL and proving it correct end-to-end, not a step change. Off by default; enabling it forces the structural compile path.
+The optimizer rule routes real SQL through a single shared arrangement and the results are identical to the unshared compile (also in `ArrangementSharingTests`). Retained state (a deep walk of operator state) and managed-heap growth fall with fan-out, roughly by the dim copies removed; per-step time improves less, because input encoding, each fact's re-index, the UNION, projection and output build are per-branch and unchanged. Whether it pays on a real program depends on reuse: on ivm-bench batch-1 exact duplicated arrangements are 2.4% of state (docs/research-shared-arrangements-delta-joins.md §5 Phase 0). Off by default; enabling it forces the structural compile path.
 

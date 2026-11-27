@@ -59,14 +59,13 @@ internal static class SharedArrangementSqlBenchmark
         output.AppendLine(
             "The optimizer rule routes real SQL through a single shared arrangement and " +
             "the results are identical to the unshared compile (also in " +
-            "`ArrangementSharingTests`). The end-to-end win is small (~1–6%, growing with " +
-            "fan-out) — smaller than the operator-level figure (§9.5, ~1.5× at F=8) — " +
-            "because at the query level the deduplicated `dim` maintenance is a small " +
-            "fraction of per-step work: input row encoding, each fact's re-index, the " +
-            "UNION, projection, and output build are all per-branch and unchanged. The " +
-            "rule's value is making cross-operator sharing reachable from SQL and proving " +
-            "it correct end-to-end, not a step change. Off by default; enabling it forces " +
-            "the structural compile path.");
+            "`ArrangementSharingTests`). Retained state (a deep walk of operator state) " +
+            "and managed-heap growth fall with fan-out, roughly by the dim copies removed; " +
+            "per-step time improves less, because input encoding, each fact's re-index, the " +
+            "UNION, projection and output build are per-branch and unchanged. Whether it pays " +
+            "on a real program depends on reuse: on ivm-bench batch-1 exact duplicated " +
+            "arrangements are 2.4% of state (docs/research-shared-arrangements-delta-joins.md " +
+            "§5 Phase 0). Off by default; enabling it forces the structural compile path.");
         output.AppendLine();
     }
 
@@ -81,22 +80,26 @@ internal static class SharedArrangementSqlBenchmark
         _ = MeasureStep(FanOuts[^1], share: false, family);
         _ = MeasureStep(FanOuts[^1], share: true, family);
 
-        output.AppendLine("| Fan-out F | Unshared | Shared | Speedup |");
-        output.AppendLine("|----------:|---------:|-------:|--------:|");
+        output.AppendLine("| Fan-out F | Unshared | Shared | Speedup | State unshared | State shared | Heap Δ unshared | Heap Δ shared |");
+        output.AppendLine("|----------:|---------:|-------:|--------:|---------------:|-------------:|----------------:|--------------:|");
         foreach (var f in FanOuts)
         {
             var unshared = MeasureStep(f, share: false, family);
             var shared = MeasureStep(f, share: true, family);
-            var speedup = shared > 0 ? unshared / shared : 0.0;
-            Console.WriteLine($"    F={f} unshared={FmtNs(unshared)} shared={FmtNs(shared)} {BenchmarkHarness.FormatRatio(speedup).Trim()}");
-            output.AppendLine($"| {f,9} | {FmtNs(unshared)} | {FmtNs(shared)} | {BenchmarkHarness.FormatRatio(speedup).Trim()} |");
+            var speedup = shared.Ns > 0 ? unshared.Ns / shared.Ns : 0.0;
+            Console.WriteLine($"    F={f} unshared={FmtNs(unshared.Ns)} shared={FmtNs(shared.Ns)} {BenchmarkHarness.FormatRatio(speedup).Trim()} state {FmtMiB(unshared.StateBytes)} → {FmtMiB(shared.StateBytes)}");
+            output.AppendLine($"| {f,9} | {FmtNs(unshared.Ns)} | {FmtNs(shared.Ns)} | {BenchmarkHarness.FormatRatio(speedup).Trim()} | " +
+                $"{FmtMiB(unshared.StateBytes)} | {FmtMiB(shared.StateBytes)} | {FmtMiB(unshared.HeapBytes)} | {FmtMiB(shared.HeapBytes)} |");
         }
 
         output.AppendLine();
     }
 
-    private static double MeasureStep(int f, bool share, TraceFamily family)
+    // Also the operators' retained state (a deep walk) and the managed-heap growth from before the
+    // compile to after warm-up, both at the preloaded baseline (Phase 0 question 3).
+    private static (double Ns, long StateBytes, long HeapBytes) MeasureStep(int f, bool share, TraceFamily family)
     {
+        var heap0 = GC.GetTotalMemory(forceFullCollection: true);
         var q = CompileStar(f, share, family);
         Preload(q, f, StateKeys);
 
@@ -145,6 +148,9 @@ internal static class SharedArrangementSqlBenchmark
 
         GC.Collect(2, GCCollectionMode.Forced, blocking: true);
         GC.WaitForPendingFinalizers();
+        var heapBytes = GC.GetTotalMemory(forceFullCollection: true) - heap0;
+        var stateBytes = q.Circuit.CollectStateFootprint().Sum(o => o.Bytes);
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true);
 
         const int samples = 31;
         var times = new List<double>(samples);
@@ -161,7 +167,8 @@ internal static class SharedArrangementSqlBenchmark
         }
 
         times.Sort();
-        return times[times.Count / 2];
+        GC.KeepAlive(q);
+        return (times[times.Count / 2], stateBytes, heapBytes);
     }
 
     private static void Preload(CompiledQuery q, int f, int n)
@@ -260,6 +267,8 @@ internal static class SharedArrangementSqlBenchmark
             }
         }
     }
+
+    private static string FmtMiB(long bytes) => $"{bytes / (1024.0 * 1024.0):F1} MiB";
 
     private static string FmtNs(double ns) =>
         ns switch
