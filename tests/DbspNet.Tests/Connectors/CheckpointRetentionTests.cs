@@ -8,6 +8,7 @@ using DbspNet.Connectors.Abstractions;
 using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Persistence;
 using DbspNet.Persistence.IO;
+using DbspNet.Persistence.Runs;
 using DbspNet.Sql.Compiler;
 using Xunit;
 
@@ -32,6 +33,7 @@ public class CheckpointRetentionTests
     public async Task Checkpoint_OfBlockedTraces_KeepsNoDecodedCopy()
     {
         using var _ = TraceBlocksMode.Use(join: true, freezeEntries: 64, blockEntries: 64, aggregate: true);
+        using var layout = StateLayout.Use(false); // the whole-trace (single-stream) save is what decodes
         var views = new HashSet<string>(["j", "g"], System.StringComparer.Ordinal);
         var p = SqlProgram.Compile(Sql, views, snapshotCodecs: ArrowSqlSnapshotCodecs.Instance);
         for (var i = 0; i < 2000; i++)

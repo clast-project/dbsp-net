@@ -13,7 +13,8 @@
 # and/or ":journal" (IVM_CHECKPOINT_POLICY=none: tick journal per batch, no snapshot)
 # and/or ":to=N" (restore at N workers: re-shard the last snapshot, then restore; reshard_ms)
 # and/or ":spine" (IVM_TRACE_FAMILY=spine: spine traces instead of flat)
-# and/or ":runs" (DBSPNET_STATE_LAYOUT=runs: snapshot files in run format, incremental)
+# and/or ":runs" (DBSPNET_STATE_LAYOUT=runs: snapshot files in run format, incremental; arms
+# without it pass DBSPNET_STATE_LAYOUT=stream, since runs became the default on 2026-11-27)
 # and/or ":inline" (DBSPNET_CHECKPOINT_CLEANUP=inline: prune + sweep before the checkpoint returns,
 # as before 2026-11-01; otherwise they run in the background after the commit)
 # and/or ":restart" (IVM_RESTART_AFTER=1: restore a fresh program from batch 1's checkpoint and run
@@ -61,7 +62,7 @@ for run in $(seq 1 "$RUNS"); do
     [[ "$arm" =~ :to=([0-9]+) ]] && restore_workers="${BASH_REMATCH[1]}"
     family=flat
     [[ "$arm" == *:spine* ]] && family=spine
-    layout=""
+    layout=stream
     [[ "$arm" == *:runs* ]] && layout=runs
     cleanup=""
     [[ "$arm" == *:inline* ]] && cleanup=inline

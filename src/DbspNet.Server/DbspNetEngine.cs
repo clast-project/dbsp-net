@@ -168,6 +168,14 @@ public sealed class DbspNetEngine
             ? _checkpointPolicy ?? CheckpointPolicy.Parse(Environment.GetEnvironmentVariable("DBSPNET_CHECKPOINT_INTERVAL_SECS"))
             : null;
 
+        // The trace layout (runs by default, DBSPNET_STATE_LAYOUT=stream opts out) is read where
+        // the codecs write; checking it here makes a bad value fail the deploy, not a checkpoint.
+        if (persistent)
+        {
+            _ = DbspNet.Persistence.Runs.StateLayout.Parse(
+                Environment.GetEnvironmentVariable(DbspNet.Persistence.Runs.StateLayout.EnvironmentVariable));
+        }
+
         // A parallel snapshot at another parallel W is re-sharded to the configured W before the
         // restore (docs/design-durable-state.md §1d). Serial <-> parallel is not supported: the two
         // programs have different operators, so a snapshot from one pins the other.
