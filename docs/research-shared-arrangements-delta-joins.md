@@ -203,10 +203,8 @@ final bars once the first numbers are in.
 > and they are what made downstream traces look like they "re-copy upstream cells". `GroupCount`
 > now counts without caching (same value; only metrics read it). Everything marked
 > **corrected** below is re-measured with that fix, 5 runs per arm, every digest identical. The
-> superseded numbers are kept for the record. The default checkpoint layout has the same pattern
-> (`ArrowIndexedZSetTraceCodec.SaveWholeAsync` → `Materialize()`), which holds a decoded copy of
-> every blocked trace after each checkpoint until the trace next changes. Not fixed here; it is a
-> default-path change.
+> superseded numbers are kept for the record. The default checkpoint layout had the same pattern
+> (`ArrowIndexedZSetTraceCodec.SaveWholeAsync` → `Materialize()`); fixed in the follow-on below.
 
 **Instruments built (all off by default; no default-path change).**
 
@@ -250,7 +248,9 @@ median [range]). This is the reference for this arc. Do not compare it with any 
 | **HEAD + `GroupCount` fix (corrected)** | 42.59 s [41.46–43.69] | 38.53 s | 65.88 GiB | 5.57 s | **17.63 GiB** [16.25–21.94] | **5.6 GiB** |
 
 The engine's own step is unchanged; the profiler's report was adding ~15 GiB of peak RSS and
-14 GiB of live heap after the batch. Any earlier batch-1 memory number taken under
+14 GiB of live heap after the batch. The "allocated" column is the old report's: it also counted
+the profiler's decoding (~17 GiB). Frozen before the report, batch-1 allocates **48.9 GiB**
+(see the follow-on under the gates). Any earlier batch-1 memory number taken under
 `DBSPNET_PROFILE` (since blocked traces went default-on) carries the same inflation.
 
 **Q1: where batch-1's retained state lives. Corrected** (walked state 5.33 GiB, live heap 5.64
@@ -411,9 +411,26 @@ almost nothing for it to share.
   (a larger SF, or W=12 with spilling), and re-run this census there first.
 - **The cell-aliasing lever is withdrawn.** It was the profiler artifact. Blocked intermediate
   traces hold bytes (0.01 objects per entry); nothing upstream is re-copied as objects.
-- **Follow-on (default path, not done here):** the default checkpoint layout's
-  `SaveWholeAsync` should use `MaterializeUncached()` as its doc comment intends, so a
-  checkpointing run does not hold a decoded copy of every blocked trace between batches.
+- **Follow-on, done (default path):** the whole-trace checkpoint saves
+  (`ArrowIndexedZSetTraceCodec.SaveWholeAsync`, and the `BlockedJoinOp` / `BlockedGroupTrace`
+  fallbacks) now decode with `MaterializeUncached()`, as the Z-set layout's `MaterializeRows()`
+  already did. Before, a checkpointing run kept a decoded copy of every blocked trace until the
+  trace next changed. Batch-1 SF=3 with a checkpoint at the end of the batch (`IVM_SNAPSHOT_DIR`,
+  `DBSPNET_CHECKPOINT_INTERVAL_SECS=batch`), 5 runs per arm, digests identical:
+
+  | checkpoint every batch | batch wall | checkpoint save | peak RSS | live heap after the checkpoint |
+  |:--|--:|--:|--:|--:|
+  | before | 64.32 s | 21.64 s | 29.85 GiB [29.00–30.41] | 19.9 GiB |
+  | after | 63.16 s | 19.54 s | **19.27 GiB** [17.99–24.39] | **5.4 GiB** |
+
+  The step and the checkpoint's own allocation are unchanged; only how long the decoded copy lives.
+- **The profile's allocation figure was inflated too.** The report read its GC totals after
+  collecting the operator profile, and that collection reads `RetainedRows`, which decodes every
+  blocked trace to count keys. `ProgramRunner` now freezes the batch's totals (`EndGc`) first.
+  Honest batch-1 allocation is **48.9 GiB** without a checkpoint (the old report said 65.9) and
+  82.2 GiB with one: a whole-trace checkpoint allocates ~33 GiB, decoding every trace to objects to
+  write it. That checkpoint allocation, and the ~19 s save, are the next lever on this path (the
+  opt-in run layout writes blocks without decoding, issue #4).
 - SF=3 does not OOM on the Mac (peak RSS 17.6 GiB, 5.6 GiB live), so "the term behind the OOMs"
   does not apply at this scale.
 
