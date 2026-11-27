@@ -1,10 +1,11 @@
 # Research: shared arrangements, delta joins, and arrangement-aware join planning
 
-Status: **Phase 0 DONE (2026-11-27, §5 Phase 0 results).** Intermediate join traces are 47% of
-batch-1 retained state; duplicated arrangements are 2.4% (6.5% with lifting). **Phase 1 retired as
-a memory arc; Phase 3 alive behind an eager, state-priced rule** (net ≈ 5.7 GiB, two views). A
-cheaper lever surfaced first: intermediate traces re-copy the cells of earlier inputs (cell
-aliasing, −1.4 GiB live / −27% peak RSS on one chain). Measurement-first, phase-gated,
+Status: **Phase 0 DONE, corrected (2026-11-27, §5 Phase 0 results).** The first pass measured a
+profiler artifact: reading `RetainedRows` decoded every blocked trace and cached the copy, so
+batch-1's state looked like 20 GiB. Fixed, it is **5.3 GiB**: intermediate join traces 1.85 GiB
+(34.6%), duplicated arrangements 1.5% (4.0% with lifting). **Phase 1 retired; Phase 3 parked**
+(net delta-join prize ≈ 1.3 GiB, 0.83 of it behind residual and computed-key blockers). The
+"cell-aliasing lever" was the same artifact and does not exist. Measurement-first, phase-gated,
 retire-if-absent.
 The deciding corpus (ivm-bench batch-1, SF=3) is not on the Windows box this was written on;
 the work is expected to run on the M4 Mac (see §7 on what that does to measurement).
@@ -193,6 +194,20 @@ final bars once the first numbers are in.
 
 #### Phase 0 results (2026-11-27, M4 Mac mini, measured at `088f3d5` + instruments)
 
+> **Correction (same day, after a per-type breakdown of the walk).** The first pass below measured
+> its own instrument. `BlockedIndexedTrace.GroupCount` called the caching `Materialize()`, and
+> `RetainedRows` on every blocked join, left join and aggregate reads it. The batch profiler reads
+> `RetainedRows` for its report *before* the state walk and the heap readings. So every blocked
+> trace was decoded into managed rows (a `StructuralRow`, an `object[]` and a boxed object per cell,
+> about 30 objects per row) and the copy kept alive beside the blocks. The walk counted the copies,
+> and they are what made downstream traces look like they "re-copy upstream cells". `GroupCount`
+> now counts without caching (same value; only metrics read it). Everything marked
+> **corrected** below is re-measured with that fix, 5 runs per arm, every digest identical. The
+> superseded numbers are kept for the record. The default checkpoint layout has the same pattern
+> (`ArrowIndexedZSetTraceCodec.SaveWholeAsync` → `Materialize()`), which holds a decoded copy of
+> every blocked trace after each checkpoint until the trace next changes. Not fixed here; it is a
+> default-path change.
+
 **Instruments built (all off by default; no default-path change).**
 
 - `DBSPNET_STATE_ATTRIBUTION=1` (`src/DbspNet.Sql/Compiler/StateAttribution.cs`). The compiler tags
@@ -205,8 +220,10 @@ final bars once the first numbers are in.
   walks each stateful operator's object graph field by field (so a join's `_left` and `_right`
   traces come apart), summing CoreCLR MethodTable sizes. It skips streams, delegates, other
   operators and frontiers, and the first visitor wins for shared objects. Validation: the walk
-  accounts for **98.5–99.2% of the live managed heap** after a compacting full GC. It costs about
-  220 s per batch, so it is a census, never a timed path.
+  accounts for **94.6–99.2% of the live managed heap** after a compacting full GC. It took about
+  220 s per batch while it was walking decoded copies; corrected, about 8 s. It is still a census,
+  never a timed path. With `CollectStateFootprint(byType: true)` (on in the report) each part also
+  splits by runtime type, which is how the artifact was found.
 - **Role** of a join side: *intermediate join trace* if the side (projections, filters and inlined
   views stripped) is itself a join, otherwise *input arrangement*. **Relation identity:** all
   views' plans interned into one `PlanCse` interner (exact = same subtree; base = filters and
@@ -229,9 +246,30 @@ median [range]). This is the reference for this arc. Do not compare it with any 
 
 | | batch wall | engine step | allocated | GC pause | peak RSS (testhost) | live heap after batch |
 |:--|--:|--:|--:|--:|--:|--:|
-| HEAD | 42.85 s [41.95–43.75] | 38.76 s [38.01–39.00] | 65.83 GiB | 8.09 s | 32.70 GiB [26.35–33.90] | 20.0 GiB |
+| HEAD (first pass, profiler decoding traces) | 42.85 s [41.95–43.75] | 38.76 s [38.01–39.00] | 65.83 GiB | 8.09 s | 32.70 GiB [26.35–33.90] | 20.0 GiB |
+| **HEAD + `GroupCount` fix (corrected)** | 42.59 s [41.46–43.69] | 38.53 s | 65.88 GiB | 5.57 s | **17.63 GiB** [16.25–21.94] | **5.6 GiB** |
 
-**Q1: where batch-1's retained state lives** (walked state 19.75 GiB, live heap 20.0 GiB):
+The engine's own step is unchanged; the profiler's report was adding ~15 GiB of peak RSS and
+14 GiB of live heap after the batch. Any earlier batch-1 memory number taken under
+`DBSPNET_PROFILE` (since blocked traces went default-on) carries the same inflation.
+
+**Q1: where batch-1's retained state lives. Corrected** (walked state 5.33 GiB, live heap 5.64
+GiB). Blocked state is bytes: 0.01 objects per entry in join and aggregate traces; windows are
+the one managed holdout (0.83 objects per entry).
+
+| role | GiB | share | bytes/entry |
+|:--|--:|--:|--:|
+| **intermediate join trace** | 1.85 | **34.6%** | 181 |
+| window | 1.13 | 21.1% | 184 |
+| aggregate | 0.92 | 17.3% | 167 |
+| input arrangement | 0.80 | 15.0% | 91 |
+| output views | 0.57 | 10.7% | — |
+| distinct, other | 0.06 | 1.2% | — |
+
+Top views: `fact_holdings` 1.31 GiB (0.91 intermediate), `trades_history` 0.85 (0.53
+intermediate), `fact_market_history` 0.50, `fact_watches` 0.45, `market_volatility` 0.34.
+
+*Superseded first pass* (walked state 19.75 GiB, live heap 20.0 GiB, decoded copies included):
 
 | role | GiB | share |
 |:--|--:|--:|
@@ -254,6 +292,10 @@ trades.
 |:--|--:|--:|--:|--:|
 | exact (shareable as compiled) | 10 (3/7) | 0.48 GiB | **2.4%** | 8.1% |
 | base (with filter lifting / widening) | 14 (2/12) | 1.28 GiB | **6.5%** | 24.5% |
+| **exact, corrected** | 10 (3/7) | 0.08 GiB | **1.5%** | 8.3% |
+| **base, corrected** | 14 (2/12) | 0.21 GiB | **4.0%** | 24.3% |
+
+The groups are the same; only the bytes shrank (the first-pass rows below are in first-pass bytes).
 
 Exact duplication is almost all one group, `view dim_trade` by key 1 read twice inside
 `fact_holdings` (0.375 GiB savable). **Cross-view exact duplication is 0.02 GiB.** Projection
@@ -286,9 +328,24 @@ each priced at the largest existing arrangement of the same relation:
 | `dim_account`, `companies` | 3 | 0.01 | 0.02 | 0.01 | 0 | — |
 | **n-way total** | | **8.56 (43.4%)** | 3.39 | 2.88 | **5.68 (28.8%)** | |
 
+**Corrected** (same regions, GiB):
+
+| view | k | intermediates | input arr. | new arr. | net | blockers |
+|:--|--:|--:|--:|--:|--:|:--|
+| `fact_holdings` | 6 | 0.91 | 0.18 | 0.09 | **0.83** | residual, computed key |
+| `trades_history` | 5 | 0.53 | 0.10 | 0.15 | **0.39** | none |
+| `fact_trade` | 4 | 0.12 | 0.13 | 0.09 | 0.03 | residual |
+| `fact_watches` | 3 | 0.07 | 0.05 | 0.05 | 0.03 | residual |
+| `fact_cash_transactions` | 3 | 0.04 | 0.04 | 0 (delta-free) | 0.04 | residual |
+| **n-way total** | | **1.68 (31.6%)** | 0.50 | 0.37 | **1.31 (24.5%)** | |
+
+Against peak RSS (17.6 GiB) the whole net prize is ~7%; the blocker-free part (`trades_history`)
+is ~2%.
+
 Materialize's conservative rule (take a delta join only if it needs zero new arrangements) fires
-on one site worth 0.16 GiB. The prize is behind an *eager* rule priced by state: two views,
-`fact_holdings` and `trades_history`, hold 5.6 of the 5.7 GiB net. `trades_history` has no
+on one site worth 0.16 GiB first pass, 0.04 GiB corrected. The prize is behind an *eager* rule
+priced by state: two views, `fact_holdings` and `trades_history`, hold 5.6 of the 5.7 GiB net
+first pass (1.22 of 1.31 corrected). `trades_history` has no
 residual and no computed key.
 
 **Cross-view CSE census** (`design-cross-view-cse.md` §7.1, same pass, post-optimize plans): of 111
@@ -308,16 +365,23 @@ between two joins. Byte-identical outputs, 5 runs per arm:
 | off | 42.85 s | 38.76 s | 65.83 GiB | 8.09 s | 32.70 GiB | 20.0 GiB |
 | on | 41.62 s (−2.9%) | 37.30 s (−3.8%) | 63.59 GiB (−3.4%) | 6.02 s | 23.85 GiB (−27%) [23.60–29.60] | 18.6 GiB (−1.4) |
 
-**The memory did not come from sharing.** The shared arrangement is tiny. The 1.4 GiB came out of
-the two joins' *left* intermediate traces: 1.30 → 0.25 GiB and 1.14 → 0.79 GiB. The shared-right
-operator keeps a managed `IndexedZSetTrace` whose joined rows alias the upstream row's cell
-objects, so a chain of traces stores each cell once (2 objects per row in the second trace). The
-default blocked join builds its output from decoded block cells, and at the end of batch-1 the big
-blocked intermediate traces hold their rows as managed objects (33.2M and 29.3M objects for 982K
-rows, ~30–34 per row), so every trace down the chain holds its own copy of every cell. That is a
-**row-representation finding, not a sharing one**: intermediate join traces are 47% of state, and
-down a chain they re-copy the cells of earlier inputs. Nothing about it needs shared
-arrangements.
+*Superseded explanation:* the memory looked like it came from cell aliasing in the shared-right
+operator's managed trace. It came from the profiler artifact: the shared-right operator's trace is
+not a blocked trace, so reading its metric decoded nothing, while the blocked traces it replaced
+were being decoded and cached.
+
+**Corrected** (5 runs per arm, digests identical):
+
+| | batch wall | engine step | allocated | GC pause | peak RSS |
+|:--|--:|--:|--:|--:|--:|
+| off | 42.59 s | 38.53 s | 65.88 GiB | 5.57 s | 17.63 GiB [16.25–21.94] |
+| on | 41.65 s (−2.2%) | 36.89 s (−4.3%) | 63.60 GiB (−3.5%) | 4.91 s | 15.98 GiB [15.77–16.55] |
+
+The allocation and step gains survive the fix. They are a small throughput win from one shared
+dimension plus the shared-right operator's lighter step on the `trades_history` chain, not a state
+saving. The peak-RSS medians differ by 1.65 GiB with overlapping ranges, so that difference is
+within noise. Whether to default `ShareArrangements` on the program path is a separate (throughput)
+question.
 
 Sharing benches with memory columns (`docs/shared-arrangement-bench.md`,
 `docs/shared-arrangement-sql-bench.md`). Where reuse exists, sharing moves memory as the paper
@@ -338,20 +402,20 @@ almost nothing for it to share.
   and widening, against a bar of 15%. Cross-view exact duplication is 0.02 GiB. No registry,
   coordinated GC or snapshotable shared op is justified on these numbers. If Phase 3 proceeds and
   needs one, build the registry as Phase 3's enabler, not as its own phase.
-- **Phase 3 (delta joins): ALIVE, narrowed.** Intermediate join traces are 47.0% of state (bar
-  ≥15%). After paying for the arrangements a delta join adds, the net is ~5.7 GiB (28.8%),
-  concentrated in two views. Revised bar: a delta join is worth building only with an **eager,
-  state-priced** planning rule (zero-new-arrangement Materialize rule ≈ 0.16 GiB here). The first
-  target is `trades_history` (k = 5, no residual, net ≈ 2.1 GiB). `fact_holdings` (net ≈ 3.5 GiB)
-  needs residual-after-last-probe and a computed-key input. Phase 2 (the n-ary node) proceeds only
-  as Phase 3's enabler.
-- **Before Phase 3, a cheaper lever:** the cell-aliasing gap above. Test whether blocked
-  intermediate traces can alias, or re-encode without decoding, upstream cells. The
-  `trades_history` pair alone fell 2.45 → 1.05 GiB with no planning change, and peak RSS fell 27%.
-  That would shrink the same intermediates a delta join removes, so measure it first and re-price
-  Phase 3 on what remains.
-- SF=3 no longer OOMs on the Mac (peak RSS 32.7 GiB, 20 GiB live), so "the term behind the OOMs"
-  does not apply at this scale. The intermediate share is the gating number.
+- **Phase 3 (delta joins): PARKED (corrected).** Intermediate join traces are 34.6% of state, so
+  the share bar (≥15%) still passes. But the state is 5.3 GiB and the net after the arrangements a
+  delta join adds is ~1.3 GiB, about 7% of peak RSS. 0.83 GiB of it is `fact_holdings`, behind a
+  residual and a computed key. The blocker-free target, `trades_history`, nets ~0.39 GiB (~2% of
+  peak RSS). That does not pay for an n-ary node, an eager state-priced rule and a delta-join
+  operator. Reopen on a workload where intermediates are a large share of a *memory-bound* run
+  (a larger SF, or W=12 with spilling), and re-run this census there first.
+- **The cell-aliasing lever is withdrawn.** It was the profiler artifact. Blocked intermediate
+  traces hold bytes (0.01 objects per entry); nothing upstream is re-copied as objects.
+- **Follow-on (default path, not done here):** the default checkpoint layout's
+  `SaveWholeAsync` should use `MaterializeUncached()` as its doc comment intends, so a
+  checkpointing run does not hold a decoded copy of every blocked trace between batches.
+- SF=3 does not OOM on the Mac (peak RSS 17.6 GiB, 5.6 GiB live), so "the term behind the OOMs"
+  does not apply at this scale.
 
 ### Phase 1 — cross-view arrangement sharing (spine substrate first)
 

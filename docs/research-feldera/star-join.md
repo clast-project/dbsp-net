@@ -52,6 +52,6 @@ left/outer joins) and does not reorder.
   star needs no new arrangements. That is why it is always profitable, and why it is limited to one
   key.
 - On ivm-bench batch-1 (Phase 0 census): **1 of 7** n-way inner regions is one-key
-  (`fact_cash_transactions`, k = 3, 0.16 GiB of intermediates). The prize, `fact_holdings` and
+  (`fact_cash_transactions`, k = 3, 0.04 GiB of intermediates after the Phase 0 correction). The prize, `fact_holdings` and
   `trades_history`, consists of snowflakes on different keys, which Feldera also keeps as binary
   trees. A delta join there would go beyond Feldera parity.
