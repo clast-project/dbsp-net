@@ -1788,8 +1788,8 @@ value-hash array (372K `int[]` in all).
 - **Lazy legacy schemas.** Only the run schema is read with the run layout and with blocks; the
   data schema and schema-with-weight serve the single-stream snapshot layout, and are now built
   on its first use (the run schema is built from them without keeping them). The single-stream
-  layout is still the default (`DBSPNET_STATE_LAYOUT=runs` opts into runs), so there they appear
-  on the first checkpoint, as before.
+  layout was still the default then (`DBSPNET_STATE_LAYOUT=runs` opted into runs; runs became the
+  default on 2026-11-27), so there they appear on the first checkpoint, as before.
 - **One offset array per block.** A `TraceBlock` keeps its validity, values and data offsets in
   one `int[3·columns]` instead of three arrays.
 

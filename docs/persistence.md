@@ -167,9 +167,22 @@ out of (A) + (B) naturally.
 | Tick journal (offsets per batch, snapshot by policy) | `TickJournal`; `CheckpointPolicy` in `DbspNet.Connectors.Abstractions` (default: journal every batch, snapshot every 60 s) |
 | Parallel checkpoint (one commit for W workers) | `ParallelSnapshot.WriteAsync` / `ReadAsync` |
 | Re-shard a parallel snapshot to another W | `ParallelReshard.RewriteAsync` |
-| Run-file layout: incremental checkpoints, lazy restore, background compaction | `DBSPNET_STATE_LAYOUT=runs` (opt-in); `DbspNet.Persistence/Runs/` |
-| Block-held traces checkpoint as run chains from their blocks, restore lazily | `BlockedTraceCheckpoint`; on wherever `DBSPNET_TRACE_BLOCKS` holds a trace as blocks (default: all) |
+| Run-file layout: incremental checkpoints, lazy restore, background compaction | default since 2026-11-27; `DBSPNET_STATE_LAYOUT=stream` opts out; `DbspNet.Persistence/Runs/` |
+| Block-held traces checkpoint as run chains from their blocks, restore lazily | `BlockedTraceCheckpoint`, under the run layout, wherever `DBSPNET_TRACE_BLOCKS` holds a trace as blocks (default: all); under `stream` they are decoded and written whole |
 | Connector-driven checkpoints (state + source offsets) | `SnapshotCheckpointStore` (keeps 2 snapshots) |
+
+**Operating the run layout** (default since 2026-11-27; see
+[`design-durable-state.md`](design-durable-state.md), "Decision: runs are the default"):
+- **Old snapshots still load.** Restore reads either format, whatever `DBSPNET_STATE_LAYOUT` says. A
+  single-stream snapshot restores eagerly, and its next checkpoint rewrites the state as runs.
+- **No rollback to a build without run files** once a run-layout checkpoint exists: it cannot read
+  them.
+- **Keep the snapshot directory in place while the process runs.** Lazy restore reads cold state
+  from the run files until every key has been touched, so moving or deleting them breaks the next
+  cold read.
+- **A snapshot is not self-contained.** Consecutive snapshots share files under `runs/`; each
+  snapshot's `runs.txt` lists the ones it needs. Copy both to back one up.
+- `DBSPNET_STATE_LAYOUT=stream` restores the old behaviour. Any other value fails the deploy.
 
 ### Storage abstraction
 

@@ -215,8 +215,8 @@ The full list is in [`docs/skipped.md`](docs/skipped.md).
   - A tick journal of source offsets.
   - One-commit parallel checkpoints.
   - Re-sharding a checkpoint to another worker count.
-  - An opt-in run-file layout with incremental checkpoints and lazy restore
-    ([#4](https://github.com/clast-project/dbsp-net/issues/4)).
+  - A run-file layout with incremental checkpoints and lazy restore, on by
+    default ([#4](https://github.com/clast-project/dbsp-net/issues/4)).
   
   See [`docs/persistence.md`](docs/persistence.md).
 - **Arrow.** `TableInput.PushArrow` / `CompiledQuery.ToArrowDelta()` and IPC
@@ -255,6 +255,7 @@ Configuration is all environment variables. The main ones:
 | `DBSPNET_WORKERS` | 1 | worker count; falls back to serial, with a logged reason, if a view won't shard |
 | `DBSPNET_SNAPSHOT_DIR` | off | enables checkpoints and restore |
 | `DBSPNET_CHECKPOINT_INTERVAL_SECS` | 60 | snapshot interval; `batch` = every batch, `none` = journal only |
+| `DBSPNET_STATE_LAYOUT` | runs | `stream` writes each trace as one Arrow stream, rewritten whole every checkpoint, instead of incremental run files with lazy restore |
 | `DBSPNET_OUTPUT_MODE` | incremental | `truncate` rewrites each view every batch |
 | `DBSPNET_BROADCAST_MAX_ROWS` | 1000 | broadcast dimensions this small in parallel joins; `off` disables |
 | `DBSPNET_MEMORY_LIMIT_MIB` | GC limit | memory budget behind the pressure levels |

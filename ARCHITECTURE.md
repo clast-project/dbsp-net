@@ -388,8 +388,9 @@ The checkpointing pieces:
 - `ParallelReshard` rewrites a snapshot for another W.
 - `Runs/` holds the run-file format (hash-ordered blocks, index, Bloom filter),
   incremental run chains, lazy restore and background compaction. The run
-  layout is opt-in (`DBSPNET_STATE_LAYOUT=runs`). Block-held traces always
-  checkpoint as run chains from their own blocks.
+  layout is the default; `DBSPNET_STATE_LAYOUT=stream` opts out to one Arrow
+  stream per trace, rewritten whole on every checkpoint. Under runs, block-held
+  traces checkpoint as run chains straight from their blocks.
 
 See [`docs/persistence.md`](docs/persistence.md) and
 [`design-durable-state.md`](docs/design-durable-state.md).

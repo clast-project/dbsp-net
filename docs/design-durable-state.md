@@ -1485,8 +1485,14 @@ arm, one binary. All 16 view digests are identical across all 10 runs. Each cell
   - the final digests equal the uninterrupted runs'.
 
   The control showed the batch-2 output write (1.9 s, a full view rewrite) is normal for any resume.
-- **`LayoutMigrationTests`** covers single-stream → runs → runs → single-stream, with blocked and
-  managed state each. Every hop restores, ticks with retractions and matches an uninterrupted twin.
+- **Tests.** Increment 2's `StateLayoutTests.SerialSnapshot_RestoresAcrossLayouts_AndCarriesOn`
+  already restores a snapshot written in either layout under either setting. The new
+  `LayoutMigrationTests` adds three things:
+  - blocked state, with every trace frozen into blocks;
+  - checkpointing on after the switch;
+  - the full round trip, single-stream → runs → runs → single-stream, each hop restoring, ticking
+    with retractions and matching an uninterrupted twin.
+
   It asserts the first checkpoint wrote no run files and the first runs checkpoint wrote some.
 - **Nexmark `w1profile` (1M events, 10k batch): B/ev byte-identical on all 10 queries** in both
   layouts. Expected: `StateLayout.Runs` is read only by the persistence code, and `w1profile` never
@@ -1498,6 +1504,23 @@ arm, one binary. All 16 view digests are identical across all 10 runs. Each cell
   - the first batch after a real lazy restart (see the 2026-11-15 sections above);
   - restore at a different W;
   - disk use over long chains.
+
+### Decision: runs are the default (Curt, 2026-11-27, issue #4)
+
+On the measurements above, `DBSPNET_STATE_LAYOUT` now defaults to `runs`. `stream` opts out to the
+single-stream layout. Any other value is an error: `StateLayout.Parse` throws, and `DbspNetEngine`
+checks the setting at deploy, so a misspelt opt-out fails the deploy and not a checkpoint.
+
+Restore reads either format whatever the setting, so existing single-stream snapshots load and
+their next checkpoint rewrites them as runs. Two operational consequences, also in
+`docs/persistence.md`:
+- **No rollback to a build without run files** once a checkpoint has been written.
+- **The snapshot directory must stay in place while the process runs**, because lazy restore reads
+  cold state from it until it is all touched. A snapshot is also no longer self-contained: it
+  shares run files under `runs/` with its neighbours.
+
+The increment headings below ("default-off behind `DBSPNET_STATE_LAYOUT=runs`") describe how each
+increment was built.
 
 ### Targets (approved 2026-10-31)
 
