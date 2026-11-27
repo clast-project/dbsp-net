@@ -3,6 +3,7 @@
 using System.Collections;
 using System.Reflection;
 using System.Text;
+using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
@@ -34,7 +35,11 @@ namespace DbspNet.Benchmarks;
 /// </remarks>
 internal static class CalciteRuleCensus
 {
-    public static void Run(StringBuilder o)
+    public static void Run(StringBuilder o) => Run(o, specPath: null);
+
+    /// <param name="specPath">An ivm-bench deploy spec (<c>dbt_to_program.py</c> output): its whole
+    /// program is censused for the join-shape detectors too, since the cross-view ones need it.</param>
+    public static void Run(StringBuilder o, string? specPath)
     {
         var corpus = new List<(string Query, LogicalPlan Plan)>();
         var failed = new List<(string Query, string Reason)>();
@@ -133,7 +138,117 @@ internal static class CalciteRuleCensus
             o.AppendLine($"- **`{d.Name}`** — {d.What}");
         }
 
+        AppendJoinShapes(o, corpus, specPath);
         Console.WriteLine(o.ToString());
+    }
+
+    // ---------- join shapes (docs/research-shared-arrangements-delta-joins.md §5 Phase 0) ----------
+
+    private static void AppendJoinShapes(StringBuilder o, List<(string Query, LogicalPlan Plan)> corpus, string? specPath)
+    {
+        o.AppendLine();
+        o.AppendLine("## Join shapes: shared arrangements and delta joins (Phase 0)");
+        o.AppendLine();
+        o.AppendLine(
+            "From `StateAttribution.Census` (`src/DbspNet.Sql/Compiler/StateAttribution.cs`), over the same optimized plans " +
+            "(inlined views expanded for a program). **Inner regions** flatten binary inner-join trees through " +
+            "projections and filters; **`NWAY_INNER_JOIN`** is a region with k ≥ 3 inputs. **`DELTA_JOIN_FREE`** is an " +
+            "n-way region where every arrangement a delta join would probe (each input by its columns equated with each " +
+            "other input) already exists as some join side in the program, allowing filters/projections to be lifted. " +
+            "**Outer-blocked** is a k ≥ 3 region that is n-way only when flattened through its outer joins. " +
+            "**`SHAREABLE_ARRANGEMENT`** counts (relation, key) pairs with ≥ 2 join-side readers, exact (same subtree) and " +
+            "base (filters/projections stripped). Cross-query sharing is meaningless for Nexmark/fraud (separate " +
+            "programs), so their counts are per query; only a program has cross-view sites.");
+        o.AppendLine();
+        o.AppendLine("| corpus | joins (inner/outer) | semi | inner regions | `NWAY_INNER_JOIN` | with residual | one key | `DELTA_JOIN_FREE` | outer-blocked | `SHAREABLE_ARRANGEMENT` exact (intra/cross) | base (intra/cross) |");
+        o.AppendLine("|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|");
+
+        var totals = new int[9];
+        foreach (var (query, plan) in corpus)
+        {
+            var m = new StateAttribution.Model([new StateAttribution.CapturedView(query, plan, false)]);
+            var c = StateAttribution.Census(m, circuit: null, maxExamples: 0);
+            int[] row = [c.Joins, c.InnerJoins, c.OuterJoins, c.SemiJoins, c.InnerRegions, c.NWayInner, c.DeltaFreeBase, c.NWayOnlyThroughOuter, c.ShareableExactGroups];
+            for (var i = 0; i < row.Length; i++)
+            {
+                totals[i] += row[i];
+            }
+
+            if (c.Joins + c.SemiJoins > 0)
+            {
+                o.AppendLine($"| {query} | {c.Joins} ({c.InnerJoins}/{c.OuterJoins}) | {c.SemiJoins} | {c.InnerRegions} | {c.NWayInner} | {c.NWayWithResidual} | {c.NWaySingleKey} | {c.DeltaFreeBase} | {c.NWayOnlyThroughOuter} | {c.ShareableExactGroups} ({c.ShareableExactIntra}/{c.ShareableExactCross}) | {c.ShareableBaseGroups} ({c.ShareableBaseIntra}/{c.ShareableBaseCross}) |");
+            }
+        }
+
+        o.AppendLine($"| **Nexmark + fraud** | {totals[0]} ({totals[1]}/{totals[2]}) | {totals[3]} | {totals[4]} | **{totals[5]}** | | | {totals[6]} | {totals[7]} | {totals[8]} | |");
+
+        if (specPath is null)
+        {
+            o.AppendLine();
+            o.AppendLine("(No batch-1 spec given: `rulecensus <ivm_spec.json>` adds the whole-program row.)");
+            return;
+        }
+
+        StateAttribution.Model program;
+        try
+        {
+            program = CompileSpec(specPath);
+        }
+        catch (Exception ex)
+        {
+            o.AppendLine();
+            o.AppendLine($"Batch-1 spec `{Path.GetFileName(specPath)}` did not compile: {ex.GetType().Name}: {FirstLine(ex.Message)}");
+            return;
+        }
+
+        var pc = StateAttribution.Census(program, circuit: null, maxExamples: 20);
+        o.AppendLine($"| **ivm-bench batch-1 program** ({program.Views.Count} views + {program.Inline.Count} inlined) | {pc.Joins} ({pc.InnerJoins}/{pc.OuterJoins}) | {pc.SemiJoins} | {pc.InnerRegions} | **{pc.NWayInner}** | {pc.NWayWithResidual} | {pc.NWaySingleKey} | {pc.DeltaFreeBase} | {pc.NWayOnlyThroughOuter} | {pc.ShareableExactGroups} ({pc.ShareableExactIntra}/{pc.ShareableExactCross}) | {pc.ShareableBaseGroups} ({pc.ShareableBaseIntra}/{pc.ShareableBaseCross}) |");
+        o.AppendLine();
+        o.AppendLine("Batch-1 sites (`new:` lists the arrangements a delta join would have to add):");
+        o.AppendLine();
+        foreach (var e in pc.Examples)
+        {
+            o.AppendLine($"- {e}");
+        }
+
+        o.AppendLine();
+        o.AppendLine(
+            "Bytes behind these sites (intermediate traces, input arrangements, duplicated state) come from the runtime " +
+            "census (`DBSPNET_STATE_ATTRIBUTION=1` on the `IvmBatchProfile` harness); see " +
+            "`docs/research-shared-arrangements-delta-joins.md` §5 Phase 0 results.");
+    }
+
+    // Compiles an ivm-bench spec's program exactly as the IvmBatchProfile harness does, keeping the
+    // per-view optimized plans (no data, no run).
+    private static StateAttribution.Model CompileSpec(string specPath)
+    {
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(specPath));
+        var root = doc.RootElement;
+        var statements = root.GetProperty("program").EnumerateArray().Select(e => e.GetString()!).ToList();
+        var outputs = new HashSet<string>(
+            root.GetProperty("output_bindings").EnumerateArray().Select(b => b.GetProperty("view").GetString()!),
+            StringComparer.Ordinal);
+        if (root.TryGetProperty("outputs", out var specOutputs) && specOutputs.ValueKind == System.Text.Json.JsonValueKind.Array)
+        {
+            outputs.UnionWith(specOutputs.EnumerateArray().Select(e => e.GetString()!));
+        }
+
+        var previous = DbspNet.Sql.Compiler.StateAttribution.ForceCapture;
+        DbspNet.Sql.Compiler.StateAttribution.ForceCapture = true;
+        try
+        {
+            var program = DbspNet.Sql.Compiler.SqlProgram.Compile(
+                statements, outputs, options: new DbspNet.Sql.Compiler.CompileOptions(),
+                numericStringCoercion: true, nullCollation: DbspNet.Sql.TypeSystem.NullCollation.Low,
+                numericDialect: DbspNet.Sql.TypeSystem.NumericDialect.Feldera);
+            var views = DbspNet.Sql.Compiler.StateAttribution.ViewsOf(program.Circuit)
+                        ?? throw new InvalidOperationException("no captured views");
+            return new StateAttribution.Model(views);
+        }
+        finally
+        {
+            DbspNet.Sql.Compiler.StateAttribution.ForceCapture = previous;
+        }
     }
 
     // ---------- detectors ----------

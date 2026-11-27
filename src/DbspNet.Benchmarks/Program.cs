@@ -308,7 +308,7 @@ if (args.Length > 0 && args[0] == "nexmarkplan")
 if (args.Length > 0 && args[0] == "rulecensus")
 {
     var sb = new StringBuilder();
-    DbspNet.Benchmarks.CalciteRuleCensus.Run(sb);
+    DbspNet.Benchmarks.CalciteRuleCensus.Run(sb, args.Length > 1 ? args[1] : null);
     var rcPath = Path.Combine(FindDocsDir(), "calcite-rule-census.md");
     File.WriteAllText(rcPath, sb.ToString());
     Console.WriteLine();
