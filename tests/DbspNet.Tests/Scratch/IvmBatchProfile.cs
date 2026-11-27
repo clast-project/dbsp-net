@@ -77,8 +77,19 @@ public class IvmBatchProfile
             EliminateDeadColumns = deadCols,
             ShareArrangements = share,
         };
+        // IVM_SNAPSHOT_DIR: checkpoint as DbspNetEngine does with DBSPNET_SNAPSHOT_DIR (snapshot
+        // codecs, a SnapshotCheckpointStore, DBSPNET_CHECKPOINT_INTERVAL_SECS policy; "batch" =
+        // a snapshot at the end of the batch). The directory is wiped first: always a fresh start.
+        var snapshotDir = Environment.GetEnvironmentVariable("IVM_SNAPSHOT_DIR");
+        var persistent = !string.IsNullOrEmpty(snapshotDir);
+        if (persistent && Directory.Exists(snapshotDir))
+        {
+            Directory.Delete(snapshotDir!, recursive: true);
+        }
+
         var program = SqlProgram.Compile(
             spec.Program, outputViews, options: options,
+            snapshotCodecs: persistent ? DbspNet.Persistence.ArrowSqlSnapshotCodecs.Instance : null,
             numericStringCoercion: true, nullCollation: NullCollation.Low, numericDialect: NumericDialect.Feldera);
 
         if (typeViews)
@@ -96,7 +107,12 @@ public class IvmBatchProfile
             .Select(o => (IOutputConnector)new DeltaOutputConnector(o.View, OutUri(o.View), OutputMode.Truncate))
             .ToList();
 
-        var runner = await ProgramRunner.CreateAsync(program, inputs, outputs);
+        var runner = persistent
+            ? await ProgramRunner.CreateAsync(
+                program, inputs, outputs,
+                new SnapshotCheckpointStore(new DbspNet.Persistence.IO.Local.LocalTableFileSystem(snapshotDir!)),
+                CheckpointPolicy.Parse(Environment.GetEnvironmentVariable("DBSPNET_CHECKPOINT_INTERVAL_SECS")))
+            : await ProgramRunner.CreateAsync(program, inputs, outputs);
         var ticks = await runner.RunBatchAsync();
 
         _out.WriteLine($"batch-1 done: {ticks} ticks. Profile → {profileFile}");
