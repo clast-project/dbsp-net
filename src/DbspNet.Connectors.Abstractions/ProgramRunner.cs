@@ -693,6 +693,9 @@ public sealed class ProgramRunner
         {
             _profile.TotalTicks = Stopwatch.GetTimestamp() - wall0;
             _profile.EngineTicks = ticks;
+            // The batch's GC totals, read before the operator profile: collecting it reads every
+            // operator's RetainedRows, which decodes blocked traces to count their keys.
+            _profile.EndGc();
             var report = _profile.BuildReport(
                 _program.CollectOperatorProfile(), Workers, _program.CollectOperatorProfilePerWorker());
             // DBSPNET_STATE_ATTRIBUTION=1: where the retained state lives, by view and role (slow; a census).
@@ -755,6 +758,7 @@ public sealed class ProgramRunner
         private int _gen1Start;
         private int _gen2Start;
         private TimeSpan _pauseStart;
+        private (long Alloc, int Gen0, int Gen1, int Gen2, TimeSpan Pause)? _end;
 
         public void Reset()
         {
@@ -773,7 +777,12 @@ public sealed class ProgramRunner
             _gen1Start = GC.CollectionCount(1);
             _gen2Start = GC.CollectionCount(2);
             _pauseStart = GC.GetTotalPauseDuration();
+            _end = null;
         }
+
+        /// <summary>Freeze the batch's GC totals, so the report's own work does not count.</summary>
+        public void EndGc() =>
+            _end = (GC.GetTotalAllocatedBytes(), GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2), GC.GetTotalPauseDuration());
 
         public PhaseAcc Source(string name) => Get(_sources, name);
 
@@ -814,9 +823,10 @@ public sealed class ProgramRunner
                 // their shares of "engine step" (a wall time) can exceed 100%.
                 sb.AppendLine("operator times are summed over workers (CPU time, not wall)");
             }
-            var allocGiB = (GC.GetTotalAllocatedBytes() - _allocStart) / (1024.0 * 1024.0 * 1024.0);
+            var end = _end ?? (GC.GetTotalAllocatedBytes(), GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2), GC.GetTotalPauseDuration());
+            var allocGiB = (end.Alloc - _allocStart) / (1024.0 * 1024.0 * 1024.0);
             sb.AppendLine(FormattableString.Invariant(
-                $"allocated {allocGiB:F2} GiB   GC gen0/1/2 = {GC.CollectionCount(0) - _gen0Start}/{GC.CollectionCount(1) - _gen1Start}/{GC.CollectionCount(2) - _gen2Start}   ServerGC={System.Runtime.GCSettings.IsServerGC} procs={Environment.ProcessorCount}   GC pause {(GC.GetTotalPauseDuration() - _pauseStart).TotalMilliseconds:F0} ms"));
+                $"allocated {allocGiB:F2} GiB   GC gen0/1/2 = {end.Gen0 - _gen0Start}/{end.Gen1 - _gen1Start}/{end.Gen2 - _gen2Start}   ServerGC={System.Runtime.GCSettings.IsServerGC} procs={Environment.ProcessorCount}   GC pause {(end.Pause - _pauseStart).TotalMilliseconds:F0} ms"));
 
             // How big the retained state is, per row: the live heap (as of the last GC) over
             // every row that stateful operators hold (traces, aggregates, windows, views).
