@@ -62,6 +62,13 @@ public sealed class CircuitBuilder
         set => _root.CurrentBuildLabel = value;
     }
 
+    /// <summary>Measurement-only compile tag; see <see cref="RootCircuit.CurrentBuildTag"/>.</summary>
+    internal object? BuildTag
+    {
+        get => _root.CurrentBuildTag;
+        set => _root.CurrentBuildTag = value;
+    }
+
     /// <summary>
     /// Create an input port with a zero value (used if no push is made on a
     /// given tick) and a merge function (used when <see cref="InputHandle{T}.Push"/>

@@ -32,6 +32,38 @@ public sealed class RootCircuit
     /// operator to its view. <see langword="null"/> = unlabeled.
     /// </summary>
     internal string? CurrentBuildLabel { get; set; }
+
+    // Per-operator compile tags (docs/research-shared-arrangements-delta-joins.md §5 Phase 0): null
+    // until a compiler first sets CurrentBuildTag, so an untagged build allocates nothing.
+    private List<object?>? _operatorTags;
+    private object? _currentBuildTag;
+
+    /// <summary>
+    /// Measurement-only: an opaque compile-time tag (the SQL compiler sets the plan node it is
+    /// compiling) recorded against every operator registered while it is set, so a state census can
+    /// map each stateful operator back to what it was built for. Never read on the step path.
+    /// </summary>
+    internal object? CurrentBuildTag
+    {
+        get => _currentBuildTag;
+        set
+        {
+            if (_operatorTags is null && value is not null)
+            {
+                _operatorTags = new List<object?>(_operators.Count + 64);
+                for (var i = 0; i < _operators.Count; i++)
+                {
+                    _operatorTags.Add(null);
+                }
+            }
+
+            _currentBuildTag = value;
+        }
+    }
+
+    /// <summary>The <see cref="CurrentBuildTag"/> an operator was registered under, if any.</summary>
+    internal object? OperatorTag(int index) =>
+        _operatorTags is { } tags && index >= 0 && index < tags.Count ? tags[index] : null;
     private Dictionary<string, object>? _namedPorts;
     private long _tickCount;
     private long _logicalTime = long.MinValue;
@@ -148,6 +180,7 @@ public sealed class RootCircuit
     {
         _operators.Add(op);
         _operatorLabels.Add(CurrentBuildLabel);
+        _operatorTags?.Add(_currentBuildTag);
     }
 
     /// <summary>
@@ -463,6 +496,20 @@ public sealed class RootCircuit
     /// <summary>The view an operator was built for (<see cref="CurrentBuildLabel"/>), if any.</summary>
     internal string? OperatorLabel(int index) =>
         index >= 0 && index < _operatorLabels.Count ? _operatorLabels[index] : null;
+
+    /// <summary>
+    /// Measurement-only: the managed bytes each stateful operator retains, split by the operator
+    /// field they hang off (a join's left and right traces apart), by a deep walk of the object
+    /// graph (<see cref="StateFootprint"/>). Slow and allocating: once, after a batch, never on a
+    /// timed path (docs/research-shared-arrangements-delta-joins.md §5 Phase 0).
+    /// </summary>
+    public IReadOnlyList<OperatorFootprint> CollectStateFootprint()
+    {
+        lock (SyncRoot)
+        {
+            return StateFootprint.Collect(_operators, OperatorLabel);
+        }
+    }
 
     public IReadOnlyList<OperatorProfile> CollectOperatorProfile()
     {
