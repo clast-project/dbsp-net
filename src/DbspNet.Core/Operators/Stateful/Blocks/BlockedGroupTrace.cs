@@ -47,7 +47,7 @@ internal sealed class BlockedGroupTrace : IGroupTrace<StructuralRow, StructuralR
         IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64> codec, ISnapshotWriter writer, string file, CancellationToken cancellationToken) =>
         codec is IBlockedTraceCodec blocked
             ? blocked.SaveBlockedAsync(writer, file, Trace, cancellationToken)
-            : codec.SaveAsync(writer, file, Trace.Materialize(), cancellationToken);
+            : codec.SaveAsync(writer, file, Trace.MaterializeUncached(), cancellationToken);
 
     public async ValueTask LoadAsync(
         IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64> codec, ISnapshotReader reader, string file, CancellationToken cancellationToken)

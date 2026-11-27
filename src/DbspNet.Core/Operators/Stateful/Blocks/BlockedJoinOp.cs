@@ -385,7 +385,7 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
         ValueTask Save(IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64> codec, string file, BlockedIndexedTrace trace) =>
             codec is IBlockedTraceCodec blocked
                 ? blocked.SaveBlockedAsync(writer, file, trace, cancellationToken)
-                : codec.SaveAsync(writer, file, trace.Materialize(), cancellationToken);
+                : codec.SaveAsync(writer, file, trace.MaterializeUncached(), cancellationToken);
     }
 
     public async ValueTask LoadAsync(ISnapshotReader reader, CancellationToken cancellationToken = default)

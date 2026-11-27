@@ -68,7 +68,7 @@ internal sealed class ArrowIndexedZSetTraceCodec
 
     ValueTask Blocks.BlockedTraceCheckpoint.ILayout.SaveWholeAsync(
         ISnapshotWriter writer, string fileName, DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace trace, CancellationToken cancellationToken) =>
-        SaveAsync(writer, fileName, trace.Materialize(), cancellationToken);
+        SaveAsync(writer, fileName, trace.MaterializeUncached(), cancellationToken);
 
     async ValueTask Blocks.BlockedTraceCheckpoint.ILayout.LoadWholeAsync(
         ISnapshotReader reader, string fileName, DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace trace, CancellationToken cancellationToken) =>
@@ -76,7 +76,7 @@ internal sealed class ArrowIndexedZSetTraceCodec
 
     async ValueTask<bool> Blocks.BlockedTraceCheckpoint.ILayout.MatchesAsync(
         Runs.RunChain chain, DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace trace, CancellationToken cancellationToken) =>
-        (await Blocks.BlockedTraceCheckpoint.ReadIndexedAsync(chain, this, cancellationToken).ConfigureAwait(false)).Equals(trace.Materialize());
+        (await Blocks.BlockedTraceCheckpoint.ReadIndexedAsync(chain, this, cancellationToken).ConfigureAwait(false)).Equals(trace.MaterializeUncached());
 
     /// <inheritdoc/>
     public ValueTask SaveBlockedAsync(
