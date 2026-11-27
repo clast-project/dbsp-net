@@ -10,6 +10,10 @@ sub-expressions *within one view*; this doc scopes sharing them *across views* i
 multi-view program (`PlanToCircuit.CompileProgram`), the shape the 50-view batch-1
 dbt program is.
 
+> **Measured 2026-11-27 (`research-shared-arrangements-delta-joins.md` §5 Phase 0):** post-optimize,
+> batch-1 has 1 stateful subexpression shared by two views (of 111), bounded at ≤0.08 GiB savable
+> state. §7's retire condition holds for the post-optimize form; raw-plan matching was not tried.
+
 ## 0. TL;DR
 
 - **What already works.** A *named* view read by several views computes once: the

@@ -1,6 +1,11 @@
 # Research: shared arrangements, delta joins, and arrangement-aware join planning
 
-Status: **research plan — nothing built. Measurement-first, phase-gated, retire-if-absent.**
+Status: **Phase 0 DONE (2026-11-27, §5 Phase 0 results).** Intermediate join traces are 47% of
+batch-1 retained state; duplicated arrangements are 2.4% (6.5% with lifting). **Phase 1 retired as
+a memory arc; Phase 3 alive behind an eager, state-priced rule** (net ≈ 5.7 GiB, two views). A
+cheaper lever surfaced first: intermediate traces re-copy the cells of earlier inputs (cell
+aliasing, −1.4 GiB live / −27% peak RSS on one chain). Measurement-first, phase-gated,
+retire-if-absent.
 The deciding corpus (ivm-bench batch-1, SF=3) is not on the Windows box this was written on;
 the work is expected to run on the M4 Mac (see §7 on what that does to measurement).
 
@@ -119,8 +124,8 @@ break sharing. Feldera resolves the same tension by ordering: column pruning
 |:--|:--|
 | intra-view sharing of a join's right input | **landed, opt-in** (`CompileOptions.ShareArrangements`, `CollectShareableArrangements`, `IncrementalJoinSharedRightOp`, flat + spine) — `design-row-representation.md` §9 |
 | sharing guards | disabled when the join has a key GC frontier (no coordinated GC on a shared trace), when a snapshot codec is present (shared ops not snapshotable), and forces the structural path |
-| cross-view sharing | **absent** — each view gets a fresh `CompileContext` (`PlanToCircuit.CompileProgram`); named views share *streams*, not arrangements |
-| n-ary join | **absent** — `JoinPlan` is binary; a k-way join compiles to a binary tree with integrated intermediates |
+| cross-view sharing | **absent**: each view gets a fresh `CompileContext` (`PlanToCircuit.CompileProgram`); named views share *streams*, not arrangements. Intra-view sharing on the program path was a silent no-op until Phase 0 (empty shareable set) |
+| n-ary join | **absent for inner joins**: `JoinPlan` is binary, and a k-way join compiles to a binary tree with integrated intermediates. A LEFT star operator exists (`StarLeftJoinOp`, `design-bounded-memory.md` §5.48: a run of LEFT joins against broadcast-small dimensions, flat only) |
 | arrangement-aware join planning | **absent** — sharing is a compile-time side detection, not a planning decision |
 | predicate pushdown / join column pruning / CSE | landed; pushdown currently always wins over sharing |
 | merge/gallop probe | landed (spine) |
@@ -185,6 +190,168 @@ and **batch-1** (needs the ivm-bench clone + SF=3 data; see `ivm-bench-arc` note
 batch-1 retained state (provisional bar: ≥15%). Proceed toward Phase 3 only if intermediate
 join traces are material (provisional bar: ≥15% of retained state, or the term that OOMs). Set
 final bars once the first numbers are in.
+
+#### Phase 0 results (2026-11-27, M4 Mac mini, measured at `088f3d5` + instruments)
+
+**Instruments built (all off by default; no default-path change).**
+
+- `DBSPNET_STATE_ATTRIBUTION=1` (`src/DbspNet.Sql/Compiler/StateAttribution.cs`). The compiler tags
+  every operator with the plan node it compiled under (`RootCircuit.CurrentBuildTag`, set in
+  `PlanToCircuit.CompilePlan`) and keeps each view's optimized plan. The batch profiler
+  (`ProgramRunner` under `DBSPNET_PROFILE`, via `RunnerProgram.StateAttributionReport`) appends a
+  STATE ATTRIBUTION section: bytes by role / view / part, duplicated arrangements, the join-shape
+  census, per-region pricing, and the cross-view CSE census of `design-cross-view-cse.md` §7.
+- **Bytes are measured, not estimated.** `RootCircuit.CollectStateFootprint` (`StateFootprint.cs`)
+  walks each stateful operator's object graph field by field (so a join's `_left` and `_right`
+  traces come apart), summing CoreCLR MethodTable sizes. It skips streams, delegates, other
+  operators and frontiers, and the first visitor wins for shared objects. Validation: the walk
+  accounts for **98.5–99.2% of the live managed heap** after a compacting full GC. It costs about
+  220 s per batch, so it is a census, never a timed path.
+- **Role** of a join side: *intermediate join trace* if the side (projections, filters and inlined
+  views stripped) is itself a join, otherwise *input arrangement*. **Relation identity:** all
+  views' plans interned into one `PlanCse` interner (exact = same subtree; base = filters and
+  projections stripped, key traced to base columns, i.e. the bound under filter lifting / index
+  widening). Aggregate input traces (arranged by group key) join the duplicate grouping.
+- Census detectors `NWAY_INNER_JOIN`, `DELTA_JOIN_FREE`, `SHAREABLE_ARRANGEMENT` plus blockers
+  (residual, computed key, mixed LATENESS, outer-blocked) and "one key". They run in
+  `rulecensus [ivm_spec.json]` (`docs/calcite-rule-census.md`) and in the runtime report.
+- Harness (`IvmBatchProfile`): an order-independent digest of every output view (the
+  byte-identical gate: diff the `.digest` files), peak RSS of testhost via `getrusage`, and
+  `IVM_SHARE_ARRANGEMENTS=1`. The program path now runs the per-view sharing detection when
+  `CompileOptions.ShareArrangements` is set. Before, it passed an empty set, so the option was a
+  silent no-op on every program, batch-1 included.
+- Corpus: SF=3 data already on disk from 2026-08-31 (`~/src/ivm-bench/mount/raw/3/delta`, no Docker
+  needed). Spec from `CurtHagenlocher/ivm-bench` branch `dbspnet-engine-experiments` @ `b1cd9b5`
+  (worktree `~/src/ivm-bench-exp`): 27 compiled views + 23 inlined, 18 output views.
+
+**Mac baseline** (W=1, structural `CompileProgram`, `DOTNET_gcServer=1`, .NET 10 runtime, 5 runs,
+median [range]). This is the reference for this arc. Do not compare it with any i9 number.
+
+| | batch wall | engine step | allocated | GC pause | peak RSS (testhost) | live heap after batch |
+|:--|--:|--:|--:|--:|--:|--:|
+| HEAD | 42.85 s [41.95–43.75] | 38.76 s [38.01–39.00] | 65.83 GiB | 8.09 s | 32.70 GiB [26.35–33.90] | 20.0 GiB |
+
+**Q1: where batch-1's retained state lives** (walked state 19.75 GiB, live heap 20.0 GiB):
+
+| role | GiB | share |
+|:--|--:|--:|
+| **intermediate join trace** | 9.27 | **47.0%** |
+| input arrangement | 4.91 | 24.8% |
+| aggregate (input traces 3.8 GiB) | 3.81 | 19.3% |
+| window | 1.13 | 5.7% |
+| output views | 0.57 | 2.9% |
+| distinct, other | 0.06 | 0.3% |
+
+Top views: `fact_holdings` 5.69 GiB (4.18 intermediate), `trades_history` 4.39 (3.37
+intermediate), `fact_watches` 2.30 (1.40 aggregate), `fact_market_history` 1.60, `fact_trade`
+1.48. The largest single parts are intermediate traces: `fact_holdings` op 257 `_left` 1.78 GiB,
+op 260 1.47 GiB; `trades_history` ops 113/110/107 1.30/1.14/0.92 GiB, each holding all 982,180
+trades.
+
+**Duplicated arrangements** (same relation, same key, ≥ 2 readers):
+
+| | groups (intra/cross) | savable (all copies but the largest) | of state | of input-arrangement state |
+|:--|--:|--:|--:|--:|
+| exact (shareable as compiled) | 10 (3/7) | 0.48 GiB | **2.4%** | 8.1% |
+| base (with filter lifting / widening) | 14 (2/12) | 1.28 GiB | **6.5%** | 24.5% |
+
+Exact duplication is almost all one group, `view dim_trade` by key 1 read twice inside
+`fact_holdings` (0.375 GiB savable). **Cross-view exact duplication is 0.02 GiB.** Projection
+pruning and pushed-down filters make each view's copy of a relation a different subtree. Only
+with lifting does cross-view sharing appear: `dim_trade` by key 1 ×3 (0.75 GiB), `trades` by key 0
+×2 (0.32 GiB), `fact_trade` by key 4 ×2 (0.08 GiB).
+
+**Q2: join shapes** (batch-1 program; Nexmark + fraud in `docs/calcite-rule-census.md`):
+
+- Nexmark + fraud: 8 joins, all binary inner; **0 n-way sites**, 0 shareable (as expected).
+- Batch-1: 43 joins (33 inner, 10 outer), 4 semi/anti. 20 inner regions after flattening: 13
+  binary, **7 `NWAY_INNER_JOIN`** (k = 3, 3, 3, 3, 4, 5, 6). Of the 7: 5 carry a residual
+  (temporal SCD), 1 a computed key (`fact_holdings`), 0 mixed LATENESS frontiers (no join on
+  batch-1 has a GC frontier), and **1 has every input on one key** (the only shape Feldera's star
+  join collapses; see `research-feldera/star-join.md`).
+- **`DELTA_JOIN_FREE`: 1 of 7** (`fact_cash_transactions`, also the one-key site), even with filter
+  lifting. Counting aggregate outputs by group key as arrangements adds none.
+- Outer-blocked (n-way only through outer joins): 5 regions, holding 0.71 GiB of intermediates.
+
+Each n-way region priced at runtime. *New arr.* means the arrangements a delta join must add,
+each priced at the largest existing arrangement of the same relation:
+
+| view | k | intermediates | input arr. | new arr. | net | blockers |
+|:--|--:|--:|--:|--:|--:|:--|
+| `fact_holdings` | 6 | 4.18 | 1.29 | 0.70 | **3.48** | residual, computed key |
+| `trades_history` | 5 | 3.37 | 0.80 | 1.24 | **2.13** | none |
+| `fact_trade` | 4 | 0.56 | 0.88 | 0.70 | −0.14 | residual |
+| `fact_watches` | 3 | 0.29 | 0.23 | 0.22 | 0.06 | residual |
+| `fact_cash_transactions` | 3 | 0.16 | 0.16 | 0 (delta-free) | 0.16 | residual |
+| `dim_account`, `companies` | 3 | 0.01 | 0.02 | 0.01 | 0 | — |
+| **n-way total** | | **8.56 (43.4%)** | 3.39 | 2.88 | **5.68 (28.8%)** | |
+
+Materialize's conservative rule (take a delta join only if it needs zero new arrangements) fires
+on one site worth 0.16 GiB. The prize is behind an *eager* rule priced by state: two views,
+`fact_holdings` and `trades_history`, hold 5.6 of the 5.7 GiB net. `trades_history` has no
+residual and no computed key.
+
+**Cross-view CSE census** (`design-cross-view-cse.md` §7.1, same pass, post-optimize plans): of 111
+distinct stateful subexpressions, **one** is referenced by two views (`fact_trade ⋈ dim_security`
+in `customer_concentration` and `trade_volume_stats`). The report could not cost it, because the
+compiler hands those joins a rewritten plan instance that does not match the census node. It is
+bounded by the duplicate-arrangement group above (`fact_trade` by key 4 ×2, 0.08 GiB savable)
+and by those two views' whole state (0.54 GiB, 2.7%). That is the §7 retire condition: cross-view
+CSE has no duplication to feed it on batch-1 (raw-plan matching, §9 of that doc, not tried).
+
+**Q3: does intra-view `ShareArrangements` move memory?** On batch-1 (after making the program path
+honor it) it fires once: `trades_history` shares `view reference_status_type` (a handful of rows)
+between two joins. Byte-identical outputs, 5 runs per arm:
+
+| | batch wall | engine step | allocated | GC pause | peak RSS | live heap |
+|:--|--:|--:|--:|--:|--:|--:|
+| off | 42.85 s | 38.76 s | 65.83 GiB | 8.09 s | 32.70 GiB | 20.0 GiB |
+| on | 41.62 s (−2.9%) | 37.30 s (−3.8%) | 63.59 GiB (−3.4%) | 6.02 s | 23.85 GiB (−27%) [23.60–29.60] | 18.6 GiB (−1.4) |
+
+**The memory did not come from sharing.** The shared arrangement is tiny. The 1.4 GiB came out of
+the two joins' *left* intermediate traces: 1.30 → 0.25 GiB and 1.14 → 0.79 GiB. The shared-right
+operator keeps a managed `IndexedZSetTrace` whose joined rows alias the upstream row's cell
+objects, so a chain of traces stores each cell once (2 objects per row in the second trace). The
+default blocked join builds its output from decoded block cells, and at the end of batch-1 the big
+blocked intermediate traces hold their rows as managed objects (33.2M and 29.3M objects for 982K
+rows, ~30–34 per row), so every trace down the chain holds its own copy of every cell. That is a
+**row-representation finding, not a sharing one**: intermediate join traces are 47% of state, and
+down a chain they re-copy the cells of earlier inputs. Nothing about it needs shared
+arrangements.
+
+Sharing benches with memory columns (`docs/shared-arrangement-bench.md`,
+`docs/shared-arrangement-sql-bench.md`). Where reuse exists, sharing moves memory as the paper
+says, roughly in proportion to the copies removed:
+
+| bench (flat) | F | state unshared → shared | heap Δ unshared → shared | step speedup |
+|:--|--:|--:|--:|--:|
+| `sharedarr` (operator level, D=1024) | 2 / 4 / 8 | 21.5→12.5 / 43.0→16.1 / 86.0→23.3 MiB | 44→26 / 87→34 / 174→49 MiB | 1.14 / 1.55 / 1.65× |
+| `sharedarrsql` (SQL star) | 2 / 4 / 8 | 12.2→9.8 / 23.3→16.1 / 45.5→28.8 MiB | 25→20 / 48→33 / 92→59 MiB | 1.10 / 1.18 / 1.26× |
+
+(spine: same direction, smaller; see the bench docs.) The mechanism works; batch-1 just has
+almost nothing for it to share.
+
+**Gates, revised.**
+
+- **Phase 1 (cross-view arrangement sharing): RETIRED as a memory arc.** Duplicated
+  input-arrangement state is 2.4% of batch-1 state as compiled and 6.5% even with filter lifting
+  and widening, against a bar of 15%. Cross-view exact duplication is 0.02 GiB. No registry,
+  coordinated GC or snapshotable shared op is justified on these numbers. If Phase 3 proceeds and
+  needs one, build the registry as Phase 3's enabler, not as its own phase.
+- **Phase 3 (delta joins): ALIVE, narrowed.** Intermediate join traces are 47.0% of state (bar
+  ≥15%). After paying for the arrangements a delta join adds, the net is ~5.7 GiB (28.8%),
+  concentrated in two views. Revised bar: a delta join is worth building only with an **eager,
+  state-priced** planning rule (zero-new-arrangement Materialize rule ≈ 0.16 GiB here). The first
+  target is `trades_history` (k = 5, no residual, net ≈ 2.1 GiB). `fact_holdings` (net ≈ 3.5 GiB)
+  needs residual-after-last-probe and a computed-key input. Phase 2 (the n-ary node) proceeds only
+  as Phase 3's enabler.
+- **Before Phase 3, a cheaper lever:** the cell-aliasing gap above. Test whether blocked
+  intermediate traces can alias, or re-encode without decoding, upstream cells. The
+  `trades_history` pair alone fell 2.45 → 1.05 GiB with no planning change, and peak RSS fell 27%.
+  That would shrink the same intermediates a delta join removes, so measure it first and re-price
+  Phase 3 on what remains.
+- SF=3 no longer OOMs on the Mac (peak RSS 32.7 GiB, 20 GiB live), so "the term behind the OOMs"
+  does not apply at this scale. The intermediate share is the gating number.
 
 ### Phase 1 — cross-view arrangement sharing (spine substrate first)
 
