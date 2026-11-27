@@ -1453,6 +1453,52 @@ DATAS check, 3 rounds, all R2R + ccd0 (DATAS0 = `DOTNET_GCDynamicAdaptationMode=
 Recommendation: ship ccd0 alone (Dockerfile `ENV`); R2R optional. When moving to net11, add DATAS0 in the
 same change. Still waiting on Curt.
 
+### The flip criteria of issue #4, measured (2026-11-27)
+
+At `807daee`, on the M4. Harness: `~/tpcdi-ab/ck1.sh` = `IvmMultiBatch`, SF=3, W=12, with the
+server's settings (incremental output, broadcast ≤1000, size input order, server GC, background GC
+off), plus a checkpoint every batch (`IVM_CHECKPOINT_POLICY=batch`). 10 runs alternating ABBA, 5 per
+arm, one binary. All 16 view digests are identical across all 10 runs. Each cell is the median
+[range]. Times are in seconds unless shown in ms.
+
+| | default layout | `DBSPNET_STATE_LAYOUT=runs` |
+|:--|--:|--:|
+| batch-1 drain | 12.59 [12.25–12.69] | 12.71 [12.24–13.01] |
+| batch-1 output write | 1.50 [1.43–1.65] | 1.56 [1.44–1.61] |
+| batch-1 drain allocation | 43.66 GiB | 43.68 GiB |
+| batch-1 checkpoint | 5.84 [5.00–6.11] | **2.16** [2.07–2.37] |
+| batch-2 / batch-3 checkpoint | 6.36 / 6.34 | **0.25 / 0.29** |
+| written by the batch-2 / batch-3 checkpoint | 4,515 MiB each | **4.9 / 5.5 MiB** |
+| snapshot on disk after batch 3 | 4,516 MiB | **1,439 MiB** |
+| restore of the final checkpoint (in-process) | 4.38 [3.77–5.18] | **0.16** [0.16–0.18] (lazy) |
+| batch-2 / batch-3 drain | 94 / 98 ms (outliers to 0.8 / 1.1 s) | 104 / 125 ms |
+
+- **Step time is neutral at batch 1.** Drain +0.9% is inside both ranges, and allocation is equal.
+- **The small batches are 10–27 ms slower under runs,** with tighter ranges. That is not
+  attributed. A candidate is the change tracking that a runs checkpoint session starts. It is
+  negligible next to the 6 s of whole checkpoint it replaces.
+- **Old single-stream snapshots migrate.** A batch-1 snapshot written under the default layout
+  (`IVM_STOP_AFTER=1`) was resumed in a fresh process with runs on (`IVM_RESUME=1`):
+  - the eager restore took 5.96 s; a default→default resume control took 5.83 s;
+  - the first checkpoint after it rewrote the state as runs (1,436 MiB, 3.0 s);
+  - batch 3's checkpoint was a delta (5.9 MiB, 0.38 s);
+  - the final digests equal the uninterrupted runs'.
+
+  The control showed the batch-2 output write (1.9 s, a full view rewrite) is normal for any resume.
+- **`LayoutMigrationTests`** covers single-stream → runs → runs → single-stream, with blocked and
+  managed state each. Every hop restores, ticks with retractions and matches an uninterrupted twin.
+  It asserts the first checkpoint wrote no run files and the first runs checkpoint wrote some.
+- **Nexmark `w1profile` (1M events, 10k batch): B/ev byte-identical on all 10 queries** in both
+  layouts. Expected: `StateLayout.Runs` is read only by the persistence code, and `w1profile` never
+  checkpoints. So this criterion cannot catch a layout cost; the W=12 small-batch drains above are
+  the step-time check.
+- The full suite passes with runs on (3,897 passed, 1 skipped; batch-1 W=1 numbers in
+  `research-shared-arrangements-delta-joins.md`).
+- **Not measured here:**
+  - the first batch after a real lazy restart (see the 2026-11-15 sections above);
+  - restore at a different W;
+  - disk use over long chains.
+
 ### Targets (approved 2026-10-31)
 
 On ivm-bench SF=3, W=8 and W=12, 5 alternating runs per arm:
