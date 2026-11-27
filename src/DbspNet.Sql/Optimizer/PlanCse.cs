@@ -47,6 +47,15 @@ public static class PlanCse
         return Intern(plan, interner);
     }
 
+    /// <summary>Measurement-only (the Phase 0 state census): an interner to share across several
+    /// plans, so structurally-equal subtrees of different views intern to one instance.</summary>
+    internal static Dictionary<LogicalPlan, LogicalPlan> NewInterner() => new(StructuralComparer.Instance);
+
+    /// <summary>Measurement-only: <paramref name="plan"/> interned against a shared
+    /// <paramref name="interner"/> (<see cref="NewInterner"/>).</summary>
+    internal static LogicalPlan Canonicalize(LogicalPlan plan, Dictionary<LogicalPlan, LogicalPlan> interner) =>
+        Intern(plan, interner);
+
     // Bottom-up: rebuild the node with interned children, then canonicalize the
     // rebuilt node itself (for the intern-eligible kinds).
     private static LogicalPlan Intern(LogicalPlan plan, Dictionary<LogicalPlan, LogicalPlan> interner)

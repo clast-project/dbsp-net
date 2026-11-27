@@ -59,6 +59,9 @@ internal abstract class RunnerProgram
     /// <summary>Per-worker operator profiles of a parallel program; <c>null</c> when serial.</summary>
     public virtual IReadOnlyList<IReadOnlyList<OperatorProfile>>? CollectOperatorProfilePerWorker() => null;
 
+    /// <summary>The state-attribution section (DBSPNET_STATE_ATTRIBUTION, serial programs only), or null.</summary>
+    public virtual string? StateAttributionReport() => null;
+
     public static RunnerProgram Of(CompiledProgram program) => new Serial(program);
 
     public static RunnerProgram Of(ParallelCompiledProgram program) => new Parallel(program);
@@ -106,6 +109,9 @@ internal abstract class RunnerProgram
 
         public override IReadOnlyList<OperatorProfile> CollectOperatorProfile() =>
             program.Circuit.CollectOperatorProfile();
+
+        public override string? StateAttributionReport() =>
+            StateAttribution.Enabled ? StateAttribution.Report(program.Circuit) : null;
     }
 
     private sealed class Parallel(ParallelCompiledProgram program) : RunnerProgram

@@ -473,6 +473,7 @@ public static partial class PlanToCircuit
         var emptyShareable = (IReadOnlySet<ArrangementKey>)
             System.Collections.Immutable.ImmutableHashSet<ArrangementKey>.Empty;
 
+        var captured = StateAttribution.Capturing ? new List<StateAttribution.CapturedView>() : null;
         var prevStagingCapacity = SpineStagingConfig.Capacity;
         SpineStagingConfig.Capacity = options.TraceFamily == TraceFamily.Spine ? options.SpineStagingCapacity : 0;
         try
@@ -539,6 +540,8 @@ public static partial class PlanToCircuit
                     // body compiles under its consumer.
                     RegisterTemporalFrontiers(builder, CollectScans(optimizedQuery).Temporal, frontiers);
 
+                    captured?.Add(new StateAttribution.CapturedView(v.ViewName, optimizedQuery, inlinable.Contains(v.ViewName)));
+
                     // An inlined view builds no stream of its own: its consumer compiles
                     // this plan in place of the reference (its operators carry the
                     // consumer's profile label).
@@ -551,8 +554,13 @@ public static partial class PlanToCircuit
 
                     var monotonicity = MonotonicityAnalyzer.Analyze(optimizedQuery, viewMonotonicity, inlineViews);
                     viewMonotonicity[v.ViewName] = monotonicity.RootColumns;
+                    // Intra-view arrangement sharing (opt-in, docs/design-row-representation.md §9):
+                    // per view, as in the single-query path — the program path passed none before.
+                    var shareable = options.ShareArrangements
+                        ? CollectShareableArrangements(optimizedQuery)
+                        : emptyShareable;
                     var ctx = new CompileContext(
-                        streams, schemas, codec, snapshotCodecs, options, monotonicity, frontiers, emptyShareable)
+                        streams, schemas, codec, snapshotCodecs, options, monotonicity, frontiers, shareable)
                     {
                         InlineViews = inlineViews,
                         SingleUseCtes = SingleUseCtes(optimizedQuery, inlineViews),
@@ -604,6 +612,11 @@ public static partial class PlanToCircuit
         if (options.TypeEligibleProgramViews)
         {
             LastProgramTypedTally = (typedViews, fellBackViews);
+        }
+
+        if (captured is not null)
+        {
+            StateAttribution.Attach(circuit!, captured);
         }
 
         return new CompiledProgram(circuit!, inputs!, outputs!);
@@ -2553,7 +2566,27 @@ public static partial class PlanToCircuit
         }
 
         MemoMisses++;
-        var stream = CompilePlanUncached(builder, plan, ctx);
+        Stream<ZSet<StructuralRow, Z64>> stream;
+        if (StateAttribution.Tagging)
+        {
+            // Measurement-only (Phase 0 state census): every operator registered while this node
+            // compiles, and not inside a child's own compile, is tagged with this node.
+            var outer = builder.BuildTag;
+            builder.BuildTag = plan;
+            try
+            {
+                stream = CompilePlanUncached(builder, plan, ctx);
+            }
+            finally
+            {
+                builder.BuildTag = outer;
+            }
+        }
+        else
+        {
+            stream = CompilePlanUncached(builder, plan, ctx);
+        }
+
         AttachDeltaFormat(stream, plan.Schema);
         if (plan is not (ScanPlan or CteScanPlan))
         {

@@ -695,6 +695,12 @@ public sealed class ProgramRunner
             _profile.EngineTicks = ticks;
             var report = _profile.BuildReport(
                 _program.CollectOperatorProfile(), Workers, _program.CollectOperatorProfilePerWorker());
+            // DBSPNET_STATE_ATTRIBUTION=1: where the retained state lives, by view and role (slow; a census).
+            if (_program.StateAttributionReport() is { } attribution)
+            {
+                report += attribution;
+            }
+
             Console.Error.WriteLine(report);
 
             // Optionally persist the report so it survives harness container teardown:
