@@ -115,9 +115,18 @@ pin `76dbce8`).**
       limits + DATAS off, 3 interleaved rounds, views identical, effective env recorded per run):
       reference 11.74 s; `DBSPNET_TRACE_BLOCKS_FREEZE=1` **11.24 s (−4.3%, 3/3 rounds, drain 10.0
       against 10.4 s)**; `GCgen0size` 1 GiB 11.64 s (noise); 256 MiB 11.86 s; `gcConcurrent=1` 12.44 s
-      (+6%, so keeping background GC off is right). FREEZE=1 is the only one left. Its §7c gate
-      (Nexmark W=1, suite, restore/checkpoint, RSS) was native; it is now Curt's default decision,
-      with this Linux number.
+      (+6%, so keeping background GC off is right). FREEZE=1 is the only one left.
+    - **FREEZE=1 MADE DEFAULT 2026-11-28** (Curt's decision): `TraceBlocksMode.DefaultFreezeEntries = 1`;
+      `DBSPNET_TRACE_BLOCKS_FREEZE=65536` restores the old behaviour. At every pressure level a trace now
+      freezes every insert (bounded-memory §5.28's High rule, applied always). Tests:
+      TraceBlocksModeTests.FreezeSetting_DefaultsToEveryInsert (a 65,536 mutant fails 5 cases). Default
+      suite 3,934 passed. Forced and forced+critical fail 2 each: StateAttributionTests'
+      `Footprint_SplitsAJoinsTracesBySide` and `ReadingABlockedJoinsMetrics_KeepsNoDecodedCopy`. Both fail
+      at FREEZE=65536 under forced too, and pass in the default env, so they are not this change. The tests
+      came in on 11-27 (7f7c269, 02c4114), after the forced suites last ran, and their byte and object
+      counts don't hold under forced's 8 KiB span blocks. A third forced failure in one run did not
+      reproduce. Not measured: the extended TPC-DS SF25 batch (hours long). Freezing earlier
+      should lower its managed state, not raise it.
   - Landmine: ivm-bench's datagen once silently produced a short SF=3 set (trade tables at 7–13%,
     2.73M batch-1 rows, Feldera 7.5 s). Check the "Batch 1 loaded source insert rows=" line before
     trusting a local harness number; the script now does.

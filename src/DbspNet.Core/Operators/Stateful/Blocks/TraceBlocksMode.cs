@@ -12,7 +12,10 @@ namespace DbspNet.Core.Operators.Stateful.Blocks;
 /// <c>all</c></b> (default-on since 2026-11-02: ivm-bench and Nexmark neutral or better, the retained
 /// heap about −90%, docs/design-flat-trace-state.md §3.25); <c>off</c> (or <c>none</c>) turns blocks off.
 /// <c>DBSPNET_TRACE_BLOCKS_FREEZE</c> and <c>DBSPNET_TRACE_BLOCKS_BLOCK</c> set the freeze threshold and
-/// block size (defaults 65,536 and 1,024; small values make a test suite exercise runs and merges).
+/// block size (defaults 1 and 1,024). A threshold of 1 freezes every insert into blocks in its own step,
+/// as Feldera's inserts all go to storage: the delta's objects then die young instead of surviving into
+/// gen1/gen2 while 65,536 entries pile up (the default before 2026-11-28; set it to opt back out).
+/// TPC-DI batch 1 in ivm-bench's Linux container −4.3% (docs/design-tpcdi-batch1.md §7c).
 /// <see cref="Use"/> overrides all three in an async context (tests). Read at compile time.
 /// </summary>
 internal static class TraceBlocksMode
@@ -38,7 +41,14 @@ internal static class TraceBlocksMode
     // In `all` since §3.18: small partitions managed, large ones as ordered chunks.
     private static readonly bool DefaultWindow = Kinds.Contains("window") || Kinds.Contains("all");
 
-    private static readonly int DefaultFreeze = Positive("DBSPNET_TRACE_BLOCKS_FREEZE", 1 << 16);
+    private static readonly int DefaultFreeze = ParseFreeze(Environment.GetEnvironmentVariable("DBSPNET_TRACE_BLOCKS_FREEZE"));
+
+    /// <summary>The freeze threshold when <c>DBSPNET_TRACE_BLOCKS_FREEZE</c> is unset: every insert.</summary>
+    internal const int DefaultFreezeEntries = 1;
+
+    // A positive integer, or the default (every insert) when unset or not positive.
+    internal static int ParseFreeze(string? setting) =>
+        int.TryParse(setting, out var v) && v > 0 ? v : DefaultFreezeEntries;
 
     private static readonly int DefaultBlock = Positive("DBSPNET_TRACE_BLOCKS_BLOCK", 1024);
 

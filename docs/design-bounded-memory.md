@@ -2236,7 +2236,7 @@ Critical from below bumps a **pressure epoch**.
 
 | level | runs written to files (`RunSpiller`, merge and freeze outputs, §5.9/§5.23) | managed entries before a trace freezes (`BlockedIndexedTrace.Push`) | in-step delta chunks (`SpillingRows`/`SpillingGroups`, §5.15/§5.22) | window write-back (§5.8) |
 |---|---|---|---|---|
-| Low | ≥ `SPILL_MIN` (10 MiB) | `FREEZE` (65,536) | `STEP_SPILL_ROWS` | ≤ `WINDOW_WRITEBACK` (1 GiB) |
+| Low | ≥ `SPILL_MIN` (10 MiB) | `FREEZE` (1 since 2026-11-28, every insert; 65,536 before, design-tpcdi-batch1.md §7c) | `STEP_SPILL_ROWS` | ≤ `WINDOW_WRITEBACK` (1 GiB) |
 | Moderate | **all** | `FREEZE` | `STEP_SPILL_ROWS` | as Low |
 | High | all | **every insert** (`DBSPNET_PRESSURE_HIGH_FREEZE`, default 0), and **every managed level pushed** once per epoch | `STEP_SPILL_ROWS` | **dropped at every step end** |
 | Critical | all | as High | **`DBSPNET_PRESSURE_CRITICAL_STEP_ROWS`** (default 65,536) when that is lower | as High |
