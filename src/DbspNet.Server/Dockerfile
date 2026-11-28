@@ -36,5 +36,10 @@ ENV ASPNETCORE_URLS=http://+:8080
 # seconds. Batch-1 drain -25 to -28% at SF=3, W=12; Nexmark throughput neutral
 # (docs/design-durable-state.md, issue #8). Override with -e DOTNET_TC_CallCountingDelayMs=100.
 ENV DOTNET_TC_CallCountingDelayMs=0
+# DATAS (the GC's dynamic heap-count adaptation) off: on Linux it doubles batch 1's gen2
+# collections. Off, TPC-DI batch-1 processing at SF=3 W=12 goes 13.67 -> 11.89 s through
+# ivm-bench's harness, with the same allocation and outputs (docs/design-tpcdi-batch1.md).
+# Native macOS .NET 10 shows no effect. Override with -e DOTNET_GCDynamicAdaptationMode=1.
+ENV DOTNET_GCDynamicAdaptationMode=0
 EXPOSE 8080
 ENTRYPOINT ["dotnet", "DbspNet.Server.dll"]
