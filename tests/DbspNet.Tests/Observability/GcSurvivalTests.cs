@@ -19,11 +19,26 @@ public class GcSurvivalTests
     [Fact]
     public void Promotions_AndDeaths_AreChargedToTheirCategory()
     {
-        GcSurvival.Reset();
         var kept = GcSurvival.Category("test.kept");
         var dropped = GcSurvival.Category("test.dropped");
-        var holder = new Holder { Arrays = TrackArrays(kept, 100) };
-        TrackGarbage(dropped, 50);
+        Holder holder;
+
+        // A GC from a parallel test between an allocation and its Track would start that object in
+        // gen1 (rightly not counted as promoted out of gen0): redo the phase until no GC ran in it.
+        var attempt = 0;
+        do
+        {
+            GcSurvival.Reset();
+            var gcs = GC.CollectionCount(0);
+            holder = new Holder { Arrays = TrackArrays(kept, 100) };
+            TrackGarbage(dropped, 50);
+            if (GC.CollectionCount(0) == gcs)
+            {
+                break;
+            }
+        }
+        while (++attempt < 50);
+
         const long keptBytes = 100 * 1000, droppedBytes = 50 * 1000;
 
         // A gen0 GC: what is kept leaves gen0, what is not dies there.

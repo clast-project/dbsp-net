@@ -594,7 +594,17 @@ output phase (0 vs 150–250 ms of GC), and ex-GC it is ~1.05 s in every arm.
   - Restore is level (156 vs 168 ms; view rows match).
   - Snapshots are the same size in every batch (1,435.5 / 1,438.1 / 1,438.6 MiB).
   - Batches 2 and 3 are level or faster.
-- Not measured: Nexmark and other small-tick workloads, which the 65,536 threshold exists to batch.
+- **The Nexmark gate (2026-11-28), passed.** `nexmark 3000000 10000 3 1` (W=1, 10,000-event ticks),
+  alternating base, freeze, base, freeze, then a `DBSPNET_TRACE_BLOCKS=off` control:
+  - Freeze ÷ base is 0.97–1.06 on every query, which is within this box's noise. The stateless q0 and
+    q2, which have no traces at all, read 0.93 and 0.94.
+  - The blocks-off control matches base too, so Nexmark's small ticks barely exercise blocked traces.
+  - W=14 cannot move: the parallel Nexmark path compiles typed (`TypedPlanCompiler`), with no blocked
+    traces.
+  - `w1profile` B/ev is byte-identical in all three arms, since it is typed too, so it is no gate for
+    this.
+  - Raw data: `~/tpcdi-ab/runs/nx/`.
+- **The suite passes with `DBSPNET_TRACE_BLOCKS_FREEZE=1`**: 3,927, twice.
 
 **Bounded ticks** (a local probe: step whenever a record batch leaves ≥ 1 row pending, so a big version
 becomes 7–10 ticks, at parquet-file granularity). Rejected: drain 18.2 s (+101%), allocation 87.6 GiB
@@ -653,5 +663,4 @@ measured further.
 - **A separate, small decision:** `DBSPNET_TRACE_BLOCKS_FREEZE=1` as the default. It is −8% of
   batch-1 drain, neutral on RSS, restore and snapshot size, and faster on checkpoint and batches 2 and
   3. A better shape may be "freeze after the step that pushed the level", which keeps the same-step
-  probes on managed rows. The gate before either is Nexmark (W=1 and W=14) and the default suite with
-  the setting on.
+  probes on managed rows. That gate is now passed (7c).
