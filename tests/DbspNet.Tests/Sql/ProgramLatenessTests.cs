@@ -212,6 +212,38 @@ public class ProgramLatenessTests
         compiled!.Dispose();
     }
 
+    // Typed program views (CompileOptions.TypeEligibleProgramViews, opt-in) take no GC hooks, so a
+    // view a LATENESS or NOW() frontier could GC is compiled structurally instead: its state stays
+    // bounded. A view with nothing to GC is still typed, so the gate is not a blanket refusal.
+    [Fact]
+    public void TypedProgramViews_LeaveGcEligibleViewsStructural()
+    {
+        string[] sql =
+        [
+            "CREATE TABLE e (ts BIGINT NOT NULL LATENESS 5, v INT NOT NULL)",
+            "CREATE TABLE p (k INT NOT NULL, v INT NOT NULL)",
+            "CREATE TABLE n (ts TIMESTAMP NOT NULL, v INT NOT NULL)",
+            "CREATE VIEW per_ts AS SELECT ts, SUM(v) AS s FROM e GROUP BY ts",
+            "CREATE VIEW over_view AS SELECT ts, COUNT(*) AS c FROM per_ts GROUP BY ts",
+            "CREATE VIEW recent AS SELECT ts, SUM(v) AS s FROM n WHERE ts > NOW() - INTERVAL '5' SECOND GROUP BY ts",
+            "CREATE VIEW plain AS SELECT k, SUM(v) AS s FROM p GROUP BY k",
+        ];
+        var program = SqlProgram.Compile(
+            sql,
+            new HashSet<string>(["per_ts", "over_view", "recent", "plain"], StringComparer.Ordinal),
+            options: new CompileOptions { TypeEligibleProgramViews = true });
+
+        var (typed, fellBack) = PlanToCircuit.LastProgramTypedTally;
+        Assert.Equal(["plain"], typed);
+        Assert.Equal(["over_view", "per_ts", "recent"], fellBack.Order(StringComparer.Ordinal));
+
+        program.Table("p").Insert(1, 1);
+        Stream(program, "e", 200);
+        var sites = GcSites(program).Where(s => s.GcFrontier == 195).ToList();
+        Assert.Equal(2, sites.Count); // per_ts's aggregate and over_view's
+        Assert.All(sites, s => Assert.InRange(s.RetainedRows, 1, 8));
+    }
+
     private static void Stream(CompiledProgram program, string table, long last)
     {
         for (long t = 0; t <= last; t++)

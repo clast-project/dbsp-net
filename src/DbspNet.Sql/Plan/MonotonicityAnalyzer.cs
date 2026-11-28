@@ -55,6 +55,12 @@ public sealed class MonotonicityInfo
     internal MonotoneColumn?[] RootColumns =>
         _byNode.TryGetValue(_root, out var cols) ? cols : new MonotoneColumn?[_root.Schema.Count];
 
+    /// <summary>
+    /// Whether any column of any node is provably monotone, i.e. whether a stateful operator in
+    /// the plan could be wired a <c>LATENESS</c> GC frontier.
+    /// </summary>
+    internal bool AnyMonotone => _byNode.Values.Any(cols => Array.Exists(cols, c => c is not null));
+
     private MonotoneColumn? Get(LogicalPlan node, int column)
     {
         ArgumentNullException.ThrowIfNull(node);

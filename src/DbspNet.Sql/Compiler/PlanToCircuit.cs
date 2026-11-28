@@ -538,7 +538,8 @@ public static partial class PlanToCircuit
                     // This view's temporal filters' clock frontiers, into the program-wide set
                     // (docs/design-program-temporal.md §2 Q2) — an inlined view's too, since its
                     // body compiles under its consumer.
-                    RegisterTemporalFrontiers(builder, CollectScans(optimizedQuery).Temporal, frontiers);
+                    var temporal = CollectScans(optimizedQuery).Temporal;
+                    RegisterTemporalFrontiers(builder, temporal, frontiers);
 
                     captured?.Add(new StateAttribution.CapturedView(v.ViewName, optimizedQuery, inlinable.Contains(v.ViewName)));
 
@@ -576,9 +577,13 @@ public static partial class PlanToCircuit
                     // typed, and adapts its output back to StructuralRow — so the shared
                     // inter-view streams are byte-identical to the structural path and a
                     // fell-back view downstream is unaffected. Forced off with CSE
-                    // (structural-only) and when a non-default codec is in play.
+                    // (structural-only) and when a non-default codec is in play. Also off
+                    // for a view a LATENESS or NOW() frontier could GC: the typed operators
+                    // take no GC hooks, so typing it would keep all its history (issue #3).
                     Stream<ZSet<StructuralRow, Z64>>? stream = null;
                     if (options.TypeEligibleProgramViews
+                        && !monotonicity.AnyMonotone
+                        && temporal.Count == 0
                         && !options.ShareArrangements
                         && ReferenceEquals(codec, StructuralRowCodec.Instance))
                     {
