@@ -20,6 +20,14 @@ Batch 1 was 1:59 vs 1:34 on #96 and 1:52 vs 1:33 on #95 (§0).
 that run. Locally the tiered-compilation setting alone cuts the SF=3 drain by 28%. After it, GC pause
 is ~40% of the drain, and GC settings do not move it.
 
+**Same-run Feldera number (ivm-bench `main` post-merge run
+[46099555531](https://github.com/openivm/ivm-bench/actions/runs/46099555531), SF10, every local engine,
+pin `76dbce8`).**
+- Batch 1: DbspNet **0:53**, Feldera **0:43**. Feldera also moved: it was 1:31 on #98, the same CI
+  preset. So batch 1 is ~1.23× behind again.
+- Batches 2 and 3: DbspNet 0:00 / 0:00, Feldera 0:02 / 0:01.
+- Not yet explained: why Feldera's batch 1 halved since #98.
+
 **What the GC copies (§7, 2026-11-28).**
 - 63% of batch 1's promoted bytes die later. 53 points of that are deltas in flight inside the heavy
   ticks, and 10 points are managed trace levels waiting to freeze.
