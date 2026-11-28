@@ -876,6 +876,22 @@ public sealed class ProgramRunner
                     $"  [{op.Index,4}] {op.Name,-24} {op.CumulativeMs,8:F1} ms ({share,4:F1}%)  alloc {op.AllocBytes / (1024.0 * 1024.0),8:F1} MiB  state={op.RetainedRows,-8} out={op.LastOutputRows,-6} {op.Label}"));
             }
 
+            // The same operators ranked by their own work: GC pauses (which stop every worker and land
+            // wherever each one is) and exchange barrier wait taken out. This ranking, not the one above,
+            // says which operators cost the most (docs/design-tpcdi-batch1.md §6b).
+            var allMs = operators.Sum(o => o.CumulativeMs);
+            var allGc = operators.Sum(o => o.GcPauseMs);
+            var allWork = operators.Sum(o => o.WorkMs);
+            sb.AppendLine();
+            sb.AppendLine(FormattableString.Invariant(
+                $"-- top operators by own work (ex-GC; exchanges also ex-wait): work {allWork:F0} ms + gc {allGc:F0} ms + wait {allMs - allWork - allGc:F0} ms = {allMs:F0} ms --"));
+            foreach (var op in operators.OrderByDescending(o => o.WorkMs).Take(top))
+            {
+                var share = allWork > 0 ? op.WorkMs / allWork * 100.0 : 0.0;
+                sb.AppendLine(FormattableString.Invariant(
+                    $"  [{op.Index,4}] {op.Name,-24} work {op.WorkMs,8:F1} ms ({share,4:F1}% of work)  gc {op.GcPauseMs,8:F1} ms  of {op.CumulativeMs,8:F1} ms  alloc {op.AllocBytes / (1024.0 * 1024.0),8:F1} MiB  state={op.RetainedRows,-8} {op.Label}"));
+            }
+
             // By VIEW: sums time and allocation across every operator a view owns, so the
             // costliest views (and how much of each is ApplyOp) can be ranked directly.
             sb.AppendLine();
@@ -886,6 +902,8 @@ public sealed class ProgramRunner
                     View: g.Key,
                     Count: g.Count(),
                     Ms: g.Sum(o => o.CumulativeMs),
+                    Work: g.Sum(o => o.WorkMs),
+                    Gc: g.Sum(o => o.GcPauseMs),
                     Alloc: g.Sum(o => o.AllocBytes),
                     ApplyMs: g.Where(o => o.Name == "ApplyOp").Sum(o => o.CumulativeMs)))
                 .OrderByDescending(g => g.Ms)
@@ -894,7 +912,7 @@ public sealed class ProgramRunner
             {
                 var msShare = stepMs > 0 ? g.Ms / stepMs * 100.0 : 0.0;
                 sb.AppendLine(FormattableString.Invariant(
-                    $"  {g.View,-28} x{g.Count,-4} {g.Ms,8:F1} ms ({msShare,4:F1}%)  alloc {g.Alloc / (1024.0 * 1024.0),8:F1} MiB  of which ApplyOp {g.ApplyMs,8:F1} ms"));
+                    $"  {g.View,-28} x{g.Count,-4} {g.Ms,8:F1} ms ({msShare,4:F1}%)  work {g.Work,8:F1} ms  gc {g.Gc,8:F1} ms  alloc {g.Alloc / (1024.0 * 1024.0),8:F1} MiB  of which ApplyOp {g.ApplyMs,8:F1} ms"));
             }
 
             // DBSPNET_PROFILE_VIEW=<view>[,<view>...]: every operator of each view, in
@@ -921,14 +939,14 @@ public sealed class ProgramRunner
             var totalAlloc = operators.Sum(o => o.AllocBytes);
             var byKind = operators
                 .GroupBy(o => o.Name)
-                .Select(g => (Kind: g.Key, Count: g.Count(), Ms: g.Sum(o => o.CumulativeMs), Alloc: g.Sum(o => o.AllocBytes)))
+                .Select(g => (Kind: g.Key, Count: g.Count(), Ms: g.Sum(o => o.CumulativeMs), Work: g.Sum(o => o.WorkMs), Gc: g.Sum(o => o.GcPauseMs), Alloc: g.Sum(o => o.AllocBytes)))
                 .OrderByDescending(g => g.Alloc);
             foreach (var g in byKind)
             {
                 var msShare = stepMs > 0 ? g.Ms / stepMs * 100.0 : 0.0;
                 var allocShare = totalAlloc > 0 ? (double)g.Alloc / totalAlloc * 100.0 : 0.0;
                 sb.AppendLine(FormattableString.Invariant(
-                    $"  {g.Kind,-26} x{g.Count,-4} {g.Ms,8:F1} ms ({msShare,4:F1}%)  alloc {g.Alloc / (1024.0 * 1024.0),9:F1} MiB ({allocShare,4:F1}%)"));
+                    $"  {g.Kind,-26} x{g.Count,-4} {g.Ms,8:F1} ms ({msShare,4:F1}%)  work {g.Work,8:F1} ms  gc {g.Gc,8:F1} ms  alloc {g.Alloc / (1024.0 * 1024.0),9:F1} MiB ({allocShare,4:F1}%)"));
             }
 
             if (perWorker is { Count: > 1 })
@@ -948,16 +966,18 @@ public sealed class ProgramRunner
             static bool IsExchange(OperatorProfile o) => o.Name.Contains("Exchange", StringComparison.Ordinal);
 
             sb.AppendLine();
-            sb.AppendLine("-- per worker (busy = non-exchange operators; exchange includes barrier wait) --");
+            sb.AppendLine("-- per worker (busy = non-exchange operators; exchange includes barrier wait; work = own work, ex-GC and ex-wait) --");
             for (var w = 0; w < perWorker.Count; w++)
             {
                 var busy = perWorker[w].Where(o => !IsExchange(o)).Sum(o => o.CumulativeMs);
                 var exchange = perWorker[w].Where(IsExchange).Sum(o => o.CumulativeMs);
-                sb.AppendLine(FormattableString.Invariant($"  worker {w,2}  busy {busy,9:F0} ms  exchange {exchange,9:F0} ms"));
+                var work = perWorker[w].Sum(o => o.WorkMs);
+                var gc = perWorker[w].Sum(o => o.GcPauseMs);
+                sb.AppendLine(FormattableString.Invariant($"  worker {w,2}  busy {busy,9:F0} ms  exchange {exchange,9:F0} ms  work {work,9:F0} ms  gc {gc,7:F0} ms"));
             }
 
             sb.AppendLine();
-            sb.AppendLine("-- most imbalanced non-exchange operators (by max-worker minus mean ms; top 20) --");
+            sb.AppendLine("-- most imbalanced non-exchange operators (own work ex-GC, by max-worker minus mean ms; top 20) --");
             var ops = perWorker[0].Count;
             var rows = new List<(OperatorProfile Op, double Max, double Mean, int At)>();
             for (var i = 0; i < ops; i++)
@@ -971,7 +991,7 @@ public sealed class ProgramRunner
                 var at = 0;
                 for (var w = 0; w < perWorker.Count; w++)
                 {
-                    var ms = i < perWorker[w].Count ? perWorker[w][i].CumulativeMs : 0;
+                    var ms = i < perWorker[w].Count ? perWorker[w][i].WorkMs : 0;
                     sum += ms;
                     if (ms > max)
                     {

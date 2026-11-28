@@ -66,6 +66,27 @@ public readonly record struct OperatorProfile(
     double GcPauseMs = 0,
     IReadOnlyList<PhaseCost>? Phases = null)
 {
+    /// <summary><see cref="CumulativeMs"/> with the GC pause that landed inside the operator taken out.</summary>
+    public double ExGcMs => System.Math.Max(0, CumulativeMs - GcPauseMs);
+
+    /// <summary>
+    /// The operator's own work: <see cref="CumulativeMs"/> less the GC pause inside it and, for an exchange,
+    /// less its barrier wait. The wait comes from <see cref="Phases"/> with its own GC pause already removed,
+    /// so a pause during the wait is subtracted once; without phases, <see cref="WaitMs"/> is used.
+    /// GC pauses stop every worker at once and land wherever each worker happens to be, so this, not
+    /// <see cref="CumulativeMs"/>, is what ranks operators (docs/design-tpcdi-batch1.md §6b).
+    /// </summary>
+    public double WorkMs
+    {
+        get
+        {
+            var wait = Phases is { Count: > (int)StepProfiler.XPhase.Wait } p
+                ? p[(int)StepProfiler.XPhase.Wait].Ms - p[(int)StepProfiler.XPhase.Wait].GcPauseMs
+                : WaitMs;
+            return System.Math.Max(0, CumulativeMs - GcPauseMs - wait);
+        }
+    }
+
     public override string ToString() => System.FormattableString.Invariant(
         $"[{Index}] {Name}{(Label is null ? "" : $" <{Label}>")}: {CumulativeMs:F1}ms state={RetainedRows} out={LastOutputRows} alloc={AllocBytes}");
 }

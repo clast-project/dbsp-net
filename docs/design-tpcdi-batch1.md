@@ -394,7 +394,8 @@ profiler inflates GC (6.0 s vs 3.5 s), so the shares below are indicative.
   - `fact_watches`' join (op 241), 5.4 s.
 
   Per-operator time follows where GC lands (§5), so these are leads, not findings, until per-operator
-  time is reported with GC subtracted, as it already is for exchanges.
+  time is reported with GC subtracted, as it already is for exchanges. **Done in §6d:** with GC taken
+  out, `fact_watches`' join is 0.6 s of work, not 5.4 s.
 
 ### 6c. GC settings: no lever
 
@@ -432,4 +433,44 @@ young heap and then copied up. The levers are building less of it as managed obj
 blocks of flat-trace-state already do this for most traces; windows are the managed holdout,
 shared-arrangements Phase 0), or allocating less in the first place (43.5 GiB per batch). Before
 choosing between them, report per-operator time with GC subtracted (6b), so the operator ranking can
-be trusted.
+be trusted (done: §6d).
+
+### 6d. Per-operator time with GC taken out
+
+`DBSPNET_PROFILE` now reports every operator's **own work**: its step time less the GC pause that
+landed inside it and, for an exchange, less its barrier wait. The barrier wait is taken from the
+exchange's phases with its own GC already removed, so a pause during the wait is subtracted once.
+This is `OperatorProfile.WorkMs`; `ExGcMs` is the GC-only version.
+- A new table, "top operators by own work", ranks operators by it. Its header splits the summed step
+  into work, GC and wait.
+- The view, kind and per-worker tables gain `work` and `gc` columns.
+- The imbalance table ranks by own work, so a GC pause on one worker no longer reads as skew.
+- Tests are in `OperatorProfileWorkTests`. They cover the arithmetic, and a real circuit where a GC
+  forced inside one operator is charged to that operator only.
+
+**Sanity check.** Every worker is charged the same GC: 4,416 ms each in the profiled run. A
+stop-the-world pause should produce exactly that, so the attribution adds up.
+
+**The ranking, re-read.** From one profiled run; the profiler inflates GC. Summed over workers, the
+step is **51.7 s of work, 53.0 s of GC, 11.9 s of wait**. Per worker, own work is 4.1–4.5 s, so the
+workers are balanced.
+
+| kind | work, CPU-s | GC charged to it | raw (as in 6b) |
+|---|--:|--:|--:|
+| IncrementalInnerJoin ×37 | 12.8 | 13.7 | 26.6 |
+| all exchanges (×138) | 11.0 | 21.1 | 44.1 |
+| ApplyOp ×142 | 9.3 | 2.9 | 12.2 |
+| WindowAggregate ×30 | 6.3 | 4.3 | 10.6 |
+| IncrementalAggregate ×13 | 4.9 | 3.9 | 8.8 |
+| WindowOffset ×8 | 3.7 | 7.0 | 10.6 |
+
+- **There is no hot operator.** The costliest one by own work is `trades_history`'s WindowOffset
+  (op 163), at 2.3 s of work, 4.4% of all work. Next come two window aggregates (`trades` op 168,
+  `daily_market` op 283) at 2.1 s each, then `daily_market_pulse`'s aggregate (op 289) at 1.6 s.
+- **6b's leads mostly dissolve:**
+  - `fact_watches`' join (op 241): 5.8 s raw, 0.6 s work;
+  - exchange op 334: 10.1 s raw, 0.7 s work;
+  - `daily_market_pulse`'s aggregate (op 289): 5.5 s raw, 1.6 s work.
+- **So per-operator tuning has no single target.** Batch 1's cost is GC, about as large as all
+  operator work combined, plus work spread thinly over ~400 operators. That points back to the
+  structural levers in §6c, less managed state and less allocation, rather than to any one operator.
