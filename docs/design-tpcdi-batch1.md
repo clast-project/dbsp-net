@@ -136,6 +136,21 @@ pin `76dbce8`).**
       against 42.3 s. That's one run per arm, and the 11-28 main runs show ~±1 s run-to-run, so the
       +0.9 s is within noise: no measured CI gain from freezing every insert, and no shown loss. The
       dispatched comparison run (46185652935) landed on runner000000 and died on port 9000 again.
+    - **Why we lead locally but trail on CI: the CI hardware, not the data size.** Both engines run a
+      fixed 12 workers everywhere (Feldera's `workers: 12`, our `DBSPNET_WORKERS:-12`). A local SF10 run
+      (`~/tpcdi-ab/h2h-sf10.sh`, the #120 worktree at da8f827, Docker VM 14 CPUs / 46 GiB, 2 runs, 15,980,434
+      rows):
+
+      | batch 1 | DbspNet wall | Feldera wall | DbspNet CPU-s | Feldera CPU-s |
+      |---|--:|--:|--:|--:|
+      | M4 local SF10 | 46.1 / 44.7 s | 49.2 / 49.0 s | 392 / 385 | 470 / 472 |
+      | CI SF10 (v7, ~27 CPUs) | 44.3 s | 41.8 s | 550 | 493 |
+
+      Feldera does the same CPU work on both machines (471 against 493), and the faster CI cores cut its
+      wall time by 15%. We burn 41% more CPU on CI (389 → 550) and our wall time doesn't improve at all.
+      The extra ~160 CPU-s with no speedup looks like spinning or contention that grows with the core count:
+      server GC sizes itself to the CPUs it sees (~27 heaps and GC threads on CI, 12 locally), and the Zen 5
+      VM spans several CCDs. Next: a CI A/B with `DOTNET_GCHeapCount=12`.
   - Landmine: ivm-bench's datagen once silently produced a short SF=3 set (trade tables at 7–13%,
     2.73M batch-1 rows, Feldera 7.5 s). Check the "Batch 1 loaded source insert rows=" line before
     trusting a local harness number; the script now does.
