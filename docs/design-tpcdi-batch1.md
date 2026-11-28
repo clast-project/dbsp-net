@@ -130,6 +130,12 @@ pin `76dbce8`).**
       interleaved rounds): geomean **1.009 at W=1**, 0.996 at W=14. W=14 doesn't use blocked traces,
       so 0.996 is the noise level. No query is slower beyond −7% in all three rounds. Not measured: the extended TPC-DS SF25 batch (hours long). Freezing earlier
       should lower its managed state, not raise it.
+    - **CI with the new default doesn't show the local −4.3%.** #120 re-pinned to da8f827 (58123c9). The
+      push's GCI run 46185635885 (runner000001 = v7, 15,980,434 rows, all engines) gave DbspNet **44.3 s**
+      (550 CPU-s) against Feldera 41.8 s, 1.06× behind. The FREEZE=65536 run above gave 43.4 s / 532 CPU-s
+      against 42.3 s. That's one run per arm, and the 11-28 main runs show ~±1 s run-to-run, so the
+      +0.9 s is within noise: no measured CI gain from freezing every insert, and no shown loss. The
+      dispatched comparison run (46185652935) landed on runner000000 and died on port 9000 again.
   - Landmine: ivm-bench's datagen once silently produced a short SF=3 set (trade tables at 7–13%,
     2.73M batch-1 rows, Feldera 7.5 s). Check the "Batch 1 loaded source insert rows=" line before
     trusting a local harness number; the script now does.
