@@ -40,10 +40,22 @@ pin `76dbce8`).**
   - **Batch-1 CPU-seconds** (container samples every 15 s, so ±15 s windows): Feldera 797 → 386 / 330
     at the same ~8 average cores; DbspNet 881 → 491 / 483 at ~10–11 cores. Feldera did less work per
     row (the release, or Zen 5 helping it more). Our drop mixes the new pin with the new hardware.
-  - **Local, unchanged hardware (M4).** DbspNet today: drain + output 10.07 s (5 runs; drain 9.03 s,
-    output 1.13 s). Feldera's last local number is 13.9 s (§4b, 11-11, an older `latest`). So the
-    local 1.38× lead against the old Feldera became a 1.23× CI deficit against the new one on new
-    hardware. To split it, run Feldera v0.388.0 against v0.391.0 locally (`~/tpcdi-ab/feldera-ver.sh`).
+  - **The release is not it (M4, same hardware, 2026-11-28, `~/tpcdi-ab/feldera-ver.sh`, SF=3, 3 runs
+    each, input checked at 4,539,963 batch-1 rows):**
+
+    | | batch 1 | mean | CPU-s |
+    |---|---|--:|--:|
+    | Feldera v0.388.0 | 14.7, 12.6, 13.1 s | 13.45 s | 117 |
+    | Feldera v0.391.0 | 13.3, 12.6, 13.6 s | 13.19 s | 112 |
+    | Feldera, 11-11 (§4b) | 14.7, 13.7, 13.4 s | 13.9 s | 113–132 |
+    | DbspNet, drain + output (5 runs) | | 10.07 s | |
+
+    v0.391 is −2%, inside the noise. So CI's 1:29 → 0:43 is the v4 → v7 hardware, and on the M4 we
+    are 1.31× *ahead* of the same Feldera we trail by 1.23× on v7. The gap is specific to the CI
+    hardware (x64 Zen 5, Linux), not to the engines' code.
+  - Landmine: ivm-bench's datagen once silently produced a short SF=3 set (trade tables at 7–13%,
+    2.73M batch-1 rows, Feldera 7.5 s). Check the "Batch 1 loaded source insert rows=" line before
+    trusting a local harness number; the script now does.
 
 **What the GC copies (§7, 2026-11-28).**
 - 63% of batch 1's promoted bytes die later. 53 points of that are deltas in flight inside the heavy
