@@ -95,7 +95,18 @@ pin `76dbce8`).**
       times DbspNet batches by the engine's duration and measures CPU from resume to wait, as for
       Feldera (4 unit tests, all failing without the fix). c5b3f38 adds
       `ENV DOTNET_GCDynamicAdaptationMode=0` to the server image. Locally together they should give
-      ~11.9 s against Feldera's 13.45 s. CI's x64 runners are not yet measured.
+      ~11.9 s against Feldera's 13.45 s.
+    - **CI confirms it** (draft PR openivm/ivm-bench#120, dispatched run 46166959424, SF10,
+      `dbspnet,feldera`, runner000001 = v7, 15,980,434 batch-1 rows like every earlier run):
+
+      | SF10, v7 | DbspNet b1 | Feldera b1 | DbspNet CPU-s |
+      |---|--:|--:|--:|
+      | main runs 11-28 (as shipped) | 53.2 / 53.4 s (server timer 50.3) | 42.7 / 41.7 s | 615 / 609 |
+      | PR #120 | **43.4 s** (= server timer) | 42.3 s | 532 |
+
+      DATAS off takes the server's own batch 1 from 50.3 to 43.4 s (−14%, as on the M4). The timing
+      fix removes the other ~2.9 s. Batch 1 is 1.03× behind Feldera, not 1.25×; batches 2/3 are
+      0.3 s against 2.2 s.
   - Landmine: ivm-bench's datagen once silently produced a short SF=3 set (trade tables at 7–13%,
     2.73M batch-1 rows, Feldera 7.5 s). Check the "Batch 1 loaded source insert rows=" line before
     trusting a local harness number; the script now does.
