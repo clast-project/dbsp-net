@@ -9,13 +9,32 @@
 # (mounted, e.g. /data/raw/delta and /data/processed/dbspnet).
 
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+# ReadyToRun needs a runtime identifier. TARGETARCH is set by BuildKit (docker buildx, and
+# docker build by default); the classic builder leaves it empty, so fall back to the build
+# stage's own architecture, which is the target's when not cross-building.
+ARG TARGETARCH
 WORKDIR /src
 COPY . .
-RUN dotnet publish src/DbspNet.Server/DbspNet.Server.csproj -c Release -o /app
+# ReadyToRun precompiles the engine to native code, so a fresh process (a restart included)
+# starts from compiled code rather than tier-0 JIT: the first batch after a restore drains in
+# ~263 ms instead of ~460 ms at SF=3, W=12 (docs/design-durable-state.md, issue #8).
+RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+ && case "$arch" in \
+      arm64) rid=linux-arm64 ;; \
+      amd64) rid=linux-x64 ;; \
+      *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac \
+ && dotnet publish src/DbspNet.Server/DbspNet.Server.csproj -c Release -o /app \
+      -r "$rid" --self-contained false -p:PublishReadyToRun=true
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0
 WORKDIR /app
 COPY --from=build /app .
 ENV ASPNETCORE_URLS=http://+:8080
+# Count calls for tiering from the first one instead of after a 100 ms quiet period: a first
+# batch keeps reaching new operators, so by default hot code can stay below tier 1 for
+# seconds. Batch-1 drain -25 to -28% at SF=3, W=12; Nexmark throughput neutral
+# (docs/design-durable-state.md, issue #8). Override with -e DOTNET_TC_CallCountingDelayMs=100.
+ENV DOTNET_TC_CallCountingDelayMs=0
 EXPOSE 8080
 ENTRYPOINT ["dotnet", "DbspNet.Server.dll"]

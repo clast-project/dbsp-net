@@ -1451,7 +1451,19 @@ DATAS check, 3 rounds, all R2R + ccd0 (DATAS0 = `DOTNET_GCDynamicAdaptationMode=
   Connectors.EngineeredWood, Server).
 
 Recommendation: ship ccd0 alone (Dockerfile `ENV`); R2R optional. When moving to net11, add DATAS0 in the
-same change. Still waiting on Curt.
+same change.
+
+**Decision (Curt, 2026-11-27): ship both, R2R and ccd0, and watch for problems.** In
+`src/DbspNet.Server/Dockerfile`:
+- the publish is ReadyToRun, with the RID from BuildKit's `TARGETARCH` (or `dpkg
+  --print-architecture` under the classic builder);
+- `ENV DOTNET_TC_CallCountingDelayMs=0`.
+
+TieredPGO stays on. The 2× first-batch target is not met (~2.5× with both). The one runtime SIGSEGV
+seen in ~41 R2R + ccd0 + PGO0 runs is the known risk: if a server dies at startup in
+`GetThreadLocalStaticBase`, suspect this first. `-e DOTNET_TC_CallCountingDelayMs=100` restores the
+default tiering delay without a rebuild. ivm-bench's Dockerfile builds its own image and changes
+only with its next pin (#7).
 
 ### The flip criteria of issue #4, measured (2026-11-27)
 
