@@ -50,9 +50,20 @@ pin `76dbce8`).**
     | Feldera, 11-11 (§4b) | 14.7, 13.7, 13.4 s | 13.9 s | 113–132 |
     | DbspNet, drain + output (5 runs) | | 10.07 s | |
 
-    v0.391 is −2%, inside the noise. So CI's 1:29 → 0:43 is the v4 → v7 hardware, and on the M4 we
-    are 1.31× *ahead* of the same Feldera we trail by 1.23× on v7. The gap is specific to the CI
-    hardware (x64 Zen 5, Linux), not to the engines' code.
+    v0.391 is −2%, inside the noise. So CI's 1:29 → 0:43 is the v4 → v7 hardware.
+  - **But the gap reproduces on the M4 inside ivm-bench's containers** (`~/tpcdi-ab/h2h.sh`:
+    ivm-bench's `dbspnet.json`, both engines, same generated data, 3 runs each):
+
+    | | batch 1 | mean | CPU-s |
+    |---|---|--:|--:|
+    | Feldera 0.391.0 | 13.3, 13.7, 13.3 s | 13.45 s | 112 |
+    | DbspNet server, pin 76dbce8 | 15.6, 16.1, 16.0 s | 15.91 s (server's own `duration_s` 14.08) | 111 |
+
+    That is 1.18× behind, against CI's 1.23×. So the comparison to chase is ours against ours:
+    10.07 s native (IvmMultiBatch on macOS) against ~14.1 s for the server in a Linux container,
+    with equal CPU-seconds to Feldera but fewer cores busy (~7 against ~8.3). The split, Linux and
+    Docker or the server's code path, is `~/tpcdi-ab/ivm-linux.sh`: IvmMultiBatch in a Linux
+    container, with data bind-mounted and copied locally.
   - Landmine: ivm-bench's datagen once silently produced a short SF=3 set (trade tables at 7–13%,
     2.73M batch-1 rows, Feldera 7.5 s). Check the "Batch 1 loaded source insert rows=" line before
     trusting a local harness number; the script now does.
