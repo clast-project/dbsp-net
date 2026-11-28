@@ -26,7 +26,13 @@ pin `76dbce8`).**
 - Batch 1: DbspNet **0:53**, Feldera **0:43**. Feldera also moved: it was 1:31 on #98, the same CI
   preset. So batch 1 is ~1.23× behind again.
 - Batches 2 and 3: DbspNet 0:00 / 0:00, Feldera 0:02 / 0:01.
-- Not yet explained: why Feldera's batch 1 halved since #98.
+- Why Feldera halved: the hardware, not Feldera. ivm-bench #118 moved the runner pool from
+  `Standard_E32as_v4` (2 runners) to `Standard_E32as_v7` (3 runners), and no Feldera code or config
+  changed between the 11-23 main run (feldera 1:29, dbspnet 1:30 at pin 86d0ce1, `runner000000`) and
+  this one. This run and #119's dbspnet-only run (0:54) both ran on `runner000002`, which exists only
+  in the v7 pool. The next main run (46131505493, `runner000001`, v7) repeated it: feldera 0:42, dbspnet
+  0:53. So Feldera gained 2.1× from v7. Our 1.7× (1:30 → 0:53) mixes the new pin with the new
+  hardware, and there is no v4 run of the new pin to separate them.
 
 **What the GC copies (§7, 2026-11-28).**
 - 63% of batch 1's promoted bytes die later. 53 points of that are deltas in flight inside the heavy
