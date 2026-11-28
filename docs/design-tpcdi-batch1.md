@@ -26,13 +26,24 @@ pin `76dbce8`).**
 - Batch 1: DbspNet **0:53**, Feldera **0:43**. Feldera also moved: it was 1:31 on #98, the same CI
   preset. So batch 1 is ~1.23× behind again.
 - Batches 2 and 3: DbspNet 0:00 / 0:00, Feldera 0:02 / 0:01.
-- Why Feldera halved: the hardware, not Feldera. ivm-bench #118 moved the runner pool from
-  `Standard_E32as_v4` (2 runners) to `Standard_E32as_v7` (3 runners), and no Feldera code or config
-  changed between the 11-23 main run (feldera 1:29, dbspnet 1:30 at pin 86d0ce1, `runner000000`) and
-  this one. This run and #119's dbspnet-only run (0:54) both ran on `runner000002`, which exists only
-  in the v7 pool. The next main run (46131505493, `runner000001`, v7) repeated it: feldera 0:42, dbspnet
-  0:53. So Feldera gained 2.1× from v7. Our 1.7× (1:30 → 0:53) mixes the new pin with the new
-  hardware, and there is no v4 run of the new pin to separate them.
+- Why Feldera halved: two things changed at once, and neither was in ivm-bench's code.
+  - **Hardware.** ivm-bench #118 moved the runner pool from `Standard_E32as_v4` (2 runners, Zen 2/3:
+    EPYC 7452 or 7763v) to `Standard_E32as_v7` (3 runners, Zen 5 EPYC 9V45). Both have 16 physical
+    cores with SMT, so the core count did not change; the per-core speed did. The 11-23 main run (pin
+    86d0ce1) ran on `runner000000` (v4). This run and #119's dbspnet-only run (0:54) ran on
+    `runner000002`, which exists only in the v7 pool. The next main run (46131505493, `runner000001`,
+    v7) repeated it: feldera 0:42, dbspnet 0:53.
+  - **Feldera's release.** ivm-bench runs `pipeline-manager:latest`. On 11-23 that was v0.388.0; both
+    11-28 runs record v0.391.0. The range includes `c43087ca8` "[SQL] Optimize the RowNumber and Rank
+    operators" (unused-field and key analysis now see through them; TPC-DI ranks heavily) and
+    `484798976` (storage writes batched again past a file's first MiB).
+  - **Batch-1 CPU-seconds** (container samples every 15 s, so ±15 s windows): Feldera 797 → 386 / 330
+    at the same ~8 average cores; DbspNet 881 → 491 / 483 at ~10–11 cores. Feldera did less work per
+    row (the release, or Zen 5 helping it more). Our drop mixes the new pin with the new hardware.
+  - **Local, unchanged hardware (M4).** DbspNet today: drain + output 10.07 s (5 runs; drain 9.03 s,
+    output 1.13 s). Feldera's last local number is 13.9 s (§4b, 11-11, an older `latest`). So the
+    local 1.38× lead against the old Feldera became a 1.23× CI deficit against the new one on new
+    hardware. To split it, run Feldera v0.388.0 against v0.391.0 locally (`~/tpcdi-ab/feldera-ver.sh`).
 
 **What the GC copies (§7, 2026-11-28).**
 - 63% of batch 1's promoted bytes die later. 53 points of that are deltas in flight inside the heavy
