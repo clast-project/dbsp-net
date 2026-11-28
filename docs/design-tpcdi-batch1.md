@@ -125,7 +125,10 @@ pin `76dbce8`).**
       at FREEZE=65536 under forced too, and pass in the default env, so they are not this change. The tests
       came in on 11-27 (7f7c269, 02c4114), after the forced suites last ran, and their byte and object
       counts don't hold under forced's 8 KiB span blocks. A third forced failure in one run did not
-      reproduce. Not measured: the extended TPC-DS SF25 batch (hours long). Freezing earlier
+      reproduce.
+    - Nexmark-in-Linux gate for the new default (`nx-linux.sh`, DATAS off, 65,536 against 1, 3
+      interleaved rounds): geomean **1.009 at W=1**, 0.996 at W=14. W=14 doesn't use blocked traces,
+      so 0.996 is the noise level. No query is slower beyond −7% in all three rounds. Not measured: the extended TPC-DS SF25 batch (hours long). Freezing earlier
       should lower its managed state, not raise it.
   - Landmine: ivm-bench's datagen once silently produced a short SF=3 set (trade tables at 7–13%,
     2.73M batch-1 rows, Feldera 7.5 s). Check the "Batch 1 loaded source insert rows=" line before
