@@ -107,6 +107,10 @@ pin `76dbce8`).**
       DATAS off takes the server's own batch 1 from 50.3 to 43.4 s (−14%, as on the M4). The timing
       fix removes the other ~2.9 s. Batch 1 is 1.03× behind Feldera, not 1.25×; batches 2/3 are
       0.3 s against 2.2 s.
+    - **Nexmark gate** (`~/tpcdi-ab/nx-linux.sh`: Linux container on the M4, 3M events, the benchmark's
+      own GC config, 3 interleaved rounds): DATAS off / on geomean **1.061 at W=1** (17 queries,
+      lowest q18 0.98) and **1.017 at W=14** (16 queries). No query is slower beyond the ±7% noise in
+      all three rounds. Watch q0 at W=14: 0.96 / 0.96 / 0.84, median 0.95. PR #120 marked ready.
   - Landmine: ivm-bench's datagen once silently produced a short SF=3 set (trade tables at 7–13%,
     2.73M batch-1 rows, Feldera 7.5 s). Check the "Batch 1 loaded source insert rows=" line before
     trusting a local harness number; the script now does.
