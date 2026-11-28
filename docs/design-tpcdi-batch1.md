@@ -64,6 +64,27 @@ pin `76dbce8`).**
     with equal CPU-seconds to Feldera but fewer cores busy (~7 against ~8.3). The split, Linux and
     Docker or the server's code path, is `~/tpcdi-ab/ivm-linux.sh`: IvmMultiBatch in a Linux
     container, with data bind-mounted and copied locally.
+  - **Where the container gap goes (M4, 2026-11-28).** IvmMultiBatch in a Linux container, arms
+    interleaved, 3 rounds each, views identical to native in every run, allocation 43.4 GiB in all:
+
+    | | drain + output | GC pause | gen2 |
+    |---|--:|--:|--:|
+    | native macOS | 10.07 s | 3.50 s | ~7 |
+    | Linux, 14 CPUs, data on local disk or bind mount | 12.35 s | 4.4 s | 10–13 |
+    | Linux, ivm-bench's limits (12 CPUs, 26 GB) | 13.28–13.51 s | 4.9 s | 12–13 |
+    | **Linux, ivm-bench's limits, `DOTNET_GCDynamicAdaptationMode=0`** | **11.90 s** | 2.94 s | 5–7 |
+    | the server through ivm-bench's harness | 13.76 s (its timer) | | |
+
+    - Bind-mount I/O, the 26 GB limit, the spec, checkpointing and R2R (`DOTNET_ReadyToRun=0`:
+      13.59 vs 13.76 s) each cost ≤ 0.26 s.
+    - The 12-CPU limit (ivm-bench's resource_calc: main = cores − max(2, cores/6)) costs ~0.6 s.
+    - **DATAS is the lever.** On Linux it doubles gen2 (the .NET 11 signature from the 11-17 tests).
+      Turning it off saves 1.61 s under both CPU settings, in every round. On native macOS .NET 10 it
+      had no effect, which is why it never showed up before. Under the harness limits, 11.90 s is
+      1.13× ahead of Feldera's 13.45 s in the same harness.
+    - Not yet done: confirm it through the real harness (`~/tpcdi-ab/srv-ab.sh 2 "base datas0"`), then
+      on CI's x64 runners. The change would be `ENV DOTNET_GCDynamicAdaptationMode=0` in the server
+      Dockerfile, next to `DOTNET_TC_CallCountingDelayMs=0`.
   - Landmine: ivm-bench's datagen once silently produced a short SF=3 set (trade tables at 7–13%,
     2.73M batch-1 rows, Feldera 7.5 s). Check the "Batch 1 loaded source insert rows=" line before
     trusting a local harness number; the script now does.
