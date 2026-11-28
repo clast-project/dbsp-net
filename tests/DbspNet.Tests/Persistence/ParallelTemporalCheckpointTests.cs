@@ -6,7 +6,9 @@
 // deltas. The `nested` view is the case where that is load-bearing: the filter sits on an
 // aggregate's output, passes its partition through, and the aggregate above elides its exchange, so
 // a misplaced row meets the wrong worker's groups. Every run is compared with an uninterrupted
-// SERIAL run driven by the same clock.
+// SERIAL run driven by the same clock. The `chained` program puts each filter over another view's
+// scan, where partition info does not cross the boundary: the compiler re-shards the filter's input
+// by its whole row first, so those snapshots re-shard too (§6, issue #9).
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Operators.Stateful;
 using DbspNet.Persistence;
@@ -31,6 +33,25 @@ public class ParallelTemporalCheckpointTests
 
     private static readonly HashSet<string> Views = new(["recent", "per_ts", "nested"], StringComparer.Ordinal);
 
+    // Every NOW() filter here reads another view: through a projection (`recent`, over the non-output
+    // `shifted`), directly over an aggregate view (`late`, non-output, under an aggregate), and over
+    // another filter's output view (`older`).
+    private static readonly string[] ChainedSql =
+    [
+        "CREATE TABLE e (ts TIMESTAMP NOT NULL, v INT NOT NULL)",
+        "CREATE VIEW shifted AS SELECT ts, v + 1 AS w FROM e",
+        "CREATE VIEW recent AS SELECT ts, w FROM shifted WHERE ts > NOW() - INTERVAL '6' SECOND",
+        "CREATE VIEW sums AS SELECT ts, SUM(v) AS s, COUNT(*) AS c FROM e GROUP BY ts",
+        "CREATE VIEW late AS SELECT ts, s, c FROM sums WHERE ts > NOW() - INTERVAL '4' SECOND",
+        "CREATE VIEW per_c AS SELECT c, COUNT(*) AS n, SUM(s) AS t FROM late GROUP BY c",
+        "CREATE VIEW older AS SELECT ts, w FROM recent WHERE ts <= NOW() - INTERVAL '2' SECOND",
+    ];
+
+    private static readonly HashSet<string> ChainedViews = new(["recent", "sums", "per_c", "older"], StringComparer.Ordinal);
+
+    private static (string[] Sql, HashSet<string> Views) ProgramOf(string program) =>
+        program == "chained" ? (ChainedSql, ChainedViews) : (Sql, Views);
+
     private static CompileOptions Options(string family) =>
         new() { TraceFamily = family == "spine" ? TraceFamily.Spine : TraceFamily.Flat };
 
@@ -42,8 +63,17 @@ public class ParallelTemporalCheckpointTests
         return p!;
     }
 
-    private static CompiledProgram CompileSerial(string family = "flat") =>
-        SqlProgram.Compile(Sql, Views, ArrowSqlSnapshotCodecs.Instance, Options(family));
+    private static ParallelCompiledProgram Compile(string program, int workers, string family = "flat")
+    {
+        var (sql, views) = ProgramOf(program);
+        return Compile(workers, family, sql, views);
+    }
+
+    private static CompiledProgram CompileSerial(string family = "flat", string program = "base")
+    {
+        var (sql, views) = ProgramOf(program);
+        return SqlProgram.Compile(sql, views, ArrowSqlSnapshotCodecs.Instance, Options(family));
+    }
 
     // Tick k's rows, the same in every run: timestamps around the clock (some already outside the
     // window), several per timestamp so a SUM changes, spread over the shards by their values.
@@ -110,36 +140,43 @@ public class ParallelTemporalCheckpointTests
         }
     }
 
-    private static string Digest(Func<string, IEnumerable<string>> rows) =>
-        string.Join("\n", Views.OrderBy(v => v, StringComparer.Ordinal)
+    private static string Digest(IEnumerable<string> views, Func<string, IEnumerable<string>> rows) =>
+        string.Join("\n", views.OrderBy(v => v, StringComparer.Ordinal)
             .Select(v => v + ": " + string.Join("; ", rows(v).OrderBy(s => s, StringComparer.Ordinal))));
 
     private static string Row(DbspNet.Core.Collections.StructuralRow r, int n) =>
         string.Join("|", Enumerable.Range(0, n).Select(i => FormattableString.Invariant($"{r[i]}")));
 
     private static string Digest(ParallelCompiledProgram p) =>
-        Digest(v => p.Outputs[v].CurrentView.Select(e => Row(e.Key, p.Outputs[v].Schema.Count) + "#" + e.Value.Value));
+        Digest(p.Outputs.Keys, v => p.Outputs[v].CurrentView.Select(e => Row(e.Key, p.Outputs[v].Schema.Count) + "#" + e.Value.Value));
 
     private static string Digest(CompiledProgram p) =>
-        Digest(v => p.Outputs[v].CurrentView.Select(e => Row(e.Key, p.Outputs[v].Schema.Count) + "#" + e.Value.Value));
+        Digest(p.Outputs.Keys, v => p.Outputs[v].CurrentView.Select(e => Row(e.Key, p.Outputs[v].Schema.Count) + "#" + e.Value.Value));
 
-    public static TheoryData<string, int> SameW() => new()
+    public static TheoryData<string, string, int> SameW()
     {
-        { "flat", 2 },
-        { "flat", 3 },
-        { "flat", 4 },
-        { "spine", 2 },
-        { "spine", 3 },
-        { "spine", 4 },
-    };
+        var data = new TheoryData<string, string, int>();
+        foreach (var program in new[] { "base", "chained" })
+        {
+            foreach (var family in new[] { "flat", "spine" })
+            {
+                foreach (var workers in new[] { 2, 3, 4 })
+                {
+                    data.Add(program, family, workers);
+                }
+            }
+        }
+
+        return data;
+    }
 
     [Theory]
     [MemberData(nameof(SameW))]
-    public async Task RestoreAtTheSameW_ThenContinue_MatchesAnUninterruptedSerialRun(string family, int workers)
+    public async Task RestoreAtTheSameW_ThenContinue_MatchesAnUninterruptedSerialRun(string program, string family, int workers)
     {
         var fs = new DbspNet.Persistence.IO.InMemoryTableFileSystem();
-        var reference = CompileSerial(family);
-        using (var producer = Compile(workers, family))
+        var reference = CompileSerial(family, program);
+        using (var producer = Compile(program, workers, family))
         {
             for (var tick = 0; tick < 6; tick++)
             {
@@ -151,7 +188,7 @@ public class ParallelTemporalCheckpointTests
             await ParallelSnapshot.WriteAsync(producer.Circuit, fs);
         }
 
-        using var restored = Compile(workers, family);
+        using var restored = Compile(program, workers, family);
         await ParallelSnapshot.ReadAsync(restored.Circuit, fs);
         Assert.Equal(10 * Sec, restored.LogicalTime);
         Assert.All(restored.Circuit.Replicas, r => Assert.Equal(10 * Sec, r.LogicalTime));
@@ -166,15 +203,19 @@ public class ParallelTemporalCheckpointTests
     }
 
     [Theory]
-    [InlineData(2, 3)]
-    [InlineData(3, 2)]
-    [InlineData(4, 2)]
-    [InlineData(2, 4)]
-    public async Task Reshard_ThenContinue_MatchesAnUninterruptedSerialRun(int oldW, int newW)
+    [InlineData("base", 2, 3)]
+    [InlineData("base", 3, 2)]
+    [InlineData("base", 4, 2)]
+    [InlineData("base", 2, 4)]
+    [InlineData("chained", 2, 3)]
+    [InlineData("chained", 3, 2)]
+    [InlineData("chained", 4, 2)]
+    [InlineData("chained", 2, 4)]
+    public async Task Reshard_ThenContinue_MatchesAnUninterruptedSerialRun(string program, int oldW, int newW)
     {
         var fs = new DbspNet.Persistence.IO.InMemoryTableFileSystem();
-        var reference = CompileSerial();
-        using (var producer = Compile(oldW))
+        var reference = CompileSerial(program: program);
+        using (var producer = Compile(program, oldW))
         {
             for (var tick = 0; tick < 6; tick++)
             {
@@ -185,7 +226,7 @@ public class ParallelTemporalCheckpointTests
             await ParallelSnapshot.WriteAsync(producer.Circuit, fs);
         }
 
-        using var restored = Compile(newW);
+        using var restored = Compile(program, newW);
         Assert.Equal(oldW, await ParallelReshard.RewriteAsync(fs, restored));
         await ParallelSnapshot.ReadAsync(restored.Circuit, fs);
         Assert.All(restored.Circuit.Replicas, r => Assert.Equal(10 * Sec, r.LogicalTime));
@@ -233,22 +274,49 @@ public class ParallelTemporalCheckpointTests
         Assert.Equal(1, exchanges); // the inner aggregate's; the outer one reuses it
     }
 
-    /// <summary>After a projection the input's placement is not a reproducible hash: the filter
-    /// records why, and a re-shard refuses rather than guessing; same-W restore still works.</summary>
+    /// <summary>
+    /// A filter over another view's scan arrives unpartitioned (partition info does not cross the view
+    /// boundary), so the compiler puts a whole-row exchange in front of it and states that placement:
+    /// every stateful operator re-shards, and each filter's state is placed by a hash (§6, issue #9).
+    /// </summary>
     [Fact]
-    public async Task FilterAfterAProjection_IsNotReshardable_ButRestoresAtTheSameW()
+    public void FiltersOverViews_ExchangeByWholeRow_AndStateThatPlacement()
+    {
+        using var p = Compile("chained", 3);
+        var replica = p.Circuit.Replicas[0];
+        var stateful = Enumerable.Range(0, replica.Operators.Count).Where(i => replica.Operators[i] is ISnapshotable).ToList();
+        foreach (var i in stateful)
+        {
+            Assert.True(p.ReshardSpecs.TryGetValue(i, out var spec), $"operator {i} ({replica.Operators[i].GetType().Name}) has no spec");
+            Assert.Null(spec!.Unsupported);
+        }
+
+        var filters = stateful.Where(i => replica.Operators[i] is TemporalFilterOp<DbspNet.Core.Collections.StructuralRow>).ToList();
+        Assert.Equal(3, filters.Count);
+        Assert.All(filters, i => Assert.IsType<ReshardPlacement.Hash>(Assert.Single(p.ReshardSpecs[i].Files).Placement));
+
+        // One plain exchange per filter, besides the two aggregates' keyed ones.
+        var exchanges = replica.Operators.Select(o => o.GetType().Name).Where(n => n.Contains("Exchange", StringComparison.Ordinal)).ToList();
+        Assert.Equal(5, exchanges.Count);
+    }
+
+    /// <summary>Inside one view the rule is unchanged: after a projection the input's placement is not
+    /// a reproducible hash, no exchange is added, the filter records why, and a re-shard refuses rather
+    /// than guessing; same-W restore still works.</summary>
+    [Fact]
+    public async Task FilterAfterAProjectionInOneView_IsNotReshardable_ButRestoresAtTheSameW()
     {
         string[] sql =
         [
             "CREATE TABLE e (ts TIMESTAMP NOT NULL, v INT NOT NULL)",
-            "CREATE VIEW shifted AS SELECT ts, v + 1 AS w FROM e",
-            "CREATE VIEW recent AS SELECT ts, w FROM shifted WHERE ts > NOW() - INTERVAL '6' SECOND",
+            "CREATE VIEW recent AS SELECT ts, w FROM (SELECT ts, v + 1 AS w FROM e) x WHERE ts > NOW() - INTERVAL '6' SECOND",
         ];
         var views = new HashSet<string>(["recent"], StringComparer.Ordinal);
         var fs = new DbspNet.Persistence.IO.InMemoryTableFileSystem();
         using (var producer = Compile(2, sql: sql, views: views))
         {
             Assert.Contains(producer.ReshardSpecs.Values, s => s.Unsupported?.Contains("temporal filter", StringComparison.Ordinal) == true);
+            Assert.DoesNotContain(producer.Circuit.Replicas[0].Operators, o => o.GetType().Name.Contains("Exchange", StringComparison.Ordinal));
             producer.AdvanceClock(10 * Sec);
             producer.Table("e").Insert(new Timestamp(8 * Sec), 1);
             producer.Step();

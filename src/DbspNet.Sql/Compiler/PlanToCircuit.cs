@@ -747,6 +747,7 @@ public static partial class PlanToCircuit
 
         var emptyShareable = (IReadOnlySet<ArrangementKey>)
             System.Collections.Immutable.ImmutableHashSet<ArrangementKey>.Empty;
+        var programViews = new HashSet<string>(prepared.Select(p => p.View.ViewName), StringComparer.Ordinal);
 
         var inputSchemas = new Dictionary<string, Schema>(StringComparer.Ordinal);
         var outputSchemas = new Dictionary<string, Schema>(StringComparer.Ordinal);
@@ -802,6 +803,7 @@ public static partial class PlanToCircuit
                     {
                         Reshard = reshard,
                         SharedPlans = SharedPlanNodes(optimized),
+                        ProgramViews = programViews,
                     };
                     // The scan streams (this program's tables) are whole-row-hashed
                     // inputs → shard-disjoint. A view-scan resolves to that view's
@@ -1429,6 +1431,14 @@ public static partial class PlanToCircuit
         /// Shared by every view's context, so an inlined view inside an inlined view resolves.
         /// </summary>
         public IReadOnlyDictionary<string, LogicalPlan>? InlineViews { get; init; }
+
+        /// <summary>
+        /// Set by the parallel program compile only: the names of the program's views, whose scans
+        /// arrive at a consuming view unpartitioned (partition info does not cross a view boundary).
+        /// A temporal filter over one puts a whole-row exchange in front of itself so its state has a
+        /// reproducible re-shard placement (docs/design-program-temporal.md §6). Null elsewhere.
+        /// </summary>
+        public IReadOnlySet<string>? ProgramViews { get; init; }
 
         /// <summary>CTEs referenced exactly once in this compile (and not recursive), which
         /// compile inline at that reference (<see cref="InlineSingleUseMode"/>).</summary>
@@ -2763,7 +2773,21 @@ public static partial class PlanToCircuit
         TemporalFilterPlan plan,
         CompileContext ctx)
     {
-        var input = CompilePlan(builder, plan.Input, ctx);
+        // Parallel program, filter over another view's scan (through filters and projections): the
+        // view-scan arrives unpartitioned, so the filter's integrated rows would have no reproducible
+        // re-shard placement. Re-shard the input by its whole row first, the way a table's input is
+        // split, so they do (docs/design-program-temporal.md §6). Its chain runs in the sender.
+        Stream<ZSet<StructuralRow, Z64>> input;
+        if (ctx.Workers > 1 && ctx.ProgramViews is { } views && ScansAViewLinearly(plan.Input, views))
+        {
+            input = CompileExchangedInput(builder, plan.Input, ctx, WholeRowPartition(plan.Input.Schema));
+            ctx.SetPartition(input, new PartitionInfo(ShardDisjoint: true, PartitionKey: null));
+            ctx.WholeRowStreams[input] = plan.Input.Schema;
+        }
+        else
+        {
+            input = CompilePlan(builder, plan.Input, ctx);
+        }
 
         // Time-key extraction and the clock both live in the unit fixed by
         // plan.Clock; the operator is unit-agnostic (it only compares longs), so
@@ -2831,6 +2855,28 @@ public static partial class PlanToCircuit
         }
 
         return output;
+    }
+
+    /// <summary>Whether <paramref name="plan"/> is a scan of one of <paramref name="views"/> under only
+    /// filters and projections: a temporal filter's input whose placement the view boundary hid.</summary>
+    private static bool ScansAViewLinearly(LogicalPlan plan, IReadOnlySet<string> views)
+    {
+        while (true)
+        {
+            switch (plan)
+            {
+                case FilterPlan f:
+                    plan = f.Input;
+                    break;
+                case ProjectPlan pr:
+                    plan = pr.Input;
+                    break;
+                case ScanPlan s:
+                    return views.Contains(s.TableName);
+                default:
+                    return false;
+            }
+        }
     }
 
     /// <summary>

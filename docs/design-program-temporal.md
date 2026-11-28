@@ -274,7 +274,8 @@ over a *view* scan records `Unsupported`:
 - a reshard refuses.
 
 The elided-exchange case only arises inside one view (the nested shape). Carrying partitions across
-views would change existing parallel circuits, ivm-bench's included, so it is left open.
+views would change existing parallel circuits, ivm-bench's included, so it is left open. **Since
+2026-11-27 (§6, issue #9)** a filter over a view scan gets a whole-row exchange instead, and re-shards.
 
 **No regression without `NOW()`.**
 - A program without a temporal filter builds the same circuit as before: no frontier is
@@ -284,10 +285,67 @@ views would change existing parallel circuits, ivm-bench's included, so it is le
 - No benchmark was re-run, because nothing on those paths changed.
 
 **Left open.**
-- Cross-view partition passthrough on the parallel program (above).
-- Alternatively, a whole-row exchange in front of a filter whose input is not reproducibly placed,
-  which would make every shape reshardable (§2 Q3).
+- Cross-view partition passthrough on the parallel program (above). No longer needed for
+  re-sharding (§6); it would still let a consumer skip an exchange.
+- ~~A whole-row exchange in front of a filter whose input is not reproducibly placed~~: built for the
+  view-scan case, 2026-11-27 (§6). Within one view, a filter after a projection, a union or a
+  broadcast join still records `Unsupported`.
 - ~~The crash matrix does not carry a `NOW()` view~~ and ~~the `_accum` leak (§4)~~: both done
   2026-11-15. `ParallelCrashSafeCheckpointTests` has a `NOW()` window whose phase C retracts rows
   valid at either commit point. A mutant whose `LoadAsync` drops the restored rows fails all four
   crash cases.
+
+## 6. A filter over another view: a whole-row exchange (issue #9, 2026-11-27)
+
+**The problem.** On the parallel program path each view compiles with a fresh `CompileContext`, so a
+view-scan arrives unpartitioned (§5, the correction to §2 Q3). A `NOW()` filter over another view's
+output therefore recorded `Unsupported`, and a snapshot of such a program refused to re-shard.
+
+**The fix** is option 2 of the issue, not option 1 (carrying partitions across views).
+- **The trigger.** All three must hold:
+  - the compile is the parallel program's;
+  - W > 1;
+  - the filter's input is a scan of one of the program's views, under only filters and projections
+    (`ScansAViewLinearly`; `CompileContext.ProgramViews` is set by `TryCompileProgramParallel` only).
+- **The exchange.** The input is re-sharded by `OfWholeRow(row, input schema)`, the way
+  `ShardedInput` splits a table. It goes through `CompileExchangedInput`, so the view-scan's
+  filter/projection chain runs in the exchange's sender.
+- **The placement.** The exchanged stream goes into `WholeRowStreams` with partition
+  `ShardDisjoint: true, PartitionKey: null`, the same as a table's input. The existing §2 Q3 table
+  then states `WholeRow(input schema)` for the filter's `trace.arrows`.
+- **The cost** is one exchange per such filter, and only in programs that have the shape.
+
+**Why not option 1.** Carrying partitions across views changes existing parallel circuits, ivm-bench's
+included, and needs the digest-checked W=12 A/B and a snapshot-fingerprint check. Option 2 leaves
+every other program's circuit alone.
+
+**Not covered.** Within one view, a filter after a projection, a union, or a broadcast join keeps the
+§2 Q3 rule: no exchange, and `Unsupported`.
+
+**Results.**
+- **Correctness.** `ParallelTemporalCheckpointTests` has a second program, `chained`. Each of its
+  three filters reads another view:
+  - through a projection, over a non-output view;
+  - directly over an aggregate view, under an aggregate;
+  - over another filter's output view.
+
+  It runs the same-W restore matrix (flat and spine, W = 2, 3, 4) and re-shards 2→3, 3→2, 4→2,
+  2→4. Each run continues for 8 ticks with deletes and matches an uninterrupted serial run.
+  `FiltersOverViews_ExchangeByWholeRow_AndStateThatPlacement` checks that there is no `Unsupported`
+  spec, that all three filters are placed by a hash, and that there is one exchange per filter.
+  The old view-over-view refusal test now covers the within-one-view projection, which still
+  refuses.
+- **Mutation checks** (each reverted):
+
+  | mutant | fails |
+  |---|---|
+  | the exchange hashes one column, while the placement says whole row | all 4 `chained` re-shards |
+  | no exchange (the old behaviour) | all 4 `chained` re-shards; the placement test |
+
+- **No change elsewhere.** The parallel layout (operator types, and every re-shard spec with its
+  files, placements and refusal text) was dumped at `HEAD` and with the change, and the two were
+  identical for:
+  - the TPC-DI program (`spec-main2.json`) at W = 12, 402 operators;
+  - the `base` temporal program at W = 2 and 4;
+  - a program with within-one-view projection and union filters, and a plain view over a `NOW()`
+    view, at W = 2 and 4.
