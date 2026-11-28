@@ -50,7 +50,8 @@ Three hypotheses; they point to different levers:
 - **H3: in-flight deltas.** A bulk-load tick builds Z-sets with a million rows that are alive when a
   GC hits mid-tick, so they are promoted, and then they die.
   - Lever: smaller or reused delta buffers, or chunking a tick's delta.
-  - The bounded-memory arc's chunked deltas may already be most of the way there.
+  - Check what the bounded-memory arc's mid-batch spilling already does to a tick's delta before
+    designing anything here (`docs/design-bounded-memory.md`).
 
 These can all be partly true. The deliverable is the split between them.
 
