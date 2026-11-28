@@ -58,7 +58,17 @@ internal sealed class TraceBlock : ITraceBlock
         {
             _stamp.Born();
         }
+
+        if (DbspNet.Core.Circuit.GcSurvival.Enabled)
+        {
+            // Array header 24 bytes on 64-bit; the block object itself ~64 with its fields.
+            DbspNet.Core.Circuit.GcSurvival.Track(bytes, bytes.Length + 24, BytesCategory);
+            DbspNet.Core.Circuit.GcSurvival.Track(this, 64 + 24 + (_offsets.Length * 4) + (valueHashes is null ? 0 : 24 + (valueHashes.Length * 4)), MetaCategory);
+        }
     }
+
+    private static readonly int BytesCategory = DbspNet.Core.Circuit.GcSurvival.Enabled ? DbspNet.Core.Circuit.GcSurvival.Category("block.bytes") : 0;
+    private static readonly int MetaCategory = DbspNet.Core.Circuit.GcSurvival.Enabled ? DbspNet.Core.Circuit.GcSurvival.Category("block.meta") : 0;
 
     // Raw layout, for BlockWriter.Concat: offsets into Bytes (−1: absent).
     internal byte[] Bytes => _bytes;

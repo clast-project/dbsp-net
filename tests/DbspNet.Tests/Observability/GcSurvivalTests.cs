@@ -1,0 +1,94 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+// GcSurvival (docs/design-tpcdi-batch1.md §7): tracked objects' promotions out of gen0 and gen1, and
+// deaths by the oldest generation reached, read back after induced GCs. The call sites (TraceBlock) are
+// gated on DBSPNET_GC_SURVIVAL; Track and Poll themselves work whatever the gate, which is what this
+// tests. Other tests may collect in parallel: every assertion holds however many extra GCs run.
+using System.Runtime.CompilerServices;
+using DbspNet.Core.Circuit;
+
+namespace DbspNet.Tests.Observability;
+
+public class GcSurvivalTests
+{
+    private sealed class Holder
+    {
+        public List<byte[]>? Arrays;
+    }
+
+    [Fact]
+    public void Promotions_AndDeaths_AreChargedToTheirCategory()
+    {
+        GcSurvival.Reset();
+        var kept = GcSurvival.Category("test.kept");
+        var dropped = GcSurvival.Category("test.dropped");
+        var holder = new Holder { Arrays = TrackArrays(kept, 100) };
+        TrackGarbage(dropped, 50);
+        const long keptBytes = 100 * 1000, droppedBytes = 50 * 1000;
+
+        // A gen0 GC: what is kept leaves gen0, what is not dies there.
+        GC.Collect(0, GCCollectionMode.Forced, blocking: true);
+        GcSurvival.Poll();
+        var (k, d) = (Of("test.kept"), Of("test.dropped"));
+        Assert.Equal(keptBytes, k.Allocated);
+        Assert.Equal(keptBytes, k.Promoted0);
+        Assert.Equal(0, k.Died0 + k.Died1 + k.Died2);
+        Assert.Equal(droppedBytes, d.Died0);
+        Assert.Equal(0, d.Promoted0);
+        Assert.Equal(0, d.Live0 + d.Live1 + d.Live2);
+
+        // A full GC: the kept arrays reach gen2.
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+        GcSurvival.Poll();
+        k = Of("test.kept");
+        Assert.Equal(keptBytes, k.Promoted1);
+        Assert.Equal(keptBytes, k.Live2);
+        Assert.Equal(0, k.Live0 + k.Live1);
+
+        // Dropped now, they die in gen2: charged to Died2, and no longer live.
+        holder.Arrays = null;
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+        GcSurvival.Poll();
+        k = Of("test.kept");
+        Assert.Equal(keptBytes, k.Died2);
+        Assert.Equal(0, k.Live0 + k.Live1 + k.Live2);
+        Assert.Equal(keptBytes, k.Promoted0); // counted once, however many GCs it lived through
+        GC.KeepAlive(holder);
+    }
+
+    [Fact]
+    public void TheSentinel_PollsAfterEveryGc()
+    {
+        GcSurvival.Track(new byte[10], 34, GcSurvival.Category("test.sentinel")); // arms the sentinel
+        var seen = GcSurvival.GcsSeen;
+        GC.Collect(0, GCCollectionMode.Forced, blocking: true);
+        GC.WaitForPendingFinalizers();
+        Assert.True(GcSurvival.GcsSeen > seen);
+        Assert.NotEmpty(GcSurvival.History());
+    }
+
+    private static GcSurvival.Totals Of(string name) => GcSurvival.Snapshot().Single(c => c.Name == name).Totals;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static List<byte[]> TrackArrays(int category, int n)
+    {
+        var list = new List<byte[]>();
+        for (var i = 0; i < n; i++)
+        {
+            var a = new byte[1000 - 24];
+            GcSurvival.Track(a, 1000, category);
+            list.Add(a);
+        }
+
+        return list;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void TrackGarbage(int category, int n)
+    {
+        for (var i = 0; i < n; i++)
+        {
+            GcSurvival.Track(new byte[1000 - 24], 1000, category);
+        }
+    }
+}

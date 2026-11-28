@@ -20,6 +20,13 @@ Batch 1 was 1:59 vs 1:34 on #96 and 1:52 vs 1:33 on #95 (§0).
 that run. Locally the tiered-compilation setting alone cuts the SF=3 drain by 28%. After it, GC pause
 is ~40% of the drain, and GC settings do not move it.
 
+**What the GC copies (§7, 2026-11-28).**
+- 63% of batch 1's promoted bytes die later. 53 points of that are deltas in flight inside the heavy
+  ticks, and 10 points are managed trace levels waiting to freeze.
+- Blocks are 31% of promoted bytes but nearly free to copy. Pause tracks objects, not bytes.
+- Freezing every insert is −0.73 s of drain. Nothing buildable clears the 1 s bar, so this arc built
+  nothing.
+
 ## 0. Why, and the target
 
 ivm-bench's GCI run (SF10 TPC-DI, twelve workers each) has DbspNet's batch 1 at 1:59 against
@@ -474,3 +481,177 @@ workers are balanced.
 - **So per-operator tuning has no single target.** Batch 1's cost is GC, about as large as all
   operator work combined, plus work spread thinly over ~400 operators. That points back to the
   structural levers in §6c, less managed state and less allocation, rather than to any one operator.
+
+## 7. What the GC promotes in batch 1, and which lever removes it (2026-11-28)
+
+**Setup.** As §6: `bin-76dbce8`'s circuit (`main` + this section's instrument), SF=3, W=12, the server's
+settings with `DOTNET_TC_CallCountingDelayMs=0`, no snapshot dir unless stated. Scripts:
+`~/tpcdi-ab/gs.sh` (modes `ev`, `surv`, `live`, `wall`), `gsjoin.py` (each GC joined to its block
+bytes) and `gsfit.py` (pause against bytes). Raw data: `~/tpcdi-ab/runs/gs/`. Every run produced the
+same 43,272,656 view rows.
+
+**The instrument.** `GcSurvival` (Core; `DBSPNET_GC_SURVIVAL=1`, off and folded away by default):
+- A site tracks the objects it allocates under a category through weak handles.
+- A finalizer sentinel re-reads each one's generation after every GC. A rise out of gen0 is bytes that GC
+  promoted out of gen0, and a rise to gen2 is bytes promoted out of gen1.
+- A dead object is charged to the oldest generation it reached.
+- `TraceBlock` tracks its message bytes (`block.bytes`) and its own object (`block.meta`). So every GC's
+  promoted bytes split exactly into block bytes and the rest.
+- `IVM_GC_EVENTS=1` now tags each GC with its number and the tick it fell in, without forcing any GC
+  (`GC #n [drain t=15]`, `TICKGC`, `GCSURV` lines).
+- Tests: `GcSurvivalTests`. A mutant that charges gen2 deaths to gen1 fails them.
+
+A correction to the kickoff: 81d352f's 80,000-byte cap is for **file** span blocks (spill runs). In-memory
+blocks are cut at 60,000 bytes (`BlockedIndexedTrace.BlockBytes`), below the LOH threshold, because LOH
+blocks made a 12-worker freeze six times slower (flat-trace §3.1). Either way they are young-heap
+objects.
+
+### 7a. The split
+
+**Batch 1's two heavy ticks** are tick 15 (`batch1_trade_history`: 21.3 GiB allocated, a 4.2 s
+step, 8 GCs, 2.0 s pause) and tick 16 (`staging_daily_market`: 11.5 GiB, 1.9 s, 4 GCs, 0.9 s). Ticks
+14–16 hold 92% of the drain's GC pause.
+
+**Final state** (`IVM_TICK_LIVE`, after the drain) is 5.62 GiB, and 4.77 GiB of it is blocks. Non-block
+state is only **0.85 GiB**: window write-back caches (~0.61 GiB, already built by tick 10), aggregate
+caches and maps.
+
+**Block bytes never die in batch 1.** Of the 4.6 GiB allocated, none is freed: there are no merges on a
+bulk load (spine-compaction note), and every block byte is promoted exactly twice.
+
+**The split of promoted bytes** (P0 + P1, the drain). Batch totals are means over 5 runs; the per-tick
+columns are from one run, with the unfrozen-level share scaled to the 5-run total:
+
+| | tick 15 | tick 16 | batch 1 |
+|---|--:|--:|--:|
+| promoted, out of gen0 + out of gen1 | 15.2 GB | 9.1 GB | **27.7 GB** |
+| block bytes (final state) | 4.1 | 3.3 | **8.6 (31%)** |
+| non-block final state (windows, caches, maps) | ≲ 0.3 | ≲ 0.3 | **≤ 1.8 (6%)** |
+| unfrozen managed trace levels (die at freeze) | ≈ 1.6 | ≈ 0.7 | **2.7 (10%)** |
+| in-flight deltas (the rest) | ≈ 9.2 | ≈ 4.9 | **≈ 14.6 (53%)** |
+
+The rows are measured as follows:
+- **Block bytes:** exact, from the tracker.
+- **Non-block final state:** an upper bound, its final bytes promoted twice.
+- **Unfrozen levels:** the counterfactual in 7c, freezing every insert (25.0 against 27.7 GB, means over
+  5 runs each).
+- **In-flight deltas:** the remainder.
+
+**The unfrozen levels.** A blocked trace keeps a tick's delta as a managed level until 65,536 entries
+wait, or until an idle tick freezes it. A managed level *is* the delta object ("integrating copies
+nothing"). So a delta smaller than the threshold stays reachable from the trace after stream release
+has dropped it, and lives on into the next tick.
+- At the end of tick 15, 3.4M such entries (~2.1 GiB) are live.
+- They are promoted to gen2 there, and die in tick 16 or 17, when each trace's next idle step freezes
+  them.
+
+**In-flight deltas** are the bulk. Operators step one at a time, each over the whole tick's delta, and a
+delta lives from its producer to its last reader (§3b of bounded-memory). A 4.2 s tick with a GC every
+~0.5 s catches 1–1.7 GB of them alive at each GC. Most are reached through old objects: `cards` roots are
+0.55–1.58 GB per gen0, stacks 0.02–0.5 GB.
+
+### 7b. Pause tracks objects, not bytes
+
+Fitting each GC's pause against its promoted block bytes and promoted non-block bytes, pooled over 3
+runs:
+
+| GCs | fit | residual |
+|---|---|--:|
+| gen0 (n=27) | **52 ms + 2 ms/GB block + 118 ms/GB non-block** | 23 ms |
+| gen1 (13), gen2 (17) | the two terms are collinear; not separable | 49 / 74 ms |
+
+- **A block-heavy GC is the cheap one.** GC #16 (tick 15) promoted 1.59 GB, 0.99 GB of it blocks: 102 ms.
+  GC #15 promoted 1.67 GB, 0.12 GB of it blocks: 206 ms. Block bytes are few large reference-free
+  arrays, and copying them is close to a memcpy.
+- **Ticks agree.** Per GB of non-block survivors, tick 15 (join- and block-heavy) pays 181 ms and tick 16
+  (window-heavy) 158 ms. Window objects cost no more per byte than any other managed survivor.
+- **The counterfactual agrees (7c, POH).** With block bytes promoted not at all (28.6 → 19.0 GB), young
+  pause falls only ~0.19 s.
+
+### 7c. The levers, measured
+
+Two arms were timed in 5 rotated rounds against the baseline (wall mode, `IVM_GC_EVENTS=1` in every arm
+as in §6c); the rest are single or 3-run byte runs. Medians:
+
+| arm | b1 drain | GC pause | output | b2 / b3 drain |
+|---|--:|--:|--:|--:|
+| baseline | 9.04 s | 3.46 s | 1.10 s | 113 / 110 ms |
+| `DBSPNET_TRACE_BLOCKS_FREEZE=1` (freeze every insert) | **8.31 s** (−8%) | **2.94 s** | 1.22 s | 100 / 96 ms |
+| `DBSPNET_TRACE_BLOCKS_FREEZE=4096` | 8.48 s | 3.10 s | 1.22 s | 108 / 102 ms |
+
+The output differences are GC landing in it, not work. Output is bimodal on whether a gen2 falls in the
+output phase (0 vs 150–250 ms of GC), and ex-GC it is ~1.05 s in every arm.
+
+**Freezing every insert.**
+- What it removes: the unfrozen levels. Promoted bytes fall 27.7 → 25.0 GB, and allocation is
+  unchanged (43.5 GiB).
+- Pause −0.52 s, drain −0.73 s. The ranges barely overlap: baseline 8.42–9.33 s, freeze 8.19–8.52 s.
+- It is the `High`-pressure behaviour (`HighFreezeEntries` = 0), already exercised by the bounded-memory
+  suites.
+- Its costs, one or two runs each:
+  - Peak RSS is level: baseline 14.2 and 14.7 GiB, freeze 13.0 and 15.4 GiB.
+  - The batch-1 checkpoint is 1.61 → 1.38 s, since there are no managed levels left to freeze.
+  - Restore is level (156 vs 168 ms; view rows match).
+  - Snapshots are the same size in every batch (1,435.5 / 1,438.1 / 1,438.6 MiB).
+  - Batches 2 and 3 are level or faster.
+- Not measured: Nexmark and other small-tick workloads, which the 65,536 threshold exists to batch.
+
+**Bounded ticks** (a local probe: step whenever a record batch leaves ≥ 1 row pending, so a big version
+becomes 7–10 ticks, at parquet-file granularity). Rejected: drain 18.2 s (+101%), allocation 87.6 GiB
+(2×), GC pause up.
+- `staging_daily_market` alone goes 11.5 → 46.5 GiB and 1.9 → 8.6 s. Its windows recompute affected
+  ranges every sub-tick, and traces now hold several runs, so merges kill 3.8 GB of blocks.
+- `batch1_trade_history`: −0.24 s of GC for +0.6 s of step.
+- A bulk tick is the engine's efficient case.
+
+**Block-backed deltas** (bounded-memory §5.15, `DBSPNET_STEP_SPILL_ROWS`): already measured there.
+At 64K rows the drain doubles and GC pause rises 3.4 → 8.4 s, because every consumer decodes the blocks
+back into fresh rows. Rejected for this purpose.
+
+**Blocks on the pinned object heap** (a local probe, `GC.AllocateArray(pinned: true)` for every block
+message; 3 runs). Rejected: GC pause 4.25–4.76 s against 3.58–4.02 s.
+- Block promotion goes to zero (28.6 → 19.0 GB promoted).
+- But young pause falls only ~0.19 s (gen0 + gen1 medians 2,062 vs 2,250 ms).
+- And POH allocations count against the UOH budget, so gen2s rise to 7 (vs 5–6), each costlier.
+- A native or pooled block store that escapes the budget is bounded by the young saving, ~0.2 s. It
+  would also touch every block reader: restore, checkpoint `AppendRawAsync`, `LazyTraceBlock` loads.
+
+**LOH-triggered gen2s.** 3–4 of the drain's gen2s are `alloc_loh` (0.4–0.6 s). `IVM_LOH_ALLOC=1` shows
+2.2 GB of LOH allocation in batch 1:
+- `byte[]` 0.93 GB (input side);
+- `(row, row, long)[]` 0.32 GB;
+- `int[]` 0.30 GB;
+- then a tail.
+
+Removing it would at best save those gen2s, and some would come back as `alloc_soh` gen2s. Not
+measured further.
+
+### 7d. Ranked levers, ceilings at W=12
+
+| lever | ceiling, GC pause | drain | status |
+|---|--:|--:|---|
+| in-flight deltas reference-free or smaller (row / columnar representation, §24's Layer A) | ≈ 1.8 s (53% of promoted bytes, ~3/4 of non-block) | ≈ 1.8 s | no cheap form: bounded ticks +101% drain, block deltas ≈ 2× |
+| freeze managed levels at once | **−0.52 s, measured** | **−0.73 s, measured** | an existing knob; below the bar |
+| LOH-triggered gen2s | ≤ 0.4–0.6 s | ≤ same | not tried |
+| window state as blocks (H2) | ≤ 0.2 s | ≤ 0.2 s | final non-block state is 0.85 GiB, mostly built by tick 10 |
+| blocks off the copying path (H1) | ≤ 0.2 s | ≤ 0.2 s | POH: +0.6 s net |
+| GC budget (§6c) | −0.65 s | −0.15 s | +2.2 GiB RSS |
+
+**The hypotheses.**
+- **H1 is ruled out.** Blocks are 31% of promoted bytes but almost nothing of the pause.
+- **H2 is ruled out.** Windows' final managed state is too small, and it is built before the heavy ticks.
+- **H3 is the answer:** 63% of promoted bytes are transient. 10 points of that are unfrozen trace levels,
+  which one knob removes, and 53 points are deltas in flight inside the heavy ticks.
+
+**Recommendation: build nothing in this arc.**
+- No lever that can be built here clears the ~1 s bar. Freezing every insert is the best, at −0.52 s of
+  pause (−0.73 s of drain).
+- The one lever whose ceiling clears the bar, in-flight deltas, has no cheap form. Both cheap forms were
+  measured as losses (bounded ticks, and block deltas in §5.15). What remains is making a delta row
+  cost the GC less: fewer, smaller or reference-free objects per row. That is the row-representation
+  arc (§24), not a GC change.
+- **A separate, small decision:** `DBSPNET_TRACE_BLOCKS_FREEZE=1` as the default. It is −8% of
+  batch-1 drain, neutral on RSS, restore and snapshot size, and faster on checkpoint and batches 2 and
+  3. A better shape may be "freeze after the step that pushed the level", which keeps the same-step
+  probes on managed rows. The gate before either is Nexmark (W=1 and W=14) and the default suite with
+  the setting on.

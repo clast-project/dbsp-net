@@ -38,6 +38,10 @@
 //   IVM_INPUT_ORDER   size (default, as the server: smallest input first, DbspNet.Server.InputOrder) | spec
 //   IVM_STEP_PROFILE=1  (parallel) per batch, each worker's step as exchange split / barrier wait / gather / other
 //                     (StepProfiler; STEPPROF lines). Pair with IVM_GC_EVENTS=1 for the GC share.
+//   IVM_GC_EVENTS=1   batch 1's GCs, one line each (GC #n, [phase t=tick], pause, promoted out of gen0/gen1),
+//                     tagged with the tick they fell in (no GC forced), and TICKGC lines per tick. With
+//                     DBSPNET_GC_SURVIVAL=1 also the block bytes each GC promoted (GcSurvival; GCSURV lines,
+//                     joined to the GC lines by n). design-tpcdi-batch1 §7.
 //   IVM_JIT_EVENTS=1  per batch and phase (before / drain / output), every method the JIT compiled: dynamic
 //                     (Expression / DynamicMethod) vs generic vs other, by tier (JIT / JITKIND / JITNS / JITTOP lines)
 //   IVM_RESUME_PAUSE_DIR  (with IVM_RESUME) write {dir}/pid after the restore, wait for {dir}/go; after the
@@ -377,6 +381,7 @@ public class IvmMultiBatch
             }
         }
 
+        var tickEnds = new List<(long Tick, DateTime At, long Allocated, IReadOnlyList<(string Name, DbspNet.Core.Circuit.GcSurvival.Totals Totals)> Survival)>();
         for (var batch = firstBatch; batch <= 3; batch++)
         {
             if (batch > 1)
@@ -441,6 +446,23 @@ public class IvmMultiBatch
 
                     _out.WriteLine(string.Create(CultureInfo.InvariantCulture,
                         $"TICKLIVE tick={t} heap_before_mib={before / 1048576.0:F0} committed_mib={committed / 1048576.0:F0} live_mib={live / 1048576.0:F0} blocks_mib={blocks / 1048576.0:F0} managed_entries={managed} small_window_rows={small} alloc_gib={allocated / (double)(1L << 30):F1} rss_mib={Environment.WorkingSet / 1048576.0:F0} writeback_est_mib={DbspNet.Core.Operators.Stateful.Blocks.OrderedPartitionStore.LiveCacheBytesTotal / 1048576.0:F0} writeback_drops={DbspNet.Core.Operators.Stateful.Blocks.OrderedPartitionStore.WriteBackDrops} spilled_runs={DbspNet.Persistence.Blocks.RunSpiller.Runs} spilled_mib={DbspNet.Persistence.Blocks.RunSpiller.Bytes / 1048576.0:F0} cache_mib={DbspNet.Persistence.Blocks.BlockCache.Bytes / 1048576.0:F0}"));
+                };
+            }
+            else if (gcEvents is not null && batch == firstBatch)
+            {
+                // IVM_GC_EVENTS=1: tag each GC with the tick it fell in (no GC forced: timing kept), and with
+                // DBSPNET_GC_SURVIVAL=1 the tracked categories' totals at each tick's end.
+                DbspNet.Connectors.Abstractions.ProgramRunner.AfterTick = t =>
+                {
+                    if (DbspNet.Core.Circuit.GcSurvival.Enabled)
+                    {
+                        DbspNet.Core.Circuit.GcSurvival.Poll();
+                    }
+
+                    lock (tickEnds)
+                    {
+                        tickEnds.Add((t, DateTime.UtcNow, GC.GetTotalAllocatedBytes(precise: false), DbspNet.Core.Circuit.GcSurvival.Enabled ? DbspNet.Core.Circuit.GcSurvival.Snapshot() : []));
+                    }
                 };
             }
             else
@@ -593,11 +615,58 @@ public class IvmMultiBatch
                 {
                     _out.WriteLine(line);
                 }
-                string PhaseOf(DateTime at) =>
-                    at < restoreEndUtc ? "restore" : at < batchStartUtc ? "before" : at < drainEndUtc ? "drain" : at < outputEndUtc ? "output" : "after";
+                string PhaseOf(DateTime at)
+                {
+                    if (at >= batchStartUtc && at < drainEndUtc && tickEnds.Count > 0)
+                    {
+                        var t = tickEnds.FindIndex(e => at < e.At);
+                        return "drain t=" + (t < 0 ? tickEnds.Count : tickEnds[t].Tick);
+                    }
+
+                    return at < restoreEndUtc ? "restore" : at < batchStartUtc ? "before" : at < drainEndUtc ? "drain" : at < outputEndUtc ? "output" : "after";
+                }
                 foreach (var line in gcEvents.PerGc(PhaseOf))
                 {
                     _out.WriteLine(line);
+                }
+
+                // TICKGC: per tick, allocation and (DBSPNET_GC_SURVIVAL) the tracked categories' deltas.
+                long prevAlloc = alloc0;
+                IReadOnlyList<(string Name, DbspNet.Core.Circuit.GcSurvival.Totals Totals)> prevSurv = [];
+                foreach (var (tick, at, allocated, surv) in tickEnds)
+                {
+                    var line = string.Create(CultureInfo.InvariantCulture, $"TICKGC tick={tick} alloc_mib={(allocated - prevAlloc) / 1048576.0:F0}");
+                    foreach (var (name, t) in surv)
+                    {
+                        var p = prevSurv.FirstOrDefault(x => x.Name == name).Totals;
+                        line += string.Create(CultureInfo.InvariantCulture,
+                            $" | {name} alloc={(t.Allocated - p.Allocated) / 1048576.0:F0} p0={(t.Promoted0 - p.Promoted0) / 1048576.0:F0} p1={(t.Promoted1 - p.Promoted1) / 1048576.0:F0} died0={(t.Died0 - p.Died0) / 1048576.0:F0} died1={(t.Died1 - p.Died1) / 1048576.0:F0} died2={(t.Died2 - p.Died2) / 1048576.0:F0} live={(t.Live0 + t.Live1 + t.Live2) / 1048576.0:F0}");
+                    }
+
+                    _out.WriteLine(line);
+                    (prevAlloc, prevSurv) = (allocated, surv);
+                }
+
+                // GCSURV: the sentinel's poll after each GC (gc0 = GC.CollectionCount(0) then, = the GC's #).
+                IReadOnlyList<(string Name, DbspNet.Core.Circuit.GcSurvival.Totals Totals)> prevH = [];
+                foreach (var (at, gc0, totals) in DbspNet.Core.Circuit.GcSurvival.History())
+                {
+                    if (at < batchStartUtc || at > (outputEndUtc ?? DateTime.MaxValue))
+                    {
+                        prevH = totals;
+                        continue;
+                    }
+
+                    var line = string.Create(CultureInfo.InvariantCulture, $"GCSURV [{PhaseOf(at)}] gc#={gc0}");
+                    foreach (var (name, t) in totals)
+                    {
+                        var p = prevH.FirstOrDefault(x => x.Name == name).Totals;
+                        line += string.Create(CultureInfo.InvariantCulture,
+                            $" | {name} p0={(t.Promoted0 - p.Promoted0) / 1048576.0:F0} p1={(t.Promoted1 - p.Promoted1) / 1048576.0:F0} live={(t.Live0 + t.Live1 + t.Live2) / 1048576.0:F0} live2={t.Live2 / 1048576.0:F0}");
+                    }
+
+                    _out.WriteLine(line);
+                    prevH = totals;
                 }
             }
 
@@ -1214,6 +1283,7 @@ public class IvmMultiBatch
         private static readonly string[] SuspendReasons =
             ["other", "gc", "appdomain-shutdown", "code-pitching", "shutdown", "debugger", "gc-prep", "debugger-sweep", "profiler", "rejit"];
         private string? _kind;
+        private int _gcNum;
         private double _p0, _p1, _g0, _g1, _g2, _loh;
 
         // GCMarkWithType: bytes each heap marked from each root kind this GC (3 = older
@@ -1270,6 +1340,7 @@ public class IvmMultiBatch
                         _kind = "gen" + depth + (type == 1 ? " background" : type == 2 ? " foreground" : " blocking");
                         var why = Convert.ToInt32(e.Payload![e.PayloadNames!.IndexOf("Reason")], CultureInfo.InvariantCulture);
                         _kind += " " + (why < GcStartReasons.Length ? GcStartReasons[why] : why.ToString(CultureInfo.InvariantCulture));
+                        _gcNum = Convert.ToInt32(e.Payload![e.PayloadNames!.IndexOf("Count")], CultureInfo.InvariantCulture);
                         _gcStart = e.TimeStamp;
                         break;
                     case "GCMarkWithType":
@@ -1309,7 +1380,7 @@ public class IvmMultiBatch
                             {
                                 _perGc.Add((_suspend.ToUniversalTime(), string.Create(
                                     CultureInfo.InvariantCulture,
-                                    $"GC {kind} {pause:F0} ms promoted0={_p0 / 1e9:F2} promoted1={_p1 / 1e9:F2} GB | gen0={_g0 / 1e9:F2} gen1={_g1 / 1e9:F2} gen2={_g2 / 1e9:F2} loh={_loh / 1e9:F2} GB | marked ")
+                                    $"GC #{_gcNum} {kind} {pause:F0} ms promoted0={_p0 / 1e9:F2} promoted1={_p1 / 1e9:F2} GB | gen0={_g0 / 1e9:F2} gen1={_g1 / 1e9:F2} gen2={_g2 / 1e9:F2} loh={_loh / 1e9:F2} GB | marked ")
                                     + string.Join(" ", _mark.OrderBy(kv => kv.Key).Select(kv => string.Create(
                                         CultureInfo.InvariantCulture,
                                         $"{(kv.Key < MarkKinds.Length ? MarkKinds[kv.Key] : kv.Key.ToString(CultureInfo.InvariantCulture))}={kv.Value.Sum / 1e9:F2}GB/{_markMs.GetValueOrDefault(kv.Key).MaxMs:F0}ms")))));
