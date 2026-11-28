@@ -111,6 +111,13 @@ pin `76dbce8`).**
       own GC config, 3 interleaved rounds): DATAS off / on geomean **1.061 at W=1** (17 queries,
       lowest q18 0.98) and **1.017 at W=14** (16 queries). No query is slower beyond the ±7% noise in
       all three rounds. Watch q0 at W=14: 0.96 / 0.96 / 0.84, median 0.95. PR #120 marked ready.
+    - **GC settings re-checked on Linux** (they were native-only before; `ivm-knobs.sh`, ivm-bench's
+      limits + DATAS off, 3 interleaved rounds, views identical, effective env recorded per run):
+      reference 11.74 s; `DBSPNET_TRACE_BLOCKS_FREEZE=1` **11.24 s (−4.3%, 3/3 rounds, drain 10.0
+      against 10.4 s)**; `GCgen0size` 1 GiB 11.64 s (noise); 256 MiB 11.86 s; `gcConcurrent=1` 12.44 s
+      (+6%, so keeping background GC off is right). FREEZE=1 is the only one left. Its §7c gate
+      (Nexmark W=1, suite, restore/checkpoint, RSS) was native; it is now Curt's default decision,
+      with this Linux number.
   - Landmine: ivm-bench's datagen once silently produced a short SF=3 set (trade tables at 7–13%,
     2.73M batch-1 rows, Feldera 7.5 s). Check the "Batch 1 loaded source insert rows=" line before
     trusting a local harness number; the script now does.
