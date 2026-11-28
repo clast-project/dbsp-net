@@ -15,6 +15,11 @@ engine completed every batch.
 
 Batch 1 was 1:59 vs 1:34 on #96 and 1:52 vs 1:33 on #95 (§0).
 
+**Since then (§6, 2026-11-28).** ivm-bench PR #119 (pin `76dbce8`, which adds ReadyToRun and
+`DOTNET_TC_CallCountingDelayMs=0` to the server image) ran batch 1 in **0:54**, with only DbspNet in
+that run. Locally the tiered-compilation setting alone cuts the SF=3 drain by 28%. After it, GC pause
+is ~40% of the drain, and GC settings do not move it.
+
 ## 0. Why, and the target
 
 ivm-bench's GCI run (SF10 TPC-DI, twelve workers each) has DbspNet's batch 1 at 1:59 against
@@ -332,3 +337,99 @@ metadata, drop the compile options) each fail them.
   ~110 ms in tick 0, the reader scan (§5.7).
 - The engineered-wood 0.4.0 package (Release, 70 commits past the old submodule) costs ~1% of
   batch 1 against the submodule build.
+
+## 6. Re-profile at `76dbce8`, and a GC-settings A/B (2026-11-28)
+
+**Setup.** `~/tpcdi-ab/bin-76dbce8`: the pin ivm-bench now runs. At `c4e674e` the TPC-DI circuit is
+identical, operator for operator. SF=3, W=12, as the ivm-bench server runs it: incremental output,
+broadcast ≤1000, smallest-first input order, server GC, background GC off, no snapshot dir. The spec
+is regenerated from ivm-bench main (`spec-main2.json`). Scripts: `~/tpcdi-ab/rp.sh` (re-profile) and
+`~/tpcdi-ab/gc.sh` (GC A/B). Raw data: `~/tpcdi-ab/runs/rp/` and `~/tpcdi-ab/runs/gc/`. Every run
+produced the same 43,272,656 view rows.
+
+### 6a. The tiered-compilation setting, measured locally
+
+The 11-27 re-pin A/B ran without `DOTNET_TC_CallCountingDelayMs=0`, which the server image sets
+since #8. With it (3 interleaved runs per arm, medians):
+
+| | without the setting | with it (as the image) |
+|---|--:|--:|
+| batch-1 drain | 12.23 s | **8.84 s** (−28%) |
+| output | 1.50 s | 1.05 s |
+| GC pause in the drain | 3.38 s | 3.48 s |
+| drain allocation | 43.65 GiB | 43.48 GiB |
+
+- The setting lets the runtime promote hot methods to optimized code at once, instead of after a
+  delay. GC is unchanged, so the time outside GC fell from ~8.85 s to ~5.35 s.
+- The image also has ReadyToRun, which a test-host run does not reproduce.
+- These two together plausibly explain most of CI's 1:31 → 0:54. A same-run Feldera number comes
+  from the post-merge "every local engine" run on ivm-bench main.
+- **`jit_ms` in the RESULT line is CPU summed over threads, not wall.** `IVM_JIT_EVENTS=1` shows
+  2.6 CPU-s of JIT in the drain, on 31 threads: mostly tier-1 recompiles (1.5 s) and on-stack
+  replacement (0.6 s). That work runs alongside the step, not in front of it.
+
+### 6b. Where the 8.8 s goes
+
+From one profiled run (`DBSPNET_PROFILE`, `IVM_STEP_PROFILE`, `IVM_GC_EVENTS`, DATAS off). The
+profiler inflates GC (6.0 s vs 3.5 s), so the shares below are indicative.
+
+- **GC is the largest single cost: ~3.5 s of the 8.8 s drain, all workers stopped.** It was ~3.3 s of
+  ~14 s on 11-10 (§1). The work around it shrank and GC did not.
+- **Barrier wait is ~1.0 s per worker**, down from ~3.0 s (§1). Busy time is 7.75–8.59 s per worker,
+  so the workers are balanced.
+- **No exchange's own work stands out.** Exchange op 334 (`fact_holdings`) shows 10.6 CPU-s, but
+  9.9 s of that is GC pause that landed inside it. All exchanges' own work, ex-GC, is ~10.4 CPU-s
+  (~0.9 s per worker).
+- **Operator kinds**, CPU summed over workers, GC included:
+
+  | kind | CPU-s | | kind | CPU-s |
+  |---|--:|---|---|--:|
+  | IncrementalInnerJoin ×37 | 25.1 | | IncrementalAggregate ×13 | 9.0 |
+  | ApplyOp ×142 | 11.9 | | WindowOffset ×8 | 9.0 |
+  | WindowAggregate ×30 | 9.8 | | | |
+
+  The heaviest single operators are:
+  - `trades_history`'s WindowOffset (op 163), 6.2 s;
+  - `daily_market_pulse`'s aggregate (op 289), 5.8 s for 1.28M rows into 732 groups;
+  - `fact_watches`' join (op 241), 5.4 s.
+
+  Per-operator time follows where GC lands (§5), so these are leads, not findings, until per-operator
+  time is reported with GC subtracted, as it already is for exchanges.
+
+### 6c. GC settings: no lever
+
+§0 ruled GC settings out as the host's choice. Since #8, though, the server image sets runtime `ENV`s
+of its own, so a GC setting in our Dockerfile would be ours (unless ivm-bench's compose file
+overrides it). So it was worth measuring.
+
+Four arms, 5 rotated rounds (20 runs), all with the image's tiered-compilation setting and
+`IVM_GC_EVENTS=1`. Peak RSS is the test host's, sampled every 0.25 s; `PeakWorkingSet64` is 0 on
+macOS. Medians:
+
+| arm | drain | GC pause | peak RSS | b2 / b3 drain |
+|---|--:|--:|--:|--:|
+| A: baseline (DATAS default) | 9.00 s | 3.62 s | 14.8 GiB | 102 / 104 ms |
+| B: DATAS off | 9.09 s | 3.74 s | 14.8 GiB | 101 / 101 ms |
+| C: B + `GCgen0size` 256 MiB | 8.96 s | 3.49 s | 12.9 GiB | 109 / 105 ms |
+| D: B + `GCgen0size` 1 GiB | **8.85 s** | **2.97 s** | **17.0 GiB** | 111 / 109 ms |
+
+- **D is the only arm that moves, and the gain is small.** It takes 18% off GC pause but only 1.7%
+  off the drain (D beats A in 4 of 5 rounds, and the ranges overlap). It costs about +2.2 GiB of
+  peak RSS. Not worth shipping.
+- **DATAS off is neutral here**, unlike Nexmark at W>1 (datas-gc notes).
+- **Why gen0 size barely matters** (GC events, one run per arm):
+
+  | arm | collections | promoted |
+  |---|---|--:|
+  | A | 10 gen0, 4 gen1, 5 blocking gen2 | 18.2 GB |
+  | D | no gen0 at all; 3 gen1, 6 blocking gen2 | 14.4 GB |
+
+  The pause is the cost of copying what survives. On a bulk load that is the state being built, and
+  no young-generation budget avoids copying it. Four of the gen2s in every arm are LOH-triggered.
+
+**What this leaves.** Batch 1's biggest cost is now structural: managed state that is built on the
+young heap and then copied up. The levers are building less of it as managed objects (the trace
+blocks of flat-trace-state already do this for most traces; windows are the managed holdout,
+shared-arrangements Phase 0), or allocating less in the first place (43.5 GiB per batch). Before
+choosing between them, report per-operator time with GC subtracted (6b), so the operator ranking can
+be trusted.
