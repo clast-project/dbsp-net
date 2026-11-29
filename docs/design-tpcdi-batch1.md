@@ -194,6 +194,17 @@ pin `76dbce8`).**
 - Freezing every insert is −0.73 s of drain. Nothing buildable clears the 1 s bar, so this arc built
   nothing.
 
+**Where batch 1 allocates (§8, 2026-11-28; design only, awaiting review).**
+- SF=3 at W=12 allocates 45.8 GiB in its drain and output, about 700M objects. The census accounts for
+  all of it: sampled bytes come to within 0.6% of the exact total, and each operator kind to within
+  0.03 GiB.
+- Two mechanisms waste ~8 GiB without touching the row model:
+  - Every projected or keyed row is built twice: a fresh array, then a copy of it (4.6 GiB).
+  - A blocked join decodes and boxes a trace entry's cells once per matching delta row, not once per
+    entry (3.6 GiB).
+- Nine candidates that keep the shared `object[]` row total ~15 GiB (~33%). Recommended first: decode
+  once per entry (§8d).
+
 ## 0. Why, and the target
 
 ivm-bench's GCI run (SF10 TPC-DI, twelve workers each) has DbspNet's batch 1 at 1:59 against
@@ -831,3 +842,244 @@ measured further.
   batch-1 drain, neutral on RSS, restore and snapshot size, and faster on checkpoint and batches 2 and
   3. A better shape may be "freeze after the step that pushed the level", which keeps the same-step
   probes on managed rows. That gate is now passed (7c).
+
+## 8. Where batch 1 allocates, and what to cut (2026-11-28)
+
+**Why.** With ivm-bench #120, CI's SF10 batch 1 ties Feldera (~42 s each). Outside GC pauses our engine
+does the same work on the M4 and on CI (~210 CPU-s, ~31 s of wall time), and no runtime GC setting is
+left (status note). Batch 1 allocates 158 GiB at SF10, 3.64× the SF=3 figure. That volume drives the
+pauses (§7) and the mutator's memory traffic. This section counts it by operator and type, and ranks
+the cuts. Nothing in the engine changed: the instrument is diagnostic only and off by default.
+
+**Setup.** HEAD (`fdc7b99`) plus the instrument, SF=3, W=12, as `rp.sh` runs the ivm-bench server:
+incremental output, broadcast ≤1000, smallest-first input order, server GC, background GC off, no
+snapshot directory, `spec-main2.json`, `DOTNET_TC_CallCountingDelayMs=0` and
+`DOTNET_GCDynamicAdaptationMode=0`. Native macOS, because allocation is deterministic and
+host-independent (`w1profile` note); no timing is claimed here. Scripts: `~/tpcdi-ab/census.sh` (modes
+`plain`, `prof`, `census`), `census.py` (the join and the tables), `census2.py` (mechanism categories),
+`census3.py` (counters), `census4.py` (per-kind detail). Raw data: `~/tpcdi-ab/runs/census/`. Every run
+produced 43,272,656 view rows.
+
+### 8a. The instrument, and whether it adds up
+
+- **Per-operator bytes are exact and already existed.** `DBSPNET_PROFILE` charges each operator
+  `GC.GetAllocatedBytesForCurrentThread` across its step on its worker thread (16e7d76).
+- **Types come from sampling.** `IVM_ALLOC_TYPES=1` (an existing listener) samples
+  `GCAllocationTick`: one event per ~100 KB allocated, giving thread, time, type and object size.
+  Objects are estimated as bytes ÷ sampled object size. That is unbiased, because a sample is drawn in
+  proportion to size.
+- **New: `DBSPNET_ALLOC_CENSUS=1`** (`AllocCensus`, Core; with `IVM_ALLOC_CENSUS_DIR`). It records:
+  - every operator step's Stopwatch interval, by OS thread;
+  - the runner's phases (ingest read, push, step, output, checkpoint), each with its exact bytes from
+    `GC.GetTotalAllocatedBytes`;
+  - one 256 KiB marker allocation per thread. Its sampled event pins the event clock and thread id
+    to ours: 14 markers agree to within 51 µs.
+  - `census.py` puts each sample in the operator interval running on its thread at that time, or else
+    in the phase running at that time.
+- **New counters** (same switch): block-entry visits against output rows decoded from them, per join;
+  groups, single-row groups and rows per indexed delta; and `StructuralRow.Of` copies and their bytes.
+- **Excluded:** the profile report's own allocation (32.4 GiB: counting retained rows decodes every
+  block), and the event listener's own thread (0.43 GiB).
+
+**The check.**
+
+| | exact | sampled |
+|---|--:|--:|
+| batch 1, drain + output | 45.75 GiB | 46.02 GiB (+0.6%: the listener) |
+| inside operator steps | 39.92–39.98 GiB | 39.97–40.05 GiB |
+| any operator kind | | within ±0.03 GiB of exact |
+
+- Three census runs agree to 0.01 GiB, and the per-op totals to 0.06 GiB.
+- The uninstrumented run (`plain`) allocates 43.51 GiB in its drain. The census drain is 43.74 GiB, so
+  the instrument adds 0.23 GiB.
+
+### 8b. The census
+
+**By phase** (exact, GiB):
+
+| ingest read | ingest push | engine step | of which operators | output | checkpoint |
+|--:|--:|--:|--:|--:|--:|
+| 0.41 | 2.50 | 40.83 | 39.95 | 2.02 | 0 (no snapshot dir) |
+
+The step's 0.9 GiB outside operators splits into two parts:
+- other threads during the step, 0.55 GiB, including 0.2 GiB of the listener's events;
+- workers between operators, 0.16 GiB.
+
+**By mechanism** (drain + output, GiB / objects):
+
+| mechanism | GiB | objects |
+|---|--:|--:|
+| `object[]` (row cells, key rows, copies) | 13.29 | 195M |
+| Z-set containers (ChunkedMap, entry and bucket arrays, ZSet, builders) | 9.23 | 56M |
+| `byte[]` ≥ 32 KB (trace blocks ≈ 4.4, output buffers 1.2) | 6.10 | 0.1M |
+| other arrays and lists (window sort buffers, exchange buckets) | 4.10 | 27M |
+| boxed scalars (Timestamp 50M, Boolean 38M, Double 35M, Int64, Int32, Date32, Decimal128) | 3.71 | 165M |
+| `StructuralRow` | 3.40 | 114M |
+| `byte[]` < 32 KB (mostly `Utf8String` payloads) | 2.29 | 56M |
+| `Utf8String` | 1.52 | 51M |
+| `System.String` | 0.98 | 17M |
+| other objects | 0.98 | 19M |
+
+**By operator kind** (exact GiB, with the top types from sampling):
+
+| kind | GiB | what it is |
+|---|--:|---|
+| IncrementalInnerJoin ×37 | 9.87 | block bytes 2.5; **trace-side cells decoded into output rows 4.2** (Timestamp 47M, Boolean 27M, Utf8String 29M + payloads); output rows 2.4 |
+| ApplyOp ×142 | 7.79 | `object[]` 3.64 (2.1 per output row); containers 1.28; `System.String` 0.81 (`dim_trade`) |
+| ExchangeIndexStepOp ×62 | 7.17 | `object[]` 3.31 (2 per row: the mapped row and its copy, the key and its copy); containers 2.38 |
+| WindowAggregate ×30 | 4.98 | output rows 1.6; per-partition lists, arrays and LINQ iterators 1.8; containers 0.9 |
+| IncrementalAggregate ×13 | 3.10 | blocks 0.7; containers 1.2 |
+| WindowOffset ×8 | 3.00 | output rows 1.0; per-partition lists and arrays 0.9; containers 0.55 |
+| ExchangeIndexOp ×11 | 1.55 | as ExchangeIndexStepOp |
+| ExchangeOp ×50, ExchangeStepOp ×1 | 1.14 | split buckets, rows |
+| IntegratedView ×18 | 0.63 | blocks |
+| IncrementalLeftJoin ×6, the rest | 0.75 | |
+
+**Ingest push** (2.50 GiB) is the rows built from Arrow, including a copy of each one (0.34 GiB, below).
+**Output** (2.02 GiB) is 1.24 GiB of Parquet encode buffers ≥ 32 KB, plus Arrow arrays.
+
+**The top operators** (exact MiB):
+
+| op | view | MiB | what dominates |
+|---|---|--:|---|
+| 165 ApplyOp | dim_trade | 1,780 | `md5(cast(...) \|\| '-' \|\| ...)` through .NET strings: 12 `String`s per row |
+| 336 join | fact_holdings | 1,725 | a 13.6K-row trace decoded 3.79M times |
+| 168 WindowAggregate | trades | 1,685 | whole-partition recompute through two Z-sets per partition |
+| 286 / 283 WindowAggregate | daily_market | 1,555 / 1,388 | sort buffers, output rows |
+| 367 WindowOffset | market_volatility | 1,525 | as above |
+| 163 WindowOffset | trades_history | 1,393 | as above |
+| 334 ExchangeIndexStepOp | fact_holdings | 1,062 | rows and keys, each copied |
+
+### 8c. Candidate cuts, ranked by GiB removed
+
+GiB are at SF=3; ×3.64 gives SF10. Each figure is after the cuts ranked above it. "Measured" means
+computed from exact counters; "estimated" means computed from sampled types and the code.
+
+**Keep the shared `object[]` row model:**
+
+1. **Stop copying freshly built rows: 4.6 GiB, 75M arrays (measured; an upper bound).**
+   - Mechanism: `ApplyMap`, `ExtractKey` and ~20 other `PlanToCircuit` sites fill a new `object?[]` and
+     pass it to `IRowCodec.BuildRow(schema, ReadOnlySpan)`. `StructuralRowCodec` then copies it
+     (`StructuralRow.Of`).
+   - Counted copies: ApplyOp 1.85, ExchangeIndexStepOp 1.67, ExchangeIndexOp 0.32, ingest push 0.34,
+     the rest 0.42 GiB.
+   - Fix: an owning overload (`BuildRow(schema, object?[])`) that adopts the array, as `BlockedJoinSpec`
+     already does (`static cells => new StructuralRow(cells)`), at every site whose array is fresh and
+     untouched afterwards.
+   - Cost: S. One codec method; audit each site.
+   - Risks:
+     - A site that reuses its scratch array must keep the copy. Push may be one; the audit decides.
+     - The copy dies at once, so this cuts GC count and memory traffic, not survivors.
+     - Nexmark compiles typed and does not take these paths, so its gate can't fail here.
+2. **Decode a blocked trace entry once per probe: 3.6 GiB of 4.2 GiB, ~130M objects (measured).**
+   - Mechanism: `BlockedJoinOp`'s `DeltaOnLeft.Entry` / `DeltaOnRight.Entry` call `Emit` for each
+     matching delta row, and `Emit` boxes the block entry's cells again (`ValueCellsInto`).
+   - Fan-in is high, because blocked traces are mostly dimension-side:
+
+     | ops | fan-in |
+     |---|--:|
+     | `trades_history` 149 / 155 / 161 (status and type lookups) | 20,000–26,000× |
+     | `fact_holdings` 336 / 339, `fact_market_history` 361, `watches_history` 232 | 550–890× |
+     | `trades_history` 143, `fact_holdings` 333 | 2.5–5× |
+
+   - Fix: decode the entry's value cells once into a scratch array, then copy the references into each
+     output row. That is what the managed-row path (`Copy(right, ...)`) already does, so boxed cells are
+     shared across rows as they are today for managed traces.
+   - These cells live in the join's output delta until its last reader, so they are part of §7's
+     in-flight bucket (53% of promoted bytes). This cuts survivors as well as garbage, and the decode CPU
+     too.
+   - Cost: S. Two visitor methods, the `Left` output mode, and pointing the residual's `Candidate` at
+     the decoded cells.
+   - Risks:
+     - Correctness is low-risk: cells are immutable, and sharing is the managed semantics.
+     - Bounded memory: one scratch row per probe, nothing retained.
+     - Nexmark: not on its typed path.
+3. **Window per-partition scratch: ~1–2 GiB (estimated; the ceiling is 2.7).**
+   - Mechanism:
+     - `PartitionedWindowAggregateOp`'s whole-partition recompute (lines 526–527) builds two Z-sets per
+       partition through LINQ, only to aggregate them (`trades` op 168).
+     - `OrderedPartitionStore` builds a new `List<(row, weight, value)>` per partition read, grown by
+       doubling (lines 946, 1073, 1097, …).
+   - Fix: aggregate over the entries directly, and reuse per-operator buffers across partitions.
+   - Cost: M. Several sites, and the write-back caches (0.61 GiB of final state) must stay as they are.
+   - Risk: bounded memory. `OrderedPartitionStore` is the window spill and residency path, and its
+     suites must pass.
+4. **Hash md5 surrogate keys over `||` in the UTF-8 buffer: ~1.3 GiB, ~12M strings (estimated).**
+   - Mechanism: `md5(concat_ws(...))` is already fused (§5.36). dbt's surrogate key is spelled
+     `md5(cast(coalesce(cast(x as varchar), '…') || '-' || … as varchar))`, which goes through .NET
+     strings. Only `dim_trade` (982K rows) is large; the other five dims are <20K rows.
+   - Fix: recognise the `||` / `COALESCE` / `CAST AS VARCHAR` chain under `md5`. Write each cast's text
+     into the buffer as bytes, and build only the final `Utf8String`.
+   - Cost: S–M.
+   - Risk: `sk_trade_id` is an output column, so each cast's text must be byte-identical. Watch
+     timestamp formatting under `NumericDialect.Feldera`.
+5. **Allocate a key row only for a new group: ~1.2 GiB, ~39M objects (estimated, after 1).**
+   - Mechanism: indexed deltas take 24.8M rows into 5.17M groups, so 19.6M key rows are garbage on
+     arrival.
+   - Fix: probe the builder's map with (row, key indices) and build the key only on a miss.
+   - Cost: M.
+   - Risk: the probe's hash must equal `StructuralRowHash` of the key row. Three implementations must
+     already agree (row-hash note), and this makes a fourth.
+6. **Fewer hash buckets in `ChunkedMap`: ~0.7 GiB (estimated).**
+   - Mechanism: `Initialize` allocates two buckets per entry slot (`AllocateBuckets(size * 2)`), 8 of
+     every 32 bytes per slot. That is ~1.3 GiB under the 4.0 GiB of `Entry[row, Z64]` arrays alone.
+   - Fix: one bucket per slot, as `Dictionary` uses.
+   - Cost: S.
+   - Risks:
+     - Chains get longer (CPU).
+     - Every Z-set uses it, Nexmark included, so this is the one candidate the Nexmark gate really tests.
+     - Enumeration order and digests are unchanged, since entry order doesn't depend on buckets.
+7. **Single-row groups without a map: 0.53 GiB, 16M objects (measured).**
+   - Mechanism: 3.10M of 5.17M indexed groups (60%) hold one row. Each costs a builder, a `ChunkedMap`,
+     `Entry[1]`, `int[2]` and a `ZSet`: 184 bytes and 5 objects.
+   - Fix: a single-entry `ZSet` form with no map.
+   - Cost: M–L. Every reader of `ZSet` meets the new form.
+   - Risk: broad, and Nexmark exercises it.
+8. **Output Parquet buffers pooled per writer: ~1 GiB (estimated).** Outside the step. Cost M
+   (EngineeredWood).
+9. **Cache the two boxed Booleans: ~0.3 GiB after 2** (0.86 GiB and 38M objects before it). Cost S.
+   Risk: any `ReferenceEquals` on a box (none known).
+10. **Exchange split buckets: ≤ 0.3 GiB.** They are already `ChunkedList`s, so growth copies little. Not
+    worth a slot.
+
+Together, 1–9 are ~15 GiB of 45.8 (~33%), ~13 GiB of it in the step. At SF10 that is ~50 GiB of 158.
+
+**Change the model:**
+
+11. **Typed or columnar cells (§24's Layer B):** what remains of `object[]`, `StructuralRow`, boxes and
+    strings after 1, 2 and 9, ~16 GiB. Size XL, and §23 found that typing views costs live state.
+12. **Sorted-batch deltas instead of a hash map per operator per tick (Feldera's model; Layer A):** most
+    of the 9.2 GiB of Z-set containers. This keeps the row but replaces the container. Size XL, and the
+    spine-versus-flat history applies.
+
+### 8d. Recommendation: build 2 first, then 1
+
+- **Why 2 first, although 1 is bigger.** Both are small, and both are exact counts rather than
+  estimates. Three things favour 2:
+  - Its objects survive. The cells live in join output deltas through the heavy ticks (§7's 53%),
+    where 1's copies die at once.
+  - It removes decode work too, not just allocation.
+  - It touches one file and no API.
+- **1 follows at once**, after the per-site audit.
+- **The two are independent**, so their savings add: ~8.2 GiB together, 19% of batch 1.
+
+**A/B plan for 2.**
+1. **Arm switch.** Build it behind a temporary `DBSPNET_JOIN_DECODE_ONCE` (on, with `=0` restoring
+   per-row decode), so one binary runs both arms. Retire the switch when the change is accepted.
+2. **Tests.**
+   - A unit test where one block entry matches N delta rows: the output is identical, and the
+     `JoinBlockDecodes` counter reads one per entry. A mutant that decodes per row fails it.
+   - The default suite, and the forced and forced+critical bounded-memory suites. Two
+     `StateAttributionTests` already fail under forced (§6, status note).
+3. **Allocation, native.** One census run per arm. Pass if join trace-side cells go 4.2 → ~0.6 GiB and
+   the drain 43.5 → ~39.9 GiB, with every view's row count and digest identical.
+4. **Timing, in the Linux container.** `~/tpcdi-ab/ivm-knobs.sh` with ivm-bench's limits (12 CPUs,
+   26 GB), DATAS off, `DOTNET_TC_CallCountingDelayMs=0`:
+   - ≥ 3 interleaved rounds (5 if the difference is under 5%), arms as env;
+   - record drain + output, GC pause, gen0/1/2 and promoted bytes;
+   - views identical in every run.
+5. **Nexmark gate.** `~/tpcdi-ab/nx-linux.sh`, W=1 and W=14, 3 interleaved rounds, no query slower
+   beyond the −7% noise in all three. Nexmark compiles typed and barely uses blocked joins, so this is a
+   no-regression check, not a test of the change.
+6. **Ship bar.** Allocation −3 GiB or more, drain not slower, every gate passed. Then CI SF10 through an
+   ivm-bench re-pin (Curt's to dispatch).
