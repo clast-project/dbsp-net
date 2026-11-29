@@ -78,6 +78,7 @@ public sealed class DbspNetEngine
     private Task<long>? _batch;
     private long _resumedAtEpochS;
     private readonly Stopwatch _batchTimer = new();
+    private BatchGcStats.Start _batchGcStart;
 
     /// <summary>An engine whose worker count comes from <c>DBSPNET_WORKERS</c> (default 1).</summary>
     public DbspNetEngine()
@@ -335,6 +336,7 @@ public sealed class DbspNetEngine
             }
 
             _resumedAtEpochS = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            _batchGcStart = BatchGcStats.Now();
             _batchTimer.Restart();
             _batch = Task.Run(() => runner.RunBatchAsync().AsTask());
             return new ResumeResult(_resumedAtEpochS);
@@ -356,7 +358,9 @@ public sealed class DbspNetEngine
         lock (_gate)
         {
             _batchTimer.Stop();
-            return new WaitResult(_batchTimer.Elapsed.TotalSeconds, ticks, OutputStats());
+            var gc = BatchGcStats.Since(_batchGcStart);
+            Console.Error.WriteLine($"dbspnet: batch drained in {_batchTimer.Elapsed.TotalSeconds:F2} s; GC {gc}");
+            return new WaitResult(_batchTimer.Elapsed.TotalSeconds, ticks, OutputStats(), gc);
         }
     }
 

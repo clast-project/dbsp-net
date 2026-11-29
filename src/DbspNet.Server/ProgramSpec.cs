@@ -68,9 +68,10 @@ public sealed record DeployResult(
 /// <summary>Result of resume: the epoch second the batch timer started.</summary>
 public sealed record ResumeResult(long ResumedAtEpochS);
 
-/// <summary>Result of wait: the measured batch duration, the tick count, and per-output
-/// row counts (all marked success — the benchmark's per-node contract).</summary>
-public sealed record WaitResult(double DurationS, long Ticks, IReadOnlyList<OutputStat> Outputs);
+/// <summary>Result of wait: the measured batch duration, the tick count, per-output
+/// row counts (all marked success — the benchmark's per-node contract), and what the runtime's GC
+/// did during the batch.</summary>
+public sealed record WaitResult(double DurationS, long Ticks, IReadOnlyList<OutputStat> Outputs, BatchGcStats? Gc = null);
 
 /// <summary>One output view's materialised row count after a batch.</summary>
 public sealed record OutputStat(string View, long Rows, string Status = "success");

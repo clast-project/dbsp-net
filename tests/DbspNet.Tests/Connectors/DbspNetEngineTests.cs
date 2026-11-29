@@ -308,6 +308,11 @@ public sealed class DbspNetEngineTests : IDisposable
         var wait1 = await engine.WaitAsync();
         Assert.Contains(wait1.Outputs, o => o.View == "company_totals");
         Assert.All(wait1.Outputs, o => Assert.Equal("success", o.Status));
+        // The batch's GC report covers this process (ivm-bench CI reads it from /wait).
+        Assert.NotNull(wait1.Gc);
+        Assert.Equal(Environment.ProcessorCount, wait1.Gc!.ProcessorCount);
+        Assert.True(wait1.Gc.HeapCount >= 1);
+        Assert.True(wait1.Gc.ProcessCpuS > 0);
         Assert.True((await ReadTotals(totalsDir)).Equals(BatchTotals(resolved, NetOf(companyNet), NetOf(tradeNet))));
 
         // Batch 2 (append): SCD2 update to company 1 + new trades.
