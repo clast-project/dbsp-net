@@ -210,6 +210,9 @@ pin `76dbce8`).**
   copying them, default-on. SF=3 batch 1 allocates 4.64 GiB less (42.60 → 37.96; 74.5M copies → 0).
   The Linux timing A/B: drain −5.9%, GC pause −14%. Views identical, Nexmark flat. Together the two
   cuts are −17% of batch 1's allocation.
+- **CI (ivm-bench #123, pin `d794222`, merged 2026-11-29):** batch 1 **36.0 s** against Feldera's 42 s.
+  #120 at `da8f827` was 43.4 / 44.3 s, so −19%. Locally, pin against pin, the drain is −16%, so the
+  local A/B tracks CI (§8f).
 
 ## 0. Why, and the target
 
@@ -1270,7 +1273,48 @@ adopts unconditionally. The census and all three suites were re-run on the final
 Timing and Nexmark were not, because the final code is the measured `adopt` arm minus one static
 branch.
 
+**CI result (ivm-bench PR #123, pin `d794222`, GCI SF10, run
+[46277901502](https://github.com/openivm/ivm-bench/actions/runs/46277901502)).**
+- PR #120 (pin `da8f827`, the same harness and DATAS-off setup) is the baseline.
+
+  | | DbspNet batch 1 | Feldera batch 1 |
+  |---|--:|--:|
+  | #120 (two runs) | 43.4 / 44.3 s | ~42 s |
+  | #123 | **36.0 s** | 42 s |
+
+- Batch 1 is −19% on one run, the first CI run where DbspNet leads Feldera on batch 1. Totals are 37 s
+  against Feldera's 46 s.
+- Container stats sample every 15 s, too coarse to split the gain. dbspnet CPU fell about as much as
+  wall time (~555 → ~422 core-s), and peak memory went 42.2 → 39.1 GB.
+- Neither run's artifacts keep the `/wait` GC fields (`f5f9525`), so CI can't split the gain between
+  GC and other work. Capturing them would need an ivm-bench change.
+
+**Pin against pin, locally (`~/tpcdi-ab/ivm-pins.sh` + `pinsum.py`).**
+- Setup: `da8f827` against `d794222`, each built from a clean `git archive` of its commit. Linux
+  container, 12 CPUs, 26 GB, DATAS off, `CallCountingDelayMs=0`, `IVM_GC_EVENTS=1`, 5 interleaved
+  rounds.
+- The question was whether CI's −19% exceeds what the local A/Bs predict.
+
+| | drain + output | drain | drain ex-GC | GC pause | gen0 / gen1 GCs | promoted GB | alloc GiB |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| `da8f827`, 12 heaps | 11.29 | 10.15 | 7.39 | 2.76 | 11 / 4 | 26.7 | 43.4 |
+| `d794222`, 12 heaps | **9.67** | **8.53** | 6.65 | 1.87 | 9 / 3 | 21.1 | 35.8 |
+| `da8f827`, 6 heaps | 13.59 | 12.47 | 7.71 | 4.81 | 25 / 8 | 31.3 | 43.4 |
+| `d794222`, 6 heaps | 11.30 | 10.08 | 6.73 | 3.29 | 21 / 5 | 26.2 | 35.8 |
+
+- **It doesn't.**
+  - At 12 heaps the drain is −16.0% (drain + output −14.4%), with every round between 0.80 and 0.88.
+  - The two cuts' separate A/Bs compound to −15.1% (0.902 × 0.941), and CI's −19% is one SF10 run.
+  - The local Linux A/B tracks CI, so later cuts can be judged locally against the live pin.
+- **Where the gain goes.** About half is outside GC (−0.74 s: less allocation and decoding), half is
+  GC pause (−0.89 s). Promoted bytes −21%.
+- **More GC heaps do not explain CI's gain.** The cuts gain more with fewer heaps (−16.8% at 6),
+  because GC is then a larger share of the drain.
+  - CI's server GC runs 27 heaps. A local container cannot go past the Docker VM's 14 cores:
+    `DOTNET_GCHeapCount` and `DOTNET_PROCESSOR_COUNT` do not raise the cap.
+  - So this is a trend between 6 and 12 heaps, not a measurement at 27.
+- Views identical in all 20 runs.
+
 **Next.**
-- CI SF10 through an ivm-bench re-pin (Curt's to dispatch). Cuts 1 and 2 together are −7.7 GiB at SF=3
-  (45.67 → 37.95, −17%), ~28 GiB at SF10.
-- The rest of §8c: window scratch (3), md5 over `||` (4), key row per new group (5).
+- The rest of §8c: window scratch (3), md5 over `||` (4), key row per new group (5). GiB removed stays
+  the ranking. The heap-count result gives no reason to re-rank by object count.
