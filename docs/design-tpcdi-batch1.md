@@ -194,7 +194,7 @@ pin `76dbce8`).**
 - Freezing every insert is −0.73 s of drain. Nothing buildable clears the 1 s bar, so this arc built
   nothing.
 
-**Where batch 1 allocates (§8, 2026-11-28; design only, awaiting review).**
+**Where batch 1 allocates (§8, 2026-11-28).**
 - SF=3 at W=12 allocates 45.8 GiB in its drain and output, about 700M objects. The census accounts for
   all of it: sampled bytes come to within 0.6% of the exact total, and each operator kind to within
   0.03 GiB.
@@ -204,6 +204,9 @@ pin `76dbce8`).**
     entry (3.6 GiB).
 - Nine candidates that keep the shared `object[]` row total ~15 GiB (~33%). Recommended first: decode
   once per entry (§8d).
+- **Cut 2 shipped (§8e):** decode once per entry, default-on. SF=3 batch 1 allocates 3.05 GiB less
+  (45.67 → 42.62). The Linux timing A/B: drain −9.8%, GC pause −14%. Views identical, Nexmark flat.
+  Cut 1 is next.
 
 ## 0. Why, and the target
 
@@ -1083,3 +1086,76 @@ Together, 1–9 are ~15 GiB of 45.8 (~33%), ~13 GiB of it in the step. At SF10 t
    no-regression check, not a test of the change.
 6. **Ship bar.** Allocation −3 GiB or more, drain not slower, every gate passed. Then CI SF10 through an
    ivm-bench re-pin (Curt's to dispatch).
+
+### 8e. Cut 2 built: decode once per entry (2026-11-28)
+
+**What changed (`BlockedJoinOp`).**
+- When a block entry meets more than one delta row, it is decoded once into a per-operator scratch row.
+  Every output row it joins then copies the references, so the boxed cells are shared, as a managed
+  trace row's are. A residual reads the decoded cells.
+- With one delta row the entry is read as before: straight into the output row, and lazily for a
+  residual, which boxes only the cells it reads. Sharing gains nothing at fan-in 1, and decoding the
+  whole entry would cost the residual-heavy SCD shape cells it never reads.
+- Left-mode semi-joins (`L ⋈ dr` with a residual) build the entry's row once and share it.
+- The A/B switch `DBSPNET_JOIN_DECODE_ONCE` is gone. The census counter `JoinBlockDecodes` now reads
+  one per decoded entry.
+
+**Tests.**
+- `BlockedJoinTests.BlockEntry_MatchingManyDeltaRows_IsDecodedOnce`, with and without a residual. One
+  block entry matches 40 delta rows on each side of the join. The output must equal the managed
+  twin's, and the 40 output rows must share the entry's boxed cells (`Assert.Same`).
+  - The counter could not be the check, because `AllocCensus.Enabled` is fixed per process.
+  - The test turns step spill off: a spilled output delta decodes its cells again on read.
+- Mutants:
+  - per-row decode (the switch at `=0`, re-decoding inside either side's loop, `DecodeOnce` → false)
+    fails it;
+  - decoding at fan-in 1 too (the measured arm) passes, as it should, since that is also correct.
+- Suites on the final code:
+  - default: 3937 passed;
+  - forced: only the two `StateAttributionTests` that fail on HEAD under forced (checked on HEAD);
+  - forced+critical: those two, plus one `GcSurvivalTests` flake. A GC from a parallel test landed in
+    its window, and the test passes 5/5 alone under the same env.
+
+**Allocation (native census, SF=3, W=12, as §8a; GiB).**
+
+| | per-row (`=0`) | measured arm | final |
+|---|--:|--:|--:|
+| batch 1, drain + output | 45.67 | 42.63 | **42.62** |
+| step | 40.75 | 37.69 | 37.69 |
+| IncrementalInnerJoin ×37 | 9.87 (181M obj) | 6.82 (76M) | 6.78 (76M) |
+
+- **−3.05 GiB, 105M objects.** The trace-side cells collapsed:
+  - Timestamp 1.06 → 0.05 GiB;
+  - Utf8String 0.86 → 0.15, plus 1.0 GiB of its payload `byte[]`s;
+  - Int64 / Double / Int32 0.43 → 0.16.
+- **Not the 3.6 predicted.** §8b counted the joins' 27M `Boolean`s (0.61 GiB) as trace-side cells,
+  but they stay at 0.62. They are not decodes: op 336 (`fact_holdings`) allocates 264 MiB of them, ~3
+  per candidate pair, from its residual's boxed intermediates. Cut 9 (cache the two boxed Booleans)
+  removes them.
+- Every view's row count and digest are identical across all three runs and the §8a baseline.
+
+**Timing (`ivm-knobs.sh`: Linux container, 12 CPUs, 26 GB, DATAS off, `CallCountingDelayMs=0`,
+per-GC lines in both arms, 3 interleaved rounds).** The measured arm.
+
+| | drain s (r1 / r2 / r3) | drain + output s | GC pause s | GCs gen0 / 1 / 2 | promoted GB |
+|---|---|--:|--:|--:|--:|
+| per-row | 10.65 / 9.99 / 10.16 | 11.53 | 2.74 | 11.7 / 3.7 / 5.3 | 26.3 |
+| decode once | 9.59 / 8.98 / 9.21 | **10.43** | **2.36** | 10.3 / 3.3 / 5.7 | 23.3 |
+
+- Drain −9.8%, faster in every round; drain + output −9.5%.
+- GC pause −14% and promoted bytes −12%. That fits §7: the shared cells were in-flight survivors, not
+  just garbage.
+- Views identical in all six runs. With a gain over 5%, three rounds meet §8d's bar.
+
+**Nexmark gate (`nx-linux.sh`, 3M events, W=1 and W=14, 3 interleaved rounds, measured arm).**
+- Geomean decode-once / per-row: 1.004 at W=1 (17 queries), 1.001 at W=14 (16).
+- No query is below −7% in all three rounds. The nearest is W=14 q5, at 0.93 / 0.92 / 0.99.
+
+**After measuring.** The final code keeps the per-pair read at fan-in 1 (above). Allocation was
+re-measured on it (final column), and it is never more work than either arm, so timing was not
+re-run.
+
+**Next.**
+- CI SF10 through an ivm-bench re-pin (Curt's to dispatch). The SF=3 ratio predicts ~11 GiB fewer at
+  SF10.
+- Then cut 1 (row copies).

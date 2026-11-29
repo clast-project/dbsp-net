@@ -25,9 +25,12 @@ internal enum BlockedJoinOutput
 /// with both traces held as <see cref="BlockedIndexedTrace"/>s (docs/design-flat-trace-state.md §3):
 /// the same factoring, <c>out = dl ⋈ R_t + L_{t-1} ⋈ dr</c>, for a combine that concatenates the left
 /// and right value rows. Because the combine is a concatenation, a trace entry read from a block
-/// has its cells boxed straight into the output row (§3.0, arm B2) — no intermediate value row.
-/// A residual (a non-equi ON conjunct) is evaluated first on a view of the candidate pair that
-/// boxes only the cells it reads, so a rejected pair builds no row.
+/// needs no intermediate value row (§3.0, arm B2). An entry meeting several delta rows is decoded
+/// once into scratch and its boxed cells shared by every output row it joins, as a managed trace
+/// row's are (design-tpcdi-batch1 §8c cut 2); an entry meeting one has its cells boxed straight
+/// into the output row. A residual (a non-equi ON conjunct) is evaluated first on a view of the
+/// candidate pair, which for a one-row delta boxes only the cells it reads, so a rejected pair
+/// builds no row.
 /// </summary>
 /// <remarks>
 /// Each delta is probed against the trace (never the other way round), and the probe visits every
@@ -60,6 +63,11 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
     private readonly Func<IReadOnlyList<object?>, bool>? _residual;
     private readonly Candidate? _candidate;
     private readonly BlockedJoinOutput _outputMode;
+
+    // One block entry's value cells, decoded once per probe visit and shared (by reference) by every
+    // output row it joins (design-tpcdi-batch1 §8c cut 2). Cleared after each step so they hold nothing.
+    private readonly object?[] _decodedLhs;
+    private readonly object?[] _decodedRhs;
     private long _lastGcFrontier = long.MinValue;
     private int _lastOutputSize;
 
@@ -92,6 +100,8 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
         _residual = residual;
         _candidate = residual is null ? null : new Candidate(_leftColumns, _rightColumns);
         _outputMode = outputMode;
+        _decodedLhs = new object?[_leftColumns];
+        _decodedRhs = new object?[_rightColumns];
     }
 
     /// <summary>Total keys retained across both traces (materialises them). For GC-bound tests.</summary>
@@ -137,6 +147,8 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
         _lastOutputSize = result.Count;
         _output.SetCurrent(result);
         _left.Integrate(dl);
+        Array.Clear(_decodedLhs);
+        Array.Clear(_decodedRhs);
         CollectGarbage();
     }
 
@@ -187,8 +199,10 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
         }
     }
 
-    // A pair's output row when the left value is a managed row.
-    private StructuralRow Emit(StructuralRow key, StructuralRow left, StructuralRow? right, ITraceBlock? rightBlock, int rightIndex)
+    // A pair's output row when the left value is a managed row and the right one a managed row or a
+    // block entry: from the block, the cells this pair reads (lazy, for a one-row delta) or the
+    // entry's decoded cells (shared by every row the entry joins).
+    private StructuralRow Emit(StructuralRow key, StructuralRow left, StructuralRow? right, ITraceBlock? rightBlock, int rightIndex, object?[]? rightCells)
     {
         switch (_outputMode)
         {
@@ -203,6 +217,10 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
                 {
                     Copy(right, cells, _leftColumns);
                 }
+                else if (rightCells is not null)
+                {
+                    Array.Copy(rightCells, 0, cells, _leftColumns, _rightColumns);
+                }
                 else
                 {
                     rightBlock!.ValueCellsInto(rightIndex, cells, _leftColumns);
@@ -212,8 +230,9 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
         }
     }
 
-    // A pair's output row when the left value is a block entry.
-    private StructuralRow Emit(StructuralRow key, ITraceBlock leftBlock, int leftIndex, StructuralRow right)
+    // A pair's output row when the left value is a block entry: decoded straight from the block
+    // (a one-row delta), or from the entry's decoded cells, shared by every row it joins.
+    private StructuralRow Emit(StructuralRow key, ITraceBlock leftBlock, int leftIndex, object?[]? leftCells, StructuralRow right)
     {
         switch (_outputMode)
         {
@@ -221,15 +240,32 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
                 return key;
             case BlockedJoinOutput.Left:
                 var left = new object?[_leftColumns];
-                leftBlock.ValueCellsInto(leftIndex, left, 0);
+                Fill(left, 0);
                 return _row(left);
             default:
                 var cells = new object?[_leftColumns + _rightColumns];
-                leftBlock.ValueCellsInto(leftIndex, cells, 0);
+                Fill(cells, 0);
                 Copy(right, cells, _leftColumns);
                 return _row(cells);
         }
+
+        void Fill(object?[] into, int at)
+        {
+            if (leftCells is not null)
+            {
+                Array.Copy(leftCells, 0, into, at, _leftColumns);
+            }
+            else
+            {
+                leftBlock.ValueCellsInto(leftIndex, into, at);
+            }
+        }
     }
+
+    // Whether a block entry meeting this many delta rows is decoded once into scratch and its cells
+    // shared, rather than read per pair. One row gains nothing from sharing, and reading per pair
+    // lets a residual box only the cells it reads (design-tpcdi-batch1 §8c cut 2).
+    private bool DecodeOnce(int deltaRows) => deltaRows > 1 && (_outputMode == BlockedJoinOutput.Concat || _residual is not null);
 
     // dl ⋈ R_t: the delta's rows on the left of the output, the trace's on the right. A residual
     // is evaluated on the candidate view first, so a rejected pair builds nothing.
@@ -251,19 +287,30 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
                     continue;
                 }
 
-                output.Add(op.Emit(key, left, value, null, 0), Z64.Multiply(leftWeight, weight));
+                output.Add(op.Emit(key, left, value, null, 0, null), Z64.Multiply(leftWeight, weight));
             }
         }
 
         public void Entry(ITraceBlock block, int index, Z64 weight)
         {
+            object?[]? decoded = null;
+            if (op.DecodeOnce(delta.Count))
+            {
+                decoded = op._decodedRhs;
+                block.ValueCellsInto(index, decoded, 0);
+                op._candidate?.Right(decoded);
+            }
+            else
+            {
+                op._candidate?.Right(block, index);
+            }
+
             if (AllocCensus.Enabled)
             {
                 AllocCensus.Count(AllocCensus.Counter.JoinBlockEntries, 1);
-                AllocCensus.Count(AllocCensus.Counter.JoinBlockDecodes, op._outputMode == BlockedJoinOutput.Key ? 0 : delta.Count);
+                AllocCensus.Count(AllocCensus.Counter.JoinBlockDecodes, op._outputMode != BlockedJoinOutput.Concat ? 0 : decoded is not null ? 1 : delta.Count);
             }
 
-            op._candidate?.Right(block, index);
             foreach (var (left, leftWeight) in delta)
             {
                 if (op._residual is { } residual && !residual(op._candidate!.Left(left)))
@@ -271,7 +318,7 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
                     continue;
                 }
 
-                output.Add(op.Emit(key, left, null, block, index), Z64.Multiply(leftWeight, weight));
+                output.Add(op.Emit(key, left, null, block, index, decoded), Z64.Multiply(leftWeight, weight));
             }
         }
     }
@@ -295,24 +342,22 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
                     continue;
                 }
 
-                output.Add(op.Emit(key, value, right, null, 0), Z64.Multiply(weight, rightWeight));
+                output.Add(op.Emit(key, value, right, null, 0, null), Z64.Multiply(weight, rightWeight));
             }
         }
 
         public void Entry(ITraceBlock block, int index, Z64 weight)
         {
-            if (AllocCensus.Enabled)
-            {
-                AllocCensus.Count(AllocCensus.Counter.JoinBlockEntries, 1);
-                AllocCensus.Count(
-                    AllocCensus.Counter.JoinBlockDecodes,
-                    op._outputMode == BlockedJoinOutput.Key ? 0 : op._outputMode != BlockedJoinOutput.Concat && op._residual is null ? 1 : delta.Count);
-            }
-
             if (op._outputMode != BlockedJoinOutput.Concat && op._residual is null)
             {
+                if (AllocCensus.Enabled)
+                {
+                    AllocCensus.Count(AllocCensus.Counter.JoinBlockEntries, 1);
+                    AllocCensus.Count(AllocCensus.Counter.JoinBlockDecodes, op._outputMode == BlockedJoinOutput.Key ? 0 : 1);
+                }
+
                 // The left row is the same for every right row: build it once.
-                var row = op.Emit(key, block, index, null!);
+                var row = op.Emit(key, block, index, null, null!);
                 var total = Z64.Zero;
                 foreach (var (_, rightWeight) in delta)
                 {
@@ -327,7 +372,26 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
                 return;
             }
 
-            op._candidate?.Left(block, index);
+            object?[]? decoded = null;
+            if (op.DecodeOnce(delta.Count))
+            {
+                decoded = op._decodedLhs;
+                block.ValueCellsInto(index, decoded, 0);
+                op._candidate?.Left(decoded);
+            }
+            else
+            {
+                op._candidate?.Left(block, index);
+            }
+
+            if (AllocCensus.Enabled)
+            {
+                AllocCensus.Count(AllocCensus.Counter.JoinBlockEntries, 1);
+                AllocCensus.Count(AllocCensus.Counter.JoinBlockDecodes, op._outputMode == BlockedJoinOutput.Key ? 0 : decoded is not null ? 1 : delta.Count);
+            }
+
+            // A Left-mode row is the same for every right row: built at the first match, then shared.
+            StructuralRow? leftRow = null;
             foreach (var (right, rightWeight) in delta)
             {
                 if (op._residual is { } residual && !residual(op._candidate!.Right(right)))
@@ -335,7 +399,10 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
                     continue;
                 }
 
-                output.Add(op.Emit(key, block, index, right), Z64.Multiply(weight, rightWeight));
+                var row = op._outputMode == BlockedJoinOutput.Left
+                    ? leftRow ??= op.Emit(key, block, index, decoded, right)
+                    : op.Emit(key, block, index, decoded, right);
+                output.Add(row, Z64.Multiply(weight, rightWeight));
             }
         }
     }
@@ -349,39 +416,53 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
     private sealed class Candidate(int leftColumns, int rightColumns) : IReadOnlyList<object?>
     {
         private StructuralRow? _leftRow;
+        private object?[]? _leftCells;
         private ITraceBlock? _leftBlock;
         private int _leftIndex;
         private StructuralRow? _rightRow;
+        private object?[]? _rightCells;
         private ITraceBlock? _rightBlock;
         private int _rightIndex;
 
         public int Count => leftColumns + rightColumns;
 
         public object? this[int index] => index < leftColumns
-            ? _leftRow is { } l ? l[index] : _leftBlock!.ValueCell(_leftIndex, index)
-            : _rightRow is { } r ? r[index - leftColumns] : _rightBlock!.ValueCell(_rightIndex, index - leftColumns);
+            ? _leftRow is { } l ? l[index] : _leftCells is { } lc ? lc[index] : _leftBlock!.ValueCell(_leftIndex, index)
+            : _rightRow is { } r ? r[index - leftColumns] : _rightCells is { } rc ? rc[index - leftColumns] : _rightBlock!.ValueCell(_rightIndex, index - leftColumns);
 
         public Candidate Left(StructuralRow row)
         {
-            (_leftRow, _leftBlock) = (row, null);
+            (_leftRow, _leftCells, _leftBlock) = (row, null, null);
+            return this;
+        }
+
+        public Candidate Left(object?[] cells)
+        {
+            (_leftRow, _leftCells, _leftBlock) = (null, cells, null);
             return this;
         }
 
         public Candidate Left(ITraceBlock block, int index)
         {
-            (_leftRow, _leftBlock, _leftIndex) = (null, block, index);
+            (_leftRow, _leftCells, _leftBlock, _leftIndex) = (null, null, block, index);
             return this;
         }
 
         public Candidate Right(StructuralRow row)
         {
-            (_rightRow, _rightBlock) = (row, null);
+            (_rightRow, _rightCells, _rightBlock) = (row, null, null);
+            return this;
+        }
+
+        public Candidate Right(object?[] cells)
+        {
+            (_rightRow, _rightCells, _rightBlock) = (null, cells, null);
             return this;
         }
 
         public Candidate Right(ITraceBlock block, int index)
         {
-            (_rightRow, _rightBlock, _rightIndex) = (null, block, index);
+            (_rightRow, _rightCells, _rightBlock, _rightIndex) = (null, null, block, index);
             return this;
         }
 

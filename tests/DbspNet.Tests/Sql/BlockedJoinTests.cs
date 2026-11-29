@@ -412,6 +412,95 @@ public class BlockedJoinTests
         }
     }
 
+    private static readonly string[] FanInDdl =
+    [
+        "CREATE TABLE f (k INT NOT NULL, id BIGINT NOT NULL, s VARCHAR)",
+        "CREATE TABLE d (k INT NOT NULL, amt BIGINT NOT NULL, name VARCHAR)",
+    ];
+
+    // One block entry matching many delta rows, on each side of the join, with and without a
+    // residual: the output equals the managed twin's, and the entry is decoded once, so every output
+    // row it joins shares its boxed cells (design-tpcdi-batch1 §8c cut 2). Decoding per row would
+    // box fresh cells for each output row.
+    [Theory]
+    [InlineData("SELECT f.id, f.s, d.amt, d.name FROM f JOIN d ON f.k = d.k")]
+    [InlineData("SELECT f.id, f.s, d.amt, d.name FROM f JOIN d ON f.k = d.k AND f.id < d.amt")]
+    public void BlockEntry_MatchingManyDeltaRows_IsDecodedOnce(string sql)
+    {
+        // The output delta must stay managed for its rows' cells to be observable: a spilled delta
+        // (the forced suites) decodes them again on read.
+        using var noStepSpill = SpillSettings.UseStepSpill(null);
+        CompiledQuery blocked;
+        using (TraceBlocksMode.Use(join: true, freezeEntries: 1, blockEntries: 4))
+        {
+            blocked = Compile(FanInDdl, sql);
+        }
+
+        CompiledQuery managed;
+        using (TraceBlocksMode.Use(join: false))
+        {
+            managed = Compile(FanInDdl, sql);
+        }
+
+        Assert.Equal(1, Blocked(blocked));
+        var op = blocked.Circuit.Operators.OfType<BlockedJoinOp>().Single();
+        const int FanIn = 40;
+
+        void Step()
+        {
+            blocked.Step();
+            managed.Step();
+            Assert.Equal(managed.Current, blocked.Current);
+        }
+
+        // Tick 1: the dimension side, frozen into blocks.
+        foreach (var q in new[] { blocked, managed })
+        {
+            q.Table("d").Insert([1, 1_000L, "dimension name"]);
+            q.Table("d").Insert([2, 2_000L, "other"]);
+        }
+
+        Step();
+        Assert.True(op.RightTrace.RunEntries.Count > 0, "the right trace never froze");
+
+        // Tick 2: many fact rows on one key probe the right trace's single block entry for it.
+        foreach (var q in new[] { blocked, managed })
+        {
+            for (var i = 0; i < FanIn; i++)
+            {
+                q.Table("f").Insert([1, (long)i, "fact " + i]);
+            }
+        }
+
+        Step();
+        var rows = blocked.Current.Select(e => e.Key).ToList();
+        Assert.Equal(FanIn, rows.Count);
+        Assert.All(rows, r => Assert.Same(rows[0][2], r[2]));
+        Assert.All(rows, r => Assert.Same(rows[0][3], r[3]));
+        Assert.True(op.LeftTrace.RunEntries.Count > 0, "the left trace never froze");
+
+        // Tick 3: many dimension rows on one key probe the left trace's block entries: each fact
+        // entry is shared by the rows it joins.
+        foreach (var q in new[] { blocked, managed })
+        {
+            for (var i = 0; i < FanIn; i++)
+            {
+                q.Table("d").Insert([1, 10_000L + i, "dim " + i]);
+            }
+        }
+
+        Step();
+        var byFact = blocked.Current.Select(e => e.Key).GroupBy(r => (long)r[0]!).ToList();
+        Assert.Equal(FanIn, byFact.Count);
+        foreach (var group in byFact)
+        {
+            var g = group.ToList();
+            Assert.Equal(FanIn, g.Count);
+            Assert.All(g, r => Assert.Same(g[0][0], r[0]));
+            Assert.All(g, r => Assert.Same(g[0][1], r[1]));
+        }
+    }
+
     [Fact]
     public void Compiler_EngagesBlocks_ForAStructuralInnerJoin_WithOrWithoutResidual()
     {
