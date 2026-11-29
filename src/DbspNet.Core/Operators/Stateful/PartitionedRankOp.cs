@@ -516,10 +516,13 @@ internal sealed class PartitionedRankOp<TInRow, TOutRow, TKey> : IOperator, ISna
         var rows = new List<(TInRow Row, long Weight)>();
         if (_store is not null)
         {
-            foreach (var (row, weight, _) in _store.Read(S(key), long.MinValue, long.MaxValue, needPrefix: false, out _))
+            var read = _store.Read(S(key), long.MinValue, long.MaxValue, needPrefix: false, out _);
+            foreach (var (row, weight, _) in read)
             {
                 rows.Add((As<TInRow>(row), weight));
             }
+
+            _store.Recycle(read); // copied
         }
         else if (_accum.TryGetValue(key, out var bucket))
         {

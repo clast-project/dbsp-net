@@ -103,6 +103,63 @@ internal sealed class OrderedPartitionStore
 
     private static readonly StructuralRow NoKey = new([]);
 
+    // Per-partition scratch kept across partitions instead of a list per read or change
+    // (docs/design-tpcdi-batch1.md §8g). Every buffer is empty between uses, so none holds a row past
+    // the call that filled it; a read's list is the caller's until it hands it back (Recycle).
+    private List<(StructuralRow Row, long Weight, long Value)>? _spare;
+    private readonly List<(StructuralRow Row, long Weight, long Value)> _raw = [];
+    private readonly List<(StructuralRow Row, long Weight, long Value)> _retract = [];
+    private readonly List<(StructuralRow Row, long Weight, long Value)> _change = [];
+
+    // A recycled list larger than this is dropped rather than kept (a huge partition's read).
+    internal const int KeepScratchRows = 1 << 16;
+
+    /// <summary>Lists reads have allocated (tests: a recycled list is reused, a kept one never is).</summary>
+    internal long ReadListsAllocated { get; private set; }
+
+    // A read's list: the one last handed back, else a new one.
+    private List<(StructuralRow Row, long Weight, long Value)> TakeList(int capacity = 0)
+    {
+        var list = _spare;
+        _spare = null;
+        if (list is null)
+        {
+            ReadListsAllocated++;
+            return new List<(StructuralRow Row, long Weight, long Value)>(capacity);
+        }
+
+        if (list.Capacity < capacity)
+        {
+            list.Capacity = capacity;
+        }
+
+        return list;
+    }
+
+    /// <summary>
+    /// The caller is done with a list <see cref="Read"/> or <see cref="ReadAround"/> returned: the
+    /// store may reuse it for a later read. A caller that keeps the rows does not call this, and then
+    /// no read ever touches its list.
+    /// </summary>
+    public void Recycle(List<(StructuralRow Row, long Weight, long Value)> rows)
+    {
+        rows.Clear();
+        if (rows.Capacity <= KeepScratchRows)
+        {
+            _spare = rows;
+        }
+    }
+
+    // An internal buffer is done: empty it, and drop what a huge partition grew it to.
+    private static void Done(List<(StructuralRow Row, long Weight, long Value)> buffer)
+    {
+        buffer.Clear();
+        if (buffer.Capacity > KeepScratchRows)
+        {
+            buffer.Capacity = 0;
+        }
+    }
+
     // A row's partition key: what a restored large partition, known by hash only, is matched by.
     private readonly Func<StructuralRow, StructuralRow>? _keyOf;
 
@@ -342,45 +399,7 @@ internal sealed class OrderedPartitionStore
 
         foreach (var (key, change) in byKey)
         {
-            EnsureLoaded(key);
-            if (_large.ContainsKey(key))
-            {
-                ApplyLarge(key, change);
-            }
-            else if (change.Count > _promoteAt)
-            {
-                // A bulk change alone past the threshold (a load, a restored partition): straight to
-                // chunks, never built as a sorted dictionary first.
-                PromoteWith(key, change);
-            }
-            else if (_cold is null)
-            {
-                ApplySmall(key, change);
-            }
-            else
-            {
-                // Into the cache (loaded once: nothing for a key the filter has never seen), and
-                // queued for the record.
-                if (!_small.ContainsKey(key))
-                {
-                    Load(key);
-                    added += CachedPartitionOverhead + ManagedSize.Row(key) + (_small[key].Count * perRow);
-                }
-
-                ApplySmall(key, change);
-                added += change.Count * perRow;
-                if (!_pending.TryGetValue(key, out var queued))
-                {
-                    _pending[key] = queued = new();
-                }
-
-                foreach (var (row, weight, _) in change)
-                {
-                    queued.Add((row, weight));
-                }
-
-                _keys.Add(key);
-            }
+            added += IntegrateOne(key, change, perRow);
         }
 
         if (added != 0)
@@ -391,15 +410,93 @@ internal sealed class OrderedPartitionStore
         PeakCachedPartitions = Math.Max(PeakCachedPartitions, _small.Count);
     }
 
+    /// <summary>
+    /// As <see cref="Integrate"/>, for a change the caller has already grouped by partition (§8g):
+    /// each group's rows, (row, weight, order value as <see cref="ValueOfRow"/> gives it), in the
+    /// order a list per partition would have held them. The groups are only read.
+    /// </summary>
+    internal void Integrate(Stateful.PartitionSlices<StructuralRow, (StructuralRow Row, long Weight, long Value)> groups)
+    {
+        if (groups.Rows == 0)
+        {
+            return;
+        }
+
+        // A cached row's estimated bytes, sampled as Integrate does (over the grouped order).
+        var perRow = _cold is null ? 0 : ManagedSize.MeanRow(groups.Rows, i => groups.ItemAt(i).Row) + CachedRowOverhead;
+        long added = 0;
+        for (var g = 0; g < groups.Count; g++)
+        {
+            _change.AddRange(groups.Slice(g));
+            added += IntegrateOne(groups.Key(g), _change, perRow);
+            Done(_change);
+        }
+
+        if (added != 0)
+        {
+            Interlocked.Add(ref _cacheBytes, added);
+        }
+
+        PeakCachedPartitions = Math.Max(PeakCachedPartitions, _small.Count);
+    }
+
+    // One partition's change; returns the cache bytes it added.
+    private long IntegrateOne(StructuralRow key, List<(StructuralRow Row, long Weight, long Value)> change, long perRow)
+    {
+        long added = 0;
+        EnsureLoaded(key);
+        if (_large.ContainsKey(key))
+        {
+            ApplyLarge(key, change);
+        }
+        else if (change.Count > _promoteAt)
+        {
+            // A bulk change alone past the threshold (a load, a restored partition): straight to
+            // chunks, never built as a sorted dictionary first.
+            PromoteWith(key, change);
+        }
+        else if (_cold is null)
+        {
+            ApplySmall(key, change);
+        }
+        else
+        {
+            // Into the cache (loaded once: nothing for a key the filter has never seen), and
+            // queued for the record.
+            if (!_small.ContainsKey(key))
+            {
+                Load(key);
+                added += CachedPartitionOverhead + ManagedSize.Row(key) + (_small[key].Count * perRow);
+            }
+
+            ApplySmall(key, change);
+            added += change.Count * perRow;
+            if (!_pending.TryGetValue(key, out var queued))
+            {
+                _pending[key] = queued = new();
+            }
+
+            foreach (var (row, weight, _) in change)
+            {
+                queued.Add((row, weight));
+            }
+
+            _keys.Add(key);
+        }
+
+        return added;
+    }
+
     /// <summary>The most partitions the cache held at the end of any <see cref="Integrate"/> (tests:
     /// what a step held at once).</summary>
     internal int PeakCachedPartitions { get; private set; }
 
     // A partition's raw content: the record's entries for it plus its queued changes (a cached
     // partition that emptied leaves the cache with its changes still queued).
+    // The list is the store's own buffer: the caller consumes it and calls Done.
     private List<(StructuralRow Row, long Weight, long Value)> RecordOf(StructuralRow key)
     {
-        var raw = new List<(StructuralRow Row, long Weight, long Value)>();
+        var raw = _raw;
         if (_keys.MayContain(key))
         {
             var visitor = new Collect(raw, this);
@@ -440,6 +537,8 @@ internal sealed class OrderedPartitionStore
                     rows[row] = current + weight;
                 }
             }
+
+            Done(_raw);
         }
 
         _small[key] = rows;
@@ -943,7 +1042,7 @@ internal sealed class OrderedPartitionStore
                 first = 0; // no partials: the caller folds from the start
             }
 
-            var rows = new List<(StructuralRow Row, long Weight, long Value)>();
+            var rows = TakeList();
             for (var c = first; c < chunks.Count && chunks[c].First <= to; c++)
             {
                 var chunk = chunks[c];
@@ -964,10 +1063,14 @@ internal sealed class OrderedPartitionStore
 
         // A small partition: already ordered and consolidated — from the cache, or (on blocks) read
         // once into it: the tick's own rows when new, otherwise probed and consolidated by sort.
-        var all = new List<(StructuralRow Row, long Weight, long Value)>();
+        var all = TakeList();
         if (_small.TryGetValue(key, out var small))
         {
-            all.Capacity = small.Count;
+            if (all.Capacity < small.Count)
+            {
+                all.Capacity = small.Count;
+            }
+
             foreach (var (row, weight) in small)
             {
                 all.Add((row, weight, ValueOf(row)));
@@ -991,6 +1094,7 @@ internal sealed class OrderedPartitionStore
                 }
             }
 
+            Done(_raw);
             all.RemoveAll(e => e.Weight == 0);
             if (all.Count > 0 && all.Count <= _promoteAt)
             {
@@ -1070,7 +1174,7 @@ internal sealed class OrderedPartitionStore
 
         atStart = first == 0;
         atEnd = last == chunks.Count - 1;
-        var rows = new List<(StructuralRow Row, long Weight, long Value)>();
+        var rows = TakeList();
         for (var c = first; c <= last; c++)
         {
             var chunk = chunks[c];
@@ -1094,7 +1198,7 @@ internal sealed class OrderedPartitionStore
             return;
         }
 
-        var raw = new List<(StructuralRow Row, long Weight, long Value)>();
+        var raw = _retract;
         var visitor = new Collect(raw, this);
         _cold!.Probe(key, ref visitor);
         if (raw.Count == 0)
@@ -1108,6 +1212,7 @@ internal sealed class OrderedPartitionStore
             retract.Add(key, row, new Z64(-weight));
         }
 
+        Done(_retract);
         _cold.Integrate(retract.Build());
     }
 
@@ -1160,6 +1265,7 @@ internal sealed class OrderedPartitionStore
             else
             {
                 change.AddRange(RecordOf(key));
+                Done(_raw);
             }
 
             RetractColdKey(key);

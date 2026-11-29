@@ -43,6 +43,8 @@ namespace DbspNet.Core.Operators.Stateful;
 /// <typeparam name="TAgg">The aggregator's per-frame output (the new columns).</typeparam>
 /// <typeparam name="TOutRow">The widened output row type (base ⧺ aggregate columns).</typeparam>
 /// <typeparam name="TKey">The PARTITION BY key type.</typeparam>
+[System.Diagnostics.CodeAnalysis.SuppressMessage(
+    "Design", "CA1001", Justification = "The side views are their own reusable enumerators; disposing one only ends an enumeration.")]
 internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
     : IOperator, ISnapshotable, IIntrospectable, ISnapshotOrder, IStoreSnapshot
     where TInRow : notnull
@@ -76,6 +78,18 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
     // with partial aggregates; _accum then stays empty. Only for structural rows and keys
     // (TInRow = TKey = StructuralRow), without frontier GC.
     private readonly Blocks.OrderedPartitionStore? _store;
+
+    // Per-partition scratch (docs/design-tpcdi-batch1.md §8g): the tick's delta grouped once into a
+    // buffer kept across ticks, which also feeds the store; one partition's delta, union and aggregate
+    // views reused from partition to partition. Each is emptied when its partition is done.
+    private PartitionSlices<StructuralRow, (StructuralRow Row, long Weight, long Value)>? _slices;
+    private readonly PartitionDelta _partition = new(0);
+    private Dictionary<TInRow, (long Dw, bool Seen)>? _dws;
+    private long[] _olds = [];
+    private readonly List<Entry> _gone = [];
+    private readonly List<Entry> _union = [];
+    private readonly SideView _oldSide = new(old: true);
+    private readonly SideView _newSide = new(old: false);
 
     // Incremental checkpoints (docs/design-durable-state.md §1f, increment 3): the snapshot is
     // the integral of the input, so the change since the last checkpoint is the inputs since.
@@ -202,9 +216,13 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
         _changes.Record(delta);
         var builder = Blocks.DeltaSpill.For<TOutRow, Z64>(_output.DeltaFormat, _lastOutputSize);
 
-        if (!delta.IsEmpty)
+        if (!delta.IsEmpty && _store is not null)
         {
-            // Per touched partition: the value range the delta spans (it bounds which output rows
+            StepGrouped(delta, builder);
+        }
+        else if (!delta.IsEmpty)
+        {
+            // Managed state. Per touched partition: the value range the delta spans (it bounds which output rows
             // must be recomputed) and the delta's rows; fault in cold partitions.
             var touched = new Dictionary<TKey, PartitionDelta>(_accum.Comparer);
             foreach (var (row, dw) in delta)
@@ -226,11 +244,6 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
 
             // Integrate.
             var tIntegrate = Blocks.BlockTraceProfile.Now();
-            if (_store is not null)
-            {
-                IntegrateBlocks([.. delta.Select(kv => (kv.Key, kv.Value.Value))]);
-            }
-            else
             foreach (var (row, dw) in delta)
             {
                 var key = _partitionOf(row);
@@ -287,12 +300,80 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
         _output.SetCurrent(result);
     }
 
+    // The blocked step (§8g): the delta grouped by partition into the kept buffer, integrated from
+    // it, then each partition recomputed through the one reused PartitionDelta. Partitions come in
+    // order of first appearance, each with its rows in delta order.
+    private void StepGrouped(ZSet<TInRow, Z64> delta, ZSetBuilder<TOutRow, Z64> builder)
+    {
+        var slices = _slices ??= new PartitionSlices<StructuralRow, (StructuralRow Row, long Weight, long Value)>(null);
+        slices.Begin(delta.Count);
+        foreach (var (row, _) in delta)
+        {
+            var key = _partitionOf(row);
+            if (_lazy is not null)
+            {
+                Fault(key);
+            }
+
+            slices.Assign(S(key));
+        }
+
+        slices.Seal();
+        var i = 0;
+        foreach (var (row, dw) in delta)
+        {
+            slices.Place(i++, (S(row), dw.Value, _orderValueOf?.Invoke(row) ?? 0L));
+        }
+
+        var tIntegrate = Blocks.BlockTraceProfile.Now();
+        _store!.Integrate(slices);
+        var tRecompute = Blocks.BlockTraceProfile.Now();
+        if (Blocks.BlockTraceProfile.Enabled)
+        {
+            Blocks.BlockTraceProfile.Section(8, tIntegrate, delta.Count);
+        }
+
+        var pd = _partition;
+        for (var g = 0; g < slices.Count; g++)
+        {
+            var rows = slices.Slice(g);
+            pd.Reset(rows[0].Value);
+            foreach (var (row, dw, v) in rows)
+            {
+                pd.Add(As<TInRow>(row), dw, v);
+            }
+
+            RecomputePartition(builder, As<TKey>(slices.Key(g)), pd);
+        }
+
+        pd.Reset(0);
+        if (pd.Rows.Capacity > PartitionSlices<StructuralRow, int>.KeepRows)
+        {
+            pd.Rows.Capacity = 0;
+        }
+
+        slices.Release();
+        _store.EndTick();
+        if (Blocks.BlockTraceProfile.Enabled)
+        {
+            Blocks.BlockTraceProfile.Section(9, tRecompute, slices.Count);
+        }
+    }
+
     // One partition's share of a tick's delta.
     private sealed class PartitionDelta(long first)
     {
         public long Min = first;
         public long Max = first;
         public readonly List<(TInRow Row, long Dw)> Rows = new();
+
+        // For the next partition (the blocked step reuses one).
+        public void Reset(long v)
+        {
+            Rows.Clear();
+            Min = v;
+            Max = v;
+        }
 
         public void Add(TInRow row, long dw, long v)
         {
@@ -367,23 +448,43 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
     private List<Entry> ReadUnion(StructuralRow key, PartitionDelta pd, long from, long to, bool needPrefix, out object? before)
     {
         var current = _store!.Read(key, from, to, needPrefix, out before);
+        try
+        {
+            return ReadUnionOf(current, pd);
+        }
+        finally
+        {
+            _store.Recycle(current); // consumed: the union holds the rows now
+        }
+    }
+
+    private List<Entry> ReadUnionOf(List<(StructuralRow Row, long Weight, long Value)> current, PartitionDelta pd)
+    {
 
         // The common shape of a bulk load: a one-row partition whose row the delta brought.
         if (current.Count == 1 && pd.Rows.Count == 1 && As<TInRow>(current[0].Row).Equals(pd.Rows[0].Row))
         {
             var (row, weight, value) = current[0];
-            return [new Entry(As<TInRow>(row), weight - pd.Rows[0].Dw, weight, value)];
+            _union.Add(new Entry(As<TInRow>(row), weight - pd.Rows[0].Dw, weight, value));
+            return _union;
         }
 
         // One lookup per row read: the delta's weight, and whether the row was found — a delta row
         // never found was taken out entirely.
-        var dws = new Dictionary<TInRow, (long Dw, bool Seen)>(pd.Rows.Count);
+        var dws = _dws ??= new Dictionary<TInRow, (long Dw, bool Seen)>();
+
         foreach (var (row, dw) in pd.Rows)
         {
             dws[row] = (dw, false);
         }
 
-        var olds = new long[current.Count];
+        if (_olds.Length < current.Count)
+        {
+            _olds = new long[Math.Max(current.Count, _olds.Length * 2)];
+        }
+
+        var olds = _olds;
+
         for (var i = 0; i < current.Count; i++)
         {
             ref var slot = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef(dws, As<TInRow>(current[i].Row));
@@ -398,7 +499,7 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
             }
         }
 
-        var gone = new List<Entry>();
+        var gone = _gone;
         foreach (var (row, (dw, seen)) in dws)
         {
             if (!seen)
@@ -412,7 +513,7 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
             gone.Sort(CompareEntries);
         }
 
-        var rows = new List<Entry>(current.Count + gone.Count);
+        var rows = _union;
         var g = 0;
         for (var i = 0; i < current.Count; i++)
         {
@@ -431,6 +532,18 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
             rows.Add(gone[g++]);
         }
 
+        gone.Clear();
+        dws.Clear();
+        if (dws.EnsureCapacity(0) > PartitionSlices<StructuralRow, int>.KeepRows)
+        {
+            _dws = null;
+        }
+
+        if (_olds.Length > PartitionSlices<StructuralRow, int>.KeepRows)
+        {
+            _olds = [];
+        }
+
         return rows;
     }
 
@@ -446,6 +559,23 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
     /// <summary>Recompute the output rows of one partition whose frame the delta could have
     /// changed, on both sides of the delta, and emit the difference.</summary>
     private void RecomputePartition(ZSetBuilder<TOutRow, Z64> builder, TKey key, PartitionDelta pd)
+    {
+        try
+        {
+            Recompute(builder, key, pd);
+        }
+        finally
+        {
+            // The union is done with: no row outlives its partition here.
+            _union.Clear();
+            if (_union.Capacity > PartitionSlices<StructuralRow, int>.KeepRows)
+            {
+                _union.Capacity = 0;
+            }
+        }
+    }
+
+    private void Recompute(ZSetBuilder<TOutRow, Z64> builder, TKey key, PartitionDelta pd)
     {
         var whole = _orderValueOf is null;
 
@@ -523,8 +653,14 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
         Optional<TAgg> wholeOld = default, wholeNew = default;
         if (whole)
         {
-            wholeOld = _aggregator.Compute(ZSet.FromEntries(rows.Where(e => e.Old != 0).Select(e => (e.Row, new Z64(e.Old)))));
-            wholeNew = _aggregator.Compute(ZSet.FromEntries(rows.Where(e => e.New != 0).Select(e => (e.Row, new Z64(e.New)))));
+            // Aggregate each side of the rows read directly (§8g): no Z-set is built to hold them.
+            // The views are valid for the call only, as Update's afterMultiset already is.
+            _oldSide.Over(rows);
+            wholeOld = _aggregator.Compute(_oldSide);
+            _newSide.Over(rows);
+            wholeNew = _aggregator.Compute(_newSide);
+            _oldSide.Over(null);
+            _newSide.Over(null);
         }
 
         foreach (var e in rows)
@@ -974,6 +1110,115 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
     }
 
     public string SchemaFingerprint => _snapshotCodec?.SchemaFingerprint ?? string.Empty;
+
+    /// <summary>
+    /// One side (before or after the delta) of a partition's rows as a multiset, read in place
+    /// (§8g): the rows of non-zero weight on that side, in the rows' order, as the Z-set built from
+    /// them enumerated. Rows are distinct, so no consolidation is needed. One enumerator is reused;
+    /// an enumeration started while it is in use gets its own.
+    /// </summary>
+    private sealed class SideView(bool old) : IMultiset<TInRow, Z64>, IEnumerator<KeyValuePair<TInRow, Z64>>
+    {
+        private static readonly List<Entry> None = [];
+        private List<Entry> _rows = None;
+        private int _at = -1;
+        private bool _busy;
+
+        public void Over(List<Entry>? rows)
+        {
+            _rows = rows ?? None;
+            _busy = false;
+            _at = -1;
+        }
+
+        private long W(Entry e) => old ? e.Old : e.New;
+
+        public bool IsEmpty
+        {
+            get
+            {
+                foreach (var e in _rows)
+                {
+                    if (W(e) != 0)
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+        }
+
+        public Z64 WeightOf(TInRow key)
+        {
+            foreach (var e in _rows)
+            {
+                if (W(e) != 0 && e.Row.Equals(key))
+                {
+                    return new Z64(W(e));
+                }
+            }
+
+            return new Z64(0);
+        }
+
+        public Z64 SumWeights()
+        {
+            long sum = 0;
+            foreach (var e in _rows)
+            {
+                sum += W(e);
+            }
+
+            return new Z64(sum);
+        }
+
+        public IEnumerator<KeyValuePair<TInRow, Z64>> GetEnumerator()
+        {
+            if (_busy)
+            {
+                return Walk(_rows);
+            }
+
+            _busy = true;
+            _at = -1;
+            return this;
+        }
+
+        private IEnumerator<KeyValuePair<TInRow, Z64>> Walk(List<Entry> rows)
+        {
+            foreach (var e in rows)
+            {
+                if (W(e) != 0)
+                {
+                    yield return new KeyValuePair<TInRow, Z64>(e.Row, new Z64(W(e)));
+                }
+            }
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+
+        public KeyValuePair<TInRow, Z64> Current => new(_rows[_at].Row, new Z64(W(_rows[_at])));
+
+        object System.Collections.IEnumerator.Current => Current;
+
+        public bool MoveNext()
+        {
+            while (++_at < _rows.Count)
+            {
+                if (W(_rows[_at]) != 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public void Reset() => _at = -1;
+
+        public void Dispose() => _busy = false;
+    }
 
     /// <summary>A dictionary-backed weighted multiset grown one entry at a time,
     /// used as the running frame in <see cref="RecomputeRunningRange"/>. Add is

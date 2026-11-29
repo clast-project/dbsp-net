@@ -213,6 +213,10 @@ pin `76dbce8`).**
 - **CI (ivm-bench #123, pin `d794222`, merged 2026-11-29):** batch 1 **36.0 s** against Feldera's 42 s.
   #120 at `da8f827` was 43.4 / 44.3 s, so −19%. Locally, pin against pin, the drain is −16%, so the
   local A/B tracks CI (§8f).
+- **Cut 3 shipped (§8g):** the window operators' per-partition scratch, widened beyond §8c's two sites,
+  default-on. SF=3 batch 1 allocates 2.69 GiB less (37.95 → 35.26). The Linux timing A/B: drain −1.8%,
+  GC pause −11%. Views identical, Nexmark flat. The three cuts together are −23% of batch 1's
+  allocation (45.76 → 35.26).
 
 ## 0. Why, and the target
 
@@ -1318,3 +1322,122 @@ branch.
 **Next.**
 - The rest of §8c: window scratch (3), md5 over `||` (4), key row per new group (5). GiB removed stays
   the ranking. The heap-count result gives no reason to re-rank by object count.
+
+### 8g. Cut 3 built: window per-partition scratch (2026-11-29)
+
+**Measured first.** Exact counters at the two sites §8c named (a measurement-only instrument in
+`AllocCensus`, never committed; `~/tpcdi-ab/census5.py`, runs `w0` / `w0b`). Z-set bytes are the
+thread's allocation across their construction. List bytes are the list and every array it grew
+through, worked out from its capacity; they agree with the sampled `(row, weight, value)[]` arrays
+(0.84 GiB counted, 0.82 sampled).
+
+| site | GiB | objects |
+|---|--:|--:|
+| whole-partition LINQ Z-sets (`PartitionedWindowAggregateOp`) | 0.42 | 1.05M sets (782K in op 168, `trades`) |
+| `OrderedPartitionStore` read lists | 0.37 | 1.89M lists |
+| **the two named sites** | **0.79** | |
+| store `Integrate`'s per-partition lists | 0.38 | 0.94M lists |
+| window aggregate's union scratch after the read | 0.37 | |
+| window offset's union and slot scratch after the read | 0.36 | |
+| store merge lists (`ApplyLarge`, `PromoteWith`) | 0.09 | |
+| framed per-row Z-sets (`FrameFor`, running singletons) | 0 | batch 1 has none |
+
+- The two named sites came in under the 1 GiB bar. The cut was widened to all of the scratch above
+  (~2.0 GiB), with the same bar over the wider set.
+- Even op 168 has only 541 MiB of scratch in its 1,618 MiB. The rest is output rows, delta grouping
+  lists and boxed enumerators.
+
+**What changed.**
+- **The delta is grouped once** (`PartitionSlices`). Both window operators group a tick's delta by
+  partition into one flat buffer the operator keeps across ticks: two passes over the delta, no list
+  per partition. Groups come in order of first appearance and keep the delta's row order, as the
+  dictionary of lists did. The store integrates from the groups (`Integrate(PartitionSlices)`), so the
+  two flat copies of the delta the operators built for it are gone, and so is the second
+  partition-key row per delta row. The buffer drops every reference at the step's end, and any part
+  of it past 65,536 rows.
+- **A store read's list is the caller's** until it hands it back (`Recycle`). The store reuses only a
+  list handed back, emptied. A reader that keeps a list never calls `Recycle`, so no later read
+  touches it. All four readers hand theirs back: window aggregate, offset, rank and TOP-K. The store's
+  own probe and retraction buffers are reused and emptied after each use.
+- **Union scratch is reused** in both operators (the delta-weight map, old weights, removed rows,
+  the union, slots and marks), emptied when each partition is done.
+- **A whole-partition aggregate reads the rows in place.** `Compute` is handed a view of one side of
+  the union (`SideView`): the rows of non-zero weight on that side, in the union's order, which is the
+  order the Z-set built from them enumerated, so floating-point folds are unchanged. The view is valid
+  only during the call, as `Update`'s `afterMultiset` already was. No in-tree aggregator keeps it.
+- Left as they were: the write-back caches (0.61 GiB of final state), frame Z-sets for bounded and
+  non-partial running frames (none in batch 1), and the managed (non-blocked) state's own lists.
+- The temporary switch `DBSPNET_WINDOW_SCRATCH` is gone.
+
+**Tests (`WindowScratchTests`, 25 cases).**
+- Identity, nine window shapes, serially and at W=2, 30 ticks of inserts, deletes, partial
+  retractions and emptied partitions, on blocked state with tiny chunks (promote at 4, chunks of 3) and
+  a cold record:
+  - whole-partition SUM / COUNT / COUNT(*) / AVG / MIN / MAX, integer and floating;
+  - running RANGE frames with and without partials, ascending and descending;
+  - bounded RANGE frames;
+  - LAG / LEAD and FIRST_VALUE / LAST_VALUE (positional: the engine rejects ROWS frames for
+    aggregates);
+  - ROW_NUMBER, and RANK under a TOP-K filter.
+- While the switch existed, the identity check compared scratch on against off. On the final code it
+  compares blocked state, where all the scratch lives, against managed state.
+- Escape: a list a read handed out and the reader kept keeps its rows while every partition is read
+  and recycled after it, through `Read` and `ReadAround`. A recycled list is emptied, then reused for
+  every later read with no new list allocated.
+- No intermediate Z-set: an aggregator that records what it was handed, on managed and blocked state,
+  is never handed a `ZSet`.
+- Grouping order, and `Release` dropping every reference.
+- Mutants, run on the measured code and again on the final code (9 there), all caught:
+  - restoring the LINQ Z-sets;
+  - `Recycle` not emptying the list;
+  - a read reusing a list it handed out;
+  - not emptying the union, the reused partition delta, the offset entries, the store's change buffer
+    or its probe buffer;
+  - `Release` keeping references.
+- Step spill is off, since a spilled delta re-reads its rows.
+- Suites on the final code:
+  - default: 3979 passed;
+  - forced: the two `StateAttributionTests` that fail on HEAD under forced (§8e), plus one
+    `GcSurvivalTests` flake, which passes 10/10 alone under the same env (as in §8e);
+  - forced+critical: only the two `StateAttributionTests`.
+  - The measured binary passed the same: forced and forced+critical failed only those two.
+
+**Allocation (native census, SF=3, W=12, as §8a; GiB).**
+
+| | before (`d794222`) | measured arm, instrument on | final |
+|---|--:|--:|--:|
+| batch 1, drain + output | 37.95 | 35.26 (off arm 38.00) | **35.26** |
+| step | 33.38 | 30.68 | 30.68 |
+| WindowAggregate ×30 | 4.79 | 3.00 | 3.00 |
+| WindowOffset ×8 | 2.91 | 2.08 | 2.10 |
+| sampled objects in operator steps | 455M | | 425M |
+
+- **−2.69 GiB, −30M objects**, more than the 2.0 GiB of scratch measured, because the delta is no
+  longer copied twice for the store and each delta row's partition key is built once.
+- Every view's row count and digest are identical to `c3` in every run.
+
+**Timing (`ivm-knobs.sh` arms `win1` / `win0`: Linux container, 12 CPUs, 26 GB, DATAS off,
+`CallCountingDelayMs=0`, `IVM_GC_EVENTS=1` in both, 5 interleaved rounds; medians).**
+
+| | drain s (r1–r5) | drain | drain + output | ex-GC | GC pause | GCs gen0 / 1 / 2 | promoted GB | alloc GiB |
+|---|---|--:|--:|--:|--:|--:|--:|--:|
+| per-partition lists | 8.73 / 8.56 / 8.50 / 8.48 / 8.87 | 8.56 | 9.84 | 6.77 | 1.95 | 9 / 3 / 5 | 21.6 | 35.75 |
+| scratch | 8.58 / 8.25 / 8.16 / 8.41 / 8.48 | **8.41** | **9.55** | 6.59 | **1.74** | 8 / 3 / 5 | 20.1 | 32.98 |
+
+- Drain −1.8%, faster in every round; drain + output −2.9%; ex-GC −2.7%; GC pause −11%; promoted −7%.
+- Smaller than cuts 1 and 2 per GiB. The scratch was short-lived and mostly died in gen0.
+- Views identical in all ten runs.
+
+**Nexmark gate (`nx-linux.sh`, 3M events, W=1 and W=14, 3 interleaved rounds).**
+- Geomean lists / scratch: 1.004 at W=1 (17 queries) and 1.012 at W=14 (16).
+- No query is slower beyond −7% in all three rounds. The nearest are W=14 q1 (1.12 / 1.08 / 1.01)
+  and q16 (1.10 / 1.08 / 0.98), neither with a window operator.
+- The window queries are flat: q5 1.01 / 0.96, q7 1.02, q8 0.99 / 1.04, q12 0.98 / 1.00 (W=1 / W=14).
+  Nexmark compiles typed, so only the whole-partition view reaches it.
+
+**After measuring.** The final code removes the switch, the old paths and the census counters (with
+reused buffers they would over-count; the per-operator profile measures the same thing). Allocation
+and all three suites were re-run on it. Timing and Nexmark were not: the final code is the measured
+arm minus the switch's branches.
+
+**Next.** §8c's cut 4 (md5 over `||`, ~1.3 GiB) and cut 5 (a key row only for a new group, ~1.2 GiB).

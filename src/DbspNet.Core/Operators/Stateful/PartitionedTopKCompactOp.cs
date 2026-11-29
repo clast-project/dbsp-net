@@ -444,13 +444,16 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
         }
 
         var acc = new WindowCut(_function, _limit, _sortKeyOnly, dst);
-        foreach (var (row, weight, _) in _store!.Read(S(key), long.MinValue, long.MaxValue, needPrefix: false, out _))
+        var read = _store!.Read(S(key), long.MinValue, long.MaxValue, needPrefix: false, out _);
+        foreach (var (row, weight, _) in read)
         {
             if (!acc.Offer(As<TRow>(row), weight))
             {
                 break;
             }
         }
+
+        _store.Recycle(read); // the window cut holds what it kept
     }
 
     // The tick's scratch: kept for reuse unless a bulk tick grew it (Clear keeps capacity).

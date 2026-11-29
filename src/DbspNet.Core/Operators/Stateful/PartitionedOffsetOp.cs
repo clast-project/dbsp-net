@@ -181,14 +181,32 @@ internal sealed class PartitionedOffsetOp<TInRow, TOutRow, TKey> : IOperator, IS
     // A row of a touched neighbourhood before (Old) and after (New) the delta.
     private readonly record struct Entry(TInRow Row, long Old, long New);
 
+    // Per-partition scratch (docs/design-tpcdi-batch1.md §8g): the tick's delta grouped once into a
+    // kept buffer that also feeds the store, and one partition's union, slots and marks reused from
+    // partition to partition. Each is emptied when its partition is done.
+    private PartitionSlices<StructuralRow, (StructuralRow Row, long Weight, long Value)>? _slices;
+    private readonly List<(TInRow Row, long Dw)> _change = [];
+    private Dictionary<TInRow, (long Dw, bool Seen)>? _dws;
+    private List<Entry> _entries = [];
+    private List<Entry> _merged = [];
+    private readonly List<(TInRow Row, long Dw)> _gone = [];
+    private readonly List<int> _oldSlots = [];
+    private readonly List<int> _newSlots = [];
+    private bool[] _affected = [];
+    private Comparison<(TInRow Row, long Dw)>? _goneOrder;
+
     // The blocked step: integrate, then per touched partition recompute only the rows whose
     // offset values the change can reach — within _reach slots of a changed row, on either side of
     // the delta — and emit their old outputs retracted and new ones inserted (the builder cancels
     // what did not change). FIRST_VALUE/LAST_VALUE read the partition's ends: those read it whole.
+    // The delta grouped by partition into the kept buffer (§8g): partitions in order of first
+    // appearance, each with its rows in delta order.
     private void StepStore(ZSet<TInRow, Z64> delta, ZSetBuilder<TOutRow, Z64> builder)
     {
-        var touched = new Dictionary<TKey, List<(TInRow Row, long Dw)>>(_accum.Comparer);
-        foreach (var (row, dw) in delta)
+        var slices = _slices ??= new PartitionSlices<StructuralRow, (StructuralRow Row, long Weight, long Value)>(null);
+        var valueOf = _store!.ValueOfRow;
+        slices.Begin(delta.Count);
+        foreach (var (row, _) in delta)
         {
             var key = _partitionOf(row);
             if (_lazy is not null)
@@ -196,24 +214,74 @@ internal sealed class PartitionedOffsetOp<TInRow, TOutRow, TKey> : IOperator, IS
                 Fault(key);
             }
 
-            if (!touched.TryGetValue(key, out var list))
+            slices.Assign(S(key));
+        }
+
+        slices.Seal();
+        var i = 0;
+        foreach (var (row, dw) in delta)
+        {
+            slices.Place(i++, (S(row), dw.Value, valueOf(S(row))));
+        }
+
+        _store.Integrate(slices);
+        for (var g = 0; g < slices.Count; g++)
+        {
+            foreach (var (row, dw, _) in slices.Slice(g))
             {
-                touched[key] = list = new();
+                _change.Add((As<TInRow>(row), dw));
             }
 
-            list.Add((row, dw.Value));
+            RecomputeAround(builder, As<TKey>(slices.Key(g)), _change);
+            _change.Clear();
         }
 
-        IntegrateStore(delta.Select(kv => (kv.Key, kv.Value.Value)));
-        foreach (var (key, change) in touched)
+        if (_change.Capacity > PartitionSlices<StructuralRow, int>.KeepRows)
         {
-            RecomputeAround(builder, key, change);
+            _change.Capacity = 0;
         }
 
-        _store!.EndTick();
+        slices.Release();
+        _store.EndTick();
     }
 
     private void RecomputeAround(ZSetBuilder<TOutRow, Z64> builder, TKey key, List<(TInRow Row, long Dw)> change)
+    {
+        try
+        {
+            RecomputeAroundCore(builder, key, change);
+        }
+        finally
+        {
+            ReleaseScratch();
+        }
+    }
+
+    // The partition is done: every buffer emptied, and dropped past what a huge partition grew it to.
+    private void ReleaseScratch()
+    {
+        const int keep = PartitionSlices<StructuralRow, int>.KeepRows;
+        Array.Clear(_affected, 0, Math.Min(_affected.Length, Math.Max(_entries.Count, _merged.Count)));
+        _entries.Clear();
+        _merged.Clear();
+        _gone.Clear();
+        _oldSlots.Clear();
+        _newSlots.Clear();
+        _dws?.Clear();
+        if (_entries.Capacity > keep || _merged.Capacity > keep || _oldSlots.Capacity > keep || _newSlots.Capacity > keep
+            || _affected.Length > keep || (_dws?.EnsureCapacity(0) ?? 0) > keep)
+        {
+            _entries = [];
+            _merged = [];
+            _gone.Capacity = 0;
+            _oldSlots.Capacity = 0;
+            _newSlots.Capacity = 0;
+            _affected = [];
+            _dws = null;
+        }
+    }
+
+    private void RecomputeAroundCore(ZSetBuilder<TOutRow, Z64> builder, TKey key, List<(TInRow Row, long Dw)> change)
     {
         long lo = long.MaxValue, hi = long.MinValue;
         var valueOf = _store!.ValueOfRow;
@@ -232,14 +300,19 @@ internal sealed class PartitionedOffsetOp<TInRow, TOutRow, TKey> : IOperator, IS
             : _store.ReadAround(S(key), lo, hi, (2 * _reach) + 1, out atStart, out atEnd);
 
         // The union: what was read (after the delta), the delta subtracted, removed rows merged in.
-        var dws = new Dictionary<TInRow, (long Dw, bool Seen)>(change.Count);
+        var dws = _dws ??= new Dictionary<TInRow, (long Dw, bool Seen)>();
         foreach (var (row, dw) in change)
         {
             dws[row] = (dw, false);
         }
 
-        var entries = new List<Entry>(current.Count + change.Count);
-        var gone = new List<(TInRow Row, long Dw)>();
+        var entries = _entries;
+        if (entries.Capacity < current.Count + change.Count)
+        {
+            entries.Capacity = current.Count + change.Count;
+        }
+
+        var gone = _gone;
         foreach (var (row, weight, _) in current)
         {
             var r = As<TInRow>(row);
@@ -254,6 +327,8 @@ internal sealed class PartitionedOffsetOp<TInRow, TOutRow, TKey> : IOperator, IS
             entries.Add(new Entry(r, old, weight));
         }
 
+        _store.Recycle(current); // consumed: the entries hold the rows now
+
         foreach (var (row, (dw, seen)) in dws)
         {
             if (!seen)
@@ -264,8 +339,13 @@ internal sealed class PartitionedOffsetOp<TInRow, TOutRow, TKey> : IOperator, IS
 
         if (gone.Count > 0)
         {
-            gone.Sort((a, b) => _order.Compare(a.Row, b.Row));
-            var merged = new List<Entry>(entries.Count + gone.Count);
+            gone.Sort(_goneOrder ??= (a, b) => _order.Compare(a.Row, b.Row));
+            var merged = _merged;
+            if (merged.Capacity < entries.Count + gone.Count)
+            {
+                merged.Capacity = entries.Count + gone.Count;
+            }
+
             var g = 0;
             foreach (var e in entries)
             {
@@ -288,18 +368,23 @@ internal sealed class PartitionedOffsetOp<TInRow, TOutRow, TKey> : IOperator, IS
 
         // Each side's slots (an entry of weight w fills w consecutive slots), and the entries whose
         // output can change: within _reach slots of a changed entry on either side.
-        var oldSlots = Slots(entries, old: true);
-        var newSlots = Slots(entries, old: false);
-        var affected = new bool[entries.Count];
+        var oldSlots = Slots(entries, old: true, _oldSlots);
+        var newSlots = Slots(entries, old: false, _newSlots);
+        if (_affected.Length < entries.Count)
+        {
+            _affected = new bool[Math.Max(entries.Count, _affected.Length * 2)];
+        }
+
+        var affected = _affected; // cleared up to the entries when the last partition was done
+
         Mark(oldSlots, entries, affected);
         Mark(newSlots, entries, affected);
         Emit(builder, entries, oldSlots, affected, atStart, atEnd, sign: -1);
         Emit(builder, entries, newSlots, affected, atStart, atEnd, sign: +1);
     }
 
-    private static List<int> Slots(List<Entry> entries, bool old)
+    private static List<int> Slots(List<Entry> entries, bool old, List<int> slots)
     {
-        var slots = new List<int>(entries.Count);
         for (var i = 0; i < entries.Count; i++)
         {
             for (var c = old ? entries[i].Old : entries[i].New; c > 0; c--)
@@ -315,7 +400,7 @@ internal sealed class PartitionedOffsetOp<TInRow, TOutRow, TKey> : IOperator, IS
     {
         if (_readsEnds)
         {
-            Array.Fill(affected, true);
+            affected.AsSpan(0, entries.Count).Fill(true);
             return;
         }
 
