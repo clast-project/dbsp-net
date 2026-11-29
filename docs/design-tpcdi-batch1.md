@@ -151,6 +151,20 @@ pin `76dbce8`).**
       The extra ~160 CPU-s with no speedup looks like spinning or contention that grows with the core count:
       server GC sizes itself to the CPUs it sees (~27 heaps and GC threads on CI, 12 locally), and the Zen 5
       VM spans several CCDs. Next: a CI A/B with `DOTNET_GCHeapCount=12`.
+    - **CI A/B, server GC capped at 12 heaps (`DOTNET_GCHeapCount=0xC`): rejected.** Throwaway branch
+      `dbspnet-gcheap12` (#120 plus that one env line), `dbspnet,feldera` SF10 dispatches. Two of three
+      landed on runner000000 (one port 9000, one cancelled after 19 s).
+
+      | CI SF10, runner000001 | DbspNet b1 | DbspNet CPU-s | Feldera b1 |
+      |---|--:|--:|--:|
+      | controls (#120 branch; 3 runs) | 43.4 / 44.3 / 41.9 s | 532 / 550 / 515 | 42.3 / 41.8 / 41.9 s |
+      | 12 heaps (run 46204043553) | **54.2 s** | 526 | 41.6 s |
+
+      CPU-s didn't move, so the extra heaps aren't burning the extra CPU. Fewer heaps just mean fewer GC
+      threads and longer pauses (+10 s of wall time). The ~+35% CPU against the M4 (389 CPU-s) is in the
+      work itself on x64/Zen 5, not in heap-count spinning. Our CI batch 1 also varies ±1.2 s between
+      runs against Feldera's ±0.3 s; the control that tied (41.9 s each) shows the gap is 0–6%, not a
+      steady 6%.
   - Landmine: ivm-bench's datagen once silently produced a short SF=3 set (trade tables at 7–13%,
     2.73M batch-1 rows, Feldera 7.5 s). Check the "Batch 1 loaded source insert rows=" line before
     trusting a local harness number; the script now does.
