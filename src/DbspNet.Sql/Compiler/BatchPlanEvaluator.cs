@@ -203,7 +203,7 @@ internal static class BatchPlanEvaluator
                 vs[i] = delegates[i](row);
             }
 
-            builder.Add(ctx.Codec.BuildRow(outSchema, vs), w);
+            builder.Add(ctx.Codec.AdoptRow(outSchema, vs), w);
         }
 
         return builder.Build();
@@ -531,7 +531,7 @@ internal static class BatchPlanEvaluator
                 kvs[i] = keyFns[i](row);
             }
 
-            var key = ctx.Codec.BuildRow(groupKeySchema, kvs);
+            var key = ctx.Codec.AdoptRow(groupKeySchema, kvs);
             if (!groups.TryGetValue(key, out var gb))
             {
                 gb = new ZSetBuilder<StructuralRow, Z64>();
@@ -563,7 +563,7 @@ internal static class BatchPlanEvaluator
                 vs[groupCount + i] = sqlAggs[i].Compute(groupZSet);
             }
 
-            result.Add(ctx.Codec.BuildRow(plan.Schema, vs), Z64.One);
+            result.Add(ctx.Codec.AdoptRow(plan.Schema, vs), Z64.One);
         }
 
         return result.Build();
@@ -1085,7 +1085,7 @@ internal static class BatchPlanEvaluator
             var vs = new object?[row.Count + 1];
             for (var i = 0; i < row.Count; i++) { vs[i] = row[i]; }
             vs[row.Count] = scalar;
-            builder.Add(ctx.Codec.BuildRow(schema, vs), w);
+            builder.Add(ctx.Codec.AdoptRow(schema, vs), w);
         }
 
         return builder.Build();
@@ -1135,7 +1135,7 @@ internal static class BatchPlanEvaluator
             }
 
             vs[row.Count] = scalar;
-            builder.Add(codec.BuildRow(null, vs), w);
+            builder.Add(codec.AdoptRow(null, vs), w);
         }
 
         return builder.Build();
@@ -1222,7 +1222,7 @@ internal static class BatchPlanEvaluator
             vs[i] = row[indices[i]];
         }
 
-        return codec.BuildRow(null, vs);
+        return codec.AdoptRow(null, vs);
     }
 
     private static StructuralRow MergeRows(IRowCodec<StructuralRow> codec, StructuralRow left, StructuralRow right, int leftCount, int rightCount)
@@ -1238,7 +1238,7 @@ internal static class BatchPlanEvaluator
             vs[leftCount + i] = right[i];
         }
 
-        return codec.BuildRow(null, vs);
+        return codec.AdoptRow(null, vs);
     }
 
     private static StructuralRow NullPadRight(IRowCodec<StructuralRow> codec, StructuralRow left, int leftCount, int rightCount)
@@ -1249,7 +1249,7 @@ internal static class BatchPlanEvaluator
             vs[i] = left[i];
         }
 
-        return codec.BuildRow(null, vs);
+        return codec.AdoptRow(null, vs);
     }
 
     private static StructuralRow NullPadLeft(IRowCodec<StructuralRow> codec, StructuralRow right, int leftCount, int rightCount)
@@ -1260,7 +1260,7 @@ internal static class BatchPlanEvaluator
             vs[leftCount + i] = right[i];
         }
 
-        return codec.BuildRow(null, vs);
+        return codec.AdoptRow(null, vs);
     }
 }
 

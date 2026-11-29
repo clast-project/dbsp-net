@@ -54,6 +54,17 @@ public sealed class EmittedEqualityCodec : IRowCodec<StructuralRow>
         return ctor(values.ToArray());
     }
 
+    public StructuralRow AdoptRow(Schema? schema, object?[] values)
+    {
+        if (schema is null || !TryFingerprint(schema, out var fp))
+        {
+            return new StructuralRow(values);
+        }
+
+        var ctor = _cache.GetOrAdd(fp, static f => BuildCtorFor(f));
+        return ctor is null ? new StructuralRow(values) : ctor(values);
+    }
+
     private static bool TryFingerprint(Schema schema, out Fingerprint fingerprint)
     {
         var arr = new (Type ClrType, bool Nullable)[schema.Count];

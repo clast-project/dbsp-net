@@ -3501,7 +3501,7 @@ public static partial class TypedPlanCompiler
     /// </summary>
     private static StructuralRow BuildStructuralRowFromArray(
         IRowCodec<StructuralRow> codec, Schema schema, object?[] values)
-        => codec.BuildRow(schema, values);
+        => codec.AdoptRow(schema, values);
 
     // ---- Stateful op family dispatch: flat vs spine ----
     //

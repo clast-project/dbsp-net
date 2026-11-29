@@ -103,7 +103,19 @@ public static partial class PlanToCircuit
         int workers,
         out ParallelStructuralCompiledQuery? compiled,
         ISqlSnapshotCodecs? snapshotCodecs = null,
-        CompileOptions? options = null)
+        CompileOptions? options = null) =>
+        TryCompileParallel(plan, workers, out compiled, snapshotCodecs, options, StructuralRowCodec.Instance);
+
+    /// <summary><see cref="TryCompileParallel(LogicalPlan, int, out ParallelStructuralCompiledQuery?, ISqlSnapshotCodecs?, CompileOptions?)"/>
+    /// under another row codec (tests: a recording codec sees every row the circuit and its inputs
+    /// build).</summary>
+    internal static bool TryCompileParallel(
+        LogicalPlan plan,
+        int workers,
+        out ParallelStructuralCompiledQuery? compiled,
+        ISqlSnapshotCodecs? snapshotCodecs,
+        CompileOptions? options,
+        IRowCodec<StructuralRow> codec)
     {
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentOutOfRangeException.ThrowIfLessThan(workers, 1);
@@ -122,7 +134,6 @@ public static partial class PlanToCircuit
             return false;
         }
 
-        var codec = StructuralRowCodec.Instance;
         var monotonicity = MonotonicityAnalyzer.Analyze(plan);
         var tableSchemas = tables.ToDictionary(kv => kv.Key, kv => kv.Value.Schema, StringComparer.Ordinal);
         var emptyShareable = (IReadOnlySet<ArrangementKey>)
@@ -1632,7 +1643,7 @@ public static partial class PlanToCircuit
         var codec = ctx.Codec;
         Func<object?[], StructuralRow> row = ReferenceEquals(codec, StructuralRowCodec.Instance)
             ? static cells => new StructuralRow(cells)
-            : cells => codec.BuildRow(outputSchema, cells);
+            : cells => codec.AdoptRow(outputSchema, cells);
         return new BlockedJoinSpec(leftFormat, rightFormat, row, residual, output);
     }
 
@@ -3899,7 +3910,7 @@ public static partial class PlanToCircuit
             values[i] = delegates[i](view);
         }
 
-        return codec.BuildRow(stage.OutSchema!, values);
+        return codec.AdoptRow(stage.OutSchema!, values);
     }
 
     private static StructuralRow ApplyMap(
@@ -3912,7 +3923,7 @@ public static partial class PlanToCircuit
             values[i] = delegates[i](row);
         }
 
-        return codec.BuildRow(stage.OutSchema, values);
+        return codec.AdoptRow(stage.OutSchema, values);
     }
 
     /// <summary>
@@ -4144,7 +4155,7 @@ public static partial class PlanToCircuit
             {
                 Func<object?[], StructuralRow> row = ReferenceEquals(codec, StructuralRowCodec.Instance)
                     ? static cells => new StructuralRow(cells)
-                    : cells => codec.BuildRow(joinedSchema, cells);
+                    : cells => codec.AdoptRow(joinedSchema, cells);
                 blocked = new BlockedJoinSpec(leftFormat, rightFormat, row, residualView);
             }
 
@@ -4693,7 +4704,7 @@ public static partial class PlanToCircuit
                     vs[i] = row[offsetInCombined + i];
                 }
 
-                return codec.BuildRow(sideSchema, vs);
+                return codec.AdoptRow(sideSchema, vs);
             });
 
         // Parallel: from here on the key is the WHOLE preserved row, so shuffle by its
@@ -4918,7 +4929,7 @@ public static partial class PlanToCircuit
             vs[leftCount + i] = right[i];
         }
 
-        return codec.BuildRow(schema, vs);
+        return codec.AdoptRow(schema, vs);
     }    // ---- Recursive CTE ----
     //
     // The recursive CTE compiles onto the Core nested-circuit (fixpoint)
@@ -5062,7 +5073,7 @@ public static partial class PlanToCircuit
                         vs[i] = delegates[i](row);
                     }
 
-                    return codec.BuildRow(outSchema, vs);
+                    return codec.AdoptRow(outSchema, vs);
                 });
             }
 
@@ -5186,7 +5197,7 @@ public static partial class PlanToCircuit
                     vs[i] = row[innerIndices[i]];
                 }
 
-                return codec.BuildRow(keySchema, vs);
+                return codec.AdoptRow(keySchema, vs);
             });
 
         // Parallel: both sides shard on the key tuple's whole-row hash. The narrowed
@@ -5215,7 +5226,7 @@ public static partial class PlanToCircuit
                 vs[i] = probeFns[i](row);
             }
 
-            return codec.BuildRow(keySchema, vs);
+            return codec.AdoptRow(keySchema, vs);
         }
 
         var outerIndexed = builder.ExchangeIndex<StructuralRow, StructuralRow, Z64>(
@@ -5439,7 +5450,7 @@ public static partial class PlanToCircuit
                     vs[i] = probeFns[i](row);
                 }
 
-                return codec.BuildRow(keySchema, vs);
+                return codec.AdoptRow(keySchema, vs);
             },
             row => row);
 
@@ -5453,7 +5464,7 @@ public static partial class PlanToCircuit
                     vs[i] = row[innerIndices[i]];
                 }
 
-                return codec.BuildRow(keySchema, vs);
+                return codec.AdoptRow(keySchema, vs);
             },
             row => row);
 
@@ -5488,7 +5499,7 @@ public static partial class PlanToCircuit
         }
 
         vs[row.Count] = value;
-        return codec.BuildRow(schema, vs);
+        return codec.AdoptRow(schema, vs);
     }
 
     // An outer join's residual goes to the outer-join operator (docs/design-flat-trace-state.md
@@ -5548,7 +5559,7 @@ public static partial class PlanToCircuit
             vs[i] = left[i];
         }
         // Right-side columns default to null (object?[] initialises to nulls).
-        return codec.BuildRow(schema, vs);
+        return codec.AdoptRow(schema, vs);
     }
 
     private static bool HasNoNullKey(StructuralRow row, int[] indices)
@@ -5572,7 +5583,7 @@ public static partial class PlanToCircuit
             vs[i] = row[indices[i]];
         }
 
-        return codec.BuildRow(schema, vs);
+        return codec.AdoptRow(schema, vs);
     }
 
     private static StructuralRow MergeRows(IRowCodec<StructuralRow> codec, Schema schema, StructuralRow left, StructuralRow right, int leftCount, int rightCount)
@@ -5588,7 +5599,7 @@ public static partial class PlanToCircuit
             vs[leftCount + i] = right[i];
         }
 
-        return codec.BuildRow(schema, vs);
+        return codec.AdoptRow(schema, vs);
     }
 
     // ---- Aggregate ----
@@ -5668,7 +5679,7 @@ public static partial class PlanToCircuit
                 vs[i] = keyFns[i](row);
             }
 
-            return keyCodec.BuildRow(groupKeySchema, vs);
+            return keyCodec.AdoptRow(groupKeySchema, vs);
         }
 
         // Parallel: re-shard by the group key so every group's rows land on one
@@ -5730,7 +5741,7 @@ public static partial class PlanToCircuit
                 vs[groupCount + i] = aggRow[i];
             }
 
-            return codec.BuildRow(null, vs);
+            return codec.AdoptRow(null, vs);
         }
 
         // With in-step spilling on and the trace as blocks, the flatten runs inside the aggregate, so

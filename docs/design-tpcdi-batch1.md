@@ -206,7 +206,10 @@ pin `76dbce8`).**
   once per entry (§8d).
 - **Cut 2 shipped (§8e):** decode once per entry, default-on. SF=3 batch 1 allocates 3.05 GiB less
   (45.67 → 42.62). The Linux timing A/B: drain −9.8%, GC pause −14%. Views identical, Nexmark flat.
-  Cut 1 is next.
+- **Cut 1 shipped (§8f):** projected and keyed rows adopt their freshly built arrays instead of
+  copying them, default-on. SF=3 batch 1 allocates 4.64 GiB less (42.60 → 37.96; 74.5M copies → 0).
+  The Linux timing A/B: drain −5.9%, GC pause −14%. Views identical, Nexmark flat. Together the two
+  cuts are −17% of batch 1's allocation.
 
 ## 0. Why, and the target
 
@@ -1158,4 +1161,116 @@ re-run.
 **Next.**
 - CI SF10 through an ivm-bench re-pin (Curt's to dispatch). The SF=3 ratio predicts ~11 GiB fewer at
   SF10.
-- Then cut 1 (row copies).
+- Then cut 1 (row copies): built in §8f.
+
+### 8f. Cut 1 built: rows adopt their freshly built arrays (2026-11-29)
+
+**What changed.**
+- `IRowCodec` gains `AdoptRow(schema, object?[])`. It may keep the array as the row's storage, so the
+  caller must not touch the array afterwards. The interface's default copies (`BuildRow`), so a codec
+  that cannot adopt stays correct. `StructuralRowCodec` adopts (`new StructuralRow(values)`).
+  `EmittedEqualityCodec` passes the array to its emitted constructor, which unpacks it into fields.
+- It is a separate name rather than the `BuildRow(schema, object?[])` overload §8c proposed. Overload
+  resolution would bind every array-typed call to it, and that includes the caller-owned arrays below,
+  which must keep the copy.
+- Every site the audit marks "adopt" calls `AdoptRow`. The temporary A/B switch `DBSPNET_ROW_ADOPT` is
+  gone.
+
+**The audit.** Every `BuildRow(schema, span)` call in `src/` at `beb65c0`, 41 in all: 37 adopt and 4
+keep the copy. "Fresh" means the method allocates the array, fills it, and returns the row it
+built, with no other reference to it.
+
+| site | what it builds | decision | why |
+|---|---|---|---|
+| `PlanToCircuit.ApplyMap` | a projection's output row | adopt | fresh; returned at once |
+| `PlanToCircuit.ApplyMapJoined` | a projection fused into a join | adopt | fresh |
+| `PlanToCircuit.ExtractKey` | join, exchange and index key rows | adopt | fresh |
+| `PlanToCircuit.MergeRows` | a join's concatenated row | adopt | fresh |
+| `PlanToCircuit.NullPadLeft` / `NullPadRight` | outer-join padded rows | adopt | fresh |
+| `PlanToCircuit.AppendColumn` | scalar-subquery / IN result column | adopt | fresh |
+| `PlanToCircuit` aggregate `KeyRowOf`, `Flatten` | group key, key + aggregates | adopt | fresh |
+| `PlanToCircuit` semi-join key rows (×4: subquery projection, `ProbeKeyOf`, correlated outer/inner) | key tuples | adopt | fresh |
+| `PlanToCircuit` outer-join side projection (`π_S(matchedPairs)`) | the preserved side's row | adopt | fresh |
+| `PlanToCircuit` recursive-CTE projection | body rows | adopt | fresh |
+| `PlanToCircuit` blocked-join row builder (×2, non-default codec only) | join output | adopt | the default codec already adopted (`new StructuralRow(cells)`); `BlockedJoinOp` hands each call a new array |
+| `PlanToCircuit.StarJoin` `StarTupleOf`, `StarKeyOfTuple`, `StarBuild` | star-join tuple, key, output | adopt | fresh (`StarKeyOfTuple` returns null part-filled, never the array) |
+| `PlanToCircuit.HotKey` `HotLeftKey`, `hotRight` | one constant key per join, at compile time | adopt | fresh; not per row |
+| `SqlAggregators` `CompositeAggregator` `Result` / `Compute` / `Update` | the aggregate output row | adopt | fresh `results`; `Update`'s per-group state is a separate array |
+| `BatchPlanEvaluator` (×9: project, group key, aggregate, scalar subquery ×2, key, merge, pads) | the batch evaluator's rows | adopt | fresh |
+| `TypedPlanCompiler.BuildStructuralRowFromArray` | typed → structural boundary, non-default codec only | adopt | the expression tree's `NewArrayInit` is fresh per row |
+| `ShardedTableInput.PushColumns` / `PushColumnBlocks` | ingest rows from columns (the bulk path) | adopt | the array is built per row from the columns; `BoundaryEncoder.Encode` returns it or a fresh clone |
+| `TableInput.Push` / `Insert` / `Delete`, `ShardedTableInput.Push` / `Insert` / `Delete` | rows from a caller's arrays | **keep the copy** | the caller owns the array and may refill it for the next row (`Encode` returns it unchanged when it holds no strings) |
+
+The suspected scratch site, ingest push, splits in two. The bulk column path builds its own arrays and
+adopts. The row-array API takes the caller's and keeps copying. No engine site reuses a scratch array.
+
+**Tests (`RowAdoptionTests`, 17 cases).**
+- A recording codec delegates to `StructuralRowCodec`. It counts `BuildRow` copies and remembers each
+  adopted array by reference, with a snapshot of its cells. Seven queries run through it:
+  projection, inner join, a projection fused into a join, GROUP BY, LEFT and FULL OUTER JOIN, and an
+  IN-subquery. Each runs serially (`Insert` / `Delete`) and at W=2 (`PushColumns` /
+  `PushColumnBlocks`) over three ticks. Step spill is off.
+  - **No copies.** Every output row's backing array is, by reference, one the codec adopted. The
+    copies counted equal the rows pushed through `Insert` / `Delete` serially, and zero through
+    column ingest.
+  - **No aliasing.** No array is adopted twice, and none changes after adoption. Two tests push
+    through `Push` and `Insert` with one refilled scratch array, serially and at W=2.
+- Mutants:
+  - adopting at the caller-owned `Push` / `Insert` (the scratch-reusing site) fails both scratch
+    tests ("arrays adopted twice") and the serial copy counts;
+  - `ApplyMap` copying again fails every query whose last step is a projection;
+  - `StructuralRowCodec.AdoptRow` copying (the switch at `=0`, and again on the final code) fails 15
+    of 17.
+- The recording codec keeps its record in a static side table. The stream-release planner walks the
+  compiled delegates' closures, on every worker, while other workers build rows. A `List` reachable
+  from the codec failed ~1 in 15 runs with "Collection was modified". `StructuralRowCodec` has no
+  state, so this was the test's own problem. 100 runs since then have been clean.
+- Suites on the final code:
+  - default: 3954 passed;
+  - forced, and forced+critical: only the two `StateAttributionTests` that fail on HEAD under forced
+    (§8e). The same held on the measured binary.
+
+**Allocation (native census, SF=3, W=12, as §8a; GiB).**
+
+| | copy (`=0`) | adopt | final |
+|---|--:|--:|--:|
+| batch 1, drain + output | 42.60 | 37.96 | **37.95** |
+| step | 37.68 | 33.38 | 33.38 |
+| ingest push | 2.50 | 2.16 | 2.16 |
+| `StructuralRow.Of` copies (counter) | 74.5M (4.59 GiB) | 0 | 0 |
+| `object[]` | 13.34 (195M) | 8.67 (118M) | |
+
+- **−4.64 GiB, 77M arrays.** That is all of §8c's upper bound (4.6). The copy arm reproduces §8e's
+  final (42.62) to 0.02 GiB.
+- By kind: ApplyOp 7.77 → 5.93, ExchangeIndexStepOp 7.17 → 5.50, ExchangeIndexOp 1.55 → 1.24,
+  ExchangeStepOp 0.42 → 0.29, IncrementalLeftJoin 0.54 → 0.42, ingest push −0.34.
+- Every view's row count and digest are identical across all three runs and `c3` (§8a).
+
+**Timing (`ivm-knobs.sh` arms `adopt1` / `adopt0`: Linux container, 12 CPUs, 26 GB, DATAS off,
+`CallCountingDelayMs=0`, `IVM_GC_EVENTS=1` in both, 5 interleaved rounds).**
+
+| | drain s (r1–r5) | drain | drain + output | GC pause | GCs gen0 / 1 / 2 | promoted GB |
+|---|---|--:|--:|--:|--:|--:|
+| copy | 9.33 / 9.27 / 8.98 / 9.25 / 9.21 | 9.21 | 10.43 | 2.31 | 10.4 / 3.0 / 5.2 | 22.5 |
+| adopt | 8.87 / 8.38 / 8.64 / 8.67 / 8.76 | **8.66** | **9.89** | **1.99** | 9.0 / 2.8 / 5.2 | 21.2 |
+
+- Drain −5.9%, faster in every round. Drain + output −5.2%. Output is noise (1.09–1.39 s in both).
+- GC pause −14%, from fewer gen0 GCs (−13%), as §8c expected: the copies died young. Promoted bytes
+  fell only 5.5%.
+- Views identical in all ten runs.
+
+**Nexmark gate (`nx-linux.sh`, 3M events, W=1 and W=14, 3 interleaved rounds).**
+- Geomean copy / adopt: 0.994 at W=1 (17 queries) and 0.994 at W=14 (16).
+- No query is slower beyond −7% in all three rounds. The nearest is W=1 q2, at 1.01 / 1.05 / 1.12
+  (adopt slower).
+- Nexmark compiles typed and does not reach these sites, so this is a no-regression check.
+
+**After measuring.** The only change since the measured arms is removing the switch, so `AdoptRow`
+adopts unconditionally. The census and all three suites were re-run on the final code (above).
+Timing and Nexmark were not, because the final code is the measured `adopt` arm minus one static
+branch.
+
+**Next.**
+- CI SF10 through an ivm-bench re-pin (Curt's to dispatch). Cuts 1 and 2 together are −7.7 GiB at SF=3
+  (45.67 → 37.95, −17%), ~28 GiB at SF10.
+- The rest of §8c: window scratch (3), md5 over `||` (4), key row per new group (5).

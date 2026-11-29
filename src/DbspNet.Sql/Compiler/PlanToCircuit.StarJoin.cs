@@ -277,7 +277,7 @@ public static partial class PlanToCircuit
                 values[i] = keyEvals[i](r);
             }
 
-            return codec.BuildRow(tupleSchema, values);
+            return codec.AdoptRow(tupleSchema, values);
         };
 
     private static Func<StructuralRow, bool> StarNoNullKey(int[] indices) => row => HasNoNullKey(row, indices);
@@ -298,7 +298,7 @@ public static partial class PlanToCircuit
                 }
             }
 
-            return codec.BuildRow(keySchema, values);
+            return codec.AdoptRow(keySchema, values);
         };
 
     private static Func<StructuralRow, StructuralRow, bool> StarResidual(
@@ -316,7 +316,7 @@ public static partial class PlanToCircuit
                 values[i] = columns[i](row);
             }
 
-            return codec.BuildRow(schema, values);
+            return codec.AdoptRow(schema, values);
         };
 
     private interface IStarView

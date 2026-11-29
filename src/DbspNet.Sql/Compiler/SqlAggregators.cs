@@ -1247,7 +1247,7 @@ internal sealed class CompositeAggregator : IAggregator<StructuralRow, Structura
             results[i] = _aggs[i].PartialResult(p.Slots[i]);
         }
 
-        return Optional<StructuralRow>.Some(_codec.BuildRow(_outputSchema, results));
+        return Optional<StructuralRow>.Some(_codec.AdoptRow(_outputSchema, results));
     }
 
     private readonly IReadOnlyList<SqlAggregator> _aggs;
@@ -1286,7 +1286,7 @@ internal sealed class CompositeAggregator : IAggregator<StructuralRow, Structura
             results[i] = _aggs[i].Compute(multiset);
         }
 
-        return Optional<StructuralRow>.Some(_codec.BuildRow(_outputSchema, results));
+        return Optional<StructuralRow>.Some(_codec.AdoptRow(_outputSchema, results));
     }
 
     public Optional<StructuralRow> Update(
@@ -1324,7 +1324,7 @@ internal sealed class CompositeAggregator : IAggregator<StructuralRow, Structura
             return Optional<StructuralRow>.None;
         }
 
-        return Optional<StructuralRow>.Some(_codec.BuildRow(_outputSchema, results));
+        return Optional<StructuralRow>.Some(_codec.AdoptRow(_outputSchema, results));
     }
 
     /// <summary>

@@ -29,6 +29,17 @@ public interface IRowCodec<TRow>
     /// <see cref="TypeSystem.SqlType"/>.
     /// </summary>
     TRow BuildRow(Schema? schema, ReadOnlySpan<object?> values);
+
+    /// <summary>
+    /// <see cref="BuildRow"/> that may take ownership of <paramref name="values"/>: the row can keep
+    /// the array as its own storage, so the caller must not write to it, reuse it or hand it to
+    /// anyone else afterwards (docs/design-tpcdi-batch1.md §8f). Only a freshly built array that dies
+    /// with the call qualifies. A caller-owned or scratch array goes through <see cref="BuildRow"/>,
+    /// which copies. A codec that cannot adopt copies here too.
+    /// </summary>
+    /// <remarks>Deliberately not a <c>BuildRow(Schema, object?[])</c> overload: overload resolution
+    /// would bind every array-typed call to it, scratch arrays included.</remarks>
+    TRow AdoptRow(Schema? schema, object?[] values) => BuildRow(schema, values);
 }
 
 /// <summary>
@@ -48,5 +59,9 @@ public sealed class StructuralRowCodec : IRowCodec<StructuralRow>
     {
         return StructuralRow.Of(values);
     }
-}
 
+    public StructuralRow AdoptRow(Schema? schema, object?[] values)
+    {
+        return new StructuralRow(values);
+    }
+}

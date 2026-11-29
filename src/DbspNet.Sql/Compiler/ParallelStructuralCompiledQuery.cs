@@ -399,7 +399,7 @@ public sealed class ShardedTableInput
                     }
 
                     var i = block + r;
-                    keys[i] = _codec.BuildRow(Schema, BoundaryEncoder.Encode(Schema, values));
+                    keys[i] = _codec.AdoptRow(Schema, BoundaryEncoder.Encode(Schema, values));
                     zs[i] = new Z64(weights is null ? 1 : weights[i]);
                 }
             }
@@ -458,7 +458,7 @@ public sealed class ShardedTableInput
                     values[c] = columns[c][i];
                 }
 
-                keys[k] = _codec.BuildRow(Schema, BoundaryEncoder.Encode(Schema, values));
+                keys[k] = _codec.AdoptRow(Schema, BoundaryEncoder.Encode(Schema, values));
                 zs[k] = new Z64(weights is null ? 1 : weights[i]);
             }
         }

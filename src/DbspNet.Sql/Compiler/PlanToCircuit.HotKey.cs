@@ -50,7 +50,7 @@ public static partial class PlanToCircuit
             }
         }
 
-        return ctx.Codec.BuildRow(leftKeySchema, values);
+        return ctx.Codec.AdoptRow(leftKeySchema, values);
     }
 
     // Column `column` of `plan` as an expression over the first node below it that is not a projection,
@@ -102,7 +102,7 @@ public static partial class PlanToCircuit
         var leftKeySchema = plan.Left.Schema.SubsetByIndex(leftIndices);
         var rightKeySchema = plan.Right.Schema.SubsetByIndex(rightIndices);
         var codec = ctx.Codec;
-        var hotRight = codec.BuildRow(rightKeySchema, Enumerable.Range(0, hot.Count).Select(i => hot[i]).ToArray());
+        var hotRight = codec.AdoptRow(rightKeySchema, Enumerable.Range(0, hot.Count).Select(i => hot[i]).ToArray());
         var (joinCombine, nullPadCombine) = LeftJoinCombines(codec, plan, post);
         var leftCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(leftKeySchema, plan.Left.Schema);
         var rightCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(rightKeySchema, plan.Right.Schema);

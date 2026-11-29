@@ -65,6 +65,10 @@ public class StructuralRow : IEquatable<StructuralRow>, IReadOnlyList<object?>
         return new StructuralRow(copy);
     }
 
+    /// <summary>The backing array (null in a typed subclass). Tests check by reference that a row
+    /// adopted its array rather than copying it (docs/design-tpcdi-batch1.md §8f).</summary>
+    internal object?[]? BackingCells => _values;
+
     public virtual int Count => _values!.Length;
 
     public virtual object? this[int index] => _values![index];
