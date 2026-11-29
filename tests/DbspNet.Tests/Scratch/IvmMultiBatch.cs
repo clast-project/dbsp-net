@@ -488,6 +488,13 @@ public class IvmMultiBatch
             long ticks;
             double drainMs, outputMs;
             double outputGcMs = 0;
+            DbspNet.Core.Circuit.AllocCensus.Batch = batch;
+            if (DbspNet.Core.Circuit.AllocCensus.Enabled)
+            {
+                DbspNet.Core.Circuit.AllocCensus.Mark();
+                DbspNet.Core.Circuit.AllocCensus.Phase("start");
+            }
+
             if (Environment.GetEnvironmentVariable("DBSPNET_PROFILE") is { Length: > 0 })
             {
                 // Only RunBatchAsync builds the DBSPNET_PROFILE report (stderr / DBSPNET_PROFILE_FILE).
@@ -763,6 +770,18 @@ public class IvmMultiBatch
             }
 
             ResidencyAt($"batch{batch}", batch);
+            if (DbspNet.Core.Circuit.AllocCensus.Enabled)
+            {
+                DbspNet.Core.Circuit.AllocCensus.Phase("end");
+                DbspNet.Core.Circuit.AllocCensus.Mark();
+                if (Environment.GetEnvironmentVariable("IVM_ALLOC_CENSUS_DIR") is { Length: > 0 } censusDir && batch == firstBatch)
+                {
+                    Thread.Sleep(2000); // let the listener catch up on the batch's events
+                    DbspNet.Core.Circuit.AllocCensus.Dump(censusDir);
+                    allocTypes?.DumpSamples(Path.Combine(censusDir, "samples.tsv"));
+                }
+            }
+
             PhaseLive($"ckpt{batch}");
             if (Environment.GetEnvironmentVariable("IVM_LIVE_EACH_BATCH") == "1")
             {
@@ -1432,6 +1451,30 @@ internal sealed class AllocTypeSampler : System.Diagnostics.Tracing.EventListene
     private readonly object _gate = new();
     private readonly Dictionary<(string Phase, string Type), long> _bytes = new();
 
+    // IVM_ALLOC_CENSUS_DIR: keep every sample (time, OS thread, type, bytes, object size, kind) for
+    // the census join against DbspNet.Core.Circuit.AllocCensus's operator intervals.
+    private static readonly bool Raw = Environment.GetEnvironmentVariable("IVM_ALLOC_CENSUS_DIR") is { Length: > 0 };
+    private readonly Dictionary<string, int> _typeIds = new(StringComparer.Ordinal);
+    private readonly List<(long UtcTicks, long Tid, int Type, long Amount, long Size, int Kind)> _samples = new(1 << 19);
+
+    public void DumpSamples(string path)
+    {
+        lock (_gate)
+        {
+            using var w = new StreamWriter(path);
+            w.WriteLine(string.Create(CultureInfo.InvariantCulture, $"# utc_now_ticks\t{DateTime.UtcNow.Ticks}\tstopwatch_now\t{Stopwatch.GetTimestamp()}"));
+            foreach (var (name, id) in _typeIds)
+            {
+                w.WriteLine(string.Create(CultureInfo.InvariantCulture, $"T\t{id}\t{name}"));
+            }
+
+            foreach (var x in _samples)
+            {
+                w.WriteLine(string.Create(CultureInfo.InvariantCulture, $"S\t{x.UtcTicks}\t{x.Tid}\t{x.Type}\t{x.Amount}\t{x.Size}\t{x.Kind}"));
+            }
+        }
+    }
+
     protected override void OnEventSourceCreated(System.Diagnostics.Tracing.EventSource source)
     {
         if (source.Name == "Microsoft-Windows-DotNETRuntime")
@@ -1451,6 +1494,19 @@ internal sealed class AllocTypeSampler : System.Diagnostics.Tracing.EventListene
         var amount = Convert.ToInt64(e.Payload![e.PayloadNames!.IndexOf("AllocationAmount64")], CultureInfo.InvariantCulture);
         lock (_gate)
         {
+            if (Raw)
+            {
+                var size = e.PayloadNames.IndexOf("ObjectSize") is var si and >= 0 ? Convert.ToInt64(e.Payload[si], CultureInfo.InvariantCulture) : 0;
+                var kind = Convert.ToInt32(e.Payload[e.PayloadNames.IndexOf("AllocationKind")], CultureInfo.InvariantCulture);
+                if (!_typeIds.TryGetValue(type, out var tid))
+                {
+                    tid = _typeIds.Count;
+                    _typeIds[type] = tid;
+                }
+
+                _samples.Add((e.TimeStamp.ToUniversalTime().Ticks, e.OSThreadId, tid, amount, size, kind));
+            }
+
             var k = (Phase, type);
             _bytes[k] = _bytes.GetValueOrDefault(k) + amount;
         }

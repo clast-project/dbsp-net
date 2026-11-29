@@ -238,6 +238,11 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
     {
         public void Row(StructuralRow value, Z64 weight)
         {
+            if (AllocCensus.Enabled)
+            {
+                AllocCensus.Count(AllocCensus.Counter.JoinManagedRows, 1);
+            }
+
             op._candidate?.Right(value);
             foreach (var (left, leftWeight) in delta)
             {
@@ -252,6 +257,12 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
 
         public void Entry(ITraceBlock block, int index, Z64 weight)
         {
+            if (AllocCensus.Enabled)
+            {
+                AllocCensus.Count(AllocCensus.Counter.JoinBlockEntries, 1);
+                AllocCensus.Count(AllocCensus.Counter.JoinBlockDecodes, op._outputMode == BlockedJoinOutput.Key ? 0 : delta.Count);
+            }
+
             op._candidate?.Right(block, index);
             foreach (var (left, leftWeight) in delta)
             {
@@ -271,6 +282,11 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
     {
         public void Row(StructuralRow value, Z64 weight)
         {
+            if (AllocCensus.Enabled)
+            {
+                AllocCensus.Count(AllocCensus.Counter.JoinManagedRows, 1);
+            }
+
             op._candidate?.Left(value);
             foreach (var (right, rightWeight) in delta)
             {
@@ -285,6 +301,14 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
 
         public void Entry(ITraceBlock block, int index, Z64 weight)
         {
+            if (AllocCensus.Enabled)
+            {
+                AllocCensus.Count(AllocCensus.Counter.JoinBlockEntries, 1);
+                AllocCensus.Count(
+                    AllocCensus.Counter.JoinBlockDecodes,
+                    op._outputMode == BlockedJoinOutput.Key ? 0 : op._outputMode != BlockedJoinOutput.Concat && op._residual is null ? 1 : delta.Count);
+            }
+
             if (op._outputMode != BlockedJoinOutput.Concat && op._residual is null)
             {
                 // The left row is the same for every right row: build it once.

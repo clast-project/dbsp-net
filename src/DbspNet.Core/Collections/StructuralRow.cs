@@ -54,6 +54,12 @@ public class StructuralRow : IEquatable<StructuralRow>, IReadOnlyList<object?>
 
     public static StructuralRow Of(ReadOnlySpan<object?> values)
     {
+        if (Circuit.AllocCensus.Enabled)
+        {
+            Circuit.AllocCensus.Count(Circuit.AllocCensus.Counter.RowCopies, 1);
+            Circuit.AllocCensus.Count(Circuit.AllocCensus.Counter.RowCopyBytes, 24 + (8L * values.Length));
+        }
+
         var copy = new object?[values.Length];
         values.CopyTo(copy);
         return new StructuralRow(copy);

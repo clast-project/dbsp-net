@@ -440,6 +440,11 @@ public sealed class RootCircuit
 
             _opExchange.Index = i;
             StepProfiler.CurrentOperator = _opExchange;
+            if (AllocCensus.Enabled)
+            {
+                AllocCensus.CurrentOp = i;
+            }
+
             try
             {
                 _operators[i].Step();
@@ -447,6 +452,10 @@ public sealed class RootCircuit
             finally
             {
                 StepProfiler.CurrentOperator = outerSink;
+                if (AllocCensus.Enabled)
+                {
+                    AllocCensus.CurrentOp = -1;
+                }
             }
 
             if (DeltaSizeProfile.Enabled)
@@ -454,8 +463,14 @@ public sealed class RootCircuit
                 DeltaSizeProfile.Current = null;
             }
 
-            _opCumTicks[i] += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+            var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+            _opCumTicks[i] += t1 - t0;
             _opCumAlloc[i] += GC.GetAllocatedBytesForCurrentThread() - a0;
+            if (AllocCensus.Enabled)
+            {
+                AllocCensus.Op(i, t0, t1);
+            }
+
             _opCumPause[i] += GC.GetTotalPauseDuration().Ticks - p0;
         }
     }

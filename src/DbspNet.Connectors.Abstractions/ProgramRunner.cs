@@ -424,6 +424,11 @@ public sealed class ProgramRunner
                     (g0, g1, g2) = (GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2));
                 }
 
+                if (DbspNet.Core.Circuit.AllocCensus.Enabled)
+                {
+                    DbspNet.Core.Circuit.AllocCensus.Phase("ingest:" + b.Connector.Name);
+                }
+
                 var latest = await b.Connector.LatestOffsetAsync(cancellationToken).ConfigureAwait(false);
                 if (latest is null || latest.CompareTo(b.Cursor) <= 0)
                 {
@@ -446,9 +451,18 @@ public sealed class ProgramRunner
                     }
                     else
                     {
+                        if (DbspNet.Core.Circuit.AllocCensus.Enabled)
+                        {
+                            DbspNet.Core.Circuit.AllocCensus.Phase("push:" + b.Connector.Name);
+                        }
+
                         var p0 = Stopwatch.GetTimestamp();
                         b.TableInput.PushArrow(vb.Batch, vb.Weights);
                         pushTicks += Stopwatch.GetTimestamp() - p0;
+                        if (DbspNet.Core.Circuit.AllocCensus.Enabled)
+                        {
+                            DbspNet.Core.Circuit.AllocCensus.Phase("ingest:" + b.Connector.Name);
+                        }
                         rows += vb.Batch.Length;
                     }
                 }
@@ -462,7 +476,17 @@ public sealed class ProgramRunner
 
                 var clock = AdvanceClockForStep();
                 var stepStart = _profile is null && !TickTimes ? 0 : Stopwatch.GetTimestamp();
+                if (DbspNet.Core.Circuit.AllocCensus.Enabled)
+                {
+                    DbspNet.Core.Circuit.AllocCensus.Phase("step:" + b.Connector.Name);
+                }
+
                 _program.Step();
+                if (DbspNet.Core.Circuit.AllocCensus.Enabled)
+                {
+                    DbspNet.Core.Circuit.AllocCensus.Phase("accumulate");
+                }
+
                 if (_profile is not null)
                 {
                     _profile.StepTicks += Stopwatch.GetTimestamp() - stepStart;
@@ -554,6 +578,11 @@ public sealed class ProgramRunner
         var tick = _program.TickCount;
         foreach (var (connector, output) in _outputs)
         {
+            if (DbspNet.Core.Circuit.AllocCensus.Enabled)
+            {
+                DbspNet.Core.Circuit.AllocCensus.Phase("output:" + connector.ViewName);
+            }
+
             if (_incremental.TryGetValue(connector, out var incremental))
             {
                 var t0 = Stopwatch.GetTimestamp();
@@ -679,6 +708,11 @@ public sealed class ProgramRunner
         var ticks = await DrainAsync(cancellationToken).ConfigureAwait(false);
         await WriteOutputsAsync(cancellationToken).ConfigureAwait(false);
 
+        if (DbspNet.Core.Circuit.AllocCensus.Enabled)
+        {
+            DbspNet.Core.Circuit.AllocCensus.Phase("checkpoint");
+        }
+
         if (_checkpoint is not null)
         {
             var c0 = _profile is null ? 0 : Stopwatch.GetTimestamp();
@@ -687,6 +721,11 @@ public sealed class ProgramRunner
             {
                 _profile.CheckpointTicks = Stopwatch.GetTimestamp() - c0;
             }
+        }
+
+        if (DbspNet.Core.Circuit.AllocCensus.Enabled)
+        {
+            DbspNet.Core.Circuit.AllocCensus.Phase("report");
         }
 
         if (_profile is not null)

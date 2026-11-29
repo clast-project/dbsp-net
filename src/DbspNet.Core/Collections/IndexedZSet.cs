@@ -621,6 +621,20 @@ public sealed class IndexedZSetBuilder<TKey, TValue, TWeight>
 
         var finalStore = MapView<TKey, ZSet<TValue, TWeight>>.NewStore(raw.Count);
         var final = new MapView<TKey, ZSet<TValue, TWeight>>(finalStore);
+        if (DbspNet.Core.Circuit.AllocCensus.Enabled)
+        {
+            long singles = 0, rows = 0;
+            foreach (var (_, builder) in raw)
+            {
+                singles += builder.Count == 1 ? 1 : 0;
+                rows += builder.Count;
+            }
+
+            DbspNet.Core.Circuit.AllocCensus.Count(DbspNet.Core.Circuit.AllocCensus.Counter.IndexedGroups, raw.Count);
+            DbspNet.Core.Circuit.AllocCensus.Count(DbspNet.Core.Circuit.AllocCensus.Counter.IndexedSingletons, singles);
+            DbspNet.Core.Circuit.AllocCensus.Count(DbspNet.Core.Circuit.AllocCensus.Counter.IndexedRows, rows);
+        }
+
         foreach (var (k, builder) in raw)
         {
             var zset = builder.Build();
