@@ -165,6 +165,24 @@ pin `76dbce8`).**
       work itself on x64/Zen 5, not in heap-count spinning. Our CI batch 1 also varies ±1.2 s between
       runs against Feldera's ±0.3 s; the control that tied (41.9 s each) shows the gap is 0–6%, not a
       steady 6%.
+    - **Where CI's extra CPU goes: GC threads, not our code.** dbsp-net f5f9525 reports each batch's GC
+      work in `/wait` (`BatchGcStats`); ivm-bench throwaway branch `dbspnet-gcstats` prints it. Same pin
+      on both machines, SF10, 15,980,434 rows:
+
+      | batch 1 | wall | CPU-s | GCs (0/1/2) | pause | heaps | GC CPU ≤ pause×heaps | rest of CPU ≥ | wall outside pauses |
+      |---|--:|--:|--:|--:|--:|--:|--:|--:|
+      | M4 local (2 runs) | 45.8 / 45.1 s | 388 / 387 | 41/14/14 | 15.4 / 14.6 s | 12 | ≤ 184 / 175 | ≥ 204 / 212 | 30.4 / 30.5 s |
+      | CI (run 46205596564) | 41.7 s | 497 | 19/5/7 | 10.5 s | 27 | ≤ 283 | ≥ 214 | 31.2 s |
+
+      Allocation is identical (158 GiB). Feldera: 41.9 s / 500 CPU-s on CI, 48.8 s / 464 locally. Outside GC
+      pauses, our engine does the same CPU work on both machines (≥ ~210 CPU-s) in the same wall time (~31 s).
+      The extra ~110 CPU-s on CI is 27 GC threads running through each pause instead of 12. That buys
+      shorter pauses (10.5 against 15 s; fewer, bigger gen0s), so it isn't waste, and it explains why
+      capping heaps at 12 cost +10 s. What CI doesn't give us is what it gives Feldera: Feldera's wall time
+      drops 15% on Zen 5, but our non-GC time doesn't drop at all. A guess, not measured: our 158 GiB of
+      allocation makes us memory-bound, and the M4's memory system is as good as the v7's. Either way, the
+      CI-side levers are the known ones: allocation volume (the pauses and the mutator's memory traffic). No
+      runtime setting is left to try.
   - Landmine: ivm-bench's datagen once silently produced a short SF=3 set (trade tables at 7–13%,
     2.73M batch-1 rows, Feldera 7.5 s). Check the "Batch 1 loaded source insert rows=" line before
     trusting a local harness number; the script now does.
