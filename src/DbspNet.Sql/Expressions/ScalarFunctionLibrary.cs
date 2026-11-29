@@ -77,10 +77,11 @@ internal sealed class Md5Function : IScalarFunction
     public ResolvedFunctionCall Resolve(IReadOnlyList<ResolvedExpression> args) =>
         BuiltinScalarFunctions.ResolveMd5(args);
     public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg) =>
-        // MD5 of a CONCAT_WS hashes the concatenation in its buffer (§5.36).
+        // MD5 of a CONCAT_WS (§5.36) or of a || chain (design-tpcdi-batch1 §8h) hashes the concatenation in
+        // its buffer.
         (fn.Arguments[0] is ResolvedFunctionCall { FunctionName: "concat_ws" } joined
             ? BuiltinScalarFunctions.BuildConcatWsFused(joined, buildArg, md5: true)
-            : null)
+            : BuiltinScalarFunctions.BuildMd5ConcatFused(fn.Arguments[0], buildArg))
         ?? BuiltinScalarFunctions.BuildMd5(BuiltinScalarFunctions.CompileArgs(fn, buildArg)[0]);
     public Expression? BuildTyped(ResolvedFunctionCall fn, IReadOnlyList<ResolvedExpression> a, Expression[] t) =>
         null;   // structural-only

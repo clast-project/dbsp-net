@@ -3,6 +3,9 @@
 using System;
 using System.Globalization;
 using System.Security.Cryptography;
+using Clast.DatabaseDecimal;
+using Clast.DatabaseDecimal.Text;
+using Clast.DatabaseDecimal.Values;
 using DbspNet.Sql.TypeSystem;
 
 namespace DbspNet.Sql.Expressions;
@@ -79,6 +82,12 @@ internal sealed class Utf8TextBuffer
         }
     }
 
+    /// <summary>Where the text ends now: a mark for <see cref="Rollback"/>.</summary>
+    public int Mark() => _length;
+
+    /// <summary>Drop what was written since <paramref name="mark"/> (a <c>||</c> one of whose parts was NULL).</summary>
+    public void Rollback(int mark) => _length = mark;
+
     /// <summary>A string value's bytes; false (nothing written) for NULL, as <c>CONCAT_WS</c> skips it.</summary>
     public bool AppendUtf8(object? value)
     {
@@ -126,6 +135,23 @@ internal sealed class Utf8TextBuffer
                 case Date32 date:
                     Format(date.ToDateOnly(), "yyyy-MM-dd");
                     return true;
+                case Timestamp ts:
+                    // Timestamp.ToString: microseconds, then trailing zeros and a bare point trimmed.
+                    Format(ts.ToDateTime(), "yyyy-MM-dd HH:mm:ss.ffffff");
+                    while (_bytes[_length - 1] == (byte)'0')
+                    {
+                        _length--;
+                    }
+
+                    if (_bytes[_length - 1] == (byte)'.')
+                    {
+                        _length--;
+                    }
+
+                    return true;
+                case Time64 time:
+                    Format(time.ToTimeOnly(), "HH:mm:ss.ffffff");
+                    return true;
                 default:
                     throw new InvalidOperationException($"no direct text for {value.GetType()}");
             }
@@ -135,6 +161,33 @@ internal sealed class Utf8TextBuffer
             _length = mark;
             return false;
         }
+    }
+
+    /// <summary><c>CAST(value AS TEXT)</c> of a DECIMAL of <paramref name="type"/>, as <see cref="DecimalRuntime.ToUtf8"/>
+    /// formats it; false for NULL.</summary>
+    public bool AppendDecimal(object? value, DecimalType type)
+    {
+        if (value is not Decimal128 d)
+        {
+            return false;
+        }
+
+        var max = DecimalText.MaxFormattedLength(type);
+        if (_length + max > _bytes.Length)
+        {
+            Grow(max);
+        }
+
+        if (DecimalText.TryFormat(d, type, _bytes.AsSpan(_length), out var n))
+        {
+            _length += n;
+        }
+        else
+        {
+            Write(Utf8String.Of(DecimalText.Format(d, type)).Span);
+        }
+
+        return true;
     }
 
     /// <summary>The text written, as a new string.</summary>

@@ -743,6 +743,15 @@ internal static class BuiltinScalarFunctions
     /// (<see cref="Utf8TextBuffer"/>, docs/design-bounded-memory.md §5.36). Off for A/B.</summary>
     internal static bool FusedConcatWs { get; set; } = true;
 
+    /// <summary>Whether <c>MD5</c> over a <c>||</c> chain writes the chain's parts into one buffer and hashes it
+    /// there (docs/design-tpcdi-batch1.md §8h), and whether a buffer formats timestamps, times and decimals
+    /// itself. Always on; tests turn it off to compare against the string path.</summary>
+    internal static bool FusedMd5Concat { get; set; } = true;
+
+    private static readonly MethodInfo BufferMark = typeof(Utf8TextBuffer).GetMethod(nameof(Utf8TextBuffer.Mark))!;
+    private static readonly MethodInfo BufferRollback = typeof(Utf8TextBuffer).GetMethod(nameof(Utf8TextBuffer.Rollback))!;
+    private static readonly MethodInfo BufferAppendDecimal = typeof(Utf8TextBuffer).GetMethod(nameof(Utf8TextBuffer.AppendDecimal))!;
+
     private static readonly MethodInfo BufferRent = typeof(Utf8TextBuffer).GetMethod(nameof(Utf8TextBuffer.Rent))!;
     private static readonly MethodInfo BufferReturn = typeof(Utf8TextBuffer).GetMethod(nameof(Utf8TextBuffer.Return))!;
     private static readonly MethodInfo BufferOpen = typeof(Utf8TextBuffer).GetMethod(nameof(Utf8TextBuffer.Open))!;
@@ -793,13 +802,76 @@ internal static class BuiltinScalarFunctions
         return Expression.Block([buf, result], body);
     }
 
+    /// <summary>
+    /// <c>MD5(a || b || ...)</c>, optionally under casts to text of text: each part writes its text into one
+    /// <see cref="Utf8TextBuffer"/> and the buffer is hashed (§8h). dbt's surrogate key,
+    /// <c>md5(cast(coalesce(cast(x as varchar), '...') || '-' || ... as varchar))</c>, otherwise builds each
+    /// cast's .NET string, its UTF-8 copy and the joined string. Null when the argument is not such a chain.
+    /// </summary>
+    internal static Expression? BuildMd5ConcatFused(ResolvedExpression arg, Func<ResolvedExpression, Expression> buildArg)
+    {
+        if (!FusedMd5Concat || StripTextCasts(arg) is not ResolvedFunctionCall { FunctionName: "||" })
+        {
+            return null;
+        }
+
+        var buf = Expression.Variable(typeof(Utf8TextBuffer), "text");
+        var result = Expression.Variable(typeof(object), "digest");
+        return Expression.Block(
+            [buf, result],
+            Expression.Assign(buf, Expression.Call(BufferRent)),
+            Expression.Assign(result, Expression.Condition(
+                BuildAppend(arg, buildArg, buf),
+                Expression.Convert(Expression.Call(buf, BufferMd5), typeof(object)),
+                NullObject)),
+            Expression.Call(buf, BufferReturn),
+            result);
+    }
+
+    // CAST(text AS VARCHAR) is the identity (BuildCastValue returns its operand), so it can be looked through.
+    private static ResolvedExpression StripTextCasts(ResolvedExpression e)
+    {
+        while (e is ResolvedCast { Type: SqlVarcharType, Operand.Type: SqlVarcharType } cast)
+        {
+            e = cast.Operand;
+        }
+
+        return e;
+    }
+
     // Write e's text into buf; true unless e is NULL (nothing is written then). A cast to text of a type
-    // the buffer formats, a COALESCE (its first non-NULL argument), and a string literal write directly;
-    // anything else is evaluated and its string copied.
+    // the buffer formats, a COALESCE (its first non-NULL argument), a || (all of its parts, or nothing if
+    // one is NULL), and a string literal write directly; anything else is evaluated and its string copied.
     private static Expression BuildAppend(ResolvedExpression e, Func<ResolvedExpression, Expression> buildArg, ParameterExpression buf)
     {
         switch (e)
         {
+            case ResolvedCast { Type: SqlVarcharType, Operand.Type: SqlVarcharType } cast when FusedMd5Concat:
+                return BuildAppend(cast.Operand, buildArg, buf);
+            case ResolvedCast { Type: SqlVarcharType, Operand.Type: SqlDecimalType dec } cast when FusedMd5Concat:
+                return Expression.Call(buf, BufferAppendDecimal,
+                    Expression.Convert(buildArg(cast.Operand), typeof(object)),
+                    Expression.Constant(Clast.DatabaseDecimal.DecimalType.Numeric(dec.Precision, dec.Scale)));
+            case ResolvedFunctionCall { FunctionName: "||" } concat when FusedMd5Concat:
+            {
+                // NULL if any part is NULL. Every part is evaluated (a non-short-circuit AND), as the runtime
+                // form evaluates its argument array, so a part that throws still throws.
+                var mark = Expression.Variable(typeof(int), "concatMark");
+                var kept = Expression.Variable(typeof(bool), "concatKept");
+                Expression all = BuildAppend(concat.Arguments[0], buildArg, buf);
+                for (var i = 1; i < concat.Arguments.Count; i++)
+                {
+                    all = Expression.And(all, BuildAppend(concat.Arguments[i], buildArg, buf));
+                }
+
+                return Expression.Block(
+                    [mark, kept],
+                    Expression.Assign(mark, Expression.Call(buf, BufferMark)),
+                    Expression.Assign(kept, all),
+                    Expression.IfThen(Expression.Not(kept), Expression.Call(buf, BufferRollback, mark)),
+                    kept);
+            }
+
             case ResolvedCast { Type: SqlVarcharType } cast when FormatsDirectly(cast.Operand.Type):
                 return Expression.Call(buf, BufferAppendCast,
                     Expression.Convert(buildArg(cast.Operand), typeof(object)), Expression.Constant(cast.Safe));
@@ -825,7 +897,8 @@ internal static class BuiltinScalarFunctions
         source is not SqlDecimalType and not SqlNullType
         && (source.ClrType == typeof(int) || source.ClrType == typeof(long) || source.ClrType == typeof(float)
             || source.ClrType == typeof(double) || source.ClrType == typeof(bool) || source.ClrType == typeof(Date32)
-            || source.ClrType == typeof(Utf8String));
+            || source.ClrType == typeof(Utf8String)
+            || (FusedMd5Concat && (source.ClrType == typeof(Timestamp) || source.ClrType == typeof(Time64))));
 
     internal static readonly MethodInfo Md5Runtime =
         typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.Md5))!;

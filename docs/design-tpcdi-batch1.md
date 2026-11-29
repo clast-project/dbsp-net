@@ -217,6 +217,11 @@ pin `76dbce8`).**
   default-on. SF=3 batch 1 allocates 2.69 GiB less (37.95 → 35.26). The Linux timing A/B: drain −1.8%,
   GC pause −11%. Views identical, Nexmark flat. The three cuts together are −23% of batch 1's
   allocation (45.76 → 35.26).
+- **Cut 4 shipped (§8h):** `md5` over a `||` chain (dbt's surrogate keys) writes each part's text into
+  one UTF-8 buffer and hashes it there, default-on. SF=3 batch 1 allocates 1.46 GiB less
+  (35.26 → 33.80); `dim_trade`'s key projection goes 1,686 → 237 MiB and its 12 `System.String`s per
+  row go to none. The Linux timing A/B: drain −2.3%, GC pause −12%. Views identical, Nexmark flat. The
+  four cuts together are −26% of batch 1's allocation (45.76 → 33.80).
 
 ## 0. Why, and the target
 
@@ -1441,3 +1446,121 @@ and all three suites were re-run on it. Timing and Nexmark were not: the final c
 arm minus the switch's branches.
 
 **Next.** §8c's cut 4 (md5 over `||`, ~1.3 GiB) and cut 5 (a key row only for a new group, ~1.2 GiB).
+
+### 8h. Cut 4 built: md5 surrogate keys over `||` in one UTF-8 buffer (2026-11-29)
+
+**Measured first.** §8c's ~1.3 GiB was an estimate, so a measurement-only `AllocCensus` counter (never
+committed; run `m0`) wrapped every `md5` over a `||` chain. It read
+`GC.GetAllocatedBytesForCurrentThread` around each evaluation.
+
+| op | view | evaluations | MiB | B / row |
+|---|---|--:|--:|--:|
+| 165 ApplyOp | `dim_trade` | 982,180 | 1,536 | 1,640 |
+| 85, 93, 119, 138 | the four smaller dims with a two-part key | 20,222 | 31 | ~1,600 |
+| **all** | | | **1.53 GiB** | |
+
+- Sampled types in op 165 (1,692 MiB in all):
+  - `System.String`: 11.9M (785 MiB), 12 per row as §8c said;
+  - `byte[]`: 10.8M (450 MiB);
+  - `Utf8String`: 7.1M (216 MiB);
+  - the `||` argument arrays (`object[]`): 2.8M (168 MiB).
+- Each row's `cast(timestamp as varchar)` builds `DateTime.ToString`'s string and `TrimEnd`'s copies,
+  then a UTF-8 copy and a `Utf8String`. Each `||` builds its argument array, the joined bytes and a
+  `Utf8String`, and `md5` hashes the result.
+- The total was over the 1 GiB bar.
+
+**What changed.**
+- `md5(x)` is fused when `x`, under any number of casts from text to text, is a `||` chain. It rents a
+  `Utf8TextBuffer` (§5.36), writes each part's text into it, and hashes the buffer, so only the
+  32-character digest is allocated.
+  - A `CAST(text AS VARCHAR)` is the identity (`BuildCastValue` returns its operand), so it is looked
+    through anywhere in the chain.
+  - A `||` writes all of its parts, or rolls back to its mark when one is NULL. It can sit under a
+    `COALESCE`, in a `CONCAT_WS` or nested, and its rolled-back bytes never reach the fallback.
+  - Every part is evaluated (a non-short-circuit AND), as the string path evaluates its argument
+    array, so a NULL part does not hide a later part's error.
+- The buffer now formats three more casts itself, byte-identical to the cast's text:
+  - `TIMESTAMP`: `yyyy-MM-dd HH:mm:ss.ffffff`, then trailing zeros and a bare point trimmed, as
+    `Timestamp.ToString` does;
+  - `TIME`: `HH:mm:ss.ffffff`;
+  - `DECIMAL(p, s)`: `DecimalText.TryFormat` into the buffer, as `DecimalRuntime.ToUtf8`.
+  - `CONCAT_WS`'s buffer gains the same three.
+  - Anything else, such as an interval or a function result, is still evaluated and its bytes copied.
+- Text casts do not depend on `NumericDialect`. The dialect changes values that reach a cast, such as
+  `CAST(bigint AS TIMESTAMP)`, but not how the cast formats them. The tests run both dialects anyway.
+- The temporary switch `DBSPNET_MD5_CONCAT` is gone. `BuiltinScalarFunctions.FusedMd5Concat`, an
+  internal property that is always on, stays as the tests' route to the string path, as
+  `FusedConcatWs` does for §5.36.
+- Not covered: `dim_broker`'s one-column key, `md5(cast(coalesce(cast(employee_id as varchar), '…') as
+  varchar))`, has no `||`. It still takes the string path, for 2.8K rows (not counted above).
+
+**Tests (`FusedMd5ConcatTests`, 13 cases).**
+- Identity, string path against fused, under `NumericDialect.Default` and `Feldera`: 1,500 random rows
+  through seven query shapes.
+  - Types: INT, BIGINT, DOUBLE, REAL, BOOLEAN, DATE, VARCHAR, TIMESTAMP, TIME, DECIMAL(10, 2) and
+    DECIMAL(38, 10).
+  - Values: NULLs through COALESCE, empty and non-ASCII strings (`héllo`, `日本語`, an emoji),
+    NaN / ±∞ / −0 / ε floats, and decimals with trailing zeros.
+  - Timestamps: whole seconds ending in 0, every field zero, one microsecond, years 1 and 9999, and
+    before the epoch.
+  - Shapes: dbt's key over every type and the `dim_trade` key; a bare chain with NULL parts;
+    `TRY_CAST`, `VARCHAR(3)`, TEXT and no outer cast; `||` under COALESCE, nested, and literals only;
+    parts the buffer does not format (an interval, `UPPER`, `CAST(bigint AS TIMESTAMP)`); and
+    `CONCAT_WS` over timestamps, times and decimals.
+- Anchors:
+  - an independently computed digest of the joined text, in both arms;
+  - a NULL chain under COALESCE leaves no text;
+  - a NULL part gives a NULL digest;
+  - an out-of-range timestamp is NULL under `TRY_CAST`, and throws under `CAST`. It throws too when an
+    earlier part is NULL.
+- The counter: the bytes per row `ExpressionCompiler` allocates for the `dim_trade` key, over 20,000
+  rows. The string path takes 1,204 B, fused 88 B (the digest), and the test asserts at most 96.
+- Mutants, all caught:
+  - falling back to the string path (the counter test);
+  - no timestamp trim (8 tests);
+  - a decimal formatted at the wrong scale (6);
+  - a no-op rollback (2). The first version of the test missed it, because that query's trailing
+    `|| s` made the whole digest NULL whenever `s` was; fixed, and a direct case added;
+  - a short-circuit AND (the error-after-NULL case).
+- Suites, on both the measured binary and the final code:
+  - default: 3992 passed;
+  - forced: the two `StateAttributionTests` that fail on HEAD under forced (§8e), plus the
+    `GcSurvivalTests` flake (§8e, §8g), which passes 5/5 alone under the same env both times;
+  - forced+critical: only the two `StateAttributionTests`.
+
+**Allocation (native census, SF=3, W=12, as §8a; GiB).**
+
+| | before (`=0`) | fused | final |
+|---|--:|--:|--:|
+| batch 1, drain + output | 35.26 | 33.80 | **33.80** |
+| step | 30.68 | 29.22 | 29.22 |
+| op 165 (`dim_trade`), MiB / sampled objects | 1,686 / 33.3M | 237 / 3.9M | |
+| ops 85, 93, 119, 138, MiB | 35.2 | 5.7 | |
+| sampled objects in operator steps | 429M | 396M | |
+
+- **−1.46 GiB, −33M objects.** The `=0` arm reproduces `4e176c3`'s 35.26 exactly. Op 165 allocates no
+  `System.String` now; what is left is its output rows and one digest per row.
+- Every view's row count and digest are identical to `c3` in every run.
+
+**Timing (`ivm-knobs.sh` arms `md51` / `md50`: Linux container, 12 CPUs, 26 GB, DATAS off,
+`CallCountingDelayMs=0`, `IVM_GC_EVENTS=1` in both, 5 interleaved rounds; medians).**
+
+| | drain s (r1–r5) | drain | drain + output | ex-GC | GC pause | GCs gen0 / 1 / 2 | promoted GB | alloc GiB |
+|---|---|--:|--:|--:|--:|--:|--:|--:|
+| string path | 8.11 / 8.39 / 8.25 / 8.40 / 8.49 | 8.39 | 9.69 | 6.66 | 1.73 | 8 / 3 / 5 | 20.8 | 33.01 |
+| fused | 8.59 / 7.93 / 7.96 / 8.31 / 8.20 | **8.20** | **9.58** | 6.55 | **1.53** | 8 / 2 / 5 | 20.3 | 31.59 |
+
+- Drain −2.3%, faster in four rounds of five (round 1 was slower, 8.59 against 8.11). Drain + output
+  −1.1%, ex-GC −1.7%, GC pause −12%, promoted −2.4%.
+- Views identical in all ten runs.
+
+**Nexmark gate (`nx-linux.sh`, 3M events, W=1 and W=14, 3 interleaved rounds).**
+- Geomean string path / fused: 0.996 at W=1 (17 queries) and 1.005 at W=14 (16).
+- No query is slower beyond −7% in all three rounds. The nearest is W=14 q17, at 1.15 / 0.91 / 1.06.
+- Nexmark has no `md5`, so this is a no-regression check.
+
+**After measuring.** The final code only drops the env read from the switch, so the property is always
+on. The census and all three suites were re-run on it (final column, suites above). Timing and Nexmark
+were not, because the compiled expressions are the measured arm's.
+
+**Next.** §8c's cut 5 (a key row only for a new group, ~1.2 GiB).
