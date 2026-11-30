@@ -5,6 +5,11 @@ on:
   schedule:
     - cron: "17 7 * * *" # 07:17 UTC daily
   workflow_dispatch:
+  # Also run on a PR that changes this workflow, so an edit is exercised before it merges
+  # (a workflow_dispatch workflow can't be dispatched until it is on main).
+  pull_request:
+    branches: [main]
+    paths: [.github/workflows/nightly.yml]
 
 permissions:
   contents: read
@@ -64,9 +69,10 @@ jobs:
       - name: Build (Release)
         run: dotnet build dbspnet.slnx -c Release --no-restore
 
-      # StateAttributionTests is excluded explicitly: it fails under the forced suites, a known
-      # pre-existing failure tracked in https://github.com/clast-project/dbsp-net/issues/ISSUE-TBD.
-      # Remove the filter when that issue is fixed.
+      # Two StateAttributionTests are excluded explicitly: they fail under the forced suites, a
+      # known pre-existing failure tracked in
+      # https://github.com/clast-project/dbsp-net/issues/ISSUE-TBD. The other three tests in the
+      # class pass under forced and stay in. Remove the filter when that issue is fixed.
       - name: Test (${{ matrix.suite }})
         run: |
           [ -n "$DBSPNET_PRESSURE" ] || unset DBSPNET_PRESSURE
@@ -75,7 +81,7 @@ jobs:
           start=$(date +%s)
           status=0
           dotnet test tests/DbspNet.Tests -c Release --no-build \
-            --filter "FullyQualifiedName!~DbspNet.Tests.Sql.StateAttributionTests" \
+            --filter "FullyQualifiedName!=DbspNet.Tests.Sql.StateAttributionTests.Footprint_SplitsAJoinsTracesBySide&FullyQualifiedName!=DbspNet.Tests.Sql.StateAttributionTests.ReadingABlockedJoinsMetrics_KeepsNoDecodedCopy" \
             --logger "trx;LogFileName=results.trx" \
             --results-directory TestResults || status=$?
           elapsed=$(( $(date +%s) - start ))
