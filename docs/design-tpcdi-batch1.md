@@ -222,6 +222,12 @@ pin `76dbce8`).**
   (35.26 → 33.80); `dim_trade`'s key projection goes 1,686 → 237 MiB and its 12 `System.String`s per
   row go to none. The Linux timing A/B: drain −2.3%, GC pause −12%. Views identical, Nexmark flat. The
   four cuts together are −26% of batch 1's allocation (45.76 → 33.80).
+- **Cut 5 shipped (§8i):** an index operator whose key is bare columns probes its builder with the
+  source row and builds a key row only for a new group (19.8M of 25.0M keys were garbage on arrival),
+  default-on. One generic loop now computes every boxed row hash, the probe's included. SF=3 batch 1
+  allocates 1.50 GiB less (33.80 → 32.30). The Linux timing A/B, 5 rounds: drain −2.8%, ex-GC −1.7%,
+  GC pause −5%. The first 3 rounds were flat. Views identical, Nexmark flat. The five cuts together
+  are −29% of batch 1's allocation (45.76 → 32.30).
 
 ## 0. Why, and the target
 
@@ -1563,4 +1569,166 @@ committed; run `m0`) wrapped every `md5` over a `||` chain. It read
 on. The census and all three suites were re-run on it (final column, suites above). Timing and Nexmark
 were not, because the compiled expressions are the measured arm's.
 
-**Next.** §8c's cut 5 (a key row only for a new group, ~1.2 GiB).
+**Next.** §8c's cut 5 (a key row only for a new group, ~1.2 GiB): built in §8i.
+
+### 8i. Cut 5 built: a key row only for a new group (2026-11-29)
+
+**Measured first.** §8c's ~1.2 GiB was estimated before cut 1, so a measurement-only `AllocCensus`
+counter (never committed; `~/tpcdi-ab/keyprobe-census.diff`, `census6.py`, run `k0`) wrapped every
+indexed builder's `Add(keyOf(row), …)`. It read `GC.GetAllocatedBytesForCurrentThread` around the key
+build and asked the builder whether the key's group already existed.
+
+| site | keys built | of them, group already existed | GiB garbage on arrival |
+|---|--:|--:|--:|
+| exchange-index gathers (`ExchangeIndexStepOp`, `ExchangeIndexOp`) | 21.74M | 16.74M | 1.009 |
+| serial index ops (`GroupProject` family; in `ApplyOp`, e.g. broadcast-join sides) | 3.24M | 3.08M | 0.186 |
+| exchange split grouping, grouped gather, `ExchangeIndexJoinOp` | 0 | 0 | 0 (step spill only / unused) |
+| **all** | **24.98M** | **19.81M** | **1.195** |
+
+- Every key is 64 B: a `StructuralRow` and a one-cell `object[]`, the cells shared with the row.
+- Top ops: `fact_holdings` 334 / 337 (2.48M / 1.57M keys, every one for an existing group),
+  `daily_market_pulse` 288, `market_volatility` 370, `fact_market_history` 359 (1.28M each).
+- Every site the cut reaches is a key of bare columns built by `PlanToCircuit.ExtractKey` (joins,
+  exchanges, hot-key and star-join sides) or an aggregate's bare-column group key.
+- 1.195 GiB was over the 1 GiB bar.
+
+**What changed.**
+- `StructuralKeyColumns` (Core): a key of some of a structural row's columns. Its `Of(row)` *is* the
+  key function the compiler hands an index operator (`PlanToCircuit.KeyOf`, under the default codec
+  only, whose `AdoptRow` is `new StructuralRow(values)`). So an operator learns that it may probe from
+  `keyOf.Target`, with no signature changes.
+- `IndexedZSetBuilder.Add(StructuralKeyColumns, row, …)` probes its `ChunkedMap` with the source row
+  (`ChunkedMap.TryGetValue<TProbe>`). It builds the key row only on a miss, handing it the hash it
+  already computed. Spilling and `Dictionary` stores take the built key, as before.
+- The sites: both exchange-index gathers, `ExchangeIndexJoinOp`, and `GroupProject`,
+  `MapFilterGroupProject` and `StepGroupProject`.
+- **The hash is not a fourth implementation.** The boxed row hash is now one generic loop,
+  `StructuralRowHash.Of<TCells>`, specialised per cell source:
+  - `ArrayCells` is a row's backing array (`StructuralRow.ComputeHash(object?[])`);
+  - `ListCells` is any list (`StructuralRowHash.Of(IReadOnlyList)`);
+  - `ProjectedCells` is the probe: a source row's key columns, read in place.
+
+  The typed expression-tree and IL hashes stay as they were, held to it by
+  `TypedRowHashAgreementTests`.
+- **Equality** is `StructuralRow.Equals`'s cell walk over the same cells in the same order:
+  `Equals(stored[i], row[col[i]])`. That is the same `object.Equals(a, b)` call the built key would
+  make, so NULLs, ±0.0, NaN, decimals, `Utf8String` and boxed numeric types of different CLR types
+  compare exactly as before. A stored key that is not a plain `StructuralRow` falls back to comparing
+  the built key.
+- **An aggregate's bare-column group key** now takes the same path. Its partition hash reads the key
+  columns in place (`StablePartitionHash.OfRow(row, cols, keySchema)`) instead of building a key row
+  only to hash it (`OfWholeRow(KeyRowOf(row))`). For bare columns the two are the same hash over the
+  same values and types, so placement is unchanged.
+- **The shared loop's cost.** `ArrayCells` reads the array unchecked: through a struct field the JIT
+  kept a bounds check the hand-written loop did not have. Microbenchmark (`rowhash`, d029757 against
+  this, 5 interleaved rounds, medians):
+  - first cut: wide row 19.1 → 20.0 ns (+5%);
+  - unchecked: 19.0 → 19.3 ns (+1.6%, ~0.3 ns a row);
+  - narrow rows are bimodal in both binaries (15–24 ns), so no difference shows.
+
+  This is outside the A/B switch, so the TPC-DI and Nexmark A/Bs below do not see it.
+- The temporary switch `DBSPNET_KEY_PROBE` (it gated both the probe and the aggregate partition hash) is
+  gone. The tests' off arm is `StructuralKeyColumns.UseProbe(false)`, an `AsyncLocal` read when an
+  operator is built.
+
+**Tests (`KeyProbeTests`, 49 cases).**
+- **Identity, probe on against off:**
+  - 24 ticks of inserts, deletes, doubled rows and emptied groups, serially and at W=2;
+  - 23 query shapes: GROUP BY and inner join on each key type (INT, BIGINT, DOUBLE, VARCHAR,
+    DECIMAL(10, 2), TIMESTAMP, BOOLEAN); multi-column group and join keys of mixed types; a LEFT JOIN;
+    a join feeding an aggregate.
+  - Values: NULLs, 0.0 / −0.0, NaN, −∞, non-ASCII text and an emoji, `1.20` against `1.2`, timestamps
+    at the extremes.
+  - Serial runs pin the structural compile (`ShareArrangements`). Otherwise the typed pipeline takes
+    most of them, and the serial identity test would never reach the probe.
+- **Agreement (property):** 20,000 random rows of every cell type and 1–6 key columns, in any order,
+  repeats allowed (crossing every hash lane).
+  - The cell types: NULL, `int`, `long`, `double` (±0, ±NaN), `float`, `short`, `byte`, `bool`,
+    `string`, `Utf8String`, `Decimal128` (12 and 120: one value at two scales), `Timestamp`, `Date32`.
+  - Checks: the probe hash equals `GetHashCode` and `ComputeHash` of the built key; the probe's match
+    equals the built keys' `Equals` for a perturbed second row (both outcomes are exercised, ≥2,000
+    each).
+  - Also: the probed builder's groups, keys, rows and enumeration order equal the plain builder's.
+- **No key row per row:**
+  - 20,000 rows into existing groups allocate under 1 KB in the builder;
+  - serially, a delta of 20,000 rows in three groups allocates ≥ 56 B a row less with the probe on, for
+    GROUP BY on one and on two columns and for a join. Each arm takes the least of three runs: under
+    forced+critical, a parallel test's pressure once added ~1 MB of spill work to one step (it failed
+    once in-suite, and passed 3/3 alone).
+- **Mutants, all caught:**
+  - a probe hash differing from `StructuralRowHash` (`^ 1`) fails the property, agreement and builder
+    tests. The SQL identity tests pass under it, because a consistently wrong hash is self-consistent
+    when every key comes through the probe. That is why the property test exists.
+  - a match ignoring the last column fails the multi-column identity queries (serial and W=2) and the
+    property tests;
+  - always building the key, or building it before probing, fails the counter tests.
+- **Suites.**
+  - Measured binary:
+    - default: 4041 passed;
+    - forced: only the two `StateAttributionTests` that fail on HEAD under forced (§8e);
+    - forced+critical: those two, plus the counter test above, fixed since.
+  - Final code:
+    - default: the `GcSurvivalTests` flake (§8e, §8g), which passes 5/5 alone; a rerun passed all 4041;
+    - forced and forced+critical: only the two `StateAttributionTests`.
+
+**Allocation (native census, SF=3, W=12, as §8a; GiB).**
+
+| | before (`d029757`) | probe off (`=0`) | probe on | final |
+|---|--:|--:|--:|--:|
+| batch 1, drain + output | 33.80 | 33.77 | 32.24 | **32.30** |
+| step | 29.22 | 29.19 | 27.65 | 27.72 |
+| ExchangeIndexStepOp ×62 | 5.50 | 5.50 | 4.65 | 4.65 |
+| ExchangeIndexOp ×11 | 1.24 | 1.24 | 0.78 | 0.78 |
+| ApplyOp ×142 | 4.49 | 4.49 | 4.30 | 4.30 |
+| `object[]` / `StructuralRow`, sampled M objects | | 110 / 104 | 88 / 83 | 89 / 83 |
+
+- **−1.50 GiB, −21M arrays and −21M rows.** That is more than the 1.195 GiB measured, because the
+  aggregate partition keys (built only to be hashed, never counted at a builder) went too. Without
+  gating that partition change, the off arm measured 33.36, so it accounts for ~0.41 GiB.
+- The off arm reproduces `d029757` to 0.03 GiB.
+- The final run is 0.06 above the measured arm, in WindowAggregate (2.95 → 2.99), which this cut does
+  not touch.
+- Every view's row count and digest are identical to `c3` in every run.
+
+**Timing (`ivm-knobs.sh` arms `kp1` / `kp0`: Linux container, 12 CPUs, 26 GB, DATAS off,
+`CallCountingDelayMs=0`, `IVM_GC_EVENTS=1` in both; medians).** Two sets. The first 3 rounds came
+under 5%, so 5 fresh rounds followed; the 3-round set is kept in `runs/ivm-knobs-kp3`.
+
+| | rounds | drain s (per round) | drain | drain + output | ex-GC | GC pause | GCs gen0 / 1 / 2 | promoted GB | alloc GiB |
+|---|--:|---|--:|--:|--:|--:|--:|--:|--:|
+| probe off | 3 | 8.22 / 8.02 / 7.96 | 8.02 | 9.38 | 6.49 | 1.52 | 8 / 2 / 5 | 20.1 | 31.60 |
+| probe on | 3 | 8.27 / 8.14 / 7.93 | 8.14 | 9.31 | 6.62 | 1.53 | 8 / 2 / 5 | 20.4 | 30.10 |
+| probe off | 5 | 8.12 / 8.29 / 8.08 / 8.40 / 8.25 | 8.24 | 9.45 | 6.51 | 1.66 | 8 / 3 / 5 | 20.6 | 31.59 |
+| probe on | 5 | 7.83 / 8.02 / 7.96 / 8.06 / 8.01 | **8.01** | **9.15** | **6.40** | **1.57** | 8 / 2 / 5 | 20.1 | 30.09 |
+
+- 5 rounds: drain −2.8%, faster in every round. Drain + output −3.2%, ex-GC −1.7%, GC pause −5%.
+- 3 rounds: flat (per round +0.6%, +1.5%, −0.4%), with ex-GC +2% at the median.
+- Over all 8 rounds the drain medians are 8.17 (off) against 8.01 s (on), −1.9%.
+- The ex-GC worry (probing adds a hash and a compare to every row) does not show. Rather, it is a
+  wash: the probe's hash replaces the built key's hash, and building a key costs more than the cell
+  compares.
+- The gain per GiB is the smallest yet, as expected: the keys died in gen0, and the GC count did not
+  change.
+- Views identical in all 16 runs.
+
+**Nexmark gate (`nx-linux.sh`, 3M events, W=1 and W=14, 3 interleaved rounds).**
+- Geomean off / on: 0.985 at W=1 (17 queries) and 0.989 at W=14 (16).
+- No query is slower with the probe beyond −7% in all three rounds. The largest single-round slowdowns
+  are W=1 q15 (1.24 in one round, ~1.01 in the others) and q20 (1.13 once).
+- **Nexmark barely reaches the changed code.**
+  - W=14 compiles through `TypedPlanCompiler.TryCompileParallel`, typed only, so no structural key
+    function exists to probe.
+  - W=1 goes through `PlanToCircuit.Compile`, typed first, and reaches the probe only for a query the
+    typed compiler rejects.
+  - What every Nexmark run does reach is the shared hash loop, on every boundary `StructuralRow`, and
+    both arms have it (microbenchmark above).
+  - So this is a no-regression check.
+
+**After measuring.** The final code drops the env read: the probe is always on, except under the
+tests' `UseProbe(false)`. The census (final column) and all three suites were re-run on it. Timing and
+Nexmark were not: the final code is the measured `kp1` arm minus one static read.
+
+**Next.** The rest of §8c, re-measured first as cuts 3–5 were: cut 6 (`ChunkedMap`'s two buckets per
+slot, ~0.7 GiB), cut 7 (single-row groups, 0.53 GiB), cut 9 (the two boxed Booleans, ~0.3 GiB plus the
+joins' 0.62 GiB of residual Booleans, §8e). Also seen here: `StablePartitionHash.OfRow` and `OfWholeRow`
+allocate an `int[]` per row for a multi-column key.

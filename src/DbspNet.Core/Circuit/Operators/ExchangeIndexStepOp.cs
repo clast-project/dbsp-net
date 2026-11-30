@@ -28,6 +28,7 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
     private readonly Func<TIn, (bool Keep, TRow Row)> _step;
     private readonly Func<TRow, int> _partition;
     private readonly Func<TRow, TKey> _keyOf;
+    private readonly StructuralKeyColumns? _probe;
     private readonly ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>> _coordinator;
     private readonly int _worker;
     private readonly int _workers;
@@ -48,6 +49,7 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
         _step = step;
         _partition = partition;
         _keyOf = keyOf;
+        _probe = IndexedZSetBuilder<TKey, TRow, TWeight>.ProbeFor(keyOf);
         _coordinator = coordinator;
         _worker = worker;
         _workers = coordinator.Workers;
@@ -162,7 +164,7 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
             {
                 foreach (var (row, weight) in ExchangeBuckets.Items(bucket))
                 {
-                    indexed.Add(_keyOf(row), row, weight);
+                    indexed.AddKeyed(_probe, _keyOf, row, row, weight);
                     gatherRows++;
                 }
             }

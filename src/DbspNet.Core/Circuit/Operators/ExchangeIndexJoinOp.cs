@@ -45,6 +45,8 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
     private readonly Func<TRightRow, int> _rightPartition;
     private readonly Func<TLeftRow, TKey> _leftKeyOf;
     private readonly Func<TRightRow, TKey> _rightKeyOf;
+    private readonly StructuralKeyColumns? _leftProbe;
+    private readonly StructuralKeyColumns? _rightProbe;
     private readonly ExchangeCoordinator<DualBucket> _coordinator;
     private readonly int _worker;
     private readonly int _workers;
@@ -71,6 +73,8 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
         _rightPartition = rightPartition;
         _leftKeyOf = leftKeyOf;
         _rightKeyOf = rightKeyOf;
+        _leftProbe = IndexedZSetBuilder<TKey, TLeftRow, TWeight>.ProbeFor(leftKeyOf);
+        _rightProbe = IndexedZSetBuilder<TKey, TRightRow, TWeight>.ProbeFor(rightKeyOf);
         _coordinator = coordinator;
         _worker = worker;
         _workers = coordinator.Workers;
@@ -144,7 +148,7 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
             {
                 foreach (var (row, weight) in ExchangeBuckets.Items(pair.Left))
                 {
-                    leftIndexed.Add(_leftKeyOf(row), row, weight);
+                    leftIndexed.AddKeyed(_leftProbe, _leftKeyOf, row, row, weight);
                     gatherRows++;
                 }
             }
@@ -153,7 +157,7 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
             {
                 foreach (var (row, weight) in ExchangeBuckets.Items(pair.Right))
                 {
-                    rightIndexed.Add(_rightKeyOf(row), row, weight);
+                    rightIndexed.AddKeyed(_rightProbe, _rightKeyOf, row, row, weight);
                     gatherRows++;
                 }
             }

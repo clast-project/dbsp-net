@@ -1,6 +1,8 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Clast.DatabaseDecimal.Values;
 using Decimal128 = Clast.DatabaseDecimal.Values.Decimal128;
 
@@ -69,16 +71,26 @@ public static class StructuralRowHash
         + BitOperations.RotateLeft(l3, 18));
 
     /// <summary>Narrows a row hash to the <see cref="object.GetHashCode"/> contract.</summary>
-    public static int Fold(ulong l0, ulong l1, ulong l2, ulong l3)
-    {
-        var h = Wide(l0, l1, l2, l3);
-        return (int)(h ^ (h >> 32));
-    }
+    public static int Fold(ulong l0, ulong l1, ulong l2, ulong l3) => Narrow(Wide(l0, l1, l2, l3));
 
     /// <summary>The 64-bit hash of an ordered cell sequence.</summary>
     public static ulong Of(IReadOnlyList<object?> values)
     {
         ArgumentNullException.ThrowIfNull(values);
+        return Of(new ListCells(values));
+    }
+
+    /// <summary>
+    /// The one implementation of the boxed row hash: every caller that hashes boxed cells — a
+    /// row's backing array (<see cref="StructuralRow.ComputeHash(object?[])"/>), any cell list, and
+    /// a key probed in place from its source row's columns (<see cref="StructuralKeyColumns"/>,
+    /// docs/design-tpcdi-batch1.md §8i) — comes through here, so they cannot drift apart. The typed
+    /// paths (expression tree and emitted IL) hash unboxed fields and are held to this by
+    /// <c>TypedRowHashAgreementTests</c>.
+    /// </summary>
+    internal static ulong Of<TCells>(in TCells values)
+        where TCells : struct, IRowCells
+    {
         var n = values.Count;
         ulong l0 = LaneSeed(0, n), l1 = LaneSeed(1, n), l2 = LaneSeed(2, n), l3 = LaneSeed(3, n);
         var i = 0;
@@ -103,6 +115,10 @@ public static class StructuralRowHash
 
         return Wide(l0, l1, l2, l3);
     }
+
+    /// <summary>Narrows <see cref="Wide"/> to the <see cref="object.GetHashCode"/> contract, as
+    /// <see cref="Fold"/> does.</summary>
+    internal static int Narrow(ulong wide) => (int)(wide ^ (wide >> 32));
 
     /// <summary>
     /// Value seed for a boxed cell. Every branch depends only on the value's content; unknown types
@@ -197,5 +213,66 @@ public static class StructuralRowHash
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
         z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
         return z ^ (z >> 31);
+    }
+}
+
+/// <summary>An ordered run of boxed cells, read by <see cref="StructuralRowHash.Of{TCells}(in TCells)"/>.
+/// Implemented only by structs, so the hash loop is specialised (and the accessor inlined) per
+/// shape.</summary>
+internal interface IRowCells
+{
+    int Count { get; }
+
+    object? this[int index] { get; }
+}
+
+/// <summary>A row's backing array. Read unchecked: the hash loop only indexes below
+/// <see cref="Count"/>, and through a struct field the JIT keeps the bounds check the hand-written
+/// array loop did not have (measured +5% on a 7-cell row).</summary>
+internal readonly struct ArrayCells(object?[] values) : IRowCells
+{
+    private readonly object?[] _values = values;
+
+    public int Count
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _values.Length;
+    }
+
+    public object? this[int index]
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_values), index);
+    }
+}
+
+/// <summary>Any cell list.</summary>
+internal readonly struct ListCells(IReadOnlyList<object?> values) : IRowCells
+{
+    private readonly IReadOnlyList<object?> _values = values;
+
+    public int Count => _values.Count;
+
+    public object? this[int index] => _values[index];
+}
+
+/// <summary>The cells a key row projected from <paramref name="row"/>'s <paramref name="columns"/>
+/// would hold, read in place: what <see cref="StructuralKeyColumns"/> hashes instead of building
+/// the key.</summary>
+internal readonly struct ProjectedCells(StructuralRow row, int[] columns) : IRowCells
+{
+    private readonly StructuralRow _row = row;
+    private readonly int[] _columns = columns;
+
+    public int Count
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _columns.Length;
+    }
+
+    public object? this[int index]
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _row[_columns[index]];
     }
 }

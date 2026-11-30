@@ -158,6 +158,35 @@ internal sealed class ChunkedMap<TKey, TValue> : IEnumerable<KeyValuePair<TKey, 
 
     public bool ContainsKey(TKey key) => Find(key) >= 0;
 
+    /// <summary>
+    /// <see cref="TryGetValue(TKey, out TValue)"/> for the key a <paramref name="probe"/> stands
+    /// for, without that key existing (docs/design-tpcdi-batch1.md §8i). The probe's
+    /// <see cref="IMapProbe{TKey}.Hash"/> must be the key's <see cref="object.GetHashCode"/>, and
+    /// <see cref="IMapProbe{TKey}.Matches"/> must be the key's equality with a stored key.
+    /// </summary>
+    internal bool TryGetValue<TProbe>(in TProbe probe, out TValue value)
+        where TProbe : struct, IMapProbe<TKey>
+    {
+        if (_bucketCount != 0)
+        {
+            var hash = (uint)probe.Hash;
+            for (var i = BucketAt(BucketOf(hash)) - 1; i >= 0;)
+            {
+                ref var e = ref EntryAt(i);
+                if (e.HashCode == hash && probe.Matches(e.Key))
+                {
+                    value = e.Value;
+                    return true;
+                }
+
+                i = e.Next;
+            }
+        }
+
+        value = default!;
+        return false;
+    }
+
     public bool Remove(TKey key)
     {
         if (_bucketCount == 0)
@@ -710,4 +739,15 @@ internal sealed class ChunkedList<T> : IReadOnlyList<T>
 
         void IEnumerator.Reset() => throw new NotSupportedException();
     }
+}
+
+/// <summary>A lookup standing for a key that has not been built (<see cref="ChunkedMap{TKey,TValue}"/>'s
+/// probe lookup).</summary>
+internal interface IMapProbe<TKey>
+{
+    /// <summary>The key's hash code.</summary>
+    int Hash { get; }
+
+    /// <summary>Whether <paramref name="stored"/> equals the key.</summary>
+    bool Matches(TKey stored);
 }

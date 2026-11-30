@@ -604,12 +604,13 @@ public static class StatefulOperators
         // The indexed delta's builder: block backed past the in-step spill threshold, when the consumer
         // gave this stream a block format (D4, docs/design-bounded-memory.md §5.22).
         Stream<IndexedZSet<TKey, TRow, TWeight>>? output = null;
+        var probe = IndexedZSetBuilder<TKey, TRow, TWeight>.ProbeFor(keyOf);
         output = builder.Apply(input, z =>
         {
             var b = Blocks.DeltaSpillGroups.For<TKey, TRow, TWeight>(output!.DeltaFormat);
             foreach (var (row, w) in z)
             {
-                b.Add(keyOf(row), row, w);
+                b.AddKeyed(probe, keyOf, row, row, w);
             }
 
             return b.Build();
@@ -637,12 +638,13 @@ public static class StatefulOperators
         ArgumentNullException.ThrowIfNull(valueOf);
 
         Stream<IndexedZSet<TKey, TValue, TWeight>>? output = null;
+        var probe = IndexedZSetBuilder<TKey, TValue, TWeight>.ProbeFor(keyOf);
         output = builder.Apply(input, z =>
         {
             var b = Blocks.DeltaSpillGroups.For<TKey, TValue, TWeight>(output!.DeltaFormat);
             foreach (var (row, w) in z)
             {
-                b.Add(keyOf(row), valueOf(row), w);
+                b.AddKeyed(probe, keyOf, row, valueOf(row), w);
             }
 
             return b.Build();
@@ -681,6 +683,7 @@ public static class StatefulOperators
         ArgumentNullException.ThrowIfNull(valueOf);
 
         Stream<IndexedZSet<TKey, TValue, TWeight>>? output = null;
+        var probe = IndexedZSetBuilder<TKey, TValue, TWeight>.ProbeFor(keyOf);
         output = builder.Apply(input, z =>
         {
             var b = Blocks.DeltaSpillGroups.For<TKey, TValue, TWeight>(output!.DeltaFormat);
@@ -688,7 +691,7 @@ public static class StatefulOperators
             {
                 if (map(row) is { } mapped)
                 {
-                    b.Add(keyOf(mapped), valueOf(mapped), w);
+                    b.AddKeyed(probe, keyOf, mapped, valueOf(mapped), w);
                 }
             }
 
@@ -720,6 +723,7 @@ public static class StatefulOperators
         ArgumentNullException.ThrowIfNull(keyOf);
 
         Stream<IndexedZSet<TKey, TRow, TWeight>>? output = null;
+        var probe = IndexedZSetBuilder<TKey, TRow, TWeight>.ProbeFor(keyOf);
         output = builder.Apply(input, z =>
         {
             var b = Blocks.DeltaSpillGroups.For<TKey, TRow, TWeight>(output!.DeltaFormat);
@@ -728,7 +732,7 @@ public static class StatefulOperators
                 var (keep, mapped) = step(row);
                 if (keep)
                 {
-                    b.Add(keyOf(mapped), mapped, w);
+                    b.AddKeyed(probe, keyOf, mapped, mapped, w);
                 }
             }
 

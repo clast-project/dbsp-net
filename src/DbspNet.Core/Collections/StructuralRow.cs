@@ -41,6 +41,14 @@ public class StructuralRow : IEquatable<StructuralRow>, IReadOnlyList<object?>
         _hash = ComputeHash(values);
     }
 
+    /// <summary>Adopts <paramref name="values"/> with its hash already computed by
+    /// <see cref="StructuralKeyColumns"/> (the same function the public constructor runs).</summary>
+    internal StructuralRow(object?[] values, int hash)
+    {
+        _values = values;
+        _hash = hash;
+    }
+
     /// <summary>
     /// Subclass constructor: registers a precomputed hash without backing
     /// <c>object?[]</c> storage. Subclasses must override <see cref="Count"/>
@@ -159,7 +167,7 @@ public class StructuralRow : IEquatable<StructuralRow>, IReadOnlyList<object?>
         ArgumentNullException.ThrowIfNull(values);
         return values is object?[] array
             ? ComputeHash(array)
-            : Narrow(StructuralRowHash.Of(values));
+            : StructuralRowHash.Narrow(StructuralRowHash.Of(values));
     }
 
     /// <summary>
@@ -169,31 +177,6 @@ public class StructuralRow : IEquatable<StructuralRow>, IReadOnlyList<object?>
     public static int ComputeHash(object?[] values)
     {
         ArgumentNullException.ThrowIfNull(values);
-        var n = values.Length;
-        ulong l0 = StructuralRowHash.LaneSeed(0, n), l1 = StructuralRowHash.LaneSeed(1, n),
-            l2 = StructuralRowHash.LaneSeed(2, n), l3 = StructuralRowHash.LaneSeed(3, n);
-        var i = 0;
-        for (; i + 4 <= n; i += 4)
-        {
-            l0 = StructuralRowHash.StepLane(l0, StructuralRowHash.Cell(values[i]));
-            l1 = StructuralRowHash.StepLane(l1, StructuralRowHash.Cell(values[i + 1]));
-            l2 = StructuralRowHash.StepLane(l2, StructuralRowHash.Cell(values[i + 2]));
-            l3 = StructuralRowHash.StepLane(l3, StructuralRowHash.Cell(values[i + 3]));
-        }
-
-        for (; i < n; i++)
-        {
-            switch (i & 3)
-            {
-                case 0: l0 = StructuralRowHash.StepLane(l0, StructuralRowHash.Cell(values[i])); break;
-                case 1: l1 = StructuralRowHash.StepLane(l1, StructuralRowHash.Cell(values[i])); break;
-                case 2: l2 = StructuralRowHash.StepLane(l2, StructuralRowHash.Cell(values[i])); break;
-                default: l3 = StructuralRowHash.StepLane(l3, StructuralRowHash.Cell(values[i])); break;
-            }
-        }
-
-        return StructuralRowHash.Fold(l0, l1, l2, l3);
+        return StructuralRowHash.Narrow(StructuralRowHash.Of(new ArrayCells(values)));
     }
-
-    private static int Narrow(ulong wide) => (int)(wide ^ (wide >> 32));
 }

@@ -283,7 +283,7 @@ public static partial class PlanToCircuit
     private static Func<StructuralRow, bool> StarNoNullKey(int[] indices) => row => HasNoNullKey(row, indices);
 
     private static Func<StructuralRow, StructuralRow> StarRightKey(IRowCodec<StructuralRow> codec, Schema keySchema, int[] indices) =>
-        row => ExtractKey(codec, keySchema, row, indices);
+        KeyOf(codec, keySchema, indices);
 
     private static Func<StructuralRow, StructuralRow?> StarKeyOfTuple(
         IRowCodec<StructuralRow> codec, Schema keySchema, int start, int width) =>

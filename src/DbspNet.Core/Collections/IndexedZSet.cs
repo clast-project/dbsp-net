@@ -604,6 +604,66 @@ public sealed class IndexedZSetBuilder<TKey, TValue, TWeight>
         inner.Add(value, weight);
     }
 
+    /// <summary>
+    /// <c>Add(key.Of(source), value, weight)</c>, building the key row only when its group is new
+    /// (docs/design-tpcdi-batch1.md §8i): the map is probed with <paramref name="source"/>'s key
+    /// columns in place. <typeparamref name="TKey"/> must be <see cref="StructuralRow"/>.
+    /// </summary>
+    internal void Add(StructuralKeyColumns key, StructuralRow source, TValue value, TWeight weight)
+    {
+        if (TWeight.IsZero(weight))
+        {
+            return;
+        }
+
+        if (typeof(TKey) != typeof(StructuralRow) || _store is not ChunkedMap<TKey, ZSetBuilder<TValue, TWeight>> chunked)
+        {
+            // Spilling and Dictionary stores take the built key.
+            var built = key.Of(source);
+            Add(Unsafe.As<StructuralRow, TKey>(ref built), value, weight);
+            return;
+        }
+
+        var map = Unsafe.As<ChunkedMap<StructuralRow, ZSetBuilder<TValue, TWeight>>>(chunked);
+        var hash = key.HashOf(source);
+        if (!map.TryGetValue(new KeyProbe(key, source, hash), out var inner))
+        {
+            inner = new ZSetBuilder<TValue, TWeight>();
+            map[key.Of(source, hash)] = inner;
+        }
+
+        inner.Add(value, weight);
+    }
+
+    /// <summary>
+    /// <c>Add(keyOf(source), value, weight)</c>, or the probing <see cref="Add(StructuralKeyColumns, StructuralRow, TValue, TWeight)"/>
+    /// when <paramref name="probe"/> (from <see cref="ProbeFor{TSource}"/>) is set.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void AddKeyed<TSource>(StructuralKeyColumns? probe, Func<TSource, TKey> keyOf, TSource source, TValue value, TWeight weight)
+    {
+        if (probe is not null)
+        {
+            Add(probe, Unsafe.As<StructuralRow>((object?)source)!, value, weight);
+        }
+        else
+        {
+            Add(keyOf(source), value, weight);
+        }
+    }
+
+    /// <summary>The key columns <paramref name="keyOf"/> projects, when <see cref="AddKeyed{TSource}"/>
+    /// may probe with the source row instead of building its key; else null.</summary>
+    internal static StructuralKeyColumns? ProbeFor<TSource>(Func<TSource, TKey> keyOf) =>
+        typeof(TKey) == typeof(StructuralRow) && typeof(TSource) == typeof(StructuralRow) ? StructuralKeyColumns.Of(keyOf) : null;
+
+    private readonly struct KeyProbe(StructuralKeyColumns key, StructuralRow source, int hash) : IMapProbe<StructuralRow>
+    {
+        public int Hash => hash;
+
+        public bool Matches(StructuralRow stored) => key.Matches(stored, source);
+    }
+
     public IndexedZSet<TKey, TValue, TWeight> Build()
     {
         if (_store is IndexedZSetSpillingStore<TKey, TValue, TWeight> spilling)

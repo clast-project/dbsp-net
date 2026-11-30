@@ -169,7 +169,7 @@ public static partial class PlanToCircuit
         pair is null ? null : (_, l, r) => pair(l, r);
 
     private static Func<StructuralRow, StructuralRow> HotKeyOf(IRowCodec<StructuralRow> codec, Schema keySchema, int[] indices) =>
-        row => ExtractKey(codec, keySchema, row, indices);
+        KeyOf(codec, keySchema, indices);
 
     private static Func<StructuralRow, bool> HotIs(Func<StructuralRow, StructuralRow> key, StructuralRow hot, bool want) =>
         row => key(row).Equals(hot) == want;

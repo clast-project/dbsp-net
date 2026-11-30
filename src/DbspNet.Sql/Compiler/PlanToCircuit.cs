@@ -4017,7 +4017,7 @@ public static partial class PlanToCircuit
         // degrade to exactly `GroupProject(side, keyOf, row => row)` — byte-identical
         // to the pre-parallel emit (docs/design-structural-parallel.md §1).
         int LeftPart(StructuralRow row) => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema);
-        StructuralRow LeftKeyOf(StructuralRow row) => ExtractKey(codec, leftKeySchema, row, leftIndices);
+        var leftKeyOf = KeyOf(codec, leftKeySchema, leftIndices);
         StructuralRow Combine(StructuralRow _, StructuralRow lrow, StructuralRow rrow) =>
             MergeRows(codec, joinedSchema, lrow, rrow, leftCount, rightCount);
 
@@ -4071,7 +4071,7 @@ public static partial class PlanToCircuit
             var shared = GetOrBuildSharedArrangement(
                 builder, ctx, plan, rightIndices, rightKeySchema,
                 new ArrangementKey(shareSource, string.Join(",", rightIndices)));
-            var leftIndexed = IndexSide(leftFiltered, leftPre, LeftPart, LeftKeyOf);
+            var leftIndexed = IndexSide(leftFiltered, leftPre, LeftPart, leftKeyOf);
             joined = EmitSharedRightInnerJoin(
                 builder, ctx, leftIndexed, shared.RightIndexed, shared.Arrangement, Combine, residualFn);
         }
@@ -4096,7 +4096,7 @@ public static partial class PlanToCircuit
                 ? right
                 : builder.Filter(right, row => HasNoNullKey(row, rightIndices));
             int RightPart(StructuralRow row) => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema);
-            StructuralRow RightKeyOf(StructuralRow row) => ExtractKey(codec, rightKeySchema, row, rightIndices);
+            var rightKeyOf = KeyOf(codec, rightKeySchema, rightIndices);
 
             // A cross join (no equi-key) has nothing to shard on. When the right side is
             // provably at most one row (a GROUP-BY-less aggregate — the `CROSS JOIN
@@ -4118,9 +4118,9 @@ public static partial class PlanToCircuit
                 // dimension; summing the shards reconstructs the full join. At W<=1
                 // BroadcastExchange is identity and both GroupProjects are the serial
                 // emit, so W=1 stays byte-identical.
-                leftIndexed = builder.GroupProject(leftFiltered, LeftKeyOf, static row => row);
+                leftIndexed = builder.GroupProject(leftFiltered, leftKeyOf, static row => row);
                 var rightFull = builder.BroadcastExchange(rightFiltered);
-                rightIndexed = builder.GroupProject(rightFull, RightKeyOf, static row => row);
+                rightIndexed = builder.GroupProject(rightFull, rightKeyOf, static row => row);
             }
             else if (ctx.Workers > 1 && ctx.Options.CoalesceJoinExchange)
             {
@@ -4131,13 +4131,13 @@ public static partial class PlanToCircuit
                 // wall to (docs/design-structural-parallel.md §15). At W<=1 each
                 // side still degrades to the identical GroupProject.
                 (leftIndexed, rightIndexed) = builder.ExchangeIndexJoin(
-                    leftFiltered, LeftPart, LeftKeyOf,
-                    rightFiltered, RightPart, RightKeyOf);
+                    leftFiltered, LeftPart, leftKeyOf,
+                    rightFiltered, RightPart, rightKeyOf);
             }
             else
             {
-                leftIndexed = IndexSide(leftFiltered, leftPre, LeftPart, LeftKeyOf);
-                rightIndexed = IndexSide(rightFiltered, rightPre, RightPart, RightKeyOf);
+                leftIndexed = IndexSide(leftFiltered, leftPre, LeftPart, leftKeyOf);
+                rightIndexed = IndexSide(rightFiltered, rightPre, RightPart, rightKeyOf);
             }
 
             var leftCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(leftKeySchema, plan.Left.Schema);
@@ -4233,7 +4233,7 @@ public static partial class PlanToCircuit
         var rightFiltered = builder.Filter(right, row => HasNoNullKey(row, rightIndices));
         var rightIndexed = builder.GroupProject(
             rightFiltered,
-            row => ExtractKey(codec, rightKeySchema, row, rightIndices),
+            KeyOf(codec, rightKeySchema, rightIndices),
             row => row);
 
         object arrangement = ctx.Options.TraceFamily == TraceFamily.Spine
@@ -4413,15 +4413,15 @@ public static partial class PlanToCircuit
                 left,
                 leftPre,
                 row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema),
-                row => ExtractKey(codec, leftKeySchema, row, leftIndices));
+                KeyOf(codec, leftKeySchema, leftIndices));
         }
         else if (fuseLeft)
         {
-            StructuralRow LeftKeyOf(StructuralRow row) => ExtractKey(codec, leftKeySchema, row, leftIndices);
+            var leftKeyOf = KeyOf(codec, leftKeySchema, leftIndices);
             leftIndexed = leftPre is null
-                ? builder.GroupProject(left, LeftKeyOf, static row => row)
+                ? builder.GroupProject(left, leftKeyOf, static row => row)
                 : builder.MapFilterGroupProject<StructuralRow, StructuralRow, StructuralRow, StructuralRow, Z64>(
-                    left, leftPre, LeftKeyOf, static row => row);
+                    left, leftPre, leftKeyOf, static row => row);
         }
         else
         {
@@ -4429,7 +4429,7 @@ public static partial class PlanToCircuit
             var validKeyLeft = builder.Filter(left, row => HasNoNullKey(row, leftIndices));
             leftIndexed = builder.GroupProject(
                 validKeyLeft,
-                row => ExtractKey(codec, leftKeySchema, row, leftIndices),
+                KeyOf(codec, leftKeySchema, leftIndices),
                 row => row);
         }
 
@@ -4437,14 +4437,14 @@ public static partial class PlanToCircuit
         var rightIndexed = broadcastRight
             ? builder.GroupProject(
                 builder.BroadcastExchange(validKeyRight),
-                row => ExtractKey(codec, rightKeySchema, row, rightIndices),
+                KeyOf(codec, rightKeySchema, rightIndices),
                 static row => row)
             : ExchangeIndexFused(
                 builder,
                 validKeyRight,
                 rightPre,
                 row => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema),
-                row => ExtractKey(codec, rightKeySchema, row, rightIndices));
+                KeyOf(codec, rightKeySchema, rightIndices));
 
         var leftCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(leftKeySchema, plan.Left.Schema);
         var rightCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(rightKeySchema, plan.Right.Schema);
@@ -4560,11 +4560,11 @@ public static partial class PlanToCircuit
         var leftIndexed = builder.ExchangeIndex(
             validKeyLeft,
             row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema),
-            row => ExtractKey(codec, leftKeySchema, row, leftIndices));
+            KeyOf(codec, leftKeySchema, leftIndices));
         var rightIndexed = builder.ExchangeIndex(
             validKeyRight,
             row => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema),
-            row => ExtractKey(codec, rightKeySchema, row, rightIndices));
+            KeyOf(codec, rightKeySchema, rightIndices));
 
         // Push the residual INTO the inner join's combine (flat path) instead of
         // materialising the full product and filtering above. matched is the same
@@ -4793,10 +4793,10 @@ public static partial class PlanToCircuit
         var leftIndexed = builder.ExchangeIndex(
             validKeyLeft,
             row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema),
-            row => ExtractKey(codec, leftKeySchema, row, leftIndices));
+            KeyOf(codec, leftKeySchema, leftIndices));
         var rightIndexed = builder.GroupProject(
             validKeyRight,
-            row => ExtractKey(codec, rightKeySchema, row, rightIndices),
+            KeyOf(codec, rightKeySchema, rightIndices),
             row => row);
 
         // IncrementalLeftJoin treats its first arg as the preserved side.
@@ -4886,11 +4886,11 @@ public static partial class PlanToCircuit
         var leftIndexed = builder.ExchangeIndex(
             validKeyLeft,
             row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema),
-            row => ExtractKey(codec, leftKeySchema, row, leftIndices));
+            KeyOf(codec, leftKeySchema, leftIndices));
         var rightIndexed = builder.ExchangeIndex(
             validKeyRight,
             row => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema),
-            row => ExtractKey(codec, rightKeySchema, row, rightIndices));
+            KeyOf(codec, rightKeySchema, rightIndices));
 
         var leftCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(leftKeySchema, plan.Left.Schema);
         var rightCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(rightKeySchema, plan.Right.Schema);
@@ -5096,8 +5096,8 @@ public static partial class PlanToCircuit
                 var joined = scope.Join(
                     leftFiltered,
                     rightFiltered,
-                    leftKey: row => ExtractKey(codec, leftKeySchema, row, leftIndices),
-                    rightKey: row => ExtractKey(codec, rightKeySchema, row, rightIndices),
+                    leftKey: KeyOf(codec, leftKeySchema, leftIndices),
+                    rightKey: KeyOf(codec, rightKeySchema, rightIndices),
                     combine: (lrow, rrow) => MergeRows(codec, joinedSchema, lrow, rrow, leftCount, rightCount));
 
                 if (j.Residual is { } residual)
@@ -5575,6 +5575,15 @@ public static partial class PlanToCircuit
         return true;
     }
 
+    /// <summary>
+    /// The key function for a key of bare columns. Under the default codec it is
+    /// <see cref="StructuralKeyColumns.Of(StructuralRow)"/>, which lets an index operator probe its
+    /// builder with the source row and build the key only for a new group
+    /// (docs/design-tpcdi-batch1.md §8i); another codec builds its own key rows.
+    /// </summary>
+    private static Func<StructuralRow, StructuralRow> KeyOf(IRowCodec<StructuralRow> codec, Schema schema, int[] indices) =>
+        codec is StructuralRowCodec ? new StructuralKeyColumns(indices).Of : row => ExtractKey(codec, schema, row, indices);
+
     private static StructuralRow ExtractKey(IRowCodec<StructuralRow> codec, Schema schema, StructuralRow row, int[] indices)
     {
         var vs = new object?[indices.Length];
@@ -5694,17 +5703,27 @@ public static partial class PlanToCircuit
                  && inputPartition.PartitionKey is { } pk
                  && IsKeySubset(pk, gi));
 
+        // A key of bare columns is projected (KeyOf), so the index probes its groups with the input
+        // row and builds a key row only for a new group, and the partition hash reads the columns in
+        // place: OfRow over the key columns is OfWholeRow over the key row they make
+        // (docs/design-tpcdi-batch1.md §8i).
+        Func<StructuralRow, StructuralRow> keyRowOf = bareGroupIndices is { } bareKey
+            ? KeyOf(keyCodec, groupKeySchema, bareKey)
+            : KeyRowOf;
+        Func<StructuralRow, int> keyPartition = bareGroupIndices is { } bareKeyColumns && StructuralKeyColumns.ProbeEnabled
+            ? row => StablePartitionHash.OfRow(row, bareKeyColumns, groupKeySchema)
+            : row => StablePartitionHash.OfWholeRow(KeyRowOf(row), groupKeySchema);
         var indexed = needsExchange
             ? ExchangeIndexFused(
                 builder,
                 input,
                 pre,
-                row => StablePartitionHash.OfWholeRow(KeyRowOf(row), groupKeySchema),
-                KeyRowOf)
+                keyPartition,
+                keyRowOf)
             : pre is null
-                ? builder.GroupProject(input, KeyRowOf, row => row)
+                ? builder.GroupProject(input, keyRowOf, row => row)
                 : builder.MapFilterGroupProject<StructuralRow, StructuralRow, StructuralRow, StructuralRow, Z64>(
-                    input, pre, KeyRowOf, static row => row);
+                    input, pre, keyRowOf, static row => row);
 
         // Snapshot codec for the IndexedZSet trace inside IncrementalAggregateOp.
         // Bootstrap rebuilds aggregator scratch from the trace on Load, so only
