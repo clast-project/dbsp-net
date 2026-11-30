@@ -237,6 +237,12 @@ pin `76dbce8`).**
   array and inline rows, it is 2–3.6× slower per cell, because the JIT can no longer inline the read.
   Nothing built. A revival needs a per-row span path in the shared readers, and every producer of a
   stream converted together.
+- **Measured, not built (§8l):** boxed `Utf8String` cells. Strings are now ~1.4 GiB of batch 1's
+  32.3 GiB (20.7M values, after cuts 2 and 4) and 1.22 GB of its 18 GB promoted. The largest lever,
+  interning repeats at ingest and block decode, removes 0.81 GiB and at most 0.06 s of pause. Decode
+  aliasing removes 0.30 GiB, one object per cell 0.6 GiB, and `SUBSTRING`/`TRIM` slicing and the cast
+  fixes nearly nothing. Nothing built. No cut that keeps today's row and Z-set representation is left
+  above the 1 GiB bar.
 
 ## 0. Why, and the target
 
@@ -1863,3 +1869,103 @@ cache-resident 4,000-row set agree.
    is wider than §8j's top six.
 
 The TPC-DI timing and Nexmark gates would then decide what is left.
+
+### 8l. Measured, not built: boxed `Utf8String` cells (2026-11-29)
+
+Nothing in the engine changed. The instrument was measurement-only, saved as
+`~/tpcdi-ab/utf8-census.diff` and reverted. SF=3, W=12, batch 1, `gs.sh`'s server config, native
+macOS, HEAD `1363c1d` (cuts 1–5 in). Runs: `runs/utf8/u1–3` + `g1–3` (census + `GcSurvival`, `surv`
+mode) and `ulive` + `glive` (the same with a forced full GC per tick, for retention); summary
+`utf8sum.py`. Every run produced 43,272,656 view rows.
+
+**Why.** §8j's survivor census put `Utf8String` box + payload at 1.35 GB promoted, 16% of non-block
+promoted bytes. §8b had counted 51M boxes (1.52 GiB) and 56M small `byte[]`s (2.29 GiB), before cuts 2
+and 4. Five string levers were proposed; this section sizes them against each other.
+
+**The instrument.**
+- Every `Utf8String` producer (~40 call sites: ingest, block decode, each scalar function, casts, the
+  `||`/md5 buffer, aggregates, JSON, literals) sets a thread-static site tag that the struct's
+  constructor reads. So every construction is counted exactly, by (operator or runner phase, site), with:
+  - its byte length and payload shape (own exact-size array, slice, empty);
+  - distinct values, from a 1-in-64 value-hash sample plus an exact set up to 1,024 values.
+- No construction went untagged: the fallback's sampled stacks recorded none.
+- A row hook sees each boxed cell the first time a new `StructuralRow` holds it, by (operator, column).
+  It samples 1 in 64 boxes by identity, for counts and for `GcSurvival` (as `survrows-instrument.diff`
+  does), and 1 in 64 by value hash, for distinct values per column.
+- A box is linked to its producer through a per-thread ring of the last 64 constructions' payloads.
+  Ingest boxes miss the ring (a whole column is built before its rows). Every unlinked box is at
+  ingest push, so they are charged to ingest.
+
+**Whether it adds up.** 20.7M constructions and 0.79 GiB of payloads. The runtime's own type sampling at
+cut 5 (`runs/census/kpf`) shows 20M `Utf8String` boxes (0.58 GiB) and 21M small `byte[]`s (0.84 GiB). So
+**strings are now ~1.4 GiB of the 32.3 GiB drain (4.4%)**: cut 2 (decode once) and cut 4 (md5 buffer)
+removed most of §8b's 51M. Allocation is identical in all three runs. Promotion varies ±5%.
+
+**By site** (allocation exact; promoted is the mean of 3 runs; "died young" is the share of tracked bytes
+never promoted):
+
+| site | constructions | box + payload | avg bytes | ≤ 16 B | distinct / total | promoted | died young |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| block decode (`TraceBlock.Cell`, copy) | 7.70M | 0.53 GiB | 16.9 | 75% | 24.6% | **0.66 GB** | 12% |
+| ingest (`ExtractStringCopy`) | 7.21M | 0.48 GiB | 14.2 | 93% | 11.2% | **0.38 GB** | ~40% |
+| `SUBSTRING` | 3.16M | 0.11 GiB payload (0.47M boxed) | 10.7 | 79% | 23.7% | 0.002 GB | 97% |
+| `TRIM` (ASCII) | 1.16M | 0.08 GiB | 13.3 | 87% | 61.8% | 0.003 GB | 98% |
+| `md5` hex (`dim_trade` keys) | 1.02M | 0.08 GiB | 32.0 | 0% | 100% | 0.17 GB | 2% |
+| `CONCAT` (finwire dates) | 0.41M | 0.03 GiB | 10.0 | 100% | 5.9% | ~0 | |
+| casts (all `cast.long`), text buffer, rest | 0.06M | 0.004 GiB | | | | ~0.01 GB | |
+| **all** | **20.7M** | **~1.4 GiB** | | | | **1.22 GB** (6.8% of 18.0) | 30% |
+
+- **Decode, by operator.** These operators account for nearly all of it:
+
+  | operator | decodes | distinct |
+  |---|--:|--:|
+  | `trades_history` join (143) | 1.56M | 0.4% |
+  | `daily_market`'s windows (283, 286) | 1.27M each | 0.2% (one security-symbol column, three times) |
+  | `market_volatility` window (367) | 1.27M | 0.2% |
+  | `fact_trade` join (173) | 0.78M | 50% |
+  | `fact_holdings` joins (330, 333) | 1.40M | ~100% (md5 keys) |
+
+- **What is promoted is half codes, half unique keys.** Columns under 10% distinct are 0.52 GB of the
+  1.22 GB. These are ingest codes and the windows' and `trades_history`'s decoded symbols and status
+  codes. Columns over 50% distinct are 0.60 GB: md5 surrogate keys (`dim_trade` 0.17,
+  `fact_holdings`'s decoded keys 0.17), ingest dates and times, phone numbers.
+- **How long decoded strings live** (`glive`, forced GC at every tick end):
+  - Two thirds die inside the tick that decoded them.
+  - Of tick 15's (0.27 GiB), 32% are alive at that tick's end and 2.2% at the next.
+  - Of tick 16's (0.26 GiB, mostly `daily_market`'s windows), 33% are alive at batch end (0.09 GB):
+    window state.
+
+**The levers.** "Promoted" is GB removed, and pause is §7b's 118 ms per GB of non-block survivors (an
+object-count model would roughly double it):
+
+| lever | GiB removed | promoted removed | pause | verdict |
+|---|--:|--:|--:|---|
+| 1. intern repeats at ingest and decode | **0.81** (ingest 0.43: 6.4M of 7.2M repeat; decode 0.38: windows 0.26, `trades_history` 0.09) | ≤ 0.5 GB (the < 10%-distinct columns) | ≤ 0.06 s | below the bar; adds a hash probe per cell to ~15M cells |
+| 2. decode aliases instead of copying | 0.30 (7.7M payloads) | ≤ 0.38 GB (payload is 57% of decode's bytes) | ≤ 0.05 s | below the bar; overlaps lever 1 on decode |
+| 3. `SUBSTRING` / `TRIM` slice | 0.15 | ~0.005 GB (97–98% die young) | ~0 | nothing |
+| 4. one object per string cell | 0.58–0.62 (20M boxes) | ~0.5 GB (the box's share of 1.22) and ~16M fewer object promotions | ~0.06 s | below the bar, with the largest blast radius |
+| 5. `BoolToUtf8`, casts | 0.003 (no `BoolToUtf8` call in batch 1; 0.05M cast constructions) | 0 | 0 | nothing |
+
+- **Lever 2's retention risk.** About a third of what a tick decodes outlives it, mostly in window state.
+  In batch 1 that would cost nothing: blocks never die there (§7a), so a pinned block is alive anyway.
+  Under residency or spill, each surviving cell would keep an evicted 60 KB block message in memory.
+- **The ceiling.** If every string object vanished, the drain would allocate 1.4 GiB less and promote
+  1.22 GB less, ≤0.15 s of pause by the byte fit. Only levers 1 and 4 together reach ~1.1 GiB, and they
+  pay both costs: a probe per cell, and `byte[]`-as-cell's equality and three-hash blast radius.
+
+**Recommendation: build none of the five.** Each is below the 1 GiB / measurable-pause bar. Strings
+are no longer where batch 1 allocates. The current mix (`kpf` sampling):
+- Z-set containers 8.3 GiB;
+- `object[]` 7.7;
+- blocks and buffers 6.2;
+- other arrays 2.6;
+- boxed scalars 2.5;
+- `StructuralRow` 2.5;
+- strings ~1.4.
+
+With cuts 7, 9, 10 and now the string levers measured out, no cut that keeps the shared row and Z-set
+representation is left above the bar. Two next steps remain:
+- **Bank cuts 3–5 in CI.** Re-pin ivm-bench past `d794222` (#123 has cuts 1–2 only), with the
+  local-A/B-before-re-pin recipe.
+- **Change the representation.** Containers or the row itself: the cut-10 revival with span readers
+  (§8k), or Layer A of §24.
