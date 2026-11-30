@@ -1,0 +1,275 @@
+# Plan: robustness and production readiness
+
+So far the work has mostly gone into performance: the TPC-DI batch-1 arc, Nexmark, bounded
+memory and restore. This plan covers what it would take to trust the engine in
+production. Scoped 2026-11-30; this is a plan only, and nothing in it is built yet.
+
+**Deployment assumption.** DbspNet will run *as a service*. It's too early to say whether
+that service is standalone (our own server process) or a component inside a larger
+service. The plan therefore puts a **hosting boundary** at the centre: one engine API
+that both shapes sit on. Anything in it belongs to the engine and is in scope now. Work
+that only a standalone server needs (auth, HTTP surface, packaging) is kept separate, in
+§Phase 4b, so it can wait until the shape is decided.
+
+## Where we stand (surveyed 2026-11-30)
+
+Robustness work that already exists:
+
+- **Tests.** About 2,400 `[Fact]`/`[Theory]` cases in `tests/DbspNet.Tests` (333 files).
+  21 files use CsCheck property-based tests. Many operators have incremental ≡ batch
+  property tests, including on the spine and through persistence.
+  `EndToEnd/RandomQuery.cs` generates random SQL over a fixed catalog.
+- **Crash safety.** `CrashSimulatingFileSystem`, plus `CrashSafeCheckpointTests`,
+  `ParallelCrashSafeCheckpointTests`, `AtomicSnapshotTests`,
+  `IncrementalCheckpointTests` and `ParallelReshardTests`.
+- **Format versions.** `SnapshotManifest` v4, parallel snapshot v2, `WalManifest` v2,
+  tick journal v1. The schema and operator-shape fingerprints in `SchemaFingerprint` and
+  `SnapshotManifest` refuse a restore into a changed circuit.
+- **Input dialect.** `Sql/InvalidUtf8Tests`, `NullOnErrorAndJsonTests` and
+  `NumericDialect.Feldera`.
+- **Resources.** Bounded memory with residency and mid-batch spilling (the forced and
+  forced+critical suites), plus per-operator stats (`CollectStats`, `IIntrospectable`).
+- **Parallel failures.** `ParallelCircuit` aggregates worker exceptions and cancels the
+  other workers.
+
+The gaps, in order of how much they would worry me in production:
+
+1. **No CI.** The repo has no `.github` directory. The suite, the forced bounded-memory
+   suites and the Nexmark B/ev gate only run when someone runs them by hand on the Mac.
+   Every guarantee below decays without this.
+2. **Narrow randomized coverage.** `RandomQuery` covers three tables of `INT` columns.
+   Strings, decimals, timestamps, intervals, windows, LATENESS and `NOW()` are where real
+   bugs have turned up, and the generator doesn't reach them. Our own notes record that
+   oracles comparing a parallel run with another parallel run **passed while wrong**
+   (parallel-view-in-circuit).
+3. **No content integrity on disk.** The XxHash3 values in persistence fingerprint
+   *schemas*, not *bytes*. Nothing checksums blocks, run files, journals or manifests.
+   A torn write that slips past the atomic-rename protocol, bit rot or a truncated file
+   is read back as data.
+4. **No recovery after a failed step.** Exceptions from `_program.Step()` propagate out of
+   `ProgramRunner` (calls at lines 292, 318, 484 and 529). Nothing defines or tests the
+   state of the circuit after a partial step, so the only safe action today is to
+   discard the process.
+5. **About 100 environment settings** (`DBSPNET_*` / `IVM_*`). Supported settings,
+   experiments and measurement instruments are all mixed together, and none are validated
+   at startup. Several defaults assume well-formed input, under the
+   adopt-Feldera-assumptions policy, and that is a production decision as well as a
+   performance one.
+6. **The server is a benchmark harness.** `DbspNet.Server` is 823 lines. `/pause`
+   returns OK and does nothing. It has no auth, no request limits, no graceful shutdown
+   and no versioned API.
+
+## Phase 0: foundations (about 1–2 weeks)
+
+Everything after this phase depends on it.
+
+- **CI on GitHub Actions.**
+  - Every push: build in Release, with analyzers as errors (they already are locally),
+    and run the full suite on Linux x64 and Linux arm64.
+  - Nightly:
+    - the forced and forced+critical bounded-memory suites (env in the forced-suite
+      notes);
+    - the Nexmark w1profile B/ev gate, which is deterministic and host-independent and so
+      can run in CI;
+    - a short TPC-DI SF=1 batch run that checks its gold output.
+  - Fix or quarantine, explicitly, the known pre-existing failures:
+    `StateAttributionTests` fails under the forced suites. The suite must be green, with
+    no "known red".
+  - Track flaky tests rather than retrying them. Record each flake as an issue.
+- **Settings audit.** Sort every `DBSPNET_*`/`IVM_*` variable into one of three classes:
+  - *supported*: documented, and part of the contract;
+  - *experimental*: off by default; it may change or vanish;
+  - *diagnostic*: instruments such as the census and survival samplers.
+
+  Then:
+  - Move the supported settings into one typed options object that's validated at
+    startup. Unknown `DBSPNET_*` names, out-of-range values and conflicting combinations
+    fail fast with a message.
+  - Delete experiments that are settled; the design docs already record most verdicts.
+  - Keep the diagnostic instruments, but make them inert unless enabled, and list them.
+- **Input contract.** Review every default-on assumption about well-formed input that was
+  adopted from Feldera, and pick a production default for each:
+  - *validate* (pay the cost),
+  - *reject* (fail the tick with a clear error), or
+  - *quarantine* (route to an error output; see Phase 3).
+
+  Benchmarks can keep the fast setting explicitly.
+- **Done when:** a red build blocks merging to main, and every setting has a class and a
+  line of documentation.
+
+## Phase 1: correctness at scale
+
+The worst production failure for an IVM engine is a silently wrong view. This phase is
+about finding those failures before users do.
+
+- **Widen the random-query generator.**
+  - Types: every supported column type (`VARCHAR`/UTF-8 cells, `DECIMAL(p,s)`, `DOUBLE`,
+    `DATE`/`TIMESTAMP`/`INTERVAL`, `BOOLEAN`), with NULLs in every column.
+  - Operators: inner, outer and anti joins, aggregates including DISTINCT and the
+    sketches, windows/OVER, TOP-K, CASE, IN/EXISTS, recursion, LATENESS and temporal
+    filters.
+  - Changes: random insert, delete and update streams, including retractions of rows
+    that were never inserted (negative weights) where the semantics allow it.
+- **Three oracles per generated program:**
+  1. Incremental ≡ batch recompute: we have this, so extend it to the new generator.
+  2. W=1 ≡ W=N, and serial ≡ parallel *runner*. Never compare parallel only with
+     parallel.
+  3. A reference engine: DuckDB for general SQL semantics. Feldera arbitrates where our
+     dialect deliberately follows it (decimal division, casts, `CONCAT_WS`). Keep known
+     divergences in a checked-in allowlist with a reason for each.
+- **Checkpoint chaos inside property runs.** At a random tick: checkpoint, then either
+  restore into a fresh process image, or reshard W→W′ and continue. The results must
+  match an uninterrupted run.
+- **SQL Logic Test corpus.** Run the sqllogictest subset that Feldera runs, scored as a
+  pass rate with an explicit skip list cross-referenced to `docs/skipped.md`.
+- **Scheduled mutation testing.** We already do this by hand. Run it on the core operators
+  weekly, and treat surviving mutants as missing tests. Mind the landmine: clean-rebuild
+  `DbspNet.Sql` before scoring.
+- **Done when:** the nightly runs complete thousands of random programs per type family,
+  across all three oracles, with zero unexplained differences.
+
+## Phase 2: durable state you can trust
+
+- **Content checksums.**
+  - Add a per-block or per-page checksum (XxHash3 or CRC32C) to every trace block, spill
+    run, journal record and manifest.
+  - Verify on restore and on lazy load. A mismatch fails loudly, naming the file and
+    offset. It is never decoded.
+  - Add a `verify` command that scans a checkpoint directory offline.
+  - A/B the cost on restore with the existing restore harness; checksums should be
+    close to free next to decode.
+- **Real-process crash loops.** In addition to the simulated file system, `kill -9` the
+  process at random points during a step, a checkpoint, a spill and a compaction, then
+  restart and compare with an oracle run. Also cover:
+  - a full disk during a checkpoint and during a spill;
+  - a read-only volume;
+  - slow storage (fsync latency).
+- **Format compatibility.**
+  - Keep a checked-in corpus of golden checkpoints, one per release, and test that each
+    restores and continues in every later version.
+  - Write down the policy: which versions we read, what we migrate, and when we drop
+    support. The format versions are already there; this pins the promise.
+- **Exactly-once end to end.**
+  - Connector offsets (Delta versions) must commit atomically with the checkpoint.
+  - A crash between output write and checkpoint must neither lose nor duplicate output.
+  - Test it with the Delta connector against an oracle.
+- **Done when:** a crash anywhere recovers to an oracle-equal state, a corrupted file
+  is detected rather than read, and golden checkpoints from a previous version restore.
+
+## Phase 3: failure semantics and resource limits
+
+This phase defines what the engine does when something goes wrong. It is part of the
+hosting boundary, so it's needed whether we end up standalone or embedded.
+
+- **Fail-stop plus restore.**
+  - A step that throws marks the circuit *poisoned*. Further steps refuse until the host
+    restores from the last checkpoint and replays input from the recorded offsets.
+  - Make that one runner operation (`Recover()`) with one tested code path.
+  - Test it by injecting exceptions into every operator kind, both serial and parallel
+    (worker k throws at tick t).
+- **Per-error data policy.** For each data error, choose between a SQL error, NULL (only
+  where SQL or Feldera semantics say so), or an **error/dead-letter output** that carries
+  the offending row and the reason. Test each one at the ingest boundary and inside
+  expressions. Errors to cover:
+  - integer and decimal overflow;
+  - division by zero;
+  - failed casts;
+  - invalid UTF-8;
+  - out-of-range dates;
+  - malformed JSON.
+- **Schema drift at ingest.** Cover these cases at the connector:
+  - a column added, removed or retyped upstream;
+  - a nullability change;
+  - a Parquet file with unexpected encodings or a corrupt page.
+
+  Each case is either coerced under the declared schema (connector design decision 2) or
+  fails the tick with a clear error. It must never read a corrupt value.
+- **Memory limits.** Under a hard container limit the engine must either stay inside the
+  budget by spilling or fail cleanly with a "memory budget exceeded" error that names the
+  largest operators. It must never be OOM-killed mid-checkpoint. Validate at TPC-DI SF100
+  and on the extended TPC-DS cases in issue #2.
+- **Hang detection.** Add a watchdog on parallel steps: if an exchange barrier or a
+  worker makes no progress for N seconds, dump each worker's current operator and fail
+  the step. That routes it into fail-stop.
+- **Compiler limits.** Fuzz the parser and compiler with deep nesting, huge IN-lists,
+  wide rows and many views. Put bounds on recursion depth, compile time and memory. The
+  flat-AST rule for variadic syntax is the precedent.
+- **Done when:** every injected fault ends in either a clean recovery or a clear error,
+  and none ends in a hang, a crash or a wrong answer.
+
+## Phase 4a: the hosting boundary (needed in both deployment shapes)
+
+- **One engine API.** Every host, our server or someone else's, uses the same small API:
+  - compile/deploy;
+  - push input batches;
+  - step;
+  - read output;
+  - checkpoint and restore;
+  - pause and resume;
+  - recover;
+  - stats;
+  - shutdown.
+
+  Make it async and cancellable. Exceptions should form a small typed hierarchy
+  (`DbspCompileException`, `DbspDataException`, `DbspResourceException`,
+  `DbspPoisonedException`). Version the API and treat it as public.
+- **Lifecycle.**
+  - Real pause/resume.
+  - Graceful shutdown that finishes or aborts the current step, then takes a final
+    checkpoint.
+  - Readiness and liveness that report real engine state: restoring, ready, poisoned,
+    over budget.
+- **Telemetry.**
+  - Export the existing per-operator stats and step metrics through
+    `System.Diagnostics.Metrics` and OpenTelemetry, so either host shape can collect them.
+    Metrics: step latency, input lag, checkpoint age and duration, memory/residency and
+    spill bytes, GC pause.
+  - Structured logs (`ILogger`) carrying a tick id.
+  - No `Console.WriteLine` in engine code.
+- **Soak tests.** Run for days on small ticks with LATENESS GC, periodic checkpoints,
+  restarts and reshards. Memory, checkpoint size and step time must stay flat. Watch
+  object counts as well as bytes.
+- **Runbooks.** Recover from poisoned state, restore from a corrupt checkpoint, reshard,
+  upgrade across a format version, roll back.
+
+## Phase 4b: standalone server only (defer until the shape is decided)
+
+- Authentication, plus TLS or a documented TLS-terminating proxy.
+- Request size limits and SQL and program validation at the edge.
+- A versioned HTTP API, separate from the ivm-bench harness endpoints, which stay
+  available for benchmarking.
+- Container image hardening and a published supported-platform matrix.
+- A Helm chart or compose reference deployment.
+
+## Release engineering (alongside all phases)
+
+- Semantic versioning, a changelog, and tagged releases with the checkpoint format
+  version in the release notes.
+- A supported-feature list generated from or reconciled with `docs/skipped.md`, so users
+  know what's unsupported without reading source.
+- A deprecation policy for supported settings and API members.
+
+## Order and sizing
+
+| phase | rough size | why this order |
+|---|---|---|
+| 0: CI, settings, input contract | 1–2 weeks | everything else needs a gate to stick |
+| 1: correctness oracles | 3–4 weeks | silent wrong answers are the worst failure |
+| 2: durable state | 2–3 weeks | corrupt state is the second worst, and it's persistent |
+| 3: failure semantics, limits | 3–4 weeks | turns crashes and hangs into defined behaviour |
+| 4a: hosting boundary, ops | 2–3 weeks | needed in either deployment shape |
+| 4b: standalone server | when decided | depends on the deployment decision |
+
+Phases 1 and 2 can overlap once CI exists. Within each phase, the first step is
+whichever item produces a gate in CI; each item's "done when" is a test that runs every
+night.
+
+## First steps
+
+1. Add `.github/workflows/ci.yml`: build and full suite on Linux x64 and arm64 on every
+   push.
+2. Add a nightly workflow: the forced suites, the B/ev gate and TPC-DI SF=1 gold.
+3. Settings census: a script that lists every `DBSPNET_*`/`IVM_*` read site with its
+   default, kept as the source table for the audit.
+4. Widen the `RandomQuery` catalog to VARCHAR/DECIMAL/TIMESTAMP with NULLs, and add the
+   W=1 ≡ W=N oracle.
