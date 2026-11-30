@@ -228,6 +228,15 @@ pin `76dbce8`).**
   allocates 1.50 GiB less (33.80 → 32.30). The Linux timing A/B, 5 rounds: drain −2.8%, ex-GC −1.7%,
   GC pause −5%. The first 3 rounds were flat. Views identical, Nexmark flat. The five cuts together
   are −29% of batch 1's allocation (45.76 → 32.30).
+- **Measured, not built (§8j):** cut 7 (single-row groups) stopped at its first measurement: 0.86 GiB,
+  ~78% of it dies young. A survivor census by type found rows and their arrays are 53% of what the GC
+  promotes outside blocks; boxed Booleans none, so cut 9 is dead. Next: one object per row
+  (~1.95 GiB, 24 B and one object per row), probed in §8j and not yet designed.
+- **Stopped at step 0 (§8k):** cut 10 (one object per row). An inline-cells row reads as fast as
+  today's at a call site that sees one row class. At a site that sees several widths, or a mix of
+  array and inline rows, it is 2–3.6× slower per cell, because the JIT can no longer inline the read.
+  Nothing built. A revival needs a per-row span path in the shared readers, and every producer of a
+  stream converted together.
 
 ## 0. Why, and the target
 
@@ -1732,3 +1741,125 @@ Nexmark were not: the final code is the measured `kp1` arm minus one static read
 slot, ~0.7 GiB), cut 7 (single-row groups, 0.53 GiB), cut 9 (the two boxed Booleans, ~0.3 GiB plus the
 joins' 0.62 GiB of residual Booleans, §8e). Also seen here: `StablePartitionHash.OfRow` and `OfWholeRow`
 allocate an `int[]` per row for a multi-column key.
+
+### 8j. Measured, not built: single-row groups, what survives, one object per row (2026-11-29)
+
+Nothing in the engine changed. Each instrument below was measurement-only, saved as a diff and
+reverted. SF=3, W=12, batch 1, `gs.sh`'s server config, native macOS. Every run produced 43,272,656
+view rows.
+
+**Cut 7 (single-row groups) stopped at step 0.**
+- Volume (`AllocCensus` counter over every `IndexedZSetBuilder` path, `SpillingGroups` included;
+  `~/tpcdi-ab/singlegroup-census.diff`, `census7.py`, run `sg0`): 3.10M of 5.17M groups hold one row,
+  296 B each (272 B built, 24 B for the final `ZSet`). **0.855 GiB** in all: `ExchangeIndexStepOp` 0.62,
+  `ExchangeIndexOp` 0.19, `ApplyOp` 0.044, `StarLeftJoin` 0.003; the spill store none.
+- Survival (`GcSurvival` over the groups, 3 runs `gs/sgsurv1–3`): promoted 0 / 361 / 0 MiB of 781 MiB
+  tracked. Survival depends on where a GC lands against `Build`; on average ~78% dies young. That is
+  ~1% of the drain's promoted bytes, ~20 ms of pause.
+- The build's stop rule (most of it dies young) fired, and the fix is M–L across every `ZSet`
+  reader. If it is ever built, the small form is an inline mode inside the inner builder that
+  `Build` hands over (~80 B per group), not a new `ZSet` form.
+
+**What the GC promotes, by type** (`~/tpcdi-ab/survrows-instrument.diff`, `survsum.py`, runs
+`surv/r1–3`). 1 in 64 distinct rows, cells and Z-sets are tracked, sampled by object identity so a cell
+shared by many rows counts once. Tracked objects plus blocks are 93–97% of the runtime's drain promoted
+bytes (16.3–19.1 GB). Blocks are ~8 GB of it and nearly free (§7b). The rest, mean of 3 runs:
+
+| type | promoted | share |
+|---|--:|--:|
+| `StructuralRow` + its `object[]` | 4.4 GB | 53% |
+| `Utf8String` (box + bytes) | 1.35 GB | 16% |
+| boxed scalars (`Double` 0.63, `Date32` 0.23, `Int32` 0.21, `Int64` 0.15, `Timestamp` 0.14) | 1.35 GB | 16% |
+| Z-set containers | 1.15 GB | 14% |
+| `Boolean` | ~0 | 0% |
+
+- 2.3–3.0 GB of the rows die after promotion: in-flight deltas, as §7 found.
+- By operator no site dominates: the top 22 hold 84%. Ingest-push rows are 1.33 GB (16%); the largest
+  operators are `daily_market`'s windows (0.9 GB, mostly state alive at the last GC), the
+  `trades_history` join (0.57), and the exchange-index gathers (0.2–0.4 each, all transient).
+- So cut 9 (cache the boxed Booleans) has no survivor value. Cut 6 (buckets) reaches ~0.25 GB of
+  survivors. At §7b's 118 ms per GB of non-block survivors, each GB removed is ~0.12 s of pause.
+
+**One object per row, probed** (`~/tpcdi-ab/rowprobe-instrument.diff`, `rowprobe.py`, runs
+`rowprobe/r1–2`). The same sampler, plus each sampled row's width, constructor, whether its array
+already backs another row, and 1 in 4096 rows' call site.
+- 87.4M rows; rows plus arrays allocate 9.95 GiB, of which 4.70 GB (31.6M rows) is promoted.
+- Widths: 1 is 19% of rows (16.8M, mostly keys) and little of the promotion; ≤32 is ~99.5% of rows.
+  Promotion is concentrated at widths 9–25 (10 and 12 alone: 2.0 GB).
+- 96% of row bytes come from the public constructor around an array the caller just built; the
+  adopt-with-hash constructor is 3%. No array backs two rows.
+- Builder sites, share of row allocation: projections through `ZSet.MapKeys` (the expression
+  compiler's `NewArrayInit` row, `ExpressionCompiler.cs:110`) 23%; join output via `DeltaOnLeft.Entry`
+  → `Emit` 21.5%; exchange-index `RunStages` 15%; window `Recompute` / `Widen` ~12%; ingest
+  `PushColumnBlocks` 4%; `StructuralKeyColumns.Of` 3.4%. The top six are ~75%.
+- Readers already go through the virtual indexer and `Count` only (the expression compiler, the
+  emitted equality IL, the typed compiler); `BackingCells` is read by one test. So a row that holds
+  its cells in its own fields (an `[InlineArray]` per width, the base `_values` left null) is invisible
+  to readers, and the existing constructor keeps working, so sites convert one at a time.
+- Size: today 32 B + (24 + 8n) B in two objects; inline, 32 + 8n in one. **24 B and one object per
+  row: ~1.95 GiB if every site converts, ~1.5 for the top six; ~0.76 GB and 31.6M objects fewer
+  promoted** (≥0.1 s of pause by §7b's byte fit; more if the object count dominates).
+- Costs: builders write into the row and then seal its hash (the hash field is set after
+  construction; the row hash needs a span form); the projection compiler needs a constructor per
+  width; the indexer becomes a bounds-checked field read, which Nexmark's B/ev gate must clear.
+
+**Next.** Design and build one object per row as cut 10, measured the same way as cuts 1–5.
+
+### 8k. Stopped at step 0: one object per row (cut 10) (2026-11-29)
+
+Nothing in the engine changed. The plan was §8j's: fixed-width sealed row classes holding their cells
+in an `[InlineArray]` (one per width, 1–32), the base `_values` null, and the shared indexer and `Count`
+unchanged for readers. Step 0's rule was to stop if an inline read is measurably slower per cell. It
+is, at every call site that sees more than one row class.
+
+**0a, the probe at HEAD.** `rowprobe.py` over `runs/rowprobe/r1–2` reproduces §8j: 87.4M rows,
+9.95 GiB, 4.70 GB promoted, 96% of row bytes through the public constructor, and the same sites. Those
+runs are on this engine (only §8j's text has changed since), so the probe was not re-run.
+- Two corrections to §8j's site list:
+  - `ExpressionCompiler.cs:110` is the IN-list's value array, not a row. The projection row is built in
+    `PlanToCircuit.ApplyMap`.
+  - About 40 sites in `PlanToCircuit` share one pattern: a new array, filled, then `AdoptRow`.
+- No reader tests a row with `is object?[]`. `BackingCells` is read only by `RowAdoptionTests`. The
+  typed rows (`TypedStructuralRow`, the emitted-equality and typed-row subclasses) build their own
+  subclasses through `base(hash)` and would be unaffected. Persistence reads rows through the indexer.
+
+**0b, the indexer microbenchmark** (`~/tpcdi-ab/idxbench`, `DOTNET_TC_CallCountingDelayMs=0`, Release,
+7 timed rounds, medians in ns per cell, M4). Each arm runs its own generic instantiation of the reading
+loop, so each is a separate call site with its own PGO profile. The 1M-row set (shown) and a
+cache-resident 4,000-row set agree.
+
+| reader | today (array) | inline, virtual indexer |
+|---|--:|--:|
+| one row class at the site, width 10, `StructuralRow` indexer | 0.41 | 0.43 |
+| same, `IReadOnlyList<object?>.Item` | 0.41 | 0.41 |
+| same, an expression-compiled lambda | 1.02 | 1.06 |
+| nine widths at the site, `StructuralRow` indexer | 0.91 | **1.79** |
+| same, `IReadOnlyList` | 0.91 | **2.46** |
+| same, an expression-compiled lambda | 1.02 | **3.67** |
+| array and inline rows 50/50, expression-compiled lambda | 1.02 | **2.65** |
+| nine widths, one virtual call per row for a span of its cells | 0.99 | 1.11 |
+| a non-virtual base indexer reading the cells at a fixed field offset, one class | 0.49 | 0.97 |
+
+- **Why.** Today every row is one class, so PGO's guarded devirtualization inlines the array read at
+  every site. With ~30 row classes, a site that sees several makes a real virtual call per cell.
+  Expression-compiled lambdas (dynamic methods) get no PGO, so a lambda pays interface dispatch either
+  way, and a polymorphic dispatch when its input mixes classes.
+- **Which sites would see several classes.** The shared readers see every width: block encoding,
+  `Equals`, the partition hashes. So would any lambda whose input mixes converted and unconverted
+  producers. Block decode is such a producer and is not among the top six sites, so converting only the
+  top six would create the mixed case.
+- **Rough size, an estimate, not measured.** If 1–3 billion of batch 1's cell reads pass through shared
+  or mixed sites at +0.9–1.5 ns, that is 1–4 s of CPU, ~0.1–0.3 s of wall at W=12: the size of the
+  expected GC gain (≥0.1 s of pause, §8j).
+- **Benchmark landmine.** With a fresh box per cell, allocated between rows, the large set made the
+  inline row look 1.5–2.5× slower even at one class. That was heap layout, not the read. The arms above
+  share their cell boxes.
+
+**If revived**, two changes to the design:
+1. The shared hot readers take a per-row span of cells (`TryGetCells(out ReadOnlySpan<object?>)`: the
+   array, or one virtual call on an inline row). That recovers most of the loss (1.11 against
+   0.91–0.99), still ~12–20% slower than today at a nine-width site.
+2. Every producer of a stream converts together, block decode included, so no lambda sees a mix. That
+   is wider than §8j's top six.
+
+The TPC-DI timing and Nexmark gates would then decide what is left.
