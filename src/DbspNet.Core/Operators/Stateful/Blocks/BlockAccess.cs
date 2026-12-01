@@ -104,8 +104,14 @@ internal static class BlockAccess
 
     /// <summary>Spills a blocked trace's large unpersisted runs to files once its runs change (mid-batch
     /// spilling, docs/design-bounded-memory.md §5.9); null: nothing spills. Installed by the persistence
-    /// layer (<c>DBSPNET_SPILL</c>).</summary>
-    public static IRunSpiller? Spiller { get; set; }
+    /// layer (<c>DBSPNET_SPILL</c>). Null in an async context under <see cref="SpillSettings.SuppressSpill"/>.</summary>
+    public static IRunSpiller? Spiller
+    {
+        get => SpillSettings.SpillSuppressed ? null : _spiller;
+        set => _spiller = value;
+    }
+
+    private static IRunSpiller? _spiller;
 
     /// <summary>The bits a read now records: <see cref="Maintenance"/> alone on a merging thread,
     /// else the phase.</summary>

@@ -905,6 +905,10 @@ internal sealed class LazyTraceBlock : ITraceBlock
 
     public ITraceBlock Body => Loaded;
 
+    // A one-off read (a metric): the resident body untouched (no reference bit), or the file's bytes
+    // read for this caller only: not published, not admitted, no path memoized.
+    public ITraceBlock ScanBody => Volatile.Read(ref _loaded) ?? Load(keep: false);
+
     bool ITraceBlock.Resident => Volatile.Read(ref _loaded) is not null;
 
     public uint FirstHash => _index.FirstHash;
@@ -942,7 +946,7 @@ internal sealed class LazyTraceBlock : ITraceBlock
                 return body;
             }
 
-            return Load();
+            return Load(keep: true);
         }
     }
 
@@ -972,11 +976,12 @@ internal sealed class LazyTraceBlock : ITraceBlock
 
     // A probe on the step thread: synchronous by necessity. Two threads may both read it; the
     // blocks they build are identical, and either may win.
-    private TraceBlock Load()
+    // keep: publish the body and admit it to the cache (a probe); otherwise read it and hand it back.
+    private TraceBlock Load(bool keep)
     {
         try
         {
-            return LoadCore();
+            return LoadCore(keep);
         }
         catch (OutOfMemoryException e)
         {
@@ -999,7 +1004,7 @@ internal sealed class LazyTraceBlock : ITraceBlock
     internal static (long Loads, long Bytes) TakeLargeLoads() =>
         (Interlocked.Exchange(ref _largeLoads, 0), Interlocked.Exchange(ref _largeLoadBytes, 0));
 
-    private TraceBlock LoadCore()
+    private TraceBlock LoadCore(bool keep)
     {
         if (_index.MessageLength >= 85_000)
         {
@@ -1012,7 +1017,13 @@ internal sealed class LazyTraceBlock : ITraceBlock
         if (_store is IO.Local.LocalTableFileSystem localFs)
         {
             // A local run file: a kept-open handle (§3.6), the block read straight into place.
-            using var lease = IO.Local.LocalReadHandles.Rent(_fullPath ??= localFs.FullPath(_path));
+            var fullPath = _fullPath ?? localFs.FullPath(_path);
+            if (keep)
+            {
+                _fullPath = fullPath;
+            }
+
+            using var lease = IO.Local.LocalReadHandles.Rent(fullPath);
             var o1 = prof ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             long r = 0;
             var local = lease.File;
@@ -1034,7 +1045,7 @@ internal sealed class LazyTraceBlock : ITraceBlock
                 }
             }
 
-            return Install(adopted);
+            return keep ? Install(adopted) : Detached(adopted);
         }
 
         var file = _store.OpenReadAsync(_path).AsTask().GetAwaiter().GetResult();
@@ -1075,12 +1086,23 @@ internal sealed class LazyTraceBlock : ITraceBlock
                 }
             }
 
-            return Install(block);
+            return keep ? Install(block) : Detached(block);
         }
         finally
         {
             file.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
+    }
+
+    // A body read for one caller: the value hashes it would carry if installed, nothing published.
+    private TraceBlock Detached(TraceBlock block)
+    {
+        if (Volatile.Read(ref _valueHashes) is { } hashes)
+        {
+            block.AdoptValueHashes(hashes);
+        }
+
+        return block;
     }
 
     // Publish a loaded body (another thread may have won) and admit it to the cache.

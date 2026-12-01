@@ -218,6 +218,45 @@ public class RunSpillerTests
     }
 
     [Fact]
+    public async Task Counting_a_spilled_trace_faults_none_of_it_in()
+    {
+        // A join's RetainedRows counts its traces' keys by reading every block. A profiler reads it
+        // (CollectStats), so the read must leave residency as it found it: a spilled, evicted body is
+        // read for the count only, not admitted to the cache (ITraceBlock.ScanBody). Before, with a
+        // budget nothing evicts, the count faulted the whole trace back in.
+        const int Ticks = 12;
+        var twin = Compile();
+        for (var tick = 0; tick < Ticks; tick++)
+        {
+            Tick(twin, tick);
+        }
+
+        await WithSpillerAsync(0, (_, _) =>
+        {
+            var p = Compile();
+            for (var tick = 0; tick < Ticks; tick++)
+            {
+                Tick(p, tick);
+            }
+
+            BlockCache.Clear();
+            var blocks = Left(p).Runs.SelectMany(r => r.Blocks).Select(b => Assert.IsType<LazyTraceBlock>(b)).ToList();
+            Assert.NotEmpty(blocks);
+            Assert.All(blocks, b => Assert.Null(b.Resident));
+
+            BlockCache.Budget = 1L << 40;
+            Assert.Equal(Left(twin).GroupCount, Left(p).GroupCount);
+            Assert.All(blocks, b => Assert.Null(b.Resident));
+
+            // A probe still faults a body in, so the next tick reads them and matches its twin.
+            Tick(p, Ticks);
+            Tick(twin, Ticks);
+            Assert.Equal(Digest(twin), Digest(p));
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
     public async Task Runs_below_the_threshold_stay_in_memory()
     {
         using var pressure = MemoryPressure.Use(PressureLevel.Low); // asserts the Low thresholds (§5.28)

@@ -71,10 +71,6 @@ jobs:
       - name: Build (Release)
         run: dotnet build dbspnet.slnx -c Release --no-restore
 
-      # Two StateAttributionTests are excluded explicitly: they fail under the forced suites, a
-      # known pre-existing failure tracked in
-      # https://github.com/clast-project/dbsp-net/issues/ISSUE-TBD. The other three tests in the
-      # class pass under forced and stay in. Remove the filter when that issue is fixed.
       - name: Test (${{ matrix.suite }})
         run: |
           [ -n "$DBSPNET_PRESSURE" ] || unset DBSPNET_PRESSURE
@@ -83,7 +79,6 @@ jobs:
           start=$(date +%s)
           status=0
           dotnet test tests/DbspNet.Tests -c Release --no-build \
-            --filter "FullyQualifiedName!=DbspNet.Tests.Sql.StateAttributionTests.Footprint_SplitsAJoinsTracesBySide&FullyQualifiedName!=DbspNet.Tests.Sql.StateAttributionTests.ReadingABlockedJoinsMetrics_KeepsNoDecodedCopy" \
             --logger "trx;LogFileName=results.trx" \
             --results-directory TestResults || status=$?
           elapsed=$(( $(date +%s) - start ))

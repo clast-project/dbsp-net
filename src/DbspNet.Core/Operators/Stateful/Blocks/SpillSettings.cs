@@ -119,6 +119,25 @@ internal static class SpillSettings
     /// <summary>Whether runs spill (<c>DBSPNET_SPILL</c>).</summary>
     public static bool Spill { get; } = string.Equals(Environment.GetEnvironmentVariable("DBSPNET_SPILL"), "on", StringComparison.OrdinalIgnoreCase);
 
+    private static readonly AsyncLocal<bool> SpillSuppressedHere = new();
+
+    // Whether any suppression was ever installed: until then the check is a static read.
+    private static volatile bool _spillSuppressedEver;
+
+    /// <summary>Whether <see cref="SuppressSpill"/> holds in the current async context.</summary>
+    internal static bool SpillSuppressed => _spillSuppressedEver && SpillSuppressedHere.Value;
+
+    /// <summary>No run spills (the process's spiller, <see cref="BlockAccess.Spiller"/>, reads as
+    /// null) in the current async context until disposed: state built and stepped here stays
+    /// resident whatever <c>DBSPNET_SPILL</c> says. For a test that measures resident state.</summary>
+    public static IDisposable SuppressSpill()
+    {
+        _spillSuppressedEver = true;
+        var previous = SpillSuppressedHere.Value;
+        SpillSuppressedHere.Value = true;
+        return new Restore(() => SpillSuppressedHere.Value = previous);
+    }
+
     /// <summary>The smallest run spilled, in bytes (<c>DBSPNET_SPILL_MIN_MIB</c>; <c>off</c> never).</summary>
     public static long SpillMinBytes { get; } = ParseMib(Environment.GetEnvironmentVariable("DBSPNET_SPILL_MIN_MIB"), 10);
 

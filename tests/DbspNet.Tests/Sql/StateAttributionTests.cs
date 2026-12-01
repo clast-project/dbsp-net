@@ -61,6 +61,13 @@ public class StateAttributionTests
     [Fact]
     public void Footprint_SplitsAJoinsTracesBySide()
     {
+        // The footprint is RESIDENT managed bytes (it is checked against the live heap, §5): a run
+        // spilled to a file and dropped by the block cache counts its index, not its body. This test
+        // is about the split by side, so it keeps the traces resident. Under the forced suites
+        // (DBSPNET_SPILL=on, DBSPNET_SPILL_MIN_MIB=0, a 1 MiB process-wide DBSPNET_BLOCK_CACHE_MIB)
+        // the left run would spill and be the cache's first victim once earlier tests' blocks fill
+        // it, measuring 500 rows of strings smaller than 50 rows of ints.
+        using var resident = DbspNet.Core.Operators.Stateful.Blocks.SpillSettings.SuppressSpill();
         var p = SqlProgram.Compile(
         [
             "CREATE TABLE l (k INT NOT NULL, x VARCHAR NOT NULL)",
