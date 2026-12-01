@@ -1,0 +1,61 @@
+{
+  "events": 1000000,
+  "batch": 10000,
+  "runs": 5,
+  "toleranceBytesPerEvent": 0.1,
+  "runtime": "10.0.15",
+  "architecture": "Arm64",
+  "commit": "c2d5ffcdb6cd359078dedbced7cd9b1882bd2078",
+  "queries": {
+    "q0": {
+      "bytes": 390793024,
+      "bytesPerEvent": 390.8,
+      "outputRows": 9200
+    },
+    "q1": {
+      "bytes": 507236768,
+      "bytesPerEvent": 507.2,
+      "outputRows": 9200
+    },
+    "q18": {
+      "bytes": 850010080,
+      "bytesPerEvent": 850,
+      "outputRows": 9200
+    },
+    "q19": {
+      "bytes": 725157568,
+      "bytesPerEvent": 725.2,
+      "outputRows": 8706
+    },
+    "q2": {
+      "bytes": 244037168,
+      "bytesPerEvent": 244,
+      "outputRows": 74
+    },
+    "q20": {
+      "bytes": 778422568,
+      "bytesPerEvent": 778.4,
+      "outputRows": 1890
+    },
+    "q22": {
+      "bytes": 617675456,
+      "bytesPerEvent": 617.7,
+      "outputRows": 9200
+    },
+    "q3": {
+      "bytes": 28241352,
+      "bytesPerEvent": 28.2,
+      "outputRows": 22
+    },
+    "q4": {
+      "bytes": 817785384,
+      "bytesPerEvent": 817.8,
+      "outputRows": 10
+    },
+    "q9": {
+      "bytes": 609209544,
+      "bytesPerEvent": 609.2,
+      "outputRows": 1430
+    }
+  }
+}
