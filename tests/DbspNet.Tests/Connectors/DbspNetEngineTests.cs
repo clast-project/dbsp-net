@@ -312,7 +312,8 @@ public sealed class DbspNetEngineTests : IDisposable
         Assert.NotNull(wait1.Gc);
         Assert.Equal(Environment.ProcessorCount, wait1.Gc!.ProcessorCount);
         Assert.True(wait1.Gc.HeapCount >= 1);
-        Assert.True(wait1.Gc.ProcessCpuS > 0);
+        // Rounded to 10 ms: a two-row batch on a fast runner can round to 0 (seen on CI x64).
+        Assert.True(wait1.Gc.ProcessCpuS >= 0);
         Assert.True((await ReadTotals(totalsDir)).Equals(BatchTotals(resolved, NetOf(companyNet), NetOf(tradeNet))));
 
         // Batch 2 (append): SCD2 update to company 1 + new trades.
