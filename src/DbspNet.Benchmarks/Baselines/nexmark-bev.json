@@ -1,0 +1,71 @@
+{
+  "events": 1000000,
+  "batch": 10000,
+  "runs": 5,
+  "toleranceBytesPerEvent": 0.1,
+  "runtime": "10.0.15",
+  "architecture": "Arm64",
+  "commit": "7ca100ba75a9ccf74a9b4c85140867832e6f18ba",
+  "queries": {
+    "q0": {
+      "bytes": 390793024,
+      "bytesPerEvent": 390.8,
+      "outputDeltaRows": 920000,
+      "outputNetWeight": 920000
+    },
+    "q1": {
+      "bytes": 507236768,
+      "bytesPerEvent": 507.2,
+      "outputDeltaRows": 920000,
+      "outputNetWeight": 920000
+    },
+    "q18": {
+      "bytes": 850010080,
+      "bytesPerEvent": 850,
+      "outputDeltaRows": 918721,
+      "outputNetWeight": 916745
+    },
+    "q19": {
+      "bytes": 725157568,
+      "bytesPerEvent": 725.2,
+      "outputDeltaRows": 861561,
+      "outputNetWeight": 589783
+    },
+    "q2": {
+      "bytes": 244037168,
+      "bytesPerEvent": 244,
+      "outputDeltaRows": 7494,
+      "outputNetWeight": 7494
+    },
+    "q20": {
+      "bytes": 778422568,
+      "bytesPerEvent": 778.4,
+      "outputDeltaRows": 181767,
+      "outputNetWeight": 181767
+    },
+    "q22": {
+      "bytes": 617675456,
+      "bytesPerEvent": 617.7,
+      "outputDeltaRows": 920000,
+      "outputNetWeight": 920000
+    },
+    "q3": {
+      "bytes": 28241352,
+      "bytesPerEvent": 28.2,
+      "outputDeltaRows": 3548,
+      "outputNetWeight": 3548
+    },
+    "q4": {
+      "bytes": 817785384,
+      "bytesPerEvent": 817.8,
+      "outputDeltaRows": 995,
+      "outputNetWeight": 5
+    },
+    "q9": {
+      "bytes": 609209544,
+      "bytesPerEvent": 609.2,
+      "outputDeltaRows": 142964,
+      "outputNetWeight": 59942
+    }
+  }
+}

@@ -26,6 +26,13 @@ if (Environment.GetEnvironmentVariable("DBSPNET_COMPACT_DISTINCT") == "off")
     CompactAggregatorStateMode.CompactDistinct = false;
 }
 
+// Nexmark B/ev gate (nightly): `dotnet run -c Release -- bevgate check|write [baseline] [events] [batch] [runs]`
+// Exact per-query W=1 allocation against a pinned baseline; see docs/benchmarks-bev-gate.md.
+if (args.Length > 0 && args[0] == "bevgate")
+{
+    return DbspNet.Benchmarks.BevGate.Run(args);
+}
+
 // State-representation round 3: deterministic live-bytes / B/ev at W>1.
 // `dotnet run -- r3par [events] [batch] [W,W,..] [q..]`
 if (args.Length > 0 && args[0] == "r3par")

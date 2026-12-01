@@ -32,7 +32,14 @@ internal static class W1ProfileBenchmark
 {
     private sealed record Row(
         string Id, string Shape, double NsPerEvent, double BytesPerEvent,
-        long Gen0, long Gen1, long Gen2, long OutputRows);
+        long Gen0, long Gen1, long Gen2, long OutputRows, long TotalBytes);
+
+    /// <summary>
+    /// One query's allocation over the measured pass, for the B/ev gate, plus its output
+    /// summed over every tick: <c>DeltaRows</c> counts the non-zero entries of each tick's
+    /// output delta, <c>NetWeight</c> sums their weights (the integrated view's size).
+    /// </summary>
+    internal sealed record Allocation(string Id, long TotalBytes, long DeltaRows, long NetWeight);
 
     // Queries ordered as a differential ladder: each adds one operator class
     // over a lighter neighbour so the per-event delta is attributable.
@@ -116,6 +123,46 @@ internal static class W1ProfileBenchmark
         WriteReport(output, totalEvents, batchSize, runs, counts, rows);
     }
 
+    /// <summary>
+    /// The B/ev gate's measurement (<see cref="BevGate"/>): exactly what <c>w1profile</c>
+    /// measures for its <c>B/event</c> column — same stream, same <c>runs</c> + 1 full
+    /// passes before the allocation pass, so the JIT has tiered up the same way — but it
+    /// returns each query's total bytes and throws instead of skipping a failed query.
+    /// </summary>
+    internal static List<Allocation> MeasureAllocations(int totalEvents, int batchSize, int runs, out int eventCount)
+    {
+        var events = Generate(totalEvents);
+        eventCount = events.Count;
+        var result = new List<Allocation>();
+        foreach (var (id, shape) in Targets)
+        {
+            var query = NexmarkQueries.All.FirstOrDefault(q => q.Id == id)
+                ?? throw new InvalidOperationException($"Nexmark query {id} not found");
+            var r = MeasureOne(query, shape, events, batchSize, runs);
+
+            // Output is counted on its own pass, after the allocation pass, so counting
+            // costs nothing in the measurement. Row.OutputRows is only the last tick's delta.
+            long deltaRows = 0, netWeight = 0;
+            FeedStream(Compile(query.Sql), events, query.Tables.ToHashSet(), batchSize, q =>
+            {
+                foreach (var (_, w) in q.Current)
+                {
+                    if (w.Value != 0)
+                    {
+                        deltaRows++;
+                        netWeight += w.Value;
+                    }
+                }
+            });
+            Console.WriteLine(
+                $"  {id,-4} {r.TotalBytes,14:N0} B  {r.BytesPerEvent,9:F1} B/ev  " +
+                $"deltaRows={deltaRows:N0}  netWeight={netWeight:N0}");
+            result.Add(new Allocation(id, r.TotalBytes, deltaRows, netWeight));
+        }
+
+        return result;
+    }
+
     private static Row MeasureOne(
         NexmarkQueries.Query query, string shape, List<Event> events, int batchSize, int runs)
     {
@@ -158,14 +205,15 @@ internal static class W1ProfileBenchmark
 
         var bytesPerEvent = (bytes1 - bytes0) / (double)events.Count;
         return new Row(
-            query.Id, shape, nsPerEvent[nsPerEvent.Count / 2], bytesPerEvent,
+            query.Id, shape, nsPerEvent.Count > 0 ? nsPerEvent[nsPerEvent.Count / 2] : double.NaN, bytesPerEvent,
             GC.CollectionCount(0) - g0, GC.CollectionCount(1) - g1, GC.CollectionCount(2) - g2,
-            outputRows);
+            outputRows, bytes1 - bytes0);
     }
 
     /// <summary>Feed the whole stream in micro-batches; return elapsed time.</summary>
     private static TimeSpan FeedStream(
-        CompiledQuery q, List<Event> events, HashSet<NexmarkTable> consumed, int batchSize)
+        CompiledQuery q, List<Event> events, HashSet<NexmarkTable> consumed, int batchSize,
+        Action<CompiledQuery>? afterStep = null)
     {
         var buffers = consumed.ToDictionary(t => t, _ => new List<(object?[], long)>(batchSize));
         var sw = Stopwatch.StartNew();
@@ -181,6 +229,7 @@ internal static class W1ProfileBenchmark
             {
                 Flush(q, buffers);
                 q.Step();
+                afterStep?.Invoke(q);
                 sinceStep = 0;
             }
         }
@@ -189,6 +238,7 @@ internal static class W1ProfileBenchmark
         {
             Flush(q, buffers);
             q.Step();
+            afterStep?.Invoke(q);
         }
 
         sw.Stop();

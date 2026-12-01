@@ -9,7 +9,16 @@ on:
   # (a workflow_dispatch workflow can't be dispatched until it is on main).
   pull_request:
     branches: [main]
-    paths: [.github/workflows/nightly.yml]
+    paths:
+      - .github/workflows/nightly.yml
+      # The B/ev gate's own inputs: the gate, its baseline, the measurement and dispatch,
+      # and the Nexmark stream and queries it measures. (Engine changes are gated nightly.)
+      - src/DbspNet.Benchmarks/BevGate.cs
+      - src/DbspNet.Benchmarks/Baselines/**
+      - src/DbspNet.Benchmarks/W1ProfileBenchmark.cs
+      - src/DbspNet.Benchmarks/Program.cs
+      - src/DbspNet.Benchmarks/Nexmark/NexmarkGenerator.cs
+      - src/DbspNet.Benchmarks/Nexmark/NexmarkQueries.cs
 
 permissions:
   contents: read
@@ -115,6 +124,50 @@ jobs:
             spill-stats.txt
           if-no-files-found: warn
 
-  # Still to come (docs/design-robustness.md, Phase 0), as further jobs here:
-  # - nexmark-bev: the Nexmark w1profile B/ev gate (deterministic and host-independent).
+  # The Nexmark B/ev gate (docs/benchmarks-bev-gate.md): each w1profile query's managed
+  # allocation per event at W=1, against the pinned baseline. B/ev is deterministic and
+  # host-independent, so one baseline (written on any machine) gates both architectures, and
+  # any per-query drift above ±0.1 B/ev fails. Re-baselining is a deliberate commit.
+  nexmark-bev:
+    name: nexmark-bev (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    env:
+      BEVGATE_MEASURED_OUT: ${{ github.workspace }}/nexmark-bev-measured.json
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-${{ matrix.arch }}-
+
+      - name: Build (Release)
+        run: dotnet build src/DbspNet.Benchmarks -c Release
+
+      - name: Check B/ev against the baseline
+        run: dotnet run --project src/DbspNet.Benchmarks -c Release --no-build -- bevgate check
+
+      - name: Upload measured B/ev
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nexmark-bev-${{ matrix.arch }}
+          path: nexmark-bev-measured.json
+          if-no-files-found: warn
+
+  # Still to come (docs/design-robustness.md, Phase 0), as a further job here:
   # - tpcdi-gold: a short TPC-DI SF=1 batch run that checks its gold output.
