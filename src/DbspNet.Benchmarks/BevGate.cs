@@ -37,6 +37,7 @@ internal static class BevGate
         WriteIndented = true,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping, // "+dirty", not "\u002Bdirty"
     };
 
     internal sealed record QueryEntry(long Bytes, double BytesPerEvent, long OutputDeltaRows, long OutputNetWeight);
@@ -90,7 +91,7 @@ internal static class BevGate
 
         var measuredBaseline = new Baseline(
             events, batch, runs, pinned?.ToleranceBytesPerEvent ?? DefaultTolerance, Environment.Version.ToString(),
-            System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString(), CurrentCommit(), current);
+            System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString(), CurrentCommit(path), current);
         if (mode == "write")
         {
             WriteBaseline(path, measuredBaseline);
@@ -114,7 +115,12 @@ internal static class BevGate
         Console.WriteLine($"Baseline written to {Path.GetFullPath(path)}");
     }
 
-    private static string? CurrentCommit()
+    /// <summary>
+    /// The commit the measured binary was built from: <c>HEAD</c>, with <c>+dirty</c> when the
+    /// tree has uncommitted changes other than the baseline file itself (the numbers then come
+    /// from code that no commit records). On CI, <c>GITHUB_SHA</c>.
+    /// </summary>
+    private static string? CurrentCommit(string baselinePath)
     {
         var sha = Environment.GetEnvironmentVariable("GITHUB_SHA");
         if (!string.IsNullOrEmpty(sha))
@@ -122,9 +128,27 @@ internal static class BevGate
             return sha;
         }
 
+        var head = Git("rev-parse HEAD");
+        if (head is null)
+        {
+            return null;
+        }
+
+        var baseline = Path.GetFullPath(baselinePath);
+        var top = Git("rev-parse --show-toplevel");
+        var dirty = Git("status --porcelain")?
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Length > 3 ? line[3..].Trim('"') : line)
+            .Any(rel => top is null || !string.Equals(
+                Path.GetFullPath(Path.Combine(top, rel)), baseline, StringComparison.Ordinal)) ?? false;
+        return dirty ? head + "+dirty" : head;
+    }
+
+    private static string? Git(string arguments)
+    {
         try
         {
-            using var git = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("git", "rev-parse HEAD")
+            using var git = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("git", arguments)
             {
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
@@ -134,7 +158,8 @@ internal static class BevGate
                 return null;
             }
 
-            var output = git.StandardOutput.ReadToEnd().Trim();
+            // TrimEnd only: a porcelain status line starts with a significant space.
+            var output = git.StandardOutput.ReadToEnd().TrimEnd();
             git.WaitForExit();
             return git.ExitCode == 0 && output.Length > 0 ? output : null;
         }
@@ -143,6 +168,10 @@ internal static class BevGate
             return null;
         }
     }
+
+    private static string ShortCommit(string commit) =>
+        commit.EndsWith("+dirty", StringComparison.Ordinal) ? commit[..Math.Min(7, commit.Length)] + "+dirty"
+            : commit[..Math.Min(7, commit.Length)];
 
     private static string Output(QueryEntry? e) =>
         e is null ? "—" : string.Create(CultureInfo.InvariantCulture, $"{e.OutputDeltaRows} / {e.OutputNetWeight}");
@@ -156,7 +185,7 @@ internal static class BevGate
         var failures = 0;
         var summary = new List<string>
         {
-            "| Query | baseline B | measured B | Δ B | Δ B/ev | output Δ rows / net (base → now) | |",
+            "| Query | baseline B | measured B | Δ B | Δ B/ev | output Δ rows / net (base → now) | Verdict |",
             "|:--|--:|--:|--:|--:|:--|:--|",
         };
 
@@ -203,7 +232,7 @@ internal static class BevGate
         summary.Insert(1, "");
         summary.Insert(2,
             $"Baseline: .NET {pinned.Runtime ?? "?"} {pinned.Architecture ?? "?"}" +
-            $"{(pinned.Commit is null ? "" : $" @ {pinned.Commit[..Math.Min(7, pinned.Commit.Length)]}")}; " +
+            $"{(pinned.Commit is null ? "" : $" @ {ShortCommit(pinned.Commit)}")}; " +
             $"measured: .NET {Environment.Version} {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}. " +
             $"Tolerance ±{tolerance} B/ev; output (delta rows and net weight over all ticks) must match exactly.");
         summary.Insert(3, "");

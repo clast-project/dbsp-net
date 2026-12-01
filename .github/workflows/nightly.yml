@@ -11,8 +11,14 @@ on:
     branches: [main]
     paths:
       - .github/workflows/nightly.yml
+      # The B/ev gate's own inputs: the gate, its baseline, the measurement and dispatch,
+      # and the Nexmark stream and queries it measures. (Engine changes are gated nightly.)
       - src/DbspNet.Benchmarks/BevGate.cs
       - src/DbspNet.Benchmarks/Baselines/**
+      - src/DbspNet.Benchmarks/W1ProfileBenchmark.cs
+      - src/DbspNet.Benchmarks/Program.cs
+      - src/DbspNet.Benchmarks/Nexmark/NexmarkGenerator.cs
+      - src/DbspNet.Benchmarks/Nexmark/NexmarkQueries.cs
 
 permissions:
   contents: read

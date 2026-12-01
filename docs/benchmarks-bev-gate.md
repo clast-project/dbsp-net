@@ -44,8 +44,9 @@ a performance one.
 `src/DbspNet.Benchmarks/Baselines/nexmark-bev.json` holds, for each query, the total bytes,
 B/ev and the two output counts, plus the run parameters (`events`, `batch`, `runs`). A check always
 measures with the baseline's parameters. The file also records the .NET runtime, the
-architecture and the commit it was written from (`HEAD` at write time, so normally the parent
-of the commit that pins it). These are for diagnosis only and are not compared.
+architecture and the commit the measured code was built from: `HEAD` at write time, with
+`+dirty` appended if anything other than the baseline file was uncommitted. These are for
+diagnosis only and are not compared.
 
 The job runs on both Linux x64 and Linux arm64 against the same file. Because the measure is
 host-independent, one baseline covers every host, including a Mac.
@@ -80,8 +81,9 @@ dotnet run --project src/DbspNet.Benchmarks -c Release --no-build -- bevgate wri
 git diff src/DbspNet.Benchmarks/Baselines/nexmark-bev.json
 ```
 
-- Run `write` on a clean tree, at the commit that makes the change, so the recorded commit
-  and the numbers belong together.
+- Commit the change first, then run `write` and commit the baseline on its own (or amend
+  it in). The recorded commit is then exactly the code the numbers came from. A recorded
+  `+dirty` means they came from uncommitted code, so re-run it.
 - In the commit message, give the per-query Δ B/ev and the reason for it, for example
   "q4 −154 B/ev: join probe no longer boxes the key". Reviewers read the JSON diff together
   with that explanation.
