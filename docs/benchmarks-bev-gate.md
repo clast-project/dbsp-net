@@ -26,18 +26,23 @@ on the i9 and on the M4, which differ in CPU architecture, core count and .NET p
 (`ns/ev`) is noise and is not gated.
 
 "Exact" here means ±0.1 B/ev. Repeated processes on one host agree to within a few KB per query,
-out of 10^8–10^9 bytes. Example: q9 measured +4,472 B (0.004 B/ev) in one run of six. The cause
+out of 10^8–10^9 bytes. Examples: q9 measured +4,472 B (0.004 B/ev) in one run of six, and
+q18 alternates between two values about 4.7 KB apart. The cause
 is an occasional one-off runtime allocation on the measuring thread. The smallest real engine
 change this instrument has recorded is about 1 B/ev, so a 0.1 B/ev tolerance separates noise
 from real changes. The tolerance is stored in the baseline file (`toleranceBytesPerEvent`).
 
-A query's output row count must also match exactly. A change there means the query's result
-changed, which is a correctness question before it is a performance one.
+A query's output must also match exactly. A separate pass, after the allocation pass, counts
+it over every tick: `outputDeltaRows` is the number of non-zero entries in each tick's output
+delta, summed, and `outputNetWeight` is the sum of their weights, which is the size of the
+integrated view. (The last tick's delta alone would miss a change in any earlier tick.) A
+change there means the query's result changed, which is a correctness question before it is
+a performance one.
 
 ## The baseline
 
 `src/DbspNet.Benchmarks/Baselines/nexmark-bev.json` holds, for each query, the total bytes,
-B/ev and output rows, plus the run parameters (`events`, `batch`, `runs`). A check always
+B/ev and the two output counts, plus the run parameters (`events`, `batch`, `runs`). A check always
 measures with the baseline's parameters. The file also records the .NET runtime, the
 architecture and the commit it was written from (`HEAD` at write time, so normally the parent
 of the commit that pins it). These are for diagnosis only and are not compared.
@@ -82,8 +87,9 @@ git diff src/DbspNet.Benchmarks/Baselines/nexmark-bev.json
   with that explanation.
 - Don't re-baseline just to make a failing nightly green without explaining the drift. If you
   can't explain it, that is the bug.
-- Optional arguments: `bevgate write [path] [events] [batch] [runs]`. The defaults (1,000,000
-  events, batch 10,000, 5 runs) are the documented `w1profile` run. Change them only on
+- Optional arguments: `bevgate write [path] [events] [batch] [runs]`. Without them, `write`
+  keeps the existing baseline's parameters and tolerance. With no baseline yet, the defaults
+  (1,000,000 events, batch 10,000, 5 runs) are the documented `w1profile` run. Change them only on
   purpose, since that resets every number.
 - Every CI run also uploads its measurements in baseline format (artifact
   `nexmark-bev-<arch>`, file `nexmark-bev-measured.json`), so you can copy them in to

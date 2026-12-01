@@ -12,7 +12,7 @@ namespace DbspNet.Benchmarks;
 /// and compares it with a pinned baseline. Bytes allocated per event at W=1 are
 /// deterministic and host-independent (docs/design-row-representation.md §25), so the
 /// gate fails on any per-query difference above measurement noise (±0.1 B/ev, ~10^-4 of
-/// a typical query), in either direction, and on any change in a query's output row count.
+/// a typical query), in either direction, and on any change in a query's output summed over every tick.
 ///
 /// <para>Usage: <c>bevgate check|write [baseline.json] [events] [batch] [runs]</c>.
 /// <c>check</c> exits 1 on drift; <c>write</c> re-pins the baseline (see
@@ -39,7 +39,7 @@ internal static class BevGate
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
-    internal sealed record QueryEntry(long Bytes, double BytesPerEvent, long OutputRows);
+    internal sealed record QueryEntry(long Bytes, double BytesPerEvent, long OutputDeltaRows, long OutputNetWeight);
 
     internal sealed record Baseline(
         int Events, int Batch, int Runs, double? ToleranceBytesPerEvent, string? Runtime, string? Architecture, string? Commit,
@@ -55,26 +55,27 @@ internal static class BevGate
         }
 
         var path = args.Length > 2 ? args[2] : DefaultBaseline;
+        // Both modes read the existing baseline: a write keeps its tolerance and parameters.
         Baseline? pinned = null;
-        if (mode == "check")
+        if (File.Exists(path))
         {
-            if (!File.Exists(path))
-            {
-                Console.Error.WriteLine($"bevgate: no baseline at {Path.GetFullPath(path)}");
-                return 2;
-            }
-
             pinned = JsonSerializer.Deserialize<Baseline>(File.ReadAllText(path), Json)
                 ?? throw new InvalidDataException($"empty baseline {path}");
         }
+        else if (mode == "check")
+        {
+            Console.Error.WriteLine($"bevgate: no baseline at {Path.GetFullPath(path)}");
+            return 2;
+        }
 
-        // A check measures with the baseline's parameters, so the two always agree; a
-        // write takes them from the command line (defaults = the documented w1profile run).
+        // A check measures with the baseline's parameters, so the two always agree. A write
+        // takes them from the command line, then the existing baseline, then the defaults
+        // (the documented w1profile run).
         int Arg(int i, int fallback) =>
-            args.Length > i ? int.Parse(args[i], CultureInfo.InvariantCulture) : fallback;
-        var events = pinned?.Events ?? Arg(3, 1_000_000);
-        var batch = pinned?.Batch ?? Arg(4, 10_000);
-        var runs = pinned?.Runs ?? Arg(5, 5);
+            args.Length > i && mode == "write" ? int.Parse(args[i], CultureInfo.InvariantCulture) : fallback;
+        var events = Arg(3, pinned?.Events ?? 1_000_000);
+        var batch = Arg(4, pinned?.Batch ?? 10_000);
+        var runs = Arg(5, pinned?.Runs ?? 5);
 
         Console.WriteLine(
             $"=== Nexmark B/ev gate: {mode} (events={events:N0}, batch={batch:N0}, runs={runs}, " +
@@ -83,7 +84,8 @@ internal static class BevGate
         var current = new SortedDictionary<string, QueryEntry>(StringComparer.Ordinal);
         foreach (var a in measured)
         {
-            current[a.Id] = new QueryEntry(a.TotalBytes, Math.Round(a.TotalBytes / (double)eventCount, 1), a.OutputRows);
+            current[a.Id] = new QueryEntry(
+                a.TotalBytes, Math.Round(a.TotalBytes / (double)eventCount, 1), a.DeltaRows, a.NetWeight);
         }
 
         var measuredBaseline = new Baseline(
@@ -142,6 +144,9 @@ internal static class BevGate
         }
     }
 
+    private static string Output(QueryEntry? e) =>
+        e is null ? "—" : string.Create(CultureInfo.InvariantCulture, $"{e.OutputDeltaRows} / {e.OutputNetWeight}");
+
     private static int QueryNumber(string id) =>
         id.Length > 1 && int.TryParse(id.AsSpan(1), NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : int.MaxValue;
 
@@ -151,7 +156,7 @@ internal static class BevGate
         var failures = 0;
         var summary = new List<string>
         {
-            "| Query | baseline B | measured B | Δ B | Δ B/ev | out rows (base → now) | |",
+            "| Query | baseline B | measured B | Δ B | Δ B/ev | output Δ rows / net (base → now) | |",
             "|:--|--:|--:|--:|--:|:--|:--|",
         };
 
@@ -165,9 +170,9 @@ internal static class BevGate
                 verdict = b is null ? "NEW (not in baseline)" : "MISSING (not measured)";
                 failures++;
             }
-            else if (b.OutputRows != c.OutputRows)
+            else if (b.OutputDeltaRows != c.OutputDeltaRows || b.OutputNetWeight != c.OutputNetWeight)
             {
-                verdict = "OUTPUT ROWS CHANGED";
+                verdict = "OUTPUT CHANGED";
                 failures++;
             }
             else if (Math.Abs(c.Bytes - b.Bytes) / (double)eventCount > tolerance)
@@ -184,8 +189,7 @@ internal static class BevGate
             summary.Add(
                 $"| {id} | {b?.Bytes.ToString("N0", CultureInfo.InvariantCulture) ?? "—"} | " +
                 $"{c?.Bytes.ToString("N0", CultureInfo.InvariantCulture) ?? "—"} | {delta:+#,0;-#,0;0} | " +
-                $"{delta / (double)eventCount:+0.000;-0.000;0} | {b?.OutputRows.ToString(CultureInfo.InvariantCulture) ?? "—"} → " +
-                $"{c?.OutputRows.ToString(CultureInfo.InvariantCulture) ?? "—"} | {verdict} |");
+                $"{delta / (double)eventCount:+0.000;-0.000;0} | {Output(b)} → {Output(c)} | {verdict} |");
             if (verdict != "ok")
             {
                 Console.WriteLine(
@@ -201,7 +205,7 @@ internal static class BevGate
             $"Baseline: .NET {pinned.Runtime ?? "?"} {pinned.Architecture ?? "?"}" +
             $"{(pinned.Commit is null ? "" : $" @ {pinned.Commit[..Math.Min(7, pinned.Commit.Length)]}")}; " +
             $"measured: .NET {Environment.Version} {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}. " +
-            $"Tolerance ±{tolerance} B/ev; output rows must match exactly.");
+            $"Tolerance ±{tolerance} B/ev; output (delta rows and net weight over all ticks) must match exactly.");
         summary.Insert(3, "");
         var text = string.Join('\n', summary) + "\n";
         Console.WriteLine();
