@@ -296,13 +296,20 @@ public class KeyProbeTests
         }
 
         const int n = 20_000;
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var i = 0; i < n; i++)
+        void AddAll()
         {
-            var r = rows[i % 3];
-            b.Add(key, r, r, Z64.One);
+            for (var i = 0; i < n; i++)
+            {
+                var r = rows[i % 3];
+                b.Add(key, r, r, Z64.One);
+            }
         }
 
+        // Once unmeasured: the runtime's one-off allocations on this thread (tier-up, OSR) land
+        // here and not in the measured pass (CI arm64 once charged ~3.7 KB of them to it).
+        AddAll();
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        AddAll();
         var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
         Assert.True(bytes < 1024, $"{bytes} B for {n} rows into existing groups (a key row is 64 B)");
     }

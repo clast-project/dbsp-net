@@ -41,8 +41,12 @@ public class GcSurvivalTests
 
         const long keptBytes = 100 * 1000, droppedBytes = 50 * 1000;
 
-        // A gen0 GC: what is kept leaves gen0, what is not dies there.
+        // A gen0 GC: what is kept leaves gen0, what is not dies there. The GC decides per collection
+        // whether to promote gen0's survivors, and under load it often keeps them in gen0 (seen on
+        // 4-core CI runners): collect again until they have left. The dropped arrays died in the
+        // first one, so the later ones see only what is kept.
         GC.Collect(0, GCCollectionMode.Forced, blocking: true);
+        CollectUntilOutOfGen0(holder.Arrays!);
         GcSurvival.Poll();
         var (k, d) = (Of("test.kept"), Of("test.dropped"));
         Assert.Equal(keptBytes, k.Allocated);
@@ -83,6 +87,29 @@ public class GcSurvivalTests
     }
 
     private static GcSurvival.Totals Of(string name) => GcSurvival.Snapshot().Single(c => c.Name == name).Totals;
+
+    private static void CollectUntilOutOfGen0(List<byte[]> arrays)
+    {
+        for (var i = 0; i < 100 && AnyInGen0(arrays); i++)
+        {
+            GC.Collect(0, GCCollectionMode.Forced, blocking: true);
+        }
+
+        Assert.False(AnyInGen0(arrays), "the kept arrays stayed in gen0 through 100 forced gen0 GCs");
+    }
+
+    private static bool AnyInGen0(List<byte[]> arrays)
+    {
+        foreach (var a in arrays)
+        {
+            if (GC.GetGeneration(a) == 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static List<byte[]> TrackArrays(int category, int n)
