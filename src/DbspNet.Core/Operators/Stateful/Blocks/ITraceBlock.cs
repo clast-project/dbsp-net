@@ -18,6 +18,12 @@ internal interface ITraceBlock
     /// between two reads.</summary>
     ITraceBlock Body => this;
 
+    /// <summary>The block's bytes for one read that must leave the block as it found it (a metric
+    /// counting the trace): a resident body as <see cref="Body"/>, without marking it referenced; a
+    /// file block's unread bytes read for this caller only, neither kept nor admitted to the block
+    /// cache. Otherwise a profiler reading the metric would fault every spilled block back in.</summary>
+    ITraceBlock ScanBody => this;
+
     /// <summary>Whether the block's bytes are in memory (a file block may not have read them yet).</summary>
     bool Resident => true;
 

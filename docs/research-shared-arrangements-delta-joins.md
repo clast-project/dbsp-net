@@ -220,7 +220,10 @@ final bars once the first numbers are in.
   operators and frontiers, and the first visitor wins for shared objects. Validation: the walk
   accounts for **94.6–99.2% of the live managed heap** after a compacting full GC. It took about
   220 s per batch while it was walking decoded copies; corrected, about 8 s. It is still a census,
-  never a timed path. With `CollectStateFootprint(byType: true)` (on in the report) each part also
+  never a timed path. It counts **resident** bytes: a run spilled to a file
+  (`docs/design-bounded-memory.md` §5.9) and dropped by the block cache counts its index, not its
+  body. Reading the metrics doesn't change that: `RetainedRows` counts a join's keys by reading
+  spilled blocks through `ITraceBlock.ScanBody`, without faulting them back into the cache. With `CollectStateFootprint(byType: true)` (on in the report) each part also
   splits by runtime type, which is how the artifact was found.
 - **Role** of a join side: *intermediate join trace* if the side (projections, filters and inlined
   views stripped) is itself a join, otherwise *input arrangement*. **Relation identity:** all

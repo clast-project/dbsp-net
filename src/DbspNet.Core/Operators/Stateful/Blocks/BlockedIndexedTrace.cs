@@ -280,8 +280,10 @@ internal sealed class BlockedIndexedTrace
 
     /// <summary>Distinct keys with a non-zero net weight. Decodes the trace (it is a metric: operator
     /// stats and profiles read it) but does not keep the decoded copy: a cached one would hold every
-    /// cell of the trace as a managed object until the next change, beside the blocks.</summary>
-    public int GroupCount => (_materialized ?? MaterializeUncached()).GroupCount;
+    /// cell of the trace as a managed object until the next change, beside the blocks. Nor does it
+    /// change what is resident: a spilled block is read for the count only, not faulted back into
+    /// the block cache (<see cref="ITraceBlock.ScanBody"/>).</summary>
+    public int GroupCount => (_materialized ?? MaterializeCore(scan: true)).GroupCount;
 
     /// <summary>Whether no level holds an entry (cancelled entries in separate levels still count).</summary>
     public bool IsEmpty => _managed.Count == 0 && _runs.Count == 0;
@@ -883,6 +885,14 @@ internal sealed class BlockedIndexedTrace
         }
     }
 
+    private static IEnumerable<ITraceBlock> ScanBodies(ITraceBlock[] blocks)
+    {
+        foreach (var b in blocks)
+        {
+            yield return b.ScanBody;
+        }
+    }
+
     /// <summary>Replace <paramref name="run"/> by the same entries read from its run file
     /// (docs/design-bounded-memory.md §3.1): <paramref name="blocks"/> are the file's blocks, which
     /// can drop their bytes and read them again. False if the run is no longer a level (merged
@@ -1050,7 +1060,10 @@ internal sealed class BlockedIndexedTrace
 
     /// <summary>As <see cref="Materialize"/>, without caching the result: for a one-off whole read
     /// (a full checkpoint write) that must not leave a decoded copy of the trace alive (§3.13).</summary>
-    public IndexedZSet<StructuralRow, StructuralRow, Z64> MaterializeUncached()
+    public IndexedZSet<StructuralRow, StructuralRow, Z64> MaterializeUncached() => MaterializeCore(scan: false);
+
+    // scan: read the runs' blocks through ScanBody, leaving the block cache as it was (a metric).
+    private IndexedZSet<StructuralRow, StructuralRow, Z64> MaterializeCore(bool scan)
     {
         if (_materialized is { } cached)
         {
@@ -1071,7 +1084,7 @@ internal sealed class BlockedIndexedTrace
 
         foreach (var run in _runs)
         {
-            foreach (var block in Bodies(run.Blocks))
+            foreach (var block in scan ? ScanBodies(run.Blocks) : Bodies(run.Blocks))
             {
                 StructuralRow? key = null;
                 for (var i = 0; i < block.Count; i++)
