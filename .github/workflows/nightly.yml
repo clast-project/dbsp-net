@@ -9,16 +9,7 @@ on:
   # (a workflow_dispatch workflow can't be dispatched until it is on main).
   pull_request:
     branches: [main]
-    paths:
-      - .github/workflows/nightly.yml
-      # The B/ev gate's own inputs: the gate, its baseline, the measurement and dispatch,
-      # and the Nexmark stream and queries it measures. (Engine changes are gated nightly.)
-      - src/DbspNet.Benchmarks/BevGate.cs
-      - src/DbspNet.Benchmarks/Baselines/**
-      - src/DbspNet.Benchmarks/W1ProfileBenchmark.cs
-      - src/DbspNet.Benchmarks/Program.cs
-      - src/DbspNet.Benchmarks/Nexmark/NexmarkGenerator.cs
-      - src/DbspNet.Benchmarks/Nexmark/NexmarkQueries.cs
+    paths: [.github/workflows/nightly.yml]
 
 permissions:
   contents: read
@@ -128,6 +119,8 @@ jobs:
   # allocation per event at W=1, against the pinned baseline. B/ev is deterministic and
   # host-independent, so one baseline (written on any machine) gates both architectures, and
   # any per-query drift above ±0.1 B/ev fails. Re-baselining is a deliberate commit.
+  # ci.yml runs the same check on every push and PR. This nightly copy catches drift that
+  # arrives with no commit: setup-dotnet installs the newest 10.0.x runtime patch.
   nexmark-bev:
     name: nexmark-bev (${{ matrix.arch }})
     runs-on: ${{ matrix.os }}

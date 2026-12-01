@@ -1,8 +1,15 @@
 # Nexmark B/ev gate
 
-A nightly regression gate on per-row allocation (docs/design-robustness.md, Phase 0). The
-`nexmark-bev` job in `.github/workflows/nightly.yml` runs ten Nexmark queries at W=1 and checks
-each one's managed allocation against a pinned baseline. It fails if any query moves.
+A regression gate on per-row allocation (docs/design-robustness.md, Phase 0). It runs ten
+Nexmark queries at W=1 and checks each one's managed allocation against a pinned baseline. It
+fails if any query moves.
+
+It runs in two places:
+- On every push and PR, as the "Nexmark B/ev gate" step of `build-test` in
+  `.github/workflows/ci.yml`. A change that moves B/ev fails its own PR, and that PR
+  re-baselines.
+- Nightly, as the `nexmark-bev` job in `.github/workflows/nightly.yml`. This catches drift
+  that arrives with no commit, because CI installs the newest 10.0.x .NET runtime patch.
 
 ## What it measures
 
@@ -56,7 +63,9 @@ host-independent, one baseline covers every host, including a Mac.
 The job summary has a per-query table: baseline bytes, measured bytes, Δ, Δ B/ev and output
 rows. Each failing query is also reported as an annotation.
 
-1. **Check whether the drift is meant.** Find the commits since the last green nightly. A change
+1. **Check whether the drift is meant.** On a PR, the cause is in that PR. On a nightly with no
+   new commits, suspect the runtime (item 5). Otherwise, look at the commits since the last
+   green run. A change
    to per-row work (operators, row representation, ingest/egest, the compiler's plan shapes)
    is expected to move B/ev. A change that wasn't meant to touch the row path is not.
 2. **Reproduce locally** (≈20 s on the M4):
@@ -87,7 +96,7 @@ git diff src/DbspNet.Benchmarks/Baselines/nexmark-bev.json
 - In the commit message, give the per-query Δ B/ev and the reason for it, for example
   "q4 −154 B/ev: join probe no longer boxes the key". Reviewers read the JSON diff together
   with that explanation.
-- Don't re-baseline just to make a failing nightly green without explaining the drift. If you
+- Don't re-baseline just to turn a failing gate green without explaining the drift. If you
   can't explain it, that is the bug.
 - Optional arguments: `bevgate write [path] [events] [batch] [runs]`. Without them, `write`
   keeps the existing baseline's parameters and tolerance. With no baseline yet, the defaults

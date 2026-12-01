@@ -1,5 +1,5 @@
 # Per-push gate (docs/design-robustness.md, Phase 0): Release build with analyzers as errors,
-# then the full default test suite, on Linux x64 and Linux arm64.
+# then the full default test suite and the Nexmark B/ev gate, on Linux x64 and Linux arm64.
 name: CI
 
 on:
@@ -53,6 +53,7 @@ jobs:
         run: dotnet restore dbspnet.slnx
 
       - name: Build (Release, analyzers as errors)
+        id: build
         run: dotnet build dbspnet.slnx -c Release --no-restore
 
       - name: Test
@@ -67,4 +68,21 @@ jobs:
         with:
           name: test-results-${{ matrix.arch }}
           path: TestResults
+          if-no-files-found: warn
+
+      # The Nexmark B/ev gate (docs/benchmarks-bev-gate.md): per-query W=1 allocation against
+      # the pinned baseline, ±0.1 B/ev. Per PR so drift fails the change that causes it, and
+      # that PR re-baselines deliberately. Runs even when tests fail, so both results show.
+      - name: Nexmark B/ev gate
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          BEVGATE_MEASURED_OUT: ${{ github.workspace }}/nexmark-bev-measured.json
+        run: dotnet run --project src/DbspNet.Benchmarks -c Release --no-build -- bevgate check
+
+      - name: Upload measured B/ev
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: nexmark-bev-${{ matrix.arch }}
+          path: nexmark-bev-measured.json
           if-no-files-found: warn

@@ -70,8 +70,8 @@ Everything after this phase depends on it.
     - the forced and forced+critical bounded-memory suites (env in the forced-suite
       notes);
     - the Nexmark w1profile B/ev gate, which is deterministic and host-independent and so
-      can run in CI (`nexmark-bev` job; baseline and re-baselining in
-      docs/benchmarks-bev-gate.md);
+      can run in CI (`nexmark-bev` job, and also on every push and PR in ci.yml; baseline
+      and re-baselining in docs/benchmarks-bev-gate.md);
     - a short TPC-DI SF=1 batch run that checks its gold output.
   - Fix or quarantine, explicitly, the known pre-existing failures:
     `StateAttributionTests` fails under the forced suites. The suite must be green, with
