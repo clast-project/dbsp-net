@@ -57,10 +57,11 @@ jobs:
       # (docs/design-bounded-memory.md §5.14). Checked below when present; on these runners the
       # testhost's ProcessExit write has not been observed to land, so the floor is the gate.
       DBSPNET_STEP_SPILL_STATS: ${{ github.workspace }}/spill-stats.txt
-      # On ubuntu-latest (4 vCPU) the default suite's test step takes ~4–5.5 min and a forced
-      # suite ~21–24 min (first runs, 2026-11-30). A forced run under this floor means the env
+      # On ubuntu-latest (4 vCPU) the default suite's test step takes ~4–5.5 min. A forced suite
+      # takes ~1,200 s on some runners and ~715 s on faster ones (PR #16, 2026-12-02; it was
+      # ~21–24 min on the first runs, 2026-11-30). A forced run under this floor means the env
       # did not apply.
-      MIN_FORCED_SECONDS: "720"
+      MIN_FORCED_SECONDS: "540"
     steps:
       - uses: actions/checkout@v7
 
