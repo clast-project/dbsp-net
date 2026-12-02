@@ -7,13 +7,16 @@ on:
   workflow_dispatch:
   # Also run on a PR that changes this workflow, so an edit is exercised before it merges
   # (a workflow_dispatch workflow can't be dispatched until it is on main), or that changes the
-  # TPC-DI gate's own inputs: the gate, its baseline and spec, and its data and spec scripts.
+  # TPC-DI gate's own inputs: the gate, its dispatch and project, its baseline and spec, and its
+  # data and spec scripts.
   # (Engine changes are gated nightly.)
   pull_request:
     branches: [main]
     paths:
       - .github/workflows/nightly.yml
       - src/DbspNet.Benchmarks/TpcdiGate.cs
+      - src/DbspNet.Benchmarks/Program.cs
+      - src/DbspNet.Benchmarks/DbspNet.Benchmarks.csproj
       - src/DbspNet.Benchmarks/Baselines/tpcdi-*.json
       - scripts/tpcdi-gold/**
 

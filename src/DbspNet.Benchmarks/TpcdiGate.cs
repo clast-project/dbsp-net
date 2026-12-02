@@ -356,9 +356,20 @@ internal static class TpcdiGate
                 into.WriteByte(3);
                 into.WriteInt64(BitConverter.DoubleToInt64Bits(a.GetValue(i)!.Value is var f && f == 0f ? 0.0 : f));
                 break;
+            // A decimal's mantissa as a 16-byte little-endian Int128 at every physical width, so the
+            // digest does not move if the reader picks Decimal32/64 for a narrow DECIMAL (as
+            // engineered-wood can; ArrowColumns.Extract reads all three).
             case Decimal128Array a:
                 into.WriteByte(4);
                 into.Write(a.ValueBuffer.Span.Slice((a.Offset + i) * 16, 16));
+                break;
+            case Decimal64Array a:
+                into.WriteByte(4);
+                into.WriteInt128(System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(a.ValueBuffer.Span.Slice((a.Offset + i) * 8, 8)));
+                break;
+            case Decimal32Array a:
+                into.WriteByte(4);
+                into.WriteInt128(System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(a.ValueBuffer.Span.Slice((a.Offset + i) * 4, 4)));
                 break;
             case Int8Array a: into.WriteByte(5); into.WriteInt64(a.GetValue(i)!.Value); break;
             case Int16Array a: into.WriteByte(5); into.WriteInt64(a.GetValue(i)!.Value); break;
@@ -373,7 +384,8 @@ internal static class TpcdiGate
                 into.WriteByte(9);
                 foreach (var field in s.Fields)
                 {
-                    Encode(field, s.Offset + i, into);
+                    // Fields are already sliced to the struct's offset: index by the logical row.
+                    Encode(field, i, into);
                 }
 
                 break;
@@ -412,6 +424,13 @@ internal static class TpcdiGate
         {
             Ensure(1);
             _buffer[_length++] = value;
+        }
+
+        public void WriteInt128(Int128 value)
+        {
+            Ensure(16);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt128LittleEndian(_buffer.AsSpan(_length), value);
+            _length += 16;
         }
 
         public void WriteInt64(long value)
