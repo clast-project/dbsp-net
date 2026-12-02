@@ -3,9 +3,9 @@
 namespace DbspNet.Core.Operators.Stateful.Blocks;
 
 /// <summary>
-/// The knobs of mid-batch spilling (docs/design-bounded-memory.md §5.5): each an environment
-/// variable (the hosts' path) with an override in an async context (tests, embedders), read when
-/// the state that uses it is built.
+/// The knobs of mid-batch spilling (docs/design-bounded-memory.md §5.5): each a setting
+/// (<see cref="Configuration.DbspNetSettings"/>, the hosts' path) with an override in an async context
+/// (tests), read when the state that uses it is built.
 /// <list type="bullet">
 /// <item><c>DBSPNET_WINDOW_WRITEBACK_MIB</c> (§5.8): the estimated managed bytes all window stores'
 /// write-back caches may hold together before a store that ends a step over it drops its cache
@@ -22,13 +22,11 @@ namespace DbspNet.Core.Operators.Stateful.Blocks;
 /// <c>DBSPNET_SPILL</c> like a trace's). Unset or <c>off</c>: off, and the compiler attaches no formats.
 /// 0 is the FORCED mode for tests: every such delta is built as blocks, freezing every
 /// <see cref="ForcedChunkRows"/> rows. Structural path only.</item>
-/// <item><c>DBSPNET_STEP_SPILL_MIB</c> (§5.37): a byte cap on the same chunk, by estimated managed size, so
-/// wide rows freeze sooner than <c>DBSPNET_STEP_SPILL_ROWS</c> and narrow ones still at it. Unset: no cap.</item>
 /// </list>
 /// </summary>
 internal static class SpillSettings
 {
-    private static readonly long? DefaultStepSpillRows = ParseRows(Environment.GetEnvironmentVariable("DBSPNET_STEP_SPILL_ROWS"));
+    private static readonly long? DefaultStepSpillRows = Configuration.DbspNetSettings.Current.StepSpillRows;
 
     private static readonly AsyncLocal<(long? Rows, int Chunk)?> StepSpillOverride = new();
 
@@ -40,8 +38,7 @@ internal static class SpillSettings
         _stepSpillOverridden && StepSpillOverride.Value is { } o ? o.Rows : DefaultStepSpillRows;
 
     // DBSPNET_STEP_SPILL_FORCED_CHUNK: a test knob, so a forced suite run can merge many chunks.
-    private static readonly int DefaultForcedChunk =
-        int.TryParse(Environment.GetEnvironmentVariable("DBSPNET_STEP_SPILL_FORCED_CHUNK"), out var c) && c > 0 ? c : 4096;
+    private static readonly int DefaultForcedChunk = Configuration.DbspNetSettings.Current.StepSpillForcedChunk;
 
     /// <summary>The chunk a forced-mode builder freezes at (default 4096;
     /// <c>DBSPNET_STEP_SPILL_FORCED_CHUNK</c> for test runs).</summary>
@@ -59,49 +56,8 @@ internal static class SpillSettings
         return new Restore(() => StepSpillOverride.Value = previous);
     }
 
-    internal static long? ParseRows(string? setting)
-    {
-        var s = setting?.Trim();
-        if (string.IsNullOrEmpty(s) || s.Equals("off", StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
-
-        return long.TryParse(s, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var rows) && rows >= 0
-            ? rows
-            : null;
-    }
-
-    // DBSPNET_STEP_SPILL_MIB (§5.37): unset, 0 or off is no byte cap.
-    private static readonly long DefaultStepSpillBytes = ByteCap(Environment.GetEnvironmentVariable("DBSPNET_STEP_SPILL_MIB"));
-
-    private static readonly AsyncLocal<long?> StepSpillBytesOverride = new();
-
-    private static volatile bool _stepSpillBytesOverridden;
-
-    /// <summary>The in-step chunk's byte cap (<c>DBSPNET_STEP_SPILL_MIB</c>, §5.37): a builder freezes its
-    /// chunk once its rows' estimated managed bytes reach it, or at <see cref="StepSpillRows"/> rows,
-    /// whichever comes first. 0 is no cap. Not applied in the forced mode.</summary>
-    public static long StepSpillBytes =>
-        _stepSpillBytesOverridden && StepSpillBytesOverride.Value is { } o ? o : DefaultStepSpillBytes;
-
-    /// <summary><see cref="StepSpillBytes"/> in the current async context until disposed (0: no cap).</summary>
-    public static IDisposable UseStepSpillBytes(long bytes)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegative(bytes);
-        _stepSpillBytesOverridden = true;
-        var previous = StepSpillBytesOverride.Value;
-        StepSpillBytesOverride.Value = bytes;
-        return new Restore(() => StepSpillBytesOverride.Value = previous);
-    }
-
-    internal static long ByteCap(string? setting)
-    {
-        var bytes = ParseMib(setting, 0);
-        return bytes == long.MaxValue ? 0 : bytes;
-    }
-
-    private static readonly long DefaultWindowWriteBack = ParseMib(Environment.GetEnvironmentVariable("DBSPNET_WINDOW_WRITEBACK_MIB"), 1024);
+    private static readonly long DefaultWindowWriteBack =
+        Configuration.DbspNetSettings.Current.WindowWriteBackMib is { } mib ? mib << 20 : long.MaxValue;
 
     private static readonly AsyncLocal<long?> WindowWriteBackOverride = new();
 
@@ -117,7 +73,7 @@ internal static class SpillSettings
     }
 
     /// <summary>Whether runs spill (<c>DBSPNET_SPILL</c>).</summary>
-    public static bool Spill { get; } = string.Equals(Environment.GetEnvironmentVariable("DBSPNET_SPILL"), "on", StringComparison.OrdinalIgnoreCase);
+    public static bool Spill { get; } = Configuration.DbspNetSettings.Current.Spill;
 
     private static readonly AsyncLocal<bool> SpillSuppressedHere = new();
 
@@ -138,28 +94,8 @@ internal static class SpillSettings
         return new Restore(() => SpillSuppressedHere.Value = previous);
     }
 
-    /// <summary>The smallest run spilled, in bytes (<c>DBSPNET_SPILL_MIN_MIB</c>; <c>off</c> never).</summary>
-    public static long SpillMinBytes { get; } = ParseMib(Environment.GetEnvironmentVariable("DBSPNET_SPILL_MIN_MIB"), 10);
-
-    /// <summary>A MiB setting: unset or unparsable is <paramref name="defaultMib"/>; <c>off</c> (or
-    /// <c>none</c>) is unbounded; otherwise that many MiB (0 allowed).</summary>
-    internal static long ParseMib(string? setting, long defaultMib)
-    {
-        var s = setting?.Trim();
-        if (string.IsNullOrEmpty(s))
-        {
-            return defaultMib << 20;
-        }
-
-        if (s.Equals("off", StringComparison.OrdinalIgnoreCase) || s.Equals("none", StringComparison.OrdinalIgnoreCase))
-        {
-            return long.MaxValue;
-        }
-
-        return long.TryParse(s, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var mib) && mib >= 0
-            ? mib << 20
-            : defaultMib << 20;
-    }
+    /// <summary>The smallest run spilled, in bytes (<c>DBSPNET_SPILL_MIN_MIB</c>).</summary>
+    public static long SpillMinBytes { get; } = Configuration.DbspNetSettings.Current.SpillMinMib << 20;
 
     private sealed class Restore(Action undo) : IDisposable
     {

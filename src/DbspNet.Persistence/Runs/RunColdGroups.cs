@@ -57,11 +57,6 @@ internal sealed class RunColdGroups : IColdGroups<StructuralRow, StructuralRow, 
     /// restore path).</summary>
     public IReadOnlyCollection<StructuralRow> PreloadKeys => [];
 
-    /// <summary>Lazy restore is the default for chains; <c>DBSPNET_RESTORE=eager</c> reads every
-    /// chain whole at restore instead (the increment 3 behaviour).</summary>
-    internal static bool Enabled { get; set; } =
-        !string.Equals(Environment.GetEnvironmentVariable("DBSPNET_RESTORE"), "eager", StringComparison.OrdinalIgnoreCase);
-
     internal static async ValueTask<RunColdGroups> OpenAsync(
         RunChain chain, IIndexedRunCodec codec, Func<StructuralRow, int> hash, CancellationToken cancellationToken)
     {

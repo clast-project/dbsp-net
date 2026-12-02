@@ -6,7 +6,7 @@ namespace DbspNet.Core.Circuit;
 
 /// <summary>
 /// What the GC promotes, for chosen allocation sites (docs/design-tpcdi-batch1.md §7): with
-/// <c>DBSPNET_GC_SURVIVAL=1</c> a site <see cref="Track"/>s each object it allocates under a category
+/// <c>DBSPNET_GC_SURVIVAL=on</c> a site <see cref="Track"/>s each object it allocates under a category
 /// (block bytes, say). After every GC, each tracked object's generation is read again. A rise from
 /// gen0 is bytes that GC promoted out of gen0 (the runtime's <c>TotalPromotedSize0</c>), and a rise to
 /// gen2 is bytes promoted out of gen1 (<c>TotalPromotedSize1</c>). A tracked object found dead is
@@ -16,7 +16,7 @@ namespace DbspNet.Core.Circuit;
 /// </summary>
 internal static class GcSurvival
 {
-    public static readonly bool Enabled = Environment.GetEnvironmentVariable("DBSPNET_GC_SURVIVAL") == "1";
+    public static readonly bool Enabled = Configuration.DbspNetSettings.Current.GcSurvival;
 
     private static readonly object Gate = new();
     private static readonly List<string> Names = new();

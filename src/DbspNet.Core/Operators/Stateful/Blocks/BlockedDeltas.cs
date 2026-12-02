@@ -45,7 +45,7 @@ internal static class DeltaSpill
 
     internal static SpillingRows Store(ITraceBlockFormat format, long rows, bool alwaysBlocked, int capacity, int parts = 1) =>
         new(format, Math.Max(1, (rows == 0 ? SpillSettings.ForcedChunkRows : (int)Math.Min(rows, int.MaxValue)) / Math.Max(1, parts)), alwaysBlocked, capacity,
-            rows == 0 ? 0 : SpillSettings.StepSpillBytes / Math.Max(1, parts), parts);
+            chunkBytes: 0, parts);
 
     /// <summary>As <see cref="Rows"/> for a generic operator: plain unless the rows are structural.</summary>
     public static ZSetBuilder<TKey, TWeight> For<TKey, TWeight>(object? format, int capacity)

@@ -10,22 +10,6 @@ using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
 
-// A/B aid: DBSPNET_MINMAX_STATE=legacy|rescan|hybrid picks the typed MIN/MAX state
-// for queries compiled on this (main) thread (design-state-representation §4B).
-switch (Environment.GetEnvironmentVariable("DBSPNET_MINMAX_STATE"))
-{
-    case "legacy": CompactAggregatorStateMode.MinMax = MinMaxStateKind.Legacy; break;
-    case "rescan": CompactAggregatorStateMode.MinMax = MinMaxStateKind.RescanOnly; break;
-    case "hybrid": CompactAggregatorStateMode.MinMax = MinMaxStateKind.Hybrid; break;
-}
-
-// A/B aid: DBSPNET_COMPACT_DISTINCT=off selects the boxed COUNT(DISTINCT) state (§4B)
-// for queries compiled on this (main) thread.
-if (Environment.GetEnvironmentVariable("DBSPNET_COMPACT_DISTINCT") == "off")
-{
-    CompactAggregatorStateMode.CompactDistinct = false;
-}
-
 // Nexmark B/ev gate (nightly): `dotnet run -c Release -- bevgate check|write [baseline] [events] [batch] [runs]`
 // Exact per-query W=1 allocation against a pinned baseline; see docs/benchmarks-bev-gate.md.
 if (args.Length > 0 && args[0] == "bevgate")

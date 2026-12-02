@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using DbspNet.Connectors.Abstractions;
 using DbspNet.Connectors.EngineeredWood;
+using DbspNet.Core.Configuration;
 using DbspNet.Persistence;
 using DbspNet.Persistence.IO.Local;
 using DbspNet.Sql.Compiler;
@@ -26,41 +27,14 @@ namespace DbspNet.Server;
 /// </summary>
 public sealed class DbspNetEngine
 {
+    // The process's DBSPNET_* settings (docs/settings.md), validated when the first engine is made:
+    // a bad setting fails here, naming every problem, rather than inside an operator.
+    private static DbspNetSettings Settings => DbspNetSettings.Current;
+
     // How output tables are written. Incremental (the default) truncates each table once and
     // then writes only each batch's net change, which is what a "truncate" binding means in
     // Feldera's Delta connector; DBSPNET_OUTPUT_MODE=truncate rewrites every view each batch.
-    private static readonly OutputMode OutputModeSetting = string.Equals(
-        Environment.GetEnvironmentVariable("DBSPNET_OUTPUT_MODE")?.Trim(), "truncate", StringComparison.OrdinalIgnoreCase)
-        ? OutputMode.Truncate
-        : OutputMode.Incremental;
-
-    // DBSPNET_BROADCAST_MAX_ROWS: dimensions of at most this many rows are broadcast in parallel joins
-    // (default 1,000; 0 or off disables). See BroadcastJoins.
-    private static readonly long BroadcastMaxRowsSetting =
-        BroadcastJoins.ConfiguredMaxRows(Environment.GetEnvironmentVariable("DBSPNET_BROADCAST_MAX_ROWS"));
-
-    // DBSPNET_BROADCAST_VIEWS: views to broadcast as small dimensions too (comma-separated), for
-    // dimensions that are views and so have no size at deploy. See BroadcastJoins.
-    private static readonly IReadOnlyList<string> BroadcastViewsSetting =
-        BroadcastJoins.ConfiguredViews(Environment.GetEnvironmentVariable("DBSPNET_BROADCAST_VIEWS"));
-
-    // DBSPNET_INPUT_ORDER: size (default) reads inputs smallest first; spec keeps the spec's order.
-    // See InputOrder.
-    private static readonly bool InputsBySizeSetting =
-        InputOrder.BySize(Environment.GetEnvironmentVariable("DBSPNET_INPUT_ORDER"));
-
-    // Worker count W. DBSPNET_WORKERS > 1 compiles the program data-parallel across W
-    // replicas when every view shards, and falls back to the serial program (logged) when
-    // one does not. Default 1: the serial program, today's behaviour.
-    private static readonly int WorkersSetting =
-        int.TryParse(Environment.GetEnvironmentVariable("DBSPNET_WORKERS"), out var w) && w > 1 ? w : 1;
-
-    // DBSPNET_CLOCK_RESOLUTION_USECS: the granularity of the clock NOW() reads, in µs (default 1 s,
-    // Feldera's clock_resolution_usecs). See ProgramClock and docs/design-program-temporal.md.
-    private static readonly long ClockResolutionSetting =
-        long.TryParse(Environment.GetEnvironmentVariable("DBSPNET_CLOCK_RESOLUTION_USECS"), out var us) && us >= 1
-            ? us
-            : ProgramClock.DefaultResolutionMicros;
+    private static OutputMode OutputModeSetting => Settings.OutputTruncate ? OutputMode.Truncate : OutputMode.Incremental;
 
     private readonly int _workers;
     private readonly ProgramClock _clock;
@@ -82,7 +56,7 @@ public sealed class DbspNetEngine
 
     /// <summary>An engine whose worker count comes from <c>DBSPNET_WORKERS</c> (default 1).</summary>
     public DbspNetEngine()
-        : this(WorkersSetting)
+        : this(DbspNetSettings.Validate().Workers)
     {
     }
 
@@ -99,14 +73,15 @@ public sealed class DbspNetEngine
     public DbspNetEngine(int workers, CheckpointPolicy? checkpointPolicy = null, long? broadcastMaxRows = null, bool? inputsBySize = null,
         IReadOnlyList<string>? broadcastViews = null, ProgramClock? clock = null)
     {
-        _clock = clock ?? new ProgramClock(TimeProvider.System, ClockResolutionSetting);
+        var settings = DbspNetSettings.Validate();
+        _clock = clock ?? new ProgramClock(TimeProvider.System, settings.ClockResolutionMicros);
         ArgumentOutOfRangeException.ThrowIfLessThan(workers, 1);
         ArgumentOutOfRangeException.ThrowIfNegative(broadcastMaxRows ?? 0);
         _workers = workers;
         _checkpointPolicy = checkpointPolicy;
-        _broadcastMaxRows = broadcastMaxRows ?? BroadcastMaxRowsSetting;
-        _broadcastViews = broadcastViews ?? BroadcastViewsSetting;
-        _inputsBySize = inputsBySize ?? InputsBySizeSetting;
+        _broadcastMaxRows = broadcastMaxRows ?? settings.BroadcastMaxRows;
+        _broadcastViews = broadcastViews ?? settings.BroadcastViews;
+        _inputsBySize = inputsBySize ?? settings.InputsBySize;
     }
 
     /// <summary>Compile the program, wire its Delta connectors, and validate each source
@@ -145,7 +120,7 @@ public sealed class DbspNetEngine
 
         var snapshotDir = spec.SnapshotDir is { Length: > 0 } d
             ? d
-            : Environment.GetEnvironmentVariable("DBSPNET_SNAPSHOT_DIR");
+            : Settings.SnapshotDir;
         var persistent = !string.IsNullOrEmpty(snapshotDir);
 
         // Everything the program must COMPUTE: the written views plus any stored-but-unwritten
@@ -166,16 +141,8 @@ public sealed class DbspNetEngine
         // a full snapshot is taken every 60 s (Feldera's default checkpoint_interval_secs).
         // DBSPNET_CHECKPOINT_INTERVAL_SECS sets the interval, or "batch" for a snapshot per batch.
         var policy = persistent
-            ? _checkpointPolicy ?? CheckpointPolicy.Parse(Environment.GetEnvironmentVariable("DBSPNET_CHECKPOINT_INTERVAL_SECS"))
+            ? _checkpointPolicy ?? CheckpointPolicy.Parse(Settings.CheckpointInterval)
             : null;
-
-        // The trace layout (runs by default, DBSPNET_STATE_LAYOUT=stream opts out) is read where
-        // the codecs write; checking it here makes a bad value fail the deploy, not a checkpoint.
-        if (persistent)
-        {
-            _ = DbspNet.Persistence.Runs.StateLayout.Parse(
-                Environment.GetEnvironmentVariable(DbspNet.Persistence.Runs.StateLayout.EnvironmentVariable));
-        }
 
         // A parallel snapshot at another parallel W is re-sharded to the configured W before the
         // restore (docs/design-durable-state.md §1d). Serial <-> parallel is not supported: the two

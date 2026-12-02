@@ -377,12 +377,11 @@ internal sealed class IndexedZSetTrace<TKey, TValue, TWeight> : IIndexedCheckpoi
 /// per row (docs/design-durable-state.md §1f): when a delta of <c>n</c> rows reaches at least
 /// 1/<see cref="Ratio"/> of the rows still cold. A probe costs ~0.1 ms (open the run, find and decode
 /// the block's hash range), a pass ~1 µs a row. 0 never promotes on a delta.
-/// DBSPNET_COLD_PROMOTE_RATIO sets the default; <see cref="Use"/> overrides it in an async context.
+/// The default is 64; <see cref="Use"/> overrides it in an async context (tests).
 /// </summary>
 internal static class ColdPromotion
 {
-    private static readonly int Default =
-        int.TryParse(Environment.GetEnvironmentVariable("DBSPNET_COLD_PROMOTE_RATIO"), out var r) && r >= 0 ? r : 64;
+    private const int Default = 64;
 
     private static readonly AsyncLocal<int?> Override = new();
 

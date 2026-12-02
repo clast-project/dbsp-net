@@ -59,22 +59,6 @@ public sealed class BroadcastJoinsTests : IDisposable
     private readonly List<object?[]> _fact = [];
     private readonly List<object?[]> _dim = [];
 
-    [Theory]
-    [InlineData(null, BroadcastJoins.DefaultMaxRows)]
-    [InlineData("", BroadcastJoins.DefaultMaxRows)]
-    [InlineData("0", 0L)]
-    [InlineData("off", 0L)]
-    [InlineData("OFF", 0L)]
-    [InlineData(" 250 ", 250L)]
-    public void ConfiguredMaxRows_ParsesTheSetting(string? setting, long expected) =>
-        Assert.Equal(expected, BroadcastJoins.ConfiguredMaxRows(setting));
-
-    [Theory]
-    [InlineData("-1")]
-    [InlineData("lots")]
-    public void ConfiguredMaxRows_RefusesNonsense(string setting) =>
-        Assert.Throws<FormatException>(() => BroadcastJoins.ConfiguredMaxRows(setting));
-
     [Fact]
     public async Task FreshParallelDeploy_BroadcastsInputsWithinTheThreshold_AndMatchesBatch()
     {
@@ -89,14 +73,6 @@ public sealed class BroadcastJoinsTests : IDisposable
         await RunBatch(engine);
         await AssertTotals();
     }
-
-    [Theory]
-    [InlineData(null, new string[0])]
-    [InlineData(" ", new string[0])]
-    [InlineData("dim_a", new[] { "dim_a" })]
-    [InlineData(" dim_a , dim_b,,dim_a ", new[] { "dim_a", "dim_b" })]
-    public void ConfiguredViews_ParsesTheSetting(string? setting, string[] expected) =>
-        Assert.Equal(expected, BroadcastJoins.ConfiguredViews(setting));
 
     /// <summary>
     /// DBSPNET_BROADCAST_VIEWS: a hinted relation is broadcast though its size is over the threshold
@@ -209,20 +185,6 @@ public sealed class BroadcastJoinsTests : IDisposable
         await RunBatch(second);
         await AssertTotals();
     }
-
-    [Theory]
-    [InlineData(null, true)]
-    [InlineData("", true)]
-    [InlineData(" size ", true)]
-    [InlineData("SIZE", true)]
-    [InlineData("spec", false)]
-    [InlineData("Spec", false)]
-    public void InputOrder_ParsesTheSetting(string? setting, bool bySize) =>
-        Assert.Equal(bySize, InputOrder.BySize(setting));
-
-    [Fact]
-    public void InputOrder_RefusesNonsense() =>
-        Assert.Throws<FormatException>(() => InputOrder.BySize("alphabetical"));
 
     /// <summary>Known sizes first, smallest first; unknown sizes after, in their original order.</summary>
     [Fact]

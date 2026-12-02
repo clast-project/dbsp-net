@@ -8,21 +8,18 @@ namespace DbspNet.Sql.Compiler;
 /// chain and NULL-key check inside the exchange's sender pass, where each row is decoded anyway, instead
 /// of as operators that each decode, rebuild and encode the delta; a hashed LEFT join's preserved side
 /// is exchanged and indexed in one operator, NULL keys indexed and padded by the join (§5.46's form).
-/// On by default; <c>DBSPNET_EXCHANGE_FUSION=off</c>, or the thread-static <see cref="Enabled"/>
+/// On by default; the thread-static <see cref="Enabled"/>
 /// setter (tests). Needs <see cref="IndexFusionMode"/> on too.
 /// </summary>
 internal static class ExchangeFusionMode
 {
-    private static readonly bool EnvironmentOff = string.Equals(
-        Environment.GetEnvironmentVariable("DBSPNET_EXCHANGE_FUSION")?.Trim(), "off", StringComparison.OrdinalIgnoreCase);
-
     // Null = the default ([ThreadStatic] fields start at their zero value on every thread).
     [ThreadStatic]
     private static bool? _enabled;
 
     internal static bool Enabled
     {
-        get => _enabled ?? !EnvironmentOff;
+        get => _enabled ?? true;
         set => _enabled = value;
     }
 

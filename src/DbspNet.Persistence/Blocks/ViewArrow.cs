@@ -39,10 +39,9 @@ internal sealed class ViewBatches(List<RecordBatch> batches, ViewEntries entries
 /// </summary>
 internal static class ViewArrow
 {
-    /// <summary>Rows per batch (<c>DBSPNET_OUTPUT_BATCH_ROWS</c>). Large: engineered-wood writes
-    /// one big batch with less than half the allocation of the same rows in 64K-row batches (§3h).</summary>
-    internal static readonly int BatchRows =
-        int.TryParse(Environment.GetEnvironmentVariable("DBSPNET_OUTPUT_BATCH_ROWS"), out var rows) && rows > 0 ? rows : 1 << 20;
+    /// <summary>Rows per batch. Large: engineered-wood writes one big batch with less than half the
+    /// allocation of the same rows in 64K-row batches (§3h).</summary>
+    internal const int BatchRows = 1 << 20;
 
     /// <summary>
     /// The batches and their entries, or null when the view cannot be read this way: a worker's
@@ -113,12 +112,7 @@ internal static class ViewArrow
     /// </summary>
     internal static bool Native => NativeOverride.Value ?? DefaultNative;
 
-    private static readonly bool DefaultNative = Environment.GetEnvironmentVariable("DBSPNET_OUTPUT_NATIVE") switch
-    {
-        "on" => true,
-        "off" => false,
-        _ => HeapHardLimitSet(),
-    };
+    private static readonly bool DefaultNative = Core.Configuration.DbspNetSettings.Current.OutputNative ?? HeapHardLimitSet();
 
     private static readonly AsyncLocal<bool?> NativeOverride = new();
 

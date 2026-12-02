@@ -79,8 +79,8 @@ internal static class StepProfiler
     /// exchange decomposition). <see cref="Split"/>, <see cref="Wait"/> and <see cref="Gather"/> partition the
     /// operator's step; <see cref="Map"/> (the fused pre-step) is part of <see cref="Split"/>, and <see cref="Key"/>
     /// (the gather's key projection) and <see cref="Build"/> (the gather's final index build) are parts of
-    /// <see cref="Gather"/>. <see cref="Map"/> and <see cref="Key"/> are timed per row, so they are recorded only
-    /// under <see cref="PhaseDetail"/>.</summary>
+    /// <see cref="Gather"/>. <see cref="Map"/> and <see cref="Key"/> were timed per row by a removed instrument
+    /// (DBSPNET_PROFILE_XPHASE, docs/removed-settings.md) and now read zero.</summary>
     internal enum XPhase
     {
         Map = 0,
@@ -92,10 +92,6 @@ internal static class StepProfiler
     }
 
     internal const int XPhases = 6;
-
-    /// <summary>Time the per-row sub-phases (<see cref="XPhase.Map"/>, <see cref="XPhase.Key"/>) as well:
-    /// <c>DBSPNET_PROFILE_XPHASE=1</c>. Adds a few timer reads per row, which land in the enclosing phase.</summary>
-    internal static readonly bool PhaseDetail = Environment.GetEnvironmentVariable("DBSPNET_PROFILE_XPHASE") == "1";
 
     /// <summary>A phase start: timestamp, this thread's allocated bytes, and the process's total GC pause.</summary>
     internal readonly struct PhaseMark(long ticks, long alloc, long pause)

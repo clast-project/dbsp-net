@@ -59,15 +59,6 @@ public class MemoryPressureTests
     public void Hysteresis_is_Felderas(int previous, int raw, int expected) =>
         Assert.Equal((PressureLevel)expected, MemoryPressure.Next((PressureLevel)previous, (PressureLevel)raw));
 
-    [Fact]
-    public void The_levels_knob_parses_or_falls_back()
-    {
-        Assert.Equal((0.5, 0.6, 0.7), MemoryPressure.ParseLevels("50, 60,70"));
-        Assert.Equal((0.85, 0.90, 0.95), MemoryPressure.ParseLevels(null));
-        Assert.Equal((0.85, 0.90, 0.95), MemoryPressure.ParseLevels("90,80,95")); // out of order
-        Assert.Equal((0.85, 0.90, 0.95), MemoryPressure.ParseLevels("80,90"));
-    }
-
     private static readonly string[] Sql =
     [
         "CREATE TABLE a (k INT NOT NULL, x BIGINT)",

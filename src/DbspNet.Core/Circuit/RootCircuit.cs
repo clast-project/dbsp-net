@@ -365,7 +365,7 @@ public sealed class RootCircuit
         }
 
         var plan = _release;
-        var first = plan is null && !_learning && StreamRelease.FirstTickEnabled
+        var first = plan is null && !_learning
             ? new StreamRelease.FirstTick(StreamRelease.ScanReaders(_operators), _operators.Count)
             : null;
         first?.QueueInputs();
@@ -433,10 +433,6 @@ public sealed class RootCircuit
             var a0 = GC.GetAllocatedBytesForCurrentThread();
             var p0 = GC.GetTotalPauseDuration().Ticks;
             var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            if (DeltaSizeProfile.Enabled)
-            {
-                DeltaSizeProfile.Current = _operators[i] is IIntrospectable named ? named.MetricName : _operators[i].GetType().Name;
-            }
 
             _opExchange.Index = i;
             StepProfiler.CurrentOperator = _opExchange;
@@ -456,11 +452,6 @@ public sealed class RootCircuit
                 {
                     AllocCensus.CurrentOp = -1;
                 }
-            }
-
-            if (DeltaSizeProfile.Enabled)
-            {
-                DeltaSizeProfile.Current = null;
             }
 
             var t1 = System.Diagnostics.Stopwatch.GetTimestamp();

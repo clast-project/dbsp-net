@@ -20,14 +20,10 @@ namespace DbspNet.Sql.Compiler;
 /// docs/design-state-representation.md §4G. When on (the default), a typed
 /// <c>GROUP BY</c> whose aggregates are all COUNT / SUM / AVG / COUNT(DISTINCT)
 /// compiles to <c>LinearAggregateOp</c>, which keeps no input trace; otherwise the
-/// trace-backed <c>IncrementalAggregateOp</c>. <c>DBSPNET_LINEAR_AGG=off</c>
-/// switches it off process-wide (for A/B measurement).
+/// trace-backed <c>IncrementalAggregateOp</c>. Tests switch it off per thread.
 /// </summary>
 internal static class LinearAggregateMode
 {
-    private static readonly bool EnvironmentOff = string.Equals(
-        Environment.GetEnvironmentVariable("DBSPNET_LINEAR_AGG")?.Trim(), "off", StringComparison.OrdinalIgnoreCase);
-
     // Stored as the inverse of an opt-out flag so the [ThreadStatic] zero value
     // means "on" on every thread (see JoinColumnPruningMode).
     [ThreadStatic]
@@ -35,7 +31,7 @@ internal static class LinearAggregateMode
 
     internal static bool Enabled
     {
-        get => !_disabled && !EnvironmentOff;
+        get => !_disabled;
         set => _disabled = !value;
     }
 }

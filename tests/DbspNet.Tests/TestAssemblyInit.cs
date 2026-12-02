@@ -20,7 +20,8 @@ internal static class TestAssemblyInit
         // A forced in-step spill run (DBSPNET_STEP_SPILL_ROWS=0) writes how many deltas it built as
         // blocks, so a green suite is known not to be vacuous (docs/design-bounded-memory.md §5.14). Appended:
         // a test that loads a second copy of this assembly (its own AssemblyLoadContext) adds a zero line.
-        if (Environment.GetEnvironmentVariable("DBSPNET_STEP_SPILL_STATS") is { Length: > 0 } path)
+        // Validating first: a bad DBSPNET_* setting fails the run here, naming every problem.
+        if (DbspNet.Core.Configuration.DbspNetSettings.Validate().StepSpillStats is { } path)
         {
             AppDomain.CurrentDomain.ProcessExit += (_, _) => File.AppendAllText(
                 path,

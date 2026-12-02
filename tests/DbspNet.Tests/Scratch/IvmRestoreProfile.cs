@@ -364,7 +364,7 @@ public class IvmRestoreProfile
     }
 
     private static bool TraceAccessProfileIsOn() =>
-        Environment.GetEnvironmentVariable("DBSPNET_TRACE_ACCESS_PROFILE") is "1" or "true" or "TRUE";
+        DbspNet.Core.Configuration.DbspNetSettings.Current.TraceAccessProfile;
 
     // ---------------- shared plumbing (mirrors IvmRecoveryProbe) ----------------
 

@@ -357,7 +357,7 @@ public class XtServerCensus
         var gcdumpDir = Environment.GetEnvironmentVariable("XT_GCDUMP_DIR") ?? Path.GetTempPath();
         var liveAt = (Environment.GetEnvironmentVariable("XT_LIVE_AT_OPS") ?? "")
             .Split(',', StringSplitOptions.RemoveEmptyEntries).ToDictionary(x => int.Parse(x, CultureInfo.InvariantCulture), _ => 0);
-        var liveWorkers = int.Parse(Environment.GetEnvironmentVariable("DBSPNET_WORKERS") ?? "1", CultureInfo.InvariantCulture);
+        var liveWorkers = DbspNet.Core.Configuration.DbspNetSettings.Current.Workers;
 
         // XT_GC_TIMELINE=MIB (§5.37): every collection that leaves at least MIB in use (heap less
         // fragmentation, the pressure monitor's measure), or any gen-2 one, as a GCUSED line, so an
@@ -629,7 +629,7 @@ public class XtServerCensus
         try
         {
             await app.StartAsync();
-            log.WriteLine($"SERVER up on {port}, workers={Environment.GetEnvironmentVariable("DBSPNET_WORKERS") ?? "default"}");
+            log.WriteLine($"SERVER up on {port}, workers={DbspNet.Core.Configuration.DbspNetSettings.Current.Workers}");
             using var proc = Process.Start(new ProcessStartInfo("bash", driver) { UseShellExecute = false })!;
             await proc.WaitForExitAsync();
             log.WriteLine($"DRIVER exit={proc.ExitCode} after {sw.Elapsed.TotalSeconds:F0}s");

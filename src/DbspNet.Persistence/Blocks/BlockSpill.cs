@@ -16,7 +16,7 @@ internal sealed class BlockSpill
     private const string Prefix = "dbspnet-spill-";
 
     private static readonly string Parent =
-        Environment.GetEnvironmentVariable("DBSPNET_BLOCK_SPILL_DIR") is { Length: > 0 } dir ? dir : Path.GetTempPath();
+        Core.Configuration.DbspNetSettings.Current.BlockSpillDir ?? Path.GetTempPath();
 
     private static readonly string Root = Path.Combine(
         Parent, Prefix + Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));

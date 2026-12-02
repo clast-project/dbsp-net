@@ -41,8 +41,7 @@ internal static class ParallelStateBenchmark
 
         Console.WriteLine(
             $"# r3par events={events:N0} batch={batch:N0} gen={DefaultProfile} " +
-            $"TOPK={Environment.GetEnvironmentVariable("DBSPNET_TOPK_STATE") ?? "-"} " +
-            $"LINEAR={Environment.GetEnvironmentVariable("DBSPNET_LINEAR_AGG") ?? "-"} " +
+            $"TOPK={DbspNet.Core.Operators.Stateful.PartitionedTopKStateMode.Current} LINEAR={(LinearAggregateMode.Enabled ? "on" : "off")} " +
             $"MINMAX={CompactAggregatorStateMode.MinMax} DISTINCT={(CompactAggregatorStateMode.CompactDistinct ? "compact" : "boxed")}");
         foreach (var id in ids)
         {

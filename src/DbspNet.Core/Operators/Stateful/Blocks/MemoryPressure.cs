@@ -25,39 +25,37 @@ internal enum PressureLevel
 /// The measure is the GC heap still in use after the most recent collection
 /// (<c>HeapSizeBytes - FragmentedBytes</c>), against <c>DBSPNET_MEMORY_LIMIT_MIB</c> or the GC's
 /// <c>TotalAvailableMemoryBytes</c>. It is recomputed once per collection by a sentinel finalizer, so a
-/// reader pays one static load. Levels (<c>DBSPNET_PRESSURE_LEVELS</c>, default <c>85,90,95</c>) and
+/// reader pays one static load. Levels (85%, 90% and 95%, as Feldera's constants) and
 /// hysteresis are Feldera's: High holds until the raw level is Low, Critical until it is Moderate or below.
 /// Each entry into High or Critical from below bumps <see cref="Epoch"/>. <c>DBSPNET_PRESSURE</c>:
 /// <c>on</c> (default), <c>off</c> (always Low), or a level name to pin it (forced suite runs).
 /// </summary>
 internal static class MemoryPressure
 {
-    private static readonly string? Setting = Environment.GetEnvironmentVariable("DBSPNET_PRESSURE")?.Trim().ToLowerInvariant();
+    private static readonly Configuration.PressureSetting Setting = Configuration.DbspNetSettings.Current.Pressure;
 
     /// <summary>Whether the monitor runs (<c>DBSPNET_PRESSURE</c> not <c>off</c> and not a pinned level).</summary>
-    public static bool Monitoring { get; } = Setting is null or "" or "on";
+    public static bool Monitoring { get; } = Setting == Configuration.PressureSetting.On;
 
     private static readonly PressureLevel? Pinned = Setting switch
     {
-        "low" => PressureLevel.Low,
-        "moderate" => PressureLevel.Moderate,
-        "high" => PressureLevel.High,
-        "critical" => PressureLevel.Critical,
+        Configuration.PressureSetting.Low => PressureLevel.Low,
+        Configuration.PressureSetting.Moderate => PressureLevel.Moderate,
+        Configuration.PressureSetting.High => PressureLevel.High,
+        Configuration.PressureSetting.Critical => PressureLevel.Critical,
         _ => null,
     };
 
-    /// <summary>Moderate, High and Critical thresholds, as fractions of the limit.</summary>
-    public static (double Moderate, double High, double Critical) Levels { get; } =
-        ParseLevels(Environment.GetEnvironmentVariable("DBSPNET_PRESSURE_LEVELS"));
+    /// <summary>Moderate, High and Critical thresholds, as fractions of the limit (Feldera's).</summary>
+    public static (double Moderate, double High, double Critical) Levels { get; } = (0.85, 0.90, 0.95);
 
-    /// <summary>Managed entries a trace keeps at High or above (<c>DBSPNET_PRESSURE_HIGH_FREEZE</c>, default 0:
-    /// every insert freezes).</summary>
-    public static int HighFreezeEntries { get; } = NonNegative("DBSPNET_PRESSURE_HIGH_FREEZE", 0);
+    /// <summary>Managed entries a trace keeps at High or above: 0, every insert freezes (as Feldera).</summary>
+    public const int HighFreezeEntries = 0;
 
-    /// <summary>The in-step delta chunk at Critical (<c>DBSPNET_PRESSURE_CRITICAL_STEP_ROWS</c>, default 65,536).</summary>
-    public static int CriticalStepRows { get; } = Math.Max(1, NonNegative("DBSPNET_PRESSURE_CRITICAL_STEP_ROWS", 1 << 16));
+    /// <summary>The in-step delta chunk at Critical.</summary>
+    public const int CriticalStepRows = 1 << 16;
 
-    private static readonly long LimitSetting = ParseLimit(Environment.GetEnvironmentVariable("DBSPNET_MEMORY_LIMIT_MIB"));
+    private static readonly long LimitSetting = Configuration.DbspNetSettings.Current.MemoryLimitMib << 20;
 
     private static volatile int _level = (int)(Pinned ?? PressureLevel.Low);
     private static int _epoch = Pinned >= PressureLevel.High ? 1 : 0;
@@ -175,27 +173,6 @@ internal static class MemoryPressure
             // A logging hook must not take the finalizer thread down.
         }
     }
-
-    internal static (double, double, double) ParseLevels(string? setting)
-    {
-        var parts = (setting ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (parts.Length == 3
-            && double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var m)
-            && double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var h)
-            && double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var c)
-            && m > 0 && m <= h && h <= c)
-        {
-            return (m / 100, h / 100, c / 100);
-        }
-
-        return (0.85, 0.90, 0.95);
-    }
-
-    private static long ParseLimit(string? setting) =>
-        long.TryParse(setting, NumberStyles.Integer, CultureInfo.InvariantCulture, out var mib) && mib > 0 ? mib << 20 : 0;
-
-    private static int NonNegative(string name, int fallback) =>
-        int.TryParse(Environment.GetEnvironmentVariable(name), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) && v >= 0 ? v : fallback;
 
     // Dies in the next collection; its finalizer measures and makes the next one.
     private sealed class Sentinel

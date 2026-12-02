@@ -193,7 +193,7 @@ public class IvmMultiBatch
 
         // IVM_INPUT_ORDER: the server's default (smallest input first) unless spec.
         var inputSpecs = spec.Inputs.ToList();
-        if (DbspNet.Server.InputOrder.BySize(Environment.GetEnvironmentVariable("IVM_INPUT_ORDER")))
+        if (Environment.GetEnvironmentVariable("IVM_INPUT_ORDER")?.Trim() is not "spec")
         {
             var sizes = await DbspNet.Server.InputOrder.ReadRowCountsAsync(spec.Inputs.Select(i => (i.Table, InUri(i.Uri))), CancellationToken.None);
             inputSpecs = DbspNet.Server.InputOrder.Order(spec.Inputs, i => i.Table, sizes);
@@ -495,7 +495,7 @@ public class IvmMultiBatch
                 DbspNet.Core.Circuit.AllocCensus.Phase("start");
             }
 
-            if (Environment.GetEnvironmentVariable("DBSPNET_PROFILE") is { Length: > 0 })
+            if (DbspNet.Core.Configuration.DbspNetSettings.Current.Profile)
             {
                 // Only RunBatchAsync builds the DBSPNET_PROFILE report (stderr / DBSPNET_PROFILE_FILE).
                 ticks = await runner.RunBatchAsync();
@@ -604,14 +604,6 @@ public class IvmMultiBatch
                 _out.WriteLine("SHAPE values by size [1, 2-4, 5-16, 17-256, 257-4096, >4096] = " + string.Join(" ", valuesBySize));
             }
 
-            if (batch == 1 && DbspNet.Core.Collections.DeltaSizeProfile.Enabled)
-            {
-                // DBSPNET_DELTA_SIZE_PROFILE=1 (with DBSPNET_PROFILE=1 for attribution).
-                foreach (var line in DbspNet.Core.Collections.DeltaSizeProfile.Report())
-                {
-                    _out.WriteLine(line);
-                }
-            }
 
             if (batch == firstBatch && gcEvents is not null)
             {
@@ -802,7 +794,6 @@ public class IvmMultiBatch
             var viewRows = runner.ViewRowCounts().Sum(kv => kv.Value);
             var countsMs = Stopwatch.GetElapsedTime(c0).TotalMilliseconds;
             var bytes = Directory.EnumerateFiles(outRoot, "*.parquet", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length);
-        foreach (var kv in DbspNet.Core.Circuit.StreamRelease.OpaqueReasons.OrderByDescending(kv => kv.Value).Take(10)) { Console.WriteLine($"OPAQUE {kv.Value} {kv.Key}"); }
             if (DbspNet.Core.Operators.Stateful.Blocks.StepSpillProfile.Enabled)
             {
                 _out.WriteLine($"{DbspNet.Core.Operators.Stateful.Blocks.StepSpillProfile.TakeReport()} batch={batch}");
@@ -827,10 +818,6 @@ public class IvmMultiBatch
             {
                 _out.WriteLine(string.Create(CultureInfo.InvariantCulture,
                     $"COLD after_batch={batch} resolves={DbspNet.Core.Collections.ColdStats.Resolves} present={DbspNet.Core.Collections.ColdStats.ResolvedPresent} promotions={DbspNet.Core.Collections.ColdStats.Promotions} promoted_groups={DbspNet.Core.Collections.ColdStats.PromotedGroups} read_ms={DbspNet.Core.Collections.ColdStats.ReadMs:F0} promote_ms={DbspNet.Core.Collections.ColdStats.PromoteMs:F0} row_reads={DbspNet.Core.Collections.ColdStats.RowResolves.Reads} row_present={DbspNet.Core.Collections.ColdStats.RowResolves.Present} giant_waits={DbspNet.Persistence.Runs.RunColdGroups.GiantWaits.Waits} giant_wait_ms={DbspNet.Persistence.Runs.RunColdGroups.GiantWaits.Ms:F0}"));
-                foreach (var (who, n) in DbspNet.Core.Collections.ColdStats.Promoters.OrderByDescending(kv => kv.Value).Take(8))
-                {
-                    _out.WriteLine($"PROMOTER {who}{n}");
-                }
             }
 
             if (batch == stopAfter)

@@ -390,7 +390,11 @@ internal sealed class BlockedGroups : IndexedZSetExternalStore<StructuralRow, St
 
     public override IEnumerator<KeyValuePair<StructuralRow, ZSet<StructuralRow, Z64>>> GetEnumerator()
     {
-        Interlocked.Increment(ref StepSpillProfile.Enumerations);
+        if (StepSpillProfile.Enabled)
+        {
+            Interlocked.Increment(ref StepSpillProfile.Enumerations);
+        }
+
         var (runs, hashes) = Runs();
         var walk = new HashWalk(hashes);
         var one = new BlockedIndexedTrace.Run[1];
@@ -417,10 +421,8 @@ internal sealed class BlockedGroups : IndexedZSetExternalStore<StructuralRow, St
         }
     }
 
-    /// <summary>Whether enumeration hands a giant group out streamed (§5.36). Off for A/B
-    /// (<c>DBSPNET_STREAM_GIANT_GROUPS=off</c>).</summary>
-    internal static bool StreamGiantGroups { get; set; } =
-        !string.Equals(Environment.GetEnvironmentVariable("DBSPNET_STREAM_GIANT_GROUPS"), "off", StringComparison.OrdinalIgnoreCase);
+    /// <summary>Whether enumeration hands a giant group out streamed (§5.36). Off for tests' A/B.</summary>
+    internal static bool StreamGiantGroups { get; set; } = true;
 
     /// <summary>Giant groups handed out streamed (diagnostics).</summary>
     internal static long StreamedGroups;
@@ -754,7 +756,7 @@ internal static class DeltaSpillGroups
         var chunk = Math.Max(1, (rows == 0 ? SpillSettings.ForcedChunkRows : (int)Math.Min(rows, int.MaxValue)) / parts);
         return Unsafe.As<IndexedZSetBuilder<TKey, TValue, TWeight>>(
             new IndexedZSetBuilder<StructuralRow, StructuralRow, Z64>(new SpillingGroups(f, chunk, alwaysBlocked: rows == 0,
-                chunkBytes: rows == 0 ? 0 : SpillSettings.StepSpillBytes / parts, parts: parts)));
+                parts: parts)));
     }
 
     /// <summary>A builder whose result is always block backed (an exchange-index gather's managed
@@ -763,7 +765,6 @@ internal static class DeltaSpillGroups
     {
         var rows = SpillSettings.StepSpillRows ?? 0;
         var chunk = rows == 0 ? SpillSettings.ForcedChunkRows : (int)Math.Min(rows, int.MaxValue);
-        return new IndexedZSetBuilder<StructuralRow, StructuralRow, Z64>(new SpillingGroups(format, chunk, alwaysBlocked: true,
-            chunkBytes: rows == 0 ? 0 : SpillSettings.StepSpillBytes));
+        return new IndexedZSetBuilder<StructuralRow, StructuralRow, Z64>(new SpillingGroups(format, chunk, alwaysBlocked: true));
     }
 }

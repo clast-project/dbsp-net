@@ -14,29 +14,22 @@ namespace DbspNet.Persistence;
 /// another codec. At SF=3 W=12 that metadata was most of the references the checkpoint heap had
 /// left. Codecs and formats are immutable after construction (a codec's lazily built format is a
 /// benign race between equal values) and read only column names and types, so equal shapes can
-/// share one. <c>DBSPNET_CODEC_INTERN=off</c> builds one per request, as before.
+/// share one.
 /// </summary>
 internal static class CodecInterning
 {
-    private static readonly bool Enabled =
-        !string.Equals(Environment.GetEnvironmentVariable("DBSPNET_CODEC_INTERN"), "off", StringComparison.OrdinalIgnoreCase);
-
     private static readonly ConcurrentDictionary<string, ArrowZSetTraceCodec> Rows = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, ArrowIndexedZSetTraceCodec> Indexed = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, BlockSchema?> Formats = new(StringComparer.Ordinal);
 
     public static ArrowZSetTraceCodec RowCodec(SqlSchema rowSchema) =>
-        Enabled ? Rows.GetOrAdd(Shape(rowSchema), static (_, s) => new ArrowZSetTraceCodec(s), rowSchema) : new ArrowZSetTraceCodec(rowSchema);
+        Rows.GetOrAdd(Shape(rowSchema), static (_, s) => new ArrowZSetTraceCodec(s), rowSchema);
 
     public static ArrowIndexedZSetTraceCodec IndexedCodec(SqlSchema keySchema, SqlSchema valueSchema) =>
-        Enabled
-            ? Indexed.GetOrAdd(Shape(keySchema, valueSchema), static (_, s) => new ArrowIndexedZSetTraceCodec(s.Key, s.Value), (Key: keySchema, Value: valueSchema))
-            : new ArrowIndexedZSetTraceCodec(keySchema, valueSchema);
+        Indexed.GetOrAdd(Shape(keySchema, valueSchema), static (_, s) => new ArrowIndexedZSetTraceCodec(s.Key, s.Value), (Key: keySchema, Value: valueSchema));
 
     public static BlockSchema? Format(SqlSchema keySchema, SqlSchema valueSchema, Func<SqlSchema, SqlSchema, BlockSchema?> create) =>
-        Enabled
-            ? Formats.GetOrAdd(Shape(keySchema, valueSchema), static (_, s) => s.Create(s.Key, s.Value), (Key: keySchema, Value: valueSchema, Create: create))
-            : create(keySchema, valueSchema);
+        Formats.GetOrAdd(Shape(keySchema, valueSchema), static (_, s) => s.Create(s.Key, s.Value), (Key: keySchema, Value: valueSchema, Create: create));
 
     // What a codec or format reads of a schema: each column's name and full type (nullability,
     // precision and the rest are in the type record).

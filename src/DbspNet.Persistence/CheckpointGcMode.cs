@@ -21,12 +21,12 @@ namespace DbspNet.Persistence;
 /// the last one ends.</para>
 /// <para>On by default since 2026-10-31: ivm-bench SF=3, 5 runs per arm, first checkpoint
 /// W=12 11.5 → 5.1 s, W=1 15.5 → 9.4 s; restore W=12 7.2 → 5.5 s, W=1 10.9 → 7.1 s; drain
-/// unchanged (design-durable-state §1b). <c>DBSPNET_CHECKPOINT_GC=default</c> opts out.</para>
+/// unchanged (design-durable-state §1b). <c>DBSPNET_CHECKPOINT_GC=off</c> opts out.</para>
 /// </remarks>
 internal static class CheckpointGcMode
 {
     internal static readonly bool Enabled =
-        Environment.GetEnvironmentVariable("DBSPNET_CHECKPOINT_GC") != "default";
+        Core.Configuration.DbspNetSettings.Current.CheckpointGc;
 
     private static readonly object Gate = new();
     private static int _depth;
@@ -38,15 +38,12 @@ internal static class CheckpointGcMode
     /// restore — the first full output write — took ~1 s of GC pauses on ivm-bench SF=3 (first write
     /// 2.4–2.8 s against 1.3 s; with it 1.34–1.39 s, for a collection of ~0.18 s at the restored heap
     /// of ~5.7 GiB). An eager restore leaves a heap of tens of GiB, where the same collection costs
-    /// ~1 s and buys nothing, so it is skipped there. <c>DBSPNET_RESTORE_GC=0</c> opts out.
+    /// ~1 s and buys nothing, so it is skipped there.
     /// </summary>
     internal static void AfterLazyRestore()
     {
-        // DBSPNET_RESTORE_GC=force (diagnostic): collect whatever the heap size.
-        var setting = Environment.GetEnvironmentVariable("DBSPNET_RESTORE_GC");
-        if (!Runs.StateLayout.Runs || !Runs.RunColdGroups.Enabled
-            || setting == "0"
-            || (setting != "force" && GC.GetTotalMemory(forceFullCollection: false) < (1L << 30))) // a small heap has no debt worth paying early
+        if (!Runs.StateLayout.Runs
+            || GC.GetTotalMemory(forceFullCollection: false) < (1L << 30)) // a small heap has no debt worth paying early
         {
             return;
         }

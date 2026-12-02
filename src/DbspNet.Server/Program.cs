@@ -2,6 +2,10 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using DbspNet.Server;
 
+// Fail at startup, naming every problem, on an unknown DBSPNET_* name, a bad value or a combination
+// that cannot work (docs/settings.md) — not at the first deploy.
+DbspNet.Core.Configuration.DbspNetSettings.Validate();
+
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSingleton<DbspNetEngine>();
 

@@ -1617,13 +1617,4 @@ public class BlockedDeltaTests
         Assert.IsType<BlockedGroups>(built.External);
         AssertSameIndexed(twin.Build(), built);
     }
-
-    [Theory]
-    [InlineData(null, 0L)]
-    [InlineData("", 0L)]
-    [InlineData("off", 0L)]
-    [InlineData("0", 0L)]
-    [InlineData("256", 256L << 20)]
-    public void The_step_byte_cap_setting_parses(string? setting, long bytes) =>
-        Assert.Equal(bytes, SpillSettings.ByteCap(setting));
 }

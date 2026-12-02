@@ -9,13 +9,10 @@ namespace DbspNet.Sql.Compiler;
 /// <summary>
 /// Compile-time switch for the structural path's MIN/MAX per-group state
 /// (docs/design-state-representation.md §4B.3, the structural port of variant B2).
-/// <c>DBSPNET_STRUCT_MINMAX=legacy</c> forces the old state process-wide.
+/// Tests select the old state with <see cref="MinMax"/>.
 /// </summary>
 internal static class StructuralCompactAggregatorStateMode
 {
-    private static readonly bool EnvironmentLegacy = string.Equals(
-        Environment.GetEnvironmentVariable("DBSPNET_STRUCT_MINMAX")?.Trim(), "legacy", StringComparison.OrdinalIgnoreCase);
-
     // Null = the default (see MinMaxDefault).
     [ThreadStatic]
     private static StructuralMinMaxStateKind? _minMax;
@@ -25,7 +22,7 @@ internal static class StructuralCompactAggregatorStateMode
 
     internal static StructuralMinMaxStateKind MinMax
     {
-        get => _minMax ?? (EnvironmentLegacy ? StructuralMinMaxStateKind.Legacy : MinMaxDefault);
+        get => _minMax ?? MinMaxDefault;
         set => _minMax = value;
     }
 

@@ -32,11 +32,11 @@ internal interface IReleasableStream
 /// operator's fields (a superset only releases later) and producers by watching the first tick's
 /// writes. Only forward edges are released (producer before every reader); feedback through a
 /// delay, input-handle streams and handle-read streams are kept.
-/// On by default; <c>DBSPNET_STREAM_RELEASE=0</c> turns it off.
+/// On by default; <c>DBSPNET_STREAM_RELEASE=off</c> turns it off.
 /// </summary>
 internal static class StreamRelease
 {
-    public static bool Enabled { get; set; } = Environment.GetEnvironmentVariable("DBSPNET_STREAM_RELEASE") != "0";
+    public static bool Enabled { get; set; } = Configuration.DbspNetSettings.Current.StreamRelease;
 
     [ThreadStatic]
     private static int _currentOp;
@@ -240,10 +240,6 @@ internal static class StreamRelease
     /// <summary>Streams released during the last first tick (diagnostics).</summary>
     public static int ReleasedInFirstTick { get; internal set; }
 
-    /// <summary><c>DBSPNET_STREAM_RELEASE_FIRST_TICK=0</c> keeps the first tick's values to its end,
-    /// as before §5.6.</summary>
-    public static bool FirstTickEnabled { get; set; } = Environment.GetEnvironmentVariable("DBSPNET_STREAM_RELEASE_FIRST_TICK") != "0";
-
     /// <summary>Operators in the last plan whose fields lead somewhere the scan does not walk (a
     /// dictionary or large collection that could hold a stream, or wiring deeper than the scan
     /// goes): they are taken to read every stream.</summary>
@@ -292,7 +288,7 @@ internal static class StreamRelease
 
         if (depth > MaxDepth)
         {
-            Opaque(state, "depth " + t);
+            Opaque(state);
             return;
         }
 
@@ -316,7 +312,7 @@ internal static class StreamRelease
         {
             if (collection.Count > MaxElements)
             {
-                Opaque(state, "collection " + t);
+                Opaque(state);
                 return;
             }
 
@@ -346,19 +342,7 @@ internal static class StreamRelease
         }
     }
 
-    /// <summary>Why operators were opaque, by reason (diagnostics, <c>DBSPNET_STREAM_RELEASE_WHY=1</c>).</summary>
-    internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> OpaqueReasons = new();
-
-    private static readonly bool Why = Environment.GetEnvironmentVariable("DBSPNET_STREAM_RELEASE_WHY") == "1";
-
-    private static void Opaque(ScanState state, string why)
-    {
-        state.Opaque = true;
-        if (Why)
-        {
-            OpaqueReasons.AddOrUpdate(why, 1, (_, n) => n + 1);
-        }
-    }
+    private static void Opaque(ScanState state) => state.Opaque = true;
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, FieldInfo[]> FieldCache = new();
 

@@ -5,12 +5,12 @@ using System.Diagnostics;
 namespace DbspNet.Core.Operators.Stateful.Blocks;
 
 /// <summary>
-/// Where a blocked trace's time goes (DBSPNET_TRACE_BLOCKS_PROFILE=1): freeze, merge and probe
+/// Where a blocked trace's time goes (DBSPNET_TRACE_BLOCKS_PROFILE=on): freeze, merge and probe
 /// time summed over every trace and thread, with entry counts. Off: a static bool check.
 /// </summary>
 internal static class BlockTraceProfile
 {
-    internal static readonly bool Enabled = Environment.GetEnvironmentVariable("DBSPNET_TRACE_BLOCKS_PROFILE") == "1";
+    internal static readonly bool Enabled = Configuration.DbspNetSettings.Current.TraceBlocksProfile;
 
     private static long _freezeTicks;
     private static long _freezeEntries;

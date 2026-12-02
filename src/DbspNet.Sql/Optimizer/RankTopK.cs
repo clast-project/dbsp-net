@@ -12,14 +12,11 @@ namespace DbspNet.Sql.Optimizer;
 
 /// <summary>
 /// Whether a rank that a filter bounds (<c>rn = 1</c>, <c>rn &lt;= k</c>) compiles as an incremental
-/// TOP-K (docs/design-bounded-memory.md §5.51). On by default; <c>DBSPNET_RANK_TOPK=off</c> or setting
+/// TOP-K (docs/design-bounded-memory.md §5.51). On by default; setting
 /// <see cref="Enabled"/> keeps the full rank and the filter.
 /// </summary>
 internal static class RankTopKMode
 {
-    private static readonly bool EnvironmentOff = string.Equals(
-        Environment.GetEnvironmentVariable("DBSPNET_RANK_TOPK")?.Trim(), "off", StringComparison.OrdinalIgnoreCase);
-
     // Null = the default. A [ThreadStatic] field's zero value is what every thread sees,
     // so a default of "on" has to live behind a nullable.
     [ThreadStatic]
@@ -33,7 +30,7 @@ internal static class RankTopKMode
 
     internal static bool Enabled
     {
-        get => _enabled ?? !EnvironmentOff;
+        get => _enabled ?? true;
         set => _enabled = value;
     }
 }

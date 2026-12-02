@@ -103,11 +103,9 @@ internal sealed class ArrowZSetTraceCodec : IZSetTraceCodec<StructuralRow, Z64>,
             return;
         }
 
-        var t = Runs.RunWriteProfile.Now();
         // A partly cold partitioned operator attaches a partial snapshot: write all of it.
         var whole = (CheckpointTracking.TraceOf(trace) as IZSetCheckpointTracked<StructuralRow, Z64>)?.FullState?.Invoke() ?? trace;
         await SaveMonolithicAsync(writer, fileName, whole, cancellationToken).ConfigureAwait(false);
-        Runs.RunWriteProfile.Add(6, t);
     }
 
     /// <summary>The saved rows, cold (increment 5), when <paramref name="fileName"/> is a chain the
@@ -115,8 +113,7 @@ internal sealed class ArrowZSetTraceCodec : IZSetTraceCodec<StructuralRow, Z64>,
     public async ValueTask<IColdRows<StructuralRow>?> LoadColdAsync(
         ISnapshotReader reader, string fileName, CancellationToken cancellationToken)
     {
-        if (!Runs.RunColdGroups.Enabled
-            || await Runs.RunCheckpoint.FindChainAsync(reader, fileName, cancellationToken).ConfigureAwait(false) is not
+        if (await Runs.RunCheckpoint.FindChainAsync(reader, fileName, cancellationToken).ConfigureAwait(false) is not
                 { PartitionOrder: true, Count: >= 0 } chain)
         {
             return null;
@@ -132,8 +129,7 @@ internal sealed class ArrowZSetTraceCodec : IZSetTraceCodec<StructuralRow, Z64>,
     public async ValueTask<IColdZSet<StructuralRow, Z64>?> LoadColdZSetAsync(
         ISnapshotReader reader, string fileName, CancellationToken cancellationToken)
     {
-        if (!Runs.RunColdGroups.Enabled
-            || await Runs.RunCheckpoint.FindChainAsync(reader, fileName, cancellationToken).ConfigureAwait(false) is not
+        if (await Runs.RunCheckpoint.FindChainAsync(reader, fileName, cancellationToken).ConfigureAwait(false) is not
                 { PartitionOrder: false, Count: >= 0 } chain)
         {
             return null;
@@ -186,9 +182,9 @@ internal sealed class ArrowZSetTraceCodec : IZSetTraceCodec<StructuralRow, Z64>,
 
     /// <inheritdoc/>
     /// <remarks>A cold read: the rows of one hash (a row, or a partition), retained together, so its
-    /// strings share one arena (and, opted in, equal cells share one box: <see cref="CellInterner"/>).</remarks>
+    /// strings share one arena.</remarks>
     public void DecodeRange(RecordBatch batch, int from, int count, ZSetBuilder<StructuralRow, Z64> into) =>
-        AddRange(batch, from, count, into, ShippingStrings, intern: true);
+        AddRange(batch, from, count, into, ShippingStrings);
 
     /// <inheritdoc/>
     public (StructuralRow Row, long Weight)[] DecodeEntries(RecordBatch batch)
@@ -323,40 +319,13 @@ internal sealed class ArrowZSetTraceCodec : IZSetTraceCodec<StructuralRow, Z64>,
         }
     }
 
-    // EXPERIMENT (§11): decode VARCHAR columns as aliases into the Arrow buffer instead of
-    // Utf8 -> string -> Utf8 round-tripping every cell. Aliasing means the batch's buffers must
-    // outlive the restored state, so the batches are retained deliberately for the duration of
-    // the measurement (this path is the profiled one, never a shipping restore).
     // Restore is the case a string arena is built for: every row of a snapshot survives, so the
     // arena is pinned exactly as long as the data it holds, and one allocation per column replaces
     // two per cell plus a UTF-8 -> UTF-16 -> UTF-8 round trip
-    // (docs/design-incremental-persistence.md §11.4b).
-    private static readonly StringDecoding RestoreStrings =
-        Environment.GetEnvironmentVariable("DBSPNET_RESTORE_STRINGS") switch
-        {
-            "transcode" => StringDecoding.Transcode,
-            "alias" => StringDecoding.Alias,
-            _ => StringDecoding.Arena,
-        };
+    // (docs/design-incremental-persistence.md §11.4b; the other modes are in docs/removed-settings.md).
+    private const StringDecoding RestoreStrings = StringDecoding.Arena;
 
-    /// <summary>
-    /// What the <b>shipping</b> loader may use. <see cref="StringDecoding.Alias"/> is downgraded
-    /// here on purpose: it points values into the batch's native buffer, and this path disposes the
-    /// batch — the values would dangle, silently. Only the profiled loader can use it, because only
-    /// that one retains the batch, and it exists solely to reproduce the §11.4b measurement.
-    /// </summary>
-    private static readonly StringDecoding ShippingStrings =
-        RestoreStrings == StringDecoding.Alias ? StringDecoding.Arena : RestoreStrings;
-
-    private static readonly List<object> RetainedBatches = new();
-
-    private static void Retain(object batch)
-    {
-        lock (RetainedBatches)
-        {
-            RetainedBatches.Add(batch);
-        }
-    }
+    private const StringDecoding ShippingStrings = StringDecoding.Arena;
 
     // Stage-split twin of LoadAsync (docs/design-incremental-persistence.md §11). Reads the
     // file into memory first so the I/O leg is separable from the decode, then times each of
@@ -432,18 +401,7 @@ internal sealed class ArrowZSetTraceCodec : IZSetTraceCodec<StructuralRow, Z64>,
 
             var result = b.Build();
             var t5 = System.Diagnostics.Stopwatch.GetTimestamp();
-            if (RestoreStrings == StringDecoding.Alias)
-            {
-                // Only the alias mode needs this, and only because an IPC read buffer is
-                // native-backed: disposing frees the memory the values point at. It leaks by
-                // design and exists to reproduce the §11.4b measurement, nothing more.
-                Retain(batch);
-            }
-            else
-            {
-                batch.Dispose();
-            }
-
+            batch.Dispose();
 
             SnapshotRestoreProfile.AddCodec(
                 SnapshotRestoreProfile.Ms(t0, t1),
@@ -467,7 +425,7 @@ internal sealed class ArrowZSetTraceCodec : IZSetTraceCodec<StructuralRow, Z64>,
     private void AddBatch(RecordBatch batch, ZSetBuilder<StructuralRow, Z64> b) =>
         AddRange(batch, 0, batch.Length, b, ShippingStrings);
 
-    private void AddRange(RecordBatch batch, int from, int rowCount, ZSetBuilder<StructuralRow, Z64> b, StringDecoding strings, bool intern = false)
+    private void AddRange(RecordBatch batch, int from, int rowCount, ZSetBuilder<StructuralRow, Z64> b, StringDecoding strings)
     {
         var columnCount = _rowSchema.Count;
         var perColumn = new object?[columnCount][];
@@ -475,10 +433,6 @@ internal sealed class ArrowZSetTraceCodec : IZSetTraceCodec<StructuralRow, Z64>,
         {
             perColumn[c] = ArrowColumns.Extract(
                 batch.Column(c), _rowSchema[c].Type, from, rowCount, strings);
-            if (intern)
-            {
-                CellInterner.Intern(perColumn[c]);
-            }
         }
 
         var weightArray = (Int64Array)batch.Column(columnCount);

@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
-# VARCHAR ingest decoding on ivm-bench SF=3 (docs/design-connectors.md, G5): Transcode (the
-# pre-2026-10-31 default) vs Copy (a byte[] per cell; the default since) vs Arena (one copy per
-# column block). DBSPNET_INGEST_STRINGS overrides the default process-wide. Runs IvmMultiBatch per arm,
+# VARCHAR ingest on ivm-bench SF=3 (docs/design-connectors.md, G5): the price of UTF-8 validation.
+# (The decoding arms, transcode and arena against copy, went with DBSPNET_INGEST_STRINGS; see
+# docs/removed-settings.md.) Runs IvmMultiBatch per arm,
 # alternating, one run at a time, and records per batch the drain time and allocation, plus the
 # live heap after batch 1's drain (IVM_MEASURE_AT=drain, so output views don't pollute it).
 #
 #   scripts/measure-ingest-strings.sh                    # 5 rounds, W=12
 #   RUNS=1 ARMS="copy" scripts/measure-ingest-strings.sh
-#   ARMS="copy copy:validate" scripts/measure-ingest-strings.sh   # price UTF-8 validation
 #
-# An arm is a decoding, optionally ":validate" (DBSPNET_INGEST_VALIDATE=1).
+# An arm is "copy", optionally ":validate" (DBSPNET_INGEST_VALIDATE=on).
 #
 # Needs the SF=3 data under ~/src/ivm-bench/mount/raw/3/delta incl. staging-multi/. No Docker.
 set -euo pipefail
@@ -19,7 +18,7 @@ DATA="${IVM_DATA_ROOT:-$HOME/src/ivm-bench/mount/raw/3/delta}"
 SPEC="${IVM_SPEC:-$HOME/src/ivm-bench/mount/ivm_spec_sf3.json}"
 WORK="${WORK:-$HOME/ingest-strings-measure}"
 RUNS="${RUNS:-5}"
-ARMS="${ARMS:-transcode copy arena}"
+ARMS="${ARMS:-copy copy:validate}"
 WORKERS="${WORKERS:-12}"
 DOTNET="${DOTNET:-$HOME/.dotnet/dotnet}"
 
@@ -37,10 +36,9 @@ echo "# $(git -C "$REPO" rev-parse --short HEAD) $(date) W=$WORKERS" | tee "$RES
 for run in $(seq 1 "$RUNS"); do
   for arm in $ARMS; do
     echo "## run $run arm $arm" | tee -a "$RESULTS"
-    validate=0
-    [[ "$arm" == *:validate ]] && validate=1
+    validate=off
+    [[ "$arm" == *:validate ]] && validate=on
     DOTNET_gcServer=1 \
-    DBSPNET_INGEST_STRINGS="${arm%%:*}" \
     DBSPNET_INGEST_VALIDATE="$validate" \
     IVM_MEASURE_AT=drain \
     IVM_MEASURE_LIVE=1 \

@@ -22,21 +22,6 @@ namespace DbspNet.Server;
 /// </summary>
 internal static class InputOrder
 {
-    /// <summary><c>DBSPNET_INPUT_ORDER</c>: true (order by size) when unset or <c>size</c>; false
-    /// for <c>spec</c>.</summary>
-    public static bool BySize(string? setting)
-    {
-        var s = setting?.Trim();
-        if (string.IsNullOrEmpty(s) || s.Equals("size", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        return s.Equals("spec", StringComparison.OrdinalIgnoreCase)
-            ? false
-            : throw new FormatException($"DBSPNET_INPUT_ORDER must be 'size' or 'spec', not '{setting}'");
-    }
-
     /// <summary>
     /// <paramref name="inputs"/> with every input of known size first, smallest first, then the rest;
     /// ties and unknowns keep their order.

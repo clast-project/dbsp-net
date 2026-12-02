@@ -11,7 +11,7 @@ namespace DbspNet.Core.Operators.Stateful.Blocks;
 /// </summary>
 internal static class BlockAccess
 {
-    public static readonly bool Enabled = Environment.GetEnvironmentVariable("DBSPNET_BLOCK_ACCESS") == "1";
+    public static readonly bool Enabled = Configuration.DbspNetSettings.Current.BlockAccess;
 
     public const int Drain = 1;
     public const int Write = 2;
@@ -40,7 +40,7 @@ internal static class BlockAccess
     /// <summary>With <c>DBSPNET_BLOCK_ACCESS_STACKS=&lt;phase bits&gt;</c>: the first read of a block in
     /// one of those phases (per epoch) records its caller, grouped by the innermost DbspNet frames
     /// — who reads what (§1.2 item 4).</summary>
-    public static readonly int StackPhases = int.TryParse(Environment.GetEnvironmentVariable("DBSPNET_BLOCK_ACCESS_STACKS"), out var p) ? p : 0;
+    public static readonly int StackPhases = Configuration.DbspNetSettings.Current.BlockAccessStacks;
 
     private static readonly Dictionary<string, (long Blocks, long Bytes)> Stacks = new();
 
@@ -88,19 +88,13 @@ internal static class BlockAccess
     /// (docs/design-bounded-memory.md §3.5–§3.6). It only pays when blocks can be evicted — a probe
     /// for a neighbour would otherwise fault in the giant group — and costs the first checkpoint
     /// ~5–9% (more, smaller blocks), so it follows the block cache: on with
-    /// <c>DBSPNET_BLOCK_CACHE_MIB</c>; <c>DBSPNET_SPAN_ALIGN=on|off</c> overrides.
+    /// <c>DBSPNET_BLOCK_CACHE_MIB</c> (tests set it directly).
     /// </summary>
-    public static bool AlignSpans { get; set; } = Environment.GetEnvironmentVariable("DBSPNET_SPAN_ALIGN") switch
-    {
-        "on" => true,
-        "off" => false,
-        _ => long.TryParse(Environment.GetEnvironmentVariable("DBSPNET_BLOCK_CACHE_MIB"), out var mib) && mib > 0,
-    };
+    public static bool AlignSpans { get; set; } = Configuration.DbspNetSettings.Current.BlockCacheMib > 0;
 
     /// <summary>Whether a block cache can evict (set by the cache's budget): state with no run file
     /// then writes a backing one at checkpoints (§3.7).</summary>
-    public static bool Evicting { get; set; } =
-        long.TryParse(Environment.GetEnvironmentVariable("DBSPNET_BLOCK_CACHE_MIB"), out var budget) && budget > 0;
+    public static bool Evicting { get; set; } = Configuration.DbspNetSettings.Current.BlockCacheMib > 0;
 
     /// <summary>Spills a blocked trace's large unpersisted runs to files once its runs change (mid-batch
     /// spilling, docs/design-bounded-memory.md §5.9); null: nothing spills. Installed by the persistence

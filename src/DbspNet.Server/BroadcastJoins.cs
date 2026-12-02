@@ -31,37 +31,8 @@ internal sealed record BroadcastJoins(
     /// <summary>The default threshold: dimensions of up to this many rows are broadcast.</summary>
     public const long DefaultMaxRows = 1000;
 
-    /// <summary><c>DBSPNET_BROADCAST_MAX_ROWS</c>: unset is <see cref="DefaultMaxRows"/>; <c>0</c> or
-    /// <c>off</c> is 0 (no broadcast).</summary>
-    public static long ConfiguredMaxRows(string? setting)
-    {
-        var s = setting?.Trim();
-        if (string.IsNullOrEmpty(s))
-        {
-            return DefaultMaxRows;
-        }
-
-        if (s.Equals("off", StringComparison.OrdinalIgnoreCase))
-        {
-            return 0;
-        }
-
-        return long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n >= 0
-            ? n
-            : throw new FormatException($"DBSPNET_BROADCAST_MAX_ROWS must be a non-negative row count or 'off', not '{setting}'");
-    }
-
     /// <summary>The count a hinted view is recorded with: small enough for any threshold.</summary>
     public const long HintedRows = 1;
-
-    /// <summary>
-    /// <c>DBSPNET_BROADCAST_VIEWS</c>: comma-separated relations (normally views, whose size the
-    /// compiler cannot know at deploy) to broadcast as small dimensions. Unset or blank is none.
-    /// </summary>
-    public static IReadOnlyList<string> ConfiguredViews(string? setting) =>
-        string.IsNullOrWhiteSpace(setting)
-            ? []
-            : [.. setting.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct(StringComparer.Ordinal)];
 
     /// <summary>
     /// <paramref name="rowCounts"/> with each of <paramref name="views"/> counted as

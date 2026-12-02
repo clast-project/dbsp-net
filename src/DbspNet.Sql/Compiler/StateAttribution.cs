@@ -19,7 +19,7 @@ namespace DbspNet.Sql.Compiler;
 /// once, and the program's join shapes (n-way inner regions, delta-join-free sites, blockers).
 /// </summary>
 /// <remarks>
-/// Off unless <c>DBSPNET_STATE_ATTRIBUTION=1</c>: then <see cref="PlanToCircuit"/> tags every
+/// Off unless <c>DBSPNET_STATE_ATTRIBUTION=on</c>: then <see cref="PlanToCircuit"/> tags every
 /// operator with the plan node it compiled and keeps each view's optimized plan, and
 /// <see cref="Report(RootCircuit)"/> (called by the batch profiler) walks the state. With it unset
 /// the compile path is a static-readonly check per plan node and nothing is recorded.
@@ -27,7 +27,7 @@ namespace DbspNet.Sql.Compiler;
 internal static class StateAttribution
 {
     internal static readonly bool Enabled =
-        Environment.GetEnvironmentVariable("DBSPNET_STATE_ATTRIBUTION") is "1" or "true" or "TRUE";
+        DbspNet.Core.Configuration.DbspNetSettings.Current.StateAttribution;
 
     /// <summary>Capture view plans without the env var (the rule census compiles a spec without
     /// running it). Thread-static: set around one compile.</summary>

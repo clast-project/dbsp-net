@@ -155,7 +155,7 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
     }
 
     // Diagnostic: DBSPNET_OUTPUT_TRACE=<file> appends each incremental write's phase times.
-    private static readonly string? PhaseTrace = Environment.GetEnvironmentVariable("DBSPNET_OUTPUT_TRACE");
+    private static readonly string? PhaseTrace = DbspNet.Core.Configuration.DbspNetSettings.Current.OutputTrace;
     private static readonly object PhaseGate = new();
 
     public async ValueTask ApplyChangesAsync(
@@ -277,7 +277,7 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
         {
             lock (PhaseGate)
             {
-                File.AppendAllText(trace, $"{ViewName} first={first} rows={inserts.Length} {string.Join(' ', phases)}\n");
+                DbspNet.Core.Configuration.DiagnosticFile.Append(trace, $"{ViewName} first={first} rows={inserts.Length} {string.Join(' ', phases)}\n");
             }
         }
 
@@ -356,7 +356,7 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
         {
             lock (PhaseGate)
             {
-                File.AppendAllText(trace, $"{ViewName} first=True blocks=1 rows={rows} {string.Join(' ', phases)}\n");
+                DbspNet.Core.Configuration.DiagnosticFile.Append(trace, $"{ViewName} first=True blocks=1 rows={rows} {string.Join(' ', phases)}\n");
             }
         }
 
