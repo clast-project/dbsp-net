@@ -214,6 +214,23 @@ public partial class DbspNetSettingsTests
         Assert.Contains(e.Problems, p => p.StartsWith("DBSPNET_PROFILE_FILE is empty", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void Configure_NamesEachOutOfRangeValue_ByItsRegisteredName()
+    {
+        var e = Assert.Throws<DbspNetSettingsException>(() => DbspNetSettings.Configure(new DbspNetSettings
+        {
+            Workers = 0, BroadcastMaxRows = -1, ClockResolutionMicros = 0, MemoryLimitMib = -1,
+            SpillMinMib = -1, BlockCacheMib = -1, StepSpillRows = -1, WindowWriteBackMib = -1,
+            RestoreParallel = 0, ReadHandles = 0, StepSpillForcedChunk = 0, RunSpanBlockBytes = 0,
+            RunSpanBlockEntries = 0, ProfileTop = 0, BlockAccessStacks = -2, SnapshotDir = " ",
+            BlockSpillDir = " ", ProfileFile = " ", OutputTrace = " ", CheckpointInterval = "x",
+        }));
+        var registered = DbspNetSettings.Registry.Select(s => s.Name).ToHashSet(StringComparer.Ordinal);
+        var named = e.Problems.Select(p => Regex.Match(p, "^DBSPNET_[A-Z_]+").Value).ToList();
+        Assert.All(named, n => Assert.Contains(n, registered));
+        Assert.Equal(20, named.Distinct(StringComparer.Ordinal).Count());
+    }
+
     [Theory]
     [InlineData("BATCH", "batch")]
     [InlineData("None", "none")]

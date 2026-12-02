@@ -359,12 +359,12 @@ public sealed record DbspNetSettings
 
         AtLeast("WORKERS", Workers, 1);
         AtLeast("BROADCAST_MAX_ROWS", BroadcastMaxRows, 0);
-        AtLeast("CLOCK_RESOLUTION_MICROS", ClockResolutionMicros, 1);
+        AtLeast("CLOCK_RESOLUTION_USECS", ClockResolutionMicros, 1);
         AtLeast("MEMORY_LIMIT_MIB", MemoryLimitMib, 0); // 0: the GC's available memory
         AtLeast("SPILL_MIN_MIB", SpillMinMib, 0);
         AtLeast("BLOCK_CACHE_MIB", BlockCacheMib, 0);
         AtLeast("STEP_SPILL_ROWS", StepSpillRows, 0);
-        AtLeast("WINDOW_WRITE_BACK_MIB", WindowWriteBackMib, 0);
+        AtLeast("WINDOW_WRITEBACK_MIB", WindowWriteBackMib, 0);
         AtLeast("RESTORE_PARALLEL", RestoreParallel, 1);
         AtLeast("READ_HANDLES", ReadHandles, 1);
         AtLeast("STEP_SPILL_FORCED_CHUNK", StepSpillForcedChunk, 1);
