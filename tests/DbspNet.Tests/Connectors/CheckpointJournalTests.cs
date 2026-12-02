@@ -366,6 +366,7 @@ public class CheckpointJournalTests
     [InlineData("30", true, 30.0)]
     [InlineData("0.25", true, 1.0)]      // clamped up, like Feldera
     [InlineData("100000", true, 3600.0)] // clamped down
+    [InlineData("1e300", true, 3600.0)]  // beyond TimeSpan: clamped, not an overflow
     public void Parse_GivesAJournaledPolicyWithAClampedInterval(string? setting, bool journal, double seconds)
     {
         var p = CheckpointPolicy.Parse(setting);

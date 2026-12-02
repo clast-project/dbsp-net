@@ -224,12 +224,33 @@ public partial class DbspNetSettingsTests
             RestoreParallel = 0, ReadHandles = 0, StepSpillForcedChunk = 0, RunSpanBlockBytes = 0,
             RunSpanBlockEntries = 0, ProfileTop = 0, BlockAccessStacks = -2, SnapshotDir = " ",
             BlockSpillDir = " ", ProfileFile = " ", OutputTrace = " ", CheckpointInterval = "x",
+            Pressure = (PressureSetting)99, RunCompression = (RunCompressionSetting)99,
         }));
         var registered = DbspNetSettings.Registry.Select(s => s.Name).ToHashSet(StringComparer.Ordinal);
         var named = e.Problems.Select(p => Regex.Match(p, "^DBSPNET_[A-Z_]+").Value).ToList();
         Assert.All(named, n => Assert.Contains(n, registered));
-        Assert.Equal(20, named.Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(22, named.Distinct(StringComparer.Ordinal).Count());
     }
+
+    [Theory]
+    [InlineData("DBSPNET_BLOCK_CACHE_MIB")]
+    [InlineData("DBSPNET_MEMORY_LIMIT_MIB")]
+    [InlineData("DBSPNET_SPILL_MIN_MIB")]
+    [InlineData("DBSPNET_WINDOW_WRITEBACK_MIB")]
+    public void AMibValue_WhoseByteCountOverflows_IsRejected(string name)
+    {
+        Assert.Contains(
+            Problems((name, (DbspNetSettings.MaxMib + 1).ToString(System.Globalization.CultureInfo.InvariantCulture))),
+            p => p.StartsWith(name + "=", StringComparison.Ordinal));
+        Assert.Throws<DbspNetSettingsException>(() => DbspNetSettings.Configure(new DbspNetSettings { BlockCacheMib = long.MaxValue }));
+    }
+
+    [Theory]
+    [InlineData("Infinity")]
+    [InlineData("1e400")]
+    [InlineData("NaN")]
+    public void ANonFiniteCheckpointInterval_IsRejected(string value) =>
+        Assert.NotEmpty(Problems(("DBSPNET_CHECKPOINT_INTERVAL_SECS", value)));
 
     [Theory]
     [InlineData("BATCH", "batch")]

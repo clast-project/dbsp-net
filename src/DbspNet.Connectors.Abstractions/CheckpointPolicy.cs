@@ -55,8 +55,8 @@ public sealed record CheckpointPolicy
         null or "" => Default,
         "batch" => EveryBatch,
         "none" => new CheckpointPolicy { Journal = true },
-        var s when double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var secs) && secs > 0 =>
-            new CheckpointPolicy { Journal = true, SnapshotInterval = TimeSpan.FromSeconds(secs) },
+        var s when double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var secs) && secs > 0 && double.IsFinite(secs) =>
+            new CheckpointPolicy { Journal = true, SnapshotInterval = TimeSpan.FromSeconds(Math.Min(secs, MaxInterval.TotalSeconds)) },
         var s => throw new ArgumentException(
             $"checkpoint interval '{s}' is not a positive number of seconds, 'batch' or 'none'", nameof(setting)),
     };

@@ -349,6 +349,23 @@ public sealed record DbspNetSettings
             }
         }
 
+        void MibRange(string name, long? value, long min)
+        {
+            if (value < min || value > MaxMib)
+            {
+                problems.Add(FormattableString.Invariant($"{Prefix}{name}={value}: expected an integer from {min} to {MaxMib} (MiB)"));
+            }
+        }
+
+        void Defined<TEnum>(string name, TEnum value)
+            where TEnum : struct, Enum
+        {
+            if (!Enum.IsDefined(value))
+            {
+                problems.Add($"{Prefix}{name}={value}: not a defined {typeof(TEnum).Name}");
+            }
+        }
+
         void NotEmpty(string name, string? value)
         {
             if (value is { } v && v.Trim().Length == 0)
@@ -360,11 +377,13 @@ public sealed record DbspNetSettings
         AtLeast("WORKERS", Workers, 1);
         AtLeast("BROADCAST_MAX_ROWS", BroadcastMaxRows, 0);
         AtLeast("CLOCK_RESOLUTION_USECS", ClockResolutionMicros, 1);
-        AtLeast("MEMORY_LIMIT_MIB", MemoryLimitMib, 0); // 0: the GC's available memory
-        AtLeast("SPILL_MIN_MIB", SpillMinMib, 0);
-        AtLeast("BLOCK_CACHE_MIB", BlockCacheMib, 0);
+        MibRange("MEMORY_LIMIT_MIB", MemoryLimitMib, 0); // 0: the GC's available memory
+        MibRange("SPILL_MIN_MIB", SpillMinMib, 0);
+        MibRange("BLOCK_CACHE_MIB", BlockCacheMib, 0);
         AtLeast("STEP_SPILL_ROWS", StepSpillRows, 0);
-        AtLeast("WINDOW_WRITEBACK_MIB", WindowWriteBackMib, 0);
+        MibRange("WINDOW_WRITEBACK_MIB", WindowWriteBackMib, 0);
+        Defined("PRESSURE", Pressure);
+        Defined("RUN_COMPRESSION", RunCompression);
         AtLeast("RESTORE_PARALLEL", RestoreParallel, 1);
         AtLeast("READ_HANDLES", ReadHandles, 1);
         AtLeast("STEP_SPILL_FORCED_CHUNK", StepSpillForcedChunk, 1);
@@ -460,7 +479,7 @@ public sealed record DbspNetSettings
 
         // Memory, spilling and residency.
         S("MEMORY_LIMIT_MIB", "unset", "The limit memory-pressure levels are measured against; unset is the GC's available memory.",
-            (s, v) => s with { MemoryLimitMib = Long(v, min: 1) }),
+            (s, v) => s with { MemoryLimitMib = Mib(v, min: 1) }),
         S("PRESSURE", "on", "The memory-pressure monitor: on or off. The test suites also pin a level: low, moderate, high or critical.",
             (s, v) => s with
             {
@@ -470,15 +489,15 @@ public sealed record DbspNetSettings
         S("SPILL", "off", "Spill large unpersisted runs to files mid-batch. Needs DBSPNET_BLOCK_CACHE_MIB.",
             (s, v) => s with { Spill = Bool(v) }),
         S("SPILL_MIN_MIB", "10", "The smallest run that spills, in MiB (Feldera's min_spill_size); 0 spills every run.",
-            (s, v) => s with { SpillMinMib = Long(v, min: 0) }),
+            (s, v) => s with { SpillMinMib = Mib(v, min: 0) }),
         S("BLOCK_CACHE_MIB", "0", "Budget of the evicting block cache in MiB; 0 is no cache (blocks stay resident).",
-            (s, v) => s with { BlockCacheMib = Long(v, min: 0) }),
+            (s, v) => s with { BlockCacheMib = Mib(v, min: 0) }),
         S("BLOCK_SPILL_DIR", "temp dir", "Scratch directory for spilled runs and output-index runs.",
             (s, v) => s with { BlockSpillDir = v }),
         S("STEP_SPILL_ROWS", "off", "Freeze in-step deltas to blocks every this many rows (262144 on TPC-DI); off by default. 0 is the test suites' forced mode.",
             (s, v) => s with { StepSpillRows = IsWord(v, "off") ? null : Long(v, min: 0) }),
         S("WINDOW_WRITEBACK_MIB", "1024", "Budget of window stores' write-back caches in MiB; off is unbounded, 0 drops them every step.",
-            (s, v) => s with { WindowWriteBackMib = IsWord(v, "off") ? null : Long(v, min: 0) }),
+            (s, v) => s with { WindowWriteBackMib = IsWord(v, "off") ? null : Mib(v, min: 0) }),
         S("STREAM_RELEASE", "on", "Release stream values after their last reader. off is a kill switch (costs memory).",
             (s, v) => s with { StreamRelease = Bool(v) }),
         S("TRACE_BLOCKS", "on", "Hold traces as reference-free blocks. off is a kill switch (managed traces; no spilling).",
@@ -634,6 +653,14 @@ public sealed record DbspNetSettings
             ? n
             : throw new FormatException($"expected an integer of at least {min}");
 
+    /// <summary>The largest MiB value whose byte count (<c>mib &lt;&lt; 20</c>) a long holds.</summary>
+    internal const long MaxMib = long.MaxValue >> 20;
+
+    private static long Mib(string value, long min) =>
+        long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n >= min && n <= MaxMib
+            ? n
+            : throw new FormatException(FormattableString.Invariant($"expected an integer from {min} to {MaxMib} (MiB)"));
+
     private static int Int(string value, int min) =>
         int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n >= min
             ? n
@@ -645,7 +672,7 @@ public sealed record DbspNetSettings
     // The keywords lower-cased: CheckpointPolicy.Parse reads this value.
     private static string CheckpointIntervalValue(string value) =>
         IsWord(value, "batch") || IsWord(value, "none") ? value.ToLowerInvariant()
-        : double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var secs) && secs > 0
+        : double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var secs) && secs > 0 && double.IsFinite(secs)
             ? value
             : throw new FormatException("expected a positive number of seconds, batch or none");
 }
