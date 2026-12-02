@@ -6,10 +6,16 @@ on:
     - cron: "17 7 * * *" # 07:17 UTC daily
   workflow_dispatch:
   # Also run on a PR that changes this workflow, so an edit is exercised before it merges
-  # (a workflow_dispatch workflow can't be dispatched until it is on main).
+  # (a workflow_dispatch workflow can't be dispatched until it is on main), or that changes the
+  # TPC-DI gate's own inputs: the gate, its baseline and spec, and its data and spec scripts.
+  # (Engine changes are gated nightly.)
   pull_request:
     branches: [main]
-    paths: [.github/workflows/nightly.yml]
+    paths:
+      - .github/workflows/nightly.yml
+      - src/DbspNet.Benchmarks/TpcdiGate.cs
+      - src/DbspNet.Benchmarks/Baselines/tpcdi-*.json
+      - scripts/tpcdi-gold/**
 
 permissions:
   contents: read
@@ -162,5 +168,84 @@ jobs:
           path: nexmark-bev-measured.json
           if-no-files-found: warn
 
-  # Still to come (docs/design-robustness.md, Phase 0), as a further job here:
-  # - tpcdi-gold: a short TPC-DI SF=1 batch run that checks its gold output.
+  # The TPC-DI gold-output gate (docs/benchmarks-tpcdi-gate.md): ivm-bench's TPC-DI program at
+  # SF=3 (DIGen's smallest scale), batch 1 and the incremental batches 2-3, through DbspNetEngine.
+  # After each batch every output view's digest (rows, whole-row hash, per-column hashes) must
+  # match the pinned baseline exactly. The input is regenerated with ivm-bench's own containers at
+  # the baseline's pinned ivm-bench commit, and cached: only a cache miss pays for the docker stages.
+  tpcdi-gold:
+    name: tpcdi-gold
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      TPCDIGATE_MEASURED_OUT: ${{ github.workspace }}/tpcdi-gold-measured.json
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read the pinned ivm-bench commit
+        id: pin
+        run: echo "commit=$(jq -r .ivmBenchCommit src/DbspNet.Benchmarks/Baselines/tpcdi-gold.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the TPC-DI input
+        id: data
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/tpcdi-sf3
+          key: tpcdi-sf3-${{ steps.pin.outputs.commit }}-${{ hashFiles('scripts/tpcdi-gold/regen-data.sh') }}
+
+      - name: Regenerate the TPC-DI input (cache miss)
+        if: steps.data.outputs.cache-hit != 'true'
+        run: |
+          start=$(date +%s)
+          scripts/tpcdi-gold/regen-data.sh "${{ steps.pin.outputs.commit }}" "$RUNNER_TEMP/tpcdi-sf3"
+          echo "TPC-DI input regenerated in $(( $(date +%s) - start ))s (cache miss)." >> "$GITHUB_STEP_SUMMARY"
+
+      # Saved before the gate runs, so a failing gate still leaves the data cached.
+      - name: Cache the TPC-DI input
+        if: steps.data.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/tpcdi-sf3
+          key: ${{ steps.data.outputs.cache-primary-key }}
+
+      - name: Check the spec matches ivm-bench at the pin
+        run: |
+          scripts/tpcdi-gold/regen-spec.sh "$RUNNER_TEMP/tpcdi-spec.json"
+          diff -u src/DbspNet.Benchmarks/Baselines/tpcdi-spec.json "$RUNNER_TEMP/tpcdi-spec.json"
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-x64-${{ hashFiles('Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-x64-
+
+      - name: Build (Release)
+        run: dotnet build src/DbspNet.Benchmarks -c Release
+
+      # The built app runs directly (not under `dotnet run`), so /usr/bin/time's peak RSS is the gate's.
+      - name: Check the gold output against the baseline
+        env:
+          TPCDI_DATA: ${{ runner.temp }}/tpcdi-sf3
+        run: |
+          status=0
+          /usr/bin/time -v -o time.txt \
+            dotnet src/DbspNet.Benchmarks/bin/Release/net10.0/DbspNet.Benchmarks.dll tpcdigate check || status=$?
+          cat time.txt
+          wall=$(awk -F': ' '/Elapsed \(wall clock\)/ { print $2 }' time.txt)
+          rss=$(awk -F': ' '/Maximum resident set size/ { printf "%.2f", $2 / 1048576 }' time.txt)
+          echo "Gate process: wall ${wall}, peak RSS ${rss} GiB (runner: $(nproc) vCPU, $(awk '/MemTotal/ { printf "%.1f", $2 / 1048576 }' /proc/meminfo) GiB)." >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+
+      - name: Upload measured digests
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tpcdi-gold
+          path: |
+            tpcdi-gold-measured.json
+            time.txt
+          if-no-files-found: warn

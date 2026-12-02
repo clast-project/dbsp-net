@@ -18,5 +18,7 @@
     <ProjectReference Include="..\DbspNet.Sql\DbspNet.Sql.csproj" />
     <ProjectReference Include="..\DbspNet.Arrow\DbspNet.Arrow.csproj" />
     <ProjectReference Include="..\DbspNet.Persistence\DbspNet.Persistence.csproj" />
+    <!-- The TPC-DI gate (TpcdiGate) drives the shipped deploy path, DbspNetEngine. -->
+    <ProjectReference Include="..\DbspNet.Server\DbspNet.Server.csproj" />
   </ItemGroup>
 </Project>

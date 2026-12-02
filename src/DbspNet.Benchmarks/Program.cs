@@ -33,6 +33,14 @@ if (args.Length > 0 && args[0] == "bevgate")
     return DbspNet.Benchmarks.BevGate.Run(args);
 }
 
+// TPC-DI gold-output gate (nightly): `dotnet run -c Release -- tpcdigate check|write [baseline] [dataRoot] [workers]`
+// SF=3 batches 1-3 through DbspNetEngine, each output view's digest against a pinned baseline;
+// see docs/benchmarks-tpcdi-gate.md.
+if (args.Length > 0 && args[0] == "tpcdigate")
+{
+    return DbspNet.Benchmarks.TpcdiGate.Run(args);
+}
+
 // State-representation round 3: deterministic live-bytes / B/ev at W>1.
 // `dotnet run -- r3par [events] [batch] [W,W,..] [q..]`
 if (args.Length > 0 && args[0] == "r3par")
