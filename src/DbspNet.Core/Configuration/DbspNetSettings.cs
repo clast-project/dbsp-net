@@ -269,6 +269,7 @@ public sealed record DbspNetSettings
         ArgumentNullException.ThrowIfNull(settings);
         var problems = new List<string>();
         CheckUnknownNames(Environment.GetEnvironmentVariables(), problems);
+        settings.CheckRanges(problems);
         settings.CheckCombinations(problems);
         if (problems.Count > 0)
         {
@@ -333,6 +334,58 @@ public sealed record DbspNetSettings
             problems.Add(RemovedSettings.TryGetValue(name, out var why)
                 ? $"{name} was removed ({why}); see docs/removed-settings.md"
                 : $"{name} is not a DbspNet setting; see docs/settings.md");
+        }
+    }
+
+    // The bounds the registry's parsers hold an environment value to, for settings built in code
+    // (Configure): a typed property can hold any value its type can.
+    private void CheckRanges(List<string> problems)
+    {
+        void AtLeast(string name, long? value, long min)
+        {
+            if (value < min)
+            {
+                problems.Add(FormattableString.Invariant($"{Prefix}{name}={value}: expected an integer of at least {min}"));
+            }
+        }
+
+        void NotEmpty(string name, string? value)
+        {
+            if (value is { } v && v.Trim().Length == 0)
+            {
+                problems.Add($"{Prefix}{name} is empty: leave it unset (null) instead");
+            }
+        }
+
+        AtLeast("WORKERS", Workers, 1);
+        AtLeast("BROADCAST_MAX_ROWS", BroadcastMaxRows, 0);
+        AtLeast("CLOCK_RESOLUTION_MICROS", ClockResolutionMicros, 1);
+        AtLeast("MEMORY_LIMIT_MIB", MemoryLimitMib, 0); // 0: the GC's available memory
+        AtLeast("SPILL_MIN_MIB", SpillMinMib, 0);
+        AtLeast("BLOCK_CACHE_MIB", BlockCacheMib, 0);
+        AtLeast("STEP_SPILL_ROWS", StepSpillRows, 0);
+        AtLeast("WINDOW_WRITE_BACK_MIB", WindowWriteBackMib, 0);
+        AtLeast("RESTORE_PARALLEL", RestoreParallel, 1);
+        AtLeast("READ_HANDLES", ReadHandles, 1);
+        AtLeast("STEP_SPILL_FORCED_CHUNK", StepSpillForcedChunk, 1);
+        AtLeast("RUN_SPAN_BLOCK_BYTES", RunSpanBlockBytes, 1);
+        AtLeast("RUN_SPAN_BLOCK_ENTRIES", RunSpanBlockEntries, 1);
+        AtLeast("PROFILE_TOP", ProfileTop, 1);
+        AtLeast("BLOCK_ACCESS_STACKS", BlockAccessStacks, -1);
+        NotEmpty("SNAPSHOT_DIR", SnapshotDir);
+        NotEmpty("BLOCK_SPILL_DIR", BlockSpillDir);
+        NotEmpty("PROFILE_FILE", ProfileFile);
+        NotEmpty("OUTPUT_TRACE", OutputTrace);
+        if (CheckpointInterval is { } interval)
+        {
+            try
+            {
+                _ = CheckpointIntervalValue(interval.Trim());
+            }
+            catch (FormatException e)
+            {
+                problems.Add($"{Prefix}CHECKPOINT_INTERVAL_SECS={interval}: {e.Message}");
+            }
         }
     }
 
@@ -589,9 +642,10 @@ public sealed record DbspNetSettings
     private static IReadOnlyList<string> List(string value) =>
         [.. value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct(StringComparer.Ordinal)];
 
+    // The keywords lower-cased: CheckpointPolicy.Parse reads this value.
     private static string CheckpointIntervalValue(string value) =>
-        IsWord(value, "batch") || IsWord(value, "none")
-            || (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var secs) && secs > 0)
+        IsWord(value, "batch") || IsWord(value, "none") ? value.ToLowerInvariant()
+        : double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var secs) && secs > 0
             ? value
             : throw new FormatException("expected a positive number of seconds, batch or none");
 }

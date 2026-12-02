@@ -377,6 +377,7 @@ public class CheckpointJournalTests
     public void Parse_BatchAndNone_AndRejectsGarbage()
     {
         Assert.Same(CheckpointPolicy.EveryBatch, CheckpointPolicy.Parse("batch"));
+        Assert.Same(CheckpointPolicy.EveryBatch, CheckpointPolicy.Parse("BATCH"));
         var none = CheckpointPolicy.Parse("none");
         Assert.True(none.Journal);
         Assert.Null(none.SnapshotInterval);

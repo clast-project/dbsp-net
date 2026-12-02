@@ -12,7 +12,7 @@ internal static class DiagnosticFile
         {
             File.AppendAllText(path, text);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             // A diagnostic only.
         }

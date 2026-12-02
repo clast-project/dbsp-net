@@ -50,7 +50,7 @@ public sealed record CheckpointPolicy
     /// batch and never snapshots on its own; a number of seconds journals with that snapshot
     /// interval (clamped like Feldera's).
     /// </summary>
-    public static CheckpointPolicy Parse(string? setting) => setting?.Trim() switch
+    public static CheckpointPolicy Parse(string? setting) => setting?.Trim().ToLowerInvariant() switch
     {
         null or "" => Default,
         "batch" => EveryBatch,

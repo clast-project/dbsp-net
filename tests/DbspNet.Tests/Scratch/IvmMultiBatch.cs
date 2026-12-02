@@ -193,7 +193,7 @@ public class IvmMultiBatch
 
         // IVM_INPUT_ORDER: the server's default (smallest input first) unless spec.
         var inputSpecs = spec.Inputs.ToList();
-        if (Environment.GetEnvironmentVariable("IVM_INPUT_ORDER")?.Trim() is not "spec")
+        if (!string.Equals(Environment.GetEnvironmentVariable("IVM_INPUT_ORDER")?.Trim(), "spec", StringComparison.OrdinalIgnoreCase))
         {
             var sizes = await DbspNet.Server.InputOrder.ReadRowCountsAsync(spec.Inputs.Select(i => (i.Table, InUri(i.Uri))), CancellationToken.None);
             inputSpecs = DbspNet.Server.InputOrder.Order(spec.Inputs, i => i.Table, sizes);

@@ -196,6 +196,39 @@ public partial class DbspNetSettingsTests
     }
 
     [Fact]
+    public void Configure_HoldsTypedValuesToTheEnvironmentsBounds()
+    {
+        // Checked before the already-resolved check, so this leaves the process's settings alone.
+        var e = Assert.Throws<DbspNetSettingsException>(() => DbspNetSettings.Configure(new DbspNetSettings
+        {
+            ReadHandles = 0,
+            Workers = -1,
+            CheckpointInterval = "soon",
+            Profile = true,
+            ProfileFile = "",
+        }));
+        Assert.Equal(4, e.Problems.Count);
+        Assert.Contains(e.Problems, p => p.StartsWith("DBSPNET_READ_HANDLES=0", StringComparison.Ordinal));
+        Assert.Contains(e.Problems, p => p.StartsWith("DBSPNET_WORKERS=-1", StringComparison.Ordinal));
+        Assert.Contains(e.Problems, p => p.StartsWith("DBSPNET_CHECKPOINT_INTERVAL_SECS=soon", StringComparison.Ordinal));
+        Assert.Contains(e.Problems, p => p.StartsWith("DBSPNET_PROFILE_FILE is empty", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("BATCH", "batch")]
+    [InlineData("None", "none")]
+    [InlineData("30", "30")]
+    public void CheckpointKeywords_AreLowerCased(string value, string expected) =>
+        Assert.Equal(expected, Parse(("DBSPNET_CHECKPOINT_INTERVAL_SECS", value)).CheckpointInterval);
+
+    [Fact]
+    public void ADiagnosticFileWrite_ToAnInvalidPath_IsDropped()
+    {
+        DiagnosticFile.Append("", "x");
+        DiagnosticFile.Append("bad\0path", "x");
+    }
+
+    [Fact]
     public void TheRegistry_NamesAreDistinct_AndNoneIsAlsoRemoved()
     {
         var names = DbspNetSettings.Registry.Select(s => s.Name).ToList();
