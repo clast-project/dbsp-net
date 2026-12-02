@@ -1811,7 +1811,7 @@
         },
         "dim_trade": {
           "rows": 982186,
-          "hash": "e5288caade2bb5d1",
+          "hash": "e5288caade2bb5d0",
           "columns": {
             "effective_timestamp": {
               "type": "timestamp[Microsecond]",
