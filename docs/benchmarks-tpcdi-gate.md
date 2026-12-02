@@ -15,7 +15,8 @@ set) deploys the program through `DbspNetEngine`, the server's own deploy, resum
 with its defaults: Feldera numeric dialect, low NULL collation, incremental Delta output, inputs
 read smallest first, and broadcast joins. It runs at W=4, the runner's vCPU count. The program
 is `Baselines/tpcdi-spec.json`, which ivm-bench's dbt-server would deploy: 70 statements, 18
-views (16 written, 2 `+stored` only) and 20 Delta inputs.
+views (16 written, 2 `+stored` only) and 20 Delta inputs. `TPCDI_SPEC` points at a different
+spec file.
 
 - **Batch 1** is the bulk load (20 ticks).
 - **Batches 2 and 3** are ivm-bench's incremental batches (1% and 2% inserts, a few hundred rows),
@@ -41,7 +42,9 @@ A regenerated dataset that differs is reported as `INPUT CHANGED`, separately fr
 The program reads no clock. On the M4 the digests were identical across repeated runs and at
 W=1, 4 and 14, which also shows the serial and parallel programs agree. A check still runs at
 the baseline's `workers`, because a float aggregate's result can depend on how rows are split
-across workers.
+across workers. The baseline records the worker count the program actually deployed on. If a view
+stops sharding, `DbspNetEngine` falls back to the serial program. The digests would still match,
+so the gate fails on the worker count instead, and `write` refuses to pin a fallback.
 
 `sk_*` columns are md5 strings, which depend on how timestamps are formatted, and the STDDEV and
 `avg_*` columns are doubles. Both are part of the digest as they are. A change that touches
@@ -93,6 +96,8 @@ The job summary lists every difference, and each one is also an annotation:
 
 - **`INPUT CHANGED`**: the data differs from the data the baseline was written from. Suspect the
   regeneration (an ivm-bench pin change, or a change to `regen-data.sh`), not the engine.
+- **`workers`**: the program deployed on fewer workers than the baseline, usually because a
+  view no longer shards. The summary gives the serial-fallback reason the engine reported.
 - **`OUTPUT CHANGED`** for a view and batch: the row count before and after, and the columns
   whose values changed. If no column changed but the row hash did, the same values are paired
   into rows differently.

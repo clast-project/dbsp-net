@@ -58,7 +58,7 @@ internal static class TpcdiGate
     internal sealed record BatchDigest(int Batch, SortedDictionary<string, ViewDigest> Views);
 
     /// <summary>Timing and memory of the run: recorded for diagnosis, never compared.</summary>
-    internal sealed record RunInfo(double[] BatchSeconds, long[] BatchTicks, double PeakRssGiB);
+    internal sealed record RunInfo(double[] BatchSeconds, long[] BatchTicks, double PeakRssGiB, string? SerialFallback = null);
 
     internal sealed record Baseline(
         int ScaleFactor, int Workers, string? IvmBenchCommit, string? Runtime, string? Architecture, string? Commit,
@@ -113,7 +113,8 @@ internal static class TpcdiGate
         var workers = mode == "write" && args.Length > 4
             ? int.Parse(args[4], CultureInfo.InvariantCulture)
             : pinned?.Workers ?? 4;
-        var specPath = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path))!, Path.GetFileName(DefaultSpec));
+        // The committed spec, whatever baseline path was given; TPCDI_SPEC points elsewhere.
+        var specPath = Environment.GetEnvironmentVariable("TPCDI_SPEC") is { Length: > 0 } sp ? sp : DefaultSpec;
         var spec = JsonSerializer.Deserialize<Spec>(File.ReadAllText(specPath), SpecJson)
             ?? throw new InvalidDataException($"empty spec {specPath}");
 
@@ -151,6 +152,8 @@ internal static class TpcdiGate
         var batches = new List<BatchDigest>();
         var seconds = new double[Batches];
         var ticks = new long[Batches];
+        int deployedWorkers;
+        string? serialFallback;
         try
         {
             var engine = new DbspNetEngine(workers);
@@ -158,6 +161,20 @@ internal static class TpcdiGate
             Console.WriteLine(
                 $"deployed in {deploy.CompileTimeS:F1} s: {deploy.InputCount} inputs, {deploy.OutputCount} outputs, " +
                 $"{deploy.Workers} worker(s){(deploy.SerialFallback is null ? "" : $" (SERIAL: {deploy.SerialFallback})")}");
+
+            // DeployAsync falls back to the serial program when a view does not shard. The digests
+            // also match at W=1, so without this check a fallback would leave the gate green while it
+            // no longer exercised the parallel program.
+            deployedWorkers = deploy.Workers;
+            serialFallback = deploy.SerialFallback;
+            if (mode == "write" && (deployedWorkers != workers || serialFallback is not null))
+            {
+                Console.Error.WriteLine(
+                    $"tpcdigate: asked for {workers} workers but the program deployed on {deployedWorkers}" +
+                    $"{(serialFallback is null ? "" : $" ({serialFallback})")}; refusing to pin that baseline");
+                return 2;
+            }
+
             for (var batch = 1; batch <= Batches; batch++)
             {
                 if (batch > 1)
@@ -214,9 +231,9 @@ internal static class TpcdiGate
         }
 
         var measured = new Baseline(
-            3, workers, pinned?.IvmBenchCommit, Environment.Version.ToString(),
+            3, deployedWorkers, pinned?.IvmBenchCommit, Environment.Version.ToString(),
             RuntimeInformation.ProcessArchitecture.ToString(), CurrentCommit(path),
-            new RunInfo(seconds, ticks, Math.Round(PeakRssGiB(), 2)),
+            new RunInfo(seconds, ticks, Math.Round(PeakRssGiB(), 2), serialFallback),
             inputDigests, batches);
         Console.WriteLine(
             $"batch seconds: {string.Join(" / ", seconds.Select(s => s.ToString("F1", CultureInfo.InvariantCulture)))}; " +
@@ -545,7 +562,8 @@ internal static class TpcdiGate
 
         if (pinned.Workers != measured.Workers)
         {
-            Fail("workers", $"baseline {pinned.Workers}, measured {measured.Workers}");
+            Fail("workers", $"baseline {pinned.Workers}, but the program deployed on {measured.Workers}" +
+                (measured.Run?.SerialFallback is { } why ? $" (serial fallback: {why})" : ""));
         }
 
         // Inputs first: a dataset that changed says nothing about the engine.

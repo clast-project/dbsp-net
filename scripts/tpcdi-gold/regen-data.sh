@@ -18,6 +18,8 @@ set -euo pipefail
 commit=${1:?usage: regen-data.sh <ivm-bench-commit> <out-dir>}
 out=${2:?usage: regen-data.sh <ivm-bench-commit> <out-dir>}
 work=${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ivm-bench-datagen
+# Absolute before any cd: a relative <out-dir> is the caller's, not the checkout's.
+case $out in /*) ;; *) out=$PWD/$out ;; esac
 
 rm -rf "$work"
 git init -q "$work"
