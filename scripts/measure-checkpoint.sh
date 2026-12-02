@@ -7,19 +7,18 @@
 #   scripts/measure-checkpoint.sh                 # 5 runs each of W=1 and W=12
 #   RUNS=3 ARMS="12 12:nofsync" scripts/measure-checkpoint.sh
 #
-# An arm is a worker count, optionally ":nofsync" (DBSPNET_SNAPSHOT_FSYNC=0) to price the fsyncs
-# and/or ":gcdefault" (DBSPNET_CHECKPOINT_GC=default: background GC stays on during checkpoint and
+# An arm is a worker count, optionally ":nofsync" (DBSPNET_SNAPSHOT_FSYNC=off) to price the fsyncs
+# and/or ":gcdefault" (DBSPNET_CHECKPOINT_GC=off: background GC stays on during checkpoint and
 # restore, as before 2026-10-31; every other arm runs the shipped no-background-GC default)
 # and/or ":journal" (IVM_CHECKPOINT_POLICY=none: tick journal per batch, no snapshot)
 # and/or ":to=N" (restore at N workers: re-shard the last snapshot, then restore; reshard_ms)
 # and/or ":spine" (IVM_TRACE_FAMILY=spine: spine traces instead of flat)
 # and/or ":runs" (DBSPNET_STATE_LAYOUT=runs: snapshot files in run format, incremental; arms
 # without it pass DBSPNET_STATE_LAYOUT=stream, since runs became the default on 2026-11-27)
-# and/or ":inline" (DBSPNET_CHECKPOINT_CLEANUP=inline: prune + sweep before the checkpoint returns,
-# as before 2026-11-01; otherwise they run in the background after the commit)
 # and/or ":restart" (IVM_RESTART_AFTER=1: restore a fresh program from batch 1's checkpoint and run
-# batches 2-3 on it; RESTART line, later RESULTs resumed=1)
-# and/or ":eager" (DBSPNET_RESTORE=eager: read run chains whole at restore instead of lazily).
+# batches 2-3 on it; RESTART line, later RESULTs resumed=1).
+# The ":inline" (DBSPNET_CHECKPOINT_CLEANUP) and ":eager" (DBSPNET_RESTORE) arms were removed with
+# those settings; docs/removed-settings.md says how to bring them back.
 # Needs the SF=3 data under ~/src/ivm-bench/mount/raw/3/delta, including staging-multi/
 # (see the ivm-bench-local-datagen notes), and ~10 GiB free for the snapshots.
 set -euo pipefail
@@ -47,12 +46,12 @@ echo "# $(git -C "$REPO" rev-parse --short HEAD) $(date)" | tee "$RESULTS"
 for run in $(seq 1 "$RUNS"); do
   for arm in $ARMS; do
     workers="${arm%%:*}"
-    fsync=1
-    [[ "$arm" == *:nofsync* ]] && fsync=0
+    fsync=on
+    [[ "$arm" == *:nofsync* ]] && fsync=off
     # GC during checkpoint/restore: the shipped default (no background GC) unless ":gcdefault"
     # asks for the runtime's default; ":gcbatch" is kept as an explicit spelling of the default.
-    gcmode=batch
-    [[ "$arm" == *:gcdefault* ]] && gcmode=default
+    gcmode=on
+    [[ "$arm" == *:gcdefault* ]] && gcmode=off
     # ":journal" = the A2 policy with no time trigger: every batch commits a tick-journal entry
     # only, and the restore replays the journal from tick 0. Without it, a snapshot every batch.
     policy=""
@@ -64,12 +63,8 @@ for run in $(seq 1 "$RUNS"); do
     [[ "$arm" == *:spine* ]] && family=spine
     layout=stream
     [[ "$arm" == *:runs* ]] && layout=runs
-    cleanup=""
-    [[ "$arm" == *:inline* ]] && cleanup=inline
     restart=""
     [[ "$arm" == *:restart* ]] && restart=1
-    restore=""
-    [[ "$arm" == *:eager* ]] && restore=eager
     echo "## run $run arm $arm" | tee -a "$RESULTS"
     DOTNET_gcServer=1 \
     DBSPNET_SNAPSHOT_FSYNC="$fsync" \
@@ -78,9 +73,7 @@ for run in $(seq 1 "$RUNS"); do
     IVM_RESTORE_WORKERS="$restore_workers" \
     IVM_TRACE_FAMILY="$family" \
     DBSPNET_STATE_LAYOUT="$layout" \
-    DBSPNET_CHECKPOINT_CLEANUP="$cleanup" \
     IVM_RESTART_AFTER="$restart" \
-    DBSPNET_RESTORE="$restore" \
     IVM_DATA_ROOT="$DATA" \
     IVM_SPEC="$SPEC" \
     IVM_STAGING_ROOT="$DATA/staging-multi" \

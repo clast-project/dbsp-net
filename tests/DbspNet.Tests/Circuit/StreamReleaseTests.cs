@@ -202,9 +202,9 @@ public class StreamReleaseTests
     [Fact]
     public void The_first_tick_releases_too()
     {
-        if (!StreamRelease.Enabled || !StreamRelease.FirstTickEnabled)
+        if (!StreamRelease.Enabled)
         {
-            return; // DBSPNET_STREAM_RELEASE=0 or DBSPNET_STREAM_RELEASE_FIRST_TICK=0
+            return; // DBSPNET_STREAM_RELEASE=0
         }
 
         // §5.6 (R0): a batch that is one tick held every value to its end.

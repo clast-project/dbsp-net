@@ -9,14 +9,11 @@ namespace DbspNet.Sql.Compiler;
 /// chain fuses with its consumer's (docs/design-state-representation.md §9.9 lever 3).
 /// </summary>
 /// <remarks>
-/// Default on. <c>DBSPNET_INLINE_SINGLE_USE=off</c> or the thread-static
+/// Default on. The thread-static
 /// <see cref="Enabled"/> keeps every CTE/view as its own stream. Read at compile time.
 /// </remarks>
 internal static class InlineSingleUseMode
 {
-    private static readonly bool EnvironmentOff = string.Equals(
-        Environment.GetEnvironmentVariable("DBSPNET_INLINE_SINGLE_USE")?.Trim(), "off", StringComparison.OrdinalIgnoreCase);
-
     // Null = the default. A [ThreadStatic] field's zero value is what every thread sees,
     // so a default of "on" has to live behind a nullable.
     [ThreadStatic]
@@ -24,7 +21,7 @@ internal static class InlineSingleUseMode
 
     internal static bool Enabled
     {
-        get => _enabled ?? !EnvironmentOff;
+        get => _enabled ?? true;
         set => _enabled = value;
     }
 }

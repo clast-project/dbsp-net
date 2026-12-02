@@ -226,12 +226,12 @@ public static class Snapshot
     /// <summary>
     /// Whether <see cref="WriteAsync(RootCircuit, ITableFileSystem, int, CancellationToken)"/> makes a
     /// snapshot durable (fsync) before committing it, on a store that implements
-    /// <see cref="IDurableTableFileSystem"/>. Default true; <c>DBSPNET_SNAPSHOT_FSYNC=0</c> turns it
-    /// off for measurement. Off, the commit is still atomic against a process crash but not against
+    /// <see cref="IDurableTableFileSystem"/>. Default true; <c>DBSPNET_SNAPSHOT_FSYNC=off</c> turns it
+    /// off. Off, the commit is still atomic against a process crash but not against
     /// power loss.
     /// </summary>
     public static bool Durable { get; set; } =
-        Environment.GetEnvironmentVariable("DBSPNET_SNAPSHOT_FSYNC") != "0";
+        Core.Configuration.DbspNetSettings.Current.SnapshotFsync;
 
     /// <summary>
     /// True iff <paramref name="fs"/> holds a commit pointer (<c>current.txt</c>), whether or not the
@@ -409,13 +409,11 @@ public static class Snapshot
     /// state it rebuilds, so past a point what is being scheduled is garbage collection, and
     /// performance cores and efficiency cores are not interchangeable. Peak memory also rises with
     /// the degree, since that many operator files decode at once.</para>
-    /// <para><c>DBSPNET_RESTORE_PARALLEL</c> overrides the default for measurement. Setting this
+    /// <para><c>DBSPNET_RESTORE_PARALLEL</c> overrides the default. Setting this
     /// property to 1 restores the sequential walk.</para>
     /// </remarks>
     public static int DefaultRestoreParallelism { get; set; } =
-        int.TryParse(Environment.GetEnvironmentVariable("DBSPNET_RESTORE_PARALLEL"), out var p) && p > 0
-            ? p
-            : Math.Clamp(Environment.ProcessorCount / 2, 1, 8);
+        Core.Configuration.DbspNetSettings.Current.RestoreParallel ?? Math.Clamp(Environment.ProcessorCount / 2, 1, 8);
 
     private static IReadOnlyList<(int Index, string Operator, double Ms)> _lastLoadProfile =
         System.Array.Empty<(int, string, double)>();

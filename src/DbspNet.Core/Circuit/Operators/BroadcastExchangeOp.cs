@@ -60,9 +60,7 @@ internal sealed class BroadcastExchangeOp<TRow, TWeight> : IOperator
         // This worker's whole shard becomes one bucket, published to every cell of
         // our grid row so any reader's column sees it. The Z-set's keys are already
         // distinct, so a plain list suffices.
-        IReadOnlyList<KeyValuePair<TRow, TWeight>>? shard = ZSetMapMode.Chunked
-            ? new ChunkedList<KeyValuePair<TRow, TWeight>>()
-            : new List<KeyValuePair<TRow, TWeight>>();
+        IReadOnlyList<KeyValuePair<TRow, TWeight>>? shard = new ChunkedList<KeyValuePair<TRow, TWeight>>();
         foreach (var kv in _input.Current)
         {
             ExchangeBuckets.Add(ref shard, kv);

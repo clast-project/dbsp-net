@@ -7,13 +7,13 @@ namespace DbspNet.Core.Operators.Stateful.Blocks;
 
 /// <summary>
 /// Where in-step delta spilling spends its time and allocation (docs/design-bounded-memory.md §5.16):
-/// with <c>DBSPNET_STEP_SPILL_PROFILE=1</c> each phase is a scope charged its wall time and the bytes
+/// with <c>DBSPNET_STEP_SPILL_PROFILE=on</c> each phase is a scope charged its wall time and the bytes
 /// its thread allocated, EXCLUSIVE of nested scopes (a spill inside a chunk freeze is charged to the
 /// spill). Off by default and free when off (a static readonly flag the JIT folds).
 /// </summary>
 internal static class StepSpillProfile
 {
-    public static readonly bool Enabled = Environment.GetEnvironmentVariable("DBSPNET_STEP_SPILL_PROFILE") == "1";
+    public static readonly bool Enabled = Configuration.DbspNetSettings.Current.StepSpillProfile;
 
     public const int ChunkAdd = 0;      // adds into a spilling builder's managed chunk
     public const int ChunkFreeze = 1;   // a chunk frozen into a run (sort, encode, geometric merges)
@@ -40,15 +40,21 @@ internal static class StepSpillProfile
     public static int CurrentOp;
 
     private const int MaxOps = 8192;
-    private static readonly long[] OpBytes = new long[MaxOps * Names.Length];
-    private static readonly long[] OpCalls = new long[MaxOps * Names.Length];
-    private static readonly long[] OpRowsDecoded = new long[MaxOps];
+    // Allocated only when profiling: 1.2 MiB on the large-object heap otherwise held by every process.
+    private static readonly long[] OpBytes = Enabled ? new long[MaxOps * Names.Length] : [];
+    private static readonly long[] OpCalls = Enabled ? new long[MaxOps * Names.Length] : [];
+    private static readonly long[] OpRowsDecoded = Enabled ? new long[MaxOps] : [];
 
     /// <summary>A row decoded for a reader, charged to the running operator too.</summary>
     public static void RowDecoded(long n = 1)
     {
+        if (!Enabled)
+        {
+            return;
+        }
+
         Interlocked.Add(ref RowsDecoded, n);
-        if ((uint)CurrentOp < MaxOps)
+        if ((uint)CurrentOp < (uint)OpRowsDecoded.Length)
         {
             Interlocked.Add(ref OpRowsDecoded[CurrentOp], n);
         }
@@ -76,7 +82,7 @@ internal static class StepSpillProfile
         Interlocked.Add(ref Ticks[slot], ticks - _childTicks);
         Interlocked.Add(ref Bytes[slot], bytes - _childBytes);
         Interlocked.Increment(ref Calls[slot]);
-        if ((uint)CurrentOp < MaxOps)
+        if ((uint)CurrentOp < (uint)OpRowsDecoded.Length)
         {
             Interlocked.Add(ref OpBytes[CurrentOp * Names.Length + slot], bytes - _childBytes);
             Interlocked.Increment(ref OpCalls[CurrentOp * Names.Length + slot]);
@@ -107,7 +113,7 @@ internal static class StepSpillProfile
     public static IEnumerable<string> TakeOpReport(long minBytes)
     {
         var lines = new List<string>();
-        for (var op = 0; op < MaxOps; op++)
+        for (var op = 0; op < OpRowsDecoded.Length; op++)
         {
             long total = 0;
             for (var i = 0; i < Names.Length; i++)

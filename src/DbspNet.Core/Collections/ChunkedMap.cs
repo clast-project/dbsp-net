@@ -7,17 +7,6 @@ using System.Runtime.InteropServices;
 namespace DbspNet.Core.Collections;
 
 /// <summary>
-/// Whether Z-sets are backed by <see cref="ChunkedMap{TKey,TValue}"/> instead of
-/// <see cref="Dictionary{TKey,TValue}"/> (docs/design-chunked-deltas.md). Default on since
-/// 2026-10-30 (§10 there); <c>DBSPNET_ZSET_MAP=dictionary</c> opts the process out.
-/// </summary>
-internal static class ZSetMapMode
-{
-    internal static readonly bool Chunked = !string.Equals(
-        Environment.GetEnvironmentVariable("DBSPNET_ZSET_MAP")?.Trim(), "dictionary", StringComparison.OrdinalIgnoreCase);
-}
-
-/// <summary>
 /// <see cref="Dictionary{TKey,TValue}"/>'s algorithm — entries chained from a bucket index, a
 /// LIFO free list — with both arrays split into chunks that never reach the 85,000-byte
 /// large-object threshold (docs/design-chunked-deltas.md). Every array is born young, so a
@@ -566,9 +555,8 @@ internal readonly struct MapView<TKey, TValue>
         }
     }
 
-    /// <summary>A fresh, empty store of the configured kind.</summary>
-    public static object NewStore(int capacity = 0) =>
-        ZSetMapMode.Chunked ? new ChunkedMap<TKey, TValue>(capacity) : new Dictionary<TKey, TValue>(capacity);
+    /// <summary>A fresh, empty store.</summary>
+    public static object NewStore(int capacity = 0) => new ChunkedMap<TKey, TValue>(capacity);
 
     public bool TryGetValue(TKey key, out TValue value) =>
         Dict is { } d ? d.TryGetValue(key, out value!) : Chunked.TryGetValue(key, out value);

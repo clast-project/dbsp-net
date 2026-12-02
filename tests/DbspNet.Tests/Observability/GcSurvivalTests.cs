@@ -80,9 +80,16 @@ public class GcSurvivalTests
     {
         GcSurvival.Track(new byte[10], 34, GcSurvival.Category("test.sentinel")); // arms the sentinel
         var seen = GcSurvival.GcsSeen;
-        GC.Collect(0, GCCollectionMode.Forced, blocking: true);
-        GC.WaitForPendingFinalizers();
-        Assert.True(GcSurvival.GcsSeen > seen);
+
+        // Other tests' GCs run concurrently: one can find the sentinel dead while it is being
+        // finalized, before it re-arms, so the GC here may see none. The next GC sees the new one.
+        for (var i = 0; i < 10 && GcSurvival.GcsSeen <= seen; i++)
+        {
+            GC.Collect(0, GCCollectionMode.Forced, blocking: true);
+            GC.WaitForPendingFinalizers();
+        }
+
+        Assert.True(GcSurvival.GcsSeen > seen, "the sentinel polled after none of 10 forced GCs");
         Assert.NotEmpty(GcSurvival.History());
     }
 

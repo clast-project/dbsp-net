@@ -15,7 +15,7 @@ internal static class LocalReadHandles
     /// under a lower descriptor limit still works: on "too many open files" the idle handles close
     /// and the open is retried.</summary>
     public static int Capacity { get; } =
-        int.TryParse(Environment.GetEnvironmentVariable("DBSPNET_READ_HANDLES"), out var n) && n > 0 ? n : 512;
+        Core.Configuration.DbspNetSettings.Current.ReadHandles;
 
     internal sealed class Entry(string path, LocalRandomAccessFile file)
     {

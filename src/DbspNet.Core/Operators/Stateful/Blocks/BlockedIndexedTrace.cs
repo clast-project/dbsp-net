@@ -1803,11 +1803,11 @@ internal sealed class BlockedIndexedTrace
     /// fall back to decoding a hash whose runs are not in that order, so either way is correct. Ordering
     /// costs a workload that never spills: ivm-bench's batch 1 at W=12 took ~1.5 s more of 17 (§5.42),
     /// most of it in the operators that read the frozen groups. On only in bounded-memory mode
-    /// (<c>DBSPNET_SPILL</c> or <c>DBSPNET_STEP_SPILL_ROWS</c>) unless <c>DBSPNET_CANONICAL_FREEZE</c>
-    /// says <c>on</c>/<c>off</c>; tests scope it with <see cref="UseCanonicalFreeze"/>.
+    /// (<c>DBSPNET_SPILL</c> or <c>DBSPNET_STEP_SPILL_ROWS</c>); tests scope it with
+    /// <see cref="UseCanonicalFreeze"/>.
     /// </summary>
     internal static bool CanonicalFreeze =>
-        CanonicalFreezeOverride.Value ?? CanonicalFreezeSetting ?? (SpillSettings.Spill || SpillSettings.StepSpillRows is not null);
+        CanonicalFreezeOverride.Value ?? (SpillSettings.Spill || SpillSettings.StepSpillRows is not null);
 
     private static readonly AsyncLocal<bool?> CanonicalFreezeOverride = new();
 
@@ -1824,14 +1824,6 @@ internal sealed class BlockedIndexedTrace
         public void Dispose() => undo();
     }
 
-    private static readonly bool? CanonicalFreezeSetting =
-        Environment.GetEnvironmentVariable("DBSPNET_CANONICAL_FREEZE")?.Trim().ToLowerInvariant() switch
-        {
-            "on" => true,
-            "off" => false,
-            _ => null,
-        };
-
     /// <summary>Giant hashes merged streaming, and those that fell back to the in-memory path because
     /// a run was not in value-hash order or held several keys there (diagnostics).</summary>
     internal static long GiantMerges, GiantFallbacks;
@@ -1839,8 +1831,7 @@ internal sealed class BlockedIndexedTrace
     /// <summary>Whether a merge copies its entries between blocks rather than decoding and encoding them
     /// (docs/design-bounded-memory.md §5.36): a hash one run holds is copied as it is; entries of a hash
     /// several runs hold are decoded only to sum equal rows, and the survivors copied. Off for A/B.</summary>
-    internal static bool CopyMerges { get; set; } =
-        !string.Equals(Environment.GetEnvironmentVariable("DBSPNET_COPY_MERGES"), "off", StringComparison.OrdinalIgnoreCase);
+    internal static bool CopyMerges { get; set; } = true;
 
     /// <summary>Hashes a copying merge copied as they were, and hashes it decoded to sum (diagnostics).</summary>
     internal static long CopiedHashes, SummedHashes;
@@ -2085,10 +2076,9 @@ internal sealed class BlockedIndexedTrace
 
     /// <summary>Whether a copying merge sums a hash several runs hold by stored value hash when every run
     /// holds it as one key (docs/design-bounded-memory.md §5.40), decoding only entries whose value hashes
-    /// tie, as a giant group's merge does; otherwise it decodes every entry of that hash. Off for A/B
-    /// (<c>DBSPNET_VALUE_HASH_MERGES=off</c>).</summary>
-    internal static bool ValueHashMerges { get; set; } =
-        !string.Equals(Environment.GetEnvironmentVariable("DBSPNET_VALUE_HASH_MERGES"), "off", StringComparison.OrdinalIgnoreCase);
+    /// tie, as a giant group's merge does; otherwise it decodes every entry of that hash. Off for
+    /// tests' A/B.</summary>
+    internal static bool ValueHashMerges { get; set; } = true;
 
     /// <summary>Hashes several runs held that a copying merge summed by value hash (diagnostics).</summary>
     internal static long ValueHashMerged;

@@ -28,25 +28,22 @@ internal enum BlockCodec
 /// (4.97x against LZ4 3.25x and Snappy 3.01x, §5.26). Blocks a codec does not shrink are stored raw.
 /// </summary>
 /// <remarks>
-/// <c>DBSPNET_RUN_COMPRESSION</c> = <c>zstd</c> (default), <c>lz4</c> or <c>none</c>; <c>DBSPNET_RUN_ZSTD_LEVEL</c>
-/// (default 1). The codec is chosen on the writing thread, so a test may override it for its own writes.
+/// <c>DBSPNET_RUN_COMPRESSION</c> = <c>zstd</c> (default, level 1), <c>lz4</c> or <c>none</c>. The codec is chosen on the writing thread, so a test may override it for its own writes.
 /// The API is span to span with reusable per-thread contexts, the shape of .NET 11's
 /// <c>ZstandardEncoder</c>/<c>ZstandardDecoder</c>, which can replace ZstdSharp here unchanged on disk.
 /// </remarks>
 internal static class BlockCompression
 {
     /// <summary>The process default, from the environment.</summary>
-    internal static readonly BlockCodec DefaultCodec =
-        Environment.GetEnvironmentVariable("DBSPNET_RUN_COMPRESSION")?.Trim().ToLowerInvariant() switch
-        {
-            "none" or "off" or "0" => BlockCodec.None,
-            "lz4" => BlockCodec.Lz4,
-            _ => BlockCodec.Zstd,
-        };
+    internal static readonly BlockCodec DefaultCodec = Core.Configuration.DbspNetSettings.Current.RunCompression switch
+    {
+        Core.Configuration.RunCompressionSetting.None => BlockCodec.None,
+        Core.Configuration.RunCompressionSetting.Lz4 => BlockCodec.Lz4,
+        _ => BlockCodec.Zstd,
+    };
 
-    /// <summary>The zstd level writes use.</summary>
-    internal static int ZstdLevel { get; set; } =
-        int.TryParse(Environment.GetEnvironmentVariable("DBSPNET_RUN_ZSTD_LEVEL"), out var level) ? level : 1;
+    /// <summary>The zstd level writes use (1 measured best, docs/design-bounded-memory.md §5.26; tests set it).</summary>
+    internal static int ZstdLevel { get; set; } = 1;
 
     /// <summary>Blocks shorter than this are stored raw: a frame's overhead outweighs any saving.</summary>
     internal const int MinBytes = 256;

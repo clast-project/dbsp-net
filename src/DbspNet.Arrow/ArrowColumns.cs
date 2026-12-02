@@ -45,10 +45,9 @@ public enum StringDecoding
 
 internal static class ArrowColumns
 {
-    // EXPERIMENT (docs/design-connectors.md, G5 item 4): DBSPNET_INGEST_VALIDATE=1 checks that
-    // every VARCHAR cell decoded by Copy / Arena / Alias is valid UTF-8, to price the check.
-    internal static readonly bool ValidateUtf8 =
-        Environment.GetEnvironmentVariable("DBSPNET_INGEST_VALIDATE") == "1";
+    // DBSPNET_INGEST_VALIDATE=on checks that every VARCHAR cell decoded by Copy / Arena / Alias is
+    // valid UTF-8 (docs/design-connectors.md, "The contract"; off by default: garbage in, garbage out).
+    internal static readonly bool ValidateUtf8 = DbspNet.Core.Configuration.DbspNetSettings.Current.IngestValidate;
 
     /// <summary>
     /// Throws <see cref="InvalidDataException"/> unless rows <c>[from, from + n)</c> of

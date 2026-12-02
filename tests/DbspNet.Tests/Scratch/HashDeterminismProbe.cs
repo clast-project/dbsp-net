@@ -1,5 +1,5 @@
 // Which of our hash paths are process-stable? Prints, so two runs can be diffed.
-// Gated on DBSPNET_HASH_PROBE=1.
+// Gated on IVM_HASH_PROBE=1.
 using System.IO.Hashing;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
@@ -18,7 +18,7 @@ public class HashDeterminismProbe
     [Fact]
     public void PrintHashes()
     {
-        if (Environment.GetEnvironmentVariable("DBSPNET_HASH_PROBE") is not "1")
+        if (Environment.GetEnvironmentVariable("IVM_HASH_PROBE") is not "1")
         {
             return;
         }

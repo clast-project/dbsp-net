@@ -43,13 +43,13 @@ public class IvmBatchProfile
 
         var outRoot = Environment.GetEnvironmentVariable("IVM_OUT_ROOT")
                       ?? Path.Combine(Path.GetTempPath(), "ivm-local-out");
-        var profileFile = Environment.GetEnvironmentVariable("IVM_PROFILE_FILE")
-                          ?? Path.Combine(Path.GetTempPath(), "ivm-local-profile.txt");
+        // The batch profiler is a setting, read once per process (docs/settings.md).
+        if (DbspNet.Core.Configuration.DbspNetSettings.Current is not { Profile: true, ProfileFile: { } profileFile })
+        {
+            _out.WriteLine("Run with DBSPNET_PROFILE=on and DBSPNET_PROFILE_FILE=<file> — skipping.");
+            return;
+        }
 
-        // Turn the batch profiler on before ProgramRunner is first touched (its
-        // enable flag is read once at type init).
-        Environment.SetEnvironmentVariable("DBSPNET_PROFILE", "1");
-        Environment.SetEnvironmentVariable("DBSPNET_PROFILE_FILE", profileFile);
         if (File.Exists(profileFile))
         {
             File.Delete(profileFile);
@@ -111,7 +111,7 @@ public class IvmBatchProfile
             ? await ProgramRunner.CreateAsync(
                 program, inputs, outputs,
                 new SnapshotCheckpointStore(new DbspNet.Persistence.IO.Local.LocalTableFileSystem(snapshotDir!)),
-                CheckpointPolicy.Parse(Environment.GetEnvironmentVariable("DBSPNET_CHECKPOINT_INTERVAL_SECS")))
+                CheckpointPolicy.Parse(DbspNet.Core.Configuration.DbspNetSettings.Current.CheckpointInterval))
             : await ProgramRunner.CreateAsync(program, inputs, outputs);
         var ticks = await runner.RunBatchAsync();
 

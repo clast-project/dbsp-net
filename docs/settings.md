@@ -1,0 +1,132 @@
+# Settings
+
+DbspNet reads its configuration from `DBSPNET_*` environment variables. Every one of them is
+listed here, and nothing else is read. The engine parses them once per process into
+`DbspNetSettings` (`src/DbspNet.Core/Configuration/DbspNetSettings.cs`) and validates them all
+at startup:
+
+- **An unknown `DBSPNET_*` name fails**, so a typo can't be ignored silently. A name that used to
+  exist and was removed fails with a pointer to [removed-settings.md](removed-settings.md).
+- **A value out of range fails**, naming the values it accepts.
+- **A combination that can't work fails.** For example, `DBSPNET_SPILL=on` without a block cache,
+  or a profile option without `DBSPNET_PROFILE`.
+
+Every problem is reported at once, in a `DbspNetSettingsException`. The server validates before
+it starts listening. An embedding host can call `DbspNetSettings.Validate()` at startup, or pass
+its own settings to `DbspNetSettings.Configure(...)` before it first uses the engine.
+
+An empty value counts as unset. On/off settings accept `on`/`off`, `true`/`false` and `1`/`0`,
+in any case. Choices are case-insensitive.
+
+There are three classes of setting (the settings audit in
+[design-robustness.md](design-robustness.md), Phase 0):
+
+- **Supported** settings are part of the contract.
+- **Test** settings exist for the nightly forced suites. They are validated but not part of the
+  contract.
+- **Diagnostic** settings are instruments. They cost nothing when off, and their output may
+  change.
+
+A setting that was an experiment has either been settled and removed (see
+[removed-settings.md](removed-settings.md)) or is an override that only tests can reach. Tests
+change behaviour through per-thread or per-async-context hooks, never through the environment.
+
+## Supported
+
+### Server and deployment
+
+| setting | default | what it does |
+|---|---|---|
+| `DBSPNET_WORKERS` | 1 | Worker count W; a program whose views don't all shard runs serially (logged). A W recorded in a checkpoint wins. |
+| `DBSPNET_SNAPSHOT_DIR` | unset | Checkpoint directory; unset is not persistent. A deploy's own SnapshotDir wins. |
+| `DBSPNET_CHECKPOINT_INTERVAL_SECS` | 60 | Seconds between snapshots (each batch still journals), or batch (a snapshot per batch) or none. |
+| `DBSPNET_OUTPUT_MODE` | incremental | incremental commits each batch's net change; truncate rewrites every output view each batch. |
+| `DBSPNET_BROADCAST_MAX_ROWS` | 1000 | Broadcast dimensions of at most this many rows in parallel joins; 0 or off disables. |
+| `DBSPNET_BROADCAST_VIEWS` | unset | Comma-separated views to broadcast as small dimensions too. |
+| `DBSPNET_INPUT_ORDER` | size | size reads inputs smallest first; spec keeps the spec's order. |
+| `DBSPNET_CLOCK_RESOLUTION_USECS` | 1000000 | Granularity of the clock NOW() reads, in microseconds. |
+| `DBSPNET_INGEST_VALIDATE` | off | Reject VARCHAR input that is not valid UTF-8 (off: garbage in, garbage out). |
+
+`DbspNetEngine`'s constructor arguments (`workers`, `checkpointPolicy`, `broadcastMaxRows`,
+`inputsBySize`, `broadcastViews`, `clock`) and a deploy's `ProgramSpec.SnapshotDir` take
+precedence over these settings.
+
+### Memory, spilling and residency
+
+| setting | default | what it does |
+|---|---|---|
+| `DBSPNET_MEMORY_LIMIT_MIB` | unset | The limit memory-pressure levels are measured against; unset is the GC's available memory. |
+| `DBSPNET_PRESSURE` | on | The memory-pressure monitor: on or off. The test suites also pin a level: low, moderate, high or critical. |
+| `DBSPNET_SPILL` | off | Spill large unpersisted runs to files mid-batch. Needs DBSPNET_BLOCK_CACHE_MIB. |
+| `DBSPNET_SPILL_MIN_MIB` | 10 | The smallest run that spills, in MiB (Feldera's min_spill_size); 0 spills every run. |
+| `DBSPNET_BLOCK_CACHE_MIB` | 0 | Budget of the evicting block cache in MiB; 0 is no cache (blocks stay resident). |
+| `DBSPNET_BLOCK_SPILL_DIR` | temp dir | Scratch directory for spilled runs and output-index runs. |
+| `DBSPNET_STEP_SPILL_ROWS` | off | Freeze in-step deltas to blocks every this many rows (262144 on TPC-DI); off by default. 0 is the test suites' forced mode. |
+| `DBSPNET_WINDOW_WRITEBACK_MIB` | 1024 | Budget of window stores' write-back caches in MiB; off is unbounded, 0 drops them every step. |
+| `DBSPNET_STREAM_RELEASE` | on | Release stream values after their last reader. off is a kill switch (costs memory). |
+| `DBSPNET_TRACE_BLOCKS` | on | Hold traces as reference-free blocks. off is a kill switch (managed traces; no spilling). |
+
+Bounded-memory mode (docs/design-bounded-memory.md) is `DBSPNET_SPILL=on`,
+`DBSPNET_BLOCK_CACHE_MIB` and, for a batch too large to hold, `DBSPNET_STEP_SPILL_ROWS`. The
+`MEMORY_LIMIT_MIB` advice in that doc was sized for a 64 GiB machine.
+
+### Persistence
+
+| setting | default | what it does |
+|---|---|---|
+| `DBSPNET_STATE_LAYOUT` | runs | On-disk trace layout: runs (incremental checkpoints, lazy restore) or stream. Restore reads either. |
+| `DBSPNET_SNAPSHOT_FSYNC` | on | fsync a checkpoint before it commits; off survives a process crash but not power loss. |
+| `DBSPNET_CHECKPOINT_GC` | on | Use the batch GC latency mode during checkpoint and restore. It is process-wide, so an embedding host may turn it off. |
+| `DBSPNET_RESTORE_PARALLEL` | clamp(cores/2, 1, 8) | Operators restored at once: restore speed against peak memory. |
+| `DBSPNET_READ_HANDLES` | 512 | Read file handles kept open (LRU). |
+| `DBSPNET_RUN_COMPRESSION` | zstd | Run-file block codec: zstd, lz4 (faster, larger) or none. Readers decode all three. |
+| `DBSPNET_OUTPUT_NATIVE` | auto | Arrow native output buffers: auto (native under a GC heap hard limit), on or off. |
+
+## Test
+
+These are set by `.github/workflows/nightly.yml` and in the forced-suite recipe
+(docs/design-bounded-memory.md). `DBSPNET_PRESSURE`'s pinned levels and `DBSPNET_STEP_SPILL_ROWS=0`
+are test values of supported settings.
+
+| setting | default | what it does |
+|---|---|---|
+| `DBSPNET_STEP_SPILL_FORCED_CHUNK` | 4096 | Chunk size of the forced step-spill mode (DBSPNET_STEP_SPILL_ROWS=0); the nightly suites use 2. |
+| `DBSPNET_RUN_SPAN_BLOCK_BYTES` | 80000 | Largest file block of a giant group's span; the nightly suites use 8192. |
+| `DBSPNET_RUN_SPAN_BLOCK_ENTRIES` | 262144 | Most entries of one hash per compacted block; the nightly suites use 16. |
+| `DBSPNET_STEP_SPILL_STATS` | unset | File the test assembly writes step-spill counts to at exit (the nightly's proof that the forced suite spilled). |
+
+## Diagnostic
+
+Each instrument is off by default. When off, its checks are `static readonly` flags the JIT
+removes, so it costs nothing on the hot path. Output goes to stderr, to the file the setting
+names, or to a harness under `tests/DbspNet.Tests/Scratch` that reads the counters. A diagnostic
+that writes a file never fails the batch it measures.
+
+| setting | default | what it measures |
+|---|---|---|
+| `DBSPNET_PROFILE` | off | Per-batch phase and per-operator profile on stderr. |
+| `DBSPNET_PROFILE_FILE` | off | Also append the profile to this file. |
+| `DBSPNET_PROFILE_TOP` | off | Rows in the profile's operator tables (default 30). |
+| `DBSPNET_PROFILE_VIEW` | off | Comma-separated views whose every operator the profile lists. |
+| `DBSPNET_TICK_TIMES` | off | One stderr line per tick: ingest and step wall time, GC pauses. |
+| `DBSPNET_ALLOC_CENSUS` | off | Per-operator allocation intervals and event counters (docs/design-tpcdi-batch1.md §8). |
+| `DBSPNET_GC_SURVIVAL` | off | Promotion and death of tracked objects by category (docs/design-tpcdi-batch1.md §7). |
+| `DBSPNET_STATE_ATTRIBUTION` | off | Retained state by view and role, in the profile. |
+| `DBSPNET_TRACE_ACCESS_PROFILE` | off | Probes, scans and distinct keys per trace. |
+| `DBSPNET_BLOCK_CACHE_PROFILE` | off | Where a block fault's time goes (open, read, adopt, value hash). |
+| `DBSPNET_RUNS_VERIFY` | off | Read each written run chain back and throw on a mismatch. |
+| `DBSPNET_BLOCK_ACCESS` | off | Stamp block reads with epoch and phase (the residency census, docs/design-bounded-memory.md §1). |
+| `DBSPNET_BLOCK_ACCESS_STACKS` | off | Phase bits (-1 all) whose first block reads record the caller; needs DBSPNET_BLOCK_ACCESS. |
+| `DBSPNET_STEP_SPILL_PROFILE` | off | In-step spill phase times and allocation per operator (docs/design-bounded-memory.md §5.16). |
+| `DBSPNET_OUTPUT_TRACE` | off | Append per-view output-write phase times to this file. |
+| `DBSPNET_TRACE_BLOCKS_PROFILE` | off | Blocked-trace freeze, merge, probe and encode time (a harness prints it). |
+
+## Not settings
+
+- `IVM_*` variables are inputs to the `tests/DbspNet.Tests/Scratch` harnesses (data roots, spec
+  paths, census switches). No engine code reads them, and they are not validated.
+- `NEXMARK_*`, `FRAUD_STRINGS`, `PARALLEL_STRINGS`, `TPCDI_*` and `*GATE_MEASURED_OUT` belong to
+  `src/DbspNet.Benchmarks`.
+- `DOTNET_*` variables (GC mode, tiering) belong to the .NET runtime. ivm-bench sets
+  `DOTNET_gcServer`, `DOTNET_gcConcurrent`, `DOTNET_GCDynamicAdaptationMode` and
+  `DOTNET_TC_CallCountingDelayMs`; see docs/design-tpcdi-batch1.md.

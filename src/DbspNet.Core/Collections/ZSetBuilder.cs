@@ -25,14 +25,7 @@ public sealed class ZSetBuilder<TKey, TWeight>
 
     public ZSetBuilder()
     {
-        if (ZSetMapMode.Chunked)
-        {
-            _store = new ChunkedMap<TKey, TWeight>();
-        }
-        else
-        {
-            _store = new Dictionary<TKey, TWeight>();
-        }
+        _store = new ChunkedMap<TKey, TWeight>();
     }
 
     /// <summary>
@@ -46,14 +39,7 @@ public sealed class ZSetBuilder<TKey, TWeight>
     /// </summary>
     public ZSetBuilder(int capacity)
     {
-        if (ZSetMapMode.Chunked)
-        {
-            _store = new ChunkedMap<TKey, TWeight>(capacity > 0 ? capacity : 0);
-        }
-        else
-        {
-            _store = new Dictionary<TKey, TWeight>(capacity > 0 ? capacity : 0);
-        }
+        _store = new ChunkedMap<TKey, TWeight>(capacity > 0 ? capacity : 0);
     }
 
     internal ZSetBuilder(Dictionary<TKey, TWeight> entries)

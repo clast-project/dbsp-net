@@ -35,20 +35,12 @@ public sealed class ZSet<TKey, TWeight> : IEquatable<ZSet<TKey, TWeight>>, IMult
     internal ZSet(Dictionary<TKey, TWeight> entries)
     {
         _store = entries;
-        if (DeltaSizeProfile.Enabled)
-        {
-            DeltaSizeProfile.Record(entries);
-        }
     }
 
     // Ctor takes ownership; the chunked twin of the Dictionary ctor (docs/design-chunked-deltas.md).
     internal ZSet(ChunkedMap<TKey, TWeight> entries)
     {
         _store = entries;
-        if (DeltaSizeProfile.Enabled)
-        {
-            DeltaSizeProfile.Record(entries);
-        }
     }
 
     private ZSet(TKey key, TWeight weight)
@@ -64,7 +56,7 @@ public sealed class ZSet<TKey, TWeight> : IEquatable<ZSet<TKey, TWeight>>, IMult
 
     /// <summary>An empty Z-set to mutate in place (a trace's state), in the configured map.</summary>
     internal static ZSet<TKey, TWeight> NewMutable() =>
-        ZSetMapMode.Chunked ? new(new ChunkedMap<TKey, TWeight>()) : new(new Dictionary<TKey, TWeight>());
+        new(new ChunkedMap<TKey, TWeight>());
 
     /// <summary>
     /// Approximate heap bytes of this Z-set's own objects (itself and its storage, not the keys):
@@ -332,24 +324,13 @@ public sealed class ZSet<TKey, TWeight> : IEquatable<ZSet<TKey, TWeight>>, IMult
             return nb.Build();
         }
 
-        if (ZSetMapMode.Chunked)
-        {
-            var m = new ChunkedMap<TKey, TWeight>(Count);
-            foreach (var (k, w) in Entries())
-            {
-                m[k] = TWeight.Negate(w);
-            }
-
-            return new ZSet<TKey, TWeight>(m);
-        }
-
-        var d = new Dictionary<TKey, TWeight>(capacity: Count);
+        var m = new ChunkedMap<TKey, TWeight>(Count);
         foreach (var (k, w) in Entries())
         {
-            d[k] = TWeight.Negate(w);
+            m[k] = TWeight.Negate(w);
         }
 
-        return new ZSet<TKey, TWeight>(d);
+        return new ZSet<TKey, TWeight>(m);
     }
 
     public ZSet<TKey, TWeight> ScalarMultiply(TWeight scalar)
@@ -370,32 +351,17 @@ public sealed class ZSet<TKey, TWeight> : IEquatable<ZSet<TKey, TWeight>>, IMult
             return sb.Build();
         }
 
-        if (ZSetMapMode.Chunked)
-        {
-            var m = new ChunkedMap<TKey, TWeight>(Count);
-            foreach (var (k, w) in Entries())
-            {
-                var product = TWeight.Multiply(w, scalar);
-                if (!TWeight.IsZero(product))
-                {
-                    m[k] = product;
-                }
-            }
-
-            return new ZSet<TKey, TWeight>(m);
-        }
-
-        var d = new Dictionary<TKey, TWeight>(capacity: Count);
+        var m = new ChunkedMap<TKey, TWeight>(Count);
         foreach (var (k, w) in Entries())
         {
             var product = TWeight.Multiply(w, scalar);
             if (!TWeight.IsZero(product))
             {
-                d[k] = product;
+                m[k] = product;
             }
         }
 
-        return new ZSet<TKey, TWeight>(d);
+        return new ZSet<TKey, TWeight>(m);
     }
 
     public ZSet<TKey, TWeight> Filter(Func<TKey, bool> predicate)
@@ -415,30 +381,16 @@ public sealed class ZSet<TKey, TWeight> : IEquatable<ZSet<TKey, TWeight>>, IMult
             return fb.Build();
         }
 
-        if (ZSetMapMode.Chunked)
-        {
-            var m = new ChunkedMap<TKey, TWeight>();
-            foreach (var (k, w) in Entries())
-            {
-                if (predicate(k))
-                {
-                    m[k] = w;
-                }
-            }
-
-            return new ZSet<TKey, TWeight>(m);
-        }
-
-        var d = new Dictionary<TKey, TWeight>();
+        var m = new ChunkedMap<TKey, TWeight>();
         foreach (var (k, w) in Entries())
         {
             if (predicate(k))
             {
-                d[k] = w;
+                m[k] = w;
             }
         }
 
-        return new ZSet<TKey, TWeight>(d);
+        return new ZSet<TKey, TWeight>(m);
     }
 
     public ZSet<TKey2, TWeight> MapKeys<TKey2>(Func<TKey, TKey2> f)
@@ -497,26 +449,13 @@ public sealed class ZSet<TKey, TWeight> : IEquatable<ZSet<TKey, TWeight>>, IMult
                 }
             }
 
-            if (ZSetMapMode.Chunked)
+            var chunkedPromoted = new ChunkedMap<TKey, TWeight>(1 + delta.Count);
+            if (!TWeight.IsZero(OneWeight))
             {
-                var chunkedPromoted = new ChunkedMap<TKey, TWeight>(1 + delta.Count);
-                if (!TWeight.IsZero(OneWeight))
-                {
-                    chunkedPromoted[OneKey] = OneWeight;
-                }
-
-                _store = chunkedPromoted;
+                chunkedPromoted[OneKey] = OneWeight;
             }
-            else
-            {
-                var promoted = new Dictionary<TKey, TWeight>(1 + delta.Count);
-                if (!TWeight.IsZero(OneWeight))
-                {
-                    promoted[OneKey] = OneWeight;
-                }
 
-                _store = promoted;
-            }
+            _store = chunkedPromoted;
         }
 
         if (Chunked is { } map)
@@ -585,26 +524,13 @@ public sealed class ZSet<TKey, TWeight> : IEquatable<ZSet<TKey, TWeight>>, IMult
 
     private void InternalizeCore(ZSetExternalStore<TKey, TWeight> x)
     {
-        if (ZSetMapMode.Chunked)
+        var m = new ChunkedMap<TKey, TWeight>(x.Count);
+        foreach (var (k, w) in Entries())
         {
-            var m = new ChunkedMap<TKey, TWeight>(x.Count);
-            foreach (var (k, w) in Entries())
-            {
-                m[k] = w;
-            }
-
-            _store = m;
+            m[k] = w;
         }
-        else
-        {
-            var d = new Dictionary<TKey, TWeight>(x.Count);
-            foreach (var (k, w) in Entries())
-            {
-                d[k] = w;
-            }
 
-            _store = d;
-        }
+        _store = m;
     }
 
     // The only entry of a one-entry Z-set.

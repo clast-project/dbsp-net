@@ -2,7 +2,7 @@
 // for zero-copy VARCHAR on the restore path (docs/design-incremental-persistence.md §11.4b):
 // whether aliasing survives disposing the batch, and whether Utf8String.Span is a cheap array
 // slice or a virtual MemoryManager call — the suspect for that experiment's +152% hash cost.
-// Gated on DBSPNET_ARROW_BACKING_PROBE=1.
+// Gated on IVM_ARROW_BACKING_PROBE=1.
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
@@ -20,7 +20,7 @@ public class ArrowBufferBackingProbe
     [Fact]
     public void ReportBacking()
     {
-        if (Environment.GetEnvironmentVariable("DBSPNET_ARROW_BACKING_PROBE") is not "1")
+        if (Environment.GetEnvironmentVariable("IVM_ARROW_BACKING_PROBE") is not "1")
         {
             return;
         }

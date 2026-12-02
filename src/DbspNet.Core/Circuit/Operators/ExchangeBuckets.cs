@@ -25,16 +25,9 @@ internal static class ExchangeBuckets
 
         if (bucket is null)
         {
-            if (ZSetMapMode.Chunked)
-            {
-                var chunked = new ChunkedList<T>();
-                chunked.Add(item);
-                bucket = chunked;
-            }
-            else
-            {
-                bucket = new List<T> { item };
-            }
+            var chunked = new ChunkedList<T>();
+            chunked.Add(item);
+            bucket = chunked;
 
             return;
         }
@@ -227,9 +220,8 @@ internal static class ExchangeBuckets
     }
 
     /// <summary>Whether an exchange-index split keys and groups a block-backed delta's rows (§5.41). Off
-    /// for A/B (<c>DBSPNET_GROUPED_SPLITS=off</c>).</summary>
-    internal static bool GroupedSplits { get; set; } =
-        !string.Equals(Environment.GetEnvironmentVariable("DBSPNET_GROUPED_SPLITS"), "off", StringComparison.OrdinalIgnoreCase);
+    /// for tests' A/B.</summary>
+    internal static bool GroupedSplits { get; set; } = true;
 
     /// <summary>
     /// An exchange-index gather's column when a bucket is a grouped block-backed set of

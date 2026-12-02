@@ -50,13 +50,13 @@ public sealed record CheckpointPolicy
     /// batch and never snapshots on its own; a number of seconds journals with that snapshot
     /// interval (clamped like Feldera's).
     /// </summary>
-    public static CheckpointPolicy Parse(string? setting) => setting?.Trim() switch
+    public static CheckpointPolicy Parse(string? setting) => setting?.Trim().ToLowerInvariant() switch
     {
         null or "" => Default,
         "batch" => EveryBatch,
         "none" => new CheckpointPolicy { Journal = true },
-        var s when double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var secs) && secs > 0 =>
-            new CheckpointPolicy { Journal = true, SnapshotInterval = TimeSpan.FromSeconds(secs) },
+        var s when double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var secs) && secs > 0 && double.IsFinite(secs) =>
+            new CheckpointPolicy { Journal = true, SnapshotInterval = TimeSpan.FromSeconds(Math.Min(secs, MaxInterval.TotalSeconds)) },
         var s => throw new ArgumentException(
             $"checkpoint interval '{s}' is not a positive number of seconds, 'batch' or 'none'", nameof(setting)),
     };

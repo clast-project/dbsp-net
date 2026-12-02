@@ -29,19 +29,11 @@ public sealed class IndexedZSet<TKey, TValue, TWeight>
     internal IndexedZSet(Dictionary<TKey, ZSet<TValue, TWeight>> groups)
     {
         _groupStore = groups;
-        if (DeltaSizeProfile.Enabled)
-        {
-            DeltaSizeProfile.Record(groups);
-        }
     }
 
     internal IndexedZSet(ChunkedMap<TKey, ZSet<TValue, TWeight>> groups)
     {
         _groupStore = groups;
-        if (DeltaSizeProfile.Enabled)
-        {
-            DeltaSizeProfile.Record(groups);
-        }
     }
 
     private MapView<TKey, ZSet<TValue, TWeight>> Groups => new(_groupStore);
@@ -184,7 +176,7 @@ public sealed class IndexedZSet<TKey, TValue, TWeight>
 
     /// <summary>An empty indexed Z-set to mutate in place (a trace's state), in the configured map.</summary>
     internal static IndexedZSet<TKey, TValue, TWeight> NewMutable() =>
-        ZSetMapMode.Chunked ? new(new ChunkedMap<TKey, ZSet<TValue, TWeight>>()) : new(new Dictionary<TKey, ZSet<TValue, TWeight>>());
+        new(new ChunkedMap<TKey, ZSet<TValue, TWeight>>());
 
     // Registered in a side table only when DBSPNET_TRACE_ACCESS_PROFILE is set and a trace marks
     // this instance as its state (docs/design-incremental-persistence.md §11). No field here: one

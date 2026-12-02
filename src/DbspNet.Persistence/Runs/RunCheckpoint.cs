@@ -15,11 +15,11 @@ namespace DbspNet.Persistence.Runs;
 /// trace restarts tracking on it once the checkpoint commits. Restoring sums the chain's runs and
 /// marks the result, so the trace that integrates it keeps extending the same chain.
 /// </summary>
-/// <remarks><c>DBSPNET_RUNS_VERIFY=1</c> reads every chain back as it is written and throws if
+/// <remarks><c>DBSPNET_RUNS_VERIFY=on</c> reads every chain back as it is written and throws if
 /// its sum differs from the state: a missed mutation shows up at the checkpoint that misses it.</remarks>
 internal static class RunCheckpoint
 {
-    internal static bool Verify { get; set; } = Environment.GetEnvironmentVariable("DBSPNET_RUNS_VERIFY") == "1";
+    internal static bool Verify { get; set; } = Core.Configuration.DbspNetSettings.Current.RunsVerify;
 
     // The row hash every run's footer pins (the trace codecs' order for row-ordered runs).
     private static int RowHash(StructuralRow row) => row.GetHashCode();
@@ -164,12 +164,9 @@ internal static class RunCheckpoint
     // Merges share the machine with the steps: at most two at a time.
     private static readonly SemaphoreSlim CompactionSlots = new(2);
 
-    /// <summary>On unless <c>DBSPNET_COMPACTION=off</c> (then chains are only ever rewritten
-    /// inline, at <see cref="RunChain.MaxRuns"/>).</summary>
-    internal static bool CompactionEnabled => CompactionOverride.Value ?? CompactionFromEnvironment;
-
-    private static readonly bool CompactionFromEnvironment =
-        !string.Equals(Environment.GetEnvironmentVariable("DBSPNET_COMPACTION"), "off", StringComparison.OrdinalIgnoreCase);
+    /// <summary>On unless a test turns it off with <see cref="UseCompaction"/> (then chains are only
+    /// ever rewritten inline, at <see cref="RunChain.MaxRuns"/>).</summary>
+    internal static bool CompactionEnabled => CompactionOverride.Value ?? true;
 
     // Per async context, so a test can switch compaction off for its own checkpoints only.
     private static readonly AsyncLocal<bool?> CompactionOverride = new();
@@ -295,7 +292,7 @@ internal static class RunCheckpoint
     {
         // Lazy (increment 4): open the runs' footers only; groups are read as keys are asked for.
         // The trace that integrates this adopts the cold source instead of reading it.
-        var result = RunColdGroups.Enabled && chain.Count >= 0
+        var result = chain.Count >= 0
             ? IndexedZSet<StructuralRow, StructuralRow, Z64>.ColdBacked(
                 await RunColdGroups.OpenAsync(chain, codec, hash, cancellationToken).ConfigureAwait(false))
             : await ReadIndexedAsync(chain, codec, hash, cancellationToken).ConfigureAwait(false);

@@ -90,6 +90,13 @@ Everything after this phase depends on it.
     fail fast with a message.
   - Delete experiments that are settled; the design docs already record most verdicts.
   - Keep the diagnostic instruments, but make them inert unless enabled, and list them.
+
+  **Done (2026-12-01).** `DbspNetSettings` (`src/DbspNet.Core/Configuration/`) is the typed,
+  startup-validated options object, and [settings.md](settings.md) is the reference. It has
+  26 supported, 4 test and 16 diagnostic settings. The audit's inventory and decisions are in
+  [settings-audit.md](settings-audit.md); the 55 removed settings are in
+  [removed-settings.md](removed-settings.md). `IVM_*` was left out of scope, as harness inputs. In
+  practice "experimental" became "test": no setting that remains is an open experiment.
 - **Input contract.** Review every default-on assumption about well-formed input that was
   adopted from Feldera, and pick a production default for each:
   - *validate* (pay the cost),

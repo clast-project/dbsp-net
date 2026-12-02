@@ -11,14 +11,11 @@ namespace DbspNet.Persistence;
 /// and every later snapshot operation on the same store (write, read, re-shard, listing) waits for
 /// it first. Cleanup only ever deletes what no retained snapshot needs, so running it late changes
 /// nothing but when the space comes back; a failure in it is ignored, as an inline prune's was, and
-/// the next cleanup retries. <c>DBSPNET_CHECKPOINT_CLEANUP=inline</c> (or <see cref="Inline"/>)
-/// runs it before the checkpoint returns, as before.
+/// the next cleanup retries. <see cref="Inline"/> (tests) runs it before the checkpoint returns, as
+/// before.
 /// </summary>
 public static class CheckpointCleanup
 {
-    private static readonly bool FromEnvironment =
-        !string.Equals(Environment.GetEnvironmentVariable("DBSPNET_CHECKPOINT_CLEANUP"), "inline", StringComparison.OrdinalIgnoreCase);
-
     private static readonly AsyncLocal<bool?> Override = new();
 
     // Keyed by the store's identity — a local store's root, else the instance — so a second store
@@ -28,7 +25,7 @@ public static class CheckpointCleanup
     private static object Key(ITableFileSystem fs) => fs is IO.Local.LocalTableFileSystem local ? "local:" + local.RootPath : fs;
 
     /// <summary>Whether cleanup runs after the checkpoint returns.</summary>
-    public static bool Deferred => Override.Value ?? FromEnvironment;
+    public static bool Deferred => Override.Value ?? true;
 
     /// <summary>Run cleanup inline in the current async context until the result is disposed.</summary>
     public static IDisposable Inline()

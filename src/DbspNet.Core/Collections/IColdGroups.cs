@@ -59,11 +59,6 @@ internal static class ColdStats
 
     internal static long PromotedGroups => Interlocked.Read(ref _promotedGroups);
 
-    /// <summary>Who promoted (stack summaries), when DBSPNET_COLD_TRACE=1.</summary>
-    internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> Promoters = new();
-
-    private static readonly bool TracePromoters = Environment.GetEnvironmentVariable("DBSPNET_COLD_TRACE") == "1";
-
     private static long _rowResolves;
     private static long _rowResolvedPresent;
 
@@ -92,14 +87,5 @@ internal static class ColdStats
     {
         Interlocked.Increment(ref _promotions);
         Interlocked.Add(ref _promotedGroups, groups);
-        if (TracePromoters)
-        {
-            var frames = new System.Diagnostics.StackTrace(2, false).GetFrames()
-                .Select(f => f.GetMethod())
-                .Where(m => m?.DeclaringType?.Namespace?.StartsWith("DbspNet", StringComparison.Ordinal) == true)
-                .Take(4)
-                .Select(m => m!.DeclaringType!.Name + "." + m.Name);
-            Promoters.AddOrUpdate(string.Join(" < ", frames) + " groups~", (int)Math.Min(int.MaxValue, groups), (_, n) => (int)Math.Min(int.MaxValue, n + groups));
-        }
     }
 }

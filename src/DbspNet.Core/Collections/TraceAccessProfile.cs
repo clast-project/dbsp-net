@@ -21,10 +21,10 @@ namespace DbspNet.Core.Collections;
 /// </remarks>
 internal static class TraceAccessProfile
 {
-    /// <summary>Set <c>DBSPNET_TRACE_ACCESS_PROFILE=1</c> in the environment before the process
+    /// <summary>Set <c>DBSPNET_TRACE_ACCESS_PROFILE=on</c> in the environment before the process
     /// starts. Static readonly so the JIT can treat it as a constant.</summary>
     internal static readonly bool Enabled =
-        Environment.GetEnvironmentVariable("DBSPNET_TRACE_ACCESS_PROFILE") is "1" or "true" or "TRUE";
+        Configuration.DbspNetSettings.Current.TraceAccessProfile;
 
     /// <summary>Armed window: counting only happens between <see cref="Arm"/> and
     /// <see cref="Disarm"/>, so a restore's own construction is not charged to the replay.</summary>

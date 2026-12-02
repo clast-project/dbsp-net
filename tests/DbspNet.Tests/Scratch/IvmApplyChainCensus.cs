@@ -44,11 +44,13 @@ public class IvmApplyChainCensus
         var reportFile = Environment.GetEnvironmentVariable("IVM_CENSUS_FILE")
                          ?? Path.Combine(Path.GetTempPath(), "ivm-apply-census.txt");
 
-        // The profiler's per-operator allocation needs DBSPNET_PROFILE on before
-        // ProgramRunner is first touched.
-        Environment.SetEnvironmentVariable("DBSPNET_PROFILE", "1");
-        Environment.SetEnvironmentVariable(
-            "DBSPNET_PROFILE_FILE", Path.Combine(Path.GetTempPath(), "ivm-census-profile.txt"));
+        // The profiler's per-operator allocation needs DBSPNET_PROFILE, a setting read once per
+        // process (docs/settings.md).
+        if (!DbspNet.Core.Configuration.DbspNetSettings.Current.Profile)
+        {
+            _out.WriteLine("Run with DBSPNET_PROFILE=on — skipping the apply-chain census.");
+            return;
+        }
 
         var spec = JsonSerializer.Deserialize<Spec>(File.ReadAllText(specPath), JsonOpts)!;
         string InUri(string uri) => Path.Combine(dataRoot, StripPrefix(uri, "/data/raw/delta/"));

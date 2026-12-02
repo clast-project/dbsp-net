@@ -136,9 +136,7 @@ internal sealed class ArrowIndexedZSetTraceCodec
             return;
         }
 
-        var t = Runs.RunWriteProfile.Now();
         await SaveMonolithicAsync(writer, fileName, trace, cancellationToken).ConfigureAwait(false);
-        Runs.RunWriteProfile.Add(6, t);
     }
 
     // The run's order: the row's own cached hash (StructuralRowHash — deterministic across
@@ -190,9 +188,9 @@ internal sealed class ArrowIndexedZSetTraceCodec
 
     /// <inheritdoc/>
     /// <remarks>A cold read: one key's rows, which live and die together, so its strings share one
-    /// arena (and, opted in, equal cells share one box: <see cref="CellInterner"/>).</remarks>
+    /// arena.</remarks>
     public void DecodeRange(RecordBatch batch, int from, int count, IndexedZSetBuilder<StructuralRow, StructuralRow, Z64> into) =>
-        AddRange(batch, from, count, into, ShippingStrings, intern: true);
+        AddRange(batch, from, count, into, ShippingStrings);
 
     /// <inheritdoc/>
     public (StructuralRow Key, ZSet<StructuralRow, Z64> Group) DecodeSingleGroup(RecordBatch batch)
@@ -208,7 +206,7 @@ internal sealed class ArrowIndexedZSetTraceCodec
 
         // Every row of the group is retained together, so each chunk's strings share one arena per
         // column instead of a byte[] per cell (docs/design-durable-state.md, "Giant groups decoded
-        // without sharing"); CellInterner, opted in, also shares equal boxes.
+        // without sharing").
         // A giant group is one long decode: extract and materialize its rows in parallel over row
         // ranges (each StructuralRow computes its hash as it is built), then insert them in one
         // pass into a map sized up front.
@@ -222,7 +220,6 @@ internal sealed class ArrowIndexedZSetTraceCodec
             for (var c = 0; c < valueCount; c++)
             {
                 columns[c] = ArrowColumns.Extract(batch.Column(keyCount + c), _valueSchema[c].Type, from, n, ShippingStrings);
-                CellInterner.Intern(columns[c]);
             }
 
             for (var i = 0; i < n; i++)
@@ -425,40 +422,13 @@ internal sealed class ArrowIndexedZSetTraceCodec
         }
     }
 
-    // EXPERIMENT (§11): decode VARCHAR columns as aliases into the Arrow buffer instead of
-    // Utf8 -> string -> Utf8 round-tripping every cell. Aliasing means the batch's buffers must
-    // outlive the restored state, so the batches are retained deliberately for the duration of
-    // the measurement (this path is the profiled one, never a shipping restore).
     // Restore is the case a string arena is built for: every row of a snapshot survives, so the
     // arena is pinned exactly as long as the data it holds, and one allocation per column replaces
     // two per cell plus a UTF-8 -> UTF-16 -> UTF-8 round trip
-    // (docs/design-incremental-persistence.md §11.4b).
-    private static readonly StringDecoding RestoreStrings =
-        Environment.GetEnvironmentVariable("DBSPNET_RESTORE_STRINGS") switch
-        {
-            "transcode" => StringDecoding.Transcode,
-            "alias" => StringDecoding.Alias,
-            _ => StringDecoding.Arena,
-        };
+    // (docs/design-incremental-persistence.md §11.4b; the other modes are in docs/removed-settings.md).
+    private const StringDecoding RestoreStrings = StringDecoding.Arena;
 
-    /// <summary>
-    /// What the <b>shipping</b> loader may use. <see cref="StringDecoding.Alias"/> is downgraded
-    /// here on purpose: it points values into the batch's native buffer, and this path disposes the
-    /// batch — the values would dangle, silently. Only the profiled loader can use it, because only
-    /// that one retains the batch, and it exists solely to reproduce the §11.4b measurement.
-    /// </summary>
-    private static readonly StringDecoding ShippingStrings =
-        RestoreStrings == StringDecoding.Alias ? StringDecoding.Arena : RestoreStrings;
-
-    private static readonly List<object> RetainedBatches = new();
-
-    private static void Retain(object batch)
-    {
-        lock (RetainedBatches)
-        {
-            RetainedBatches.Add(batch);
-        }
-    }
+    private const StringDecoding ShippingStrings = StringDecoding.Arena;
 
     // Stage-split twin of LoadAsync (docs/design-incremental-persistence.md §11); see the
     // matching comment in ArrowZSetTraceCodec.
@@ -557,18 +527,7 @@ internal sealed class ArrowIndexedZSetTraceCodec
 
             var result = b.Build();
             var t5 = System.Diagnostics.Stopwatch.GetTimestamp();
-            if (RestoreStrings == StringDecoding.Alias)
-            {
-                // Only the alias mode needs this, and only because an IPC read buffer is
-                // native-backed: disposing frees the memory the values point at. It leaks by
-                // design and exists to reproduce the §11.4b measurement, nothing more.
-                Retain(batch);
-            }
-            else
-            {
-                batch.Dispose();
-            }
-
+            batch.Dispose();
 
             SnapshotRestoreProfile.AddCodec(
                 SnapshotRestoreProfile.Ms(t0, t1),
@@ -592,8 +551,7 @@ internal sealed class ArrowIndexedZSetTraceCodec
         AddRange(batch, 0, batch.Length, b, ShippingStrings);
 
     private void AddRange(
-        RecordBatch batch, int from, int rowCount, IndexedZSetBuilder<StructuralRow, StructuralRow, Z64> b, StringDecoding strings,
-        bool intern = false)
+        RecordBatch batch, int from, int rowCount, IndexedZSetBuilder<StructuralRow, StructuralRow, Z64> b, StringDecoding strings)
     {
         var keyCount = _keySchema.Count;
         var valueCount = _valueSchema.Count;
@@ -603,10 +561,6 @@ internal sealed class ArrowIndexedZSetTraceCodec
         {
             keyColumns[c] = ArrowColumns.Extract(
                 batch.Column(c), _keySchema[c].Type, from, rowCount, strings);
-            if (intern)
-            {
-                CellInterner.Intern(keyColumns[c]);
-            }
         }
 
         var valueColumns = new object?[valueCount][];
@@ -614,10 +568,6 @@ internal sealed class ArrowIndexedZSetTraceCodec
         {
             valueColumns[c] = ArrowColumns.Extract(
                 batch.Column(keyCount + c), _valueSchema[c].Type, from, rowCount, strings);
-            if (intern)
-            {
-                CellInterner.Intern(valueColumns[c]);
-            }
         }
 
         var weightArray = (Int64Array)batch.Column(keyCount + valueCount);

@@ -57,7 +57,7 @@ internal static class RunFile
     /// ~20 GiB committed and free, which small-object allocations can use and a large one cannot.
     /// <c>DBSPNET_RUN_SPAN_BLOCK_BYTES</c> overrides it (and sets it small for the forced suites).</summary>
     internal static long MaxSpanBlockBytes =
-        long.TryParse(Environment.GetEnvironmentVariable("DBSPNET_RUN_SPAN_BLOCK_BYTES"), out var cap) && cap > 0 ? cap : DefaultMaxSpanBlockBytes;
+        Core.Configuration.DbspNetSettings.Current.RunSpanBlockBytes;
 
     /// <summary>The default of <see cref="MaxSpanBlockBytes"/>: under the large-object threshold (§5.59).</summary>
     internal const long DefaultMaxSpanBlockBytes = 80_000;
@@ -65,7 +65,7 @@ internal static class RunFile
     /// <summary>The most entries of one hash a compacted block holds before the hash continues in the
     /// next block (§5.18; compaction cuts by entries). A test seam; <c>DBSPNET_RUN_SPAN_BLOCK_ENTRIES</c>.</summary>
     internal static int MaxSpanBlockEntries =
-        int.TryParse(Environment.GetEnvironmentVariable("DBSPNET_RUN_SPAN_BLOCK_ENTRIES"), out var cap) && cap > 0 ? cap : 1 << 18;
+        Core.Configuration.DbspNetSettings.Current.RunSpanBlockEntries;
     internal const int TrailerBytes = 16;
     internal const int BlockIndexEntryBytes = 4 + 4 + 8 + 4 + 4 + 4 + 4 + 4;
 
@@ -125,7 +125,6 @@ internal static class RunFile
     {
         ArgumentNullException.ThrowIfNull(set);
         ArgumentNullException.ThrowIfNull(codec);
-        var t = RunWriteProfile.Now();
         var n = set.Count;
         var hashes = new uint[n];
         var rows = new StructuralRow[n];
@@ -139,15 +138,9 @@ internal static class RunFile
             i++;
         }
 
-        RunWriteProfile.Add(0, t);
-        t = RunWriteProfile.Now();
         var order = Identity(n);
         Array.Sort(hashes, order);
-        RunWriteProfile.Add(1, t);
-        t = RunWriteProfile.Now();
         var cuts = Cut(hashes, _ => 1, blockEntries, out var largest);
-        RunWriteProfile.Add(2, t);
-        RunWriteProfile.Write(n);
 
         var blockRows = new StructuralRow[largest];
         var blockWeights = new long[largest];
@@ -206,7 +199,6 @@ internal static class RunFile
     {
         ArgumentNullException.ThrowIfNull(set);
         ArgumentNullException.ThrowIfNull(codec);
-        var t = RunWriteProfile.Now();
         var g = set.GroupCount;
         var hashes = new uint[g];
         var keys = new StructuralRow[g];
@@ -222,15 +214,9 @@ internal static class RunFile
             i++;
         }
 
-        RunWriteProfile.Add(0, t);
-        t = RunWriteProfile.Now();
         var order = Identity(g);
         Array.Sort(hashes, order);
-        RunWriteProfile.Add(1, t);
-        t = RunWriteProfile.Now();
         var cuts = Cut(hashes, j => groups[order[j]].Count, blockEntries, out var largest);
-        RunWriteProfile.Add(2, t);
-        RunWriteProfile.Write(total);
 
         var blockKeys = new StructuralRow[largest];
         var blockValues = new StructuralRow[largest];
@@ -328,10 +314,7 @@ internal static class RunFile
             schemaLength = file.Position;
             foreach (var (from, to) in cuts)
             {
-                var t = RunWriteProfile.Now();
                 var (batch, entries) = encode(from, to);
-                RunWriteProfile.Add(3, t);
-                t = RunWriteProfile.Now();
                 using (batch)
                 {
                     var offset = file.Position;
@@ -340,13 +323,11 @@ internal static class RunFile
                     index.Add(new RunBlock(sortedHashes[from], sortedHashes[to - 1], offset, length, entries, to - from, length));
                 }
 
-                RunWriteProfile.Add(4, t);
             }
 
             await ipc.WriteEndAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        var tf = RunWriteProfile.Now();
         var bloom = RunBloom.Build(sortedHashes);
         var footer = EncodeFooter(kind, fingerprint, totalEntries, totalGroups, schemaLength, index, bloom);
         await file.WriteAsync(footer, cancellationToken).ConfigureAwait(false);
@@ -355,7 +336,6 @@ internal static class RunFile
         Magic.CopyTo(trailer.AsSpan(8));
         await file.WriteAsync(trailer, cancellationToken).ConfigureAwait(false);
         await file.FlushAsync(cancellationToken).ConfigureAwait(false);
-        RunWriteProfile.Add(5, tf);
         return new RunInfo(kind, totalEntries, totalGroups, index.Count, file.Position);
     }
 

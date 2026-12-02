@@ -9,14 +9,11 @@ namespace DbspNet.Sql.Compiler;
 /// (docs/design-state-representation.md §9.9). Exact for arbitrary signed Z-sets; W≤1 only.
 /// </summary>
 /// <remarks>
-/// Default on. <c>DBSPNET_INDEX_FUSION=off</c> or the thread-static <see cref="Enabled"/>
+/// Default on. The thread-static <see cref="Enabled"/>
 /// selects the unfused layout for A/B runs and differential tests. Read at compile time.
 /// </remarks>
 internal static class IndexFusionMode
 {
-    private static readonly bool EnvironmentOff = string.Equals(
-        Environment.GetEnvironmentVariable("DBSPNET_INDEX_FUSION")?.Trim(), "off", StringComparison.OrdinalIgnoreCase);
-
     // Null = the default. A [ThreadStatic] field's zero value is what every thread sees,
     // so a default of "on" has to live behind a nullable.
     [ThreadStatic]
@@ -24,7 +21,7 @@ internal static class IndexFusionMode
 
     internal static bool Enabled
     {
-        get => _enabled ?? !EnvironmentOff;
+        get => _enabled ?? true;
         set => _enabled = value;
     }
 }

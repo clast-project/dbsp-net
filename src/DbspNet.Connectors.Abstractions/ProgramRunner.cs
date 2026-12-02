@@ -34,8 +34,15 @@ public sealed class ProgramRunner
 {
     // Opt-in phase/operator profiling for localizing a batch's wall-clock (set
     // DBSPNET_PROFILE=1). Zero cost and no path change when off.
+    /// <summary>The engine's build as the SDK stamped it: version and, when built from a git clone, commit.</summary>
+    internal static string EngineBuild { get; } =
+        typeof(ProgramRunner).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion ?? "unknown";
+
     private static readonly bool ProfileEnabled =
-        Environment.GetEnvironmentVariable("DBSPNET_PROFILE") is "1" or "true" or "TRUE";
+        DbspNet.Core.Configuration.DbspNetSettings.Current.Profile;
 
     private readonly RunnerProgram _program;
     private readonly List<InputBinding> _inputs;
@@ -397,9 +404,9 @@ public sealed class ProgramRunner
     /// <summary>Ingest every source version currently available (one engine tick per
     /// version, round-robin across sources) without writing outputs. Returns the number of
     /// ticks processed.</summary>
-    // DBSPNET_TICK_TIMES=1: one stderr line per tick (source, ingest and step wall, GC pause and
+    // DBSPNET_TICK_TIMES=on: one stderr line per tick (source, ingest and step wall, GC pause and
     // collections during it) — where a slow drain loses its time. Diagnostic; off by default.
-    private static readonly bool TickTimes = Environment.GetEnvironmentVariable("DBSPNET_TICK_TIMES") == "1";
+    private static readonly bool TickTimes = DbspNet.Core.Configuration.DbspNetSettings.Current.TickTimes;
 
     /// <summary>Diagnostic: called after every drained tick with the tick's ordinal in the drain
     /// (a harness samples live memory there; docs/design-bounded-memory.md §4), once that tick's source
@@ -564,11 +571,11 @@ public sealed class ProgramRunner
     /// <summary>Write every output view's full current contents to its sink (truncate).
     /// Call after <see cref="DrainAsync"/> to materialise a batch's results.</summary>
     // Diagnostic: DBSPNET_OUTPUT_TRACE=<file> also gets each incremental write's runner-side times.
-    private static readonly string? OutputTrace = Environment.GetEnvironmentVariable("DBSPNET_OUTPUT_TRACE");
+    private static readonly string? OutputTrace = DbspNet.Core.Configuration.DbspNetSettings.Current.OutputTrace;
 
-    /// <summary>Full writes from a view's blocks (docs/design-bounded-memory.md §3h); on unless
-    /// <c>DBSPNET_OUTPUT_BLOCKS=0</c>.</summary>
-    internal bool ViewBlocks { get; set; } = Environment.GetEnvironmentVariable("DBSPNET_OUTPUT_BLOCKS") != "0";
+    /// <summary>Full writes from a view's blocks (docs/design-bounded-memory.md §3h); on unless a test
+    /// turns it off.</summary>
+    internal bool ViewBlocks { get; set; } = true;
 
     /// <summary>Full writes made from a view's blocks so far (tests).</summary>
     internal int ViewBlockWrites { get; private set; }
@@ -589,7 +596,7 @@ public sealed class ProgramRunner
                 await WriteIncrementalAsync(connector, output, incremental, tick, cancellationToken).ConfigureAwait(false);
                 if (OutputTrace is { } trace)
                 {
-                    File.AppendAllText(trace, $"RUNNER {connector.ViewName} total={Stopwatch.GetElapsedTime(t0).TotalMilliseconds:F0}\n");
+                    DbspNet.Core.Configuration.DiagnosticFile.Append(trace, $"RUNNER {connector.ViewName} total={Stopwatch.GetElapsedTime(t0).TotalMilliseconds:F0}\n");
                 }
 
                 continue;
@@ -649,7 +656,7 @@ public sealed class ProgramRunner
                 await blocks.ApplyViewAsync(built.Batches, built.Entries, tick, cancellationToken).ConfigureAwait(false);
                 if (OutputTrace is { } blockTrace)
                 {
-                    File.AppendAllText(blockTrace, $"RUNNER-SPLIT {connector.ViewName} blocks=1 mat={buildTicks * 1000.0 / Stopwatch.Frequency:F0} apply={Stopwatch.GetElapsedTime(bw0).TotalMilliseconds:F0} rows={built.Entries.Count} form_mib=0 arrow_mib={(ba1 - ba0) / 1048576.0:F0} apply_mib={(GC.GetTotalAllocatedBytes(precise: true) - ba1) / 1048576.0:F0}\n");
+                    DbspNet.Core.Configuration.DiagnosticFile.Append(blockTrace, $"RUNNER-SPLIT {connector.ViewName} blocks=1 mat={buildTicks * 1000.0 / Stopwatch.Frequency:F0} apply={Stopwatch.GetElapsedTime(bw0).TotalMilliseconds:F0} rows={built.Entries.Count} form_mib=0 arrow_mib={(ba1 - ba0) / 1048576.0:F0} apply_mib={(GC.GetTotalAllocatedBytes(precise: true) - ba1) / 1048576.0:F0}\n");
                 }
 
                 incremental.Pending = new ZSetBuilder<StructuralRow, Z64>();
@@ -678,7 +685,7 @@ public sealed class ProgramRunner
         if (OutputTrace is { } outputTrace)
         {
             var a3 = GC.GetTotalAllocatedBytes(precise: true);
-            File.AppendAllText(outputTrace, $"RUNNER-SPLIT {connector.ViewName} mat={matTicks * 1000.0 / Stopwatch.Frequency:F0} apply={Stopwatch.GetElapsedTime(w0).TotalMilliseconds:F0} rows={changes.Inserts.Length} form_mib={(a1 - a0) / 1048576.0:F0} arrow_mib={(a2 - a1) / 1048576.0:F0} apply_mib={(a3 - a2) / 1048576.0:F0}\n");
+            DbspNet.Core.Configuration.DiagnosticFile.Append(outputTrace, $"RUNNER-SPLIT {connector.ViewName} mat={matTicks * 1000.0 / Stopwatch.Frequency:F0} apply={Stopwatch.GetElapsedTime(w0).TotalMilliseconds:F0} rows={changes.Inserts.Length} form_mib={(a1 - a0) / 1048576.0:F0} arrow_mib={(a2 - a1) / 1048576.0:F0} apply_mib={(a3 - a2) / 1048576.0:F0}\n");
         }
         incremental.Written = true;
         _profile?.Output(connector.ViewName).Add(
@@ -747,20 +754,10 @@ public sealed class ProgramRunner
 
             // Optionally persist the report so it survives harness container teardown:
             // point DBSPNET_PROFILE_FILE at a mounted path (e.g. /data/processed/dbspnet).
-            var file = Environment.GetEnvironmentVariable("DBSPNET_PROFILE_FILE");
-            if (!string.IsNullOrEmpty(file))
+            if (DbspNet.Core.Configuration.DbspNetSettings.Current.ProfileFile is { } file)
             {
-                try
-                {
-                    File.AppendAllText(file, report + Environment.NewLine);
-                }
-                catch (IOException)
-                {
-                    // Best-effort: a profile-file write must never fail the batch.
-                }
-                catch (UnauthorizedAccessException)
-                {
-                }
+                // Best-effort: a profile-file write must never fail the batch.
+                DbspNet.Core.Configuration.DiagnosticFile.Append(file, report + Environment.NewLine);
             }
         }
 
@@ -849,11 +846,9 @@ public sealed class ProgramRunner
             sb.AppendLine();
             sb.AppendLine("===== DBSPNET BATCH PROFILE =====");
             // Self-stamp the running build so a profile is never ambiguous about
-            // which engine commit produced it (DBSPNET_COMMIT is baked into the
-            // image by the ivm-bench Dockerfile).
-            var commit = Environment.GetEnvironmentVariable("DBSPNET_COMMIT");
-            sb.AppendLine(FormattableString.Invariant(
-                $"engine build: {(string.IsNullOrEmpty(commit) ? "(DBSPNET_COMMIT unset)" : commit)}"));
+            // which engine commit produced it: the SDK stamps the git commit into the
+            // informational version ("<version>+<sha>") when it builds from a clone.
+            sb.AppendLine(FormattableString.Invariant($"engine build: {EngineBuild}"));
             sb.AppendLine(FormattableString.Invariant(
                 $"batch wall {Ms(TotalTicks):F0} ms over {EngineTicks} engine tick(s), workers W={workers}"));
             if (workers > 1)
@@ -907,7 +902,7 @@ public sealed class ProgramRunner
             sb.AppendLine();
             sb.AppendLine("-- top operators by cumulative step time --");
             // DBSPNET_PROFILE_TOP=<n> lists more (every operator of a many-operator view).
-            var top = int.TryParse(Environment.GetEnvironmentVariable("DBSPNET_PROFILE_TOP"), out var n) && n > 0 ? n : 30;
+            var top = DbspNet.Core.Configuration.DbspNetSettings.Current.ProfileTop;
             foreach (var op in operators.OrderByDescending(o => o.CumulativeMs).Take(top))
             {
                 var share = stepMs > 0 ? op.CumulativeMs / stepMs * 100.0 : 0.0;
@@ -956,17 +951,14 @@ public sealed class ProgramRunner
 
             // DBSPNET_PROFILE_VIEW=<view>[,<view>...]: every operator of each view, in
             // circuit order, so a view's whole chain (not just its top-30 members) can be read.
-            if (Environment.GetEnvironmentVariable("DBSPNET_PROFILE_VIEW") is { Length: > 0 } views)
+            foreach (var view in DbspNet.Core.Configuration.DbspNetSettings.Current.ProfileViews)
             {
-                foreach (var view in views.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                sb.AppendLine();
+                sb.AppendLine("-- all operators of view '" + view + "' (circuit order) --");
+                foreach (var op in operators.Where(o => o.Label == view).OrderBy(o => o.Index))
                 {
-                    sb.AppendLine();
-                    sb.AppendLine("-- all operators of view '" + view + "' (circuit order) --");
-                    foreach (var op in operators.Where(o => o.Label == view).OrderBy(o => o.Index))
-                    {
-                        sb.AppendLine(FormattableString.Invariant(
-                            $"  [{op.Index,4}] {op.Name,-24} {op.CumulativeMs,8:F1} ms  alloc {op.AllocBytes / (1024.0 * 1024.0),8:F1} MiB  state={op.RetainedRows,-8} out={op.LastOutputRows,-6}"));
-                    }
+                    sb.AppendLine(FormattableString.Invariant(
+                        $"  [{op.Index,4}] {op.Name,-24} {op.CumulativeMs,8:F1} ms  alloc {op.AllocBytes / (1024.0 * 1024.0),8:F1} MiB  state={op.RetainedRows,-8} out={op.LastOutputRows,-6}"));
                 }
             }
 
@@ -1085,7 +1077,7 @@ public sealed class ProgramRunner
             if (exchanges.Count > 0)
             {
                 // DBSPNET_PROFILE_TOP=<n> lists more, as for the operator table.
-                var top = int.TryParse(Environment.GetEnvironmentVariable("DBSPNET_PROFILE_TOP"), out var n) && n > 0 ? n : 30;
+                var top = DbspNet.Core.Configuration.DbspNetSettings.Current.ProfileTop;
                 var allWait = exchanges.Sum(e => e.Wait);
                 sb.AppendLine();
                 sb.AppendLine(FormattableString.Invariant(

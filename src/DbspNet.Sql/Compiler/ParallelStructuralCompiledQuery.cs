@@ -246,7 +246,7 @@ public sealed class ParallelProgramOutput
     /// <summary>The full current view contents (valid until the next
     /// <see cref="ParallelCompiledProgram.Step"/>).</summary>
     // Diagnostic: DBSPNET_OUTPUT_TRACE=<file> gets the decode/sum split of each formed view.
-    private static readonly string? OutputTrace = Environment.GetEnvironmentVariable("DBSPNET_OUTPUT_TRACE");
+    private static readonly string? OutputTrace = DbspNet.Core.Configuration.DbspNetSettings.Current.OutputTrace;
 
     public ZSet<StructuralRow, Z64> CurrentView
     {
@@ -302,7 +302,7 @@ public sealed class ParallelProgramOutput
         var view = builder.Build();
         if (OutputTrace is { } trace)
         {
-            File.AppendAllText(trace, $"VIEW cold={_shards.Count(x => x.IsCold)} decode={System.Diagnostics.Stopwatch.GetElapsedTime(t0, tDecoded).TotalMilliseconds:F0} sum={System.Diagnostics.Stopwatch.GetElapsedTime(tDecoded).TotalMilliseconds:F0} rows={view.Count}\n");
+            DbspNet.Core.Configuration.DiagnosticFile.Append(trace, $"VIEW cold={_shards.Count(x => x.IsCold)} decode={System.Diagnostics.Stopwatch.GetElapsedTime(t0, tDecoded).TotalMilliseconds:F0} sum={System.Diagnostics.Stopwatch.GetElapsedTime(tDecoded).TotalMilliseconds:F0} rows={view.Count}\n");
         }
 
         return view;

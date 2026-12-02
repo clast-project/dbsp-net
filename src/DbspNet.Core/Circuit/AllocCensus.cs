@@ -7,7 +7,7 @@ namespace DbspNet.Core.Circuit;
 
 /// <summary>
 /// Measurement-only timeline for an allocation census (docs/design-tpcdi-batch1.md §8): with
-/// <c>DBSPNET_ALLOC_CENSUS=1</c> (and <c>DBSPNET_PROFILE</c>, so operators step through the profiled
+/// <c>DBSPNET_ALLOC_CENSUS=on</c> (and <c>DBSPNET_PROFILE</c>, so operators step through the profiled
 /// loop) it records, per OS thread, the Stopwatch interval of every operator step, and a process-wide
 /// timeline of the runner's phases with the exact bytes allocated in each. A harness joins this to
 /// sampled <c>GCAllocationTick</c> events (thread id, time, type) to split each operator's exact
@@ -18,7 +18,7 @@ namespace DbspNet.Core.Circuit;
 /// </summary>
 internal static class AllocCensus
 {
-    public static readonly bool Enabled = Environment.GetEnvironmentVariable("DBSPNET_ALLOC_CENSUS") == "1";
+    public static readonly bool Enabled = Configuration.DbspNetSettings.Current.AllocCensus;
 
     private static readonly object Gate = new();
     private static readonly List<ThreadLog> Logs = new();

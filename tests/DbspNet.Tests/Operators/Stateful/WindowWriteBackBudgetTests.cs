@@ -172,15 +172,4 @@ public class WindowWriteBackBudgetTests
 
         Assert.Contains(Stores(p), s => s.SmallManaged.Partitions > 0 && s.CacheBytes > 0);
     }
-
-    [Fact]
-    public void The_setting_parses_mib_and_off()
-    {
-        Assert.Equal(1024L << 20, SpillSettings.ParseMib(null, 1024));
-        Assert.Equal(1024L << 20, SpillSettings.ParseMib("junk", 1024));
-        Assert.Equal(0, SpillSettings.ParseMib("0", 1024));
-        Assert.Equal(64L << 20, SpillSettings.ParseMib(" 64 ", 1024));
-        Assert.Equal(long.MaxValue, SpillSettings.ParseMib("off", 1024));
-        Assert.Equal(long.MaxValue, SpillSettings.ParseMib("NONE", 1024));
-    }
 }

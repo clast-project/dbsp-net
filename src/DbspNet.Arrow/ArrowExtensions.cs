@@ -24,16 +24,9 @@ namespace DbspNet.Arrow;
 public static class ArrowExtensions
 {
     // What a caller that passes no StringDecoding gets: Copy, chosen on ivm-bench
-    // (docs/design-connectors.md, G5 "Measured"). DBSPNET_INGEST_STRINGS=transcode|arena
-    // overrides it process-wide for A/B runs only (scripts/measure-ingest-strings.sh); Alias is
-    // never a process default, since ingest buffers may be native-backed.
-    private static readonly StringDecoding DefaultIngestStrings =
-        Environment.GetEnvironmentVariable("DBSPNET_INGEST_STRINGS") switch
-        {
-            "transcode" => StringDecoding.Transcode,
-            "arena" => StringDecoding.Arena,
-            _ => StringDecoding.Copy,
-        };
+    // (docs/design-connectors.md, G5 "Measured"). Alias is never a process default, since ingest
+    // buffers may be native-backed.
+    private const StringDecoding DefaultIngestStrings = StringDecoding.Copy;
 
     /// <summary>
     /// Materialise the query's current output Z-set as an Arrow batch plus a

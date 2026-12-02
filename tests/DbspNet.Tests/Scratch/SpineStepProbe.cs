@@ -67,7 +67,6 @@ public class SpineStepProbe
             cursors[c.Name] = c.InitialOffset;
         }
 
-        SpineCompactionProfile.Reset();
         var alloc0 = GC.GetTotalAllocatedBytes(precise: false);
         double ingestMs = 0, stepMs = 0;
         long ticks = 0;
@@ -150,20 +149,6 @@ public class SpineStepProbe
 
         _out.WriteLine(FormattableString.Invariant(
             $"  OUTPUT  {rows:N0} rows over {program.Outputs.Count} views, digest {digest}"));
-
-        if (SpineCompactionProfile.Enabled && traceFamily == TraceFamily.Spine)
-        {
-            var merge = SpineCompactionProfile.MergeMs;
-            var build = SpineCompactionProfile.BuildMs;
-            _out.WriteLine("");
-            _out.WriteLine("  -- what the spine step spends on its LSM bookkeeping --");
-            _out.WriteLine(FormattableString.Invariant(
-                $"  merge (movable off-thread) {merge,10:F0} ms  {merge / stepMs * 100,5:F1}% of step   {SpineCompactionProfile.Merges:N0} merges, {SpineCompactionProfile.BatchesMerged:N0} batches, {SpineCompactionProfile.EntriesMerged:N0} entries"));
-            _out.WriteLine(FormattableString.Invariant(
-                $"  build (stays on-thread)    {build,10:F0} ms  {build / stepMs * 100,5:F1}% of step   {SpineCompactionProfile.Builds:N0} batch builds"));
-            _out.WriteLine(FormattableString.Invariant(
-                $"  => a PERFECT background merger removes at most {merge / stepMs * 100:F1}% of the spine step"));
-        }
     }
 
     private static long StableCell(object? value) => value switch

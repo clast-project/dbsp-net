@@ -12,10 +12,7 @@ namespace DbspNet.Persistence.Runs;
 /// </summary>
 public static class StateLayout
 {
-    /// <summary>The environment variable that selects the layout: <c>runs</c> (default) or <c>stream</c>.</summary>
-    public const string EnvironmentVariable = "DBSPNET_STATE_LAYOUT";
-
-    private static readonly bool FromEnvironment = Parse(Environment.GetEnvironmentVariable(EnvironmentVariable));
+    private static readonly bool FromEnvironment = Core.Configuration.DbspNetSettings.Current.StateLayoutRuns;
 
     // Flows with the async context (into Task.Run'd per-worker writes), so a test can switch it
     // for its own snapshots without touching any other test's.
@@ -23,19 +20,6 @@ public static class StateLayout
 
     /// <summary>Whether the trace codecs write runs.</summary>
     public static bool Runs => Override.Value ?? FromEnvironment;
-
-    /// <summary>
-    /// Whether a <c>DBSPNET_STATE_LAYOUT</c> setting selects runs: unset, empty or <c>runs</c> do,
-    /// <c>stream</c> does not (case-insensitive). Anything else throws, so a misspelt opt-out is not
-    /// silently ignored.
-    /// </summary>
-    public static bool Parse(string? setting) => setting?.Trim().ToLowerInvariant() switch
-    {
-        null or "" or "runs" => true,
-        "stream" => false,
-        var s => throw new ArgumentException(
-            $"{EnvironmentVariable}='{s}' is not a state layout; use 'runs' (the default) or 'stream'", nameof(setting)),
-    };
 
     /// <summary>Write runs (or not) in the current async context until the result is disposed.</summary>
     public static IDisposable Use(bool runs)

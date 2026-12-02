@@ -38,7 +38,7 @@ internal static class BlockCache
         }
     }
 
-    private static long _budget = ParseBudget(Environment.GetEnvironmentVariable("DBSPNET_BLOCK_CACHE_MIB"));
+    private static long _budget = Core.Configuration.DbspNetSettings.Current.BlockCacheMib << 20;
 
     /// <summary>Whether bodies are admitted and evicted.</summary>
     public static bool Enabled => Budget > 0;
@@ -52,8 +52,8 @@ internal static class BlockCache
     /// <summary>Bodies admitted since start (each read from a file, or bound after a checkpoint).</summary>
     public static long Admissions { get; private set; }
 
-    /// <summary><c>DBSPNET_BLOCK_CACHE_PROFILE=1</c>: where a fault's time goes (§3.6).</summary>
-    public static readonly bool Profile = Environment.GetEnvironmentVariable("DBSPNET_BLOCK_CACHE_PROFILE") == "1";
+    /// <summary><c>DBSPNET_BLOCK_CACHE_PROFILE=on</c>: where a fault's time goes (§3.6).</summary>
+    public static readonly bool Profile = Core.Configuration.DbspNetSettings.Current.BlockCacheProfile;
 
     private static long _mergeFaults, _mergeFaultBytes;
     private static long _faults, _faultBytes, _openTicks, _readTicks, _adoptTicks, _hashBlocks, _hashEntries, _hashTicks;
@@ -104,9 +104,6 @@ internal static class BlockCache
         return string.Create(CultureInfo.InvariantCulture,
             $"faults={faults} fault_mb={mb:F1} merge_faults={mergeFaults} merge_fault_mb={mergeMb:F1} open_ms={open:F1} read_ms={read:F1} adopt_ms={adopt:F1} (parse_ms={parse:F1} of which copy_ms={copy:F1}) vhash_blocks={hb} vhash_entries={he} vhash_ms={hash:F1}");
     }
-
-    internal static long ParseBudget(string? setting) =>
-        long.TryParse(setting, NumberStyles.Integer, CultureInfo.InvariantCulture, out var mib) && mib > 0 ? mib << 20 : 0;
 
     /// <summary>Admit <paramref name="block"/>'s body of <paramref name="size"/> bytes; evict while
     /// over budget.</summary>
