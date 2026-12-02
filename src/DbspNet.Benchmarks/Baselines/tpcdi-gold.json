@@ -1,0 +1,3232 @@
+{
+  "scaleFactor": 3,
+  "workers": 4,
+  "ivmBenchCommit": "bf9f0c90eab0b9ca67bc0e8e3864d5937f31595e",
+  "runtime": "10.0.15",
+  "architecture": "Arm64",
+  "commit": "dd466e4afcac344912336452bbf6025144a22158",
+  "run": {
+    "batchSeconds": [
+      15.01,
+      0.07,
+      0.06
+    ],
+    "batchTicks": [
+      20,
+      9,
+      9
+    ],
+    "peakRssGiB": 15.16
+  },
+  "inputs": {
+    "audit": {
+      "rowsByBatch": [
+        96,
+        96,
+        96
+      ],
+      "rows": 96,
+      "hash": "1e54066dccfea3e4"
+    },
+    "batch1_customer_mgmt": {
+      "rowsByBatch": [
+        14572,
+        14572,
+        14572
+      ],
+      "rows": 14572,
+      "hash": "544f900e7bcc0feb"
+    },
+    "batch1_date": {
+      "rowsByBatch": [
+        25933,
+        25933,
+        25933
+      ],
+      "rows": 25933,
+      "hash": "afc9d740d4971629"
+    },
+    "batch1_finwire": {
+      "rowsByBatch": [
+        102476,
+        102476,
+        102476
+      ],
+      "rows": 102476,
+      "hash": "2816dcde11d878a6"
+    },
+    "batch1_hr": {
+      "rowsByBatch": [
+        15000,
+        15000,
+        15000
+      ],
+      "rows": 15000,
+      "hash": "d6de82d308e2c84f"
+    },
+    "batch1_industry": {
+      "rowsByBatch": [
+        102,
+        102,
+        102
+      ],
+      "rows": 102,
+      "hash": "c0798ed924dce114"
+    },
+    "batch1_status_type": {
+      "rowsByBatch": [
+        6,
+        6,
+        6
+      ],
+      "rows": 6,
+      "hash": "7018463be19138c6"
+    },
+    "batch1_tax_rate": {
+      "rowsByBatch": [
+        320,
+        320,
+        320
+      ],
+      "rows": 320,
+      "hash": "f7d03a11d31ab258"
+    },
+    "batch1_time": {
+      "rowsByBatch": [
+        86400,
+        86400,
+        86400
+      ],
+      "rows": 86400,
+      "hash": "06e66469a0f88c59"
+    },
+    "batch1_trade_history": {
+      "rowsByBatch": [
+        982180,
+        982180,
+        982180
+      ],
+      "rows": 982180,
+      "hash": "3f881d5bec2cb730"
+    },
+    "batch1_trade_type": {
+      "rowsByBatch": [
+        5,
+        5,
+        5
+      ],
+      "rows": 5,
+      "hash": "fee30f860041d408"
+    },
+    "staging_account": {
+      "rowsByBatch": [
+        0,
+        1,
+        2
+      ],
+      "rows": 2,
+      "hash": "0565310f98187614"
+    },
+    "staging_batch_date": {
+      "rowsByBatch": [
+        0,
+        1,
+        2
+      ],
+      "rows": 2,
+      "hash": "6820dd0af74bcb60"
+    },
+    "staging_cash_transaction": {
+      "rowsByBatch": [
+        361856,
+        361858,
+        361862
+      ],
+      "rows": 361862,
+      "hash": "09a61657248424ba"
+    },
+    "staging_customer": {
+      "rowsByBatch": [
+        0,
+        1,
+        2
+      ],
+      "rows": 2,
+      "hash": "3ed1897f5cd3f8a6"
+    },
+    "staging_daily_market": {
+      "rowsByBatch": [
+        1282768,
+        1282786,
+        1282822
+      ],
+      "rows": 1282822,
+      "hash": "0a13586d5d870254"
+    },
+    "staging_holding_history": {
+      "rowsByBatch": [
+        362342,
+        362345,
+        362350
+      ],
+      "rows": 362350,
+      "hash": "c682d09b06807d0e"
+    },
+    "staging_prospect": {
+      "rowsByBatch": [
+        14982,
+        15132,
+        15432
+      ],
+      "rows": 15432,
+      "hash": "347befe63116eeb1"
+    },
+    "staging_trade": {
+      "rowsByBatch": [
+        390978,
+        390984,
+        390995
+      ],
+      "rows": 390995,
+      "hash": "bdf880eabb395e16"
+    },
+    "staging_watch_history": {
+      "rowsByBatch": [
+        900042,
+        900063,
+        900105
+      ],
+      "rows": 900105,
+      "hash": "011698ddd0122bf3"
+    }
+  },
+  "batches": [
+    {
+      "batch": 1,
+      "views": {
+        "broker_performance": {
+          "rows": 23,
+          "hash": "d00903324a6ea5fe",
+          "columns": {
+            "active_days": {
+              "type": "int64",
+              "hash": "17ddc1521a4b376e"
+            },
+            "avg_commission": {
+              "type": "double",
+              "hash": "c3c6309466c0a88a"
+            },
+            "avg_fee": {
+              "type": "double",
+              "hash": "1881cf608238161c"
+            },
+            "avg_trade_price": {
+              "type": "double",
+              "hash": "61ab583fae63706d"
+            },
+            "broker_id": {
+              "type": "utf8",
+              "hash": "54908d0c0ab9629d"
+            },
+            "customer_z_score": {
+              "type": "double",
+              "hash": "932763a7da9f8821"
+            },
+            "first_name": {
+              "type": "utf8",
+              "hash": "409d916881dd2a8d"
+            },
+            "last_name": {
+              "type": "utf8",
+              "hash": "fbc08e7a65e80329"
+            },
+            "notional_z_score": {
+              "type": "double",
+              "hash": "73ea9c0f6e30b219"
+            },
+            "pct_of_notional": {
+              "type": "double",
+              "hash": "cb11af0c790d043d"
+            },
+            "pct_of_trades": {
+              "type": "decimal(38,6)",
+              "hash": "bd4c08b1f36f43e5"
+            },
+            "rank_by_commission": {
+              "type": "int64",
+              "hash": "dfb4f55cc65c991b"
+            },
+            "rank_by_customers": {
+              "type": "int64",
+              "hash": "a78bb939193cb1f3"
+            },
+            "rank_by_notional": {
+              "type": "int64",
+              "hash": "dfb4f55cc65c991b"
+            },
+            "sk_broker_id": {
+              "type": "utf8",
+              "hash": "5d2d248fd5a881b6"
+            },
+            "total_commission": {
+              "type": "double",
+              "hash": "5ffe71b865844eba"
+            },
+            "total_fees": {
+              "type": "double",
+              "hash": "24dc1c4296442607"
+            },
+            "total_notional": {
+              "type": "double",
+              "hash": "6ec31c8c96cd1000"
+            },
+            "total_volume": {
+              "type": "int64",
+              "hash": "eaf6fc2b4db9411f"
+            },
+            "trade_count": {
+              "type": "int64",
+              "hash": "17ddc1521a4b376e"
+            },
+            "unique_accounts": {
+              "type": "int64",
+              "hash": "a78bb939193cb1f3"
+            },
+            "unique_customers": {
+              "type": "int64",
+              "hash": "a78bb939193cb1f3"
+            },
+            "unique_securities": {
+              "type": "int64",
+              "hash": "fe0bde261d4f225f"
+            }
+          }
+        },
+        "customer_concentration": {
+          "rows": 563,
+          "hash": "c0dca449b0503552",
+          "columns": {
+            "concentration_pct": {
+              "type": "double",
+              "hash": "cda9831c9db00d1c"
+            },
+            "largest_position": {
+              "type": "double",
+              "hash": "1929281f58a7d39c"
+            },
+            "num_accounts": {
+              "type": "int64",
+              "hash": "cc8e9141eb4195af"
+            },
+            "num_securities": {
+              "type": "int64",
+              "hash": "681174ad8e4296a5"
+            },
+            "pct_of_market": {
+              "type": "double",
+              "hash": "85577a8fae852832"
+            },
+            "portfolio_z_score": {
+              "type": "double",
+              "hash": "c9d623170073d6a5"
+            },
+            "rank_by_diversity": {
+              "type": "int64",
+              "hash": "a13ea164da5ba618"
+            },
+            "rank_by_portfolio": {
+              "type": "int64",
+              "hash": "d2d4533fd4b2582e"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "17376ee006048818"
+            },
+            "total_costs": {
+              "type": "double",
+              "hash": "b441d9255484a672"
+            },
+            "total_portfolio_value": {
+              "type": "double",
+              "hash": "492291ecffa29ef9"
+            },
+            "total_trades": {
+              "type": "int64",
+              "hash": "2b2a38b058744e0f"
+            }
+          }
+        },
+        "dim_account": {
+          "rows": 11055,
+          "hash": "9e8bbcddf607eeb3",
+          "columns": {
+            "account_desc": {
+              "type": "utf8",
+              "hash": "21b69bfb2cad4b18"
+            },
+            "account_id": {
+              "type": "int64",
+              "hash": "65fc692984015b24"
+            },
+            "effective_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "41b1fc9f5fe8d941"
+            },
+            "end_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "1434cc8506b07786"
+            },
+            "is_current": {
+              "type": "bool",
+              "hash": "33df877f84a433d6"
+            },
+            "sk_account_id": {
+              "type": "utf8",
+              "hash": "c7ab95bb87135065"
+            },
+            "sk_broker_id": {
+              "type": "utf8",
+              "hash": "3705c31763344cb6"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "08adc85d7c47dc38"
+            },
+            "status": {
+              "type": "utf8",
+              "hash": "fa46602cc8696ded"
+            },
+            "tax_status": {
+              "type": "int32",
+              "hash": "1193dbee83c13057"
+            }
+          }
+        },
+        "dim_broker": {
+          "rows": 15000,
+          "hash": "dffda08176d2ef1f",
+          "columns": {
+            "branch": {
+              "type": "utf8",
+              "hash": "a0f62060c647b4d1"
+            },
+            "broker_id": {
+              "type": "utf8",
+              "hash": "11caf2f2fb40ca96"
+            },
+            "first_name": {
+              "type": "utf8",
+              "hash": "478b4480b374d9f0"
+            },
+            "job_code": {
+              "type": "utf8",
+              "hash": "ab7c3a3fa5b3c01f"
+            },
+            "last_name": {
+              "type": "utf8",
+              "hash": "8c17ad5a0722964e"
+            },
+            "manager_id": {
+              "type": "utf8",
+              "hash": "6582c8b6ee9dc2cf"
+            },
+            "middle_initial": {
+              "type": "utf8",
+              "hash": "12ffcd1843f07632"
+            },
+            "office": {
+              "type": "utf8",
+              "hash": "c0d48d7b96b9be97"
+            },
+            "phone": {
+              "type": "utf8",
+              "hash": "3118eef59c846b06"
+            },
+            "sk_broker_id": {
+              "type": "utf8",
+              "hash": "ab7ea63a476f028e"
+            }
+          }
+        },
+        "dim_company": {
+          "rows": 1500,
+          "hash": "4d096b85fc9d9b02",
+          "columns": {
+            "address_line1": {
+              "type": "utf8",
+              "hash": "a7af46ae1f9f2a00"
+            },
+            "address_line2": {
+              "type": "utf8",
+              "hash": "d5189e61f6d5a46f"
+            },
+            "ceo": {
+              "type": "utf8",
+              "hash": "cf888899878a5223"
+            },
+            "city": {
+              "type": "utf8",
+              "hash": "a2c795e3822ce28a"
+            },
+            "company_id": {
+              "type": "utf8",
+              "hash": "59aba0eab7182e76"
+            },
+            "country": {
+              "type": "utf8",
+              "hash": "269f9216e3195a21"
+            },
+            "description": {
+              "type": "utf8",
+              "hash": "24d163dd7b66830f"
+            },
+            "effective_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "d05e987734791311"
+            },
+            "end_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "412079aed17677c3"
+            },
+            "founding_date": {
+              "type": "date32",
+              "hash": "397a8d9ea6463032"
+            },
+            "industry": {
+              "type": "utf8",
+              "hash": "0b231f40fd011c5d"
+            },
+            "is_current": {
+              "type": "bool",
+              "hash": "a08653335f6c57f0"
+            },
+            "is_lowgrade": {
+              "type": "bool",
+              "hash": "0ee6ba14aab00132"
+            },
+            "name": {
+              "type": "utf8",
+              "hash": "47205b328a3b8cf7"
+            },
+            "postal_code": {
+              "type": "utf8",
+              "hash": "5caa776ca28a230c"
+            },
+            "sk_company_id": {
+              "type": "utf8",
+              "hash": "802b45ab06e96964"
+            },
+            "sp_rating": {
+              "type": "utf8",
+              "hash": "ee9f55dcb4a0d993"
+            },
+            "state_province": {
+              "type": "utf8",
+              "hash": "d00127fdd0a1257c"
+            },
+            "status": {
+              "type": "utf8",
+              "hash": "f09ca5c6828ac8b8"
+            }
+          }
+        },
+        "dim_customer": {
+          "rows": 6440,
+          "hash": "f55ef14792b8013a",
+          "columns": {
+            "address_line1": {
+              "type": "utf8",
+              "hash": "45bd71e40e065795"
+            },
+            "address_line2": {
+              "type": "utf8",
+              "hash": "43e91c7d91262c95"
+            },
+            "agency_id": {
+              "type": "utf8",
+              "hash": "94a99b15b9a75040"
+            },
+            "alternate_email": {
+              "type": "utf8",
+              "hash": "50a955f052dbbd74"
+            },
+            "city": {
+              "type": "utf8",
+              "hash": "170cbd1e341963c7"
+            },
+            "country": {
+              "type": "utf8",
+              "hash": "1b77c8c38fd7c36a"
+            },
+            "credit_rating": {
+              "type": "int32",
+              "hash": "94a99b15b9a75040"
+            },
+            "customer_id": {
+              "type": "int64",
+              "hash": "f3a66c0ea224bc20"
+            },
+            "dob": {
+              "type": "date32",
+              "hash": "cf305dc576d7b4fc"
+            },
+            "effective_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "753656b36379132d"
+            },
+            "end_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "3848b0b7d4768a8a"
+            },
+            "first_name": {
+              "type": "utf8",
+              "hash": "ac008de54fc4e2f2"
+            },
+            "gender": {
+              "type": "utf8",
+              "hash": "890d7d60f62a7eac"
+            },
+            "is_current": {
+              "type": "bool",
+              "hash": "bf950cec00f21452"
+            },
+            "last_name": {
+              "type": "utf8",
+              "hash": "7f52486860ce8e7a"
+            },
+            "local_tax_rate": {
+              "type": "float",
+              "hash": "088d78de89632818"
+            },
+            "local_tax_rate_name": {
+              "type": "utf8",
+              "hash": "653e8975ee037678"
+            },
+            "middleinitial": {
+              "type": "utf8",
+              "hash": "e5b6d28c90583967"
+            },
+            "national_tax_rate": {
+              "type": "float",
+              "hash": "845bbd1ebc75178a"
+            },
+            "national_tax_rate_name": {
+              "type": "utf8",
+              "hash": "b0697109e7bc0687"
+            },
+            "net_worth": {
+              "type": "int32",
+              "hash": "94a99b15b9a75040"
+            },
+            "phone1": {
+              "type": "utf8",
+              "hash": "b06a01f1073b2aec"
+            },
+            "phone2": {
+              "type": "utf8",
+              "hash": "5cff609f1d3c664c"
+            },
+            "phone3": {
+              "type": "utf8",
+              "hash": "c7fa9c8f5c5c9711"
+            },
+            "postal_code": {
+              "type": "utf8",
+              "hash": "12066e91ceef8543"
+            },
+            "primary_email": {
+              "type": "utf8",
+              "hash": "4aa64eb6e44b4169"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "151f7f053b309635"
+            },
+            "state_province": {
+              "type": "utf8",
+              "hash": "a624432c3304a421"
+            },
+            "status": {
+              "type": "utf8",
+              "hash": "8aab05a62b39e1b0"
+            },
+            "tax_id": {
+              "type": "utf8",
+              "hash": "92f91d93957bad7c"
+            },
+            "tier": {
+              "type": "int32",
+              "hash": "2e3819907dd953b7"
+            }
+          }
+        },
+        "dim_date": {
+          "rows": 25933,
+          "hash": "afc9d740d4971629",
+          "columns": {
+            "calendar_month_desc": {
+              "type": "utf8",
+              "hash": "0d7c3059f2700f47"
+            },
+            "calendar_month_id": {
+              "type": "int32",
+              "hash": "35eba7e3b5fa7561"
+            },
+            "calendar_qtr_desc": {
+              "type": "utf8",
+              "hash": "e7081d21e9340d0d"
+            },
+            "calendar_qtr_id": {
+              "type": "int32",
+              "hash": "a8dbb6b50ce7af87"
+            },
+            "calendar_week_desc": {
+              "type": "utf8",
+              "hash": "7d70db37cca995fc"
+            },
+            "calendar_week_id": {
+              "type": "int32",
+              "hash": "ab4d18844691b3c5"
+            },
+            "calendar_year_desc": {
+              "type": "utf8",
+              "hash": "47bd886c3993b7eb"
+            },
+            "calendar_year_id": {
+              "type": "int32",
+              "hash": "2831655edcfbdfff"
+            },
+            "date_desc": {
+              "type": "utf8",
+              "hash": "863fe460c698d93b"
+            },
+            "date_value": {
+              "type": "date32",
+              "hash": "0ad0ad300a4dc8ff"
+            },
+            "day_of_week_desc": {
+              "type": "utf8",
+              "hash": "1ad205da2331ffa3"
+            },
+            "day_of_week_num": {
+              "type": "int32",
+              "hash": "dd4c237626a86e70"
+            },
+            "fiscal_qtr_desc": {
+              "type": "utf8",
+              "hash": "d46eb465caafc382"
+            },
+            "fiscal_qtr_id": {
+              "type": "int32",
+              "hash": "af40fb8e0f2b8eb6"
+            },
+            "fiscal_year_desc": {
+              "type": "utf8",
+              "hash": "e8256983e5e4de54"
+            },
+            "fiscal_year_id": {
+              "type": "int32",
+              "hash": "7d819e736022ab32"
+            },
+            "holiday_flag": {
+              "type": "bool",
+              "hash": "9872c4fb245eff54"
+            },
+            "sk_date_id": {
+              "type": "int64",
+              "hash": "0a37810e1a5bdd89"
+            }
+          }
+        },
+        "dim_security": {
+          "rows": 1227,
+          "hash": "f2a442d7554c6c0e",
+          "columns": {
+            "dividend": {
+              "type": "double",
+              "hash": "19087c2d95378e3f"
+            },
+            "effective_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "fbb430fb4d073abc"
+            },
+            "end_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "6f5ac57436c9181b"
+            },
+            "exchange_id": {
+              "type": "utf8",
+              "hash": "0252680265c82838"
+            },
+            "first_exchange_date": {
+              "type": "date32",
+              "hash": "ac6b782ee82322f8"
+            },
+            "first_trade_date": {
+              "type": "date32",
+              "hash": "b2c9c033c3f80032"
+            },
+            "is_current": {
+              "type": "bool",
+              "hash": "9ae5e2f00a213740"
+            },
+            "issue": {
+              "type": "utf8",
+              "hash": "6cb01aa6c8c8fa92"
+            },
+            "name": {
+              "type": "utf8",
+              "hash": "148209aacd11f345"
+            },
+            "shares_outstanding": {
+              "type": "int64",
+              "hash": "c56c36504bf95cc6"
+            },
+            "sk_company_id": {
+              "type": "utf8",
+              "hash": "c34ccc375a75b8b5"
+            },
+            "sk_security_id": {
+              "type": "utf8",
+              "hash": "a823c10dab8a8022"
+            },
+            "status": {
+              "type": "utf8",
+              "hash": "3f40bcb08ca1eda9"
+            },
+            "symbol": {
+              "type": "utf8",
+              "hash": "3694d0b973bb6f67"
+            }
+          }
+        },
+        "dim_trade": {
+          "rows": 982180,
+          "hash": "2c96f16c41a6e8e5",
+          "columns": {
+            "effective_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "ffad0a36f196f910"
+            },
+            "end_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "119d7a5759ba3318"
+            },
+            "executed_by": {
+              "type": "utf8",
+              "hash": "d490f898521800cf"
+            },
+            "is_current": {
+              "type": "bool",
+              "hash": "a2c38ea9a8bf3864"
+            },
+            "sk_trade_id": {
+              "type": "utf8",
+              "hash": "f675eda13184e95a"
+            },
+            "status": {
+              "type": "utf8",
+              "hash": "58e0b1d4691081c5"
+            },
+            "trade_id": {
+              "type": "int64",
+              "hash": "57aac6c2aa344265"
+            },
+            "transaction_type": {
+              "type": "utf8",
+              "hash": "c9e047fc05a526a0"
+            },
+            "type": {
+              "type": "utf8",
+              "hash": "fee2a8c32aefa632"
+            }
+          }
+        },
+        "fact_cash_balances": {
+          "rows": 229343,
+          "hash": "bfd58591d80ac11b",
+          "columns": {
+            "amount": {
+              "type": "double",
+              "hash": "0cf9619f705f1feb"
+            },
+            "description": {
+              "type": "utf8",
+              "hash": "8547d69ea6add606"
+            },
+            "sk_account_id": {
+              "type": "utf8",
+              "hash": "cd952e7413a6bd7a"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "8e3ddfd8e0084da9"
+            },
+            "sk_transaction_date": {
+              "type": "date32",
+              "hash": "d7bccb38a4d06a2b"
+            }
+          }
+        },
+        "fact_cash_transactions": {
+          "rows": 229343,
+          "hash": "b2eab4ad663d8f24",
+          "columns": {
+            "amount": {
+              "type": "double",
+              "hash": "0cf9619f705f1feb"
+            },
+            "description": {
+              "type": "utf8",
+              "hash": "8547d69ea6add606"
+            },
+            "sk_account_id": {
+              "type": "utf8",
+              "hash": "cd952e7413a6bd7a"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "8e3ddfd8e0084da9"
+            },
+            "sk_transaction_date": {
+              "type": "date32",
+              "hash": "d7bccb38a4d06a2b"
+            },
+            "transaction_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "7c12e83b2bebde5b"
+            }
+          }
+        },
+        "fact_holdings": {
+          "rows": 912231,
+          "hash": "2206512b5686e83b",
+          "columns": {
+            "current_bid_price": {
+              "type": "double",
+              "hash": "f8e30062d73d3a77"
+            },
+            "current_commission": {
+              "type": "double",
+              "hash": "06b4dbcd696df82e"
+            },
+            "current_fee": {
+              "type": "double",
+              "hash": "932e83ed99e4eef2"
+            },
+            "current_holding": {
+              "type": "int32",
+              "hash": "020c6d24051c5299"
+            },
+            "current_price": {
+              "type": "double",
+              "hash": "c9d2dd18e709a1cd"
+            },
+            "sk_account_id": {
+              "type": "utf8",
+              "hash": "ff9cb3b8782af9dc"
+            },
+            "sk_current_trade_id": {
+              "type": "utf8",
+              "hash": "e38dcd1234a7f773"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "d662cdef7d12f3e0"
+            },
+            "sk_security_id": {
+              "type": "utf8",
+              "hash": "d75a8a946795a9e6"
+            },
+            "sk_trade_date": {
+              "type": "date32",
+              "hash": "8d6b84f9d8959aa3"
+            },
+            "sk_trade_id": {
+              "type": "utf8",
+              "hash": "2095750162165c93"
+            },
+            "trade_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "627e7fa3d0024386"
+            }
+          }
+        },
+        "fact_trade": {
+          "rows": 129983,
+          "hash": "0875f547f2920bd9",
+          "columns": {
+            "bid_price": {
+              "type": "double",
+              "hash": "1a2c007271619eb4"
+            },
+            "close_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "68d16c578b3ac594"
+            },
+            "commission": {
+              "type": "double",
+              "hash": "6720eda0ec565772"
+            },
+            "create_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "95a504c7c9256885"
+            },
+            "executed_by": {
+              "type": "utf8",
+              "hash": "1e62069bafa2d7d5"
+            },
+            "fee": {
+              "type": "double",
+              "hash": "055c8d4a48cfc0aa"
+            },
+            "quantity": {
+              "type": "int32",
+              "hash": "92552cc1aa9f8c48"
+            },
+            "sk_account_id": {
+              "type": "utf8",
+              "hash": "c57b0f87c3a347a0"
+            },
+            "sk_broker_id": {
+              "type": "utf8",
+              "hash": "63cf561171c95400"
+            },
+            "sk_close_date": {
+              "type": "date32",
+              "hash": "4f79d4de9c8313e6"
+            },
+            "sk_create_date": {
+              "type": "date32",
+              "hash": "98989c6417e41a6b"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "c630b1dd70abd2fc"
+            },
+            "sk_security_id": {
+              "type": "utf8",
+              "hash": "625caf0e85a8acaa"
+            },
+            "sk_trade_id": {
+              "type": "utf8",
+              "hash": "23725831d2a274ee"
+            },
+            "tax": {
+              "type": "double",
+              "hash": "039b2fa2b23a0cd9"
+            },
+            "trade_price": {
+              "type": "double",
+              "hash": "de343435c4609627"
+            }
+          }
+        },
+        "fact_watches": {
+          "rows": 456028,
+          "hash": "23d3473bd12ef26e",
+          "columns": {
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "e7e744636d8ee33e"
+            },
+            "sk_date_placed": {
+              "type": "date32",
+              "hash": "052b54fc5109f7fd"
+            },
+            "sk_date_removed": {
+              "type": "date32",
+              "hash": "de5e51f42c916815"
+            },
+            "sk_security_id": {
+              "type": "utf8",
+              "hash": "83289e7ed782f105"
+            },
+            "watch_cnt": {
+              "type": "int32",
+              "hash": "7d7861f5ed6210cc"
+            }
+          }
+        },
+        "market_volatility": {
+          "rows": 1796,
+          "hash": "35d50ce79a6c9e08",
+          "columns": {
+            "avg_daily_return": {
+              "type": "double",
+              "hash": "d60d3fc11ff85abe"
+            },
+            "avg_intraday_range": {
+              "type": "double",
+              "hash": "f2ff7a32a6f165c7"
+            },
+            "avg_volume": {
+              "type": "double",
+              "hash": "08115151fb1f93ee"
+            },
+            "dm_s_symb": {
+              "type": "utf8",
+              "hash": "890331fc39d42b28"
+            },
+            "max_intraday_range": {
+              "type": "double",
+              "hash": "038116c18b3bf73e"
+            },
+            "pct_market_volume": {
+              "type": "decimal(38,6)",
+              "hash": "42e91ee090d2f516"
+            },
+            "rank_by_volatility": {
+              "type": "int64",
+              "hash": "89bbb841a3913c5b"
+            },
+            "rank_by_volume": {
+              "type": "int64",
+              "hash": "89bbb841a3913c5b"
+            },
+            "return_volatility": {
+              "type": "double",
+              "hash": "a5ee99adb32fdb44"
+            },
+            "total_volume": {
+              "type": "int64",
+              "hash": "ec8cf1937603104d"
+            },
+            "trading_days": {
+              "type": "int64",
+              "hash": "791794e59e083b98"
+            },
+            "unique_trading_dates": {
+              "type": "int64",
+              "hash": "791794e59e083b98"
+            },
+            "volatility_z_score": {
+              "type": "double",
+              "hash": "1be2b4f9ab02f7e6"
+            },
+            "volume_volatility": {
+              "type": "double",
+              "hash": "7006dafdf3fcc4ea"
+            }
+          }
+        },
+        "trade_volume_stats": {
+          "rows": 181,
+          "hash": "b5c4a7ebb31e4e4c",
+          "columns": {
+            "active_days": {
+              "type": "int64",
+              "hash": "a5ac1754d23e211f"
+            },
+            "avg_commission": {
+              "type": "double",
+              "hash": "d99a50570ef5120c"
+            },
+            "avg_fee": {
+              "type": "double",
+              "hash": "6f24c929ab7e00dc"
+            },
+            "avg_price": {
+              "type": "double",
+              "hash": "e05bfe2c00a21f89"
+            },
+            "max_price": {
+              "type": "double",
+              "hash": "b981bc57a10117b2"
+            },
+            "min_price": {
+              "type": "double",
+              "hash": "4441b96c1e8887a2"
+            },
+            "notional_z_score": {
+              "type": "double",
+              "hash": "7ad134a20a0f434e"
+            },
+            "pct_of_notional": {
+              "type": "double",
+              "hash": "f757013cf708a305"
+            },
+            "pct_of_trades": {
+              "type": "decimal(38,6)",
+              "hash": "2391e8c3d0dea49d"
+            },
+            "price_stddev": {
+              "type": "double",
+              "hash": "18a41181dabed52e"
+            },
+            "rank_by_diversity": {
+              "type": "int64",
+              "hash": "422b4f0ada26d81a"
+            },
+            "rank_by_notional": {
+              "type": "int64",
+              "hash": "152395060236de17"
+            },
+            "rank_by_volume": {
+              "type": "int64",
+              "hash": "09f2e6312dde5170"
+            },
+            "sk_company_id": {
+              "type": "utf8",
+              "hash": "c322f873de9a325c"
+            },
+            "sk_security_id": {
+              "type": "utf8",
+              "hash": "de05ee525d3e7226"
+            },
+            "symbol": {
+              "type": "utf8",
+              "hash": "8e2b8b1a54080927"
+            },
+            "total_cost": {
+              "type": "double",
+              "hash": "53988ad89777199b"
+            },
+            "total_notional": {
+              "type": "double",
+              "hash": "cee0580209f1fea7"
+            },
+            "total_volume": {
+              "type": "int64",
+              "hash": "c3e10f4a253bc704"
+            },
+            "trade_count": {
+              "type": "int64",
+              "hash": "50b84d34e580bd84"
+            },
+            "unique_accounts": {
+              "type": "int64",
+              "hash": "698aa88d0443abf0"
+            },
+            "unique_brokers": {
+              "type": "int64",
+              "hash": "7ca1bbf114605f7f"
+            },
+            "volume_z_score": {
+              "type": "double",
+              "hash": "558e7e0f211c3293"
+            }
+          }
+        }
+      }
+    },
+    {
+      "batch": 2,
+      "views": {
+        "broker_performance": {
+          "rows": 23,
+          "hash": "d00903324a6ea5fe",
+          "columns": {
+            "active_days": {
+              "type": "int64",
+              "hash": "17ddc1521a4b376e"
+            },
+            "avg_commission": {
+              "type": "double",
+              "hash": "c3c6309466c0a88a"
+            },
+            "avg_fee": {
+              "type": "double",
+              "hash": "1881cf608238161c"
+            },
+            "avg_trade_price": {
+              "type": "double",
+              "hash": "61ab583fae63706d"
+            },
+            "broker_id": {
+              "type": "utf8",
+              "hash": "54908d0c0ab9629d"
+            },
+            "customer_z_score": {
+              "type": "double",
+              "hash": "932763a7da9f8821"
+            },
+            "first_name": {
+              "type": "utf8",
+              "hash": "409d916881dd2a8d"
+            },
+            "last_name": {
+              "type": "utf8",
+              "hash": "fbc08e7a65e80329"
+            },
+            "notional_z_score": {
+              "type": "double",
+              "hash": "73ea9c0f6e30b219"
+            },
+            "pct_of_notional": {
+              "type": "double",
+              "hash": "cb11af0c790d043d"
+            },
+            "pct_of_trades": {
+              "type": "decimal(38,6)",
+              "hash": "bd4c08b1f36f43e5"
+            },
+            "rank_by_commission": {
+              "type": "int64",
+              "hash": "dfb4f55cc65c991b"
+            },
+            "rank_by_customers": {
+              "type": "int64",
+              "hash": "a78bb939193cb1f3"
+            },
+            "rank_by_notional": {
+              "type": "int64",
+              "hash": "dfb4f55cc65c991b"
+            },
+            "sk_broker_id": {
+              "type": "utf8",
+              "hash": "5d2d248fd5a881b6"
+            },
+            "total_commission": {
+              "type": "double",
+              "hash": "5ffe71b865844eba"
+            },
+            "total_fees": {
+              "type": "double",
+              "hash": "24dc1c4296442607"
+            },
+            "total_notional": {
+              "type": "double",
+              "hash": "6ec31c8c96cd1000"
+            },
+            "total_volume": {
+              "type": "int64",
+              "hash": "eaf6fc2b4db9411f"
+            },
+            "trade_count": {
+              "type": "int64",
+              "hash": "17ddc1521a4b376e"
+            },
+            "unique_accounts": {
+              "type": "int64",
+              "hash": "a78bb939193cb1f3"
+            },
+            "unique_customers": {
+              "type": "int64",
+              "hash": "a78bb939193cb1f3"
+            },
+            "unique_securities": {
+              "type": "int64",
+              "hash": "fe0bde261d4f225f"
+            }
+          }
+        },
+        "customer_concentration": {
+          "rows": 563,
+          "hash": "c0dca449b0503552",
+          "columns": {
+            "concentration_pct": {
+              "type": "double",
+              "hash": "cda9831c9db00d1c"
+            },
+            "largest_position": {
+              "type": "double",
+              "hash": "1929281f58a7d39c"
+            },
+            "num_accounts": {
+              "type": "int64",
+              "hash": "cc8e9141eb4195af"
+            },
+            "num_securities": {
+              "type": "int64",
+              "hash": "681174ad8e4296a5"
+            },
+            "pct_of_market": {
+              "type": "double",
+              "hash": "85577a8fae852832"
+            },
+            "portfolio_z_score": {
+              "type": "double",
+              "hash": "c9d623170073d6a5"
+            },
+            "rank_by_diversity": {
+              "type": "int64",
+              "hash": "a13ea164da5ba618"
+            },
+            "rank_by_portfolio": {
+              "type": "int64",
+              "hash": "d2d4533fd4b2582e"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "17376ee006048818"
+            },
+            "total_costs": {
+              "type": "double",
+              "hash": "b441d9255484a672"
+            },
+            "total_portfolio_value": {
+              "type": "double",
+              "hash": "492291ecffa29ef9"
+            },
+            "total_trades": {
+              "type": "int64",
+              "hash": "2b2a38b058744e0f"
+            }
+          }
+        },
+        "dim_account": {
+          "rows": 11056,
+          "hash": "25b844b2ee454b92",
+          "columns": {
+            "account_desc": {
+              "type": "utf8",
+              "hash": "0aeb444607b27280"
+            },
+            "account_id": {
+              "type": "int64",
+              "hash": "81b565b6a408201a"
+            },
+            "effective_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "2c97fe93032011b1"
+            },
+            "end_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "79ba373e4bfb47f2"
+            },
+            "is_current": {
+              "type": "bool",
+              "hash": "300ebb697282a320"
+            },
+            "sk_account_id": {
+              "type": "utf8",
+              "hash": "71141d4808aee6f0"
+            },
+            "sk_broker_id": {
+              "type": "utf8",
+              "hash": "c3c52ed9581e0e87"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "36200229624a3666"
+            },
+            "status": {
+              "type": "utf8",
+              "hash": "3768a1942ec2af90"
+            },
+            "tax_status": {
+              "type": "int32",
+              "hash": "18dcb7768ffb7adc"
+            }
+          }
+        },
+        "dim_broker": {
+          "rows": 15000,
+          "hash": "dffda08176d2ef1f",
+          "columns": {
+            "branch": {
+              "type": "utf8",
+              "hash": "a0f62060c647b4d1"
+            },
+            "broker_id": {
+              "type": "utf8",
+              "hash": "11caf2f2fb40ca96"
+            },
+            "first_name": {
+              "type": "utf8",
+              "hash": "478b4480b374d9f0"
+            },
+            "job_code": {
+              "type": "utf8",
+              "hash": "ab7c3a3fa5b3c01f"
+            },
+            "last_name": {
+              "type": "utf8",
+              "hash": "8c17ad5a0722964e"
+            },
+            "manager_id": {
+              "type": "utf8",
+              "hash": "6582c8b6ee9dc2cf"
+            },
+            "middle_initial": {
+              "type": "utf8",
+              "hash": "12ffcd1843f07632"
+            },
+            "office": {
+              "type": "utf8",
+              "hash": "c0d48d7b96b9be97"
+            },
+            "phone": {
+              "type": "utf8",
+              "hash": "3118eef59c846b06"
+            },
+            "sk_broker_id": {
+              "type": "utf8",
+              "hash": "ab7ea63a476f028e"
+            }
+          }
+        },
+        "dim_company": {
+          "rows": 1500,
+          "hash": "4d096b85fc9d9b02",
+          "columns": {
+            "address_line1": {
+              "type": "utf8",
+              "hash": "a7af46ae1f9f2a00"
+            },
+            "address_line2": {
+              "type": "utf8",
+              "hash": "d5189e61f6d5a46f"
+            },
+            "ceo": {
+              "type": "utf8",
+              "hash": "cf888899878a5223"
+            },
+            "city": {
+              "type": "utf8",
+              "hash": "a2c795e3822ce28a"
+            },
+            "company_id": {
+              "type": "utf8",
+              "hash": "59aba0eab7182e76"
+            },
+            "country": {
+              "type": "utf8",
+              "hash": "269f9216e3195a21"
+            },
+            "description": {
+              "type": "utf8",
+              "hash": "24d163dd7b66830f"
+            },
+            "effective_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "d05e987734791311"
+            },
+            "end_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "412079aed17677c3"
+            },
+            "founding_date": {
+              "type": "date32",
+              "hash": "397a8d9ea6463032"
+            },
+            "industry": {
+              "type": "utf8",
+              "hash": "0b231f40fd011c5d"
+            },
+            "is_current": {
+              "type": "bool",
+              "hash": "a08653335f6c57f0"
+            },
+            "is_lowgrade": {
+              "type": "bool",
+              "hash": "0ee6ba14aab00132"
+            },
+            "name": {
+              "type": "utf8",
+              "hash": "47205b328a3b8cf7"
+            },
+            "postal_code": {
+              "type": "utf8",
+              "hash": "5caa776ca28a230c"
+            },
+            "sk_company_id": {
+              "type": "utf8",
+              "hash": "802b45ab06e96964"
+            },
+            "sp_rating": {
+              "type": "utf8",
+              "hash": "ee9f55dcb4a0d993"
+            },
+            "state_province": {
+              "type": "utf8",
+              "hash": "d00127fdd0a1257c"
+            },
+            "status": {
+              "type": "utf8",
+              "hash": "f09ca5c6828ac8b8"
+            }
+          }
+        },
+        "dim_customer": {
+          "rows": 6441,
+          "hash": "f1a753a99cc73f1f",
+          "columns": {
+            "address_line1": {
+              "type": "utf8",
+              "hash": "ce2c25b3eaf37a3a"
+            },
+            "address_line2": {
+              "type": "utf8",
+              "hash": "2d1dc4c86c2b53fd"
+            },
+            "agency_id": {
+              "type": "utf8",
+              "hash": "7dde436094ac77a8"
+            },
+            "alternate_email": {
+              "type": "utf8",
+              "hash": "06d00ae11c0a98d3"
+            },
+            "city": {
+              "type": "utf8",
+              "hash": "315d91fc5927d007"
+            },
+            "country": {
+              "type": "utf8",
+              "hash": "77457c8ad4e233ef"
+            },
+            "credit_rating": {
+              "type": "int32",
+              "hash": "7dde436094ac77a8"
+            },
+            "customer_id": {
+              "type": "int64",
+              "hash": "dfd9cf1da874dba6"
+            },
+            "dob": {
+              "type": "date32",
+              "hash": "674cdf20f4c9ac09"
+            },
+            "effective_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "c983532060423da5"
+            },
+            "end_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "9dce1b7119c15af6"
+            },
+            "first_name": {
+              "type": "utf8",
+              "hash": "22fe251b5b23eb55"
+            },
+            "gender": {
+              "type": "utf8",
+              "hash": "724225abd12fa614"
+            },
+            "is_current": {
+              "type": "bool",
+              "hash": "bbc440d5eed0839c"
+            },
+            "last_name": {
+              "type": "utf8",
+              "hash": "a3e8b9bd8283a3cf"
+            },
+            "local_tax_rate": {
+              "type": "float",
+              "hash": "616088ef59d043d8"
+            },
+            "local_tax_rate_name": {
+              "type": "utf8",
+              "hash": "6870508e972806b4"
+            },
+            "middleinitial": {
+              "type": "utf8",
+              "hash": "ceeb7ad76b5d60cf"
+            },
+            "national_tax_rate": {
+              "type": "float",
+              "hash": "df2da268480e0f6a"
+            },
+            "national_tax_rate_name": {
+              "type": "utf8",
+              "hash": "e0396a3dca722e38"
+            },
+            "net_worth": {
+              "type": "int32",
+              "hash": "7dde436094ac77a8"
+            },
+            "phone1": {
+              "type": "utf8",
+              "hash": "50950a15fc6d951c"
+            },
+            "phone2": {
+              "type": "utf8",
+              "hash": "5d483cd651751358"
+            },
+            "phone3": {
+              "type": "utf8",
+              "hash": "6a3ed90071d94d87"
+            },
+            "postal_code": {
+              "type": "utf8",
+              "hash": "5a6a4fb7a79c43d8"
+            },
+            "primary_email": {
+              "type": "utf8",
+              "hash": "8670b792128aa854"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "4291b8d12132f063"
+            },
+            "state_province": {
+              "type": "utf8",
+              "hash": "139a12318a1f59d1"
+            },
+            "status": {
+              "type": "utf8",
+              "hash": "c7cd470d91932353"
+            },
+            "tax_id": {
+              "type": "utf8",
+              "hash": "d3f90e7c41b156ac"
+            },
+            "tier": {
+              "type": "int32",
+              "hash": "1e2f278292015c70"
+            }
+          }
+        },
+        "dim_date": {
+          "rows": 25933,
+          "hash": "afc9d740d4971629",
+          "columns": {
+            "calendar_month_desc": {
+              "type": "utf8",
+              "hash": "0d7c3059f2700f47"
+            },
+            "calendar_month_id": {
+              "type": "int32",
+              "hash": "35eba7e3b5fa7561"
+            },
+            "calendar_qtr_desc": {
+              "type": "utf8",
+              "hash": "e7081d21e9340d0d"
+            },
+            "calendar_qtr_id": {
+              "type": "int32",
+              "hash": "a8dbb6b50ce7af87"
+            },
+            "calendar_week_desc": {
+              "type": "utf8",
+              "hash": "7d70db37cca995fc"
+            },
+            "calendar_week_id": {
+              "type": "int32",
+              "hash": "ab4d18844691b3c5"
+            },
+            "calendar_year_desc": {
+              "type": "utf8",
+              "hash": "47bd886c3993b7eb"
+            },
+            "calendar_year_id": {
+              "type": "int32",
+              "hash": "2831655edcfbdfff"
+            },
+            "date_desc": {
+              "type": "utf8",
+              "hash": "863fe460c698d93b"
+            },
+            "date_value": {
+              "type": "date32",
+              "hash": "0ad0ad300a4dc8ff"
+            },
+            "day_of_week_desc": {
+              "type": "utf8",
+              "hash": "1ad205da2331ffa3"
+            },
+            "day_of_week_num": {
+              "type": "int32",
+              "hash": "dd4c237626a86e70"
+            },
+            "fiscal_qtr_desc": {
+              "type": "utf8",
+              "hash": "d46eb465caafc382"
+            },
+            "fiscal_qtr_id": {
+              "type": "int32",
+              "hash": "af40fb8e0f2b8eb6"
+            },
+            "fiscal_year_desc": {
+              "type": "utf8",
+              "hash": "e8256983e5e4de54"
+            },
+            "fiscal_year_id": {
+              "type": "int32",
+              "hash": "7d819e736022ab32"
+            },
+            "holiday_flag": {
+              "type": "bool",
+              "hash": "9872c4fb245eff54"
+            },
+            "sk_date_id": {
+              "type": "int64",
+              "hash": "0a37810e1a5bdd89"
+            }
+          }
+        },
+        "dim_security": {
+          "rows": 1227,
+          "hash": "f2a442d7554c6c0e",
+          "columns": {
+            "dividend": {
+              "type": "double",
+              "hash": "19087c2d95378e3f"
+            },
+            "effective_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "fbb430fb4d073abc"
+            },
+            "end_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "6f5ac57436c9181b"
+            },
+            "exchange_id": {
+              "type": "utf8",
+              "hash": "0252680265c82838"
+            },
+            "first_exchange_date": {
+              "type": "date32",
+              "hash": "ac6b782ee82322f8"
+            },
+            "first_trade_date": {
+              "type": "date32",
+              "hash": "b2c9c033c3f80032"
+            },
+            "is_current": {
+              "type": "bool",
+              "hash": "9ae5e2f00a213740"
+            },
+            "issue": {
+              "type": "utf8",
+              "hash": "6cb01aa6c8c8fa92"
+            },
+            "name": {
+              "type": "utf8",
+              "hash": "148209aacd11f345"
+            },
+            "shares_outstanding": {
+              "type": "int64",
+              "hash": "c56c36504bf95cc6"
+            },
+            "sk_company_id": {
+              "type": "utf8",
+              "hash": "c34ccc375a75b8b5"
+            },
+            "sk_security_id": {
+              "type": "utf8",
+              "hash": "a823c10dab8a8022"
+            },
+            "status": {
+              "type": "utf8",
+              "hash": "3f40bcb08ca1eda9"
+            },
+            "symbol": {
+              "type": "utf8",
+              "hash": "3694d0b973bb6f67"
+            }
+          }
+        },
+        "dim_trade": {
+          "rows": 982186,
+          "hash": "e5288caade2bb5d1",
+          "columns": {
+            "effective_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "0b590d13a7dfc0b6"
+            },
+            "end_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "39a528cce4cb634e"
+            },
+            "executed_by": {
+              "type": "utf8",
+              "hash": "00422653375b94bd"
+            },
+            "is_current": {
+              "type": "bool",
+              "hash": "be80c938f60a7754"
+            },
+            "sk_trade_id": {
+              "type": "utf8",
+              "hash": "cdd04a18bef0a832"
+            },
+            "status": {
+              "type": "utf8",
+              "hash": "2fe0c12ae07eae32"
+            },
+            "trade_id": {
+              "type": "int64",
+              "hash": "9f28e22deb7c8ef3"
+            },
+            "transaction_type": {
+              "type": "utf8",
+              "hash": "c0012bf62ce392fe"
+            },
+            "type": {
+              "type": "utf8",
+              "hash": "eef763175fb704f8"
+            }
+          }
+        },
+        "fact_cash_balances": {
+          "rows": 229343,
+          "hash": "bfd58591d80ac11b",
+          "columns": {
+            "amount": {
+              "type": "double",
+              "hash": "0cf9619f705f1feb"
+            },
+            "description": {
+              "type": "utf8",
+              "hash": "8547d69ea6add606"
+            },
+            "sk_account_id": {
+              "type": "utf8",
+              "hash": "cd952e7413a6bd7a"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "8e3ddfd8e0084da9"
+            },
+            "sk_transaction_date": {
+              "type": "date32",
+              "hash": "d7bccb38a4d06a2b"
+            }
+          }
+        },
+        "fact_cash_transactions": {
+          "rows": 229343,
+          "hash": "b2eab4ad663d8f24",
+          "columns": {
+            "amount": {
+              "type": "double",
+              "hash": "0cf9619f705f1feb"
+            },
+            "description": {
+              "type": "utf8",
+              "hash": "8547d69ea6add606"
+            },
+            "sk_account_id": {
+              "type": "utf8",
+              "hash": "cd952e7413a6bd7a"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "8e3ddfd8e0084da9"
+            },
+            "sk_transaction_date": {
+              "type": "date32",
+              "hash": "d7bccb38a4d06a2b"
+            },
+            "transaction_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "7c12e83b2bebde5b"
+            }
+          }
+        },
+        "fact_holdings": {
+          "rows": 912231,
+          "hash": "2206512b5686e83b",
+          "columns": {
+            "current_bid_price": {
+              "type": "double",
+              "hash": "f8e30062d73d3a77"
+            },
+            "current_commission": {
+              "type": "double",
+              "hash": "06b4dbcd696df82e"
+            },
+            "current_fee": {
+              "type": "double",
+              "hash": "932e83ed99e4eef2"
+            },
+            "current_holding": {
+              "type": "int32",
+              "hash": "020c6d24051c5299"
+            },
+            "current_price": {
+              "type": "double",
+              "hash": "c9d2dd18e709a1cd"
+            },
+            "sk_account_id": {
+              "type": "utf8",
+              "hash": "ff9cb3b8782af9dc"
+            },
+            "sk_current_trade_id": {
+              "type": "utf8",
+              "hash": "e38dcd1234a7f773"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "d662cdef7d12f3e0"
+            },
+            "sk_security_id": {
+              "type": "utf8",
+              "hash": "d75a8a946795a9e6"
+            },
+            "sk_trade_date": {
+              "type": "date32",
+              "hash": "8d6b84f9d8959aa3"
+            },
+            "sk_trade_id": {
+              "type": "utf8",
+              "hash": "2095750162165c93"
+            },
+            "trade_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "627e7fa3d0024386"
+            }
+          }
+        },
+        "fact_trade": {
+          "rows": 129983,
+          "hash": "0875f547f2920bd9",
+          "columns": {
+            "bid_price": {
+              "type": "double",
+              "hash": "1a2c007271619eb4"
+            },
+            "close_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "68d16c578b3ac594"
+            },
+            "commission": {
+              "type": "double",
+              "hash": "6720eda0ec565772"
+            },
+            "create_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "95a504c7c9256885"
+            },
+            "executed_by": {
+              "type": "utf8",
+              "hash": "1e62069bafa2d7d5"
+            },
+            "fee": {
+              "type": "double",
+              "hash": "055c8d4a48cfc0aa"
+            },
+            "quantity": {
+              "type": "int32",
+              "hash": "92552cc1aa9f8c48"
+            },
+            "sk_account_id": {
+              "type": "utf8",
+              "hash": "c57b0f87c3a347a0"
+            },
+            "sk_broker_id": {
+              "type": "utf8",
+              "hash": "63cf561171c95400"
+            },
+            "sk_close_date": {
+              "type": "date32",
+              "hash": "4f79d4de9c8313e6"
+            },
+            "sk_create_date": {
+              "type": "date32",
+              "hash": "98989c6417e41a6b"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "c630b1dd70abd2fc"
+            },
+            "sk_security_id": {
+              "type": "utf8",
+              "hash": "625caf0e85a8acaa"
+            },
+            "sk_trade_id": {
+              "type": "utf8",
+              "hash": "23725831d2a274ee"
+            },
+            "tax": {
+              "type": "double",
+              "hash": "039b2fa2b23a0cd9"
+            },
+            "trade_price": {
+              "type": "double",
+              "hash": "de343435c4609627"
+            }
+          }
+        },
+        "fact_watches": {
+          "rows": 456039,
+          "hash": "7f4c726025e72386",
+          "columns": {
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "da92608032aba1f2"
+            },
+            "sk_date_placed": {
+              "type": "date32",
+              "hash": "9bdbabeb05cdebe1"
+            },
+            "sk_date_removed": {
+              "type": "date32",
+              "hash": "fe127aefd211f715"
+            },
+            "sk_security_id": {
+              "type": "utf8",
+              "hash": "74522bb05454cfcc"
+            },
+            "watch_cnt": {
+              "type": "int32",
+              "hash": "cd99d0ce73e34483"
+            }
+          }
+        },
+        "market_volatility": {
+          "rows": 1796,
+          "hash": "bad62efc46c881c9",
+          "columns": {
+            "avg_daily_return": {
+              "type": "double",
+              "hash": "a18298b629f61009"
+            },
+            "avg_intraday_range": {
+              "type": "double",
+              "hash": "c3807bab9bb261d1"
+            },
+            "avg_volume": {
+              "type": "double",
+              "hash": "733afc8d9ba84cba"
+            },
+            "dm_s_symb": {
+              "type": "utf8",
+              "hash": "890331fc39d42b28"
+            },
+            "max_intraday_range": {
+              "type": "double",
+              "hash": "038116c18b3bf73e"
+            },
+            "pct_market_volume": {
+              "type": "decimal(38,6)",
+              "hash": "b87509e8315b8a1f"
+            },
+            "rank_by_volatility": {
+              "type": "int64",
+              "hash": "89bbb841a3913c5b"
+            },
+            "rank_by_volume": {
+              "type": "int64",
+              "hash": "89bbb841a3913c5b"
+            },
+            "return_volatility": {
+              "type": "double",
+              "hash": "11057fac27bce980"
+            },
+            "total_volume": {
+              "type": "int64",
+              "hash": "763ae2846c0f543d"
+            },
+            "trading_days": {
+              "type": "int64",
+              "hash": "6849adc09efb586a"
+            },
+            "unique_trading_dates": {
+              "type": "int64",
+              "hash": "6849adc09efb586a"
+            },
+            "volatility_z_score": {
+              "type": "double",
+              "hash": "732693688fc009ad"
+            },
+            "volume_volatility": {
+              "type": "double",
+              "hash": "cfee6839d7bbbd24"
+            }
+          }
+        },
+        "trade_volume_stats": {
+          "rows": 181,
+          "hash": "b5c4a7ebb31e4e4c",
+          "columns": {
+            "active_days": {
+              "type": "int64",
+              "hash": "a5ac1754d23e211f"
+            },
+            "avg_commission": {
+              "type": "double",
+              "hash": "d99a50570ef5120c"
+            },
+            "avg_fee": {
+              "type": "double",
+              "hash": "6f24c929ab7e00dc"
+            },
+            "avg_price": {
+              "type": "double",
+              "hash": "e05bfe2c00a21f89"
+            },
+            "max_price": {
+              "type": "double",
+              "hash": "b981bc57a10117b2"
+            },
+            "min_price": {
+              "type": "double",
+              "hash": "4441b96c1e8887a2"
+            },
+            "notional_z_score": {
+              "type": "double",
+              "hash": "7ad134a20a0f434e"
+            },
+            "pct_of_notional": {
+              "type": "double",
+              "hash": "f757013cf708a305"
+            },
+            "pct_of_trades": {
+              "type": "decimal(38,6)",
+              "hash": "2391e8c3d0dea49d"
+            },
+            "price_stddev": {
+              "type": "double",
+              "hash": "18a41181dabed52e"
+            },
+            "rank_by_diversity": {
+              "type": "int64",
+              "hash": "422b4f0ada26d81a"
+            },
+            "rank_by_notional": {
+              "type": "int64",
+              "hash": "152395060236de17"
+            },
+            "rank_by_volume": {
+              "type": "int64",
+              "hash": "09f2e6312dde5170"
+            },
+            "sk_company_id": {
+              "type": "utf8",
+              "hash": "c322f873de9a325c"
+            },
+            "sk_security_id": {
+              "type": "utf8",
+              "hash": "de05ee525d3e7226"
+            },
+            "symbol": {
+              "type": "utf8",
+              "hash": "8e2b8b1a54080927"
+            },
+            "total_cost": {
+              "type": "double",
+              "hash": "53988ad89777199b"
+            },
+            "total_notional": {
+              "type": "double",
+              "hash": "cee0580209f1fea7"
+            },
+            "total_volume": {
+              "type": "int64",
+              "hash": "c3e10f4a253bc704"
+            },
+            "trade_count": {
+              "type": "int64",
+              "hash": "50b84d34e580bd84"
+            },
+            "unique_accounts": {
+              "type": "int64",
+              "hash": "698aa88d0443abf0"
+            },
+            "unique_brokers": {
+              "type": "int64",
+              "hash": "7ca1bbf114605f7f"
+            },
+            "volume_z_score": {
+              "type": "double",
+              "hash": "558e7e0f211c3293"
+            }
+          }
+        }
+      }
+    },
+    {
+      "batch": 3,
+      "views": {
+        "broker_performance": {
+          "rows": 23,
+          "hash": "d00903324a6ea5fe",
+          "columns": {
+            "active_days": {
+              "type": "int64",
+              "hash": "17ddc1521a4b376e"
+            },
+            "avg_commission": {
+              "type": "double",
+              "hash": "c3c6309466c0a88a"
+            },
+            "avg_fee": {
+              "type": "double",
+              "hash": "1881cf608238161c"
+            },
+            "avg_trade_price": {
+              "type": "double",
+              "hash": "61ab583fae63706d"
+            },
+            "broker_id": {
+              "type": "utf8",
+              "hash": "54908d0c0ab9629d"
+            },
+            "customer_z_score": {
+              "type": "double",
+              "hash": "932763a7da9f8821"
+            },
+            "first_name": {
+              "type": "utf8",
+              "hash": "409d916881dd2a8d"
+            },
+            "last_name": {
+              "type": "utf8",
+              "hash": "fbc08e7a65e80329"
+            },
+            "notional_z_score": {
+              "type": "double",
+              "hash": "73ea9c0f6e30b219"
+            },
+            "pct_of_notional": {
+              "type": "double",
+              "hash": "cb11af0c790d043d"
+            },
+            "pct_of_trades": {
+              "type": "decimal(38,6)",
+              "hash": "bd4c08b1f36f43e5"
+            },
+            "rank_by_commission": {
+              "type": "int64",
+              "hash": "dfb4f55cc65c991b"
+            },
+            "rank_by_customers": {
+              "type": "int64",
+              "hash": "a78bb939193cb1f3"
+            },
+            "rank_by_notional": {
+              "type": "int64",
+              "hash": "dfb4f55cc65c991b"
+            },
+            "sk_broker_id": {
+              "type": "utf8",
+              "hash": "5d2d248fd5a881b6"
+            },
+            "total_commission": {
+              "type": "double",
+              "hash": "5ffe71b865844eba"
+            },
+            "total_fees": {
+              "type": "double",
+              "hash": "24dc1c4296442607"
+            },
+            "total_notional": {
+              "type": "double",
+              "hash": "6ec31c8c96cd1000"
+            },
+            "total_volume": {
+              "type": "int64",
+              "hash": "eaf6fc2b4db9411f"
+            },
+            "trade_count": {
+              "type": "int64",
+              "hash": "17ddc1521a4b376e"
+            },
+            "unique_accounts": {
+              "type": "int64",
+              "hash": "a78bb939193cb1f3"
+            },
+            "unique_customers": {
+              "type": "int64",
+              "hash": "a78bb939193cb1f3"
+            },
+            "unique_securities": {
+              "type": "int64",
+              "hash": "fe0bde261d4f225f"
+            }
+          }
+        },
+        "customer_concentration": {
+          "rows": 563,
+          "hash": "c0dca449b0503552",
+          "columns": {
+            "concentration_pct": {
+              "type": "double",
+              "hash": "cda9831c9db00d1c"
+            },
+            "largest_position": {
+              "type": "double",
+              "hash": "1929281f58a7d39c"
+            },
+            "num_accounts": {
+              "type": "int64",
+              "hash": "cc8e9141eb4195af"
+            },
+            "num_securities": {
+              "type": "int64",
+              "hash": "681174ad8e4296a5"
+            },
+            "pct_of_market": {
+              "type": "double",
+              "hash": "85577a8fae852832"
+            },
+            "portfolio_z_score": {
+              "type": "double",
+              "hash": "c9d623170073d6a5"
+            },
+            "rank_by_diversity": {
+              "type": "int64",
+              "hash": "a13ea164da5ba618"
+            },
+            "rank_by_portfolio": {
+              "type": "int64",
+              "hash": "d2d4533fd4b2582e"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "17376ee006048818"
+            },
+            "total_costs": {
+              "type": "double",
+              "hash": "b441d9255484a672"
+            },
+            "total_portfolio_value": {
+              "type": "double",
+              "hash": "492291ecffa29ef9"
+            },
+            "total_trades": {
+              "type": "int64",
+              "hash": "2b2a38b058744e0f"
+            }
+          }
+        },
+        "dim_account": {
+          "rows": 11057,
+          "hash": "822a90e0524c3d8c",
+          "columns": {
+            "account_desc": {
+              "type": "utf8",
+              "hash": "a73f0f3e2db75381"
+            },
+            "account_id": {
+              "type": "int64",
+              "hash": "a46f8a5cb3ea4c6d"
+            },
+            "effective_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "e514e0d5851c6dda"
+            },
+            "end_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "df3fa1f79146185e"
+            },
+            "is_current": {
+              "type": "bool",
+              "hash": "2c3def536061126a"
+            },
+            "sk_account_id": {
+              "type": "utf8",
+              "hash": "e8bdde7ea2b04fc6"
+            },
+            "sk_broker_id": {
+              "type": "utf8",
+              "hash": "1ca516ca2db3f872"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "2bbdd6f29e88035b"
+            },
+            "status": {
+              "type": "utf8",
+              "hash": "748ae2fb951bf133"
+            },
+            "tax_status": {
+              "type": "int32",
+              "hash": "202592fe9c35c561"
+            }
+          }
+        },
+        "dim_broker": {
+          "rows": 15000,
+          "hash": "dffda08176d2ef1f",
+          "columns": {
+            "branch": {
+              "type": "utf8",
+              "hash": "a0f62060c647b4d1"
+            },
+            "broker_id": {
+              "type": "utf8",
+              "hash": "11caf2f2fb40ca96"
+            },
+            "first_name": {
+              "type": "utf8",
+              "hash": "478b4480b374d9f0"
+            },
+            "job_code": {
+              "type": "utf8",
+              "hash": "ab7c3a3fa5b3c01f"
+            },
+            "last_name": {
+              "type": "utf8",
+              "hash": "8c17ad5a0722964e"
+            },
+            "manager_id": {
+              "type": "utf8",
+              "hash": "6582c8b6ee9dc2cf"
+            },
+            "middle_initial": {
+              "type": "utf8",
+              "hash": "12ffcd1843f07632"
+            },
+            "office": {
+              "type": "utf8",
+              "hash": "c0d48d7b96b9be97"
+            },
+            "phone": {
+              "type": "utf8",
+              "hash": "3118eef59c846b06"
+            },
+            "sk_broker_id": {
+              "type": "utf8",
+              "hash": "ab7ea63a476f028e"
+            }
+          }
+        },
+        "dim_company": {
+          "rows": 1500,
+          "hash": "4d096b85fc9d9b02",
+          "columns": {
+            "address_line1": {
+              "type": "utf8",
+              "hash": "a7af46ae1f9f2a00"
+            },
+            "address_line2": {
+              "type": "utf8",
+              "hash": "d5189e61f6d5a46f"
+            },
+            "ceo": {
+              "type": "utf8",
+              "hash": "cf888899878a5223"
+            },
+            "city": {
+              "type": "utf8",
+              "hash": "a2c795e3822ce28a"
+            },
+            "company_id": {
+              "type": "utf8",
+              "hash": "59aba0eab7182e76"
+            },
+            "country": {
+              "type": "utf8",
+              "hash": "269f9216e3195a21"
+            },
+            "description": {
+              "type": "utf8",
+              "hash": "24d163dd7b66830f"
+            },
+            "effective_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "d05e987734791311"
+            },
+            "end_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "412079aed17677c3"
+            },
+            "founding_date": {
+              "type": "date32",
+              "hash": "397a8d9ea6463032"
+            },
+            "industry": {
+              "type": "utf8",
+              "hash": "0b231f40fd011c5d"
+            },
+            "is_current": {
+              "type": "bool",
+              "hash": "a08653335f6c57f0"
+            },
+            "is_lowgrade": {
+              "type": "bool",
+              "hash": "0ee6ba14aab00132"
+            },
+            "name": {
+              "type": "utf8",
+              "hash": "47205b328a3b8cf7"
+            },
+            "postal_code": {
+              "type": "utf8",
+              "hash": "5caa776ca28a230c"
+            },
+            "sk_company_id": {
+              "type": "utf8",
+              "hash": "802b45ab06e96964"
+            },
+            "sp_rating": {
+              "type": "utf8",
+              "hash": "ee9f55dcb4a0d993"
+            },
+            "state_province": {
+              "type": "utf8",
+              "hash": "d00127fdd0a1257c"
+            },
+            "status": {
+              "type": "utf8",
+              "hash": "f09ca5c6828ac8b8"
+            }
+          }
+        },
+        "dim_customer": {
+          "rows": 6442,
+          "hash": "294553c9e15d0ad8",
+          "columns": {
+            "address_line1": {
+              "type": "utf8",
+              "hash": "7ed1074de15ef8b6"
+            },
+            "address_line2": {
+              "type": "utf8",
+              "hash": "16526d1347307b65"
+            },
+            "agency_id": {
+              "type": "utf8",
+              "hash": "6712ebab6fb19f10"
+            },
+            "alternate_email": {
+              "type": "utf8",
+              "hash": "f004b32bf70fc03b"
+            },
+            "city": {
+              "type": "utf8",
+              "hash": "3a073f7f28b046d5"
+            },
+            "country": {
+              "type": "utf8",
+              "hash": "d313305219eca474"
+            },
+            "credit_rating": {
+              "type": "int32",
+              "hash": "6712ebab6fb19f10"
+            },
+            "customer_id": {
+              "type": "int64",
+              "hash": "c4efebef9880969d"
+            },
+            "dob": {
+              "type": "date32",
+              "hash": "ea11d9b88101c368"
+            },
+            "effective_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "8f4ba5d061fb782e"
+            },
+            "end_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "0353862a5f0c2b62"
+            },
+            "first_name": {
+              "type": "utf8",
+              "hash": "5300a1fc352c1069"
+            },
+            "gender": {
+              "type": "utf8",
+              "hash": "9a610baaca0c9eed"
+            },
+            "is_current": {
+              "type": "bool",
+              "hash": "b7f374bfdcaef2e6"
+            },
+            "last_name": {
+              "type": "utf8",
+              "hash": "472755f89e1588ee"
+            },
+            "local_tax_rate": {
+              "type": "float",
+              "hash": "303747b53afd9bfa"
+            },
+            "local_tax_rate_name": {
+              "type": "utf8",
+              "hash": "0469849f7f937854"
+            },
+            "middleinitial": {
+              "type": "utf8",
+              "hash": "b820232246628837"
+            },
+            "national_tax_rate": {
+              "type": "float",
+              "hash": "d65a4965d3816176"
+            },
+            "national_tax_rate_name": {
+              "type": "utf8",
+              "hash": "92fb76f9c9228876"
+            },
+            "net_worth": {
+              "type": "int32",
+              "hash": "6712ebab6fb19f10"
+            },
+            "phone1": {
+              "type": "utf8",
+              "hash": "f7a2ca18331f40fd"
+            },
+            "phone2": {
+              "type": "utf8",
+              "hash": "95543fd06798dcc0"
+            },
+            "phone3": {
+              "type": "utf8",
+              "hash": "c0de11d45c854b02"
+            },
+            "postal_code": {
+              "type": "utf8",
+              "hash": "e5c2385bf2505001"
+            },
+            "primary_email": {
+              "type": "utf8",
+              "hash": "a104e224bcf15c6b"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "382f8d9a5d70bd58"
+            },
+            "state_province": {
+              "type": "utf8",
+              "hash": "c24d4e0234ed1c20"
+            },
+            "status": {
+              "type": "utf8",
+              "hash": "04ef8874f7ec64f6"
+            },
+            "tax_id": {
+              "type": "utf8",
+              "hash": "da1d841e59dac9ba"
+            },
+            "tier": {
+              "type": "int32",
+              "hash": "0e263574a6296529"
+            }
+          }
+        },
+        "dim_date": {
+          "rows": 25933,
+          "hash": "afc9d740d4971629",
+          "columns": {
+            "calendar_month_desc": {
+              "type": "utf8",
+              "hash": "0d7c3059f2700f47"
+            },
+            "calendar_month_id": {
+              "type": "int32",
+              "hash": "35eba7e3b5fa7561"
+            },
+            "calendar_qtr_desc": {
+              "type": "utf8",
+              "hash": "e7081d21e9340d0d"
+            },
+            "calendar_qtr_id": {
+              "type": "int32",
+              "hash": "a8dbb6b50ce7af87"
+            },
+            "calendar_week_desc": {
+              "type": "utf8",
+              "hash": "7d70db37cca995fc"
+            },
+            "calendar_week_id": {
+              "type": "int32",
+              "hash": "ab4d18844691b3c5"
+            },
+            "calendar_year_desc": {
+              "type": "utf8",
+              "hash": "47bd886c3993b7eb"
+            },
+            "calendar_year_id": {
+              "type": "int32",
+              "hash": "2831655edcfbdfff"
+            },
+            "date_desc": {
+              "type": "utf8",
+              "hash": "863fe460c698d93b"
+            },
+            "date_value": {
+              "type": "date32",
+              "hash": "0ad0ad300a4dc8ff"
+            },
+            "day_of_week_desc": {
+              "type": "utf8",
+              "hash": "1ad205da2331ffa3"
+            },
+            "day_of_week_num": {
+              "type": "int32",
+              "hash": "dd4c237626a86e70"
+            },
+            "fiscal_qtr_desc": {
+              "type": "utf8",
+              "hash": "d46eb465caafc382"
+            },
+            "fiscal_qtr_id": {
+              "type": "int32",
+              "hash": "af40fb8e0f2b8eb6"
+            },
+            "fiscal_year_desc": {
+              "type": "utf8",
+              "hash": "e8256983e5e4de54"
+            },
+            "fiscal_year_id": {
+              "type": "int32",
+              "hash": "7d819e736022ab32"
+            },
+            "holiday_flag": {
+              "type": "bool",
+              "hash": "9872c4fb245eff54"
+            },
+            "sk_date_id": {
+              "type": "int64",
+              "hash": "0a37810e1a5bdd89"
+            }
+          }
+        },
+        "dim_security": {
+          "rows": 1227,
+          "hash": "f2a442d7554c6c0e",
+          "columns": {
+            "dividend": {
+              "type": "double",
+              "hash": "19087c2d95378e3f"
+            },
+            "effective_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "fbb430fb4d073abc"
+            },
+            "end_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "6f5ac57436c9181b"
+            },
+            "exchange_id": {
+              "type": "utf8",
+              "hash": "0252680265c82838"
+            },
+            "first_exchange_date": {
+              "type": "date32",
+              "hash": "ac6b782ee82322f8"
+            },
+            "first_trade_date": {
+              "type": "date32",
+              "hash": "b2c9c033c3f80032"
+            },
+            "is_current": {
+              "type": "bool",
+              "hash": "9ae5e2f00a213740"
+            },
+            "issue": {
+              "type": "utf8",
+              "hash": "6cb01aa6c8c8fa92"
+            },
+            "name": {
+              "type": "utf8",
+              "hash": "148209aacd11f345"
+            },
+            "shares_outstanding": {
+              "type": "int64",
+              "hash": "c56c36504bf95cc6"
+            },
+            "sk_company_id": {
+              "type": "utf8",
+              "hash": "c34ccc375a75b8b5"
+            },
+            "sk_security_id": {
+              "type": "utf8",
+              "hash": "a823c10dab8a8022"
+            },
+            "status": {
+              "type": "utf8",
+              "hash": "3f40bcb08ca1eda9"
+            },
+            "symbol": {
+              "type": "utf8",
+              "hash": "3694d0b973bb6f67"
+            }
+          }
+        },
+        "dim_trade": {
+          "rows": 982197,
+          "hash": "74983afc41f316bf",
+          "columns": {
+            "effective_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "4c10b8e15adcab3e"
+            },
+            "end_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "5738d8171903d8ed"
+            },
+            "executed_by": {
+              "type": "utf8",
+              "hash": "46b86a36d1297a0a"
+            },
+            "is_current": {
+              "type": "bool",
+              "hash": "9c065f3fae69c00c"
+            },
+            "sk_trade_id": {
+              "type": "utf8",
+              "hash": "c981b41b47a21bee"
+            },
+            "status": {
+              "type": "utf8",
+              "hash": "6bf8658797d9908f"
+            },
+            "trade_id": {
+              "type": "int64",
+              "hash": "465efdd33c8e6a40"
+            },
+            "transaction_type": {
+              "type": "utf8",
+              "hash": "a33d8940451c86fd"
+            },
+            "type": {
+              "type": "utf8",
+              "hash": "a3435e7712366601"
+            }
+          }
+        },
+        "fact_cash_balances": {
+          "rows": 229347,
+          "hash": "3b59805df5afdd49",
+          "columns": {
+            "amount": {
+              "type": "double",
+              "hash": "8adc755d72b7661a"
+            },
+            "description": {
+              "type": "utf8",
+              "hash": "71db100f62775c82"
+            },
+            "sk_account_id": {
+              "type": "utf8",
+              "hash": "daac6f3a8481329f"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "9e57888fb0c6ab7c"
+            },
+            "sk_transaction_date": {
+              "type": "date32",
+              "hash": "9e8bc2b09d5b3efb"
+            }
+          }
+        },
+        "fact_cash_transactions": {
+          "rows": 229347,
+          "hash": "c0b411df57c465eb",
+          "columns": {
+            "amount": {
+              "type": "double",
+              "hash": "8adc755d72b7661a"
+            },
+            "description": {
+              "type": "utf8",
+              "hash": "71db100f62775c82"
+            },
+            "sk_account_id": {
+              "type": "utf8",
+              "hash": "daac6f3a8481329f"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "9e57888fb0c6ab7c"
+            },
+            "sk_transaction_date": {
+              "type": "date32",
+              "hash": "9e8bc2b09d5b3efb"
+            },
+            "transaction_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "ad6cffd625f3d2e6"
+            }
+          }
+        },
+        "fact_holdings": {
+          "rows": 912231,
+          "hash": "2206512b5686e83b",
+          "columns": {
+            "current_bid_price": {
+              "type": "double",
+              "hash": "f8e30062d73d3a77"
+            },
+            "current_commission": {
+              "type": "double",
+              "hash": "06b4dbcd696df82e"
+            },
+            "current_fee": {
+              "type": "double",
+              "hash": "932e83ed99e4eef2"
+            },
+            "current_holding": {
+              "type": "int32",
+              "hash": "020c6d24051c5299"
+            },
+            "current_price": {
+              "type": "double",
+              "hash": "c9d2dd18e709a1cd"
+            },
+            "sk_account_id": {
+              "type": "utf8",
+              "hash": "ff9cb3b8782af9dc"
+            },
+            "sk_current_trade_id": {
+              "type": "utf8",
+              "hash": "e38dcd1234a7f773"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "d662cdef7d12f3e0"
+            },
+            "sk_security_id": {
+              "type": "utf8",
+              "hash": "d75a8a946795a9e6"
+            },
+            "sk_trade_date": {
+              "type": "date32",
+              "hash": "8d6b84f9d8959aa3"
+            },
+            "sk_trade_id": {
+              "type": "utf8",
+              "hash": "2095750162165c93"
+            },
+            "trade_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "627e7fa3d0024386"
+            }
+          }
+        },
+        "fact_trade": {
+          "rows": 129983,
+          "hash": "0875f547f2920bd9",
+          "columns": {
+            "bid_price": {
+              "type": "double",
+              "hash": "1a2c007271619eb4"
+            },
+            "close_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "68d16c578b3ac594"
+            },
+            "commission": {
+              "type": "double",
+              "hash": "6720eda0ec565772"
+            },
+            "create_timestamp": {
+              "type": "timestamp[Microsecond]",
+              "hash": "95a504c7c9256885"
+            },
+            "executed_by": {
+              "type": "utf8",
+              "hash": "1e62069bafa2d7d5"
+            },
+            "fee": {
+              "type": "double",
+              "hash": "055c8d4a48cfc0aa"
+            },
+            "quantity": {
+              "type": "int32",
+              "hash": "92552cc1aa9f8c48"
+            },
+            "sk_account_id": {
+              "type": "utf8",
+              "hash": "c57b0f87c3a347a0"
+            },
+            "sk_broker_id": {
+              "type": "utf8",
+              "hash": "63cf561171c95400"
+            },
+            "sk_close_date": {
+              "type": "date32",
+              "hash": "4f79d4de9c8313e6"
+            },
+            "sk_create_date": {
+              "type": "date32",
+              "hash": "98989c6417e41a6b"
+            },
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "c630b1dd70abd2fc"
+            },
+            "sk_security_id": {
+              "type": "utf8",
+              "hash": "625caf0e85a8acaa"
+            },
+            "sk_trade_id": {
+              "type": "utf8",
+              "hash": "23725831d2a274ee"
+            },
+            "tax": {
+              "type": "double",
+              "hash": "039b2fa2b23a0cd9"
+            },
+            "trade_price": {
+              "type": "double",
+              "hash": "de343435c4609627"
+            }
+          }
+        },
+        "fact_watches": {
+          "rows": 456058,
+          "hash": "ab00dc4aa11c1f75",
+          "columns": {
+            "sk_customer_id": {
+              "type": "utf8",
+              "hash": "0f01866a7473fa98"
+            },
+            "sk_date_placed": {
+              "type": "date32",
+              "hash": "0c32c364e2615ebd"
+            },
+            "sk_date_removed": {
+              "type": "date32",
+              "hash": "1972baaa4f7ddff9"
+            },
+            "sk_security_id": {
+              "type": "utf8",
+              "hash": "d03dba1b338eef31"
+            },
+            "watch_cnt": {
+              "type": "int32",
+              "hash": "58021be75c36cc62"
+            }
+          }
+        },
+        "market_volatility": {
+          "rows": 1796,
+          "hash": "381f585816685895",
+          "columns": {
+            "avg_daily_return": {
+              "type": "double",
+              "hash": "f3b6ce18cb55bef6"
+            },
+            "avg_intraday_range": {
+              "type": "double",
+              "hash": "1b54d321f14128e1"
+            },
+            "avg_volume": {
+              "type": "double",
+              "hash": "75e9d20bd9d41dfc"
+            },
+            "dm_s_symb": {
+              "type": "utf8",
+              "hash": "890331fc39d42b28"
+            },
+            "max_intraday_range": {
+              "type": "double",
+              "hash": "038116c18b3bf73e"
+            },
+            "pct_market_volume": {
+              "type": "decimal(38,6)",
+              "hash": "44c22fc4be209b6b"
+            },
+            "rank_by_volatility": {
+              "type": "int64",
+              "hash": "89bbb841a3913c5b"
+            },
+            "rank_by_volume": {
+              "type": "int64",
+              "hash": "89bbb841a3913c5b"
+            },
+            "return_volatility": {
+              "type": "double",
+              "hash": "1163a59339aa08d7"
+            },
+            "total_volume": {
+              "type": "int64",
+              "hash": "73143d1be92f8674"
+            },
+            "trading_days": {
+              "type": "int64",
+              "hash": "f1bf21e0b9840042"
+            },
+            "unique_trading_dates": {
+              "type": "int64",
+              "hash": "f1bf21e0b9840042"
+            },
+            "volatility_z_score": {
+              "type": "double",
+              "hash": "22f9a0ec5e3decb7"
+            },
+            "volume_volatility": {
+              "type": "double",
+              "hash": "aa51df3774659ad0"
+            }
+          }
+        },
+        "trade_volume_stats": {
+          "rows": 181,
+          "hash": "b5c4a7ebb31e4e4c",
+          "columns": {
+            "active_days": {
+              "type": "int64",
+              "hash": "a5ac1754d23e211f"
+            },
+            "avg_commission": {
+              "type": "double",
+              "hash": "d99a50570ef5120c"
+            },
+            "avg_fee": {
+              "type": "double",
+              "hash": "6f24c929ab7e00dc"
+            },
+            "avg_price": {
+              "type": "double",
+              "hash": "e05bfe2c00a21f89"
+            },
+            "max_price": {
+              "type": "double",
+              "hash": "b981bc57a10117b2"
+            },
+            "min_price": {
+              "type": "double",
+              "hash": "4441b96c1e8887a2"
+            },
+            "notional_z_score": {
+              "type": "double",
+              "hash": "7ad134a20a0f434e"
+            },
+            "pct_of_notional": {
+              "type": "double",
+              "hash": "f757013cf708a305"
+            },
+            "pct_of_trades": {
+              "type": "decimal(38,6)",
+              "hash": "2391e8c3d0dea49d"
+            },
+            "price_stddev": {
+              "type": "double",
+              "hash": "18a41181dabed52e"
+            },
+            "rank_by_diversity": {
+              "type": "int64",
+              "hash": "422b4f0ada26d81a"
+            },
+            "rank_by_notional": {
+              "type": "int64",
+              "hash": "152395060236de17"
+            },
+            "rank_by_volume": {
+              "type": "int64",
+              "hash": "09f2e6312dde5170"
+            },
+            "sk_company_id": {
+              "type": "utf8",
+              "hash": "c322f873de9a325c"
+            },
+            "sk_security_id": {
+              "type": "utf8",
+              "hash": "de05ee525d3e7226"
+            },
+            "symbol": {
+              "type": "utf8",
+              "hash": "8e2b8b1a54080927"
+            },
+            "total_cost": {
+              "type": "double",
+              "hash": "53988ad89777199b"
+            },
+            "total_notional": {
+              "type": "double",
+              "hash": "cee0580209f1fea7"
+            },
+            "total_volume": {
+              "type": "int64",
+              "hash": "c3e10f4a253bc704"
+            },
+            "trade_count": {
+              "type": "int64",
+              "hash": "50b84d34e580bd84"
+            },
+            "unique_accounts": {
+              "type": "int64",
+              "hash": "698aa88d0443abf0"
+            },
+            "unique_brokers": {
+              "type": "int64",
+              "hash": "7ca1bbf114605f7f"
+            },
+            "volume_z_score": {
+              "type": "double",
+              "hash": "558e7e0f211c3293"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

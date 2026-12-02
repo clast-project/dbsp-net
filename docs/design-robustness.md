@@ -72,7 +72,9 @@ Everything after this phase depends on it.
     - the Nexmark w1profile B/ev gate, which is deterministic and host-independent and so
       can run in CI (`nexmark-bev` job, and also on every push and PR in ci.yml; baseline
       and re-baselining in docs/benchmarks-bev-gate.md);
-    - a short TPC-DI SF=1 batch run that checks its gold output.
+    - a TPC-DI run that checks its gold output (`tpcdi-gold` job; docs/benchmarks-tpcdi-gate.md):
+      SF=3, because DIGen rejects any scale factor below 3, over batch 1 and the incremental
+      batches 2–3, with each output view's digest pinned like the B/ev baseline.
   - Fix or quarantine, explicitly, the known pre-existing failures:
     `StateAttributionTests` fails under the forced suites. The suite must be green, with
     no "known red".
@@ -269,7 +271,7 @@ night.
 
 1. Add `.github/workflows/ci.yml`: build and full suite on Linux x64 and arm64 on every
    push.
-2. Add a nightly workflow: the forced suites, the B/ev gate and TPC-DI SF=1 gold.
+2. Add a nightly workflow: the forced suites, the B/ev gate and TPC-DI SF=3 gold.
 3. Settings census: a script that lists every `DBSPNET_*`/`IVM_*` read site with its
    default, kept as the source table for the audit.
 4. Widen the `RandomQuery` catalog to VARCHAR/DECIMAL/TIMESTAMP with NULLs, and add the

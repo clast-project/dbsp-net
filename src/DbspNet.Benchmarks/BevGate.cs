@@ -144,7 +144,7 @@ internal static class BevGate
         return dirty ? head + "+dirty" : head;
     }
 
-    private static string? Git(string arguments)
+    internal static string? Git(string arguments)
     {
         try
         {
