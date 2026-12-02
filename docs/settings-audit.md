@@ -2,7 +2,42 @@
 
 This is the step-1 inventory for the "Settings audit" in [design-robustness.md](design-robustness.md)
 Phase 0: one row per `DBSPNET_*` variable that `src/` reads. Paths are relative to `src/`.
-It is a proposal for decision. No code has changed yet.
+It was put to Curt for decision. The decisions and the changes from the plan are below; the
+inventory after them is as proposed.
+
+## Decisions (2026-12-01)
+
+Curt accepted every recommendation, including the seven open decisions:
+
+1. All the deletions.
+2. Close the pre-11-12 checkpoint restore route.
+3. Delete `DECODE_INTERN`.
+4. Gate `STEP_SPILL_PROFILE`; leave the `BLOCK_ACCESS` stamp.
+5. `TOPK_STATE`: the env var now, its legacy arms as a follow-up.
+6. Add a fourth class, test.
+7. `IVM_*` is out of scope.
+
+He also asked for a guidepost to every removed switch, which is
+[removed-settings.md](removed-settings.md). The result is in [settings.md](settings.md).
+
+The build differs from the plan below in these places:
+
+- **`STEP_RUN`, `TOPK_BULK`: env-del, not del.** `PartitionedBulkTests` and `RankSliceTests` use
+  the off arms as their differential oracle, so the switches stay as test hooks.
+- **`STEP_SPILL_MIB`: the setting and its `SpillSettings` API went, but the mechanism stays.**
+  `ChunkBudget(chunkBytes)` in `SpillingRows`/`SpillingGroups` is still there, because tests drive
+  it directly.
+- **`TRACE_BLOCKS_PROFILE`: kept as a diagnostic, not deleted.** It is already inert (folded
+  flags), and removing it meant 76 edits in hot freeze and merge code for no gain.
+- **`STEP_SPILL_STATS` was missed by the inventory.** The test assembly reads it, not `src/`, and
+  nightly.yml sets it. It is registered as a test setting.
+- **`DBSPNET_ARROW_BACKING_PROBE` and `DBSPNET_HASH_PROBE`** were Scratch-only gates. They are now
+  `IVM_ARROW_BACKING_PROBE` and `IVM_HASH_PROBE`.
+- **On/off vocabulary.** Every on/off setting now accepts on/off, true/false and 1/0. So
+  `DBSPNET_SPILL=1` means on, where step 1 said it would fail. Words outside that set fail.
+- **Two Scratch harnesses** (`IvmBatchProfile`, `IvmApplyChainCensus`) turned the profiler on by
+  setting `DBSPNET_PROFILE` at runtime. Settings are now read once per process, so the harnesses
+  check the setting instead and say how to run them.
 
 **Scope.** 100 distinct names, plus the bare prefix that `TpcdiGate` enumerates to print the overrides.
 The 72 `IVM_*` names are all inputs to the `tests/DbspNet.Tests/Scratch` harnesses (data roots,

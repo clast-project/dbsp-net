@@ -101,7 +101,7 @@ Trace state uses the same types, so it is chunked too. For long-lived state that
 old→young reference costs a card whether its array is on the LOH or in gen2 small-object pages, and
 §12 measured trace containers as a small share.
 
-Behind `DBSPNET_ZSET_MAP=chunked` while it is measured; default `Dictionary`. The seam is a
+Behind `DBSPNET_ZSET_MAP=chunked` while it is measured; default `Dictionary`. (Superseded: default on since §10; the opt-out was removed in the settings audit, docs/removed-settings.md.) The seam is a
 static readonly flag read at map creation, as `DeltaPoolMode` does.
 
 **Not covered here, seen in §12's LOH tally:** `KeyValuePair<StructuralRow,Z64>[]` (1.28 GB) and

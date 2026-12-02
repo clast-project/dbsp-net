@@ -1057,7 +1057,7 @@ equivalent is in brackets.
 
 | knob | default | what it sets |
 |---|---|---|
-| `DBSPNET_SPILL` = `on`/`off` | on (S1 lands opt-in, flips once measured) | spill on build at all |
+| `DBSPNET_SPILL` = `on`/`off` | off (S1 landed opt-in; whether to default it on, §5.4 Q2, is still open as of 2026-12-01) | spill on build at all |
 | `DBSPNET_SPILL_MIN_MIB` | 10 [`min_spill_size`] | the smallest freeze or merge output built on storage; 0 = all |
 | `DBSPNET_BLOCK_SPILL_DIR` (exists, §3.9) | temp | scratch directory when there is no snapshot directory |
 | `DBSPNET_BLOCK_CACHE_MIB` (exists) | off today; S1 needs a default [`cache_mib`, 256 MiB per thread] | the evicting cache that makes a spill free memory. Its default is measured in S1 |

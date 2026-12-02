@@ -107,8 +107,9 @@ carries its output `Schema`.
   `CompileOptions.EliminateDeadColumns`.
 
 **Compile-time lowering.** These rewrites happen in the compilers, not in the
-plan. Each is a `*Mode.cs` switch, default on, with a `DBSPNET_*=off` opt-out
-for A/B work.
+plan. Each is a `*Mode.cs` switch, default on, that tests can turn off per
+thread to compare against the unfused plan (the environment opt-outs were removed;
+see [`docs/removed-settings.md`](docs/removed-settings.md)).
 - Adjacent Filter/Project steps fuse into one `MapFilterRows` / `ApplyOp` pass.
 - A join residual is pushed into the join's combine step.
 - A join input's Filter/Project chain runs in its indexing pass (index fusion).
@@ -269,12 +270,12 @@ There are three representations behind the same operator contracts.
   `BlockedZSetTrace`, `BlockedGroupTrace`, `BlockedJoinOp`, `OrderedPartitionStore`,
   and others. Trace state is held as reference-free byte blocks: sorted,
   hash-ordered runs merged geometrically. The GC sees bytes, not object graphs,
-  and a checkpoint writes the blocks directly. `DBSPNET_TRACE_BLOCKS` selects
-  which operators use blocks: `join`, `agg`, `distinct`, `view`, `window`;
-  unset means all, `off` means none. Structural path only. See
+  and a checkpoint writes the blocks directly. `DBSPNET_TRACE_BLOCKS=off` turns
+  blocks off (a kill switch); tests select kinds through `TraceBlocksMode.Use`.
+  Structural path only. See
   [`design-flat-trace-state.md`](docs/design-flat-trace-state.md).
 - **Flat managed.** Hash-indexed Z-sets on `ChunkedMap` (`Core/Collections/`,
-  default; `DBSPNET_ZSET_MAP=dictionary` opts out). This is the typed path's
+  since 2026-10-30). This is the typed path's
   state, and the fallback for anything blocks don't cover.
 - **Spine.** `Stateful/Spine/` is an LSM-style sibling family (`SpineZSetTrace`,
   `SpineIndexedZSetTrace`, `Spine*Op`) with tiered compaction, per-batch Bloom
@@ -291,7 +292,7 @@ release and pressure levels are on by default; the rest is opt-in.
   (`DBSPNET_PRESSURE`, `DBSPNET_MEMORY_LIMIT_MIB`).
 - A CLOCK `BlockCache` evicts persisted blocks (`DBSPNET_BLOCK_CACHE_MIB`).
 - Mid-batch run spilling (`DBSPNET_SPILL`) and in-step delta spilling
-  (`DBSPNET_STEP_SPILL_ROWS` / `_MIB`) write zstd-compressed run files.
+  (`DBSPNET_STEP_SPILL_ROWS`) write zstd-compressed run files.
 
 The design and measurement journal is
 [`design-bounded-memory.md`](docs/design-bounded-memory.md).
@@ -417,7 +418,9 @@ benchmark. It is an ASP.NET minimal API with these endpoints: `GET /healthz`,
 `POST /compile`, `POST /deploy` (a `ProgramSpec` of SQL, inputs, outputs and an
 optional snapshot directory), `POST /resume`, `POST /wait`, `POST /pause`, and
 `GET /stats`. It is configured entirely through `DBSPNET_*` environment
-variables. The README lists the user-facing ones.
+variables, parsed and validated once into `DbspNetSettings`
+(`Core/Configuration/`) before the server listens; see
+[`docs/settings.md`](docs/settings.md).
 
 ## Extension points
 

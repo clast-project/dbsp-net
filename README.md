@@ -226,7 +226,7 @@ The full list is in [`docs/skipped.md`](docs/skipped.md).
   through `PipelineRunner` / `ProgramRunner` with checkpoint policies.
 - **Observability.** `CollectStats()` reports each stateful operator's state
   size, output size and GC frontier. `LastStepDuration`, and
-  `DBSPNET_PROFILE=1` for a per-batch phase and operator profile.
+  `DBSPNET_PROFILE=on` for a per-batch phase and operator profile.
 
 ## Server
 
@@ -258,12 +258,18 @@ Configuration is all environment variables. The main ones:
 | `DBSPNET_STATE_LAYOUT` | runs | `stream` writes each trace as one Arrow stream, rewritten whole every checkpoint, instead of incremental run files with lazy restore |
 | `DBSPNET_OUTPUT_MODE` | incremental | `truncate` rewrites each view every batch |
 | `DBSPNET_BROADCAST_MAX_ROWS` | 1000 | broadcast dimensions this small in parallel joins; `off` disables |
+| `DBSPNET_BROADCAST_VIEWS` | none | views to broadcast as small dimensions too |
+| `DBSPNET_INPUT_ORDER` | size | `spec` reads inputs in the spec's order instead of smallest first |
+| `DBSPNET_CLOCK_RESOLUTION_USECS` | 1000000 | granularity of the clock `NOW()` reads |
 | `DBSPNET_MEMORY_LIMIT_MIB` | GC limit | memory budget behind the pressure levels |
 | `DBSPNET_BLOCK_CACHE_MIB`, `DBSPNET_SPILL`, `DBSPNET_STEP_SPILL_ROWS` | off | bounded-memory eviction and spilling (see [`design-bounded-memory.md`](docs/design-bounded-memory.md)) |
 | `DBSPNET_PROFILE` | off | per-batch phase and operator profile |
 
-Many more `DBSPNET_*` switches exist. They are A/B opt-outs and measurement
-seams, documented where they are read.
+[`docs/settings.md`](docs/settings.md) lists every setting: supported, test-only
+and diagnostic. They are validated at startup, so an unknown name, a bad value or
+a combination that can't work fails with a message.
+[`docs/removed-settings.md`](docs/removed-settings.md) lists the A/B switches that
+were removed once their experiments settled, and how to find them again.
 
 ## Benchmarks
 
