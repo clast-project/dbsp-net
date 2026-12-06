@@ -63,7 +63,9 @@ internal static class ArrowColumns
     /// Throws <see cref="InvalidDataException"/> unless rows <c>[from, from + n)</c> of
     /// <paramref name="a"/> are each valid UTF-8. One vectorised pass over the rows' contiguous
     /// bytes, then a check that every cell starts on a code-point boundary (not a continuation
-    /// byte): a valid concatenation cut only at boundaries is valid in every piece.
+    /// byte): a valid concatenation cut only at boundaries is valid in every piece. A column with
+    /// nulls is checked cell by cell instead, skipping the null slots: Arrow lets a null slot hold
+    /// any bytes, which are not the column's data.
     /// </summary>
     internal static void EnsureValidUtf8(StringArray a, int from, int n)
     {
@@ -74,6 +76,19 @@ internal static class ArrowColumns
 
         var offsets = a.ValueOffsets;
         var bytes = a.ValueBuffer.Span;
+        if (a.NullCount > 0)
+        {
+            for (var i = from; i < from + n; i++)
+            {
+                if (!a.IsNull(i) && !System.Text.Unicode.Utf8.IsValid(bytes[offsets[i]..offsets[i + 1]]))
+                {
+                    throw new InvalidDataException("VARCHAR column holds a cell that is not valid UTF-8");
+                }
+            }
+
+            return;
+        }
+
         var first = offsets[from];
         var end = offsets[from + n];
         if (!System.Text.Unicode.Utf8.IsValid(bytes[first..end]))

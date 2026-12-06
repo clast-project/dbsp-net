@@ -99,4 +99,28 @@ public class StringDecodingTests
         Assert.Throws<InvalidDataException>(() => ArrowColumns.EnsureValidUtf8(a, 0, 3));
         Assert.Throws<InvalidDataException>(() => ArrowColumns.EnsureValidUtf8(a, 2, 1));
     }
+    /// <summary>A column ["ok", NULL, "ok"] whose null slot holds <paramref name="slot"/>: Arrow
+    /// allows any bytes there.</summary>
+    private static StringArray WithNullSlot(byte[] slot, byte[] last)
+    {
+        var data = "ok"u8.ToArray().Concat(slot).Concat(last).ToArray();
+        var offsets = new ArrowBuffer.Builder<int>().Append(0).Append(2).Append(2 + slot.Length).Append(data.Length).Build();
+        var validity = new ArrowBuffer.BitmapBuilder().Append(true).Append(false).Append(true).Build();
+        return new StringArray(3, offsets, new ArrowBuffer(data), validity, nullCount: 1);
+    }
+
+    [Fact]
+    public void EnsureValidUtf8_IgnoresTheBytesOfANullSlot()
+    {
+        ArrowColumns.EnsureValidUtf8(WithNullSlot([0xFF], "ok"u8.ToArray()), 0, 3);
+        ArrowColumns.EnsureValidUtf8(WithNullSlot([0xA9], "ok"u8.ToArray()), 1, 2);
+    }
+
+    [Fact]
+    public void EnsureValidUtf8_StillRejectsAMalformedCell_InAColumnWithNulls()
+    {
+        var a = WithNullSlot([], [0x61, 0xC3]);
+        Assert.Throws<InvalidDataException>(() => ArrowColumns.EnsureValidUtf8(a, 0, 3));
+        Assert.Throws<InvalidDataException>(() => ArrowColumns.EnsureValidUtf8(a, 2, 1));
+    }
 }

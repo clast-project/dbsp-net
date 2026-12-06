@@ -34,8 +34,9 @@ public class InputContractTests
         return PlanOptimizer.Optimize(((SelectPlan)resolver.Resolve(Parser.ParseStatement(sql))).Query);
     }
 
-    /// <summary>One way of pushing rows into a table and stepping: every public ingest surface.</summary>
-    public sealed record Target(string Name, Func<string, string, (Action<string, (object?[] Values, long Weight)[]> Push, Action<string, object?[]> Delete, Action Step)> Open)
+    /// <summary>One way of pushing rows into a table and stepping: every public ingest surface.
+    /// <c>Owner</c> is what the test disposes (a parallel query's workers), or null.</summary>
+    public sealed record Target(string Name, Func<string, string, (Action<string, (object?[] Values, long Weight)[]> Push, Action<string, object?[]> Delete, Action Step, IDisposable? Owner)> Open)
     {
         public override string ToString() => Name;
     }
@@ -45,22 +46,22 @@ public class InputContractTests
         yield return [new Target("single-query", (ddl, sql) =>
         {
             var q = PlanToCircuit.Compile(Plan(sql, ddl));
-            return ((t, rows) => q.Table(t).Push(rows), (t, r) => q.Table(t).Delete(r), q.Step);
+            return ((t, rows) => q.Table(t).Push(rows), (t, r) => q.Table(t).Delete(r), q.Step, null);
         })];
         yield return [new Target("structural", (ddl, sql) =>
         {
             var q = PlanToCircuit.Compile(Plan(sql, ddl), options: new CompileOptions { ShareArrangements = true });
-            return ((t, rows) => q.Table(t).Push(rows), (t, r) => q.Table(t).Delete(r), q.Step);
+            return ((t, rows) => q.Table(t).Push(rows), (t, r) => q.Table(t).Delete(r), q.Step, null);
         })];
         yield return [new Target("typed", (ddl, sql) =>
         {
             Assert.True(TypedPlanCompiler.TryCompile(Plan(sql, ddl), out var q));
-            return ((t, rows) => q!.Table(t).Push(rows), (t, r) => q!.Table(t).Delete(r), q!.Step);
+            return ((t, rows) => q!.Table(t).Push(rows), (t, r) => q!.Table(t).Delete(r), q!.Step, null);
         })];
         yield return [new Target("parallel-structural", (ddl, sql) =>
         {
             Assert.True(PlanToCircuit.TryCompileParallel(Plan(sql, ddl), 3, out var q));
-            return ((t, rows) => q!.Table(t).Push(rows), (t, r) => q!.Table(t).Delete(r), q!.Step);
+            return ((t, rows) => q!.Table(t).Push(rows), (t, r) => q!.Table(t).Delete(r), q!.Step, q);
         })];
         yield return [new Target("parallel-columns", (ddl, sql) =>
         {
@@ -75,22 +76,22 @@ public class InputContractTests
                 }
 
                 input.PushColumns(columns, rows.Select(r => r.Weight).ToArray(), rows.Length);
-            }, (t, r) => q!.Table(t).Delete(r), q!.Step);
+            }, (t, r) => q!.Table(t).Delete(r), q!.Step, q);
         })];
         yield return [new Target("parallel-typed", (ddl, sql) =>
         {
             Assert.True(TypedPlanCompiler.TryCompileParallel(Plan(sql, ddl), 3, out var q));
-            return ((t, rows) => q!.Table(t).Push(rows), (t, r) => q!.Table(t).Delete(r), q!.Step);
+            return ((t, rows) => q!.Table(t).Push(rows), (t, r) => q!.Table(t).Delete(r), q!.Step, q);
         })];
         yield return [new Target("program", (ddl, sql) =>
         {
             var p = SqlProgram.Compile([ddl, $"CREATE VIEW out AS {sql}"], new HashSet<string> { "out" });
-            return ((t, rows) => p.Table(t).Push(rows), (t, r) => p.Table(t).Delete(r), p.Step);
+            return ((t, rows) => p.Table(t).Push(rows), (t, r) => p.Table(t).Delete(r), p.Step, null);
         })];
         yield return [new Target("parallel-program", (ddl, sql) =>
         {
             Assert.True(SqlProgram.TryCompileParallel([ddl, $"CREATE VIEW out AS {sql}"], new HashSet<string> { "out" }, 3, out var p));
-            return ((t, rows) => p!.Table(t).Push(rows), (t, r) => p!.Table(t).Delete(r), p!.Step);
+            return ((t, rows) => p!.Table(t).Push(rows), (t, r) => p!.Table(t).Delete(r), p!.Step, p);
         })];
     }
 
@@ -100,7 +101,8 @@ public class InputContractTests
     [MemberData(nameof(Targets))]
     public void NullInNotNullColumn_IsRejected_NamingTableColumnAndRow(Target target)
     {
-        var (push, _, step) = target.Open(Ddl, "SELECT k, v FROM a");
+        var (push, _, step, owner) = target.Open(Ddl, "SELECT k, v FROM a");
+        using var session = owner;
         var e = Assert.Throws<InputContractException>(() => push("a", [([1, 5L, null], 1), ([2, null, 7L], 1)]));
         Assert.Equal("a", e.Table);
         Assert.Equal("v", e.Column);
@@ -138,7 +140,8 @@ public class InputContractTests
     [MemberData(nameof(Targets))]
     public void DeleteOnAppendOnlyTable_IsRejected(Target target)
     {
-        var (push, delete, step) = target.Open(AppendDdl, "SELECT k, MAX(v) AS m FROM w GROUP BY k");
+        var (push, delete, step, owner) = target.Open(AppendDdl, "SELECT k, MAX(v) AS m FROM w GROUP BY k");
+        using var session = owner;
         push("w", [([1, 5L], 1), ([1, 9L], 2)]);
         step();
 
@@ -154,7 +157,8 @@ public class InputContractTests
     [MemberData(nameof(Targets))]
     public void DeleteOnOrdinaryTable_IsAccepted(Target target)
     {
-        var (push, delete, step) = target.Open(Ddl, "SELECT k, MAX(v) AS m FROM a GROUP BY k");
+        var (push, delete, step, owner) = target.Open(Ddl, "SELECT k, MAX(v) AS m FROM a GROUP BY k");
+        using var session = owner;
         push("a", [([1, 5L, null], 1)]);
         step();
         delete("a", [1, 5L, null]);
@@ -279,8 +283,74 @@ public class InputContractTests
         Assert.True(SqlProgram.TryCompileParallel(
             ["CREATE TABLE t (k BIGINT NOT NULL, s VARCHAR NOT NULL)", "CREATE VIEW out AS SELECT k, s FROM t"],
             new HashSet<string> { "out" }, 3, out var p));
+        using var program = p;
         var e = Assert.Throws<InputContractException>(() => p!.Table("t").PushArrow(StringBatch([0x80]), [1L, 1L]));
         Assert.Equal("s", e.Column);
+    }
+
+    // ---- Rows B and C on the serial Arrow path: every row of the batch, by its batch position ----
+
+    private static RecordBatch NullableBatch(long?[] v)
+    {
+        var k = new Int32Array.Builder();
+        var vb = new Int64Array.Builder();
+        var nb = new Int64Array.Builder();
+        for (var i = 0; i < v.Length; i++)
+        {
+            k.Append(i);
+            if (v[i] is { } x)
+            {
+                vb.Append(x);
+            }
+            else
+            {
+                vb.AppendNull();
+            }
+
+            nb.AppendNull();
+        }
+
+        return new RecordBatch.Builder()
+            .Append("k", false, k.Build()).Append("v", true, vb.Build()).Append("n", true, nb.Build()).Build();
+    }
+
+    [Fact]
+    public void ArrowNull_IsReported_ByItsPositionInTheBatch()
+    {
+        // The zero-weight row 0 is dropped before the push; the NULL is in row 1 of the batch.
+        var q = PlanToCircuit.Compile(Plan("SELECT k, v FROM a", Ddl));
+        var e = Assert.Throws<InputContractException>(
+            () => q.Table("a").PushArrow(NullableBatch([5, null]), [0L, 1L]));
+        Assert.Equal("v", e.Column);
+        Assert.Equal(1L, e.Row);
+    }
+
+    [Fact]
+    public void ArrowNull_InAZeroWeightRow_IsRejected_OnTheSerialAndShardedPaths()
+    {
+        var q = PlanToCircuit.Compile(Plan("SELECT k, v FROM a", Ddl));
+        var e = Assert.Throws<InputContractException>(
+            () => q.Table("a").PushArrow(NullableBatch([null, 5]), [0L, 1L]));
+        Assert.Equal(0L, e.Row);
+        Assert.Throws<InputContractException>(
+            () => q.Table("a").DecodeArrowDeltas(NullableBatch([null, 5]), [0L, 1L]));
+
+        Assert.True(SqlProgram.TryCompileParallel(
+            [Ddl, "CREATE VIEW out AS SELECT k, v FROM a"], new HashSet<string> { "out" }, 3, out var p));
+        using var program = p;
+        e = Assert.Throws<InputContractException>(() => p!.Table("a").PushArrow(NullableBatch([null, 5]), [0L, 1L]));
+        Assert.Equal(0L, e.Row);
+    }
+
+    [Fact]
+    public void ArrowDelete_OnAnAppendOnlyTable_IsReported_ByItsPositionInTheBatch()
+    {
+        var q = PlanToCircuit.Compile(Plan("SELECT k, v FROM w", AppendDdl));
+        var batch = new RecordBatch.Builder()
+            .Append("k", false, new Int32Array.Builder().Append(1).Append(2).Build())
+            .Append("v", true, new Int64Array.Builder().Append(1).Append(2).Build()).Build();
+        var e = Assert.Throws<InputContractException>(() => q.Table("w").PushArrow(batch, [0L, -1L]));
+        Assert.Equal(1L, e.Row);
     }
 
     // ---- Row F: Arrow TIMESTAMP / TIME units are rescaled to microseconds ----

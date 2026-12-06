@@ -252,7 +252,7 @@ public static class ArrowExtensions
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(batch);
         ValidateWeights(batch, weights);
-        return DecodeCore(input.Schema, batch, weights.ToArray(), strings ?? DefaultIngestStrings, input.Name);
+        return DecodeCore(input.Schema, batch, weights.ToArray(), strings ?? DefaultIngestStrings, input.Name, input.AppendOnly);
     }
 
     private static void ValidateWeights(RecordBatch batch, ReadOnlySpan<long> weights)
@@ -306,7 +306,7 @@ public static class ArrowExtensions
 
     private static void PushArrowCore(
         TableInput input, RecordBatch batch, long[]? weights, StringDecoding strings) =>
-        input.Push(DecodeCore(input.Schema, batch, weights, strings, input.Name));
+        input.Push(DecodeCore(input.Schema, batch, weights, strings, input.Name, input.AppendOnly));
 
     /// <summary>
     /// <see cref="ArrowColumns.Extract(IArrowArray, SqlType, int, int, StringDecoding)"/> for one
@@ -332,8 +332,14 @@ public static class ArrowExtensions
         }
     }
 
+    /// <summary>
+    /// Decodes <paramref name="batch"/> into deltas, dropping zero-weight rows. The row checks of
+    /// the input contract (docs/input-contract.md rows B and C) run here, before the drop, so they
+    /// cover every row of the batch, as the sharded path's do, and report its position in the
+    /// batch; <see cref="TableInput.Push"/> checks again, against positions in the compacted list.
+    /// </summary>
     private static List<(object?[] Values, long Weight)> DecodeCore(
-        SqlSchema schema, RecordBatch batch, long[]? weights, StringDecoding strings, string table)
+        SqlSchema schema, RecordBatch batch, long[]? weights, StringDecoding strings, string table, bool appendOnly)
     {
         var columnCount = schema.Count;
         if (batch.ColumnCount != columnCount)
@@ -348,6 +354,7 @@ public static class ArrowExtensions
         var deltas = new List<(object?[] Values, long Weight)>(rowCount);
         var hasWeights = weights is not null;
         var perColumn = new object?[columnCount][];
+        var notNull = Enumerable.Range(0, columnCount).Where(c => !schema[c].Type.Nullable).ToArray();
 
         // Per block of rows: each column walks its Arrow array in one typed loop (no per-cell
         // virtual dispatch), then the block's rows are assembled row-major. Blocks keep the boxed
@@ -365,6 +372,21 @@ public static class ArrowExtensions
             {
                 var i = block + r;
                 var weight = hasWeights ? weights![i] : 1L;
+                if (weight < 0 && appendOnly)
+                {
+                    throw new InputContractException(
+                        "a delete (negative weight) was pushed to a table declared append_only", table, row: i);
+                }
+
+                foreach (var c in notNull)
+                {
+                    if (perColumn[c][r] is null)
+                    {
+                        throw new InputContractException(
+                            "NULL pushed to a NOT NULL column", table, schema[c].Name, i);
+                    }
+                }
+
                 if (weight == 0)
                 {
                     continue;
