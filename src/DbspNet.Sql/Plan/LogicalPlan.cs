@@ -487,7 +487,9 @@ public sealed record AggregatePlan(
 // Statement-level plans (sit outside the relational algebra tree).
 public abstract record PlanStatement;
 
-public sealed record CreateTablePlan(string TableName, Schema Schema) : PlanStatement;
+/// <param name="AppendOnly">Declared <c>WITH ('append_only' = 'true')</c>: the table's inputs
+/// reject a negative weight (docs/input-contract.md, row B).</param>
+public sealed record CreateTablePlan(string TableName, Schema Schema, bool AppendOnly = false) : PlanStatement;
 
 public sealed record CreateViewPlan(string ViewName, LogicalPlan Query) : PlanStatement;
 

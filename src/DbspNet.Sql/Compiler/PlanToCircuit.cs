@@ -140,6 +140,7 @@ public static partial class PlanToCircuit
             System.Collections.Immutable.ImmutableHashSet<ArrangementKey>.Empty;
 
         var inputSchemas = new Dictionary<string, Schema>(StringComparer.Ordinal);
+        var appendOnly = new HashSet<string>(StringComparer.Ordinal);
 
         var prevStagingCapacity = SpineStagingConfig.Capacity;
         SpineStagingConfig.Capacity = options.TraceFamily == TraceFamily.Spine ? options.SpineStagingCapacity : 0;
@@ -168,6 +169,11 @@ public static partial class PlanToCircuit
                     stream = EnforceDeclaredLateness(builder, stream, name, info.Lateness, frontiers);
                     streams[name] = stream;
                     inputSchemas[name] = info.Schema;
+                    if (info.AppendOnly)
+                    {
+                        appendOnly.Add(name);
+                    }
+
                     // The input is split by whole-row hash, so equal rows co-locate:
                     // the scan stream is shard-disjoint (not usefully key-partitioned).
                     ctx.SetPartition(stream, new PartitionInfo(ShardDisjoint: true, PartitionKey: null));
@@ -189,7 +195,7 @@ public static partial class PlanToCircuit
         {
             var handle = circuit.ShardedInput<StructuralRow, Z64>(
                 name, row => StablePartitionHash.OfWholeRow(row, schema));
-            inputs[name] = new ShardedTableInput(handle, schema, codec);
+            inputs[name] = new ShardedTableInput(handle, schema, codec, name, appendOnly.Contains(name));
         }
 
         var output = circuit.ShardedOutput<StructuralRow, Z64>(ParallelResultPort);
@@ -305,7 +311,7 @@ public static partial class PlanToCircuit
             foreach (var (name, info) in tables)
             {
                 var (handle, stream) = builder.ZSetInput<StructuralRow, Z64>();
-                inputs[name] = new TableInput(handle, info.Schema, codec);
+                inputs[name] = new TableInput(handle, info.Schema, codec, name, info.AppendOnly);
 
                 // For each declared-LATENESS column, interpose an EnforceLateness
                 // operator that drops late rows and advances a frontier the
@@ -503,7 +509,7 @@ public static partial class PlanToCircuit
                 foreach (var t in tables)
                 {
                     var (handle, stream) = builder.ZSetInput<StructuralRow, Z64>();
-                    inputs[t.TableName] = new TableInput(handle, t.Schema, codec);
+                    inputs[t.TableName] = new TableInput(handle, t.Schema, codec, t.TableName, t.AppendOnly);
 
                     // For each declared-LATENESS column, interpose an EnforceLateness operator
                     // that drops late rows and advances the frontier downstream stateful
@@ -761,6 +767,7 @@ public static partial class PlanToCircuit
         var programViews = new HashSet<string>(prepared.Select(p => p.View.ViewName), StringComparer.Ordinal);
 
         var inputSchemas = new Dictionary<string, Schema>(StringComparer.Ordinal);
+        var appendOnly = new HashSet<string>(StringComparer.Ordinal);
         var outputSchemas = new Dictionary<string, Schema>(StringComparer.Ordinal);
 
         // Per-output-view, one IntegratedViewHandle per replica, filled in shard order
@@ -796,6 +803,11 @@ public static partial class PlanToCircuit
                     streams[t.TableName] = stream;
                     schemas[t.TableName] = t.Schema;
                     inputSchemas[t.TableName] = t.Schema;
+                    if (t.AppendOnly)
+                    {
+                        appendOnly.Add(t.TableName);
+                    }
+
                 }
 
                 foreach (var (v, optimized) in prepared)
@@ -878,7 +890,7 @@ public static partial class PlanToCircuit
         {
             var handle = circuit.ShardedInput<StructuralRow, Z64>(
                 name, row => StablePartitionHash.OfWholeRow(row, schema));
-            inputs[name] = new ShardedTableInput(handle, schema, codec);
+            inputs[name] = new ShardedTableInput(handle, schema, codec, name, appendOnly.Contains(name));
         }
 
         var outputs = new Dictionary<string, ParallelProgramOutput>(StringComparer.Ordinal);
@@ -2057,7 +2069,7 @@ public static partial class PlanToCircuit
     // ---- Scan collection ----
 
     /// <summary>A scanned base table's declared schema and per-column LATENESS bounds.</summary>
-    private sealed record ScanInfo(Schema Schema, IReadOnlyDictionary<int, long>? Lateness);
+    private sealed record ScanInfo(Schema Schema, IReadOnlyDictionary<int, long>? Lateness, bool AppendOnly = false);
 
     /// <summary>
     /// A clock-driven frontier a temporal filter advertises on the input column its time key
@@ -2304,7 +2316,7 @@ public static partial class PlanToCircuit
                         // Register the table's *declared* schema (sans alias qualifier)
                         // plus any LATENESS bounds. We rebuild rows without the
                         // qualifier in TableInput.
-                        result[s.TableName] = new ScanInfo(s.Schema, s.ColumnLateness);
+                        result[s.TableName] = new ScanInfo(s.Schema, s.ColumnLateness, s.AppendOnly);
                     }
 
                     break;

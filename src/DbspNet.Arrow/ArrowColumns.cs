@@ -45,9 +45,19 @@ public enum StringDecoding
 
 internal static class ArrowColumns
 {
-    // DBSPNET_INGEST_VALIDATE=on checks that every VARCHAR cell decoded by Copy / Arena / Alias is
-    // valid UTF-8 (docs/design-connectors.md, "The contract"; off by default: garbage in, garbage out).
-    internal static readonly bool ValidateUtf8 = DbspNet.Core.Configuration.DbspNetSettings.Current.IngestValidate;
+    // DBSPNET_INGEST_VALIDATE (on by default) checks that every VARCHAR cell decoded by Copy / Arena /
+    // Alias is valid UTF-8 (docs/input-contract.md row D; docs/design-connectors.md, "The contract").
+    // off passes malformed bytes through: garbage in, garbage out. Tests override it per thread.
+    [ThreadStatic]
+    private static bool? _validateUtf8Override;
+
+    internal static bool ValidateUtf8
+    {
+        get => _validateUtf8Override ?? DbspNet.Core.Configuration.DbspNetSettings.Current.IngestValidate;
+        set => _validateUtf8Override = value;
+    }
+
+    internal static void ResetValidateUtf8() => _validateUtf8Override = null;
 
     /// <summary>
     /// Throws <see cref="InvalidDataException"/> unless rows <c>[from, from + n)</c> of
@@ -117,6 +127,8 @@ internal static class ArrowColumns
             _ => ExtractString((StringArray)array, from, rowCount),
         },
         SqlDateType => ExtractDate((Date32Array)array, from, rowCount),
+        // Arrow times and timestamps carry a unit; DbspNet holds microseconds (docs/input-contract.md
+        // row F). A coarser unit is scaled up (overflow is rejected) and nanoseconds round down.
         SqlTimeType => ExtractTime((Time64Array)array, from, rowCount),
         // A Delta table's log schema can report TIMESTAMP while the physical Parquet stores
         // the legacy INT96 encoding, which engineered-wood surfaces as raw FixedSizeBinary(12)
@@ -129,11 +141,11 @@ internal static class ArrowColumns
         // physical can pack small precisions into INT32/INT64, which engineered-wood surfaces
         // as Decimal32/Decimal64Array. The mantissa is the same scaled integer at every width;
         // widen it to Int128.
-        SqlDecimalType => array switch
+        SqlDecimalType dt => array switch
         {
-            Decimal128Array d128 => ExtractDecimal(d128, 16, from, rowCount),
-            Decimal64Array d64 => ExtractDecimal(d64, 8, from, rowCount),
-            Decimal32Array d32 => ExtractDecimal(d32, 4, from, rowCount),
+            Decimal128Array d128 => ExtractDecimal(d128, 16, dt, from, rowCount),
+            Decimal64Array d64 => ExtractDecimal(d64, 8, dt, from, rowCount),
+            Decimal32Array d32 => ExtractDecimal(d32, 4, dt, from, rowCount),
             _ => throw new NotSupportedException(
                 $"DECIMAL source column is {array.GetType().Name}; expected Decimal32/64/128Array"),
         },
@@ -247,11 +259,6 @@ internal static class ArrowColumns
     /// </summary>
     private static object?[] ExtractStringAlias(StringArray a, int from, int n)
     {
-        if (ValidateUtf8)
-        {
-            EnsureValidUtf8(a, from, n);
-        }
-
         var memory = a.ValueBuffer.Memory;
         var offsets = a.ValueOffsets;
         var result = new object?[n];
@@ -292,11 +299,6 @@ internal static class ArrowColumns
     /// </remarks>
     private static object?[] ExtractStringArena(StringArray a, int from, int n)
     {
-        if (ValidateUtf8)
-        {
-            EnsureValidUtf8(a, from, n);
-        }
-
         var result = new object?[n];
         if (n == 0)
         {
@@ -327,11 +329,6 @@ internal static class ArrowColumns
     /// without the UTF-8 → UTF-16 → UTF-8 round trip and its intermediate <c>string</c>.</summary>
     private static object?[] ExtractStringCopy(StringArray a, int from, int n)
     {
-        if (ValidateUtf8)
-        {
-            EnsureValidUtf8(a, from, n);
-        }
-
         var bytes = a.ValueBuffer.Memory.Span;
         var offsets = a.ValueOffsets;
         var result = new object?[n];
@@ -365,10 +362,11 @@ internal static class ArrowColumns
     private static object?[] ExtractTime(Time64Array a, int from, int n)
     {
         var values = a.Values;
+        var unit = ((Time64Type)a.Data.DataType).Unit;
         var result = new object?[n];
         for (var i = 0; i < n; i++)
         {
-            result[i] = a.IsNull(from + i) ? null : (object)new Time64(values[from + i]);
+            result[i] = a.IsNull(from + i) ? null : (object)new Time64(ToMicros(values[from + i], unit));
         }
 
         return result;
@@ -377,13 +375,45 @@ internal static class ArrowColumns
     private static object?[] ExtractTimestamp(TimestampArray a, int from, int n)
     {
         var values = a.Values;
+        var unit = ((TimestampType)a.Data.DataType).Unit;
         var result = new object?[n];
+        if (unit == TimeUnit.Microsecond)
+        {
+            for (var i = 0; i < n; i++)
+            {
+                result[i] = a.IsNull(from + i) ? null : (object)new Timestamp(values[from + i]);
+            }
+
+            return result;
+        }
+
         for (var i = 0; i < n; i++)
         {
-            result[i] = a.IsNull(from + i) ? null : (object)new Timestamp(values[from + i]);
+            result[i] = a.IsNull(from + i) ? null : (object)new Timestamp(ToMicros(values[from + i], unit));
         }
 
         return result;
+    }
+
+    /// <summary>A value in <paramref name="unit"/> as microseconds: nanoseconds round toward
+    /// negative infinity (so order is kept), and a coarser unit that overflows is rejected.</summary>
+    internal static long ToMicros(long value, TimeUnit unit)
+    {
+        try
+        {
+            return unit switch
+            {
+                TimeUnit.Microsecond => value,
+                TimeUnit.Nanosecond => Math.DivRem(value, 1000L) is var (q, r) && r < 0 ? q - 1 : q,
+                TimeUnit.Millisecond => checked(value * 1000L),
+                TimeUnit.Second => checked(value * 1_000_000L),
+                _ => throw new NotSupportedException($"time unit {unit}"),
+            };
+        }
+        catch (OverflowException)
+        {
+            throw new InvalidDataException($"a {unit} time value {value} overflows microseconds");
+        }
     }
 
     // Parquet INT96 timestamp: 12 bytes little-endian = int64 nanoseconds-of-day followed by
@@ -427,8 +457,24 @@ internal static class ArrowColumns
     /// a little-endian host it is one block copy; narrower widths sign-extend to Int128 (the same
     /// scaled value).
     /// </summary>
-    private static object?[] ExtractDecimal(Apache.Arrow.Arrays.FixedSizeBinaryArray a, int byteWidth, int from, int n)
+    private static object?[] ExtractDecimal(
+        Apache.Arrow.Arrays.FixedSizeBinaryArray a, int byteWidth, SqlDecimalType declared, int from, int n)
     {
+        // The mantissa is read as-is, so its scale must be the declared one: a different scale would
+        // multiply every value by a power of ten (docs/input-contract.md row G).
+        var scale = a.Data.DataType switch
+        {
+            Decimal128Type d => d.Scale,
+            Decimal64Type d => d.Scale,
+            Decimal32Type d => d.Scale,
+            _ => declared.Scale,
+        };
+        if (scale != declared.Scale)
+        {
+            throw new InvalidDataException(
+                $"DECIMAL source has scale {scale}; the column is declared DECIMAL({declared.Precision}, {declared.Scale})");
+        }
+
         var result = new object?[n];
         if (n == 0)
         {
@@ -451,6 +497,49 @@ internal static class ArrowColumns
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// The ingest checks of the input contract (docs/input-contract.md) on one decoded column block:
+    /// VARCHAR bytes are valid UTF-8 (row D, when <see cref="ValidateUtf8"/> is on) and DECIMAL
+    /// values fit the declared precision (row G). Ingest only: restore reads bytes the engine wrote.
+    /// Throws <see cref="InvalidDataException"/>.
+    /// </summary>
+    internal static void CheckIngest(IArrowArray array, SqlType type, int from, int n, object?[] cells)
+    {
+        switch (type)
+        {
+            case SqlVarcharType when ValidateUtf8 && array is StringArray s:
+                EnsureValidUtf8(s, from, n);
+                break;
+            case SqlDecimalType d:
+                var bound = Pow10[d.Precision];
+                foreach (var cell in cells)
+                {
+                    if (cell is Decimal128 v && (v.Mantissa >= bound || v.Mantissa <= -bound))
+                    {
+                        throw new InvalidDataException(
+                            $"DECIMAL value with mantissa {v.Mantissa} does not fit DECIMAL({d.Precision}, {d.Scale})");
+                    }
+                }
+
+                break;
+        }
+    }
+
+    /// <summary>10^p for p = 0..38: a DECIMAL(p, s) mantissa lies strictly between ±10^p.</summary>
+    private static readonly Int128[] Pow10 = BuildPow10();
+
+    private static Int128[] BuildPow10()
+    {
+        var p = new Int128[39];
+        p[0] = 1;
+        for (var i = 1; i < p.Length; i++)
+        {
+            p[i] = p[i - 1] * 10;
+        }
+
+        return p;
     }
 
     // ---- Build: DbspNet typed object?[] → Arrow column ----

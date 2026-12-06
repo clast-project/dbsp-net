@@ -126,11 +126,14 @@ public class NonLinearNarrowingTests
     [Fact]
     public void NarrowedMinMax_EqualsFullRow_OnAppendOnlyDeclaration()
     {
-        // End-to-end equivalence for the path that is now on by default: same
-        // well-formed streams, narrowed-by-declaration vs. never-narrowed.
+        // End-to-end equivalence for the path that is now on by default: the same
+        // streams' inserts (an append_only table rejects a delete; docs/input-contract.md
+        // row B), narrowed-by-declaration vs. never-narrowed.
         for (var seed = 0; seed < 100; seed++)
         {
-            var ticks = GenerateWellFormed(seed);
+            var ticks = GenerateWellFormed(seed)
+                .Select(t => (IReadOnlyList<InputEvent>)t.Where(e => e.Weight > 0).ToList())
+                .ToList();
             var full = RunWithMode(NonLinearNarrowing.Never, AppendOnlyDdl, AppendOnlySql, ticks);
             var narrowed = RunWithMode(NonLinearNarrowing.Auto, AppendOnlyDdl, AppendOnlySql, ticks);
 

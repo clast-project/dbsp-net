@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using Apache.Arrow;
 using DbspNet.Connectors.Abstractions;
+using DbspNet.Sql.Compiler;
 using EngineeredWood.DeltaLake.ChangeDataFeed;
 using ArrowSchema = Apache.Arrow.Schema;
 using SqlSchema = DbspNet.Sql.Plan.Schema;
@@ -27,13 +28,29 @@ internal static class ArrowProjection
 
         var rowCount = raw.Length;
         var weights = new long[rowCount];
-        if (byName.TryGetValue(CdfConfig.ChangeTypeColumn, out var changeIdx)
-            && raw.Column(changeIdx) is StringArray changeCol)
+        if (byName.TryGetValue(CdfConfig.ChangeTypeColumn, out var changeIdx))
         {
+            // Every row must name a change type the weights understand. An unknown, NULL or
+            // non-string one used to read as an insert, turning a delete into an insert
+            // (docs/input-contract.md row H).
+            Func<int, string?> kindOf = raw.Column(changeIdx) switch
+            {
+                StringArray s => i => s.GetString(i),
+                LargeStringArray s => i => s.GetString(i),
+                var other => throw new InputContractException(
+                    $"change-type column is {other.Data.DataType.Name}, not a string column",
+                    sourceName, CdfConfig.ChangeTypeColumn),
+            };
             for (var i = 0; i < rowCount; i++)
             {
-                var kind = changeCol.GetString(i);
-                weights[i] = kind is CdfConfig.Delete or CdfConfig.UpdatePreimage ? -1L : 1L;
+                weights[i] = kindOf(i) switch
+                {
+                    CdfConfig.Insert or CdfConfig.UpdatePostimage => 1L,
+                    CdfConfig.Delete or CdfConfig.UpdatePreimage => -1L,
+                    var kind => throw new InputContractException(
+                        kind is null ? "NULL change type" : $"unknown change type '{kind}'",
+                        sourceName, CdfConfig.ChangeTypeColumn, i),
+                };
             }
         }
         else

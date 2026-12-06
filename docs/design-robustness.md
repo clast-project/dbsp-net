@@ -104,6 +104,14 @@ Everything after this phase depends on it.
   - *quarantine* (route to an error output; see Phase 3).
 
   Benchmarks can keep the fast setting explicitly.
+
+  **Done (2026-12-06).** [input-contract.md](input-contract.md) has the inventory (11 rows, with
+  Feldera's behaviour, what a violation did and what a check costs) and the decisions. NULLs in
+  NOT NULL columns, deletes on `append_only` tables, invalid UTF-8, multi-row scalar subqueries,
+  mismatched DECIMALs and malformed change weights are rejected; non-µs Arrow times are
+  rescaled. "No negative integrated row weight" stays assumed, as Feldera does, since no complete
+  check is affordable; `DBSPNET_SIGNED_INPUTS=on` buys exact operators instead. All checks cost
+  nothing measurable, so benchmarks need no setting.
 - **Done when:** a red build blocks merging to main, and every setting has a class and a
   line of documentation.
 

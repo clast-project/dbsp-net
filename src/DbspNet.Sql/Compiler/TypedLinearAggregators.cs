@@ -31,7 +31,9 @@ internal static class LinearAggregateMode
 
     internal static bool Enabled
     {
-        get => !_disabled;
+        // DBSPNET_SIGNED_INPUTS keeps the trace-backed aggregates, which stay exact when an
+        // integrated row weight is negative (docs/input-contract.md row A).
+        get => !_disabled && !SignedInputsMode.Enabled;
         set => _disabled = !value;
     }
 }

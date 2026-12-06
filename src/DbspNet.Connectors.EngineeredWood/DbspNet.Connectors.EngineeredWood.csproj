@@ -4,6 +4,9 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="DbspNet.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\DbspNet.Connectors.Abstractions\DbspNet.Connectors.Abstractions.csproj" />
   </ItemGroup>
   <ItemGroup>

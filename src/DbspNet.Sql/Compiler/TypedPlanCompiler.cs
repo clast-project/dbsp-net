@@ -181,7 +181,7 @@ public static partial class TypedPlanCompiler
             foreach (var (tableName, m) in meta)
             {
                 var ingestor = BuildParallelIngestor(circuit, tableName, m.RowType, m.Schema, m.Factory);
-                inputs[tableName] = new TypedTableInput(m.Schema, m.RowType, ingestor);
+                inputs[tableName] = new TypedTableInput(m.Schema, m.RowType, ingestor, tableName, m.AppendOnly);
             }
 
             var shardedOutput = InvokeShardedOutput(circuit, outputRowType, OutputPortName);
@@ -486,7 +486,7 @@ public static partial class TypedPlanCompiler
     /// caller can build a <see cref="ShardedInputHandle{TKey,TWeight}"/>-backed
     /// <see cref="TypedTableInput"/> once the replicas exist.
     /// </summary>
-    internal sealed record ParallelInputMeta(Schema Schema, Type RowType, Func<object?[], object> Factory);
+    internal sealed record ParallelInputMeta(Schema Schema, Type RowType, Func<object?[], object> Factory, bool AppendOnly = false);
 
     private sealed class UnsupportedPlanException : Exception;
 
@@ -610,7 +610,7 @@ public static partial class TypedPlanCompiler
             // build the sharded input after the replicas exist. The per-replica
             // handle itself is reached by name, not captured here.
             var (_, parallelStream) = InvokeZSetInput(ctx.Builder, rowType, scan.TableName);
-            ctx.ParallelInputs[scan.TableName] = new ParallelInputMeta(scan.Schema, rowType, factory);
+            ctx.ParallelInputs[scan.TableName] = new ParallelInputMeta(scan.Schema, rowType, factory, scan.AppendOnly);
             // The sharded input partitions by whole-row hash (BuildParallelIngestor),
             // so equal rows co-locate: the scan stream is shard-disjoint.
             var parallelNode = new TypedNode(rowType, scan.Schema, parallelStream, ShardDisjoint: true);
@@ -619,7 +619,7 @@ public static partial class TypedPlanCompiler
         }
 
         var (handle, stream) = InvokeZSetInput(ctx.Builder, rowType);
-        ctx.Inputs![scan.TableName] = new TypedTableInput(scan.Schema, rowType, factory, handle);
+        ctx.Inputs![scan.TableName] = new TypedTableInput(scan.Schema, rowType, factory, handle, scan.TableName, scan.AppendOnly);
         var standaloneNode = new TypedNode(rowType, scan.Schema, stream);
         ctx.LiftedScanCache[scan.TableName] = standaloneNode;
         return standaloneNode;

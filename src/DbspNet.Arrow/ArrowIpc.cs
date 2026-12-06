@@ -164,6 +164,14 @@ public static class ArrowIpcExtensions
         var values = weightArray.Values;
         for (var i = 0; i < batch.Length; i++)
         {
+            // A NULL weight read its backing slot, usually 0, which dropped the row silently
+            // (docs/input-contract.md row H).
+            if (weightArray.IsNull(i))
+            {
+                throw new DbspNet.Sql.Compiler.InputContractException(
+                    "NULL weight in an Arrow IPC batch", column: schema.FieldsList[lastIdx].Name, row: i);
+            }
+
             weights[i] = values[i];
         }
 

@@ -171,17 +171,29 @@ public sealed class TableInput
     private readonly InputHandle<ZSet<StructuralRow, Z64>> _handle;
     private readonly IRowCodec<StructuralRow> _codec;
 
+    private readonly InputContract _contract;
+
     internal TableInput(
         InputHandle<ZSet<StructuralRow, Z64>> handle,
         Schema schema,
-        IRowCodec<StructuralRow> codec)
+        IRowCodec<StructuralRow> codec,
+        string name = "",
+        bool appendOnly = false)
     {
         _handle = handle;
         _codec = codec;
         Schema = schema;
+        _contract = new InputContract(name, schema, appendOnly);
     }
 
     public Schema Schema { get; }
+
+    /// <summary>The table's name, as the errors of the input contract report it.</summary>
+    public string Name => _contract.Table;
+
+    /// <summary>Whether the table is declared <c>append_only</c>: a negative weight is then
+    /// rejected (docs/input-contract.md).</summary>
+    public bool AppendOnly => _contract.AppendOnly;
 
     /// <summary>
     /// Fires after every <see cref="Push"/> / <see cref="Insert"/> /
@@ -202,9 +214,13 @@ public sealed class TableInput
         var b = deltas.TryGetNonEnumeratedCount(out var n)
             ? new ZSetBuilder<StructuralRow, Z64>(n)
             : new ZSetBuilder<StructuralRow, Z64>();
+        // The whole push is checked before any of it reaches the circuit: a rejected push
+        // changes no state (docs/input-contract.md).
+        long row = 0;
         foreach (var (vs, w) in deltas)
         {
             ValidateArity(vs);
+            _contract.Check(vs, w, row++);
             b.Add(_codec.BuildRow(Schema, BoundaryEncoder.Encode(Schema, vs)), new Z64(w));
         }
 
@@ -216,6 +232,7 @@ public sealed class TableInput
     private void PushSingle(object?[] values, long weight)
     {
         ValidateArity(values);
+        _contract.Check(values, weight, row: 0);
         var z = ZSet.Singleton(
             _codec.BuildRow(Schema, BoundaryEncoder.Encode(Schema, values)),
             new Z64(weight));

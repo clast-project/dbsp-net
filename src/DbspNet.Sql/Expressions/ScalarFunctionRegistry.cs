@@ -124,6 +124,7 @@ internal static class ScalarFunctionRegistry
             new WindowStartFunction(),
 
             // General.
+            new DbspNet.Sql.Plan.AssertSingleRowFunction(),
             new CoalesceFunction(),
             new NullIfFunction(),
             new GreatestLeastFunction("greatest", greatest: true),
