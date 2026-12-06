@@ -448,13 +448,23 @@ public static class TypedRowEmitter
         il.MarkLabel(afterValueCompare);
     }
 
+    private static readonly MethodInfo DoubleCellEquals =
+        typeof(DbspNet.Core.Collections.StructuralRowHash).GetMethod(nameof(DbspNet.Core.Collections.StructuralRowHash.CellEquals))!;
+
     /// <summary>Stack: [a, b]. Branches to <paramref name="notEqual"/> if a != b.</summary>
     private static void EmitFieldEqualityCheck(ILGenerator il, Type type, Label notEqual)
     {
-        if (type == typeof(int) || type == typeof(long) || type == typeof(bool)
-            || type == typeof(double))
+        if (type == typeof(int) || type == typeof(long) || type == typeof(bool))
         {
             il.Emit(OpCodes.Bne_Un, notEqual);
+            return;
+        }
+
+        if (type == typeof(double))
+        {
+            // Not bne.un: NaN must equal NaN, as on the structural path (docs/input-contract.md K).
+            il.Emit(OpCodes.Call, DoubleCellEquals);
+            il.Emit(OpCodes.Brfalse, notEqual);
             return;
         }
 

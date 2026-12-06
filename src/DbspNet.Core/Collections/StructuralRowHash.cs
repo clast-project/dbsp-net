@@ -172,9 +172,20 @@ public static class StructuralRowHash
     /// <inheritdoc cref="Cell(int)"/>
     public static ulong Cell(bool value) => (ulong)(uint)value.GetHashCode();
 
-    /// <summary>Collapses -0.0 to +0.0 so the two compare-equal zeros seed alike.</summary>
+    /// <summary>Collapses -0.0 to +0.0 and every NaN payload to <see cref="double.NaN"/>, so the
+    /// values row equality treats as equal (<see cref="double.Equals(double)"/>) seed alike.</summary>
     public static ulong Cell(double value) =>
-        (ulong)BitConverter.DoubleToInt64Bits(value == 0.0 ? 0.0 : value);
+        (ulong)BitConverter.DoubleToInt64Bits(Canonical(value));
+
+    /// <summary>The representative of <paramref name="value"/>'s equality class: +0.0 for either
+    /// zero, <see cref="double.NaN"/> for any NaN.</summary>
+    public static double Canonical(double value) =>
+        value == 0.0 ? 0.0 : double.IsNaN(value) ? double.NaN : value;
+
+    /// <summary>Row equality of a DOUBLE cell: <see cref="double.Equals(double)"/>, under which NaN
+    /// equals NaN (IEEE <c>==</c> would make a NaN row unequal to itself, so it could never be
+    /// retracted). The emitted row types call this.</summary>
+    public static bool CellEquals(double a, double b) => a == b || (double.IsNaN(a) && double.IsNaN(b));
 
     /// <inheritdoc cref="Cell(int)"/>
     public static ulong Cell(float value) => (ulong)(uint)value.GetHashCode();

@@ -48,12 +48,12 @@ internal static class StablePartitionHash
 
     /// <summary>
     /// Hash a double by its IEEE-754 bits. <c>-0.0</c> is normalised to
-    /// <c>+0.0</c> so the two (which compare equal) co-locate; every NaN
-    /// payload still hashes by its bits, harmless because NaN never equals
-    /// another key.
+    /// <c>+0.0</c> and every NaN payload to <see cref="double.NaN"/>, so values
+    /// that compare equal co-locate: row equality treats NaN as equal to itself
+    /// (<see cref="double.Equals(double)"/>, as Feldera's <c>F64</c> does).
     /// </summary>
     public static int Of(double value) =>
-        StableHash.Of(BitConverter.DoubleToInt64Bits(value == 0.0 ? 0.0 : value));
+        StableHash.Of(BitConverter.DoubleToInt64Bits(StructuralRowHash.Canonical(value)));
 
     /// <summary>Hash a REAL as the double it widens to, exactly — equal floats hash equal.</summary>
     public static int Of(float value) => Of((double)value);
