@@ -5,6 +5,7 @@ using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
+using DbspNet.Sql.TypeSystem;
 using Xunit;
 
 namespace DbspNet.Tests.Sql;
@@ -79,12 +80,41 @@ public class NaNEqualityTests
     public void NaNRow_Retracts_InParallel(string sql)
     {
         Assert.True(TypedPlanCompiler.TryCompileParallel(Plan(sql), 3, out var q));
+        using var workers = q;
         q!.Table("f").Push([([1, double.NaN], 1), ([2, 1.0], 1)]);
         q.Step();
         q.Table("f").Push([([1, OtherNaN], -1)]);
         q.Step();
         var retracted = Assert.Single(q.Current);
         Assert.True(retracted.Weight < 0);
+    }
+
+    [Theory]
+    [MemberData(nameof(Queries))]
+    public void NaNRow_Retracts_WithEmittedRows(string sql)
+    {
+        var q = PlanToCircuit.Compile(Plan(sql), EmittedEqualityCodec.Instance);
+        q.Table("f").Push([([1, double.NaN], 1)]);
+        q.Step();
+        var inserted = q.Current.ToList();
+        Assert.Single(inserted);
+        q.Table("f").Push([([1, OtherNaN], -1)]);
+        q.Step();
+        var retracted = Assert.Single(q.Current);
+        Assert.Equal(-inserted[0].Value.Value, retracted.Value.Value);
+    }
+
+    [Fact]
+    public void EmittedRows_WithDifferentNaNPayloads_AreEqual_AndHashAlike()
+    {
+        var schema = new Schema([new SchemaColumn("k", new SqlIntegerType(false)), new SchemaColumn("x", new SqlDoubleType(false))]);
+        var a = EmittedEqualityCodec.Instance.BuildRow(schema, new object?[] { 1, double.NaN });
+        var b = EmittedEqualityCodec.Instance.BuildRow(schema, new object?[] { 1, OtherNaN });
+        var c = EmittedEqualityCodec.Instance.BuildRow(schema, new object?[] { 1, 1.0 });
+        Assert.NotEqual(typeof(StructuralRow), a.GetType());
+        Assert.True(a.Equals(b));
+        Assert.Equal(a.GetHashCode(), b.GetHashCode());
+        Assert.False(a.Equals(c));
     }
 
     [Fact]

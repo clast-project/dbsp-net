@@ -314,6 +314,12 @@ A checkpoint pins the worker count, as in Feldera, because the hash partition is
 state. `ParallelSnapshot.RecordedWorkersAsync` reports it: W, 1 for a serial snapshot, or none.
 `DbspNetEngine.DeployAsync` uses the recorded W over `DBSPNET_WORKERS` and logs the override.
 Serial and parallel restores refuse each other's snapshots and name the worker count.
+The hash function is pinned too. `parallel.json` records `StablePartitionHash.Fingerprint`, and a
+snapshot partitioned under a different hash is refused. Run files record the row hash of
+`RunFile.FingerprintRow`, and a run from another hash is refused when it is opened. Both
+fingerprints include a NaN whose payload differs from `double.NaN`. Snapshots and runs written
+before every NaN hashed alike (2026-12, docs/input-contract.md row K) are therefore refused, and
+the program starts from empty state.
 `SnapshotCheckpointStore` implements both `ICheckpointStore` and `IParallelCheckpointStore`, and
 the parallel `ProgramRunner.CreateAsync` overload takes the latter. A persistent deploy with
 `DBSPNET_WORKERS > 1` therefore runs parallel instead of falling back to serial.

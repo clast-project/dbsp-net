@@ -74,10 +74,12 @@ internal static class RunFile
     internal const int DefaultBlockEntries = 1024;
 
     /// <summary>A row with one cell of every engine type (and a null): its hash pins the hash
-    /// function a run was ordered by.</summary>
+    /// function a run was ordered by. The NaN, whose payload is not <see cref="double.NaN"/>'s, pins
+    /// how NaN payloads collapse: runs written before every NaN hashed alike (docs/input-contract.md
+    /// row K) are refused, as a probe could miss their NaN rows.</summary>
     internal static readonly StructuralRow FingerprintRow = new(
         7, 1L, true, 1.5, Utf8String.Of("a"), new Date32(1), new Timestamp(1), new Time64(1),
-        new Decimal128((Int128)1), null);
+        new Decimal128((Int128)1), BitConverter.Int64BitsToDouble(0x7FF8_0000_0000_0000), null);
 
     /// <summary>What kind of collection a run holds.</summary>
     public enum Kind

@@ -1,0 +1,96 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+using Clast.DatabaseDecimal.Values;
+using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Stateful.Blocks;
+using DbspNet.Persistence;
+using DbspNet.Persistence.Blocks;
+using DbspNet.Persistence.IO;
+using DbspNet.Persistence.Runs;
+using DbspNet.Sql.Compiler;
+using DbspNet.Sql.Parser;
+using DbspNet.Sql.Plan;
+using DbspNet.Sql.TypeSystem;
+using Xunit;
+
+namespace DbspNet.Tests.Persistence;
+
+/// <summary>
+/// Every NaN now hashes alike (docs/input-contract.md row K). A checkpoint written before that
+/// holds NaN rows under their old hashes: a run file's index and Bloom filter, and a parallel
+/// snapshot's placement of keys on workers. Neither can be told apart from a NaN-free checkpoint
+/// without reading all of it, so both kinds written before the change are refused.
+/// </summary>
+public class NaNHashCheckpointTests
+{
+    private static readonly Schema RowSchema = new([new SchemaColumn("k", new SqlIntegerType(false))]);
+
+    /// <summary>The fingerprint row before the change: no NaN cell.</summary>
+    private static readonly StructuralRow OldFingerprintRow = new(
+        7, 1L, true, 1.5, Utf8String.Of("a"), new Date32(1), new Timestamp(1), new Time64(1),
+        new Decimal128((Int128)1), null);
+
+    [Fact]
+    public void FingerprintRow_HoldsANaN_WhosePayloadIsNotDotNetsNaN()
+    {
+        var nan = Assert.Single(Enumerable.Range(0, RunFile.FingerprintRow.Count).Select(i => RunFile.FingerprintRow[i]).OfType<double>(), double.IsNaN);
+        Assert.NotEqual(BitConverter.DoubleToInt64Bits(double.NaN), BitConverter.DoubleToInt64Bits(nan));
+    }
+
+    [Fact]
+    public async Task RunWrittenBeforeTheChange_IsRefused()
+    {
+        var fs = new InMemoryTableFileSystem();
+        var format = (BlockSchema)TraceBlockFormats.Create(RowSchema, Schema.Empty)!;
+        StructuralRow[] keys = [new(1)];
+        var block = format.Encode(keys, [BlockedIndexedTrace.NoValue], [1L], [keys[0].GetHashCode()], 1);
+        await using (var w = await RunStreamWriter.CreateAsync(
+            fs, "old.run", format.Codec.RunSchema, RunFile.Kind.Indexed, OldFingerprintRow.GetHashCode(), CancellationToken.None))
+        {
+            await w.AppendRawAsync(block.Message, [(uint)keys[0].GetHashCode()], 1, 1, CancellationToken.None);
+            await w.FinishAsync(CancellationToken.None);
+        }
+
+        var e = await Assert.ThrowsAsync<InvalidDataException>(
+            async () => await RunReader.OpenDetachedAsync(fs, "old.run", r => r.GetHashCode()));
+        Assert.Contains("different hash function", e.Message);
+    }
+
+    [Fact]
+    public async Task ParallelSnapshotWrittenBeforeTheChange_IsRefused()
+    {
+        var resolver = new Resolver(new Catalog());
+        resolver.Resolve(Parser.ParseStatement("CREATE TABLE t (k INT NOT NULL, x DOUBLE NOT NULL)"));
+        var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement("SELECT x, COUNT(*) FROM t GROUP BY x"))).Query;
+        var fs = new InMemoryTableFileSystem();
+
+        using (var producer = Compile(plan))
+        {
+            producer.Table("t").Insert(1, double.NaN);
+            producer.Step();
+            await ParallelSnapshot.WriteAsync(producer.Circuit, fs);
+        }
+
+        // The snapshot restores as written...
+        using (var consumer = Compile(plan))
+        {
+            await ParallelSnapshot.ReadAsync(consumer.Circuit, fs);
+        }
+
+        // ...but not once its manifest is the old kind, which has no partition-hash fingerprint.
+        var key = await Snapshot.TryReadCurrentPointerAsync(fs, CancellationToken.None) + "/" + ParallelSnapshot.ParallelManifestFile;
+        var manifest = await ParallelSnapshotManifest.ReadAsync(fs, key);
+        Assert.Equal(StablePartitionHash.Fingerprint, manifest.PartitionHash);
+        await (manifest with { PartitionHash = null }).WriteAsync(fs, key);
+
+        using var old = Compile(plan);
+        var e = await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelSnapshot.ReadAsync(old.Circuit, fs));
+        Assert.Contains("partitioned by a different hash", e.Message);
+    }
+
+    private static ParallelTypedCompiledQuery Compile(LogicalPlan plan)
+    {
+        Assert.True(TypedPlanCompiler.TryCompileParallel(plan, 3, out var q, ArrowSqlSnapshotCodecs.Instance));
+        return q!;
+    }
+}

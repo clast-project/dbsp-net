@@ -40,6 +40,32 @@ internal static class StablePartitionHash
     /// </summary>
     internal const int NullHash = unchecked((int)0x9E3779B1);
 
+    /// <summary>
+    /// The hashes of one value of each kind, a NaN and -0.0 among them, combined. A parallel
+    /// snapshot records it (<c>ParallelSnapshotManifest.PartitionHash</c>), so a snapshot written
+    /// under a different partition hash is refused instead of restored with keys on workers the
+    /// new hash would not send them to. The NaN is not <see cref="double.NaN"/>'s payload, so a
+    /// change to how NaN payloads collapse changes it too.
+    /// </summary>
+    internal static int Fingerprint { get; } = ComputeFingerprint();
+
+    private static int ComputeFingerprint()
+    {
+        int[] hashes =
+        [
+            Of(7), Of(1L), Of(true), Of(1.5), Of(-0.0), Of(BitConverter.Int64BitsToDouble(0x7FF8_0000_0000_0000)),
+            Of(Utf8String.Of("a")), Of(new Decimal128((Int128)1)), Of(new Date32(1)), Of(new Time64(1)),
+            Of(new Timestamp(1)), NullHash,
+        ];
+        var h = 17;
+        foreach (var x in hashes)
+        {
+            h = unchecked((h * 31) + x);
+        }
+
+        return h;
+    }
+
     public static int Of(int value) => StableHash.Of(value);
 
     public static int Of(long value) => StableHash.Of(value);

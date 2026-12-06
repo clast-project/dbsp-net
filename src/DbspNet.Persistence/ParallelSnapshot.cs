@@ -108,7 +108,8 @@ public static class ParallelSnapshot
 
         var manifestKey = snapName + "/" + ParallelManifestFile;
         var manifest = new ParallelSnapshotManifest(
-            ParallelSnapshotManifest.CurrentSchemaVersion, replicas.Count, tick, metadata);
+            ParallelSnapshotManifest.CurrentSchemaVersion, replicas.Count, tick, metadata,
+            DbspNet.Sql.Compiler.StablePartitionHash.Fingerprint);
         await manifest.WriteAsync(fs, manifestKey, cancellationToken).ConfigureAwait(false);
         if (durable is not null)
         {
@@ -246,6 +247,7 @@ public static class ParallelSnapshot
                 $"(this build expects {ParallelSnapshotManifest.CurrentSchemaVersion})");
         }
 
+        manifest.EnsurePartitionHash(current);
         var replicas = circuit.Replicas;
         if (manifest.Workers != replicas.Count)
         {
@@ -354,8 +356,26 @@ public sealed record ParallelSnapshotManifest(
     [property: JsonPropertyName("schema_version")] int SchemaVersion,
     [property: JsonPropertyName("workers")] int Workers,
     [property: JsonPropertyName("tick")] long Tick,
-    [property: JsonPropertyName("metadata")] IReadOnlyDictionary<string, string>? Metadata = null)
+    [property: JsonPropertyName("metadata")] IReadOnlyDictionary<string, string>? Metadata = null,
+    [property: JsonPropertyName("partition_hash")] int? PartitionHash = null)
 {
+    /// <summary>
+    /// Throws unless the snapshot was partitioned by this build's partition hash
+    /// (<see cref="DbspNet.Sql.Compiler.StablePartitionHash.Fingerprint"/>). Each worker's state
+    /// holds the keys that hash routed to it; under another hash, a later change to a key could
+    /// go to a worker that doesn't hold it. A snapshot from before the fingerprint has none.
+    /// </summary>
+    internal void EnsurePartitionHash(string snapshot)
+    {
+        if (PartitionHash != DbspNet.Sql.Compiler.StablePartitionHash.Fingerprint)
+        {
+            throw new InvalidDataException(
+                $"parallel snapshot '{snapshot}' was partitioned by a different hash than this build's " +
+                "(every NaN now hashes alike, docs/input-contract.md row K), so its keys may be on the " +
+                "wrong workers; it cannot be restored. Start the program from empty state.");
+        }
+    }
+
     /// <summary>2: one directory per snapshot under a single pointer (1 had a pointer per worker).</summary>
     public const int CurrentSchemaVersion = 2;
 
