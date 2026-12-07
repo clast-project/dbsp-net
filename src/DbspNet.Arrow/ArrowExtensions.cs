@@ -330,6 +330,12 @@ public static class ArrowExtensions
             throw new InputContractException(
                 $"{e.Message} in rows {from}..{from + count - 1}", table, schema[column].Name, inner: e);
         }
+        catch (InvalidCastException e)
+        {
+            throw new InputContractException(
+                $"the Arrow column is {batch.Column(column).Data.DataType.Name}, which does not hold {schema[column].Type.Display}",
+                table, schema[column].Name, inner: e);
+        }
     }
 
     /// <summary>

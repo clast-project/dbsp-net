@@ -25,8 +25,8 @@ internal static class RangeRankMode
     internal static bool Enabled
     {
         // A global rank's ranges sum signed weights; DBSPNET_SIGNED_INPUTS keeps it on one worker
-        // (docs/input-contract.md row A).
-        get => _enabled ?? !SignedInputsMode.Enabled;
+        // (docs/input-contract.md row A), whatever a test override asks for.
+        get => (_enabled ?? true) && !SignedInputsMode.Enabled;
         set => _enabled = value;
     }
 

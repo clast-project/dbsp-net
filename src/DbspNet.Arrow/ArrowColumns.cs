@@ -134,6 +134,9 @@ internal static class ArrowColumns
         SqlRealType => ExtractFloat((FloatArray)array, from, rowCount),
         SqlDoubleType => ExtractDouble((DoubleArray)array, from, rowCount),
         SqlBooleanType => ExtractBool((BooleanArray)array, from, rowCount),
+        // A LargeString column (64-bit offsets) is copied whatever the decoding: Alias and Arena
+        // address a cell by 32-bit offsets.
+        SqlVarcharType when array is LargeStringArray large => ExtractLargeStringCopy(large, from, rowCount),
         SqlVarcharType => strings switch
         {
             StringDecoding.Alias => ExtractStringAlias((StringArray)array, from, rowCount),
@@ -362,6 +365,18 @@ internal static class ArrowColumns
         return result;
     }
 
+    /// <summary><see cref="ExtractStringCopy"/> for a column with 64-bit offsets.</summary>
+    private static object?[] ExtractLargeStringCopy(LargeStringArray a, int from, int n)
+    {
+        var result = new object?[n];
+        for (var i = 0; i < n; i++)
+        {
+            result[i] = a.IsNull(from + i) ? null : Utf8String.FromBytes(a.GetBytes(from + i).ToArray());
+        }
+
+        return result;
+    }
+
     private static object?[] ExtractDate(Date32Array a, int from, int n)
     {
         var values = a.Values;
@@ -526,6 +541,16 @@ internal static class ArrowColumns
         {
             case SqlVarcharType when ValidateUtf8 && array is StringArray s:
                 EnsureValidUtf8(s, from, n);
+                break;
+            case SqlVarcharType when ValidateUtf8 && array is LargeStringArray l:
+                for (var i = from; i < from + n; i++)
+                {
+                    if (!l.IsNull(i) && !System.Text.Unicode.Utf8.IsValid(l.GetBytes(i)))
+                    {
+                        throw new InvalidDataException("VARCHAR column holds a cell that is not valid UTF-8");
+                    }
+                }
+
                 break;
             case SqlDecimalType d:
                 var bound = Pow10[d.Precision];

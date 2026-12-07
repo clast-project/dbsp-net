@@ -38,6 +38,19 @@ internal static class SingleRowGuard
             return sub;
         }
 
+        var guarded = Guard(sub, sub, keys);
+
+        // COUNT(*) is the net weight per key, which assumes no negative integrated row weight
+        // (row A): rows a and b with a third row at weight -1 count 1. Under
+        // DBSPNET_SIGNED_INPUTS the distinct rows are counted too, which no negative weight
+        // cancels (DISTINCT keeps only rows of positive weight).
+        return SignedInputsMode.Enabled ? Guard(guarded, new DistinctPlan(sub), keys) : guarded;
+    }
+
+    /// <summary><paramref name="sub"/>'s rows, each joined to the row count of its key in
+    /// <paramref name="counted"/> (same schema) and checked to be at most 1.</summary>
+    private static LogicalPlan Guard(LogicalPlan sub, LogicalPlan counted, IReadOnlyList<int> keys)
+    {
         var countType = new SqlBigintType(false);
         var groupKeys = new List<ResolvedExpression>(keys.Count);
         var aggCols = new List<SchemaColumn>(keys.Count + 1);
@@ -52,7 +65,7 @@ internal static class SingleRowGuard
 
         aggCols.Add(new SchemaColumn("$single_count", countType));
         var counts = new AggregatePlan(
-            sub,
+            counted,
             groupKeys,
             [new AggregateCall(AggregateKind.CountStar, Argument: null, countType)],
             new Schema(aggCols));

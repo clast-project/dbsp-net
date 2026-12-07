@@ -47,16 +47,23 @@ signed Z-sets sets `DBSPNET_SIGNED_INPUTS=on` and pays for exact operators. Both
 - D, G (precision): `ArrowColumns.CheckIngest`, on ingest only (`ArrowExtensions` decode). Restore
   reads bytes the engine wrote, so a snapshot taken under `INGEST_VALIDATE=off` still restores.
   The `object?[]` push path does not validate UTF-8: its `Utf8String` cells are the caller's.
+  A LargeString column (64-bit offsets) is validated too, and always copied, whatever the
+  `StringDecoding`. An Arrow column of a type the declared column can't hold (an Int64 array
+  for a VARCHAR) is rejected naming the column, rather than failing with a bare cast error.
 - E: `SingleRowGuard` (`src/DbspNet.Sql/Plan/SingleRowGuard.cs`), a plan rewrite of each
   uncorrelated scalar subquery to `sub ⋈ COUNT(*)` filtered by an assert, so both compile paths
   and the batch oracle enforce it. A subquery that is a global aggregate (the common shape) is
   provably one row and left alone. A correlated scalar subquery must already aggregate per
   correlation key (the resolver refuses one that doesn't), so it is single-row by construction.
+  `COUNT(*)` is the net weight, so it relies on row A: two rows and a third at weight -1 count 1.
+  Under `DBSPNET_SIGNED_INPUTS=on` the guard also counts `DISTINCT sub`, which keeps only rows of
+  positive weight, so no negative weight cancels a row out of the count.
 - F, G (scale): `ArrowColumns.Extract`.
 - H: `ArrowProjection` (Delta CDF) and `ArrowIpc` (`__weight`).
 - A: `SignedInputsMode` switches off the linear typed aggregates (`LinearAggregateMode`),
   outer-join input pruning (`PlanOptimizer.PruneJoinInputs`) and range ranks
-  (`RangeRankMode`). `append_only` narrowing needs no switch any more: B guarantees the
+  (`RangeRankMode`), overriding any per-thread test override of those, and adds the distinct
+  count to row E's guard. `append_only` narrowing needs no switch any more: B guarantees the
   declared lineage is non-negative.
 
 Tests: `tests/DbspNet.Tests/Sql/InputContractTests.cs` runs B and C through eight ingest

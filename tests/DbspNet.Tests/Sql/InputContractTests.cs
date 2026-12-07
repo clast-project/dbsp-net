@@ -353,6 +353,46 @@ public class InputContractTests
         Assert.Equal(1L, e.Row);
     }
 
+    private static RecordBatch LargeStringBatch(byte[] second) =>
+        new RecordBatch.Builder()
+            .Append("k", false, new Int64Array.Builder().Append(1).Append(2).Build())
+            .Append("s", false, new LargeStringArray.Builder().Append("ok").Append(second.AsSpan()).Build())
+            .Build();
+
+    [Fact]
+    public void LargeStringColumn_IsDecoded_AndValidated()
+    {
+        const string ddl = "CREATE TABLE t (k BIGINT NOT NULL, s VARCHAR NOT NULL)";
+        foreach (var mode in new[] { StringDecoding.Copy, StringDecoding.Arena, StringDecoding.Alias })
+        {
+            var q = PlanToCircuit.Compile(Plan("SELECT k, s FROM t", ddl));
+            q.Table("t").PushArrow(LargeStringBatch("é"u8.ToArray()), mode);
+            q.Step();
+            Assert.Equal(1L, q.WeightOf(2L, Utf8String.Of("é")).Value);
+
+            var e = Assert.Throws<InputContractException>(() => q.Table("t").PushArrow(LargeStringBatch([0xC3]), mode));
+            Assert.Equal("s", e.Column);
+        }
+
+        Assert.True(SqlProgram.TryCompileParallel([ddl, "CREATE VIEW out AS SELECT k, s FROM t"], new HashSet<string> { "out" }, 3, out var p));
+        using var program = p;
+        p!.Table("t").PushArrow(LargeStringBatch("é"u8.ToArray()), [1L, 1L]);
+        Assert.Throws<InputContractException>(() => p.Table("t").PushArrow(LargeStringBatch([0x80]), [1L, 1L]));
+    }
+
+    [Fact]
+    public void ArrowColumnOfTheWrongType_IsAContractViolation()
+    {
+        var q = PlanToCircuit.Compile(Plan("SELECT k, s FROM t", "CREATE TABLE t (k BIGINT NOT NULL, s VARCHAR NOT NULL)"));
+        var batch = new RecordBatch.Builder()
+            .Append("k", false, new Int64Array.Builder().Append(1).Build())
+            .Append("s", false, new Int64Array.Builder().Append(2).Build())
+            .Build();
+        var e = Assert.Throws<InputContractException>(() => q.Table("t").PushArrow(batch));
+        Assert.Equal("s", e.Column);
+        Assert.IsType<InvalidCastException>(e.InnerException);
+    }
+
     // ---- Row F: Arrow TIMESTAMP / TIME units are rescaled to microseconds ----
 
     [Theory]
@@ -538,6 +578,39 @@ public class InputContractTests
 
         Assert.Equal(1L, Count());
         Assert.Equal(2L, WithSignedInputs(Count));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SignedInputs_ScalarSubquery_RowsCancelledByANegativeWeight_FailTheStep(bool structural)
+    {
+        // Two rows and a third at -1: COUNT(*) is 1, but the subquery has two rows.
+        void Run()
+        {
+            var q = CompileSub("SELECT k, (SELECT v FROM p) AS v FROM o", structural);
+            q.Table("o").Push([([1], 1)]);
+            q.Table("p").Push([([1, 10], 1), ([2, 20], 1), ([3, 30], -1)]);
+            q.Step();
+        }
+
+        Run(); // the accepted divergence by default (row A), as Feldera
+        Assert.Throws<InputContractException>(() => WithSignedInputs(() => { Run(); return 0; }));
+    }
+
+    [Fact]
+    public void SignedInputs_OverridesARangeRankOverride()
+    {
+        RangeRankMode.Enabled = true;
+        try
+        {
+            Assert.False(WithSignedInputs(() => RangeRankMode.Enabled));
+            Assert.True(RangeRankMode.Enabled);
+        }
+        finally
+        {
+            RangeRankMode.Enabled = true;
+        }
     }
 
     [Fact]
