@@ -61,7 +61,7 @@ public static class ParallelReshard
         }
 
         var manifest = await ParallelSnapshotManifest.ReadAsync(fs, parallelKey, cancellationToken).ConfigureAwait(false);
-        manifest.EnsurePartitionHash(current);
+        manifest.EnsurePartitionHash(current, program.Circuit.PartitionFingerprint);
         var oldW = manifest.Workers;
         var newW = program.Workers;
         if (oldW == newW)
@@ -158,7 +158,7 @@ public static class ParallelReshard
         var newKey = snapName + "/" + ParallelSnapshot.ParallelManifestFile;
         var rewritten = new ParallelSnapshotManifest(
             ParallelSnapshotManifest.CurrentSchemaVersion, newW, manifest.Tick, manifest.Metadata,
-            StablePartitionHash.Fingerprint);
+            program.Circuit.PartitionFingerprint);
         await rewritten.WriteAsync(fs, newKey, cancellationToken).ConfigureAwait(false);
         if (durable is not null)
         {

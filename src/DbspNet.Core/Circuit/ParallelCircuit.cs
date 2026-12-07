@@ -143,6 +143,14 @@ public sealed class ParallelCircuit : IDisposable
     public int Workers => _replicas.Length;
 
     /// <summary>
+    /// Identifies the partition function the circuit's sharded inputs and exchanges place keys
+    /// by. A parallel snapshot records it, and restore refuses a snapshot whose value differs,
+    /// since each worker holds the keys that function routed to it. The SQL compilers set it;
+    /// a circuit built by hand sets its own, or leaves it null (recorded and compared as absent).
+    /// </summary>
+    public int? PartitionFingerprint { get; set; }
+
+    /// <summary>
     /// The <c>W</c> replica circuits, in worker order. Exposed to the persistence
     /// layer so it can snapshot/restore each replica's operator state into a
     /// per-worker subtree. Only safe to read between <see cref="Step"/>s, when the

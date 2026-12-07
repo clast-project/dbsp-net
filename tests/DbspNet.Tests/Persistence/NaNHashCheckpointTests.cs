@@ -97,6 +97,51 @@ public class NaNHashCheckpointTests
         Assert.Contains("predates the partition-hash fingerprint", e.Message);
     }
 
+    [Fact]
+    public void EverySqlParallelCompile_RecordsTheSqlPartitionHash()
+    {
+        string[] ddl = ["CREATE TABLE t (k INT NOT NULL, x DOUBLE NOT NULL)", "CREATE VIEW v AS SELECT x, COUNT(*) AS c FROM t GROUP BY x"];
+        var resolver = new Resolver(new Catalog());
+        resolver.Resolve(Parser.ParseStatement(ddl[0]));
+        var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement("SELECT x, COUNT(*) FROM t GROUP BY x"))).Query;
+
+        using var typed = Compile(plan);
+        Assert.True(PlanToCircuit.TryCompileParallel(plan, 2, out var structural));
+        using var s = structural;
+        Assert.True(SqlProgram.TryCompileParallel(ddl, new HashSet<string> { "v" }, 2, out var program));
+        using var p = program;
+        Assert.All(
+            [typed.Circuit, structural!.Circuit, program!.Circuit],
+            c => Assert.Equal(StablePartitionHash.Fingerprint, c.PartitionFingerprint));
+    }
+
+    [Fact]
+    public async Task SnapshotOfAnotherPartitionFunction_IsRefused()
+    {
+        // The check is the circuit's, not SQL's: a hand-set fingerprint is recorded and compared.
+        var resolver = new Resolver(new Catalog());
+        resolver.Resolve(Parser.ParseStatement("CREATE TABLE t (k INT NOT NULL, x DOUBLE NOT NULL)"));
+        var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement("SELECT k, COUNT(*) FROM t GROUP BY k"))).Query;
+        var fs = new InMemoryTableFileSystem();
+        using (var producer = Compile(plan))
+        {
+            producer.Circuit.PartitionFingerprint = 42;
+            producer.Table("t").Insert(1, 1.0);
+            producer.Step();
+            await ParallelSnapshot.WriteAsync(producer.Circuit, fs);
+        }
+
+        using (var same = Compile(plan))
+        {
+            same.Circuit.PartitionFingerprint = 42;
+            await ParallelSnapshot.ReadAsync(same.Circuit, fs);
+        }
+
+        using var other = Compile(plan);
+        var e = await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelSnapshot.ReadAsync(other.Circuit, fs));
+        Assert.Contains("recorded 42", e.Message);
+    }
+
     private static ParallelTypedCompiledQuery Compile(LogicalPlan plan)
     {
         Assert.True(TypedPlanCompiler.TryCompileParallel(plan, 3, out var q, ArrowSqlSnapshotCodecs.Instance));

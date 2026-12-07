@@ -109,7 +109,7 @@ public static class ParallelSnapshot
         var manifestKey = snapName + "/" + ParallelManifestFile;
         var manifest = new ParallelSnapshotManifest(
             ParallelSnapshotManifest.CurrentSchemaVersion, replicas.Count, tick, metadata,
-            DbspNet.Sql.Compiler.StablePartitionHash.Fingerprint);
+            circuit.PartitionFingerprint);
         await manifest.WriteAsync(fs, manifestKey, cancellationToken).ConfigureAwait(false);
         if (durable is not null)
         {
@@ -251,7 +251,7 @@ public static class ParallelSnapshot
                     : string.Empty));
         }
 
-        manifest.EnsurePartitionHash(current);
+        manifest.EnsurePartitionHash(current, circuit.PartitionFingerprint);
         var replicas = circuit.Replicas;
         if (manifest.Workers != replicas.Count)
         {
@@ -364,19 +364,21 @@ public sealed record ParallelSnapshotManifest(
     [property: JsonPropertyName("partition_hash")] int? PartitionHash = null)
 {
     /// <summary>
-    /// Throws unless the snapshot was partitioned by this build's partition hash
-    /// (<see cref="DbspNet.Sql.Compiler.StablePartitionHash.Fingerprint"/>). Each worker's state
-    /// holds the keys that hash routed to it; under another hash, a later change to a key could
-    /// go to a worker that doesn't hold it. A snapshot from before the fingerprint has none.
+    /// Throws unless the snapshot was partitioned by the restoring circuit's partition function
+    /// (<see cref="ParallelCircuit.PartitionFingerprint"/>; for SQL,
+    /// <see cref="DbspNet.Sql.Compiler.StablePartitionHash.Fingerprint"/>). Each worker's state
+    /// holds the keys that function routed to it; under another, a later change to a key could
+    /// go to a worker that doesn't hold it.
     /// </summary>
-    internal void EnsurePartitionHash(string snapshot)
+    internal void EnsurePartitionHash(string snapshot, int? expected)
     {
-        if (PartitionHash != DbspNet.Sql.Compiler.StablePartitionHash.Fingerprint)
+        if (PartitionHash != expected)
         {
             throw new InvalidDataException(
-                $"parallel snapshot '{snapshot}' was partitioned by a different hash than this build's " +
-                "(every NaN now hashes alike, docs/input-contract.md row K), so its keys may be on the " +
-                "wrong workers; it cannot be restored. Start the program from empty state.");
+                $"parallel snapshot '{snapshot}' was partitioned by a different hash than this circuit's " +
+                $"(recorded {PartitionHash?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "none"}, expected {expected?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "none"}; " +
+                "for SQL, every NaN now hashes alike, docs/input-contract.md row K), so its keys may be on " +
+                "the wrong workers; it cannot be restored. Start the program from empty state.");
         }
     }
 
