@@ -480,6 +480,7 @@ public class InputContractTests
 
         stream.Position = 0;
         var e = Assert.Throws<InputContractException>(() => q.Table("t").ReadArrowStream(stream));
+        Assert.Equal("t", e.Table);
         Assert.Equal(1L, e.Row);
     }
 
@@ -507,20 +508,37 @@ public class InputContractTests
             .Append("__weight", false, new Int32Array.Builder().Append(-1).Build()).Build();
         using var stream = IpcStream(batch);
         var e = Assert.Throws<InputContractException>(() => q.Table("t").ReadArrowStream(stream));
+        Assert.Equal("t", e.Table);
         Assert.Equal("__weight", e.Column);
     }
 
     [Fact]
-    public void ATableColumnNamedWeight_IsStillData()
+    public void ATableColumnNamedWeight_IsStillData_OfAnyType()
     {
+        // INT, and BIGINT, which an Int64 __weight one column too far would be taken for.
         var q = PlanToCircuit.Compile(Plan("SELECT k, __weight FROM t", "CREATE TABLE t (k BIGINT NOT NULL, __weight INT NOT NULL)"));
         var batch = new RecordBatch.Builder()
             .Append("k", false, new Int64Array.Builder().Append(1).Build())
             .Append("__weight", false, new Int32Array.Builder().Append(-1).Build()).Build();
-        using var stream = IpcStream(batch);
-        q.Table("t").ReadArrowStream(stream);
+        using (var stream = IpcStream(batch))
+        {
+            q.Table("t").ReadArrowStream(stream);
+        }
+
         q.Step();
         Assert.Equal(1L, q.WeightOf(1L, -1).Value);
+
+        var big = PlanToCircuit.Compile(Plan("SELECT k, __weight FROM t", "CREATE TABLE t (k BIGINT NOT NULL, __weight BIGINT NOT NULL)"));
+        var bigBatch = new RecordBatch.Builder()
+            .Append("k", false, new Int64Array.Builder().Append(1).Build())
+            .Append("__weight", false, new Int64Array.Builder().Append(-1).Build()).Build();
+        using (var stream = IpcStream(bigBatch))
+        {
+            big.Table("t").ReadArrowStream(stream);
+        }
+
+        big.Step();
+        Assert.Equal(1L, big.WeightOf(1L, -1L).Value);
     }
 
     [Theory]

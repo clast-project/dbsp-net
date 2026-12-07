@@ -65,8 +65,9 @@ public static class ArrowIpcExtensions
     /// Read every batch from an Arrow IPC stream and push each into the
     /// table. If a batch's trailing column is named <c>__weight</c> and is
     /// Int64, it is consumed as signed Z-set multiplicities; otherwise
-    /// every row is pushed at weight +1. A <c>__weight</c> column beyond the
-    /// table's columns that is not Int64 is rejected. Returns the total row count
+    /// every row is pushed at weight +1. Only a <c>__weight</c> one column beyond
+    /// the table's columns is a weight column, and one that is not Int64 is
+    /// rejected; at the table's own arity it is data. Returns the total row count
     /// across all batches (sum of <c>RecordBatch.Length</c>, before weight
     /// expansion).
     /// </summary>
@@ -118,7 +119,7 @@ public static class ArrowIpcExtensions
 
     private static void IngestBatch(TableInput input, RecordBatch batch)
     {
-        if (TryStripWeightColumn(batch, input.Schema.Count, out var rowsBatch, out var weights))
+        if (TryStripWeightColumn(batch, input.Schema.Count, input.Name, out var rowsBatch, out var weights))
         {
             using (rowsBatch)
             {
@@ -132,32 +133,28 @@ public static class ArrowIpcExtensions
     }
 
     /// <summary>
-    /// Splits off a trailing <c>__weight</c> Int64 column. A trailing <c>__weight</c> one column
-    /// beyond the table's arity is a weight column whatever its type, so one that isn't Int64 is
-    /// rejected (docs/input-contract.md row H) rather than ingested as data at weight +1. At the
-    /// table's own arity it is the table's last data column.
+    /// Splits off the weight column: a trailing <c>__weight</c> exactly one column beyond the
+    /// table's arity, which must be Int64 (docs/input-contract.md row H; another type is rejected
+    /// rather than ingested as data at weight +1). At the table's own arity a <c>__weight</c>
+    /// column is the table's last data column, whatever its type.
     /// </summary>
     private static bool TryStripWeightColumn(
-        RecordBatch batch, int tableArity, out RecordBatch rowsBatch, out long[] weights)
+        RecordBatch batch, int tableArity, string table, out RecordBatch rowsBatch, out long[] weights)
     {
         var schema = batch.Schema;
         var lastIdx = schema.FieldsList.Count - 1;
-        if (lastIdx == tableArity
-            && schema.FieldsList[lastIdx].Name == WeightFieldName
-            && schema.FieldsList[lastIdx].DataType is not Int64Type)
-        {
-            throw new DbspNet.Sql.Compiler.InputContractException(
-                $"the {WeightFieldName} column of an Arrow IPC batch is {schema.FieldsList[lastIdx].DataType.Name}, not Int64",
-                column: WeightFieldName);
-        }
-
-        if (lastIdx < 0
-            || schema.FieldsList[lastIdx].Name != WeightFieldName
-            || schema.FieldsList[lastIdx].DataType is not Int64Type)
+        if (lastIdx != tableArity || schema.FieldsList[lastIdx].Name != WeightFieldName)
         {
             rowsBatch = null!;
             weights = null!;
             return false;
+        }
+
+        if (schema.FieldsList[lastIdx].DataType is not Int64Type)
+        {
+            throw new DbspNet.Sql.Compiler.InputContractException(
+                $"the {WeightFieldName} column of an Arrow IPC batch is {schema.FieldsList[lastIdx].DataType.Name}, not Int64",
+                table, WeightFieldName);
         }
 
         var dataFields = new Field[lastIdx];
@@ -185,7 +182,7 @@ public static class ArrowIpcExtensions
             if (weightArray.IsNull(i))
             {
                 throw new DbspNet.Sql.Compiler.InputContractException(
-                    "NULL weight in an Arrow IPC batch", column: schema.FieldsList[lastIdx].Name, row: i);
+                    "NULL weight in an Arrow IPC batch", table, schema.FieldsList[lastIdx].Name, i);
             }
 
             weights[i] = values[i];
