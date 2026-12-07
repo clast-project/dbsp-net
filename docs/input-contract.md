@@ -17,7 +17,7 @@ and what was built follow it.
 | E | a scalar subquery returns at most one row | **reject** | the step throws |
 | F | Arrow TIMESTAMP/TIME are in µs | **validate** | other units are rescaled; an overflow is rejected |
 | G | Arrow DECIMAL matches the declared type | **reject** | another scale, or a value beyond the precision, throws |
-| H | Arrow change weights are well-formed | **reject** | an unknown or NULL `_change_type`, a non-string one, or a NULL `__weight` throws |
+| H | Arrow change weights are well-formed | **reject** | an unknown or NULL `_change_type`, a non-string one, or a NULL or non-Int64 `__weight` throws |
 | I | weights don't overflow | unchanged | `Z64` is `checked`; the step throws |
 | J | rows arrive within LATENESS | unchanged, as Feldera | dropped and counted; quarantine is Phase 3 |
 | K | NaN equals NaN on the typed path | a bug | fixed in a separate PR |

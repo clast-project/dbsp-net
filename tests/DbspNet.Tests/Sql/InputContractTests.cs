@@ -483,6 +483,46 @@ public class InputContractTests
         Assert.Equal(1L, e.Row);
     }
 
+    private static MemoryStream IpcStream(RecordBatch batch)
+    {
+        var stream = new MemoryStream();
+        using (var writer = new Apache.Arrow.Ipc.ArrowStreamWriter(stream, batch.Schema, leaveOpen: true))
+        {
+            writer.WriteRecordBatch(batch);
+            writer.WriteEnd();
+        }
+
+        stream.Position = 0;
+        return stream;
+    }
+
+    [Fact]
+    public void IpcWeightColumnOfAnotherType_IsRejected()
+    {
+        // A trailing __weight beyond the table's columns is a weight column; as an Int32 it was
+        // pushed as data (an arity error), and at a matching table it would ingest every row at +1.
+        var q = PlanToCircuit.Compile(Plan("SELECT k FROM t", "CREATE TABLE t (k BIGINT NOT NULL)"));
+        var batch = new RecordBatch.Builder()
+            .Append("k", false, new Int64Array.Builder().Append(1).Build())
+            .Append("__weight", false, new Int32Array.Builder().Append(-1).Build()).Build();
+        using var stream = IpcStream(batch);
+        var e = Assert.Throws<InputContractException>(() => q.Table("t").ReadArrowStream(stream));
+        Assert.Equal("__weight", e.Column);
+    }
+
+    [Fact]
+    public void ATableColumnNamedWeight_IsStillData()
+    {
+        var q = PlanToCircuit.Compile(Plan("SELECT k, __weight FROM t", "CREATE TABLE t (k BIGINT NOT NULL, __weight INT NOT NULL)"));
+        var batch = new RecordBatch.Builder()
+            .Append("k", false, new Int64Array.Builder().Append(1).Build())
+            .Append("__weight", false, new Int32Array.Builder().Append(-1).Build()).Build();
+        using var stream = IpcStream(batch);
+        q.Table("t").ReadArrowStream(stream);
+        q.Step();
+        Assert.Equal(1L, q.WeightOf(1L, -1).Value);
+    }
+
     [Theory]
     [InlineData("insert", 1L)]
     [InlineData("update_postimage", 1L)]
