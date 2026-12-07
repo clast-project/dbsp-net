@@ -240,17 +240,7 @@ public static class ParallelSnapshot
 
         var manifest = await ParallelSnapshotManifest.ReadAsync(fs, manifestKey, cancellationToken)
             .ConfigureAwait(false);
-        if (manifest.SchemaVersion != ParallelSnapshotManifest.CurrentSchemaVersion)
-        {
-            throw new InvalidDataException(
-                $"parallel snapshot schema version {manifest.SchemaVersion} not supported " +
-                $"(this build expects {ParallelSnapshotManifest.CurrentSchemaVersion})" +
-                (manifest.SchemaVersion == 2
-                    ? "; version 2 predates the partition-hash fingerprint (every NaN now hashes alike, " +
-                      "docs/input-contract.md row K), so start the program from empty state"
-                    : string.Empty));
-        }
-
+        manifest.EnsureSchemaVersion(current);
         manifest.EnsurePartitionHash(current, circuit.PartitionFingerprint);
         var replicas = circuit.Replicas;
         if (manifest.Workers != replicas.Count)
@@ -363,6 +353,22 @@ public sealed record ParallelSnapshotManifest(
     [property: JsonPropertyName("metadata")] IReadOnlyDictionary<string, string>? Metadata = null,
     [property: JsonPropertyName("partition_hash")] int? PartitionHash = null)
 {
+    /// <summary>Throws unless the manifest is this build's schema version. Version 2 predates the
+    /// partition-hash fingerprint, so its placement can't be checked.</summary>
+    internal void EnsureSchemaVersion(string snapshot)
+    {
+        if (SchemaVersion != CurrentSchemaVersion)
+        {
+            throw new InvalidDataException(
+                $"parallel snapshot '{snapshot}' has schema version {SchemaVersion}, not supported " +
+                $"(this build expects {CurrentSchemaVersion})" +
+                (SchemaVersion == 2
+                    ? "; version 2 predates the partition-hash fingerprint (every NaN now hashes alike, " +
+                      "docs/input-contract.md row K), so start the program from empty state"
+                    : string.Empty));
+        }
+    }
+
     /// <summary>
     /// Throws unless the snapshot was partitioned by the restoring circuit's partition function
     /// (<see cref="ParallelCircuit.PartitionFingerprint"/>; for SQL,

@@ -142,6 +142,34 @@ public class NaNHashCheckpointTests
         Assert.Contains("recorded 42", e.Message);
     }
 
+    [Fact]
+    public async Task ReshardOfASnapshotWrittenBeforeTheChange_IsRefused()
+    {
+        string[] sql = ["CREATE TABLE t (k INT NOT NULL, x DOUBLE NOT NULL)", "CREATE VIEW v AS SELECT x, COUNT(*) AS c FROM t GROUP BY x"];
+        var views = new HashSet<string> { "v" };
+        var fs = new InMemoryTableFileSystem();
+        Assert.True(SqlProgram.TryCompileParallel(sql, views, 2, out var producer, ArrowSqlSnapshotCodecs.Instance));
+        using (producer)
+        {
+            producer!.Table("t").Insert(1, double.NaN);
+            producer.Step();
+            await ParallelSnapshot.WriteAsync(producer.Circuit, fs);
+        }
+
+        var key = await Snapshot.TryReadCurrentPointerAsync(fs, CancellationToken.None) + "/" + ParallelSnapshot.ParallelManifestFile;
+        var manifest = await ParallelSnapshotManifest.ReadAsync(fs, key);
+        await (manifest with { SchemaVersion = 2, PartitionHash = null }).WriteAsync(fs, key);
+
+        // Even a circuit whose fingerprint is unset, which an absent one would otherwise match.
+        Assert.True(SqlProgram.TryCompileParallel(sql, views, 3, out var restored, ArrowSqlSnapshotCodecs.Instance));
+        using (restored)
+        {
+            restored!.Circuit.PartitionFingerprint = null;
+            var e = await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelReshard.RewriteAsync(fs, restored));
+            Assert.Contains("predates the partition-hash fingerprint", e.Message);
+        }
+    }
+
     private static ParallelTypedCompiledQuery Compile(LogicalPlan plan)
     {
         Assert.True(TypedPlanCompiler.TryCompileParallel(plan, 3, out var q, ArrowSqlSnapshotCodecs.Instance));
