@@ -244,7 +244,11 @@ public static class ParallelSnapshot
         {
             throw new InvalidDataException(
                 $"parallel snapshot schema version {manifest.SchemaVersion} not supported " +
-                $"(this build expects {ParallelSnapshotManifest.CurrentSchemaVersion})");
+                $"(this build expects {ParallelSnapshotManifest.CurrentSchemaVersion})" +
+                (manifest.SchemaVersion == 2
+                    ? "; version 2 predates the partition-hash fingerprint (every NaN now hashes alike, " +
+                      "docs/input-contract.md row K), so start the program from empty state"
+                    : string.Empty));
         }
 
         manifest.EnsurePartitionHash(current);
@@ -376,8 +380,10 @@ public sealed record ParallelSnapshotManifest(
         }
     }
 
-    /// <summary>2: one directory per snapshot under a single pointer (1 had a pointer per worker).</summary>
-    public const int CurrentSchemaVersion = 2;
+    /// <summary>3: records <see cref="PartitionHash"/>, so a build that predates the fingerprint
+    /// (and would place NaN keys by the old hash) refuses the snapshot instead of ignoring the field.
+    /// 2: one directory per snapshot under a single pointer (1 had a pointer per worker).</summary>
+    public const int CurrentSchemaVersion = 3;
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 

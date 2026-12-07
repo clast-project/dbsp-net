@@ -81,11 +81,20 @@ public class NaNHashCheckpointTests
         var key = await Snapshot.TryReadCurrentPointerAsync(fs, CancellationToken.None) + "/" + ParallelSnapshot.ParallelManifestFile;
         var manifest = await ParallelSnapshotManifest.ReadAsync(fs, key);
         Assert.Equal(StablePartitionHash.Fingerprint, manifest.PartitionHash);
-        await (manifest with { PartitionHash = null }).WriteAsync(fs, key);
+
+        // A build from before the fingerprint reads only schema version 2, so it refuses this
+        // snapshot rather than ignore the field and route NaN keys by its old hash.
+        Assert.Equal(3, manifest.SchemaVersion);
 
         using var old = Compile(plan);
+        await (manifest with { PartitionHash = null }).WriteAsync(fs, key);
         var e = await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelSnapshot.ReadAsync(old.Circuit, fs));
         Assert.Contains("partitioned by a different hash", e.Message);
+
+        // What a build from before the fingerprint wrote: version 2, no fingerprint.
+        await (manifest with { SchemaVersion = 2, PartitionHash = null }).WriteAsync(fs, key);
+        e = await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelSnapshot.ReadAsync(old.Circuit, fs));
+        Assert.Contains("predates the partition-hash fingerprint", e.Message);
     }
 
     private static ParallelTypedCompiledQuery Compile(LogicalPlan plan)

@@ -315,7 +315,8 @@ state. `ParallelSnapshot.RecordedWorkersAsync` reports it: W, 1 for a serial sna
 `DbspNetEngine.DeployAsync` uses the recorded W over `DBSPNET_WORKERS` and logs the override.
 Serial and parallel restores refuse each other's snapshots and name the worker count.
 The hash function is pinned too. `parallel.json` records `StablePartitionHash.Fingerprint`, and a
-snapshot partitioned under a different hash is refused. Run files record the row hash of
+snapshot partitioned under a different hash is refused. The fingerprint came with manifest
+schema version 3, so a build from before it refuses a new snapshot too instead of ignoring the field. Run files record the row hash of
 `RunFile.FingerprintRow`, and a run from another hash is refused when it is opened. Both
 fingerprints include a NaN whose payload differs from `double.NaN`. Snapshots and runs written
 before every NaN hashed alike (2026-12, docs/input-contract.md row K) are therefore refused, and
