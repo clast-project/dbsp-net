@@ -126,6 +126,33 @@ public sealed class RandomProgramFindingsTests
     }
 
     /// <summary>
+    /// -0.0 and 0.0 are one value under row equality, and a Z-set keeps whichever it saw first, so
+    /// the batch oracle's table held (1, -0.0) twice while the incremental program cast each tick's
+    /// row on its own: CAST(x AS VARCHAR) gave '-0' then '0' against the oracle's '-0' twice. Text
+    /// now renders equal values equally (-0.0 as 0): CAST, and the cast fused into CONCAT_WS / MD5. Found by double
+    /// programs (seed 48103950830, the first nightly, x64 and arm64).
+    /// </summary>
+    [Theory]
+    [InlineData("CAST(x AS VARCHAR)")]
+    [InlineData("CAST(x AS VARCHAR) || ''")]
+    [InlineData("CONCAT_WS('-', CAST(x AS VARCHAR))")]
+    [InlineData("CAST(CAST(x AS REAL) AS VARCHAR)")]
+    public void NegativeZero_RendersAsZero_SoTextIsTheSameForEqualValues(string expression)
+    {
+        string[] ddl = ["CREATE TABLE a (k INT, x DOUBLE)"];
+        var sql = $"SELECT k, {expression} AS e FROM a";
+        AllEqual(RunAll(ddl, sql, "a", [([1, -0.0], 1), ([1, 0.0], 1)]), "(n1, s'0')x2");
+
+        // Two ticks, -0.0 first: each tick's delta is rendered on its own.
+        var program = SqlProgram.Compile([.. ddl, "CREATE VIEW v AS " + sql], new HashSet<string> { "v" });
+        program.Table("a").Push([([1, -0.0], 1L)]);
+        program.Step();
+        program.Table("a").Push([([1, 0.0], 1L)]);
+        program.Step();
+        Assert.Equal("(n1, s'0')x2", string.Join(" ", Cells.Canonical(program.Outputs["v"].CurrentView).Select(kv => $"{kv.Key}x{kv.Value}")));
+    }
+
+    /// <summary>
     /// Under DBSPNET_SIGNED_INPUTS the exact COUNT(DISTINCT), MIN, MAX and NULLable SUM test whether
     /// some row carrying a value has positive (non-zero) weight. Pruning a join input below such an
     /// aggregate merged two join rows that differ only in a pruned column, at +1 and -1, so the value

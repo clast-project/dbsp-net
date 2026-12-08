@@ -179,8 +179,14 @@ about finding those failures before users do.
     compared only with another parallel run. A second test drives `ProgramRunner` over the serial
     and the parallel compile, through Arrow inputs and incremental sinks (well-formed streams only).
     After every batch the two runners must agree, with each other, with the batch oracle and with
-    their own sinks. A compile that refuses (typed or parallel, where production falls back) is
-    counted, not failed. A step error must be raised by every engine at the same tick.
+    their own sinks. The batch oracle steps there as the runner drains: one source version per
+    step, round-robin over the inputs, so an error that a later version in the batch removes still
+    has to fail the batch. A compile that refuses (typed or parallel, where production falls back)
+    is counted, not failed. A step error must be raised by every engine at the same tick, and it
+    must be one recognized SQL data error (an arithmetic error, a bad text cast or an input-contract
+    failure) with one type and message everywhere. Anything else is a divergence, so an unrelated
+    failure cannot pass beside an expected overflow. Tests in `RandomProgramOracleTests` fail with
+    each of these rules undone.
   - *Seeds.* A program is a pure function of (family, seed, stream mode), using `System.Random`'s
     seeded algorithm, which gives the same sequence on every runtime and architecture. A failure
     prints the seed, the SQL, the change stream shrunk to a minimum, and a replay command.
@@ -207,9 +213,20 @@ about finding those failures before users do.
          value has positive weight. Two rows at +1 and -1 that differ only in a pruned column
          cancel once narrowed. Both rewrites now follow the non-negativity rule that
          `NarrowAggregateInput` already applied to MIN and MAX.
+      5. `CAST(x AS VARCHAR)` printed -0.0 as `-0`, although row equality makes -0.0 and 0.0 one
+         value. A Z-set keeps whichever representative it saw first, so the text depended on
+         arrival order. The batch oracle's table held (1, -0.0) twice, while the incremental
+         program cast each tick's row on its own and gave `-0` and then `0`. The same order
+         dependence can make W=1 differ from W=N. Text now renders -0.0 as `0` for DOUBLE and
+         REAL, both in CAST and in the cast fused into CONCAT_WS and MD5, so equal values render
+         equally. Feldera has the same order dependence: its F64 is an `OrderedFloat`, and
+         ryu prints `-0.0`. The first nightly run on this PR found it (seed 48103950830, x64 and
+         arm64 alike).
     - Deliberate, and left as they are:
       - A double's row identity is the engine's own: -0.0 equals 0.0, and every NaN is one value
         (`StructuralRowHash.Canonical`, as Feldera's F64 does). The oracle compares by that equality.
+        A function that tells equal values apart breaks it (item 5). Arithmetic still produces
+        -0.0, which is harmless while it only meets functions that treat it as 0.0.
       - A view with an INTERVAL column has no Arrow sink, so the runner oracle skips it and counts it.
       - The resolver refuses a RANGE window ordered by anything but an integer or temporal key, and
         the rank column beside a `rn <= k` filter. The generator follows both restrictions.
@@ -220,6 +237,11 @@ about finding those failures before users do.
       per value. So their result depends on which columns sit below them, even with no optimizer
       involved. Feldera's COUNT(DISTINCT) counts a value whose summed weight is positive. Item 4
       keeps the optimized plan equal to the plan as written, but does not settle which rule is right.
+  - Open for a decision: DOUBLE division by a zero follows IEEE, so `1 / x` is -Infinity for
+    -0.0 and +Infinity for 0.0. Those two results are unequal, so, as with item 5, the result can
+    depend on arrival order and on W. Feldera's `fp_div` behaves the same way. Dividing by the
+    canonical zero would fix it at the cost of IEEE's signed infinities. The generator only divides
+    by `NULLIF(y, 0)`, so it never reaches this.
   - *Not done yet in Phase 1:* the reference oracle (DuckDB and Feldera), checkpoint chaos,
     sqllogictest and scheduled mutation testing.
 - **Checkpoint chaos inside property runs.** At a random tick: checkpoint, then either

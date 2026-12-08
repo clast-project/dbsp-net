@@ -59,6 +59,7 @@ internal static class RunnerOracle
 
         // Ticks grouped into batches by the program's own randomness, so the grouping replays too.
         var r = new Random(unchecked((int)program.Seed) ^ 0x5bd1e995);
+        var pending = tables.ToDictionary(x => x, _ => new Queue<IReadOnlyList<(object?[] Row, long Weight)>>(), StringComparer.Ordinal);
         var t = 0;
         var batch = 0;
         while (t < program.Ticks.Count)
@@ -66,12 +67,12 @@ internal static class RunnerOracle
             var end = Math.Min(program.Ticks.Count, t + r.Next(1, 4));
             for (; t < end; t++)
             {
-                // One tick's pushes to a table form one version of it (one tick per version).
+                // One tick's pushes to a table form one version of it.
                 foreach (var group in program.Ticks[t].Where(p => !p.Violates).GroupBy(p => p.Table))
                 {
                     var changes = group.SelectMany(p => p.Changes).ToList();
                     versions[group.Key].Add(changes);
-                    oracle.Push(group.Key, changes);
+                    pending[group.Key].Enqueue(changes);
                 }
             }
 
@@ -95,29 +96,73 @@ internal static class RunnerOracle
                 parallelError = ex;
             }
 
+            // The batch oracle steps as the runner drains (ProgramRunner.DrainAsync): rounds over the
+            // inputs in order, one version of each source that has one per step, every view
+            // evaluated after every step, so an error a version raises and a later version removes
+            // still fails the batch, as it does in the runners.
             var expected = new Dictionary<string, SortedDictionary<string, long>>(StringComparer.Ordinal);
-            try
+            long steps = 0;
+            bool progressed;
+            do
             {
-                foreach (var v in oracle.Views)
+                progressed = false;
+                foreach (var table in tables)
                 {
-                    expected[v] = oracle.View(v);
+                    if (batchError is not null || !pending[table].TryDequeue(out var changes))
+                    {
+                        continue;
+                    }
+
+                    progressed = true;
+                    steps++;
+                    oracle.Push(table, changes);
+                    try
+                    {
+                        foreach (var v in oracle.Views)
+                        {
+                            expected[v] = oracle.View(v);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        batchError = ex;
+                    }
                 }
             }
-            catch (Exception ex)
+            while (progressed);
+
+            if (steps == 0)
             {
-                batchError = ex;
+                // A batch of empty ticks: no source has a new version, and the runners do not step.
+                try
+                {
+                    foreach (var v in oracle.Views)
+                    {
+                        expected[v] = oracle.View(v);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    batchError = ex;
+                }
             }
 
             if (serialError is not null || parallelError is not null || batchError is not null)
             {
-                if (serialError is not null && parallelError is not null && batchError is not null)
+                if (serialError is not null && parallelError is not null && batchError is not null
+                    && ProgramOracle.AgreedError([batchError, serialError, parallelError]) is { } agreed)
                 {
-                    return new Outcome(null, batchError.GetType().Name + ": " + batchError.Message, [], 0);
+                    return new Outcome(null, agreed, [], 0);
                 }
 
                 return Diverge(
-                    $"batch {batch}: an error in some runs only\n    serial runner: {Describe(serialError)}\n"
+                    $"batch {batch}: an error in some runs only, or not one recognized data error\n    serial runner: {Describe(serialError)}\n"
                     + $"    parallel runner: {Describe(parallelError)}\n    batch oracle: {Describe(batchError)}");
+            }
+
+            if (serialTicks != steps)
+            {
+                return Diverge($"batch {batch}: the serial runner ran {serialTicks} ticks for {steps} source versions");
             }
 
             if (serialTicks != parallelTicks)
@@ -156,7 +201,7 @@ internal static class RunnerOracle
 
         return new Outcome(null, null, [], 0) { NonEmptyViews = program.Views.Count(v => serial.Outputs[v.Name].CurrentView.Count > 0) };
 
-        static string Describe(Exception? e) => e is null ? "ok" : e.GetType().Name + ": " + e.Message;
+        static string Describe(Exception? e) => e is null ? "ok" : ProgramOracle.Root(e).GetType().Name + ": " + ProgramOracle.Root(e).Message;
 
         static Outcome Diverge(string message) => new(message, null, [], 0);
     }
@@ -211,7 +256,7 @@ internal static class RunnerOracle
 
     /// <summary>An incremental sink in memory: rows by the engine's key, decoded back from Arrow with
     /// the engine's own extractor, so its contents compare cell for cell with the view.</summary>
-    private sealed class MemorySink(string view) : IOutputConnector
+    internal sealed class MemorySink(string view) : IOutputConnector
     {
         private readonly Dictionary<object, (string Row, long Count)> _rows = [];
         private SqlSchema? _schema;
@@ -295,7 +340,20 @@ internal static class RunnerOracle
 
                 var key = insertKeys[i];
                 var rowKey = Cells.RowKey(row);
-                _rows[key] = _rows.TryGetValue(key, out var held) ? (held.Row, held.Count + 1) : (rowKey, 1);
+                if (_rows.TryGetValue(key, out var held))
+                {
+                    // Another copy of a row the sink holds must decode to the same row.
+                    if (!string.Equals(held.Row, rowKey, StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException($"sink {view}: a copy of {held.Row} under its key decoded as {rowKey}");
+                    }
+
+                    _rows[key] = (held.Row, held.Count + 1);
+                }
+                else
+                {
+                    _rows[key] = (rowKey, 1);
+                }
             }
 
             return ValueTask.CompletedTask;

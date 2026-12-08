@@ -174,12 +174,13 @@ internal static class ProgramOracle
 
                 if (failed.Count > 0 || batchError is not null)
                 {
-                    if (failed.Count == engines.Count && batchError is not null)
+                    if (failed.Count == engines.Count && batchError is not null
+                        && AgreedError([batchError, .. failed.Select(f => f.Error)]) is { } agreed)
                     {
-                        return new Outcome(null, Root(batchError).GetType().Name + ": " + Root(batchError).Message, refused, rejections);
+                        return new Outcome(null, agreed, refused, rejections);
                     }
 
-                    var sb = new StringBuilder(FormattableString.Invariant($"tick {t}: the step failed in some engines only\n"));
+                    var sb = new StringBuilder(FormattableString.Invariant($"tick {t}: the step failed in some engines only, or not with one recognized data error\n"));
                     foreach (var (label, error) in failed)
                     {
                         sb.Append(CultureInfo.InvariantCulture, $"    {label}: {Root(error).GetType().Name}: {Root(error).Message}\n");
@@ -224,7 +225,26 @@ internal static class ProgramOracle
         }
     }
 
-    private static Exception Root(Exception e)
+    /// <summary>
+    /// The one error every run raised, when they all raised the same recognized SQL data error (same
+    /// type, same message): an arithmetic overflow or domain error, a bad text-to-value cast, or an
+    /// input-contract failure such as a scalar subquery of two rows. Anything else (a
+    /// NullReferenceException beside an overflow, two different messages) is null: a divergence.
+    /// </summary>
+    internal static string? AgreedError(IReadOnlyList<Exception> errors)
+    {
+        var roots = errors.Select(Root).ToList();
+        var first = roots[0];
+        var recognized = first is ArithmeticException or FormatException or InputContractException;
+        if (!recognized || roots.Any(e => e.GetType() != first.GetType() || !string.Equals(e.Message, first.Message, StringComparison.Ordinal)))
+        {
+            return null;
+        }
+
+        return first.GetType().Name + ": " + first.Message;
+    }
+
+    internal static Exception Root(Exception e)
     {
         while (e is AggregateException { InnerExceptions.Count: 1 } a)
         {

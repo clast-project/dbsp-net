@@ -995,6 +995,7 @@ internal static class SqlCasts
 
     public static Utf8String NumericToUtf8(float v)
     {
+        v = CanonicalZero(v);
         Span<byte> buf = stackalloc byte[48];
         return v.TryFormat(buf, out var n, default, CultureInfo.InvariantCulture)
             ? Utf8String.FromBytes(buf[..n].ToArray()) : Utf8String.Of(NumericToString(v));
@@ -1002,6 +1003,7 @@ internal static class SqlCasts
 
     public static Utf8String NumericToUtf8(double v)
     {
+        v = CanonicalZero(v);
         Span<byte> buf = stackalloc byte[48];
         return v.TryFormat(buf, out var n, default, CultureInfo.InvariantCulture)
             ? Utf8String.FromBytes(buf[..n].ToArray()) : Utf8String.Of(NumericToString(v));
@@ -1049,9 +1051,20 @@ internal static class SqlCasts
 
     public static string NumericToString(long v) => v.ToString(CultureInfo.InvariantCulture);
 
-    public static string NumericToString(float v) => v.ToString(CultureInfo.InvariantCulture);
+    public static string NumericToString(float v) => CanonicalZero(v).ToString(CultureInfo.InvariantCulture);
 
-    public static string NumericToString(double v) => v.ToString(CultureInfo.InvariantCulture);
+    public static string NumericToString(double v) => CanonicalZero(v).ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// -0.0 as 0.0 for text. Row equality makes -0.0 and 0.0 one value (StructuralRowHash.Canonical,
+    /// as Feldera's F64), and a Z-set keeps whichever representative it saw first, so text that
+    /// told them apart would depend on arrival order: incremental ≠ batch, W=1 ≠ W=N. Equal values
+    /// must render equally.
+    /// </summary>
+    public static double CanonicalZero(double v) => v == 0.0 ? 0.0 : v;
+
+    /// <inheritdoc cref="CanonicalZero(double)"/>
+    public static float CanonicalZero(float v) => v == 0f ? 0f : v;
 
     public static string NumericToString(decimal v) => v.ToString(CultureInfo.InvariantCulture);
 }
