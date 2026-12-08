@@ -269,9 +269,12 @@ about finding those failures before users do.
     It crashes after the planned batches, either after the commit or, one time in four, between
     the output write and the commit. It then restarts as a fresh process would: a new compile at
     the event's W, new connectors and sinks, a new store object over the same files, a re-shard
-    when W changed, and `RestoreAsync`. The restart must land on the last committed tick. Its
-    views, tick count and (once rewritten) sinks must match the uninterrupted serial runner after
-    every batch it has caught up on.
+    when W changed, and `RestoreAsync`. The restart must land on the last committed tick. A runner
+    that crashed before its commit redoes that batch on its own before the next batch's versions
+    arrive, as the uninterrupted runner drained it. Drained together, round robin, two batches
+    interleave into states the uninterrupted run never passed through, and a transient error there
+    is not a divergence. Its views, tick count and (once rewritten) sinks must match the
+    uninterrupted serial runner after every batch it has caught up on.
   - *Not covered.* Serial ↔ parallel restores, which the product does not do
     (`ParallelReshard` leaves a serial snapshot alone). Crashes inside a step, a checkpoint or a
     drain belong to Phase 2's crash loops; the existing simulated-file-system tests cover crashes
@@ -283,12 +286,14 @@ about finding those failures before users do.
     restores and then takes one stray row must trip the view comparison, which is the only check
     that can see it. The plan must be a function of the seed and cover both layouts, both actions,
     both commit points and the three policies. A checkpoint must be written in its event's
-    layout, and a re-shard must leave the engine at the event's W. Each rule was also mutated in
-    the oracle code (8 mutants, among them dropping either comparison pair, ignoring the layout or
-    the target W, and not skipping a runner that is a batch behind), and every mutant failed a
-    test.
-  - *What it found.* Three local sweeps at nightly size, from fresh seeds, ran 36,000 engine and
-    9,000 runner chaos programs (M4, Release) with no divergence. One refusal is counted, not
+    layout, re-shard rewrite included, and a re-shard must leave the engine at the event's W. A
+    runner behind by an uncommitted batch must redo it alone, so batch 0's a+, a- and batch 1's b+
+    never run as a+, b+, a-. Each rule was also mutated in the oracle code (10 mutants, among them
+    dropping either comparison pair, ignoring the layout or the target W, re-sharding outside the
+    event's layout, skipping the catch-up, and not skipping a runner that is a batch behind), and
+    every mutant failed a test.
+  - *What it found.* Four local sweeps at nightly size, from fresh seeds, ran 48,000 engine and
+    12,000 runner chaos programs (M4, Release) with no divergence. One refusal is counted, not
     failed: a program whose operator state holds an INTERVAL (a view or a group key computed as
     ts − ts) does not compile with snapshot codecs, because a stored INTERVAL has no Arrow mapping
     yet (docs/skipped.md, the INTERVAL entry's deferred follow-ons). The compile fails loudly, so

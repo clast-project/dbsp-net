@@ -333,7 +333,13 @@ internal sealed class CheckpointedParallelEngine : IProgramEngine
                 continue;
             }
 
-            var moved = Sync.Wait(_store.ReshardAsync(_program, default));
+            // The rewrite writes in StateLayout's layout too, so it stays inside the event's scope.
+            int? moved;
+            using (StateLayout.Use(e.Runs))
+            {
+                moved = Sync.Wait(_store.ReshardAsync(_program, default));
+            }
+
             if (moved != (e.Workers == oldWorkers ? null : oldWorkers))
             {
                 throw new InvalidOperationException($"the reshard to W={e.Workers} reported {moved?.ToString(CultureInfo.InvariantCulture) ?? "nothing to move"} from W={oldWorkers}");

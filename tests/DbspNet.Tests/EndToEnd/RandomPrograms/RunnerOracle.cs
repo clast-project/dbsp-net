@@ -111,6 +111,27 @@ internal static class RunnerOracle
             var t = 0;
             for (var batch = 0; batch < ends.Count; batch++)
             {
+                // A runner that crashed before committing the previous batch redoes it on its own first,
+                // as the uninterrupted runner drained it. Drained together with this batch's versions,
+                // round robin, the two batches would interleave into states the uninterrupted run never
+                // passed through, and a transient error there would be a false divergence.
+                foreach (var c in checkpointed.Where(c => c.Behind))
+                {
+                    try
+                    {
+                        await c.CatchUpAsync();
+                    }
+                    catch (Exception ex)
+                    {
+                        return Diverge($"batch {batch - 1}: {c.Label} failed redoing the batch it crashed before committing: {Describe(ex)}");
+                    }
+
+                    if (c.TickCount != serialRunner.TickCount)
+                    {
+                        return Diverge($"batch {batch - 1}: {c.Label} redid it to tick {c.TickCount}, the serial runner is at {serialRunner.TickCount}");
+                    }
+                }
+
                 for (; t < ends[batch]; t++)
                 {
                     // One tick's pushes to a table form one version of it.
@@ -261,7 +282,7 @@ internal static class RunnerOracle
                 foreach (var c in checkpointed)
                 {
                     // A runner that crashed before committing this batch restarted where its last commit
-                    // left it (checked in RunBatchAsync); the next batch redoes this one's versions.
+                    // left it (checked in RunBatchAsync); it redoes this batch alone before the next one.
                     if (c.Behind)
                     {
                         continue;
@@ -480,6 +501,19 @@ internal static class RunnerOracle
 
             SinksFresh = true;
             Behind = !e.Commit;
+        }
+
+        /// <summary>Redo the batch this runner crashed before committing, alone, and commit it.</summary>
+        public async Task CatchUpAsync()
+        {
+            var runs = _events.Count == 0 ? StateLayout.Runs : _events[Math.Min(_next, _events.Count - 1)].Runs;
+            using (StateLayout.Use(runs))
+            {
+                await _runner.RunBatchAsync();
+            }
+
+            Behind = false;
+            SinksFresh = false;
         }
 
         public void Dispose() => _parallelProgram?.Dispose();

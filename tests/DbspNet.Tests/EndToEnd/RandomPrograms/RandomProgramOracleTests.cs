@@ -273,6 +273,75 @@ public sealed class RandomProgramOracleTests
         Assert.True(runs ? runFiles > 0 : runFiles == 0, $"{runFiles} run files after a checkpoint in the {(runs ? "run" : "stream")} layout");
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ChaosReshard_IsWrittenInTheEventsLayout(bool runs)
+    {
+        // The re-shard rewrites the checkpoint, and the rewrite takes its layout from StateLayout too,
+        // so a stream event must stay stream through the rewrite whatever the environment's default
+        // (PR #27 review: the rewrite ran outside the event's layout scope).
+        var program = StatefulProgram();
+        var views = new HashSet<string>(["v1"], StringComparer.Ordinal);
+        using var engine = CheckpointedParallelEngine.TryCreate(
+            program.Statements.ToList(), views, 2, [new ChaosEvent(0, runs, ChaosAction.Reshard, 3)])!;
+        using (DbspNet.Persistence.Runs.StateLayout.Use(!runs))
+        {
+            foreach (var tick in program.Ticks)
+            {
+                foreach (var push in tick)
+                {
+                    engine.Push(push.Table, push.Changes);
+                }
+
+                engine.Step();
+            }
+        }
+
+        Assert.Equal(1, engine.Executed);
+        Assert.Equal(3, engine.Workers);
+        var runFiles = 0;
+        await foreach (var _ in engine.FileSystem.ListAsync(DbspNet.Persistence.Runs.RunSweep.RunsPrefix))
+        {
+            runFiles++;
+        }
+
+        Assert.True(runs ? runFiles > 0 : runFiles == 0, $"{runFiles} run files after a re-shard in the {(runs ? "run" : "stream")} layout");
+    }
+
+    /// <summary>
+    /// A runner that crashed before committing batch 0 must redo batch 0 on its own, as the
+    /// uninterrupted runner drained it, before it sees batch 1's versions. Drained together, round
+    /// robin, the versions a+, a- (batch 0) and b+ (batch 1) run as a+, b+, a-: the join then meets a
+    /// row pair that never coexisted, and its division by zero fails that runner only (PR #27 review).
+    /// </summary>
+    [Fact]
+    public async Task Chaos_ARunnerBehindRedoesItsBatchAlone_BeforeTheNextBatchArrives()
+    {
+        var family = TypeFamily.ByName("int");
+        var sql = "SELECT a.k, a.y / (b.w - a.z) AS e FROM a JOIN b ON a.k = b.k";
+        object?[] row = [1, 1, 5L, 3];
+        var program = new RandomProgram(
+            family,
+            Enumerable.Range(0, 100).First(s => new Random(s ^ 0x5bd1e995).Next(1, 4) == 2),
+            Signed: false,
+            [new ProgramView("v1", sql, sql)],
+            [[new Push("a", [(row, 1L)])], [new Push("a", [(row, -1L)])], [new Push("b", [(new object?[] { 1, 1, 3 }, 1L)])]]);
+        var plan = new ChaosPlan([new ChaosEvent(0, Runs: true, ChaosAction.Restore, 1, Commit: false)], [])
+        {
+            Policies = [new RunnerPolicy(false, null), new RunnerPolicy(false, null)],
+        };
+
+        var o = await RunnerOracle.RunAsync(program, workers: 2, chaos: true, planForTest: batches =>
+        {
+            Assert.Equal(2, batches);
+            return plan;
+        });
+        Assert.Null(o.Divergence);
+        Assert.Null(o.AgreedError);
+        Assert.Equal(1, o.ChaosEvents);
+    }
+
     [Fact]
     public void ChaosReshard_MovesTheEngineToTheEventsWorkerCount()
     {
