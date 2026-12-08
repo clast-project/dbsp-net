@@ -60,6 +60,9 @@ signed Z-sets sets `DBSPNET_SIGNED_INPUTS=on` and pays for exact operators. Both
   Under `DBSPNET_SIGNED_INPUTS=on` the guard takes no count across rows. It counts
   `DISTINCT sub`, which keeps only rows of positive weight, and checks that each row's own weight
   (grouped by all its columns) is at most 1. So the subquery holds at most one row of weight 1.
+  Rows of negative weight pass through the guard, as they pass through any join in signed mode:
+  one row at +1 beside another at -1 emits both, and the -1 cancels once its insert arrives.
+  Keeping only the positive rows would make the scalar subquery the one operator to drop them.
 - F, G (scale): `ArrowColumns.Extract`.
 - H: `ArrowProjection` (Delta CDF) and `ArrowIpc` (`__weight`).
 - A: `SignedInputsMode` switches off the linear typed aggregates (`LinearAggregateMode`),
