@@ -464,7 +464,9 @@ So the production ingest path — every connector, and ivm-bench — is the wors
 
    Feldera cannot hold invalid UTF-8 (Rust `str`), so the adopt-Feldera-assumptions policy would
    default to rejecting it; Curt's call (2026-10-31) is garbage in, garbage out, since malformed
-   bytes cannot corrupt state. Validation stays available as an opt-in for a connector that wants to
+   bytes cannot corrupt state. **Superseded 2026-12-06** by the input contract
+   ([input-contract.md](input-contract.md), row D): validation is now **on by default** and rejects
+   the push, at ingest only; `DBSPNET_INGEST_VALIDATE=off` restores garbage in, garbage out. Validation stays available as an opt-in for a connector that wants to
    reject bad input at the edge (`DBSPNET_INGEST_VALIDATE=1` today, a connector option later).
 
 ### API shape

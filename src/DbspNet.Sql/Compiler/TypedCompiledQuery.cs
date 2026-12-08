@@ -98,10 +98,13 @@ public sealed class TypedTableInput
         Schema schema,
         Type rowType,
         Func<object?[], object> factory,
-        object handle)
+        object handle,
+        string name = "",
+        bool appendOnly = false)
     {
         Schema = schema;
         RowType = rowType;
+        _contract = new InputContract(name, schema, appendOnly);
         _factory = factory;
         _pushOneBoxedRowPositive = BuildPushSingleton(rowType, handle, +1L);
         _pushOneBoxedRowNegative = BuildPushSingleton(rowType, handle, -1L);
@@ -114,14 +117,23 @@ public sealed class TypedTableInput
     /// the boundary encode running on the worker threads (see
     /// <see cref="ParallelIngestor{TRow}"/>).
     /// </summary>
-    internal TypedTableInput(Schema schema, Type rowType, ITableIngestor ingestor)
+    internal TypedTableInput(Schema schema, Type rowType, ITableIngestor ingestor, string name = "", bool appendOnly = false)
     {
         Schema = schema;
         RowType = rowType;
         _ingestor = ingestor;
+        _contract = new InputContract(name, schema, appendOnly);
     }
 
+    private readonly InputContract _contract;
+
     public Schema Schema { get; }
+
+    /// <summary>The table's name, as the errors of the input contract report it.</summary>
+    public string Name => _contract.Table;
+
+    /// <summary>Whether the table is declared <c>append_only</c>.</summary>
+    public bool AppendOnly => _contract.AppendOnly;
 
     /// <summary>The closed emitted row type carried through the input handle.</summary>
     public Type RowType { get; }
@@ -129,6 +141,7 @@ public sealed class TypedTableInput
     public void Insert(params object?[] values)
     {
         ValidateArity(values);
+        _contract.Check(values, +1L, row: 0);
         if (_ingestor is not null)
         {
             _ingestor.PushOne(values, +1L);
@@ -142,6 +155,7 @@ public sealed class TypedTableInput
     public void Delete(params object?[] values)
     {
         ValidateArity(values);
+        _contract.Check(values, -1L, row: 0);
         if (_ingestor is not null)
         {
             _ingestor.PushOne(values, -1L);
@@ -161,14 +175,22 @@ public sealed class TypedTableInput
             // worker threads. Reuse the caller's list when it is already one
             // (the common large-batch case), else materialize once.
             var raw = deltas as IReadOnlyList<(object?[] Values, long Weight)> ?? new List<(object?[], long)>(deltas);
+            for (var i = 0; i < raw.Count; i++)
+            {
+                ValidateArity(raw[i].Values);
+                _contract.Check(raw[i].Values, raw[i].Weight, i);
+            }
+
             _ingestor.Push(raw);
             return;
         }
 
         var rows = new List<(object Row, long Weight)>();
+        long row = 0;
         foreach (var (vs, w) in deltas)
         {
             ValidateArity(vs);
+            _contract.Check(vs, w, row++);
             rows.Add((_factory!(BoundaryEncoder.Encode(Schema, vs)), w));
         }
 

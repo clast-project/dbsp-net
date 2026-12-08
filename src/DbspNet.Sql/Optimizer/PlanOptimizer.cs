@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Collections.Generic;
+using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Parser.Ast;
 using DbspNet.Sql.Plan;
 
@@ -607,8 +608,10 @@ public static class PlanOptimizer
         // (never true of a well-formed table). This is what turns a fan-out LEFT JOIN
         // whose right columns are unused into a weight multiply (ivm-bench
         // fact_market_history: ~40M join output rows → ~0.7M).
+        // DBSPNET_SIGNED_INPUTS: leave outer joins whole, since a padded side's summed weights
+        // misjudge match-presence under negative row weights (docs/input-contract.md row A).
         if (input is not JoinPlan join
-            || (join.JoinType != JoinType.Inner && join.Residual is not null))
+            || (join.JoinType != JoinType.Inner && (join.Residual is not null || SignedInputsMode.Enabled)))
         {
             return parent;
         }

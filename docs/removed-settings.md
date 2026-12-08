@@ -42,7 +42,7 @@ There are three kinds of removal:
 | `DBSPNET_RANGE_RANK` | gathered a global rank to worker 0 | `RangeRankMode.Enabled` | §5.50 (−6.2%) |
 | `DBSPNET_RANGE_RANK_MIN_ROWS` | rows at which ranges start (65,536) | `RangeRankMode.MinRows` | §5.50.9 |
 | `DBSPNET_RANK_TOPK` | kept a rank and its `rn <= k` filter instead of a TOP-K | `RankTopK.Enabled` | §5.51.3 |
-| `DBSPNET_LINEAR_AGG` | typed path: trace-backed aggregate, not `LinearAggregateOp` | `LinearAggregateMode.Enabled` | design-state-representation.md §4G |
+| `DBSPNET_LINEAR_AGG` | typed path: trace-backed aggregate, not `LinearAggregateOp`. Now part of the supported `DBSPNET_SIGNED_INPUTS=on` ([input-contract.md](input-contract.md), row A) | `LinearAggregateMode.Enabled` | design-state-representation.md §4G |
 | `DBSPNET_STRUCT_MINMAX` | `legacy`: the old structural MIN/MAX state | `StructuralCompactAggregatorStateMode.MinMax` | design-state-representation.md §4B.3, §9.5 |
 | `DBSPNET_TOPK_STATE` | `legacy` / `compactboxedkey` TOP-K state arms | `PartitionedTopKStateMode.Override`. The arms' code is still there; deleting it is a follow-up (see below) | design-state-representation.md §4A |
 | `DBSPNET_STEP_RUN` | `off`: mixed-hash slices, a run per slice | `StepRunMode.Enabled` | §5.53 |

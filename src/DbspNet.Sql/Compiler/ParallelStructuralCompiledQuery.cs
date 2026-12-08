@@ -320,17 +320,28 @@ public sealed class ShardedTableInput
     private readonly ShardedInputHandle<StructuralRow, Z64> _handle;
     private readonly IRowCodec<StructuralRow> _codec;
 
+    private readonly InputContract _contract;
+
     internal ShardedTableInput(
         ShardedInputHandle<StructuralRow, Z64> handle,
         Schema schema,
-        IRowCodec<StructuralRow> codec)
+        IRowCodec<StructuralRow> codec,
+        string name = "",
+        bool appendOnly = false)
     {
         _handle = handle;
         _codec = codec;
         Schema = schema;
+        _contract = new InputContract(name, schema, appendOnly);
     }
 
     public Schema Schema { get; }
+
+    /// <summary>The table's name, as the errors of the input contract report it.</summary>
+    public string Name => _contract.Table;
+
+    /// <summary>Whether the table is declared <c>append_only</c>.</summary>
+    public bool AppendOnly => _contract.AppendOnly;
 
     public void Insert(params object?[] values) => PushSingle(values, weight: 1);
 
@@ -342,9 +353,11 @@ public sealed class ShardedTableInput
         var b = deltas.TryGetNonEnumeratedCount(out var n)
             ? new ZSetBuilder<StructuralRow, Z64>(n)
             : new ZSetBuilder<StructuralRow, Z64>();
+        long row = 0;
         foreach (var (vs, w) in deltas)
         {
             ValidateArity(vs);
+            _contract.Check(vs, w, row++);
             b.Add(_codec.BuildRow(Schema, BoundaryEncoder.Encode(Schema, vs)), new Z64(w));
         }
 
@@ -399,6 +412,7 @@ public sealed class ShardedTableInput
                     }
 
                     var i = block + r;
+                    _contract.Check(values, weights is null ? 1 : weights[i], i);
                     keys[i] = _codec.AdoptRow(Schema, BoundaryEncoder.Encode(Schema, values));
                     zs[i] = new Z64(weights is null ? 1 : weights[i]);
                 }
@@ -411,10 +425,19 @@ public sealed class ShardedTableInput
         }
         else
         {
-            Parallel.ForEach(
-                System.Collections.Concurrent.Partitioner.Create(0, rowCount, Math.Max(4096, rowCount / (_handle.Workers * 4))),
-                new ParallelOptions { MaxDegreeOfParallelism = _handle.Workers },
-                range => Build(range.Item1, range.Item2));
+            try
+            {
+                Parallel.ForEach(
+                    System.Collections.Concurrent.Partitioner.Create(0, rowCount, Math.Max(4096, rowCount / (_handle.Workers * 4))),
+                    new ParallelOptions { MaxDegreeOfParallelism = _handle.Workers },
+                    range => Build(range.Item1, range.Item2));
+            }
+            catch (AggregateException e) when (e.InnerExceptions.Any(x => x is InputContractException))
+            {
+                // Report the first rejected row, as the serial build would.
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(
+                    e.InnerExceptions.OfType<InputContractException>().MinBy(x => x.Row)!);
+            }
         }
 
         _handle.PushRows(keys, zs, rowCount);
@@ -428,6 +451,8 @@ public sealed class ShardedTableInput
             throw new ArgumentException(
                 $"column count {columns.Length} does not match schema arity {Schema.Count}", nameof(columns));
         }
+
+        _contract.CheckColumns(columns, weights, rowCount, firstRow: 0);
 
         // Source row of every pushed row: all of them unless some weight is zero.
         int[]? source = null;
@@ -481,6 +506,7 @@ public sealed class ShardedTableInput
     private void PushSingle(object?[] values, long weight)
     {
         ValidateArity(values);
+        _contract.Check(values, weight, row: 0);
         var b = new ZSetBuilder<StructuralRow, Z64>(1);
         b.Add(_codec.BuildRow(Schema, BoundaryEncoder.Encode(Schema, values)), new Z64(weight));
         _handle.Push(b.Build());

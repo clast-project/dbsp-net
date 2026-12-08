@@ -191,30 +191,45 @@ public class InvalidUtf8Tests
     [Fact]
     public void ArrowIngestAndOutput_PreserveTheBytes()
     {
-        // In through every StringDecoding mode, out through ToArrowDelta: the raw bytes survive.
-        foreach (var mode in new[] { StringDecoding.Copy, StringDecoding.Arena, StringDecoding.Alias, StringDecoding.Transcode })
+        // With validation off (DBSPNET_INGEST_VALIDATE=off; it is on by default and rejects these,
+        // see InputContractTests), in through every StringDecoding mode, out through ToArrowDelta:
+        // the raw bytes survive.
+        ArrowColumns.ValidateUtf8 = false;
+        try
         {
-            var q = PlanToCircuit.Compile(Plan("SELECT k, s FROM t", Ddl));
-            var batch = Batch();
-            q.Table("t").PushArrow(batch, mode);
-            q.Step();
-            var delta = q.ToArrowDelta();
-            var output = (StringArray)delta.Rows.Column(1);
-            var keys = (Int64Array)delta.Rows.Column(0);
-            Assert.Equal(Malformed.Length, output.Length);
-            for (var r = 0; r < output.Length; r++)
+            PushEveryMode();
+        }
+        finally
+        {
+            ArrowColumns.ResetValidateUtf8();
+        }
+
+        void PushEveryMode()
+        {
+            foreach (var mode in new[] { StringDecoding.Copy, StringDecoding.Arena, StringDecoding.Alias, StringDecoding.Transcode })
             {
-                var i = (int)keys.GetValue(r)!.Value;
-                var bytes = output.GetBytes(r).ToArray();
-                if (mode == StringDecoding.Transcode)
+                var q = PlanToCircuit.Compile(Plan("SELECT k, s FROM t", Ddl));
+                var batch = Batch();
+                q.Table("t").PushArrow(batch, mode);
+                q.Step();
+                var delta = q.ToArrowDelta();
+                var output = (StringArray)delta.Rows.Column(1);
+                var keys = (Int64Array)delta.Rows.Column(0);
+                Assert.Equal(Malformed.Length, output.Length);
+                for (var r = 0; r < output.Length; r++)
                 {
-                    // The legacy round trip through a .NET string substitutes U+FFFD — lossy, but
-                    // deterministic, so it still cannot split state.
-                    Assert.Equal(System.Text.Encoding.UTF8.GetBytes(System.Text.Encoding.UTF8.GetString(Malformed[i])), bytes);
-                }
-                else
-                {
-                    Assert.Equal(Malformed[i], bytes);
+                    var i = (int)keys.GetValue(r)!.Value;
+                    var bytes = output.GetBytes(r).ToArray();
+                    if (mode == StringDecoding.Transcode)
+                    {
+                        // The legacy round trip through a .NET string substitutes U+FFFD — lossy, but
+                        // deterministic, so it still cannot split state.
+                        Assert.Equal(System.Text.Encoding.UTF8.GetBytes(System.Text.Encoding.UTF8.GetString(Malformed[i])), bytes);
+                    }
+                    else
+                    {
+                        Assert.Equal(Malformed[i], bytes);
+                    }
                 }
             }
         }

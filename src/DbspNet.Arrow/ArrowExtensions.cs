@@ -252,7 +252,7 @@ public static class ArrowExtensions
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(batch);
         ValidateWeights(batch, weights);
-        return DecodeCore(input.Schema, batch, weights.ToArray(), strings ?? DefaultIngestStrings);
+        return DecodeCore(input.Schema, batch, weights.ToArray(), strings ?? DefaultIngestStrings, input.Name, input.AppendOnly);
     }
 
     private static void ValidateWeights(RecordBatch batch, ReadOnlySpan<long> weights)
@@ -295,7 +295,7 @@ public static class ArrowExtensions
             var columns = new object?[schema.Count][];
             for (var c = 0; c < columns.Length; c++)
             {
-                columns[c] = ArrowColumns.Extract(batch.Column(c), schema[c].Type, from, count, decoding);
+                columns[c] = ExtractChecked(batch, schema, c, from, count, decoding, input.Name);
             }
 
             return columns;
@@ -306,10 +306,46 @@ public static class ArrowExtensions
 
     private static void PushArrowCore(
         TableInput input, RecordBatch batch, long[]? weights, StringDecoding strings) =>
-        input.Push(DecodeCore(input.Schema, batch, weights, strings));
+        input.Push(DecodeCore(input.Schema, batch, weights, strings, input.Name, input.AppendOnly));
 
+    /// <summary>
+    /// <see cref="ArrowColumns.Extract(IArrowArray, SqlType, int, int, StringDecoding)"/> for one
+    /// column of a block, with a contract violation it finds (invalid UTF-8, a DECIMAL of the wrong
+    /// scale or precision, a time unit that overflows) reported as an
+    /// <see cref="InputContractException"/> naming the table and column (docs/input-contract.md).
+    /// </summary>
+    private static object?[] ExtractChecked(
+        RecordBatch batch, SqlSchema schema, int column, int from, int count, StringDecoding strings, string table)
+    {
+        try
+        {
+            var array = batch.Column(column);
+            var type = schema[column].Type;
+            var cells = ArrowColumns.Extract(array, type, from, count, strings);
+            ArrowColumns.CheckIngest(array, type, from, count, cells);
+            return cells;
+        }
+        catch (InvalidDataException e)
+        {
+            throw new InputContractException(
+                $"{e.Message} in rows {from}..{from + count - 1}", table, schema[column].Name, inner: e);
+        }
+        catch (InvalidCastException e)
+        {
+            throw new InputContractException(
+                $"the Arrow column is {batch.Column(column).Data.DataType.Name}, which does not hold {schema[column].Type.Display}",
+                table, schema[column].Name, inner: e);
+        }
+    }
+
+    /// <summary>
+    /// Decodes <paramref name="batch"/> into deltas, dropping zero-weight rows. The row checks of
+    /// the input contract (docs/input-contract.md rows B and C) run here, before the drop, so they
+    /// cover every row of the batch, as the sharded path's do, and report its position in the
+    /// batch; <see cref="TableInput.Push"/> checks again, against positions in the compacted list.
+    /// </summary>
     private static List<(object?[] Values, long Weight)> DecodeCore(
-        SqlSchema schema, RecordBatch batch, long[]? weights, StringDecoding strings)
+        SqlSchema schema, RecordBatch batch, long[]? weights, StringDecoding strings, string table, bool appendOnly)
     {
         var columnCount = schema.Count;
         if (batch.ColumnCount != columnCount)
@@ -324,6 +360,7 @@ public static class ArrowExtensions
         var deltas = new List<(object?[] Values, long Weight)>(rowCount);
         var hasWeights = weights is not null;
         var perColumn = new object?[columnCount][];
+        var notNull = Enumerable.Range(0, columnCount).Where(c => !schema[c].Type.Nullable).ToArray();
 
         // Per block of rows: each column walks its Arrow array in one typed loop (no per-cell
         // virtual dispatch), then the block's rows are assembled row-major. Blocks keep the boxed
@@ -334,13 +371,28 @@ public static class ArrowExtensions
             var count = Math.Min(BlockRows, rowCount - block);
             for (var c = 0; c < columnCount; c++)
             {
-                perColumn[c] = ArrowColumns.Extract(batch.Column(c), schema[c].Type, block, count, strings);
+                perColumn[c] = ExtractChecked(batch, schema, c, block, count, strings, table);
             }
 
             for (var r = 0; r < count; r++)
             {
                 var i = block + r;
                 var weight = hasWeights ? weights![i] : 1L;
+                if (weight < 0 && appendOnly)
+                {
+                    throw new InputContractException(
+                        "a delete (negative weight) was pushed to a table declared append_only", table, row: i);
+                }
+
+                foreach (var c in notNull)
+                {
+                    if (perColumn[c][r] is null)
+                    {
+                        throw new InputContractException(
+                            "NULL pushed to a NOT NULL column", table, schema[c].Name, i);
+                    }
+                }
+
                 if (weight == 0)
                 {
                     continue;

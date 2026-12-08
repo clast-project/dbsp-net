@@ -103,8 +103,14 @@ public sealed record DbspNetSettings
     /// <summary><c>DBSPNET_CLOCK_RESOLUTION_USECS</c>: granularity of the clock <c>NOW()</c> reads.</summary>
     public long ClockResolutionMicros { get; init; } = 1_000_000;
 
-    /// <summary><c>DBSPNET_INGEST_VALIDATE</c>: reject VARCHAR input that is not valid UTF-8.</summary>
-    public bool IngestValidate { get; init; }
+    /// <summary><c>DBSPNET_INGEST_VALIDATE</c>: reject VARCHAR input that is not valid UTF-8 (default
+    /// on; docs/input-contract.md row D).</summary>
+    public bool IngestValidate { get; init; } = true;
+
+    /// <summary><c>DBSPNET_SIGNED_INPUTS</c>: compile operators that are exact when an input's integrated
+    /// row weight goes negative (a delete of a row never inserted), instead of the faster ones that
+    /// assume it never does (docs/input-contract.md row A).</summary>
+    public bool SignedInputs { get; init; }
 
     // ---- Memory, spilling and residency ---------------------------------------------------
 
@@ -474,8 +480,10 @@ public sealed record DbspNetSettings
             (s, v) => s with { InputsBySize = Choice(v, ("size", true), ("spec", false)) }),
         S("CLOCK_RESOLUTION_USECS", "1000000", "Granularity of the clock NOW() reads, in microseconds.",
             (s, v) => s with { ClockResolutionMicros = Long(v, min: 1) }),
-        S("INGEST_VALIDATE", "off", "Reject VARCHAR input that is not valid UTF-8 (off: garbage in, garbage out).",
+        S("INGEST_VALIDATE", "on", "Reject VARCHAR input that is not valid UTF-8. off passes the bytes through (garbage in, garbage out).",
             (s, v) => s with { IngestValidate = Bool(v) }),
+        S("SIGNED_INPUTS", "off", "on compiles operators that stay exact when a delete removes a row never inserted (slower); off assumes it never happens, as Feldera does.",
+            (s, v) => s with { SignedInputs = Bool(v) }),
 
         // Memory, spilling and residency.
         S("MEMORY_LIMIT_MIB", "unset", "The limit memory-pressure levels are measured against; unset is the GC's available memory.",

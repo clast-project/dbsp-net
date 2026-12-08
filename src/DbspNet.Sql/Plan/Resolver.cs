@@ -137,8 +137,9 @@ public sealed class Resolver
         }
 
         var schema = new Schema(cols);
-        _catalog.Register(stmt.TableName, schema, ResolveAppendOnly(stmt));
-        return new CreateTablePlan(stmt.TableName, schema);
+        var appendOnly = ResolveAppendOnly(stmt);
+        _catalog.Register(stmt.TableName, schema, appendOnly);
+        return new CreateTablePlan(stmt.TableName, schema, appendOnly);
     }
 
     /// <summary>
@@ -4704,7 +4705,7 @@ public sealed class Resolver
             var correlations = FindAllCorrelations(subPlan);
             if (correlations.Count == 0)
             {
-                uncorrelatedSubPlans.Add(subPlan);
+                uncorrelatedSubPlans.Add(SingleRowGuard.Wrap(subPlan, []));
                 uncorrelatedSubqueries.Add(sq);
                 continue;
             }
@@ -4715,6 +4716,8 @@ public sealed class Resolver
             // points at the appended scalar column on this new layer.
             var (decorrelated, correlationKeys, scalarIdx) =
                 DecorrelateScalarSubqueryPlan(subPlan, plan.Schema);
+            decorrelated = SingleRowGuard.Wrap(
+                decorrelated, correlationKeys.Select(k => k.InnerColumnIndex).ToList());
             var scalarType = decorrelated.Schema[scalarIdx].Type.WithNullable(true);
             var hiddenColIdx = plan.Schema.Count;
             var hiddenColName = $"$sub{hiddenColIdx}";
