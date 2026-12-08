@@ -504,7 +504,10 @@ public static class Snapshot
         {
             throw new InvalidDataException(
                 $"snapshot schema version {manifest.SchemaVersion} not supported " +
-                $"(this build expects {SnapshotManifest.CurrentSchemaVersion})");
+                $"(this build expects {SnapshotManifest.CurrentSchemaVersion})" +
+                (manifest.SchemaVersion == 4
+                    ? "; it predates NaN-equal hashing (docs/input-contract.md row K), so start the program from empty state"
+                    : string.Empty));
         }
 
         var actual = SnapshotManifest.ComputeCircuitFingerprint(circuit);

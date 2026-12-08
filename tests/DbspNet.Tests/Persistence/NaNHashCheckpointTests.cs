@@ -170,6 +170,35 @@ public class NaNHashCheckpointTests
         }
     }
 
+    [Fact]
+    public async Task StreamLayoutSnapshotWrittenBeforeTheChange_IsRefused()
+    {
+        // The stream layout writes no run files, so only the manifest's schema version can refuse
+        // state from before the change: here a sketch that hashed each NaN payload apart.
+        var resolver = new Resolver(new Catalog());
+        resolver.Resolve(Parser.ParseStatement("CREATE TABLE t (k INT NOT NULL, x DOUBLE NOT NULL)"));
+        var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement("SELECT APPROX_COUNT_DISTINCT(x) FROM t"))).Query;
+        var fs = new InMemoryTableFileSystem();
+        using var layout = DbspNet.Persistence.Runs.StateLayout.Use(false);
+
+        var producer = PlanToCircuit.Compile(plan, ArrowSqlSnapshotCodecs.Instance);
+        producer.Table("t").Insert(1, double.NaN);
+        producer.Step();
+        await Snapshot.WriteAsync(producer.Circuit, fs);
+
+        // The snapshot restores as written...
+        await Snapshot.ReadAsync(PlanToCircuit.Compile(plan, ArrowSqlSnapshotCodecs.Instance).Circuit, fs);
+
+        // ...but not as the version a build from before the change wrote.
+        var key = await Snapshot.TryReadCurrentPointerAsync(fs, CancellationToken.None) + "/" + Snapshot.ManifestFile;
+        var manifest = await SnapshotManifest.ReadAsync(fs, key);
+        Assert.Equal(5, manifest.SchemaVersion);
+        await (manifest with { SchemaVersion = 4 }).WriteAsync(fs, key);
+        var e = await Assert.ThrowsAsync<InvalidDataException>(
+            async () => await Snapshot.ReadAsync(PlanToCircuit.Compile(plan, ArrowSqlSnapshotCodecs.Instance).Circuit, fs));
+        Assert.Contains("predates NaN-equal hashing", e.Message);
+    }
+
     private static ParallelTypedCompiledQuery Compile(LogicalPlan plan)
     {
         Assert.True(TypedPlanCompiler.TryCompileParallel(plan, 3, out var q, ArrowSqlSnapshotCodecs.Instance));

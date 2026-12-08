@@ -55,8 +55,15 @@ public sealed record SnapshotManifest(
     /// that was wrong. Rejecting it makes the engine rebuild from scratch rather
     /// than resume from state it cannot vouch for.
     /// </para>
+    /// <para>
+    /// v4 → v5: every NaN equals and hashes alike (docs/input-contract.md row K). State written
+    /// before that may hold NaN rows that are now equal, or a hash of a NaN's payload (an
+    /// <c>APPROX_COUNT_DISTINCT</c> sketch, whose materialized output a restore keeps). A run file's
+    /// row-hash fingerprint catches the runs layout but not the stream layout, so the version is
+    /// bumped and a v4 snapshot of either layout is refused.
+    /// </para>
     /// </summary>
-    public const int CurrentSchemaVersion = 4;
+    public const int CurrentSchemaVersion = 5;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
