@@ -39,11 +39,28 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
 
     [Theory]
     [MemberData(nameof(Families))]
-    public void IncrementalEqualsBatch_AndSerialEqualsParallel(string family, bool signedStream)
+    public void IncrementalEqualsBatch_AndSerialEqualsParallel(string family, bool signedStream) =>
+        RunEngineOracle(family, signedStream, chaos: false, nameof(IncrementalEqualsBatch_AndSerialEqualsParallel));
+
+    /// <summary>
+    /// Checkpoint chaos (<see cref="ChaosPlan"/>): the serial and the parallel program, each
+    /// checkpointed after one or two ticks the seed picks (in the run or the stream layout), then
+    /// restored into a fresh compile, or for the parallel program re-sharded to another W, must match
+    /// the uninterrupted serial program tick for tick. A quarter as many programs as the plain oracle
+    /// (half of its PR subset).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Families))]
+    public void CheckpointChaos_MatchesAnUninterruptedRun(string family, bool signedStream) =>
+        RunEngineOracle(family, signedStream, chaos: true, nameof(CheckpointChaos_MatchesAnUninterruptedRun));
+
+    private void RunEngineOracle(string family, bool signedStream, bool chaos, string testName)
     {
         var f = TypeFamily.ByName(family);
         var settings = DbspNetSettings.Current;
-        var count = settings.RandomPrograms ?? PrPrograms;
+        var count = chaos
+            ? settings.RandomPrograms is { } n ? Math.Max(1, n / 4) : PrPrograms / 2
+            : settings.RandomPrograms ?? PrPrograms;
         var baseSeed = settings.RandomSeed ?? PrSeed;
         var coverage = new Coverage();
         var failures = new ConcurrentBag<(long Seed, string Message)>();
@@ -56,8 +73,14 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
             var workers = Workers(seed);
             try
             {
-                var o = ProgramOracle.Run(program, workers);
+                var plan = chaos ? ChaosPlan.ForEngines(program, workers) : null;
+                var o = ProgramOracle.Run(program, workers, plan);
                 coverage.Record(o);
+                if (plan is not null)
+                {
+                    coverage.Record(plan);
+                }
+
                 if (o.Diverged)
                 {
                     failures.Add((seed, o.Divergence!));
@@ -69,7 +92,8 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
             }
         });
 
-        output.WriteLine($"{family} ({(signedStream ? "signed" : "well-formed")}): {count} programs from seed {baseSeed} in {sw.Elapsed.TotalSeconds:F1} s");
+        var what = (signedStream ? "signed" : "well-formed") + (chaos ? ", checkpoint chaos" : "");
+        output.WriteLine($"{family} ({what}): {count} programs from seed {baseSeed} in {sw.Elapsed.TotalSeconds:F1} s");
         output.WriteLine(coverage.ToString());
         if (failures.IsEmpty)
         {
@@ -78,11 +102,12 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
 
         var (firstSeed, firstMessage) = failures.OrderBy(x => x.Seed).First();
         var failing = RandomProgram.Generate(f, firstSeed, signedStream);
-        var shrunk = ProgramOracle.Shrink(failing, Workers(firstSeed));
+        var failingPlan = chaos ? ChaosPlan.ForEngines(failing, Workers(firstSeed)) : null;
+        var shrunk = ProgramOracle.Shrink(failing, Workers(firstSeed), failingPlan);
         string shrunkMessage;
         try
         {
-            shrunkMessage = ProgramOracle.Run(shrunk, Workers(firstSeed)).Divergence ?? firstMessage;
+            shrunkMessage = ProgramOracle.Run(shrunk, Workers(firstSeed), failingPlan).Divergence ?? firstMessage;
         }
         catch (Exception ex)
         {
@@ -90,10 +115,11 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
         }
 
         Assert.Fail(
-            $"random program seed {firstSeed} ({family}, {(signedStream ? "signed" : "well-formed")} stream, W={Workers(firstSeed)}) diverged; "
+            $"random program seed {firstSeed} ({family}, {what} stream, W={Workers(firstSeed)}) diverged; "
             + $"{failures.Count} of {count} programs failed (seeds {string.Join(", ", failures.Select(x => x.Seed).Order().Take(10))}).\n"
+            + (failingPlan is null ? "" : $"Chaos plan: {failingPlan}\n")
             + $"Replay: DBSPNET_RANDOM_SEED={firstSeed} DBSPNET_RANDOM_PROGRAMS=1 dotnet test tests/DbspNet.Tests "
-            + $"--filter \"FullyQualifiedName~{nameof(RandomProgramTests)}\"\n"
+            + $"--filter \"FullyQualifiedName~{nameof(RandomProgramTests)}.{testName}\"\n"
             + shrunkMessage + "\n"
             + "Shrunk program:\n" + shrunk.Describe());
     }
@@ -116,11 +142,28 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
     /// </summary>
     [Theory]
     [MemberData(nameof(FamilyNames))]
-    public async Task SerialRunnerEqualsParallelRunner(string family)
+    public Task SerialRunnerEqualsParallelRunner(string family) =>
+        RunRunnerOracle(family, chaos: false, nameof(SerialRunnerEqualsParallelRunner));
+
+    /// <summary>
+    /// Checkpoint chaos through <c>ProgramRunner</c> with a checkpoint store: a serial and a parallel
+    /// runner, each under a seeded checkpoint policy, crash after one or two batches (after the commit,
+    /// or between the output write and the commit) and restart from their store as a fresh process
+    /// (the parallel one possibly re-sharded), and must match the uninterrupted serial runner. An
+    /// eighth as many programs as the engine oracles (half of the runner oracle's PR subset).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(FamilyNames))]
+    public Task CheckpointChaos_RunnersMatchAnUninterruptedRun(string family) =>
+        RunRunnerOracle(family, chaos: true, nameof(CheckpointChaos_RunnersMatchAnUninterruptedRun));
+
+    private async Task RunRunnerOracle(string family, bool chaos, string testName)
     {
         var f = TypeFamily.ByName(family);
         var settings = DbspNetSettings.Current;
-        var count = Math.Max(1, (settings.RandomPrograms ?? PrPrograms * 4) / 4);
+        var count = chaos
+            ? settings.RandomPrograms is { } n ? Math.Max(1, n / 8) : PrPrograms / 2
+            : Math.Max(1, (settings.RandomPrograms ?? PrPrograms * 4) / 4);
         var baseSeed = settings.RandomSeed ?? PrSeed;
         var coverage = new Coverage();
         var failures = new ConcurrentBag<(long Seed, string Message)>();
@@ -132,7 +175,7 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
             var program = RandomProgram.Generate(f, seed, signed: false);
             try
             {
-                var o = await RunnerOracle.RunAsync(program, Workers(seed));
+                var o = await RunnerOracle.RunAsync(program, Workers(seed), chaos);
                 coverage.Record(o);
                 if (o.Diverged)
                 {
@@ -145,7 +188,7 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
             }
         });
 
-        output.WriteLine($"{family} (runners): {count} programs from seed {baseSeed} in {sw.Elapsed.TotalSeconds:F1} s");
+        output.WriteLine($"{family} (runners{(chaos ? ", checkpoint chaos" : "")}): {count} programs from seed {baseSeed} in {sw.Elapsed.TotalSeconds:F1} s");
         output.WriteLine(coverage.ToString());
         if (failures.IsEmpty)
         {
@@ -153,11 +196,12 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
         }
 
         var (firstSeed, firstMessage) = failures.OrderBy(x => x.Seed).First();
+        var replayCount = chaos ? 8 : 4;
         Assert.Fail(
-            $"random program seed {firstSeed} ({family}, well-formed stream, runners, W={Workers(firstSeed)}) diverged; "
+            $"random program seed {firstSeed} ({family}, well-formed stream, runners{(chaos ? ", checkpoint chaos" : "")}, W={Workers(firstSeed)}) diverged; "
             + $"{failures.Count} of {count} programs failed (seeds {string.Join(", ", failures.Select(x => x.Seed).Order().Take(10))}).\n"
-            + $"Replay: DBSPNET_RANDOM_SEED={firstSeed} DBSPNET_RANDOM_PROGRAMS=4 dotnet test tests/DbspNet.Tests "
-            + $"--filter \"FullyQualifiedName~{nameof(RandomProgramTests)}.{nameof(SerialRunnerEqualsParallelRunner)}\"\n"
+            + $"Replay: DBSPNET_RANDOM_SEED={firstSeed} DBSPNET_RANDOM_PROGRAMS={replayCount} dotnet test tests/DbspNet.Tests "
+            + $"--filter \"FullyQualifiedName~{nameof(RandomProgramTests)}.{testName}\"\n"
             + firstMessage + "\n"
             + "Program:\n" + RandomProgram.Generate(f, firstSeed, signed: false).Describe());
     }

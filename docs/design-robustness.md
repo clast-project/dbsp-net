@@ -242,11 +242,63 @@ about finding those failures before users do.
     depend on arrival order and on W. Feldera's `fp_div` behaves the same way. Dividing by the
     canonical zero would fix it at the cost of IEEE's signed infinities. The generator only divides
     by `NULLIF(y, 0)`, so it never reaches this.
-  - *Not done yet in Phase 1:* the reference oracle (DuckDB and Feldera), checkpoint chaos,
-    sqllogictest and scheduled mutation testing.
+  - *Not done yet in Phase 1:* the reference oracle (DuckDB and Feldera), sqllogictest and
+    scheduled mutation testing.
 - **Checkpoint chaos inside property runs.** At a random tick: checkpoint, then either
   restore into a fresh process image, or reshard W→W′ and continue. The results must
   match an uninterrupted run.
+
+  **Done (2026-12-08).** The code is in `tests/DbspNet.Tests/EndToEnd/RandomPrograms/CheckpointChaos.cs`
+  and the two oracles beside it.
+  - *Plan.* A `ChaosPlan` is a pure function of the program's seed, so a failure replays from the
+    seed and prints its plan. Each checkpointed engine gets one or two events. An event checkpoints
+    in the run or the stream layout (`StateLayout`), drops the engine, compiles a fresh one with
+    snapshot codecs, and restores. For a parallel engine, the event either restores at the same W
+    or re-shards to another W′ in 2–5 (`ParallelReshard`) and restores there. A second event
+    checkpoints on top of a restored engine, which in the run layout is lazily restored, so an
+    incremental checkpoint after a restore is covered too.
+  - *Direct engines.* `CheckpointChaos_MatchesAnUninterruptedRun`, for every family and both
+    stream modes, runs the serial program and the parallel program through a
+    `SnapshotCheckpointStore`. Both are compared after every tick with the uninterrupted serial
+    program, which is itself compared with the batch oracle, so no parallel run is compared only
+    with another parallel run. The restored tick must equal the checkpointed one.
+  - *Runner.* `CheckpointChaos_RunnersMatchAnUninterruptedRun` adds a serial and a parallel
+    `ProgramRunner` with a checkpoint store beside the runner oracle's two. Each runner draws a
+    policy from the seed: a snapshot every batch, the tick journal with a snapshot every 1–3
+    batches, or the journal alone, so restores replay the journal over a snapshot or from tick 0.
+    It crashes after the planned batches, either after the commit or, one time in four, between
+    the output write and the commit. It then restarts as a fresh process would: a new compile at
+    the event's W, new connectors and sinks, a new store object over the same files, a re-shard
+    when W changed, and `RestoreAsync`. The restart must land on the last committed tick. Its
+    views, tick count and (once rewritten) sinks must match the uninterrupted serial runner after
+    every batch it has caught up on.
+  - *Not covered.* Serial ↔ parallel restores, which the product does not do
+    (`ParallelReshard` leaves a serial snapshot alone). Crashes inside a step, a checkpoint or a
+    drain belong to Phase 2's crash loops; the existing simulated-file-system tests cover crashes
+    inside a checkpoint and a re-shard. The single-query compiles take no snapshot codecs, so only
+    programs are checkpointed, which is also all the server checkpoints.
+  - *Oracle rules.* Tests in `RandomProgramOracleTests` fail with each rule undone. A restore that
+    loses its state must diverge, for the serial engine and for the parallel engine on its own. A
+    runner restart that skips the restore must trip the restart-tick check. A restart that
+    restores and then takes one stray row must trip the view comparison, which is the only check
+    that can see it. The plan must be a function of the seed and cover both layouts, both actions,
+    both commit points and the three policies. A checkpoint must be written in its event's
+    layout, and a re-shard must leave the engine at the event's W. Each rule was also mutated in
+    the oracle code (8 mutants, among them dropping either comparison pair, ignoring the layout or
+    the target W, and not skipping a runner that is a batch behind), and every mutant failed a
+    test.
+  - *What it found.* Three local sweeps at nightly size, from fresh seeds, ran 36,000 engine and
+    9,000 runner chaos programs (M4, Release) with no divergence. One refusal is counted, not
+    failed: a program whose operator state holds an INTERVAL (a view or a group key computed as
+    ts − ts) does not compile with snapshot codecs, because a stored INTERVAL has no Arrow mapping
+    yet (docs/skipped.md, the INTERVAL entry's deferred follow-ons). The compile fails loudly, so
+    a server with a checkpoint store refuses the pipeline rather than losing state. About 0.6% of
+    temporal programs hit it (seed 48200000214). Only that exception, at compile, is recognized;
+    any other error is a divergence (`ChaosRefusal_IsOnlyTheIntervalStateCompile`).
+  - *Where it runs.* PR CI runs 15 engine programs per family and mode and 15 runner programs per
+    family. The nightly `random-programs` job runs a quarter of `DBSPNET_RANDOM_PROGRAMS` (1,000)
+    engine programs and an eighth (500) runner programs, on x64 and arm64. A nightly-size run
+    took 48 s on the M4.
 - **SQL Logic Test corpus.** Run the sqllogictest subset that Feldera runs, scored as a
   pass rate with an explicit skip list cross-referenced to `docs/skipped.md`.
 - **Scheduled mutation testing.** We already do this by hand. Run it on the core operators
