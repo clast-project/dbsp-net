@@ -22,6 +22,16 @@ public sealed class RandomProgramOracleTests
         Assert.Equal("InputContractException: a scalar subquery returned more than one row (2)",
             ProgramOracle.AgreedError([new InputContractException("a scalar subquery returned more than one row (2)"), new InputContractException("a scalar subquery returned more than one row (2)")]));
 
+        // A parallel step where two workers threw the same error (found by seed 48117826128, W=2).
+        Assert.Equal("ArithmeticException: Function does not accept floating point Not-a-Number values.",
+            ProgramOracle.AgreedError([
+                new ArithmeticException("Function does not accept floating point Not-a-Number values."),
+                new AggregateException(
+                    new ArithmeticException("Function does not accept floating point Not-a-Number values."),
+                    new ArithmeticException("Function does not accept floating point Not-a-Number values.")),
+            ]));
+        Assert.Null(ProgramOracle.AgreedError([overflow, new AggregateException(new OverflowException(overflow.Message), new InvalidCastException("x"))]));
+
         // An unrelated failure beside the expected one, two different errors, or a bug-class error
         // everywhere is not agreement.
         Assert.Null(ProgramOracle.AgreedError([overflow, CaughtNullReference()]));

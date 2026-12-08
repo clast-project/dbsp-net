@@ -237,7 +237,7 @@ about finding those failures before users do.
       per value. So their result depends on which columns sit below them, even with no optimizer
       involved. Feldera's COUNT(DISTINCT) counts a value whose summed weight is positive. Item 4
       keeps the optimized plan equal to the plan as written, but does not settle which rule is right.
-  - Open for a decision: DOUBLE division by a zero follows IEEE, so `1 / x` is -Infinity for
+  - Open for a decision ([#23](https://github.com/clast-project/dbsp-net/issues/23)): DOUBLE division by a zero follows IEEE, so `1 / x` is -Infinity for
     -0.0 and +Infinity for 0.0. Those two results are unequal, so, as with item 5, the result can
     depend on arrival order and on W. Feldera's `fp_div` behaves the same way. Dividing by the
     canonical zero would fix it at the cost of IEEE's signed infinities. The generator only divides

@@ -233,7 +233,9 @@ internal static class ProgramOracle
     /// </summary>
     internal static string? AgreedError(IReadOnlyList<Exception> errors)
     {
-        var roots = errors.Select(Root).ToList();
+        // Every worker that threw counts: a parallel step's AggregateException holds one error per
+        // failing worker, and each of them must be the same error.
+        var roots = errors.SelectMany(Leaves).ToList();
         var first = roots[0];
         var recognized = first is ArithmeticException or FormatException or InputContractException;
         if (!recognized || roots.Any(e => e.GetType() != first.GetType() || !string.Equals(e.Message, first.Message, StringComparison.Ordinal)))
@@ -243,6 +245,12 @@ internal static class ProgramOracle
 
         return first.GetType().Name + ": " + first.Message;
     }
+
+    private static IEnumerable<Exception> Leaves(Exception e) => Root(e) switch
+    {
+        AggregateException a => a.InnerExceptions.SelectMany(Leaves),
+        var leaf => [leaf],
+    };
 
     internal static Exception Root(Exception e)
     {
