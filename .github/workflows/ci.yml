@@ -65,15 +65,21 @@ jobs:
           python3 scripts/ci/quarantine.py | tee -a "$GITHUB_STEP_SUMMARY"
 
       # The exit code is kept for record-flakes: a failed step with no failed test is an aborted run.
+      # The run's own limit (20 min; ~5 on these runners) sits inside the job's 30, so a hang still
+      # leaves time to save the exit code (124) and upload the results.
       - name: Test
         id: test
         run: |
           mkdir -p TestResults
           status=0
-          dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Flaky!~#" \
+          timeout --kill-after=1m 20m \
+            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Flaky!~#" \
             --logger "trx;LogFileName=results.trx" \
             --results-directory TestResults || status=$?
           echo "$status" > TestResults/test-exit-code.txt
+          if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+            echo "::error::The test run hit its 20-minute limit (exit $status)."
+          fi
           exit $status
 
       - name: List failed tests

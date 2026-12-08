@@ -112,8 +112,11 @@ def collect(dirs):
             ctx = run_context()
             key = f"{ctx['workflow']} / {os.environ.get('REPORT_JOB', 'test')} ({label}) aborted"
             by_key.setdefault(key, []).append(
-                (label, key, f"The test step exited {code} with no failed test in its TRX: a crash, an abort or a timeout.", ""))
-            summary.append(f"- **{label}**: test step exited {code} with no failed test recorded (aborted run)")
+                (label, key, (f"The test run hit its time limit (exit {code}): a hang, or a run far slower than usual."
+                 if code in (124, 137) else
+                 f"The test step exited {code} with no failed test in its TRX: a crash or an abort."), ""))
+            why = "timed out" if code in (124, 137) else "aborted run"
+            summary.append(f"- **{label}**: test step exited {code} with no failed test recorded ({why})")
         else:
             summary.append(f"- **{label}**: no failed tests")
     return by_key, summary
@@ -169,7 +172,9 @@ class GitHub:
                 raise
 
     def find(self, title):
-        out = self.gh("issue", "list", "--label", LABEL, "--state", "all", "--limit", "100",
+        # By title alone, whatever the labels: triage relabels a real regression `bug`, and its next
+        # failure still belongs on that issue.
+        out = self.gh("issue", "list", "--state", "all", "--limit", "100",
                       "--search", f'"{title}" in:title', "--json", "number,title,state")
         matches = [i for i in json.loads(out or "[]") if i["title"] == title]
         # Prefer an open issue; among several, the oldest.

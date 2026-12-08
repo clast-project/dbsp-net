@@ -28,12 +28,13 @@ class FakeGitHub(r.GitHub):
 
     def __init__(self, issues):
         super().__init__(dry_run=False)
-        self.issues, self.writes = issues, []
+        self.issues, self.writes, self.reads = issues, [], []
 
     def gh(self, *args, input_text=None, writes=False):
         if writes:
             self.writes.append((args[:2], args, input_text))
             return ""
+        self.reads.append(args)
         if args[:2] == ("issue", "list"):
             return json.dumps([{"number": n, "title": t, "state": s} for n, (t, s) in self.issues.items()])
         if args[:2] == ("issue", "view"):
@@ -78,6 +79,12 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(key.endswith("(forced) aborted"), key)
         self.assertIn("exited 134", by_key[key][0][2])
 
+    def test_a_run_killed_by_its_time_limit_is_recorded_as_a_timeout(self):
+        d = write_run(self.tmp.name, "test-results-x64", None, 124)
+        by_key, _ = r.collect([d])
+        [cases] = by_key.values()
+        self.assertIn("hit its time limit", cases[0][2])
+
     def test_green_run_and_missing_results_record_nothing(self):
         passed = TRX.replace('outcome="Failed"', 'outcome="Passed"')
         d = write_run(self.tmp.name, "test-results-x64", passed, 0)
@@ -109,6 +116,8 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(comments["9"].startswith("Failed again while quarantined."))
         self.assertIn("https://example/run/1", comments["5"])
         self.assertIn("**Commit:** abc", comments["5"])
+        # Found by title alone: an issue triaged to `bug` (flaky-test removed) is still found.
+        self.assertTrue(all("--label" not in a for a in gh.reads if a[:2] == ("issue", "list")))
 
     def test_unknown_test_is_created_with_label_and_failure(self):
         d = write_run(self.tmp.name, "test-results-arm64", TRX, 1)

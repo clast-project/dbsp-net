@@ -91,7 +91,9 @@ jobs:
           python3 scripts/ci/quarantine.py | tee -a "$GITHUB_STEP_SUMMARY"
 
       # The test exit code is kept for record-flakes: a failed run with no failed test is an aborted
-      # one. The wall-time floor below fails the step on its own, and is not a test failure.
+      # one. The wall-time floor below fails the step on its own, and is not a test failure. The run's
+      # own limit (90 min; ~12-20 in practice) sits inside the job's 120, so a hang still leaves time
+      # to save the exit code (124) and upload the results.
       - name: Test (${{ matrix.suite }})
         run: |
           [ -n "$DBSPNET_PRESSURE" ] || unset DBSPNET_PRESSURE
@@ -100,10 +102,14 @@ jobs:
           mkdir -p TestResults
           start=$(date +%s)
           status=0
-          dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Flaky!~#" \
+          timeout --kill-after=1m 90m \
+            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Flaky!~#" \
             --logger "trx;LogFileName=results.trx" \
             --results-directory TestResults || status=$?
           echo "$status" > TestResults/test-exit-code.txt
+          if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+            echo "::error::The test run hit its 90-minute limit (exit $status)."
+          fi
           elapsed=$(( $(date +%s) - start ))
           echo "suite wall time: ${elapsed}s"
           echo "### ${{ matrix.suite }}: ${elapsed}s" >> "$GITHUB_STEP_SUMMARY"
@@ -179,15 +185,20 @@ jobs:
         if: steps.list.outputs.count != '0'
         run: dotnet build tests/DbspNet.Tests -c Release
 
+      # Its own limit (20 min) sits inside the job's 30, as in ci.yml.
       - name: Test (quarantined only)
         if: steps.list.outputs.count != '0'
         run: |
           mkdir -p TestResults
           status=0
-          dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Flaky~#" \
+          timeout --kill-after=1m 20m \
+            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Flaky~#" \
             --logger "trx;LogFileName=results.trx" \
             --results-directory TestResults || status=$?
           echo "$status" > TestResults/test-exit-code.txt
+          if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+            echo "::error::The test run hit its 20-minute limit (exit $status)."
+          fi
           exit $status
 
       - name: Upload test results

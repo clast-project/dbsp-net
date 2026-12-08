@@ -60,13 +60,18 @@ flake as an issue (see "Recording" below), so the rerun isn't quiet.
 `scripts/ci/report_test_failures.py` reads the TRX files of the failed run:
 
 - **One issue per test**, titled `Flaky test: Namespace.Class.Method` and labelled `flaky-test`.
-  The title is the key: a theory's cases all share one issue. Don't rename these issues.
+  The title is the key: a theory's cases all share one issue. Don't rename these issues. Labels
+  don't matter to the lookup, so an issue triaged to `bug` still collects the test's next
+  failure.
 - **A test with an open issue gets a comment.** A test whose issue is closed has it reopened and
   gets a comment. A quarantined test's failure goes to the issue its trait names.
 - **The issue or comment records** the run link, the workflow and event, the commit, where it
   failed (x64 or arm64, or the nightly suite), and the failure message with the top of the stack.
 - **A test step that fails with no failed test in its TRX** is recorded as
-  `Flaky test: <workflow> / <job> (<where>) aborted`. That covers a testhost crash or a timeout.
+  `Flaky test: <workflow> / <job> (<where>) aborted`. That covers a testhost crash or a hang.
+  Each test run has its own `timeout` inside its job's limit: 20 minutes in `build-test` and
+  `quarantined`, and 90 minutes in the forced suites. So a hung run is killed with exit 124 while
+  there's still time to save its exit code and upload its results.
   The step writes its exit code to `TestResults/test-exit-code.txt` so the reporter can tell
   these apart from failures elsewhere, such as the B/ev gate or the forced suites' wall-time floor.
 - **The B/ev and TPC-DI gates are deterministic checks, not tests.** A failure in one of them
@@ -103,7 +108,11 @@ public void SomethingTimingDependent() { ... }
 - **Each of those jobs prints the quarantined list** first, in its "Quarantined tests" step and in
   the step summary, with each test's issue, file and line (`scripts/ci/quarantine.py`).
 - **The trait must name an issue.** A `Flaky` value that isn't `#NN` fails that step, so a test
-  can't be quarantined without one.
+  can't be quarantined without one. So does a `"Flaky"` literal that isn't part of a
+  `Trait("Flaky", "#NN")`, such as a trait built from a constant, which the list couldn't read.
+- **The trait can be written in any form:** stacked, grouped with other attributes
+  (`[Fact, Trait("Flaky", "#42")]`), split across lines, or on the same line as the method. A
+  commented-out trait doesn't count.
 - **The trait can go on a class**, which quarantines every test in it.
 - **The nightly `quarantined` job runs only the quarantined tests** (`--filter "Flaky~#"`), in the
   default env, on x64 and arm64. Its failures go red and are commented on the test's issue. That
