@@ -180,7 +180,10 @@ public static class ExpressionCompiler
         var clr = ClrOf(un.Type);
         var isNull = Expression.Equal(operand, NullObject);
         var unboxed = Expression.Convert(operand, clr);
-        var neg = Expression.Negate(unboxed);
+        // Decimal128 has no unary minus operator: negate through the runtime helper.
+        var neg = clr == typeof(Clast.DatabaseDecimal.Values.Decimal128)
+            ? (Expression)Expression.Call(typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.Negate))!, unboxed)
+            : Expression.Negate(unboxed);
         return Expression.Condition(isNull, NullObject, Expression.Convert(neg, typeof(object)));
     }
 
@@ -455,9 +458,12 @@ public static class ExpressionCompiler
             var clr = ClrOf(leftType);
             var lv = Expression.Convert(l, clr);
             var rv = Expression.Convert(r, clr);
-            if (clr == typeof(string))
+            if (clr == typeof(string) || clr == typeof(bool))
             {
-                var cmp = Expression.Call(StringCompareOrdinalMethod, lv, rv);
+                // bool has no ordering operators; FALSE < TRUE, as bool.CompareTo orders them.
+                var cmp = clr == typeof(bool)
+                    ? Expression.Call(lv, typeof(bool).GetMethod(nameof(bool.CompareTo), [typeof(bool)])!, rv)
+                    : Expression.Call(StringCompareOrdinalMethod, lv, rv);
                 var zero = Expression.Constant(0);
                 compute = op switch
                 {
@@ -989,6 +995,7 @@ internal static class SqlCasts
 
     public static Utf8String NumericToUtf8(float v)
     {
+        v = CanonicalZero(v);
         Span<byte> buf = stackalloc byte[48];
         return v.TryFormat(buf, out var n, default, CultureInfo.InvariantCulture)
             ? Utf8String.FromBytes(buf[..n].ToArray()) : Utf8String.Of(NumericToString(v));
@@ -996,6 +1003,7 @@ internal static class SqlCasts
 
     public static Utf8String NumericToUtf8(double v)
     {
+        v = CanonicalZero(v);
         Span<byte> buf = stackalloc byte[48];
         return v.TryFormat(buf, out var n, default, CultureInfo.InvariantCulture)
             ? Utf8String.FromBytes(buf[..n].ToArray()) : Utf8String.Of(NumericToString(v));
@@ -1043,9 +1051,20 @@ internal static class SqlCasts
 
     public static string NumericToString(long v) => v.ToString(CultureInfo.InvariantCulture);
 
-    public static string NumericToString(float v) => v.ToString(CultureInfo.InvariantCulture);
+    public static string NumericToString(float v) => CanonicalZero(v).ToString(CultureInfo.InvariantCulture);
 
-    public static string NumericToString(double v) => v.ToString(CultureInfo.InvariantCulture);
+    public static string NumericToString(double v) => CanonicalZero(v).ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// -0.0 as 0.0 for text. Row equality makes -0.0 and 0.0 one value (StructuralRowHash.Canonical,
+    /// as Feldera's F64), and a Z-set keeps whichever representative it saw first, so text that
+    /// told them apart would depend on arrival order: incremental ≠ batch, W=1 ≠ W=N. Equal values
+    /// must render equally.
+    /// </summary>
+    public static double CanonicalZero(double v) => v == 0.0 ? 0.0 : v;
+
+    /// <inheritdoc cref="CanonicalZero(double)"/>
+    public static float CanonicalZero(float v) => v == 0f ? 0f : v;
 
     public static string NumericToString(decimal v) => v.ToString(CultureInfo.InvariantCulture);
 }

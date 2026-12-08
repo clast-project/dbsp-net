@@ -124,10 +124,11 @@ internal sealed class Utf8TextBuffer
                     Format(l, default);
                     return true;
                 case float f:
-                    Format(f, default);
+                    // -0.0 renders as 0, as CAST does (SqlCasts.CanonicalZero).
+                    Format(SqlCasts.CanonicalZero(f), default);
                     return true;
                 case double d:
-                    Format(d, default);
+                    Format(SqlCasts.CanonicalZero(d), default);
                     return true;
                 case bool b:
                     Write(b ? "True"u8 : "False"u8);

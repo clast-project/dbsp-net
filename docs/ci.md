@@ -1,6 +1,6 @@
 # CI
 
-Two GitHub Actions workflows gate the repository (docs/design-robustness.md, Phase 0).
+Two GitHub Actions workflows gate the repository (docs/design-robustness.md, Phases 0 and 1).
 
 | Workflow | Job | What it checks |
 |---|---|---|
@@ -11,11 +11,43 @@ Two GitHub Actions workflows gate the repository (docs/design-robustness.md, Pha
 | | `quarantined (x64, arm64)` | the quarantined tests, alone (below) |
 | | `nexmark-bev (x64, arm64)` | the B/ev gate on the newest 10.0.x runtime |
 | | `tpcdi-gold` | TPC-DI SF=3 gold output ([benchmarks-tpcdi-gate.md](benchmarks-tpcdi-gate.md)) |
+| | `random-programs (x64, arm64)` | the random-program oracles at nightly size (below) |
 | | `record-flakes` | nightly on main only: files the failed tests as issues (below) |
 
 CI builds and tests in **Release**. A plain local `dotnet test` runs **Debug**, where the JIT keeps
 locals alive to the end of their method. A test about object lifetimes has to pass in both
 configurations: see the GcSurvival case below.
+
+## Random programs
+
+The random-program oracles (`tests/DbspNet.Tests/EndToEnd/RandomPrograms`, Phase 1 of
+[design-robustness.md](design-robustness.md)) generate programs over six column-type families and
+check each one after every tick, incremental ≡ batch and W=1 ≡ W=N. A second test checks serial
+runner ≡ parallel runner. The tests carry `[Trait("Category", "RandomPrograms")]`.
+
+- **PR CI** runs a fixed-seed subset in `build-test`, as part of the full suite: 30 programs per
+  family and stream mode, and 30 runner programs per family. It takes a few seconds.
+- **The nightly `random-programs` job** sets `DBSPNET_RANDOM_PROGRAMS=4000` (per family and stream
+  mode; the runner test takes a quarter of that) and `DBSPNET_RANDOM_SEED` to the run id. The seed
+  is the same on x64 and arm64, so a failure on one only is an architecture difference. The step
+  summary records the seed. A failure is red, and `record-flakes` files it like any failed test.
+  Triage relabels a real divergence `bug`.
+- **A failure message** starts with the failing program's seed, family and stream mode, then a
+  replay command, then the divergence (tick, view, which two runs differ, the differing rows). It
+  ends with the program: its SQL and its change stream, shrunk to the smallest one that still
+  diverges. Program i of a run has seed `DBSPNET_RANDOM_SEED + i`, so this replays it alone:
+
+  ```
+  DBSPNET_RANDOM_SEED=<seed> DBSPNET_RANDOM_PROGRAMS=1 dotnet test tests/DbspNet.Tests \
+    --filter "FullyQualifiedName~RandomProgramTests"
+  ```
+
+  A program is a pure function of (family, seed, stream mode), built with `System.Random`'s seeded
+  algorithm, which gives the same sequence on every runtime and architecture.
+- **A real divergence** gets a fix and a regression test in `RandomProgramFindingsTests` that fails
+  with the fix undone. If the divergence is deliberate, it is listed with its reason in
+  design-robustness.md, Phase 1. Never widen the comparison to make one pass. The comparison is
+  exact under the engine's own row equality: a double's -0.0 is 0.0 and every NaN is one value.
 
 ## Flaky tests
 

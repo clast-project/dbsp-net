@@ -464,7 +464,7 @@ public static class PlanOptimizer
         // `append_only` tables, or a sign-laundering DISTINCT / aggregate below.
         // The mode overrides that verdict in both directions for the A/B benchmarks
         // and for callers whose schemas predate the property.
-        if (HasNonLinearAggregate(agg) && !NonLinearNarrowingAllowed(agg.Input))
+        if (HasPresenceAggregate(agg) && !NonLinearNarrowingAllowed(agg.Input))
         {
             return agg;
         }
@@ -556,6 +556,36 @@ public static class PlanOptimizer
         return false;
     }
 
+    /// <summary>
+    /// <see cref="HasNonLinearAggregate"/>, plus, under <c>DBSPNET_SIGNED_INPUTS</c>, a SUM over a
+    /// NULLable argument: the exact SUM is NULL unless some row with a non-NULL argument has
+    /// non-zero weight (docs/design-state-representation.md §4G.1), a presence test that a
+    /// narrowing projection changes once rows of cancelling weight collapse. Without the setting
+    /// no integrated weight is negative (docs/input-contract.md row A) and SUM is linear.
+    /// </summary>
+    private static bool HasPresenceAggregate(AggregatePlan agg)
+    {
+        if (HasNonLinearAggregate(agg))
+        {
+            return true;
+        }
+
+        if (!SignedInputsMode.Enabled)
+        {
+            return false;
+        }
+
+        foreach (var call in agg.Aggregates)
+        {
+            if (call.Kind == AggregateKind.Sum && call.Argument is { Type.Nullable: true })
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool NonLinearNarrowingAllowed(LogicalPlan aggregateInput) =>
         NonLinearNarrowingMode.Mode switch
         {
@@ -612,6 +642,19 @@ public static class PlanOptimizer
         // misjudge match-presence under negative row weights (docs/input-contract.md row A).
         if (input is not JoinPlan join
             || (join.JoinType != JoinType.Inner && (join.Residual is not null || SignedInputsMode.Enabled)))
+        {
+            return parent;
+        }
+
+        // DBSPNET_SIGNED_INPUTS: pruning an aggregate's join input narrows the aggregate's input,
+        // so it is held to NarrowAggregateInput's rule. The exact MIN, MAX, COUNT(DISTINCT) and
+        // NULLable SUM test whether some row carrying a value has positive (non-zero) weight; two
+        // join rows that differ only in a pruned column, at +1 and -1, cancel once narrowed and
+        // the value drops out (found by the random-program oracles, docs/design-robustness.md
+        // Phase 1). Without the setting no integrated weight is negative and pruning is exact. A
+        // Project parent stays prunable: its output is the same whether or not its input was.
+        if (SignedInputsMode.Enabled && parent is AggregatePlan agg
+            && HasPresenceAggregate(agg) && !NonLinearNarrowingAllowed(join))
         {
             return parent;
         }

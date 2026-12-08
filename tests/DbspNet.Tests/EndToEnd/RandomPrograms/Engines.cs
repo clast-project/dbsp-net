@@ -1,0 +1,280 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+using DbspNet.Core.Algebra;
+using DbspNet.Core.Collections;
+using DbspNet.Sql.Compiler;
+using DbspNet.Sql.Optimizer;
+using DbspNet.Sql.Parser;
+using DbspNet.Sql.Plan;
+
+namespace DbspNet.Tests.EndToEnd.RandomPrograms;
+
+/// <summary>One way of running a generated program: tables in, every view's integrated contents out.</summary>
+internal interface IProgramEngine : IDisposable
+{
+    string Label { get; }
+
+    bool HasTable(string table);
+
+    void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes);
+
+    void Step();
+
+    SortedDictionary<string, long> View(string view);
+}
+
+/// <summary>The serial program compile (<see cref="SqlProgram.Compile"/>): what the server runs at W=1.</summary>
+internal sealed class SerialProgramEngine(CompiledProgram program) : IProgramEngine
+{
+    public string Label => "serial program";
+
+    public bool HasTable(string table) => program.Inputs.ContainsKey(table);
+
+    public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes) => program.Table(table).Push(changes);
+
+    public void Step() => program.Step();
+
+    public SortedDictionary<string, long> View(string view) => Cells.Canonical(program.Outputs[view].CurrentView);
+
+    public void Dispose()
+    {
+    }
+}
+
+/// <summary>The data-parallel program compile at W workers.</summary>
+internal sealed class ParallelProgramEngine(ParallelCompiledProgram program) : IProgramEngine
+{
+    public string Label => $"parallel program W={program.Workers}";
+
+    public bool HasTable(string table) => program.Inputs.ContainsKey(table);
+
+    public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes) => program.Table(table).Push(changes);
+
+    public void Step() => program.Step();
+
+    public SortedDictionary<string, long> View(string view) => Cells.Canonical(program.Outputs[view].CurrentView);
+
+    public void Dispose() => program.Dispose();
+}
+
+/// <summary>
+/// The single-query compiles, one compiled query per view (each view's <see cref="ProgramView.OracleSql"/>,
+/// so a second view inlines the first as a CTE): output deltas are summed into the view.
+/// </summary>
+internal sealed class SingleQueryEngine : IProgramEngine
+{
+    private readonly List<(string View, IQueryHandle Query, SortedDictionary<string, long> Integrated)> _views = [];
+
+    private SingleQueryEngine(string label) => Label = label;
+
+    /// <summary>The kinds of single-query compile.</summary>
+    internal enum Kind
+    {
+        Structural,
+        Typed,
+        ParallelStructural,
+        ParallelTyped,
+    }
+
+    public string Label { get; }
+
+    /// <summary>Compile every view with <paramref name="kind"/>, or null when the compile refuses one
+    /// (a typed or parallel compile that does not cover the plan: the caller falls back, as production does).</summary>
+    public static SingleQueryEngine? TryCreate(RandomProgram program, Kind kind, int workers, bool optimize = true)
+    {
+        var label = kind switch
+        {
+            Kind.Structural => "single query",
+            Kind.Typed => "typed query",
+            Kind.ParallelStructural => $"parallel query W={workers}",
+            _ => $"parallel typed query W={workers}",
+        };
+        var engine = new SingleQueryEngine(label);
+        try
+        {
+            foreach (var view in program.Views)
+            {
+                var resolved = Resolve(program.Family.Ddl, view.OracleSql);
+                var plan = optimize ? PlanOptimizer.Optimize(resolved) : resolved;
+                IQueryHandle? handle = kind switch
+                {
+                    Kind.Structural => new StructuralHandle(PlanToCircuit.Compile(plan)),
+                    Kind.Typed => TypedPlanCompiler.TryCompile(plan, out var t) ? new TypedHandle(t!) : null,
+                    Kind.ParallelStructural => PlanToCircuit.TryCompileParallel(plan, workers, out var p) ? new ParallelStructuralHandle(p!) : null,
+                    _ => TypedPlanCompiler.TryCompileParallel(plan, workers, out var pt) ? new ParallelTypedHandle(pt!) : null,
+                };
+                if (handle is null)
+                {
+                    engine.Dispose();
+                    return null;
+                }
+
+                engine._views.Add((view.Name, handle, new SortedDictionary<string, long>(StringComparer.Ordinal)));
+            }
+
+            return engine;
+        }
+        catch
+        {
+            engine.Dispose();
+            throw;
+        }
+    }
+
+    internal static LogicalPlan Resolve(IEnumerable<string> ddl, string sql)
+    {
+        var resolver = new Resolver(new Catalog());
+        foreach (var s in ddl)
+        {
+            resolver.Resolve(Parser.ParseStatement(s));
+        }
+
+        return ((SelectPlan)resolver.Resolve(Parser.ParseStatement(sql))).Query;
+    }
+
+    public bool HasTable(string table) => _views.Any(v => v.Query.HasTable(table));
+
+    public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes)
+    {
+        // Pushed to every query that reads the table. A rejection is the same in each (the check
+        // runs before anything reaches a circuit), so the first one stops the push.
+        foreach (var v in _views.Where(v => v.Query.HasTable(table)))
+        {
+            v.Query.Push(table, changes);
+        }
+    }
+
+    public void Step()
+    {
+        foreach (var v in _views)
+        {
+            v.Query.Step();
+            Cells.AddInto(v.Integrated, v.Query.Delta());
+        }
+    }
+
+    public SortedDictionary<string, long> View(string view) =>
+        new(_views.Single(v => v.View == view).Integrated, StringComparer.Ordinal);
+
+    public void Dispose()
+    {
+        foreach (var v in _views)
+        {
+            v.Query.Dispose();
+        }
+    }
+
+    private interface IQueryHandle : IDisposable
+    {
+        bool HasTable(string table);
+
+        void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes);
+
+        void Step();
+
+        SortedDictionary<string, long> Delta();
+    }
+
+    private sealed class StructuralHandle(CompiledQuery q) : IQueryHandle
+    {
+        public bool HasTable(string table) => q.Inputs.ContainsKey(table);
+
+        public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes) => q.Table(table).Push(changes);
+
+        public void Step() => q.Step();
+
+        public SortedDictionary<string, long> Delta() => Cells.Canonical(q.Current);
+
+        public void Dispose()
+        {
+        }
+    }
+
+    private sealed class TypedHandle(TypedCompiledQuery q) : IQueryHandle
+    {
+        public bool HasTable(string table) => q.Inputs.ContainsKey(table);
+
+        public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes) => q.Table(table).Push(changes);
+
+        public void Step() => q.Step();
+
+        public SortedDictionary<string, long> Delta() => Cells.Canonical(q.Current);
+
+        public void Dispose()
+        {
+        }
+    }
+
+    private sealed class ParallelStructuralHandle(ParallelStructuralCompiledQuery q) : IQueryHandle
+    {
+        public bool HasTable(string table) => q.Inputs.ContainsKey(table);
+
+        public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes) => q.Table(table).Push(changes);
+
+        public void Step() => q.Step();
+
+        public SortedDictionary<string, long> Delta() => Cells.Canonical(q.Current);
+
+        public void Dispose() => q.Dispose();
+    }
+
+    private sealed class ParallelTypedHandle(ParallelTypedCompiledQuery q) : IQueryHandle
+    {
+        public bool HasTable(string table) => q.Inputs.ContainsKey(table);
+
+        public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes) => q.Table(table).Push(changes);
+
+        public void Step() => q.Step();
+
+        public SortedDictionary<string, long> Delta() => Cells.Canonical(q.Current);
+
+        public void Dispose() => q.Dispose();
+    }
+}
+
+/// <summary>
+/// The batch oracle: <see cref="BatchPlanEvaluator"/> over the net contents of every table (the
+/// accepted pushes only), recomputed from scratch after every tick. It evaluates each view's
+/// unoptimized plan, so the optimizer is under test too.
+/// </summary>
+internal sealed class BatchOracle
+{
+    private readonly RandomProgram _program;
+    private readonly Dictionary<string, LogicalPlan> _plans = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ZSet<StructuralRow, Z64>> _state = new(StringComparer.Ordinal);
+
+    public BatchOracle(RandomProgram program)
+    {
+        _program = program;
+        foreach (var v in program.Views)
+        {
+            _plans[v.Name] = SingleQueryEngine.Resolve(program.Family.Ddl, v.OracleSql);
+        }
+
+        foreach (var t in new[] { "a", "b", "c", "d" })
+        {
+            _state[t] = ZSet<StructuralRow, Z64>.Empty;
+        }
+    }
+
+    public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes)
+    {
+        var b = new ZSetBuilder<StructuralRow, Z64>();
+        foreach (var (row, w) in changes)
+        {
+            b.Add(new StructuralRow(DbspNet.Tests.Sql.SqlTestHelpers.EncodeStrings(row)), new Z64(w));
+        }
+
+        _state[table] += b.Build();
+    }
+
+    public SortedDictionary<string, long> View(string view)
+    {
+        var ctx = new BatchEvalContext(
+            new Dictionary<string, ZSet<StructuralRow, Z64>>(_state, StringComparer.Ordinal),
+            new Dictionary<CteRef, ZSet<StructuralRow, Z64>>());
+        return Cells.Canonical(BatchPlanEvaluator.Evaluate(_plans[view], ctx));
+    }
+
+    public IEnumerable<string> Views => _program.Views.Select(v => v.Name);
+}

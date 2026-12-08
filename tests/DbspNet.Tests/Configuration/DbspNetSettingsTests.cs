@@ -59,6 +59,23 @@ public partial class DbspNetSettingsTests
     }
 
     [Fact]
+    public void TheNightlyRandomProgramsEnvironment_Parses()
+    {
+        // .github/workflows/nightly.yml, random-programs: the seed is the run id (an int64).
+        var s = Parse(("DBSPNET_RANDOM_PROGRAMS", "4000"), ("DBSPNET_RANDOM_SEED", "12191803456"));
+        Assert.Equal(4000, s.RandomPrograms);
+        Assert.Equal(12191803456L, s.RandomSeed);
+        Assert.Null(new DbspNetSettings().RandomPrograms); // unset: the fixed-seed PR subset
+    }
+
+    [Theory]
+    [InlineData("DBSPNET_RANDOM_PROGRAMS", "0")]
+    [InlineData("DBSPNET_RANDOM_SEED", "-1")]
+    [InlineData("DBSPNET_RANDOM_SEED", "tonight")]
+    public void ARandomProgramsValueOutOfRange_Fails(string name, string value) =>
+        Assert.Contains(name, Assert.Single(Problems((name, value))), StringComparison.Ordinal);
+
+    [Fact]
     public void TheIvmBenchServerEnvironment_Parses()
     {
         // ivm-bench docker/docker-compose.benchmark.dbspnet.yml: the server container's environment.
