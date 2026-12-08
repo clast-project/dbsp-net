@@ -55,15 +55,17 @@ signed Z-sets sets `DBSPNET_SIGNED_INPUTS=on` and pays for exact operators. Both
   and the batch oracle enforce it. A subquery that is a global aggregate (the common shape) is
   provably one row and left alone. A correlated scalar subquery must already aggregate per
   correlation key (the resolver refuses one that doesn't), so it is single-row by construction.
-  `COUNT(*)` is the net weight, so it relies on row A: two rows and a third at weight -1 count 1.
-  Under `DBSPNET_SIGNED_INPUTS=on` the guard also counts `DISTINCT sub`, which keeps only rows of
-  positive weight, so no negative weight cancels a row out of the count.
+  `COUNT(*)` is the net weight, so it relies on row A: two rows and a third at weight -1 count 1,
+  and so does one row at weight 2 beside another at weight -1.
+  Under `DBSPNET_SIGNED_INPUTS=on` the guard takes no count across rows. It counts
+  `DISTINCT sub`, which keeps only rows of positive weight, and checks that each row's own weight
+  (grouped by all its columns) is at most 1. So the subquery holds at most one row of weight 1.
 - F, G (scale): `ArrowColumns.Extract`.
 - H: `ArrowProjection` (Delta CDF) and `ArrowIpc` (`__weight`).
 - A: `SignedInputsMode` switches off the linear typed aggregates (`LinearAggregateMode`),
   outer-join input pruning (`PlanOptimizer.PruneJoinInputs`) and range ranks
-  (`RangeRankMode`), overriding any per-thread test override of those, and adds the distinct
-  count to row E's guard. `append_only` narrowing needs no switch any more: B guarantees the
+  (`RangeRankMode`), overriding any per-thread test override of those, and replaces row E's
+  count with the distinct and per-row checks. `append_only` narrowing needs no switch any more: B guarantees the
   declared lineage is non-negative.
 
 Tests: `tests/DbspNet.Tests/Sql/InputContractTests.cs` runs B and C through eight ingest

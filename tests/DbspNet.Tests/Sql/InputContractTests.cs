@@ -656,6 +656,28 @@ public class InputContractTests
         Assert.Throws<InputContractException>(() => WithSignedInputs(() => { Run(); return 0; }));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SignedInputs_ScalarSubquery_ARowOfWeightTwo_FailsTheStep_BesideANegativeRow(bool structural)
+    {
+        // v=10 at +2 and v=30 at -1: COUNT(*) is 1 and there is one distinct row, but the
+        // subquery holds two copies of v=10.
+        void Run((int, int, long)[] rows)
+        {
+            var q = CompileSub("SELECT k, (SELECT v FROM p) AS v FROM o", structural);
+            q.Table("o").Push([([1], 1)]);
+            q.Table("p").Push(rows.Select(r => ((object?[])[r.Item1, r.Item2], r.Item3)).ToArray());
+            q.Step();
+        }
+
+        Run([(1, 10, 2), (3, 30, -1)]); // the accepted divergence by default (row A), as Feldera
+        Assert.Throws<InputContractException>(() => WithSignedInputs(() => { Run([(1, 10, 2), (3, 30, -1)]); return 0; }));
+
+        // One row of weight 1 beside a negative row is a single row.
+        WithSignedInputs(() => { Run([(1, 10, 1), (3, 30, -1)]); return 0; });
+    }
+
     [Fact]
     public void SignedInputs_OverridesARangeRankOverride()
     {

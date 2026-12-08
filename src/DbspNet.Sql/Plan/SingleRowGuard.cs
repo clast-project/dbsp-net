@@ -38,13 +38,20 @@ internal static class SingleRowGuard
             return sub;
         }
 
-        var guarded = Guard(sub, sub, keys);
-
         // COUNT(*) is the net weight per key, which assumes no negative integrated row weight
-        // (row A): rows a and b with a third row at weight -1 count 1. Under
-        // DBSPNET_SIGNED_INPUTS the distinct rows are counted too, which no negative weight
-        // cancels (DISTINCT keeps only rows of positive weight).
-        return SignedInputsMode.Enabled ? Guard(guarded, new DistinctPlan(sub), keys) : guarded;
+        // (row A): rows a and b with a third row at weight -1 count 1, and so do a at weight 2
+        // and b at weight -1.
+        if (!SignedInputsMode.Enabled)
+        {
+            return Guard(sub, sub, keys);
+        }
+
+        // Under DBSPNET_SIGNED_INPUTS no count is taken across rows. The distinct rows per key
+        // are counted (DISTINCT keeps only rows of positive weight, so no negative row cancels
+        // one), and each row's own weight, grouped by all its columns, must be at most 1. A key
+        // that passes both holds at most one row of positive weight, and that weight is 1.
+        var allColumns = Enumerable.Range(0, sub.Schema.Count).ToArray();
+        return Guard(Guard(sub, new DistinctPlan(sub), keys), sub, allColumns);
     }
 
     /// <summary><paramref name="sub"/>'s rows, each joined to the row count of its key in
