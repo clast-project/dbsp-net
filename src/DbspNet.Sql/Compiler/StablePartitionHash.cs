@@ -40,6 +40,32 @@ internal static class StablePartitionHash
     /// </summary>
     internal const int NullHash = unchecked((int)0x9E3779B1);
 
+    /// <summary>
+    /// The hashes of one value of each kind, a NaN and -0.0 among them, combined. A parallel
+    /// snapshot records it (<c>ParallelSnapshotManifest.PartitionHash</c>), so a snapshot written
+    /// under a different partition hash is refused instead of restored with keys on workers the
+    /// new hash would not send them to. The NaN is not <see cref="double.NaN"/>'s payload, so a
+    /// change to how NaN payloads collapse changes it too.
+    /// </summary>
+    internal static int Fingerprint { get; } = ComputeFingerprint();
+
+    private static int ComputeFingerprint()
+    {
+        int[] hashes =
+        [
+            Of(7), Of(1L), Of(true), Of(1.5), Of(-0.0), Of(BitConverter.Int64BitsToDouble(0x7FF8_0000_0000_0000)),
+            Of(Utf8String.Of("a")), Of(new Decimal128((Int128)1)), Of(new Date32(1)), Of(new Time64(1)),
+            Of(new Timestamp(1)), NullHash,
+        ];
+        var h = 17;
+        foreach (var x in hashes)
+        {
+            h = unchecked((h * 31) + x);
+        }
+
+        return h;
+    }
+
     public static int Of(int value) => StableHash.Of(value);
 
     public static int Of(long value) => StableHash.Of(value);
@@ -48,12 +74,12 @@ internal static class StablePartitionHash
 
     /// <summary>
     /// Hash a double by its IEEE-754 bits. <c>-0.0</c> is normalised to
-    /// <c>+0.0</c> so the two (which compare equal) co-locate; every NaN
-    /// payload still hashes by its bits, harmless because NaN never equals
-    /// another key.
+    /// <c>+0.0</c> and every NaN payload to <see cref="double.NaN"/>, so values
+    /// that compare equal co-locate: row equality treats NaN as equal to itself
+    /// (<see cref="double.Equals(double)"/>, as Feldera's <c>F64</c> does).
     /// </summary>
     public static int Of(double value) =>
-        StableHash.Of(BitConverter.DoubleToInt64Bits(value == 0.0 ? 0.0 : value));
+        StableHash.Of(BitConverter.DoubleToInt64Bits(StructuralRowHash.Canonical(value)));
 
     /// <summary>Hash a REAL as the double it widens to, exactly — equal floats hash equal.</summary>
     public static int Of(float value) => Of((double)value);

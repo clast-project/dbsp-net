@@ -275,19 +275,27 @@ public sealed class EmittedEqualityCodec : IRowCodec<StructuralRow>
         tb.DefineMethodOverride(equalsMethod, baseEquals);
     }
 
+    private static readonly MethodInfo DoubleCellEquals =
+        typeof(DbspNet.Core.Collections.StructuralRowHash).GetMethod(nameof(DbspNet.Core.Collections.StructuralRowHash.CellEquals))!;
+
     /// <summary>
     /// Stack: [this.field, other.field]. Emits a comparison that branches
     /// to <paramref name="notEqualLabel"/> if the values differ.
     /// </summary>
     private static void EmitFieldEqualityCheck(ILGenerator il, Type type, Label notEqualLabel)
     {
-        if (type == typeof(int) || type == typeof(long) || type == typeof(bool)
-            || type == typeof(double))
+        if (type == typeof(int) || type == typeof(long) || type == typeof(bool))
         {
-            // Primitive: bne.un — works correctly for int/long/bool;
-            // for double, NaN != NaN matches IEEE-754 semantics, which
-            // is what the base path's Equals(double, double) also does.
             il.Emit(OpCodes.Bne_Un, notEqualLabel);
+            return;
+        }
+
+        if (type == typeof(double))
+        {
+            // Not bne.un: the base path's double.Equals treats NaN as equal to NaN, and a row
+            // that is unequal to itself can never be retracted (docs/input-contract.md K).
+            il.Emit(OpCodes.Call, DoubleCellEquals);
+            il.Emit(OpCodes.Brfalse, notEqualLabel);
             return;
         }
 

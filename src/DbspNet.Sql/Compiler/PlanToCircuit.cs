@@ -184,6 +184,7 @@ public static partial class PlanToCircuit
                 var queryStream = CompilePlan(builder, plan, ctx);
                 builder.Output(queryStream, ParallelResultPort);
             });
+            circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
         }
         finally
         {
@@ -879,6 +880,7 @@ public static partial class PlanToCircuit
                     }
                 }
             });
+            circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
         }
         finally
         {

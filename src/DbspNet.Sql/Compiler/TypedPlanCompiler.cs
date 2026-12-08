@@ -170,6 +170,7 @@ public static partial class TypedPlanCompiler
                 InvokeNamedOutput(builder, top.RowType, top.Stream, OutputPortName);
                 topNode = top;
             });
+            circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
 
             var outputRowType = topNode!.RowType;
             var outputSchema = topNode.Schema;

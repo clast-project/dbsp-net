@@ -61,6 +61,10 @@ public static class ParallelReshard
         }
 
         var manifest = await ParallelSnapshotManifest.ReadAsync(fs, parallelKey, cancellationToken).ConfigureAwait(false);
+        // A snapshot from before the partition-hash fingerprint (schema 2) is refused here as on
+        // restore: its fingerprint is absent, which an unset circuit fingerprint would match.
+        manifest.EnsureSchemaVersion(current);
+        manifest.EnsurePartitionHash(current, program.Circuit.PartitionFingerprint);
         var oldW = manifest.Workers;
         var newW = program.Workers;
         if (oldW == newW)
@@ -156,7 +160,8 @@ public static class ParallelReshard
 
         var newKey = snapName + "/" + ParallelSnapshot.ParallelManifestFile;
         var rewritten = new ParallelSnapshotManifest(
-            ParallelSnapshotManifest.CurrentSchemaVersion, newW, manifest.Tick, manifest.Metadata);
+            ParallelSnapshotManifest.CurrentSchemaVersion, newW, manifest.Tick, manifest.Metadata,
+            program.Circuit.PartitionFingerprint);
         await rewritten.WriteAsync(fs, newKey, cancellationToken).ConfigureAwait(false);
         if (durable is not null)
         {

@@ -108,7 +108,8 @@ public static class ParallelSnapshot
 
         var manifestKey = snapName + "/" + ParallelManifestFile;
         var manifest = new ParallelSnapshotManifest(
-            ParallelSnapshotManifest.CurrentSchemaVersion, replicas.Count, tick, metadata);
+            ParallelSnapshotManifest.CurrentSchemaVersion, replicas.Count, tick, metadata,
+            circuit.PartitionFingerprint);
         await manifest.WriteAsync(fs, manifestKey, cancellationToken).ConfigureAwait(false);
         if (durable is not null)
         {
@@ -239,13 +240,8 @@ public static class ParallelSnapshot
 
         var manifest = await ParallelSnapshotManifest.ReadAsync(fs, manifestKey, cancellationToken)
             .ConfigureAwait(false);
-        if (manifest.SchemaVersion != ParallelSnapshotManifest.CurrentSchemaVersion)
-        {
-            throw new InvalidDataException(
-                $"parallel snapshot schema version {manifest.SchemaVersion} not supported " +
-                $"(this build expects {ParallelSnapshotManifest.CurrentSchemaVersion})");
-        }
-
+        manifest.EnsureSchemaVersion(current);
+        manifest.EnsurePartitionHash(current, circuit.PartitionFingerprint);
         var replicas = circuit.Replicas;
         if (manifest.Workers != replicas.Count)
         {
@@ -354,10 +350,48 @@ public sealed record ParallelSnapshotManifest(
     [property: JsonPropertyName("schema_version")] int SchemaVersion,
     [property: JsonPropertyName("workers")] int Workers,
     [property: JsonPropertyName("tick")] long Tick,
-    [property: JsonPropertyName("metadata")] IReadOnlyDictionary<string, string>? Metadata = null)
+    [property: JsonPropertyName("metadata")] IReadOnlyDictionary<string, string>? Metadata = null,
+    [property: JsonPropertyName("partition_hash")] int? PartitionHash = null)
 {
-    /// <summary>2: one directory per snapshot under a single pointer (1 had a pointer per worker).</summary>
-    public const int CurrentSchemaVersion = 2;
+    /// <summary>Throws unless the manifest is this build's schema version. Version 2 predates the
+    /// partition-hash fingerprint, so its placement can't be checked.</summary>
+    internal void EnsureSchemaVersion(string snapshot)
+    {
+        if (SchemaVersion != CurrentSchemaVersion)
+        {
+            throw new InvalidDataException(
+                $"parallel snapshot '{snapshot}' has schema version {SchemaVersion}, not supported " +
+                $"(this build expects {CurrentSchemaVersion})" +
+                (SchemaVersion == 2
+                    ? "; version 2 predates the partition-hash fingerprint (every NaN now hashes alike, " +
+                      "docs/input-contract.md row K), so start the program from empty state"
+                    : string.Empty));
+        }
+    }
+
+    /// <summary>
+    /// Throws unless the snapshot was partitioned by the restoring circuit's partition function
+    /// (<see cref="ParallelCircuit.PartitionFingerprint"/>; for SQL,
+    /// <see cref="DbspNet.Sql.Compiler.StablePartitionHash.Fingerprint"/>). Each worker's state
+    /// holds the keys that function routed to it; under another, a later change to a key could
+    /// go to a worker that doesn't hold it.
+    /// </summary>
+    internal void EnsurePartitionHash(string snapshot, int? expected)
+    {
+        if (PartitionHash != expected)
+        {
+            throw new InvalidDataException(
+                $"parallel snapshot '{snapshot}' was partitioned by a different hash than this circuit's " +
+                $"(recorded {PartitionHash?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "none"}, expected {expected?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "none"}; " +
+                "for SQL, every NaN now hashes alike, docs/input-contract.md row K), so its keys may be on " +
+                "the wrong workers; it cannot be restored. Start the program from empty state.");
+        }
+    }
+
+    /// <summary>3: records <see cref="PartitionHash"/>, so a build that predates the fingerprint
+    /// (and would place NaN keys by the old hash) refuses the snapshot instead of ignoring the field.
+    /// 2: one directory per snapshot under a single pointer (1 had a pointer per worker).</summary>
+    public const int CurrentSchemaVersion = 3;
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 

@@ -88,13 +88,8 @@ internal static class HllHashing
 
     private static ulong DoubleSeed(double value)
     {
-        // Collapse -0.0 to +0.0 so the two compare-equal zeros hash alike.
-        if (value == 0.0)
-        {
-            value = 0.0;
-        }
-
-        return (ulong)BitConverter.DoubleToInt64Bits(value);
+        // Collapse -0.0 to +0.0 and every NaN to one NaN, so values equal as rows hash alike.
+        return (ulong)BitConverter.DoubleToInt64Bits(DbspNet.Core.Collections.StructuralRowHash.Canonical(value));
     }
 
     private static ulong DecimalSeed(Decimal128 value)
