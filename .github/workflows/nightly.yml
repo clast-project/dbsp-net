@@ -1,4 +1,4 @@
-# Nightly gates (docs/design-robustness.md, Phase 0): the slower suites that don't run per push.
+# Nightly gates (docs/design-robustness.md, Phases 0 and 1): the slower suites that don't run per push.
 # Nothing here retries a test. A failed test is recorded as a flaky-test issue (record-flakes);
 # quarantined tests ([Trait("Flaky", "#NN")]) are left out of the gates and run alone in the
 # quarantined job. See docs/ci.md.
@@ -209,6 +209,67 @@ jobs:
           path: TestResults
           if-no-files-found: warn
 
+  # The random-program oracles (docs/design-robustness.md, Phase 1; tests/DbspNet.Tests/EndToEnd/
+  # RandomPrograms): thousands of random programs per type family, each checked incremental ≡ batch
+  # and W=1 ≡ W=N after every tick, plus serial runner ≡ parallel runner. PR CI runs a fixed-seed
+  # subset; this run takes a new seed each night (the run id), the same on both architectures, so
+  # a failure on one only is an architecture difference. A failure is red, is recorded by
+  # record-flakes, and prints its seed: DBSPNET_RANDOM_SEED=<seed> DBSPNET_RANDOM_PROGRAMS=1 replays it.
+  random-programs:
+    name: random-programs (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    env:
+      DBSPNET_RANDOM_PROGRAMS: "4000"
+      DBSPNET_RANDOM_SEED: ${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-${{ matrix.arch }}-
+
+      - name: Build (Release)
+        run: dotnet build tests/DbspNet.Tests -c Release
+
+      # Its own limit (40 min; ~10-15 expected) sits inside the job's 60, as in ci.yml.
+      - name: Test (random programs)
+        run: |
+          echo "### random programs (${{ matrix.arch }}): seed $DBSPNET_RANDOM_SEED, $DBSPNET_RANDOM_PROGRAMS per family and stream mode" >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p TestResults
+          status=0
+          timeout --kill-after=1m 40m \
+            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Category=RandomPrograms&Flaky!~#" \
+            --logger "trx;LogFileName=results.trx" --logger "console;verbosity=detailed" \
+            --results-directory TestResults || status=$?
+          echo "$status" > TestResults/test-exit-code.txt
+          if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+            echo "::error::The test run hit its 40-minute limit (exit $status)."
+          fi
+          exit $status
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-random-programs-${{ matrix.arch }}
+          path: TestResults
+          if-no-files-found: warn
+
   # The Nexmark B/ev gate (docs/benchmarks-bev-gate.md): each w1profile query's managed
   # allocation per event at W=1, against the pinned baseline. B/ev is deterministic and
   # host-independent, so one baseline (written on any machine) gates both architectures, and
@@ -343,7 +404,7 @@ jobs:
   # never write issues. It only reports: the failed jobs stay red, so the run stays red. The B/ev
   # and TPC-DI gates are deterministic checks, not tests: their failures show as red jobs.
   record-flakes:
-    needs: [bounded-memory, quarantined]
+    needs: [bounded-memory, quarantined, random-programs]
     if: ${{ failure() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -368,6 +429,6 @@ jobs:
             [ -d "$d" ] || continue
             d=${d%/}
             label=${d#results/}
-            dirs+=("${label#nightly-}=$d")  # forced, forced-critical, quarantined-x64, quarantined-arm64
+            dirs+=("${label#nightly-}=$d")  # forced, forced-critical, random-programs-<arch>, quarantined-<arch>
           done
           python3 scripts/ci/report_test_failures.py --file-issues "${dirs[@]}"

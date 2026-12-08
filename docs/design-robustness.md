@@ -2,7 +2,7 @@
 
 So far the work has mostly gone into performance: the TPC-DI batch-1 arc, Nexmark, bounded
 memory and restore. This plan covers what it would take to trust the engine in
-production. Scoped 2026-11-30; this is a plan only, and nothing in it is built yet.
+production. Scoped 2026-11-30. Phase 0 is done (2026-12-07); Phase 1 is under way.
 
 **Deployment assumption.** DbspNet will run *as a service*. It's too early to say whether
 that service is standalone (our own server process) or a component inside a larger
@@ -147,6 +147,81 @@ about finding those failures before users do.
   3. A reference engine: DuckDB for general SQL semantics. Feldera arbitrates where our
      dialect deliberately follows it (decimal division, casts, `CONCAT_WS`). Keep known
      divergences in a checked-in allowlist with a reason for each.
+  **First step done (2026-12-08): the widened generator and oracles 1 and 2.** The code is in
+  `tests/DbspNet.Tests/EndToEnd/RandomPrograms`; CI and reproduction are in [ci.md](ci.md).
+  - *Types.* Six families (`TypeFamily`): INT/BIGINT; VARCHAR as UTF-8 cells (multi-byte, combining
+    marks, case pairs, LIKE metacharacters); DECIMAL(9,2) beside DECIMAL(12,4), so comparisons and
+    arithmetic cross a rescale; DOUBLE, whose `x` carries NaN, ±Infinity and -0.0; DATE beside
+    TIMESTAMP, with INTERVAL arithmetic in the expressions; and BOOLEAN. Every column of the main
+    tables is nullable and draws NULLs. INTERVAL appears only as a computed value, since a stored
+    INTERVAL has no Arrow mapping yet (docs/skipped.md, "Type system").
+  - *Operators.* 30 templates per family: filters and projections over the family's predicates and
+    scalar functions; DISTINCT; GROUP BY a column or an expression, with COUNT, COUNT(DISTINCT), MIN,
+    MAX, SUM and AVG; HAVING; inner, left, right and full joins on the typed column, or on the key
+    with a typed residual; IN and NOT IN over lists and subqueries, correlated IN, EXISTS and NOT
+    EXISTS; UNION, INTERSECT and EXCEPT; partitioned TOP-K (ROW_NUMBER, RANK, DENSE_RANK) and rank in
+    the output; ORDER BY … LIMIT; window aggregates; LAG and LEAD; CASE, COALESCE, NULLIF and IS
+    [NOT] DISTINCT FROM; scalar subqueries; and the NOT NULL and `append_only` tables. A quarter of
+    the programs add a second view over the first. Not yet generated: the sketches, recursion,
+    LATENESS and temporal filters. Each has its own property tests, which this step left alone.
+  - *Changes.* Inserts, including duplicates, so multiplicities exceed 1; deletes; updates (a delete
+    and an insert in one push); weights of ±2; and empty ticks. Each family runs two stream modes.
+    *Well-formed* streams delete only live rows, which is the default build's contract
+    ([input-contract.md](input-contract.md) row A). *Signed* streams also retract rows that were
+    never inserted, and run with `DBSPNET_SIGNED_INPUTS=on`. About 5% of the pushes to the NOT NULL
+    and `append_only` tables break the contract. Every engine must reject them and keep its state,
+    and those pushes are left out of the oracle's input.
+  - *Oracles.* After every tick, three incremental engines are each compared with
+    `BatchPlanEvaluator` over the unoptimized plan: the serial program (what the server runs at
+    W=1), the single-query compile and the typed compile. The batch oracle gained TOP-K for this.
+    Three parallel engines at W=2, 3 or 4 are each compared with their serial counterpart: the
+    parallel program, the parallel single query and the parallel typed query. No parallel run is
+    compared only with another parallel run. A second test drives `ProgramRunner` over the serial
+    and the parallel compile, through Arrow inputs and incremental sinks (well-formed streams only).
+    After every batch the two runners must agree, with each other, with the batch oracle and with
+    their own sinks. A compile that refuses (typed or parallel, where production falls back) is
+    counted, not failed. A step error must be raised by every engine at the same tick.
+  - *Seeds.* A program is a pure function of (family, seed, stream mode), using `System.Random`'s
+    seeded algorithm, which gives the same sequence on every runtime and architecture. A failure
+    prints the seed, the SQL, the change stream shrunk to a minimum, and a replay command.
+    PR CI runs a fixed seed: 30 programs per family and mode, plus 30 runner programs per family.
+    The nightly `random-programs` job (x64 and arm64) runs 4,000 per family and mode, plus 1,000
+    runner programs per family, from a new seed each night.
+    The settings are `DBSPNET_RANDOM_PROGRAMS` and `DBSPNET_RANDOM_SEED` (test class).
+  - *What it found.* The triage sweeps ran 114,000 engine programs and 6,000 runner programs
+    (M4, arm64). After the fixes, the test entry point in Release ran 90,000 engine programs and
+    10,500 runner programs, over the seed range that found the last bug and over a fresh seed, with
+    no divergence. A nightly-size run took 182 s there.
+    - Fixed, each with a regression test in `RandomProgramFindingsTests` that fails with its fix
+      undone:
+      1. Unary minus on DECIMAL did not compile on either expression compiler. A DOUBLE program
+         with a negative literal hit it too, since `-1.5` parses as a DECIMAL.
+      2. `<`, `<=`, `>` and `>=` on BOOLEAN did not compile on either expression compiler.
+      3. A window aggregate over a frame whose weights sum to zero gave NULL in every column,
+         COUNT included. The serial program and the batch oracle emitted NULL in a NOT NULL
+         column, while the single-query compile's codec read it as 0. Such a frame takes each
+         aggregate's empty value now: 0 for a count, NULL for the rest.
+      4. Under `SIGNED_INPUTS`, the optimizer narrowed an aggregate's input. It did so by pruning
+         the join below the aggregate, and by narrowing below a NULLable SUM. MIN, MAX,
+         COUNT(DISTINCT) and NULLable SUM, in their exact forms, test whether *some row* holding a
+         value has positive weight. Two rows at +1 and -1 that differ only in a pruned column
+         cancel once narrowed. Both rewrites now follow the non-negativity rule that
+         `NarrowAggregateInput` already applied to MIN and MAX.
+    - Deliberate, and left as they are:
+      - A double's row identity is the engine's own: -0.0 equals 0.0, and every NaN is one value
+        (`StructuralRowHash.Canonical`, as Feldera's F64 does). The oracle compares by that equality.
+      - A view with an INTERVAL column has no Arrow sink, so the runner oracle skips it and counts it.
+      - The resolver refuses a RANGE window ordered by anything but an integer or temporal key, and
+        the rank column beside a `rn <= k` filter. The generator follows both restrictions.
+      - Errors that every engine raises: CAST overflow into a DECIMAL, and `SIGN(NaN)`. SIGN
+        resolves to INTEGER here, while Calcite returns the argument's type, so NaN has no
+        result value. That is an open question, not a divergence.
+    - Open for a decision: under `SIGNED_INPUTS` the exact aggregates count presence per row, not
+      per value. So their result depends on which columns sit below them, even with no optimizer
+      involved. Feldera's COUNT(DISTINCT) counts a value whose summed weight is positive. Item 4
+      keeps the optimized plan equal to the plan as written, but does not settle which rule is right.
+  - *Not done yet in Phase 1:* the reference oracle (DuckDB and Feldera), checkpoint chaos,
+    sqllogictest and scheduled mutation testing.
 - **Checkpoint chaos inside property runs.** At a random tick: checkpoint, then either
   restore into a fresh process image, or reshard W→W′ and continue. The results must
   match an uninterrupted run.

@@ -22,8 +22,8 @@ There are three classes of setting (the settings audit in
 [design-robustness.md](design-robustness.md), Phase 0):
 
 - **Supported** settings are part of the contract.
-- **Test** settings exist for the nightly forced suites. They are validated but not part of the
-  contract.
+- **Test** settings exist for the nightly suites (forced spilling, random programs). They are
+  validated but not part of the contract.
 - **Diagnostic** settings are instruments. They cost nothing when off, and their output may
   change.
 
@@ -92,7 +92,9 @@ Bounded-memory mode (docs/design-bounded-memory.md) is `DBSPNET_SPILL=on`,
 
 These are set by `.github/workflows/nightly.yml` and in the forced-suite recipe
 (docs/design-bounded-memory.md). `DBSPNET_PRESSURE`'s pinned levels and `DBSPNET_STEP_SPILL_ROWS=0`
-are test values of supported settings.
+are test values of supported settings. The two `RANDOM_*` settings size and seed the
+random-program oracles (`tests/DbspNet.Tests/EndToEnd/RandomPrograms`; docs/ci.md, "Random
+programs").
 
 | setting | default | what it does |
 |---|---|---|
@@ -100,6 +102,8 @@ are test values of supported settings.
 | `DBSPNET_RUN_SPAN_BLOCK_BYTES` | 80000 | Largest file block of a giant group's span; the nightly suites use 8192. |
 | `DBSPNET_RUN_SPAN_BLOCK_ENTRIES` | 262144 | Most entries of one hash per compacted block; the nightly suites use 16. |
 | `DBSPNET_STEP_SPILL_STATS` | unset | File the test assembly writes step-spill counts to at exit (the nightly's proof that the forced suite spilled). |
+| `DBSPNET_RANDOM_PROGRAMS` | unset | Random programs per type family in the random-program oracles (the nightly runs thousands); unset runs the fixed-seed PR subset. |
+| `DBSPNET_RANDOM_SEED` | unset | Seed of the first random program (program i has seed + i); a failure prints its seed, and this with DBSPNET_RANDOM_PROGRAMS=1 replays it. |
 
 ## Diagnostic
 

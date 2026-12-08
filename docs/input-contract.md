@@ -68,7 +68,11 @@ signed Z-sets sets `DBSPNET_SIGNED_INPUTS=on` and pays for exact operators. Both
 - A: `SignedInputsMode` switches off the linear typed aggregates (`LinearAggregateMode`),
   outer-join input pruning (`PlanOptimizer.PruneJoinInputs`) and range ranks
   (`RangeRankMode`), overriding any per-thread test override of those, and replaces row E's
-  count with the distinct and per-row checks. `append_only` narrowing needs no switch any more: B guarantees the
+  count with the distinct and per-row checks. It also holds every narrowing of an aggregate's
+  input to the non-negativity rule that MIN and MAX already follow. That covers inner-join pruning
+  below an aggregate, and narrowing below a NULLable SUM, whose exact form is NULL unless some
+  non-NULL row has non-zero weight. The random-program oracles found both (design-robustness.md,
+  Phase 1). `append_only` narrowing needs no switch any more: B guarantees the
   declared lineage is non-negative.
 
 Tests: `tests/DbspNet.Tests/Sql/InputContractTests.cs` runs B and C through eight ingest
