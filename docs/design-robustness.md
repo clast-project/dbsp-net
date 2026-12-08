@@ -232,8 +232,9 @@ about finding those failures before users do.
         the rank column beside a `rn <= k` filter. The generator follows both restrictions.
       - Errors that every engine raises: CAST overflow into a DECIMAL, and `SIGN(NaN)`. SIGN
         resolves to INTEGER here, while Calcite returns the argument's type, so NaN has no
-        result value. That is an open question, not a divergence.
-    - Open for a decision: under `SIGNED_INPUTS` the exact aggregates count presence per row, not
+        result value. That is an open question
+        ([#24](https://github.com/clast-project/dbsp-net/issues/24)), not a divergence.
+    - Open for a decision ([#25](https://github.com/clast-project/dbsp-net/issues/25)): under `SIGNED_INPUTS` the exact aggregates count presence per row, not
       per value. So their result depends on which columns sit below them, even with no optimizer
       involved. Feldera's COUNT(DISTINCT) counts a value whose summed weight is positive. Item 4
       keeps the optimized plan equal to the plan as written, but does not settle which rule is right.
