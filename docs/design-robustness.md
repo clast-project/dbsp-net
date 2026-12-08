@@ -79,6 +79,18 @@ Everything after this phase depends on it.
     `StateAttributionTests` fails under the forced suites. The suite must be green, with
     no "known red".
   - Track flaky tests rather than retrying them. Record each flake as an issue.
+
+    **Done (2026-12-07).** [ci.md](ci.md) is the reference. Nothing retries a test: the workflows,
+    the test project and the nightly scripts were audited, and three setup loops in tests are
+    justified there. On a push to main or a nightly, `record-flakes` files each failed test as a
+    `flaky-test` issue, keyed by test name, so a repeat failure adds a comment instead of a new
+    issue. It only reports, never runs on a PR, and leaves the run red. A PR's failed tests are
+    listed in its step summary; the Flaky test issue template covers PR and local flakes. A
+    quarantined test carries `[Trait("Flaky", "#NN")]`. It is filtered out of the gates, listed in
+    every gating job's log, and run alone nightly on both arches. It leaves quarantine on a fix
+    with a reproduction, or after 5 consecutive green nightlies. The known case, GcSurvival's
+    `Died2 = 0`, was fixed rather than quarantined. It was not a flake: debuggable codegen kept the
+    arrays alive, so it failed in every Debug run and passed in Release (ci.md has the diagnosis).
 - **Settings audit.** Sort every `DBSPNET_*`/`IVM_*` variable into one of three classes:
   - *supported*: documented, and part of the contract;
   - *experimental*: off by default; it may change or vanish;

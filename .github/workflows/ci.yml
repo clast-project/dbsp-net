@@ -1,5 +1,7 @@
 # Per-push gate (docs/design-robustness.md, Phase 0): Release build with analyzers as errors,
 # then the full default test suite and the Nexmark B/ev gate, on Linux x64 and Linux arm64.
+# Nothing here retries a test. A failed test on a push to main is recorded as a flaky-test issue
+# (record-flakes); quarantined tests ([Trait("Flaky", "#NN")]) are filtered out. See docs/ci.md.
 name: CI
 
 on:
@@ -56,11 +58,27 @@ jobs:
         id: build
         run: dotnet build dbspnet.slnx -c Release --no-restore
 
+      # Fails on a Flaky trait that doesn't name its issue (#NN).
+      - name: Quarantined tests
+        run: |
+          set -o pipefail
+          python3 scripts/ci/quarantine.py | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The exit code is kept for record-flakes: a failed step with no failed test is an aborted run.
       - name: Test
-        run: >
-          dotnet test tests/DbspNet.Tests -c Release --no-build
-          --logger "trx;LogFileName=results.trx"
-          --results-directory TestResults
+        id: test
+        run: |
+          mkdir -p TestResults
+          status=0
+          dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Flaky!~#" \
+            --logger "trx;LogFileName=results.trx" \
+            --results-directory TestResults || status=$?
+          echo "$status" > TestResults/test-exit-code.txt
+          exit $status
+
+      - name: List failed tests
+        if: ${{ failure() && steps.test.outcome == 'failure' }}
+        run: python3 scripts/ci/report_test_failures.py "${{ matrix.arch }}=TestResults"
 
       - name: Upload test results
         if: always()
@@ -86,3 +104,48 @@ jobs:
           name: nexmark-bev-${{ matrix.arch }}
           path: nexmark-bev-measured.json
           if-no-files-found: warn
+
+  # The flake reporter and quarantine list (scripts/ci), with gh stubbed out: they only act when
+  # main goes red, so a PR checks them here.
+  ci-scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Test the CI scripts
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 -m unittest discover -s scripts/ci -v
+          python3 scripts/ci/quarantine.py
+
+  # Records each failed test of a push to main as a flaky-test issue, or a comment on its open one
+  # (docs/ci.md, "Flaky tests"). Main only: a PR's failures are usually its own change, and a PR's
+  # token (a fork's especially) must never write issues, so this job never runs on pull_request.
+  # It only reports: build-test stays red, so the run stays red.
+  record-flakes:
+    needs: build-test
+    if: ${{ failure() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: test-results-*
+          path: results
+
+      - name: Open or update flaky-test issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPORT_JOB: build-test
+        run: >
+          python3 scripts/ci/report_test_failures.py --file-issues
+          x64=results/test-results-x64
+          arm64=results/test-results-arm64
