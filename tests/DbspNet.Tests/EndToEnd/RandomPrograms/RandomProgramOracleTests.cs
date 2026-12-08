@@ -343,6 +343,31 @@ public sealed class RandomProgramOracleTests
     }
 
     [Fact]
+    public async Task RunnerChaos_FailureMessagePlan_IsThePlanTheRunUsed()
+    {
+        // A runner-chaos failure prints RunnerOracle.PlanFor; the run must have used exactly that plan
+        // (the same batch partition, seed and worker count). PR #27 review round 2.
+        var family = TypeFamily.ByName("varchar");
+        var compared = 0;
+        for (var seed = 1L; seed <= 40; seed++)
+        {
+            var program = RandomProgram.Generate(family, seed, signed: false);
+            var workers = RandomProgramTests.Workers(seed);
+            var o = await RunnerOracle.RunAsync(program, workers, chaos: true);
+            Assert.Null(o.Divergence);
+            if (o.Plan is null)
+            {
+                continue; // refused before a plan was drawn (no parallel compile, INTERVAL view)
+            }
+
+            Assert.Equal(RunnerOracle.PlanFor(program, workers).ToString(), o.Plan.ToString());
+            compared++;
+        }
+
+        Assert.True(compared >= 30, $"{compared} plans compared");
+    }
+
+    [Fact]
     public void ChaosReshard_MovesTheEngineToTheEventsWorkerCount()
     {
         var program = StatefulProgram();

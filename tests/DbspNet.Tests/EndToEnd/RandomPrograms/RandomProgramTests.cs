@@ -202,6 +202,7 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
             + $"{failures.Count} of {count} programs failed (seeds {string.Join(", ", failures.Select(x => x.Seed).Order().Take(10))}).\n"
             + $"Replay: DBSPNET_RANDOM_SEED={firstSeed} DBSPNET_RANDOM_PROGRAMS={replayCount} dotnet test tests/DbspNet.Tests "
             + $"--filter \"FullyQualifiedName~{nameof(RandomProgramTests)}.{testName}\"\n"
+            + (chaos ? $"Chaos plan: {RunnerOracle.PlanFor(RandomProgram.Generate(f, firstSeed, signed: false), Workers(firstSeed))}\n" : "")
             + firstMessage + "\n"
             + "Program:\n" + RandomProgram.Generate(f, firstSeed, signed: false).Describe());
     }

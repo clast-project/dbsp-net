@@ -288,10 +288,11 @@ about finding those failures before users do.
     both commit points and the three policies. A checkpoint must be written in its event's
     layout, re-shard rewrite included, and a re-shard must leave the engine at the event's W. A
     runner behind by an uncommitted batch must redo it alone, so batch 0's a+, a- and batch 1's b+
-    never run as a+, b+, a-. Each rule was also mutated in the oracle code (10 mutants, among them
-    dropping either comparison pair, ignoring the layout or the target W, re-sharding outside the
-    event's layout, skipping the catch-up, and not skipping a runner that is a batch behind), and
-    every mutant failed a test.
+    never run as a+, b+, a-. A runner-chaos failure prints the plan the run used. Each rule was
+    also mutated in the oracle code (11 mutants, among them dropping either comparison pair,
+    ignoring the layout or the target W, re-sharding outside the event's layout, skipping the
+    catch-up, not skipping a runner that is a batch behind, and running a plan other than the one
+    printed), and every mutant failed a test.
   - *What it found.* Four local sweeps at nightly size, from fresh seeds, ran 48,000 engine and
     12,000 runner chaos programs (M4, Release) with no divergence. One refusal is counted, not
     failed: a program whose operator state holds an INTERVAL (a view or a group key computed as

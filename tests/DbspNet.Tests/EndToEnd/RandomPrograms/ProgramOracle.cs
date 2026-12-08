@@ -16,6 +16,9 @@ internal sealed record Outcome(string? Divergence, string? AgreedError, IReadOnl
     /// <summary>Checkpoint-chaos events carried out (checkpoint, then restore or re-shard).</summary>
     public int ChaosEvents { get; init; }
 
+    /// <summary>The chaos plan the run used (runner oracle), or null.</summary>
+    public ChaosPlan? Plan { get; init; }
+
     public bool Diverged => Divergence is not null;
 }
 

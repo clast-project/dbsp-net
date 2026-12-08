@@ -69,22 +69,15 @@ internal static class RunnerOracle
         var serialRunner = await ProgramRunner.CreateAsync(serial, Inputs(), [.. serialSinks]);
         var parallelRunner = await ProgramRunner.CreateAsync(parallel, Inputs(), [.. parallelSinks]);
 
-        // Ticks grouped into batches by the program's own randomness, so the grouping replays too.
-        var r = new Random(unchecked((int)program.Seed) ^ 0x5bd1e995);
-        var ends = new List<int>();
-        for (var e = 0; e < program.Ticks.Count;)
-        {
-            e = Math.Min(program.Ticks.Count, e + r.Next(1, 4));
-            ends.Add(e);
-        }
-
+        var ends = BatchEnds(program);
         var refused = new List<string>();
+        ChaosPlan? plan = null;
         var checkpointed = new List<CheckpointedRunner>();
         try
         {
             if (chaos)
             {
-                var plan = planForTest?.Invoke(ends.Count) ?? ChaosPlan.ForRunners(program, ends.Count, workers);
+                plan = planForTest?.Invoke(ends.Count) ?? PlanFor(program, workers);
                 try
                 {
                     checkpointed.Add(await CheckpointedRunner.CreateAsync(statements, viewSet, program.Views, 1, plan.Serial, plan.Policies[0], Inputs, plan.Sabotage)
@@ -233,7 +226,7 @@ internal static class RunnerOracle
                         && chaosErrors.Count == checkpointed.Count
                         && ProgramOracle.AgreedError([batchError, serialError, parallelError, .. chaosErrors.Select(c => c.Error)]) is { } agreed)
                     {
-                        return new Outcome(null, agreed, refused, 0);
+                        return new Outcome(null, agreed, refused, 0) { Plan = plan };
                     }
 
                     return Diverge(
@@ -314,6 +307,7 @@ internal static class RunnerOracle
 
             return new Outcome(null, null, refused, 0)
             {
+                Plan = plan,
                 NonEmptyViews = program.Views.Count(v => serial.Outputs[v.Name].CurrentView.Count > 0),
                 ChaosEvents = checkpointed.Sum(c => c.Executed),
             };
@@ -328,8 +322,28 @@ internal static class RunnerOracle
 
         static string Describe(Exception? e) => e is null ? "ok" : ProgramOracle.Root(e).GetType().Name + ": " + ProgramOracle.Root(e).Message;
 
-        Outcome Diverge(string message) => new(message, null, refused, 0);
+        Outcome Diverge(string message) => new(message, null, refused, 0) { Plan = plan };
     }
+
+    /// <summary>The ticks that end each runner batch: grouped by the program's own randomness, so the
+    /// grouping replays too.</summary>
+    internal static List<int> BatchEnds(RandomProgram program)
+    {
+        var r = new Random(unchecked((int)program.Seed) ^ 0x5bd1e995);
+        var ends = new List<int>();
+        for (var e = 0; e < program.Ticks.Count;)
+        {
+            e = Math.Min(program.Ticks.Count, e + r.Next(1, 4));
+            ends.Add(e);
+        }
+
+        return ends;
+    }
+
+    /// <summary>The runner chaos plan of <paramref name="program"/>: the one <see cref="RunAsync"/> runs
+    /// and a failure message prints.</summary>
+    internal static ChaosPlan PlanFor(RandomProgram program, int workers) =>
+        ChaosPlan.ForRunners(program, BatchEnds(program).Count, workers);
 
     /// <summary>
     /// A <see cref="ProgramRunner"/> with a checkpoint store that crashes after the batches its
