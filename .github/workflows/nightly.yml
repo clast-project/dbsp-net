@@ -1,4 +1,7 @@
 # Nightly gates (docs/design-robustness.md, Phase 0): the slower suites that don't run per push.
+# Nothing here retries a test. A failed test is recorded as a flaky-test issue (record-flakes);
+# quarantined tests ([Trait("Flaky", "#NN")]) are left out of the gates and run alone in the
+# quarantined job. See docs/ci.md.
 name: Nightly
 
 on:
@@ -81,16 +84,32 @@ jobs:
       - name: Build (Release)
         run: dotnet build dbspnet.slnx -c Release --no-restore
 
+      # Fails on a Flaky trait that doesn't name its issue (#NN).
+      - name: Quarantined tests
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/quarantine.py | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The test exit code is kept for record-flakes: a failed run with no failed test is an aborted
+      # one. The wall-time floor below fails the step on its own, and is not a test failure. The run's
+      # own limit (90 min; ~12-20 in practice) sits inside the job's 120, so a hang still leaves time
+      # to save the exit code (124) and upload the results.
       - name: Test (${{ matrix.suite }})
         run: |
           [ -n "$DBSPNET_PRESSURE" ] || unset DBSPNET_PRESSURE
           env | grep '^DBSPNET_' | sort
           rm -f "$DBSPNET_STEP_SPILL_STATS"
+          mkdir -p TestResults
           start=$(date +%s)
           status=0
-          dotnet test tests/DbspNet.Tests -c Release --no-build \
+          timeout --kill-after=1m 90m \
+            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Flaky!~#" \
             --logger "trx;LogFileName=results.trx" \
             --results-directory TestResults || status=$?
+          echo "$status" > TestResults/test-exit-code.txt
+          if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+            echo "::error::The test run hit its 90-minute limit (exit $status)."
+          fi
           elapsed=$(( $(date +%s) - start ))
           echo "suite wall time: ${elapsed}s"
           echo "### ${{ matrix.suite }}: ${elapsed}s" >> "$GITHUB_STEP_SUMMARY"
@@ -123,6 +142,71 @@ jobs:
           path: |
             TestResults
             spill-stats.txt
+          if-no-files-found: warn
+
+  # The quarantined tests ([Trait("Flaky", "#NN")], docs/ci.md), alone, in the default env on both
+  # architectures: the record a test needs to leave quarantine. A failure is red and is recorded on
+  # the test's issue by record-flakes. Skipped when nothing is quarantined.
+  quarantined:
+    name: quarantined (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Quarantined tests
+        id: list
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/quarantine.py | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "count=$(python3 scripts/ci/quarantine.py --count)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-dotnet@v6
+        if: steps.list.outputs.count != '0'
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/cache@v6
+        if: steps.list.outputs.count != '0'
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-${{ matrix.arch }}-
+
+      - name: Build (Release)
+        if: steps.list.outputs.count != '0'
+        run: dotnet build tests/DbspNet.Tests -c Release
+
+      # Its own limit (20 min) sits inside the job's 30, as in ci.yml.
+      - name: Test (quarantined only)
+        if: steps.list.outputs.count != '0'
+        run: |
+          mkdir -p TestResults
+          status=0
+          timeout --kill-after=1m 20m \
+            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Flaky~#" \
+            --logger "trx;LogFileName=results.trx" \
+            --results-directory TestResults || status=$?
+          echo "$status" > TestResults/test-exit-code.txt
+          if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+            echo "::error::The test run hit its 20-minute limit (exit $status)."
+          fi
+          exit $status
+
+      - name: Upload test results
+        if: ${{ always() && steps.list.outputs.count != '0' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: quarantined-${{ matrix.arch }}
+          path: TestResults
           if-no-files-found: warn
 
   # The Nexmark B/ev gate (docs/benchmarks-bev-gate.md): each w1profile query's managed
@@ -253,3 +337,37 @@ jobs:
             tpcdi-gold-measured.json
             time.txt
           if-no-files-found: warn
+
+  # Records each failed test of a nightly on main as a flaky-test issue, or a comment on its issue
+  # (docs/ci.md, "Flaky tests"). Never on pull_request: a PR's token (a fork's especially) must
+  # never write issues. It only reports: the failed jobs stay red, so the run stays red. The B/ev
+  # and TPC-DI gates are deterministic checks, not tests: their failures show as red jobs.
+  record-flakes:
+    needs: [bounded-memory, quarantined]
+    if: ${{ failure() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: results
+
+      - name: Open or update flaky-test issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPORT_JOB: nightly
+        run: |
+          dirs=()
+          for d in results/nightly-*/ results/quarantined-*/; do
+            [ -d "$d" ] || continue
+            d=${d%/}
+            label=${d#results/}
+            dirs+=("${label#nightly-}=$d")  # forced, forced-critical, quarantined-x64, quarantined-arm64
+          done
+          python3 scripts/ci/report_test_failures.py --file-issues "${dirs[@]}"

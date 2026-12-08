@@ -330,6 +330,7 @@ Start with:
 - [`ivm-bench-gap-analysis.md`](docs/ivm-bench-gap-analysis.md): TPC-DI coverage.
 - [`benchmarks-comparison.md`](docs/benchmarks-comparison.md): dated Nexmark head-to-heads with Feldera.
 - [`skipped.md`](docs/skipped.md): deferred features, with their Feldera counterparts.
+- [`ci.md`](docs/ci.md): the CI workflows, and how flaky tests are recorded and quarantined.
 
 ## License
 

@@ -1,0 +1,42 @@
+name: Flaky test
+description: A test that failed without a code cause, seen on a PR or locally (docs/ci.md, "Flaky tests"). Failures on main and in the nightlies are filed automatically.
+title: "Flaky test: Namespace.Class.Method"
+labels: [flaky-test]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Keep the title as `Flaky test: <Namespace.Class.Method>`, without a theory's arguments: the CI reporter finds this issue by its title and comments here when the test fails again on main or in a nightly. Search the `flaky-test` label first, and comment on the existing issue if there is one.
+  - type: input
+    id: run
+    attributes:
+      label: Run
+      description: The Actions run link, or "local" with the command you ran.
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+    validations:
+      required: true
+  - type: input
+    id: where
+    attributes:
+      label: Where
+      description: x64 or arm64, Release or Debug, the OS and the .NET runtime, and any DBSPNET_* env.
+    validations:
+      required: true
+  - type: textarea
+    id: failure
+    attributes:
+      label: Failure
+      description: The failure message and the top of the stack.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: How often it fails, whether it fails alone or only in the full suite, and anything ruled out.

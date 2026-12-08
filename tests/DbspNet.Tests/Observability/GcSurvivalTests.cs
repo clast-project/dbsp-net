@@ -25,12 +25,13 @@ public class GcSurvivalTests
 
         // A GC from a parallel test between an allocation and its Track would start that object in
         // gen1 (rightly not counted as promoted out of gen0): redo the phase until no GC ran in it.
+        // This redoes the setup, not the test: no assertion has run yet.
         var attempt = 0;
         do
         {
             GcSurvival.Reset();
             var gcs = GC.CollectionCount(0);
-            holder = new Holder { Arrays = TrackArrays(kept, 100) };
+            holder = NewHolder(kept, 100);
             TrackGarbage(dropped, 50);
             if (GC.CollectionCount(0) == gcs)
             {
@@ -117,6 +118,12 @@ public class GcSurvivalTests
 
         return false;
     }
+
+    // The list is built in its own frame, never this test's: in a Debug build the JIT keeps the
+    // returned reference in a frame temp it reports live until the method returns, so the arrays
+    // survived `holder.Arrays = null` and Died2 read 0 on every Debug run (Release passed).
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Holder NewHolder(int category, int n) => new() { Arrays = TrackArrays(category, n) };
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static List<byte[]> TrackArrays(int category, int n)
