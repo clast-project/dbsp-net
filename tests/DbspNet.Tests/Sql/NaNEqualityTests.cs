@@ -127,5 +127,10 @@ public class NaNEqualityTests
         Assert.Equal(StructuralRowHash.Cell(0.0), StructuralRowHash.Cell(-0.0));
         Assert.Equal(StablePartitionHash.Of(double.NaN), StablePartitionHash.Of(OtherNaN));
         Assert.Equal(StablePartitionHash.Of(0.0), StablePartitionHash.Of(-0.0));
+
+        // APPROX_COUNT_DISTINCT counts equal values once, so its sketch hash agrees too.
+        Assert.Equal(HllHashing.Hash(double.NaN), HllHashing.Hash(OtherNaN));
+        Assert.Equal(HllHashing.Hash(0.0), HllHashing.Hash(-0.0));
+        Assert.NotEqual(HllHashing.Hash(double.NaN), HllHashing.Hash(1.0));
     }
 }
