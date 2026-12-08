@@ -111,6 +111,8 @@ def scan():
             rel = os.path.relpath(path, os.path.join(ROOT, ".."))
             matched = set()
             for m in TRAIT.finditer(code):
+                if skel[m.start()] != "T":
+                    continue  # text inside a string literal, not an attribute
                 matched.add(code.index('"Flaky"', m.start()))
                 ns = ([n.group(1) for n in NAMESPACE.finditer(skel[:m.start()])] or [""])[-1]
                 # The declaration the attribute sits on: the first class or method after it, on the same
@@ -124,7 +126,9 @@ def scan():
                     owner, member = "+".join(outer), mm.group(1) if mm else None
                 yield rel, code.count("\n", 0, m.start()) + 1, ns, owner, member, m.group(1)
             for f in FLAKY.finditer(code):
-                if f.start() not in matched:
+                # A "Flaky" literal of its own (both quotes survive in the skeleton), not text in a string.
+                real = skel[f.start()] == '"' and skel[f.end() - 1] == '"'
+                if real and f.start() not in matched:
                     yield rel, code.count("\n", 0, f.start()) + 1, "", "", None, None
 
 

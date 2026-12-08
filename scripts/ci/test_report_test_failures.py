@@ -85,6 +85,18 @@ class ReportTests(unittest.TestCase):
         [cases] = by_key.values()
         self.assertIn("hit its time limit", cases[0][2])
 
+    def test_a_truncated_trx_is_skipped_and_the_exit_code_still_records_the_run(self):
+        d = write_run(self.tmp.name, "test-results-x64", TRX[:400], 124)
+        with open(os.path.join(d, "other.trx"), "w") as f:
+            f.write(TRX)  # a valid file beside it still counts
+        by_key, summary = r.collect([d])
+        self.assertIn("N.C.Flaky", by_key)
+        self.assertTrue(any("not valid XML" in s for s in summary), summary)
+        d2 = write_run(self.tmp.name, "test-results-arm64", TRX[:400], 124)
+        by_key, _ = r.collect([d2])
+        [cases] = by_key.values()
+        self.assertIn("hit its time limit", cases[0][2])
+
     def test_green_run_and_missing_results_record_nothing(self):
         passed = TRX.replace('outcome="Failed"', 'outcome="Passed"')
         d = write_run(self.tmp.name, "test-results-x64", passed, 0)

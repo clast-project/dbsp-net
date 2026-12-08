@@ -78,20 +78,29 @@ def run(source):
 
 
 def names(entries):
-    return {".".join(p for p in (e[2], e[3], e[4]) if p): e[5] for e in entries}
+    # A sorted list, not a dict: two entries for one test must both show.
+    return sorted((".".join(p for p in (e[2], e[3], e[4]) if p), e[5]) for e in entries)
 
 
 class QuarantineTests(unittest.TestCase):
     def test_every_attribute_form_maps_to_its_own_test(self):
-        self.assertEqual(names(run(SOURCE)), {
-            "N.Tests.Plain.Stacked": "#1",
-            "N.Tests.Plain.Grouped": "#2",
-            "N.Tests.Plain.Multiline": "#3",
-            "N.Tests.Plain.SameLine": "#4",
-            "N.Tests.Plain.AfterStrings": "#7",
-            "N.Tests.Plain+Inner.Nested": "#8",
-            "N.Tests.WholeClass": "#9",
-        })
+        self.assertEqual(names(run(SOURCE)), sorted([
+            ("N.Tests.Plain.Stacked", "#1"),
+            ("N.Tests.Plain.Grouped", "#2"),
+            ("N.Tests.Plain.Multiline", "#3"),
+            ("N.Tests.Plain.SameLine", "#4"),
+            ("N.Tests.Plain.AfterStrings", "#7"),
+            ("N.Tests.Plain+Inner.Nested", "#8"),
+            ("N.Tests.WholeClass", "#9"),
+        ]))
+
+    def test_trait_text_inside_string_literals_is_not_a_trait(self):
+        src = ('public class C\n{\n'
+               '    const string A = "[Trait(\\"Flaky\\", \\"#6\\")]";\n'
+               '    const string B = @"Trait(""Flaky"", ""#7"")";\n'
+               '    const string R = """\n        Trait("Flaky", "#8")\n        """;\n'
+               '    [Fact] public void T() { }\n}\n')
+        self.assertEqual(run(src), [])
 
     def test_line_numbers_point_at_the_trait(self):
         lines = {e[4] or e[3]: e[1] for e in run(SOURCE)}

@@ -41,20 +41,27 @@ def test_key(test_name):
 
 
 def read_failures(results_dir):
-    """[(test name, message, stack)] for every failed result in the TRX files under results_dir."""
-    failures = []
+    """([(test name, message, stack)] for every failed result in the TRX files under results_dir,
+    [paths of TRX files that don't parse]). A crash or a timeout can leave a TRX half written: it is
+    skipped, and the step's nonzero exit code still records the run as aborted."""
+    failures, unreadable = [], []
     for dirpath, _, filenames in os.walk(results_dir):
         for name in sorted(filenames):
             if not name.endswith(".trx"):
                 continue
-            root = ET.parse(os.path.join(dirpath, name)).getroot()
+            path = os.path.join(dirpath, name)
+            try:
+                root = ET.parse(path).getroot()
+            except ET.ParseError:
+                unreadable.append(path)
+                continue
             for r in root.iter(NS + "UnitTestResult"):
                 if r.get("outcome") != "Failed":
                     continue
                 msg = r.findtext(f"{NS}Output/{NS}ErrorInfo/{NS}Message") or ""
                 stack = r.findtext(f"{NS}Output/{NS}ErrorInfo/{NS}StackTrace") or ""
                 failures.append((r.get("testName", "?"), msg.strip(), stack.rstrip()))
-    return failures
+    return failures, unreadable
 
 
 def read_exit_code(results_dir):
@@ -101,7 +108,9 @@ def collect(dirs):
         if not os.path.isdir(path):
             summary.append(f"- **{label}**: no results directory (`{path}`): the test step did not run or upload.")
             continue
-        failures = read_failures(path)
+        failures, unreadable = read_failures(path)
+        for bad in unreadable:
+            summary.append(f"- **{label}**: `{os.path.relpath(bad, path)}` is not valid XML (cut short?); skipped")
         code = read_exit_code(path)
         for name, msg, stack in failures:
             by_key.setdefault(test_key(name), []).append((label, name, msg, stack))

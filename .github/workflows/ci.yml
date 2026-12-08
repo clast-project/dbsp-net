@@ -61,7 +61,7 @@ jobs:
       # Fails on a Flaky trait that doesn't name its issue (#NN).
       - name: Quarantined tests
         run: |
-          set -o pipefail
+          set -euo pipefail
           python3 scripts/ci/quarantine.py | tee -a "$GITHUB_STEP_SUMMARY"
 
       # The exit code is kept for record-flakes: a failed step with no failed test is an aborted run.

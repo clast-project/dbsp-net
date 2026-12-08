@@ -111,8 +111,8 @@ public void SomethingTimingDependent() { ... }
   can't be quarantined without one. So does a `"Flaky"` literal that isn't part of a
   `Trait("Flaky", "#NN")`, such as a trait built from a constant, which the list couldn't read.
 - **The trait can be written in any form:** stacked, grouped with other attributes
-  (`[Fact, Trait("Flaky", "#42")]`), split across lines, or on the same line as the method. A
-  commented-out trait doesn't count.
+  (`[Fact, Trait("Flaky", "#42")]`), split across lines, or on the same line as the method.
+  Neither a commented-out trait nor trait text inside a string literal counts.
 - **The trait can go on a class**, which quarantines every test in it.
 - **The nightly `quarantined` job runs only the quarantined tests** (`--filter "Flaky~#"`), in the
   default env, on x64 and arm64. Its failures go red and are commented on the test's issue. That

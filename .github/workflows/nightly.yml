@@ -87,7 +87,7 @@ jobs:
       # Fails on a Flaky trait that doesn't name its issue (#NN).
       - name: Quarantined tests
         run: |
-          set -o pipefail
+          set -euo pipefail
           python3 scripts/ci/quarantine.py | tee -a "$GITHUB_STEP_SUMMARY"
 
       # The test exit code is kept for record-flakes: a failed run with no failed test is an aborted
@@ -165,7 +165,7 @@ jobs:
       - name: Quarantined tests
         id: list
         run: |
-          set -o pipefail
+          set -euo pipefail
           python3 scripts/ci/quarantine.py | tee -a "$GITHUB_STEP_SUMMARY"
           echo "count=$(python3 scripts/ci/quarantine.py --count)" >> "$GITHUB_OUTPUT"
 
@@ -367,6 +367,7 @@ jobs:
           for d in results/nightly-*/ results/quarantined-*/; do
             [ -d "$d" ] || continue
             d=${d%/}
-            dirs+=("${d#results/nightly-}=$d")
+            label=${d#results/}
+            dirs+=("${label#nightly-}=$d")  # forced, forced-critical, quarantined-x64, quarantined-arm64
           done
           python3 scripts/ci/report_test_failures.py --file-issues "${dirs[@]}"
