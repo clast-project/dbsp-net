@@ -29,6 +29,10 @@ internal abstract class SqlAggregator
 {
     public abstract object? Compute(IMultiset<StructuralRow, Z64> rows);
 
+    /// <summary>The aggregate of an empty multiset: NULL, except for the counts (0), which are
+    /// never NULL. A window aggregate takes it when its frame's weights sum to zero.</summary>
+    public virtual object? EmptyValue => null;
+
     /// <summary>
     /// Produce the new aggregate given the prior value, per-group delta, and
     /// post-delta multiset. The default implementation falls back to
@@ -95,6 +99,8 @@ internal sealed class PartialSlot
 
 internal sealed class SqlCountStarAggregator : SqlAggregator
 {
+    public override object? EmptyValue => 0L;
+
     private sealed class CountState
     {
         public long Count;
@@ -140,6 +146,8 @@ internal sealed class SqlCountStarAggregator : SqlAggregator
 
 internal sealed class SqlCountAggregator : SqlAggregator
 {
+    public override object? EmptyValue => 0L;
+
     private readonly Func<StructuralRow, object?> _argExtract;
 
     public SqlCountAggregator(Func<StructuralRow, object?> argExtract)
@@ -883,6 +891,8 @@ internal sealed class SqlStddevAggregator : SqlAggregator
 /// </remarks>
 internal sealed class SqlApproxCountDistinctAggregator : SqlAggregator
 {
+    public override object? EmptyValue => 0L;
+
     private readonly Func<StructuralRow, object?> _argExtract;
 
     public SqlApproxCountDistinctAggregator(Func<StructuralRow, object?> argExtract)
@@ -954,6 +964,8 @@ internal sealed class SqlApproxCountDistinctAggregator : SqlAggregator
 /// </remarks>
 internal sealed class SqlCountDistinctAggregator : SqlAggregator
 {
+    public override object? EmptyValue => 0L;
+
     private readonly Func<StructuralRow, object?> _argExtract;
 
     public SqlCountDistinctAggregator(Func<StructuralRow, object?> argExtract)
@@ -1238,7 +1250,7 @@ internal sealed class CompositeAggregator : IAggregator<StructuralRow, Structura
         var p = (Partial)accumulator;
         if (p.Total == 0)
         {
-            return Optional<StructuralRow>.None;
+            return Empty();
         }
 
         var results = new object?[_aggs.Count];
@@ -1254,14 +1266,38 @@ internal sealed class CompositeAggregator : IAggregator<StructuralRow, Structura
     private readonly IRowCodec<StructuralRow> _codec;
     private readonly Schema _outputSchema;
 
+    // A window's composite: the row is emitted whatever its frame holds, so a frame whose weights
+    // sum to zero gives each aggregate its empty value (a count 0, the rest NULL) rather than None,
+    // which would widen the row with NULL in every column, a NOT NULL count included.
+    private readonly bool _windowed;
+
     public CompositeAggregator(
         IReadOnlyList<SqlAggregator> aggs,
         IRowCodec<StructuralRow> codec,
-        Schema outputSchema)
+        Schema outputSchema,
+        bool windowed = false)
     {
         _aggs = aggs;
         _codec = codec;
         _outputSchema = outputSchema;
+        _windowed = windowed;
+    }
+
+    /// <summary>The gated result for a multiset whose weights sum to zero.</summary>
+    private Optional<StructuralRow> Empty()
+    {
+        if (!_windowed)
+        {
+            return Optional<StructuralRow>.None;
+        }
+
+        var results = new object?[_aggs.Count];
+        for (var i = 0; i < results.Length; i++)
+        {
+            results[i] = _aggs[i].EmptyValue;
+        }
+
+        return Optional<StructuralRow>.Some(_codec.AdoptRow(_outputSchema, results));
     }
 
     public Optional<StructuralRow> Compute(IMultiset<StructuralRow, Z64> multiset)
@@ -1277,7 +1313,7 @@ internal sealed class CompositeAggregator : IAggregator<StructuralRow, Structura
         // diagnosis.
         if (Z64.IsZero(multiset.SumWeights()))
         {
-            return Optional<StructuralRow>.None;
+            return Empty();
         }
 
         var results = new object?[_aggs.Count];
@@ -1321,7 +1357,7 @@ internal sealed class CompositeAggregator : IAggregator<StructuralRow, Structura
         // Compute above.
         if (Z64.IsZero(afterMultiset.SumWeights()))
         {
-            return Optional<StructuralRow>.None;
+            return Empty();
         }
 
         return Optional<StructuralRow>.Some(_codec.AdoptRow(_outputSchema, results));

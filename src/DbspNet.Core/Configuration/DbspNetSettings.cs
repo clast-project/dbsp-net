@@ -187,6 +187,14 @@ public sealed record DbspNetSettings
     /// <summary><c>DBSPNET_STEP_SPILL_STATS</c> (test): file the test assembly writes step-spill counts to.</summary>
     public string? StepSpillStats { get; init; }
 
+    /// <summary><c>DBSPNET_RANDOM_PROGRAMS</c> (test): random programs per type family in the random-program
+    /// oracles; null runs the fixed-seed subset.</summary>
+    public int? RandomPrograms { get; init; }
+
+    /// <summary><c>DBSPNET_RANDOM_SEED</c> (test): seed of the first random program (program i has seed + i);
+    /// null is the fixed-seed subset's seed.</summary>
+    public long? RandomSeed { get; init; }
+
     // ---- Diagnostics ----------------------------------------------------------------------
 
     /// <summary><c>DBSPNET_PROFILE</c>: per-batch phase and operator profile on stderr.</summary>
@@ -539,6 +547,10 @@ public sealed record DbspNetSettings
             (s, v) => s with { RunSpanBlockEntries = Int(v, min: 1) }),
         T("STEP_SPILL_STATS", "unset", "File the test assembly writes step-spill counts to at exit (the nightly's proof that the forced suite spilled).",
             (s, v) => s with { StepSpillStats = v }),
+        T("RANDOM_PROGRAMS", "unset", "Random programs per type family in the random-program oracles (the nightly runs thousands); unset runs the fixed-seed PR subset.",
+            (s, v) => s with { RandomPrograms = Int(v, min: 1) }),
+        T("RANDOM_SEED", "unset", "Seed of the first random program (program i has seed + i); a failure prints its seed, and this with DBSPNET_RANDOM_PROGRAMS=1 replays it.",
+            (s, v) => s with { RandomSeed = Long(v, min: 0) }),
 
         // Diagnostics.
         D("PROFILE", "Per-batch phase and per-operator profile on stderr.", (s, v) => s with { Profile = Bool(v) }),

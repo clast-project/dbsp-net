@@ -1,0 +1,383 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Text;
+using DbspNet.Sql.Compiler;
+
+namespace DbspNet.Tests.EndToEnd.RandomPrograms;
+
+/// <summary>What running one program found.</summary>
+internal sealed record Outcome(string? Divergence, string? AgreedError, IReadOnlyList<string> Refused, int Rejections)
+{
+    /// <summary>Views with rows after the last tick (a check that the programs produce output at all).</summary>
+    public int NonEmptyViews { get; init; }
+
+    public bool Diverged => Divergence is not null;
+}
+
+/// <summary>
+/// Runs a generated program through every engine and compares them after every tick
+/// (docs/design-robustness.md, Phase 1, oracles 1 and 2):
+/// <list type="bullet">
+/// <item><b>incremental ≡ batch</b>: the serial program, the single-query compile and the typed compile,
+/// each against <see cref="BatchOracle"/> over the same inputs;</item>
+/// <item><b>W=1 ≡ W=N</b>: the parallel program at W=N against the serial program, and the parallel
+/// single-query compiles (structural and typed) against their serial compiles. A parallel engine is
+/// never compared only with another parallel one.</item>
+/// </list>
+/// Contract violations (<see cref="Push.Violates"/>) must be rejected by every engine, and a rejected
+/// push must leave every engine as it was. An error in a step (a division by zero, a scalar subquery
+/// of two rows) must be raised by every engine at the same tick; it ends the program. A compile that
+/// refuses (typed or parallel: production falls back) is recorded in <see cref="Outcome.Refused"/>.
+/// </summary>
+internal static class ProgramOracle
+{
+    public static Outcome Run(RandomProgram program, int workers)
+    {
+        var engines = new List<IProgramEngine>();
+        var refused = new List<string>();
+        SignedInputsMode.Enabled = program.Signed;
+        try
+        {
+            var statements = program.Statements.ToList();
+            var viewSet = new HashSet<string>(program.Views.Select(v => v.Name), StringComparer.Ordinal);
+            var oracle = new BatchOracle(program);
+
+            var serial = new SerialProgramEngine(SqlProgram.Compile(statements, viewSet));
+            engines.Add(serial);
+            IProgramEngine? single = SingleQueryEngine.TryCreate(program, SingleQueryEngine.Kind.Structural, 1);
+            engines.Add(single!);
+            var typed = SingleQueryEngine.TryCreate(program, SingleQueryEngine.Kind.Typed, 1);
+            if (typed is null)
+            {
+                refused.Add("typed");
+            }
+            else
+            {
+                engines.Add(typed);
+            }
+
+            // (engine, what it must equal: null = the batch oracle)
+            var pairs = new List<(IProgramEngine Engine, IProgramEngine? Reference)>
+            {
+                (serial, null), (single!, null),
+            };
+            if (typed is not null)
+            {
+                pairs.Add((typed, null));
+            }
+
+            if (SqlProgram.TryCompileParallel(statements, viewSet, workers, out var parallel))
+            {
+                var pe = new ParallelProgramEngine(parallel!);
+                engines.Add(pe);
+                pairs.Add((pe, serial));
+            }
+            else
+            {
+                refused.Add("parallel program");
+            }
+
+            var pq = SingleQueryEngine.TryCreate(program, SingleQueryEngine.Kind.ParallelStructural, workers);
+            if (pq is null)
+            {
+                refused.Add("parallel query");
+            }
+            else
+            {
+                engines.Add(pq);
+                pairs.Add((pq, single));
+            }
+
+            if (typed is not null)
+            {
+                var pt = SingleQueryEngine.TryCreate(program, SingleQueryEngine.Kind.ParallelTyped, workers);
+                if (pt is null)
+                {
+                    refused.Add("parallel typed");
+                }
+                else
+                {
+                    engines.Add(pt);
+                    pairs.Add((pt, typed));
+                }
+            }
+
+            var rejections = 0;
+            var nonEmpty = 0;
+            for (var t = 0; t < program.Ticks.Count; t++)
+            {
+                foreach (var push in program.Ticks[t])
+                {
+                    foreach (var e in engines.Where(e => e.HasTable(push.Table)))
+                    {
+                        string? rejected = null;
+                        try
+                        {
+                            e.Push(push.Table, push.Changes);
+                        }
+                        catch (InputContractException ex)
+                        {
+                            rejected = ex.Message;
+                        }
+
+                        if (push.Violates && rejected is null)
+                        {
+                            return Diverge($"tick {t}: {e.Label} accepted a push that breaks the input contract ({push.Table})");
+                        }
+
+                        if (!push.Violates && rejected is not null)
+                        {
+                            return Diverge($"tick {t}: {e.Label} rejected a well-formed push to {push.Table}: {rejected}");
+                        }
+
+                        if (push.Violates)
+                        {
+                            rejections++;
+                        }
+                    }
+
+                    if (!push.Violates)
+                    {
+                        oracle.Push(push.Table, push.Changes);
+                    }
+                }
+
+                var failed = new List<(string Label, Exception Error)>();
+                foreach (var e in engines)
+                {
+                    try
+                    {
+                        e.Step();
+                    }
+                    catch (Exception ex)
+                    {
+                        failed.Add((e.Label, ex));
+                    }
+                }
+
+                // The batch oracle has the step's error too when it raises it evaluating any view.
+                Exception? batchError = null;
+                var expected = new Dictionary<string, SortedDictionary<string, long>>(StringComparer.Ordinal);
+                try
+                {
+                    foreach (var v in oracle.Views)
+                    {
+                        expected[v] = oracle.View(v);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    batchError = ex;
+                }
+
+                if (failed.Count > 0 || batchError is not null)
+                {
+                    if (failed.Count == engines.Count && batchError is not null)
+                    {
+                        return new Outcome(null, Root(batchError).GetType().Name + ": " + Root(batchError).Message, refused, rejections);
+                    }
+
+                    var sb = new StringBuilder(FormattableString.Invariant($"tick {t}: the step failed in some engines only\n"));
+                    foreach (var (label, error) in failed)
+                    {
+                        sb.Append(CultureInfo.InvariantCulture, $"    {label}: {Root(error).GetType().Name}: {Root(error).Message}\n");
+                    }
+
+                    sb.Append(CultureInfo.InvariantCulture, $"    batch oracle: {(batchError is null ? "ok" : Root(batchError).GetType().Name + ": " + Root(batchError).Message)}\n");
+                    sb.Append(CultureInfo.InvariantCulture, $"    no error: {string.Join(", ", engines.Select(e => e.Label).Except(failed.Select(f => f.Label)))}\n");
+                    var first = failed.Count > 0 ? failed[0].Error : batchError!;
+                    sb.Append("    first error's stack:\n").Append(Root(first).StackTrace);
+                    return Diverge(sb.ToString());
+                }
+
+                nonEmpty = expected.Values.Count(x => x.Count > 0);
+                foreach (var v in oracle.Views)
+                {
+                    foreach (var (engine, reference) in pairs)
+                    {
+                        var want = reference is null ? expected[v] : reference.View(v);
+                        var got = engine.View(v);
+                        if (!Cells.Same(want, got))
+                        {
+                            return Diverge(
+                                $"tick {t}, view {v}: {engine.Label} ≠ {(reference is null ? "batch oracle" : reference.Label)}\n"
+                                + Cells.Diff(want, got));
+                        }
+                    }
+                }
+            }
+
+            return new Outcome(null, null, refused, rejections) { NonEmptyViews = nonEmpty };
+
+            Outcome Diverge(string message) => new(message, null, refused, rejections);
+        }
+        finally
+        {
+            foreach (var e in engines)
+            {
+                e?.Dispose();
+            }
+
+            SignedInputsMode.Reset();
+        }
+    }
+
+    private static Exception Root(Exception e)
+    {
+        while (e is AggregateException { InnerExceptions.Count: 1 } a)
+        {
+            e = a.InnerExceptions[0];
+        }
+
+        while (e is System.Reflection.TargetInvocationException { InnerException: { } inner })
+        {
+            e = inner;
+        }
+
+        return e;
+    }
+
+    /// <summary>
+    /// Shrink a diverging program: drop ticks, then pushes, then single changes, keeping each drop
+    /// that still diverges and keeps the stream inside the program's contract (a well-formed stream
+    /// stays well-formed). Deterministic, so the shrunk program is reproducible from the seed.
+    /// </summary>
+    public static RandomProgram Shrink(RandomProgram program, int workers, int budget = 300)
+    {
+        var current = program;
+        var progress = true;
+        while (progress && budget > 0)
+        {
+            progress = false;
+            foreach (var candidate in Candidates(current))
+            {
+                if (--budget < 0)
+                {
+                    break;
+                }
+
+                if (!WellFormed(candidate))
+                {
+                    continue;
+                }
+
+                Outcome o;
+                try
+                {
+                    o = Run(candidate, workers);
+                }
+                catch (Exception ex)
+                {
+                    o = new Outcome(ex.GetType().Name, null, [], 0);
+                }
+
+                if (o.Diverged)
+                {
+                    current = candidate;
+                    progress = true;
+                    break;
+                }
+            }
+        }
+
+        return current;
+    }
+
+    private static IEnumerable<RandomProgram> Candidates(RandomProgram p)
+    {
+        var ticks = p.Ticks;
+        for (var t = ticks.Count - 1; t >= 0; t--)
+        {
+            yield return p.WithTicks([.. ticks.Where((_, i) => i != t)]);
+        }
+
+        for (var t = 0; t < ticks.Count; t++)
+        {
+            for (var i = ticks[t].Count - 1; i >= 0; i--)
+            {
+                var copy = ticks.ToList();
+                copy[t] = [.. ticks[t].Where((_, j) => j != i)];
+                yield return p.WithTicks(copy);
+            }
+        }
+
+        for (var t = 0; t < ticks.Count; t++)
+        {
+            for (var i = 0; i < ticks[t].Count; i++)
+            {
+                var push = ticks[t][i];
+                if (push.Changes.Count < 2)
+                {
+                    continue;
+                }
+
+                for (var c = push.Changes.Count - 1; c >= 0; c--)
+                {
+                    var copy = ticks.ToList();
+                    var pushes = ticks[t].ToList();
+                    pushes[i] = push with { Changes = [.. push.Changes.Where((_, j) => j != c)] };
+                    copy[t] = pushes;
+                    yield return p.WithTicks(copy);
+                }
+            }
+        }
+    }
+
+    /// <summary>Whether a (shrunk) stream still honours the program's contract: in a well-formed
+    /// stream no row's integrated weight goes negative.</summary>
+    private static bool WellFormed(RandomProgram p)
+    {
+        if (p.Signed)
+        {
+            return true;
+        }
+
+        var counts = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (var push in p.Ticks.SelectMany(t => t).Where(x => !x.Violates))
+        {
+            foreach (var (row, w) in push.Changes)
+            {
+                var key = push.Table + Cells.RowKey(row);
+                var n = counts.GetValueOrDefault(key) + w;
+                if (n < 0)
+                {
+                    return false;
+                }
+
+                counts[key] = n;
+            }
+        }
+
+        return true;
+    }
+}
+
+/// <summary>Counts of what a batch of programs exercised, for the test log.</summary>
+internal sealed class Coverage
+{
+    private readonly ConcurrentDictionary<string, int> _counts = new(StringComparer.Ordinal);
+
+    public void Add(string what, int n = 1) => _counts.AddOrUpdate(what, n, (_, c) => c + n);
+
+    public void Record(Outcome o)
+    {
+        Add("programs");
+        foreach (var r in o.Refused)
+        {
+            Add("refused: " + r);
+        }
+
+        if (o.AgreedError is { } e)
+        {
+            Add("agreed error: " + e[..Math.Min(e.Length, 90)]);
+        }
+
+        Add("contract rejections checked", o.Rejections);
+        Add("views with rows at the end", o.NonEmptyViews);
+    }
+
+    public override string ToString() =>
+        string.Join("\n", _counts.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"  {kv.Key}: {kv.Value}"));
+}

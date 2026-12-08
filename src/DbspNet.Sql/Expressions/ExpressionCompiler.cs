@@ -180,7 +180,10 @@ public static class ExpressionCompiler
         var clr = ClrOf(un.Type);
         var isNull = Expression.Equal(operand, NullObject);
         var unboxed = Expression.Convert(operand, clr);
-        var neg = Expression.Negate(unboxed);
+        // Decimal128 has no unary minus operator: negate through the runtime helper.
+        var neg = clr == typeof(Clast.DatabaseDecimal.Values.Decimal128)
+            ? (Expression)Expression.Call(typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.Negate))!, unboxed)
+            : Expression.Negate(unboxed);
         return Expression.Condition(isNull, NullObject, Expression.Convert(neg, typeof(object)));
     }
 
@@ -455,9 +458,12 @@ public static class ExpressionCompiler
             var clr = ClrOf(leftType);
             var lv = Expression.Convert(l, clr);
             var rv = Expression.Convert(r, clr);
-            if (clr == typeof(string))
+            if (clr == typeof(string) || clr == typeof(bool))
             {
-                var cmp = Expression.Call(StringCompareOrdinalMethod, lv, rv);
+                // bool has no ordering operators; FALSE < TRUE, as bool.CompareTo orders them.
+                var cmp = clr == typeof(bool)
+                    ? Expression.Call(lv, typeof(bool).GetMethod(nameof(bool.CompareTo), [typeof(bool)])!, rv)
+                    : Expression.Call(StringCompareOrdinalMethod, lv, rv);
                 var zero = Expression.Constant(0);
                 compute = op switch
                 {

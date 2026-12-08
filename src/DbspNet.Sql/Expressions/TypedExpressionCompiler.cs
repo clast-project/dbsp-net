@@ -363,8 +363,9 @@ public static class TypedExpressionCompiler
             UnOp.Not when UnderlyingType(operand.Type) == typeof(bool) => BuildNot(operand),
             UnOp.Negate when IsNumericNonDecimal(UnderlyingType(operand.Type))
                 => PropagateUnary(operand, Expression.Negate),
+            // Decimal128 has no unary minus operator: negate through the runtime helper.
             UnOp.Negate when UnderlyingType(operand.Type) == typeof(Decimal128)
-                => PropagateUnary(operand, Expression.Negate),
+                => PropagateUnary(operand, v => Expression.Call(typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.Negate))!, v)),
             _ => throw Unsupported(),
         };
     }
@@ -476,6 +477,25 @@ public static class TypedExpressionCompiler
         var ru = UnderlyingType(r.Type);
         if (lu != ru) throw Unsupported();
         if (!IsComparable(lu)) throw Unsupported();
+
+        if (lu == typeof(bool) && op is not (BinOp.Equal or BinOp.NotEqual))
+        {
+            // bool has no ordering operators; FALSE < TRUE, as bool.CompareTo orders them.
+            var compareTo = typeof(bool).GetMethod(nameof(bool.CompareTo), [typeof(bool)])!;
+            var zero = Expression.Constant(0);
+            return PropagateBinary(l, r, (lv, rv) =>
+            {
+                var cmp = Expression.Call(lv, compareTo, rv);
+                return op switch
+                {
+                    BinOp.Less => Expression.LessThan(cmp, zero),
+                    BinOp.LessEqual => Expression.LessThanOrEqual(cmp, zero),
+                    BinOp.Greater => Expression.GreaterThan(cmp, zero),
+                    BinOp.GreaterEqual => Expression.GreaterThanOrEqual(cmp, zero),
+                    _ => throw Unsupported(),
+                };
+            });
+        }
 
         return PropagateBinary(l, r, (lv, rv) => op switch
         {

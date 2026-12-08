@@ -99,6 +99,12 @@ internal static class BatchPlanEvaluator
             case PartitionedRankPlan pr:
                 return BatchPartitionedRank(pr, ctx);
 
+            case PartitionedTopKPlan ptk:
+                return BatchPartitionedTopK(ptk, ctx);
+
+            case TopKPlan tk:
+                return BatchTopK(tk, ctx);
+
             case ScalarSubqueryJoinPlan s:
                 return BatchScalarSubqueryJoin(s, ctx);
 
@@ -657,7 +663,9 @@ internal static class BatchPlanEvaluator
 
                 for (var i = 0; i < aggCount; i++)
                 {
-                    vs[r.Row.Count + i] = nonEmpty ? sqlAggs[i].Compute(frame) : null;
+                    // A frame whose weights sum to zero takes the aggregate's empty value (a count
+                    // is 0, never NULL), as CompositeAggregator does for a window.
+                    vs[r.Row.Count + i] = nonEmpty ? sqlAggs[i].Compute(frame) : sqlAggs[i].EmptyValue;
                 }
 
                 result.Add(new StructuralRow(vs), new Z64(r.Weight));
@@ -762,6 +770,87 @@ internal static class BatchPlanEvaluator
                 }
 
                 result.Add(new StructuralRow(vs), Z64.One);
+            }
+        }
+
+        return result.Build();
+    }
+
+    // Batch partitioned TOP-K — the from-scratch oracle for PartitionedTopKOp: rank each
+    // partition as BatchPartitionedRank does and keep the rows ranked within the limit. A
+    // ROW_NUMBER cut can split a row's copies (copy i of a row at position p ranks p + i);
+    // a RANK / DENSE_RANK cut keeps or drops a whole tie group, copies included.
+    private static ZSet<StructuralRow, Z64> BatchPartitionedTopK(PartitionedTopKPlan plan, BatchEvalContext ctx)
+    {
+        var ranked = BatchPartitionedRank(
+            new PartitionedRankPlan(plan.Input, plan.PartitionKeys, plan.SortKeys, plan.Function, plan.Input.Schema),
+            ctx);
+        var result = new ZSetBuilder<StructuralRow, Z64>();
+        foreach (var (wide, w) in ranked)
+        {
+            if ((long)wide[wide.Count - 1]! > plan.Limit)
+            {
+                continue;
+            }
+
+            var vs = new object?[wide.Count - 1];
+            for (var i = 0; i < vs.Length; i++)
+            {
+                vs[i] = wide[i];
+            }
+
+            result.Add(new StructuralRow(vs), w);
+        }
+
+        return result.Build();
+    }
+
+    // Batch ORDER BY … LIMIT / OFFSET — the from-scratch oracle for TopKOp: the rows at sort
+    // positions [Offset, Offset + Limit) of the whole input under the sort keys, ties broken by
+    // the full row (a total order), each copy of a row taking its own position. Rows of
+    // non-positive weight take no position, as in BatchPartitionedRank.
+    private static ZSet<StructuralRow, Z64> BatchTopK(TopKPlan plan, BatchEvalContext ctx)
+    {
+        var input = Evaluate(plan.Input, ctx);
+        var sortKeys = new Func<StructuralRow, object?>[plan.SortKeys.Count];
+        var sortDescending = new bool[plan.SortKeys.Count];
+        var sortNullsFirst = new bool[plan.SortKeys.Count];
+        for (var i = 0; i < plan.SortKeys.Count; i++)
+        {
+            var sortScalar = ExpressionCompiler.CompileScalar(plan.SortKeys[i].Expression);
+            sortKeys[i] = row => sortScalar(row);
+            sortDescending[i] = plan.SortKeys[i].Descending;
+            sortNullsFirst[i] = plan.SortKeys[i].NullsFirst;
+        }
+
+        var order = new SortKeyComparer<StructuralRow>(
+            sortKeys, sortDescending, sortNullsFirst, StructuralRowComparer.Instance);
+        var rows = new List<(StructuralRow Row, long Weight)>();
+        foreach (var (row, w) in input)
+        {
+            if (w.Value > 0)
+            {
+                rows.Add((row, w.Value));
+            }
+        }
+
+        rows.Sort((a, b) => order.Compare(a.Row, b.Row));
+        var from = plan.Offset ?? 0;
+        var to = plan.Limit is { } limit ? from + limit : long.MaxValue;
+        var result = new ZSetBuilder<StructuralRow, Z64>();
+        long pos = 0;
+        foreach (var (row, weight) in rows)
+        {
+            var keep = Math.Min(pos + weight, to) - Math.Max(pos, from);
+            if (keep > 0)
+            {
+                result.Add(row, new Z64(keep));
+            }
+
+            pos += weight;
+            if (pos >= to)
+            {
+                break;
             }
         }
 

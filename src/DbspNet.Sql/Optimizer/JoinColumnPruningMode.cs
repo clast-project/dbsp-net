@@ -28,7 +28,12 @@ namespace DbspNet.Sql.Optimizer;
 /// is bilinear and no aggregator reads the dropped column <i>through</i> the join (the
 /// aggregate's argument columns are kept, being referenced above), so there is no
 /// value-presence hazard. Holds for arbitrary <i>signed</i> Z-sets — this is ordinary
-/// relational projection pushdown, valid by construction — for INNER joins.</para>
+/// relational projection pushdown, valid by construction — for INNER joins under a Project.
+/// <b>Not under an Aggregate, over signed inputs:</b> the exact MIN, MAX, COUNT(DISTINCT) and
+/// NULLable SUM test presence per <i>row</i>, and two join rows that differ only in a pruned
+/// column, at +1 and -1, cancel once narrowed. So under <c>DBSPNET_SIGNED_INPUTS</c> an
+/// Aggregate(Join) is pruned only by <c>NarrowAggregateInput</c>'s non-negativity rule (found by
+/// the random-program oracles, docs/design-robustness.md Phase 1).</para>
 /// <para><b>Outer joins (no residual) are pruned too, and that half is conditional.</b>
 /// Narrowing a NULL-padded side merges rows whose weights then sum, so a key whose
 /// integrated rows have cancelling signs looks unmatched and its preserved rows get padded.

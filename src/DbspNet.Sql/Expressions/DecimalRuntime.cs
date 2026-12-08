@@ -63,6 +63,10 @@ internal static class DecimalRuntime
         return new Decimal128(quotient);
     }
 
+    /// <summary>Unary minus. Exact at the operand's own precision and scale: the range of a
+    /// <c>DECIMAL(p,s)</c> is symmetric, so the result type is the operand type.</summary>
+    public static Decimal128 Negate(Decimal128 value) => new(-value.Mantissa);
+
     public static Decimal128 Modulus(Decimal128 left, DecimalType lt, Decimal128 right, DecimalType rt, DecimalType result) =>
         ModulusKernel.Modulus(left, lt, right, rt, result);
 

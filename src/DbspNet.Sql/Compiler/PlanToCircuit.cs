@@ -3274,7 +3274,7 @@ public static partial class PlanToCircuit
             aggColumns[i] = new SchemaColumn("$wagg" + i, plan.Aggregates[i].ResultType);
         }
 
-        var composite = new CompositeAggregator(aggs, ctx.Codec, new Schema(aggColumns));
+        var composite = new CompositeAggregator(aggs, ctx.Codec, new Schema(aggColumns), windowed: true);
 
         // Snapshot codec for the per-partition integrated input (base rows).
         var codec = ctx.SnapshotCodecs?.CreateZSetTraceCodec(plan.Input.Schema);
