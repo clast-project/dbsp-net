@@ -131,6 +131,18 @@ class ReportTests(unittest.TestCase):
         # Found by title alone: an issue triaged to `bug` (flaky-test removed) is still found.
         self.assertTrue(all("--label" not in a for a in gh.reads if a[:2] == ("issue", "list")))
 
+    def test_an_issue_search_cannot_see_yet_is_still_found(self):
+        class LaggingSearch(FakeGitHub):
+            def gh(self, *args, input_text=None, writes=False):
+                if "--search" in args:
+                    return "[]"  # the search index hasn't caught up
+                return super().gh(*args, input_text=input_text, writes=writes)
+
+        gh = LaggingSearch({21: ("Flaky test: N.C.Flaky", "OPEN")})
+        self.assertEqual(gh.find("Flaky test: N.C.Flaky")["number"], 21)
+        gh = LaggingSearch({})
+        self.assertIsNone(gh.find("Flaky test: N.C.Flaky"))
+
     def test_unknown_test_is_created_with_label_and_failure(self):
         d = write_run(self.tmp.name, "test-results-arm64", TRX, 1)
         by_key, _ = r.collect([d])

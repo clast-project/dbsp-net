@@ -182,13 +182,19 @@ class GitHub:
 
     def find(self, title):
         # By title alone, whatever the labels: triage relabels a real regression `bug`, and its next
-        # failure still belongs on that issue.
-        out = self.gh("issue", "list", "--state", "all", "--limit", "100",
-                      "--search", f'"{title}" in:title', "--json", "number,title,state")
-        matches = [i for i in json.loads(out or "[]") if i["title"] == title]
-        # Prefer an open issue; among several, the oldest.
-        matches.sort(key=lambda i: (i["state"] != "OPEN", i["number"]))
-        return matches[0] if matches else None
+        # failure still belongs on that issue. The plain listing comes first: it is current at once,
+        # where search lags by seconds (seen live: an issue just opened wasn't found), so two runs
+        # close together would open duplicates. Search covers issues past the listing's limit.
+        listing = ("issue", "list", "--state", "all", "--limit", "1000", "--json", "number,title,state")
+        searched = ("issue", "list", "--state", "all", "--limit", "100",
+                    "--search", f'"{title}" in:title', "--json", "number,title,state")
+        for args in (listing, searched):
+            matches = [i for i in json.loads(self.gh(*args) or "[]") if i["title"] == title]
+            if matches:
+                # Prefer an open issue; among several, the oldest.
+                matches.sort(key=lambda i: (i["state"] != "OPEN", i["number"]))
+                return matches[0]
+        return None
 
     def view(self, number):
         return json.loads(self.gh("issue", "view", str(number), "--json", "number,title,state"))
