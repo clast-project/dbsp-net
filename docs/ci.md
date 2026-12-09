@@ -23,12 +23,16 @@ configurations: see the GcSurvival case below.
 The random-program oracles (`tests/DbspNet.Tests/EndToEnd/RandomPrograms`, Phase 1 of
 [design-robustness.md](design-robustness.md)) generate programs over six column-type families and
 check each one after every tick, incremental ≡ batch and W=1 ≡ W=N. A second test checks serial
-runner ≡ parallel runner. The tests carry `[Trait("Category", "RandomPrograms")]`.
+runner ≡ parallel runner. Two checkpoint-chaos tests interrupt the same programs: they checkpoint at
+ticks (or runner batches) the seed picks, restore or re-shard, and must match the uninterrupted run.
+The tests carry `[Trait("Category", "RandomPrograms")]`.
 
 - **PR CI** runs a fixed-seed subset in `build-test`, as part of the full suite: 30 programs per
-  family and stream mode, and 30 runner programs per family. It takes a few seconds.
+  family and stream mode, and 30 runner programs per family; and for checkpoint chaos, 15 engine
+  programs per family and stream mode and 15 runner programs per family. It takes a few seconds.
 - **The nightly `random-programs` job** sets `DBSPNET_RANDOM_PROGRAMS=4000` (per family and stream
-  mode; the runner test takes a quarter of that) and `DBSPNET_RANDOM_SEED` to the run id. The seed
+  mode; the runner test takes a quarter of that, engine checkpoint chaos a quarter, runner
+  checkpoint chaos an eighth) and `DBSPNET_RANDOM_SEED` to the run id. The seed
   is the same on x64 and arm64, so a failure on one only is an architecture difference. The step
   summary records the seed. A failure is red, and `record-flakes` files it like any failed test.
   Triage relabels a real divergence `bug`.
@@ -41,6 +45,10 @@ runner ≡ parallel runner. The tests carry `[Trait("Category", "RandomPrograms"
   DBSPNET_RANDOM_SEED=<seed> DBSPNET_RANDOM_PROGRAMS=1 dotnet test tests/DbspNet.Tests \
     --filter "FullyQualifiedName~RandomProgramTests"
   ```
+
+  The message prints the exact command, filtered to the failing test, with the program count that
+  makes that test run the one program (the runner tests divide the count). A checkpoint-chaos
+  failure also prints its chaos plan, which the seed fixes too.
 
   A program is a pure function of (family, seed, stream mode), built with `System.Random`'s seeded
   algorithm, which gives the same sequence on every runtime and architecture.

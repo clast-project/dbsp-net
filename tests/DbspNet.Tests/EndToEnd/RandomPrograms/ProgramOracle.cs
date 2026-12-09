@@ -13,6 +13,12 @@ internal sealed record Outcome(string? Divergence, string? AgreedError, IReadOnl
     /// <summary>Views with rows after the last tick (a check that the programs produce output at all).</summary>
     public int NonEmptyViews { get; init; }
 
+    /// <summary>Checkpoint-chaos events carried out (checkpoint, then restore or re-shard).</summary>
+    public int ChaosEvents { get; init; }
+
+    /// <summary>The chaos plan the run used (runner oracle), or null.</summary>
+    public ChaosPlan? Plan { get; init; }
+
     public bool Diverged => Divergence is not null;
 }
 
@@ -33,7 +39,10 @@ internal sealed record Outcome(string? Divergence, string? AgreedError, IReadOnl
 /// </summary>
 internal static class ProgramOracle
 {
-    public static Outcome Run(RandomProgram program, int workers)
+    /// <param name="chaos">Checkpoint chaos (Phase 1): instead of the single-query and parallel engines,
+    /// run the two checkpointed engines of the plan, each compared with the uninterrupted serial program
+    /// after every tick. The plan is fixed by the caller, so a shrunk program keeps its interruptions.</param>
+    public static Outcome Run(RandomProgram program, int workers, ChaosPlan? chaos = null)
     {
         var engines = new List<IProgramEngine>();
         var refused = new List<string>();
@@ -46,61 +55,40 @@ internal static class ProgramOracle
 
             var serial = new SerialProgramEngine(SqlProgram.Compile(statements, viewSet));
             engines.Add(serial);
-            IProgramEngine? single = SingleQueryEngine.TryCreate(program, SingleQueryEngine.Kind.Structural, 1);
-            engines.Add(single!);
-            var typed = SingleQueryEngine.TryCreate(program, SingleQueryEngine.Kind.Typed, 1);
-            if (typed is null)
-            {
-                refused.Add("typed");
-            }
-            else
-            {
-                engines.Add(typed);
-            }
 
             // (engine, what it must equal: null = the batch oracle)
-            var pairs = new List<(IProgramEngine Engine, IProgramEngine? Reference)>
+            var pairs = new List<(IProgramEngine Engine, IProgramEngine? Reference)> { (serial, null) };
+            if (chaos is null)
             {
-                (serial, null), (single!, null),
-            };
-            if (typed is not null)
-            {
-                pairs.Add((typed, null));
-            }
-
-            if (SqlProgram.TryCompileParallel(statements, viewSet, workers, out var parallel))
-            {
-                var pe = new ParallelProgramEngine(parallel!);
-                engines.Add(pe);
-                pairs.Add((pe, serial));
+                AddOtherEngines(program, workers, statements, viewSet, serial, engines, pairs, refused);
             }
             else
             {
-                refused.Add("parallel program");
-            }
-
-            var pq = SingleQueryEngine.TryCreate(program, SingleQueryEngine.Kind.ParallelStructural, workers);
-            if (pq is null)
-            {
-                refused.Add("parallel query");
-            }
-            else
-            {
-                engines.Add(pq);
-                pairs.Add((pq, single));
-            }
-
-            if (typed is not null)
-            {
-                var pt = SingleQueryEngine.TryCreate(program, SingleQueryEngine.Kind.ParallelTyped, workers);
-                if (pt is null)
+                // Each checkpointed engine against the uninterrupted serial program, which is itself
+                // checked against the batch oracle: a parallel run is never compared only with another.
+                CheckpointedSerialEngine cs;
+                try
                 {
-                    refused.Add("parallel typed");
+                    cs = new CheckpointedSerialEngine(statements, viewSet, chaos.Serial, chaos.SkipRestoreForTest);
+                }
+                catch (Exception ex) when (CheckpointRefusal.IsIntervalState(ex))
+                {
+                    // The parallel compile with codecs builds the same operators, so it refuses too.
+                    refused.Add(CheckpointRefusal.IntervalState);
+                    return new Outcome(null, null, refused, 0);
+                }
+
+                engines.Add(cs);
+                pairs.Add((cs, serial));
+                var cp = CheckpointedParallelEngine.TryCreate(statements, viewSet, workers, chaos.Parallel, chaos.SkipRestoreForTest);
+                if (cp is null)
+                {
+                    refused.Add("checkpointed parallel program");
                 }
                 else
                 {
-                    engines.Add(pt);
-                    pairs.Add((pt, typed));
+                    engines.Add(cp);
+                    pairs.Add((cp, serial));
                 }
             }
 
@@ -210,7 +198,12 @@ internal static class ProgramOracle
                 }
             }
 
-            return new Outcome(null, null, refused, rejections) { NonEmptyViews = nonEmpty };
+            return new Outcome(null, null, refused, rejections)
+            {
+                NonEmptyViews = nonEmpty,
+                ChaosEvents = engines.OfType<CheckpointedSerialEngine>().Sum(e => e.Executed)
+                    + engines.OfType<CheckpointedParallelEngine>().Sum(e => e.Executed),
+            };
 
             Outcome Diverge(string message) => new(message, null, refused, rejections);
         }
@@ -222,6 +215,70 @@ internal static class ProgramOracle
             }
 
             SignedInputsMode.Reset();
+        }
+    }
+
+    /// <summary>The plain run's other engines: the single-query and typed compiles against the batch
+    /// oracle, and the parallel program and parallel single-query compiles against their serial
+    /// counterparts.</summary>
+    private static void AddOtherEngines(
+        RandomProgram program,
+        int workers,
+        List<string> statements,
+        HashSet<string> viewSet,
+        IProgramEngine serial,
+        List<IProgramEngine> engines,
+        List<(IProgramEngine Engine, IProgramEngine? Reference)> pairs,
+        List<string> refused)
+    {
+        IProgramEngine? single = SingleQueryEngine.TryCreate(program, SingleQueryEngine.Kind.Structural, 1);
+        engines.Add(single!);
+        pairs.Add((single!, null));
+        var typed = SingleQueryEngine.TryCreate(program, SingleQueryEngine.Kind.Typed, 1);
+        if (typed is null)
+        {
+            refused.Add("typed");
+        }
+        else
+        {
+            engines.Add(typed);
+            pairs.Add((typed, null));
+        }
+
+        if (SqlProgram.TryCompileParallel(statements, viewSet, workers, out var parallel))
+        {
+            var pe = new ParallelProgramEngine(parallel!);
+            engines.Add(pe);
+            pairs.Add((pe, serial));
+        }
+        else
+        {
+            refused.Add("parallel program");
+        }
+
+        var pq = SingleQueryEngine.TryCreate(program, SingleQueryEngine.Kind.ParallelStructural, workers);
+        if (pq is null)
+        {
+            refused.Add("parallel query");
+        }
+        else
+        {
+            engines.Add(pq);
+            pairs.Add((pq, single));
+        }
+
+        if (typed is not null)
+        {
+            var pt = SingleQueryEngine.TryCreate(program, SingleQueryEngine.Kind.ParallelTyped, workers);
+            if (pt is null)
+            {
+                refused.Add("parallel typed");
+            }
+            else
+            {
+                engines.Add(pt);
+                pairs.Add((pt, typed));
+            }
         }
     }
 
@@ -272,7 +329,7 @@ internal static class ProgramOracle
     /// that still diverges and keeps the stream inside the program's contract (a well-formed stream
     /// stays well-formed). Deterministic, so the shrunk program is reproducible from the seed.
     /// </summary>
-    public static RandomProgram Shrink(RandomProgram program, int workers, int budget = 300)
+    public static RandomProgram Shrink(RandomProgram program, int workers, ChaosPlan? chaos = null, int budget = 300)
     {
         var current = program;
         var progress = true;
@@ -294,7 +351,7 @@ internal static class ProgramOracle
                 Outcome o;
                 try
                 {
-                    o = Run(candidate, workers);
+                    o = Run(candidate, workers, chaos);
                 }
                 catch (Exception ex)
                 {
@@ -404,6 +461,28 @@ internal sealed class Coverage
 
         Add("contract rejections checked", o.Rejections);
         Add("views with rows at the end", o.NonEmptyViews);
+        if (o.ChaosEvents > 0)
+        {
+            Add("chaos events carried out", o.ChaosEvents);
+        }
+    }
+
+    /// <summary>What a chaos plan exercises (planned, not necessarily reached: a program that ends in an
+    /// agreed error stops before its later events).</summary>
+    public void Record(ChaosPlan plan)
+    {
+        foreach (var (engine, events) in new[] { ("serial", plan.Serial), ("parallel", plan.Parallel) })
+        {
+            foreach (var e in events)
+            {
+                Add($"chaos planned: {engine} {(e.Commit ? "" : "uncommitted ")}{(e.Action == ChaosAction.Reshard ? "reshard" : "restore")} ({(e.Runs ? "runs" : "stream")})");
+            }
+
+            if (events.Count > 1)
+            {
+                Add($"chaos planned: {engine} checkpoint after a restore");
+            }
+        }
     }
 
     public override string ToString() =>

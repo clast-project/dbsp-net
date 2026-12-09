@@ -94,4 +94,300 @@ public sealed class RandomProgramOracleTests
         await Assert.ThrowsAsync<InvalidOperationException>(async () =>
             await sink.ApplyChangesAsync(Batch(2), ["key"], [], 1, default));
     }
+
+    // ---- Checkpoint chaos (docs/design-robustness.md, Phase 1) ----
+
+    private static RandomProgram StatefulProgram(int ticks = 4)
+    {
+        var sql = "SELECT k, COUNT(*) AS n, SUM(x) AS s FROM a GROUP BY k";
+        var stream = Enumerable.Range(0, ticks)
+            .Select(t => (IReadOnlyList<Push>)[new Push("a", [(new object?[] { t % 2, t, t * 10L, 0 }, 1L), (new object?[] { 7, t, 1L, 1 }, 1L)])])
+            .ToList();
+        return new RandomProgram(TypeFamily.ByName("int"), 3, Signed: false, [new ProgramView("v1", sql, sql)], stream);
+    }
+
+    [Fact]
+    public void Chaos_ARestoreThatLosesTheState_IsADivergence()
+    {
+        var program = StatefulProgram();
+        var plan = new ChaosPlan(
+            [new ChaosEvent(0, Runs: true, ChaosAction.Restore, 1)],
+            [new ChaosEvent(1, Runs: false, ChaosAction.Reshard, 3)]);
+
+        var ok = ProgramOracle.Run(program, workers: 2, plan);
+        Assert.Null(ok.Divergence);
+        Assert.Equal(2, ok.ChaosEvents);
+
+        // The rule undone: a fresh engine that never restores. The comparison must notice, for the
+        // serial engine and, on its own, for the parallel one.
+        var lost = ProgramOracle.Run(program, workers: 2, plan with { Sabotage = ChaosSabotage.SkipRestore });
+        Assert.Contains("tick 0, view v1: checkpointed serial program", lost.Divergence, StringComparison.Ordinal);
+
+        var parallelOnly = new ChaosPlan([], plan.Parallel) { Sabotage = ChaosSabotage.SkipRestore };
+        var lostParallel = ProgramOracle.Run(program, workers: 2, parallelOnly);
+        Assert.Contains("tick 1, view v1: checkpointed parallel program W=2", lostParallel.Divergence, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true, "SkipRestore", "batch 0: an error in some runs only", "restarted at tick 0, the last commit was at tick")]
+    [InlineData(false, "SkipRestore", "batch 0: an error in some runs only", "restarted at tick 0, the last commit was at tick")]
+    [InlineData(true, "CorruptAfterRestart", "batch 1, view v1: checkpointed parallel runner W=2", "≠ serial runner")]
+    [InlineData(false, "CorruptAfterRestart", "batch 1, view v1: checkpointed serial runner", "≠ serial runner")]
+    public async Task Chaos_ABrokenRunnerRestart_IsADivergence(bool parallel, string sabotageName, string where, string what)
+    {
+        // Six ticks; the seed's batching gives at least two batches, so an event after batch 0 has a
+        // batch after it. Snapshot every batch, so the restart restores state rather than replaying.
+        var sabotage = Enum.Parse<ChaosSabotage>(sabotageName);
+        var program = StatefulProgram(ticks: 6);
+        ChaosPlan Plan(int batches, ChaosSabotage s)
+        {
+            Assert.True(batches >= 2, $"{batches} batches");
+            IReadOnlyList<ChaosEvent> events = [new ChaosEvent(0, Runs: true, parallel ? ChaosAction.Reshard : ChaosAction.Restore, parallel ? 3 : 1)];
+            return new ChaosPlan(parallel ? [] : events, parallel ? events : [])
+            {
+                Policies = [new RunnerPolicy(false, null), new RunnerPolicy(false, null)],
+                Sabotage = s,
+            };
+        }
+
+        var ok = await RunnerOracle.RunAsync(program, workers: 2, chaos: true, planForTest: b => Plan(b, ChaosSabotage.None));
+        Assert.Null(ok.Divergence);
+        Assert.Equal(1, ok.ChaosEvents);
+
+        var broken = await RunnerOracle.RunAsync(program, workers: 2, chaos: true, planForTest: b => Plan(b, sabotage));
+        Assert.True(
+            broken.Divergence?.Contains(where, StringComparison.Ordinal) == true && broken.Divergence.Contains(what, StringComparison.Ordinal),
+            broken.Divergence ?? "no divergence");
+    }
+
+    [Fact]
+    public void ChaosRefusal_IsOnlyTheIntervalStateCompile()
+    {
+        // The INTERVAL-in-state refusal is counted, not failed (found by seed 48200000214).
+        var sql = "SELECT k, y - CAST(x AS TIMESTAMP) AS g, COUNT(*) AS c FROM a GROUP BY k, y - CAST(x AS TIMESTAMP)";
+        var program = new RandomProgram(
+            TypeFamily.ByName("temporal"), 1, Signed: false, [new ProgramView("v1", sql, sql)],
+            [[new Push("a", [(new object?[] { 1, DbspNet.Sql.TypeSystem.Date32.Parse("2024-01-01"), DbspNet.Sql.TypeSystem.Timestamp.Parse("2024-01-02 03:00:00"), 0 }, 1L)])]]);
+        var o = ProgramOracle.Run(program, 2, ChaosPlan.ForEngines(program, 2));
+        Assert.Null(o.Divergence);
+        Assert.Contains(CheckpointRefusal.IntervalState, o.Refused);
+
+        Assert.True(CheckpointRefusal.IsIntervalState(new NotSupportedException("no Arrow mapping for SQL type INTERVAL DAY TO SECOND")));
+        Assert.False(CheckpointRefusal.IsIntervalState(new NotSupportedException("no Arrow mapping for SQL type DECIMAL(40,2)")));
+        Assert.False(CheckpointRefusal.IsIntervalState(new InvalidOperationException("no Arrow mapping for SQL type INTERVAL DAY TO SECOND")));
+    }
+
+    [Fact]
+    public void ChaosPlan_IsAFunctionOfTheSeed_AndCoversEveryKindOfEvent()
+    {
+        var family = TypeFamily.ByName("decimal");
+        var kinds = new HashSet<string>(StringComparer.Ordinal);
+        for (var seed = 0L; seed < 400; seed++)
+        {
+            var program = RandomProgram.Generate(family, seed, signed: false);
+            var workers = RandomProgramTests.Workers(seed);
+            var plan = ChaosPlan.ForEngines(program, workers);
+            Assert.Equal(plan.ToString(), ChaosPlan.ForEngines(RandomProgram.Generate(family, seed, signed: false), workers).ToString());
+            var runner = ChaosPlan.ForRunners(program, 6, workers);
+            Assert.Equal(runner.ToString(), ChaosPlan.ForRunners(program, 6, workers).ToString());
+
+            Check(plan.Serial, program.Ticks.Count, 1, runnerPlan: false);
+            Check(plan.Parallel, program.Ticks.Count, workers, runnerPlan: false);
+            Check(runner.Serial, 5, 1, runnerPlan: true);
+            Check(runner.Parallel, 5, workers, runnerPlan: true);
+            Assert.All(plan.Serial.Concat(plan.Parallel), e => Assert.True(e.Commit));
+            foreach (var p in runner.Policies)
+            {
+                kinds.Add("policy " + p);
+            }
+        }
+
+        // Both layouts, both actions, crashes before and after the commit, and the three policy shapes.
+        foreach (var expected in new[] { "runs", "stream", "Restore", "Reshard", "commit", "uncommitted", "serial", "parallel" })
+        {
+            Assert.Contains(expected, kinds);
+        }
+
+        Assert.Contains(kinds, k => k == "policy snapshot every batch");
+        Assert.Contains(kinds, k => k.StartsWith("policy journal, snapshot every", StringComparison.Ordinal));
+        Assert.Contains(kinds, k => k == "policy journal only");
+
+        void Check(IReadOnlyList<ChaosEvent> events, int points, int workers, bool runnerPlan)
+        {
+            Assert.InRange(events.Count, points == 0 ? 0 : 1, 2);
+            var w = workers;
+            for (var i = 0; i < events.Count; i++)
+            {
+                var e = events[i];
+                Assert.InRange(e.At, 0, points - 1);
+                Assert.True(i == 0 || e.At > events[i - 1].At);
+                if (e.Action == ChaosAction.Reshard)
+                {
+                    Assert.True(workers > 1, "a serial engine re-sharded");
+                    Assert.NotEqual(w, e.Workers);
+                    Assert.InRange(e.Workers, 2, 5);
+                }
+                else
+                {
+                    Assert.Equal(w, e.Workers);
+                }
+
+                w = e.Workers;
+                kinds.Add(e.Runs ? "runs" : "stream");
+                kinds.Add(e.Action.ToString());
+                kinds.Add(workers > 1 ? "parallel" : "serial");
+                if (runnerPlan)
+                {
+                    kinds.Add(e.Commit ? "commit" : "uncommitted");
+                }
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ChaosCheckpoint_IsWrittenInTheEventsLayout(bool runs)
+    {
+        var program = StatefulProgram();
+        var statements = program.Statements.ToList();
+        var views = new HashSet<string>(["v1"], StringComparer.Ordinal);
+        using var engine = new CheckpointedSerialEngine(statements, views, [new ChaosEvent(1, runs, ChaosAction.Restore, 1)]);
+        foreach (var tick in program.Ticks)
+        {
+            foreach (var push in tick)
+            {
+                engine.Push(push.Table, push.Changes);
+            }
+
+            engine.Step();
+        }
+
+        Assert.Equal(1, engine.Executed);
+        var runFiles = 0;
+        await foreach (var _ in engine.FileSystem.ListAsync(DbspNet.Persistence.Runs.RunSweep.RunsPrefix))
+        {
+            runFiles++;
+        }
+
+        Assert.True(runs ? runFiles > 0 : runFiles == 0, $"{runFiles} run files after a checkpoint in the {(runs ? "run" : "stream")} layout");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ChaosReshard_IsWrittenInTheEventsLayout(bool runs)
+    {
+        // The re-shard rewrites the checkpoint, and the rewrite takes its layout from StateLayout too,
+        // so a stream event must stay stream through the rewrite whatever the environment's default
+        // (PR #27 review: the rewrite ran outside the event's layout scope).
+        var program = StatefulProgram();
+        var views = new HashSet<string>(["v1"], StringComparer.Ordinal);
+        using var engine = CheckpointedParallelEngine.TryCreate(
+            program.Statements.ToList(), views, 2, [new ChaosEvent(0, runs, ChaosAction.Reshard, 3)])!;
+        using (DbspNet.Persistence.Runs.StateLayout.Use(!runs))
+        {
+            foreach (var tick in program.Ticks)
+            {
+                foreach (var push in tick)
+                {
+                    engine.Push(push.Table, push.Changes);
+                }
+
+                engine.Step();
+            }
+        }
+
+        Assert.Equal(1, engine.Executed);
+        Assert.Equal(3, engine.Workers);
+        var runFiles = 0;
+        await foreach (var _ in engine.FileSystem.ListAsync(DbspNet.Persistence.Runs.RunSweep.RunsPrefix))
+        {
+            runFiles++;
+        }
+
+        Assert.True(runs ? runFiles > 0 : runFiles == 0, $"{runFiles} run files after a re-shard in the {(runs ? "run" : "stream")} layout");
+    }
+
+    /// <summary>
+    /// A runner that crashed before committing batch 0 must redo batch 0 on its own, as the
+    /// uninterrupted runner drained it, before it sees batch 1's versions. Drained together, round
+    /// robin, the versions a+, a- (batch 0) and b+ (batch 1) run as a+, b+, a-: the join then meets a
+    /// row pair that never coexisted, and its division by zero fails that runner only (PR #27 review).
+    /// </summary>
+    [Fact]
+    public async Task Chaos_ARunnerBehindRedoesItsBatchAlone_BeforeTheNextBatchArrives()
+    {
+        var family = TypeFamily.ByName("int");
+        var sql = "SELECT a.k, a.y / (b.w - a.z) AS e FROM a JOIN b ON a.k = b.k";
+        object?[] row = [1, 1, 5L, 3];
+        var program = new RandomProgram(
+            family,
+            Enumerable.Range(0, 100).First(s => new Random(s ^ 0x5bd1e995).Next(1, 4) == 2),
+            Signed: false,
+            [new ProgramView("v1", sql, sql)],
+            [[new Push("a", [(row, 1L)])], [new Push("a", [(row, -1L)])], [new Push("b", [(new object?[] { 1, 1, 3 }, 1L)])]]);
+        var plan = new ChaosPlan([new ChaosEvent(0, Runs: true, ChaosAction.Restore, 1, Commit: false)], [])
+        {
+            Policies = [new RunnerPolicy(false, null), new RunnerPolicy(false, null)],
+        };
+
+        var o = await RunnerOracle.RunAsync(program, workers: 2, chaos: true, planForTest: batches =>
+        {
+            Assert.Equal(2, batches);
+            return plan;
+        });
+        Assert.Null(o.Divergence);
+        Assert.Null(o.AgreedError);
+        Assert.Equal(1, o.ChaosEvents);
+    }
+
+    [Fact]
+    public async Task RunnerChaos_FailureMessagePlan_IsThePlanTheRunUsed()
+    {
+        // A runner-chaos failure prints RunnerOracle.PlanFor; the run must have used exactly that plan
+        // (the same batch partition, seed and worker count). PR #27 review round 2.
+        var family = TypeFamily.ByName("varchar");
+        var compared = 0;
+        for (var seed = 1L; seed <= 40; seed++)
+        {
+            var program = RandomProgram.Generate(family, seed, signed: false);
+            var workers = RandomProgramTests.Workers(seed);
+            var o = await RunnerOracle.RunAsync(program, workers, chaos: true);
+            Assert.Null(o.Divergence);
+            if (o.Plan is null)
+            {
+                continue; // refused before a plan was drawn (no parallel compile, INTERVAL view)
+            }
+
+            Assert.Equal(RunnerOracle.PlanFor(program, workers).ToString(), o.Plan.ToString());
+            compared++;
+        }
+
+        Assert.True(compared >= 30, $"{compared} plans compared");
+    }
+
+    [Fact]
+    public void ChaosReshard_MovesTheEngineToTheEventsWorkerCount()
+    {
+        var program = StatefulProgram();
+        var statements = program.Statements.ToList();
+        var views = new HashSet<string>(["v1"], StringComparer.Ordinal);
+        using var engine = CheckpointedParallelEngine.TryCreate(
+            statements, views, 2, [new ChaosEvent(0, true, ChaosAction.Reshard, 5), new ChaosEvent(2, false, ChaosAction.Reshard, 3)])!;
+        var workers = new List<int>();
+        foreach (var tick in program.Ticks)
+        {
+            foreach (var push in tick)
+            {
+                engine.Push(push.Table, push.Changes);
+            }
+
+            engine.Step();
+            workers.Add(engine.Workers);
+        }
+
+        Assert.Equal([5, 5, 3, 3], workers);
+        Assert.Equal(2, engine.Executed);
+    }
 }
