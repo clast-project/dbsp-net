@@ -337,7 +337,15 @@ about finding those failures before users do.
     6. A RANGE window put a NULL order key at the low end of the value space, whatever the sort.
        Under the default ASC NULLS LAST a NULL row's frame held only its NULL peers' predecessors,
        and every other row's frame held the NULLs. A NULL now sits at the end it sorts to
-       (`PlanToCircuit.NullOrderValue`), and a bounded frame's bounds saturate there.
+       (`PlanToCircuit.NullOrderValue`). That end value is one a real BIGINT or TIMESTAMP can
+       hold, so (Copilot's review) the window operator is also told which keys are NULL: a NULL
+       is its own peer group just outside every value, the extremes included. A NULL row's
+       bounded frame is exactly its NULL peers, a value row's bounded frame never reaches a NULL,
+       and a running frame takes the NULLs only when they sort before the row. The operator,
+       its ordered chunk store (DESC needs the tie order), both compilers and the batch oracle
+       (explicit NULL rules, not the operator's encoding) carry it. Regression test:
+       `RangeWindow_NullKey_IsNotAPeerOfTheBigintEnds`, managed and chunked, values worked by
+       hand; 10 mutants were all killed.
     7. DOUBLE comparisons were IEEE's (NaN unequal to itself and unordered), and MIN / MAX, ORDER
        BY, TOP-K and GREATEST / LEAST used .NET's order (NaN below everything). Feldera's F64 is an
        `OrderedFloat`, and DuckDB agrees: NaN equals NaN and is above every value, +Infinity

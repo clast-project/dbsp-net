@@ -3242,6 +3242,7 @@ public static partial class PlanToCircuit
 
         IComparer<StructuralRow> order;
         Func<StructuralRow, long>? orderValueOf = null;
+        Func<StructuralRow, bool>? orderIsNull = null;
         var descending = false;
         if (plan.OrderKey is { } sk)
         {
@@ -3258,6 +3259,12 @@ public static partial class PlanToCircuit
             // sorts to (NullOrderValue).
             var nullValue = NullOrderValue(sk);
             orderValueOf = row => scalar(row) is { } v ? MonotoneKey.Extract(v) : nullValue;
+
+            // A real BIGINT or TIMESTAMP can hold that end value too: the operator tells them apart.
+            if (sk.Expression.Type.Nullable)
+            {
+                orderIsNull = row => scalar(row) is null;
+            }
         }
         else
         {
@@ -3303,7 +3310,8 @@ public static partial class PlanToCircuit
             snapshotCodec: codec,
             frontier: frontier,
             blockFormat: chunkFormat is null ? null : TraceBlockFormats.Create(SyntheticKeySchema(plan.PartitionKeys), plan.Input.Schema),
-            chunkFormat: chunkFormat), Z("trace.arrows", reshardPlace, codec)));
+            chunkFormat: chunkFormat,
+            orderIsNull: orderIsNull), Z("trace.arrows", reshardPlace, codec)));
     }
 
     /// <summary>
@@ -5814,7 +5822,9 @@ public static partial class PlanToCircuit
     /// sort to under <paramref name="key"/>, so a frame holds them exactly when the sort puts them
     /// before (or among) the current row. A value frame reads "before" as lower for ASC and higher for
     /// DESC, so NULLS FIRST is the minimum for ASC and the maximum for DESC, and NULLS LAST the
-    /// reverse. A NULL row's own frame is then its NULL peers (the bounds saturate there).
+    /// reverse. A real BIGINT or TIMESTAMP can hold the same end value, so the window operator is
+    /// also told which rows' keys are NULL (<c>orderIsNull</c>): a NULL is then a peer group of its
+    /// own just outside every value, and a NULL row's bounded frame is exactly its NULL peers.
     /// </summary>
     internal static long NullOrderValue(SortKey key) => NullOrderValue(key.Descending, key.NullsFirst);
 

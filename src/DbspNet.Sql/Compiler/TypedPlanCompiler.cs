@@ -4070,6 +4070,7 @@ public static partial class TypedPlanCompiler
 
         IComparer<TInRow> order;
         Func<TInRow, long>? orderValueOf = null;
+        Func<TInRow, bool>? orderIsNull = null;
         if (unboxedOrderKey is Func<TInRow, long?> keyOf)
         {
             // Monomorphized (§23.7): compare the unboxed monotone long key — no heap
@@ -4078,6 +4079,7 @@ public static partial class TypedPlanCompiler
             order = new LongKeyComparer<TInRow>(keyOf, descending, nullsFirst, Comparer<TInRow>.Default);
             var nullValue = PlanToCircuit.NullOrderValue(descending, nullsFirst);
             orderValueOf = row => keyOf(row) ?? nullValue;
+            orderIsNull = row => keyOf(row) is null; // a real end value is not NULL (PlanToCircuit.NullOrderValue)
         }
         else if (orderExtractor is Func<TInRow, object?> orderBoxed)
         {
@@ -4090,6 +4092,7 @@ public static partial class TypedPlanCompiler
             // NULL key sits at the end of the value space it sorts to.
             var nullValue = PlanToCircuit.NullOrderValue(descending, nullsFirst);
             orderValueOf = row => orderBoxed(row) is { } v ? MonotoneKey.Extract(v) : nullValue;
+            orderIsNull = row => orderBoxed(row) is null;
         }
         else
         {
@@ -4108,7 +4111,7 @@ public static partial class TypedPlanCompiler
         var stream = (Stream<ZSet<TInRow, Z64>>)input;
         var codec = (IZSetTraceCodec<TInRow, Z64>?)snapshotCodec;
         return builder.PartitionedWindowAggregate<TInRow, TAgg, TOutRow, StructuralRow>(
-            stream, PartitionOf, order, orderValueOf, preceding, descending, agg, Widen, null, codec, null);
+            stream, PartitionOf, order, orderValueOf, preceding, descending, agg, Widen, null, codec, null, orderIsNull);
     }
 
     /// <remarks>

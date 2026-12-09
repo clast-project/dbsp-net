@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Plan;
@@ -349,6 +350,61 @@ public sealed class RandomProgramFindingsTests
         var program = Program("int", $"SELECT k, x, SUM(y) OVER (PARTITION BY k {order}) AS s FROM a",
             [A([1, null, 100L, 0], [1, 1, 1L, 0], [1, 2, 10L, 0], [1, 4, 1000L, 0], [1, -3, 10000L, 0], [1, null, 100000L, 0])]);
         AllAgree(program);
+    }
+
+    /// <summary>
+    /// A NULL RANGE key's order value is an end of the long range, which a real BIGINT can hold too:
+    /// a NULL and a real long.MaxValue (or MinValue) were one peer group, and a NULL row's bounded
+    /// frame reached real values within the offset of the end. Now a NULL is its own peer group just
+    /// outside every value. Expected values are worked by hand (the batch oracle changed too):
+    /// x is 1 at y = MIN, 1000 at 0, 10 at MAX and 100 at NULL. DuckDB is left out: its RANGE offset
+    /// arithmetic overflows at the BIGINT ends. Found by Copilot's review of this PR.
+    /// </summary>
+    [Theory]
+    [InlineData("ORDER BY y NULLS LAST", "MIN:1 0:1001 MAX:1011 NULL:1111", false)]
+    [InlineData("ORDER BY y NULLS FIRST", "MIN:101 0:1101 MAX:1111 NULL:100", false)]
+    [InlineData("ORDER BY y DESC NULLS FIRST", "MIN:1111 0:1110 MAX:110 NULL:100", false)]
+    [InlineData("ORDER BY y DESC NULLS LAST", "MIN:1011 0:1010 MAX:10 NULL:1111", false)]
+    [InlineData("ORDER BY y NULLS LAST RANGE BETWEEN 1 PRECEDING AND CURRENT ROW", "MIN:1 0:1000 MAX:10 NULL:100", false)]
+    [InlineData("ORDER BY y NULLS FIRST RANGE BETWEEN 1 PRECEDING AND CURRENT ROW", "MIN:1 0:1000 MAX:10 NULL:100", false)]
+    [InlineData("ORDER BY y DESC NULLS FIRST RANGE BETWEEN 1 PRECEDING AND CURRENT ROW", "MIN:1 0:1000 MAX:10 NULL:100", false)]
+    [InlineData("ORDER BY y DESC NULLS LAST RANGE BETWEEN 1 PRECEDING AND CURRENT ROW", "MIN:1 0:1000 MAX:10 NULL:100", false)]
+    [InlineData("ORDER BY y NULLS LAST", "MIN:1 0:1001 MAX:1011 NULL:1111", true)]
+    [InlineData("ORDER BY y NULLS FIRST", "MIN:101 0:1101 MAX:1111 NULL:100", true)]
+    [InlineData("ORDER BY y DESC NULLS FIRST", "MIN:1111 0:1110 MAX:110 NULL:100", true)]
+    [InlineData("ORDER BY y DESC NULLS LAST", "MIN:1011 0:1010 MAX:10 NULL:1111", true)]
+    [InlineData("ORDER BY y NULLS LAST RANGE BETWEEN 1 PRECEDING AND CURRENT ROW", "MIN:1 0:1000 MAX:10 NULL:100", true)]
+    [InlineData("ORDER BY y NULLS FIRST RANGE BETWEEN 1 PRECEDING AND CURRENT ROW", "MIN:1 0:1000 MAX:10 NULL:100", true)]
+    [InlineData("ORDER BY y DESC NULLS FIRST RANGE BETWEEN 1 PRECEDING AND CURRENT ROW", "MIN:1 0:1000 MAX:10 NULL:100", true)]
+    [InlineData("ORDER BY y DESC NULLS LAST RANGE BETWEEN 1 PRECEDING AND CURRENT ROW", "MIN:1 0:1000 MAX:10 NULL:100", true)]
+    // COUNT combines exactly, so chunked ascending running frames take the partial-aggregate path.
+    [InlineData("ORDER BY y NULLS LAST", "MIN:1 0:2 MAX:3 NULL:4", true, "COUNT(x)")]
+    [InlineData("ORDER BY y NULLS FIRST", "MIN:2 0:3 MAX:4 NULL:1", true, "COUNT(x)")]
+    public void RangeWindow_NullKey_IsNotAPeerOfTheBigintEnds(string order, string expected, bool chunked, string aggregate = "SUM(x)")
+    {
+        // chunked: the window state as blocks, every partition promoted to ordered chunks of two rows
+        // (OrderedPartitionStore), whose rows are ordered by the same (value, tie) rule.
+        using var blocks = chunked ? TraceBlocksMode.Use(join: false, window: true) : null;
+        using var chunks = chunked ? TraceBlocksMode.UseChunks(promoteRows: 2, chunkRows: 2) : null;
+        var program = Program("int", $"SELECT k, y, {aggregate} OVER (PARTITION BY k {order}) AS s FROM a",
+            [A([1, 1, long.MinValue, 0], [1, 1000, 0L, 0], [1, 10, long.MaxValue, 0], [1, 100, null, 0])],
+            [A([2, 5, 0L, 0])]); // a second tick, so the incremental state is read again
+        var o = ProgramOracle.Run(program, workers: 3);
+        Assert.True(o.Divergence is null, o.Divergence);
+        Assert.Null(o.AgreedError);
+
+        var oracle = new BatchOracle(program);
+        foreach (var push in program.Ticks.SelectMany(t => t))
+        {
+            oracle.Push(push.Table, push.Changes);
+        }
+
+        string Name(object? y) => y switch { null => "NULL", long.MinValue => "MIN", long.MaxValue => "MAX", _ => $"{y}" };
+        var got = oracle.Evaluate("v1").Select(kv => kv.Key)
+            .Where(r => (int)r[0]! == 1)
+            .OrderBy(r => r[1] is null ? 3 : (long)r[1]! == long.MinValue ? 0 : (long)r[1]! == 0 ? 1 : 2)
+            .Select(r => $"{Name(r[1])}:{r[2]}");
+        Assert.Equal(expected, string.Join(" ", got));
     }
 
     /// <summary>

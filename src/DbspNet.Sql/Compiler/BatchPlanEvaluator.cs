@@ -613,13 +613,13 @@ internal static class BatchPlanEvaluator
         Func<IReadOnlyList<object?>, object?>? orderFn =
             plan.OrderKey is { } sk ? ExpressionCompiler.CompileScalar(sk.Expression) : null;
         var descending = plan.OrderKey?.Descending ?? false;
-        var nullValue = plan.OrderKey is { } nk ? PlanToCircuit.NullOrderValue(nk) : 0L;
+        var nullsFirst = plan.OrderKey?.NullsFirst ?? false;
         var preceding = plan.Frame?.Preceding;
         var aggCount = plan.Aggregates.Count;
 
         // Partition rows (keyed by the partition tuple); carry each row's order
         // value alongside.
-        var parts = new Dictionary<StructuralRow, List<(StructuralRow Row, long Weight, long Value)>>();
+        var parts = new Dictionary<StructuralRow, List<(StructuralRow Row, long Weight, long Value, bool Null)>>();
         foreach (var (row, w) in input)
         {
             var kvs = new object?[partFns.Length];
@@ -629,14 +629,16 @@ internal static class BatchPlanEvaluator
             }
 
             var key = new StructuralRow(kvs);
-            var value = orderFn is null ? 0L : orderFn(row) is { } v ? MonotoneKey.Extract(v) : nullValue;
+            var orderValue = orderFn?.Invoke(row);
+            var isNull = orderFn is not null && orderValue is null;
+            var value = orderValue is { } v ? MonotoneKey.Extract(v) : 0L;
             if (!parts.TryGetValue(key, out var lst))
             {
-                lst = new List<(StructuralRow, long, long)>();
+                lst = new List<(StructuralRow, long, long, bool)>();
                 parts[key] = lst;
             }
 
-            lst.Add((row, w.Value, value));
+            lst.Add((row, w.Value, value, isNull));
         }
 
         var result = new ZSetBuilder<StructuralRow, Z64>();
@@ -648,6 +650,15 @@ internal static class BatchPlanEvaluator
                 if (whole)
                 {
                     frame = ZSet.FromEntries(rows.Select(x => (x.Row, new Z64(x.Weight))));
+                }
+                else if (r.Null)
+                {
+                    // A NULL key's peers are the other NULLs. RANGE: its bounded frame is them; its
+                    // running frame is them and, when NULLs sort last, every value row before them.
+                    var running = preceding is null;
+                    frame = ZSet.FromEntries(rows
+                        .Where(x => x.Null || (running && !nullsFirst))
+                        .Select(x => (x.Row, new Z64(x.Weight))));
                 }
                 else
                 {
@@ -663,8 +674,11 @@ internal static class BatchPlanEvaluator
                         hi = descending ? Saturating(r.Value, preceding.Value) : r.Value;
                     }
 
+                    // A value row's frame holds the NULLs only when it runs from the start and they
+                    // sort first.
+                    var nullsIn = preceding is null && nullsFirst;
                     frame = ZSet.FromEntries(rows
-                        .Where(x => x.Value >= lo && x.Value <= hi)
+                        .Where(x => x.Null ? nullsIn : x.Value >= lo && x.Value <= hi)
                         .Select(x => (x.Row, new Z64(x.Weight))));
                 }
 
