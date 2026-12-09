@@ -5474,17 +5474,7 @@ public sealed class Resolver
             throw new ResolveException($"ALL applies only to an aggregate, not {fn.FunctionName.ToUpperInvariant()}");
         }
 
-        var call = ScalarFunctionRegistry.Resolve(fn.FunctionName, args);
-
-        // NULLIF(a, b) is CASE WHEN a = b THEN NULL ELSE a END, of a's type (Calcite's, so
-        // Feldera's). The call compares, and returns, in the common type of a and b; the
-        // cast back to a's type is exact, since the value came from a.
-        if (fn.FunctionName == "nullif" && call.Type != args[0].Type.WithNullable(true))
-        {
-            return new ResolvedCast(call, args[0].Type.WithNullable(true));
-        }
-
-        return call;
+        return ScalarFunctionRegistry.Resolve(fn.FunctionName, args);
     }
 
     private static void EnsureBooleanCoercible(ResolvedExpression e, string context)

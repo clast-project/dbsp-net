@@ -526,9 +526,9 @@ about finding those failures before users do.
     and the rows a `DELETE` removes are evaluated by our batch evaluator and recorded at +1 and as
     retractions. Each query is a view in a fresh program (the server's compile settings), and the
     history goes in over three ticks, with every second row of the first tick retracted in the
-    second and reinserted in the third, so every file exercises retractions. After each tick the
-    view must equal the batch evaluator over the same tables (incremental ≡ batch); after the
-    last, the file's answer (I/R/T rendering, `nosort`/`rowsort`/`valuesort`, MD5 above the hash
+    second and reinserted in the third, so every file exercises retractions. After each tick, the
+    last included, the view must equal the batch evaluator over the same tables (incremental ≡
+    batch, on exact values); after the last, the file's answer too (I/R/T rendering, `nosort`/`rowsort`/`valuesort`, MD5 above the hash
     threshold). An error at an intermediate tick that the batch evaluator raises too reruns the
     query in one tick.
   - *Classes.* A query passes, is skipped for a class, or fails. Only a refusal (the query does
@@ -539,7 +539,8 @@ about finding those failures before users do.
     - `non-equi-correlation`: correlated subqueries correlated by `<` / `>` (skipped.md, Query
       constructs); most of select1–3.
     - `join-reordering`: a join that would build more than 100,000 pairs, counted exactly before
-      it runs (skipped.md, Compiler); most of select5.
+      it runs (NULL keys pair with nothing) over the final tables and over every row the history
+      ever inserted, which bounds each tick of the replay (skipped.md, Compiler); most of select5.
     - `division-by-zero`, `integer-overflow` (dialect): an integer division by zero and a 32-bit
       INTEGER overflow are errors here, in PostgreSQL and in Feldera (sqllib's `div` and checked
       arithmetic panic); SQLite, whose answers the corpus holds, answers NULL or computes in 64
@@ -585,7 +586,10 @@ about finding those failures before users do.
       TABLE`. It is `DOUBLE PRECISION`, as in PostgreSQL and Calcite.
     - The `ALL` quantifier (`COUNT(ALL x)`), and `MIN`/`MAX(DISTINCT x)`, were refused.
     - `NULLIF` of mixed integer types failed the step with an `InvalidCastException`: it
-      returned the common type but was declared as its first argument's.
+      returned the common type but was declared as its first argument's. It now compares in the
+      common type and returns its first argument as written (so a BIGINT beside a DOUBLE comes
+      back exactly), and `NULLIF(NULL, x)` takes x's type, as in PostgreSQL. `ROUND` of an
+      integer evaluates its scale on the typed path too (review of #29).
     - A comparison of two untyped NULLs (`NULL <> NULL`, `NULL BETWEEN NULL AND x`) failed the
       step ("no CLR mapping for NULL"), over a row and, separately, over aggregates.
     - **Exponential expression trees.** The structural expression compiler duplicated an

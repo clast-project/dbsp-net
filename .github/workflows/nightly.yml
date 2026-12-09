@@ -309,7 +309,12 @@ jobs:
           key: sqllogictest-${{ hashFiles('scripts/sqllogictest/fetch.sh') }}
 
       - name: Fetch the corpus
-        run: echo "DBSPNET_SLT_CORPUS=$(scripts/sqllogictest/fetch.sh "$RUNNER_TEMP/slt")" >> "$GITHUB_ENV"
+        # A separate assignment, so a failed download, checksum or extraction fails the step
+        # (inside echo's argument its exit status would be lost).
+        run: |
+          corpus=$(scripts/sqllogictest/fetch.sh "$RUNNER_TEMP/slt")
+          test -d "$corpus"
+          echo "DBSPNET_SLT_CORPUS=$corpus" >> "$GITHUB_ENV"
 
       - name: Build (Release)
         run: dotnet build tests/DbspNet.Tests -c Release

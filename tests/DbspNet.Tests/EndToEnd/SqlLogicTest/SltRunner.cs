@@ -48,8 +48,8 @@ internal sealed record SltFileResult(string File, IReadOnlyList<SltOutcome> Quer
 /// tables and views. The history so far goes in as a change stream over several ticks, with some rows
 /// retracted and reinserted on the way so that every file exercises retractions. Every intermediate state
 /// is a state the tables really passed through, or a sub-bag of one. After each tick the view is compared
-/// with the batch evaluator over the same tables (incremental ≡ batch); after the last, with the file's
-/// expected result.
+/// with the batch evaluator over the same tables (incremental ≡ batch), the last tick included; after the
+/// last, with the file's expected result too.
 /// </para>
 /// </summary>
 internal sealed class SltRunner
@@ -460,17 +460,34 @@ internal sealed class SltRunner
         return Compare(q, sql, schema, final);
     }
 
-    /// <summary>Whether a join of some view builds more than <see cref="MaxIntermediateRows"/> pairs over the
-    /// tables' final state (<see cref="SltJoinCost"/>).</summary>
+    /// <summary>
+    /// Whether a join of some view builds more than <see cref="MaxIntermediateRows"/> pairs
+    /// (<see cref="SltJoinCost"/>), over the tables' final state and over every row the history ever
+    /// inserts. Each state the replay passes through, and each tick's delta, is a sub-bag of the latter,
+    /// so for a monotone view it bounds every tick's join (a join's delta terms are at most three such
+    /// products); the final state covers a view whose join input shrinks as its tables grow (NOT IN).
+    /// </summary>
     private bool JoinTooLarge(ResolvedProgram resolved)
     {
-        var scope = _tables.ToDictionary(t => t.Name, t => t.State, StringComparer.OrdinalIgnoreCase);
-        ZSet<StructuralRow, Z64> Evaluate(LogicalPlan plan) =>
-            BatchPlanEvaluator.Evaluate(plan, new BatchEvalContext(scope, new Dictionary<CteRef, ZSet<StructuralRow, Z64>>()));
         if (!resolved.Views.Any(v => SltJoinCost.HasJoin(v.Query)))
         {
             return false;
         }
+
+        var everInserted = _tables.ToDictionary(t => t.Name, _ => new ZSetBuilder<StructuralRow, Z64>(), StringComparer.OrdinalIgnoreCase);
+        foreach (var c in _history.Where(c => c.Weight > 0))
+        {
+            everInserted[c.Table.Name].Add(new StructuralRow(c.Row), new Z64(c.Weight));
+        }
+
+        return JoinTooLarge(resolved, _tables.ToDictionary(t => t.Name, t => t.State, StringComparer.OrdinalIgnoreCase))
+            || JoinTooLarge(resolved, everInserted.ToDictionary(kv => kv.Key, kv => kv.Value.Build(), StringComparer.OrdinalIgnoreCase));
+    }
+
+    private static bool JoinTooLarge(ResolvedProgram resolved, Dictionary<string, ZSet<StructuralRow, Z64>> scope)
+    {
+        ZSet<StructuralRow, Z64> Evaluate(LogicalPlan plan) =>
+            BatchPlanEvaluator.Evaluate(plan, new BatchEvalContext(scope, new Dictionary<CteRef, ZSet<StructuralRow, Z64>>()));
 
         foreach (var v in resolved.Views)
         {
@@ -548,7 +565,10 @@ internal sealed class SltRunner
                 throw new SltDivergence($"tick {t + 1} of {ticks.Count}: the engine raised {Describe(ex)}; the batch evaluator did not", ex);
             }
 
-            if (incremental && !last)
+            // After every tick, the last too: the file's answer alone would miss a small divergence,
+            // since I values are truncated and R values rounded when rendered. So too in the
+            // single-tick rerun after an agreed intermediate error.
+            if (CheckIncremental)
             {
                 ZSet<StructuralRow, Z64> expected;
                 try

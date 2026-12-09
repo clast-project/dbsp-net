@@ -569,6 +569,11 @@ public static class ExpressionCompiler
                 Expression.Catch(typeof(ArgumentException), NullObject)));
     }
 
+    /// <summary><paramref name="cast"/> applied to an already-built operand (only the cast's
+    /// operand <em>type</em> is read).</summary>
+    internal static Expression CastValue(ResolvedCast cast, Expression operand) =>
+        cast.Operand.Type == cast.Type ? operand : BuildCastValue(cast, operand);
+
     private static Expression BuildCastValue(ResolvedCast cast, Expression operand)
     {
         if (cast.Operand.Type is SqlNullType)

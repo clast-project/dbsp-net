@@ -15,8 +15,9 @@ namespace DbspNet.Tests.EndToEnd.SqlLogicTest;
 /// (<see cref="SltClasses.JoinReordering"/>).
 /// <para>
 /// The count is exact, not estimated: bottom-up, each join's inputs are evaluated with the batch evaluator
-/// over the tables' final state, and the pairs the join builds are counted from them (the product of the
-/// sides; for an equi join, per key, the product of each side's rows with that key) before the join itself
+/// over a given state of the tables (the runner asks for two: see <c>SltRunner.JoinTooLarge</c>), and the pairs the join builds are counted from them (the product of the
+/// sides; for an equi join, per key, the product of each side's rows with that key, NULL keys pairing with
+/// nothing) before the join itself
 /// is evaluated. So a join is evaluated only when it is under the limit, and the check cannot hang either.
 /// </para>
 /// </summary>
@@ -57,10 +58,11 @@ internal static class SltJoinCost
 
         var left = evaluate(join.Left);
         var right = evaluate(join.Right);
-        return Pairs(left, right, join.EquiKeys) > limit;
+        return Pairs(left, right, join.EquiKeys, join.AllowNullKeys) > limit;
     }
 
-    private static double Pairs(ZSet<StructuralRow, Z64> left, ZSet<StructuralRow, Z64> right, IReadOnlyList<JoinEquality> keys)
+    private static double Pairs(
+        ZSet<StructuralRow, Z64> left, ZSet<StructuralRow, Z64> right, IReadOnlyList<JoinEquality> keys, bool allowNullKeys)
     {
         if (keys.Count == 0)
         {
@@ -68,16 +70,24 @@ internal static class SltJoinCost
         }
 
         var counts = new Dictionary<string, double>(StringComparer.Ordinal);
+        // A NULL key component pairs with nothing (unless the join is a null-safe one).
         foreach (var kv in left)
         {
-            var k = Key(kv.Key, keys, l: true);
-            counts[k] = counts.GetValueOrDefault(k) + Math.Abs(kv.Value.Value);
+            if (Key(kv.Key, keys, l: true, allowNullKeys) is { } k)
+            {
+                counts[k] = counts.GetValueOrDefault(k) + Math.Abs(kv.Value.Value);
+            }
         }
 
         var pairs = 0.0;
         foreach (var kv in right)
         {
-            pairs += counts.GetValueOrDefault(Key(kv.Key, keys, l: false)) * Math.Abs(kv.Value.Value);
+            if (Key(kv.Key, keys, l: false, allowNullKeys) is not { } k)
+            {
+                continue;
+            }
+
+            pairs += counts.GetValueOrDefault(k) * Math.Abs(kv.Value.Value);
         }
 
         return pairs;
@@ -85,12 +95,16 @@ internal static class SltJoinCost
 
     private static double Rows(ZSet<StructuralRow, Z64> z) => z.Sum(kv => (double)Math.Abs(kv.Value.Value));
 
-    private static string Key(StructuralRow row, IReadOnlyList<JoinEquality> keys, bool l)
+    private static string? Key(StructuralRow row, IReadOnlyList<JoinEquality> keys, bool l, bool allowNullKeys)
     {
         var cells = new object?[keys.Count];
         for (var i = 0; i < keys.Count; i++)
         {
             cells[i] = row[l ? keys[i].LeftIndex : keys[i].RightIndex];
+            if (cells[i] is null && !allowNullKeys)
+            {
+                return null;
+            }
         }
 
         return RandomPrograms.Cells.RowKey(cells);

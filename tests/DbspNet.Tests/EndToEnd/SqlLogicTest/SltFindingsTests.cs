@@ -153,6 +153,52 @@ public sealed class SltFindingsTests
     }
 
     /// <summary>
+    /// Review of #29: NULLIF compared and returned its first argument in the common type, cast back. A
+    /// BIGINT beside a DOUBLE does not survive that: 2^63 − 1 rounds to 2^63 and the cast back overflows,
+    /// and 2^53 + 1 comes back as 2^53. The comparison is in the common type; the value returned is the
+    /// argument as written. And an untyped NULL first argument was cast back to the NULL type, which does
+    /// not compile.
+    /// </summary>
+    [Fact]
+    public void NullIf_ReturnsItsFirstArgument_AsWritten()
+    {
+        var results = RunAll(["CREATE TABLE t (k BIGINT, d DOUBLE)"], "SELECT k, NULLIF(k, d) AS n FROM t", "t",
+            [([9223372036854775807L, 0.0], 1), ([9007199254740993L, 1.0], 1), ([5L, 5.0], 1)]);
+        Assert.Contains("typed", results.Keys);
+        AllEqual(results, "(n5, ∅)x1", "(n9007199254740993, n9007199254740993)x1", "(n9223372036854775807, n9223372036854775807)x1");
+
+        var nulls = RunAll(["CREATE TABLE t (a INTEGER)"], "SELECT a, NULLIF(NULL, a) IS NULL AS n FROM t", "t", [([1], 1)]);
+        AllEqual(nulls, "(n1, true)x1");
+
+        // Of the common type, as in PostgreSQL (pg_typeof(NULLIF(NULL, 1)) is integer).
+        var typed = SqlProgram.Resolve(
+            ["CREATE TABLE t (a INTEGER)", "CREATE VIEW v AS SELECT NULLIF(NULL, a) AS n FROM t"], new HashSet<string> { "v" });
+        Assert.IsType<SqlIntegerType>(typed.Views[0].Query.Schema[0].Type);
+    }
+
+    /// <summary>
+    /// Review of #29: ROUND of an integer has nothing to round, but its scale is still an argument SQL
+    /// evaluates. Once the structural compiler bound every operand, it raised for <c>ROUND(i, 1 / z)</c> at
+    /// z = 0 while the typed compiler, which returned i alone, did not.
+    /// </summary>
+    [Fact]
+    public void Round_OfAnInteger_EvaluatesItsScale_OnBothPaths()
+    {
+        const string Sql = "SELECT ROUND(i, 1 / z) AS r FROM t";
+        string[] ddl = ["CREATE TABLE t (i INTEGER, z INTEGER)"];
+        (object?[] Row, long Weight)[] rows = [([7, 0], 1)];
+
+        var program = SqlProgram.Compile([.. ddl, "CREATE VIEW v AS " + Sql], new HashSet<string> { "v" });
+        program.Table("t").Push(rows);
+        Assert.ThrowsAny<ArithmeticException>(() => program.Step());
+
+        var plan = PlanOptimizer.Optimize(SingleQueryEngine.Resolve(ddl, Sql));
+        Assert.True(TypedPlanCompiler.TryCompile(plan, out var typed));
+        typed!.Table("t").Push(rows);
+        Assert.ThrowsAny<ArithmeticException>(() => typed.Step());
+    }
+
+    /// <summary>
     /// <c>WHERE NULL &lt;&gt; NULL</c> and <c>WHERE NULL BETWEEN NULL AND …</c> (random/aggregates/slt_good_0.test:684,
     /// 1568) failed the step with "no CLR mapping for NULL": with two untyped NULLs no operand types the
     /// comparison. As PostgreSQL resolves unknown against unknown, they compare as text; the result is NULL.

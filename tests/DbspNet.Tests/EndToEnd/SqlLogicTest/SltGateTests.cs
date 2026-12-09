@@ -170,22 +170,44 @@ public sealed class SltGateTests(ITestOutputHelper output)
 
     private sealed record FileRun(string File, string Text, SltFileResult? Result, TimeSpan Elapsed);
 
-    private static List<FileRun> RunFiles(IReadOnlyList<string> files, Func<string, string> read, DateTime? deadline)
+    private static List<FileRun> RunFiles(List<string> files, Func<string, string> read, DateTime? deadline)
     {
+        // Dedicated threads, not the thread pool: the slice runs for half a minute or more beside the rest of
+        // the suite, and holding pool threads that long starves tests that wait on pool work with a timeout
+        // (ParallelSnapshotConcurrencyTests' rendezvous failed so under forced-critical on #29).
         var runs = new ConcurrentDictionary<string, FileRun>(StringComparer.Ordinal);
-        Parallel.ForEach(files, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) }, name =>
+        var queue = new ConcurrentQueue<string>(files);
+        var errors = new ConcurrentQueue<Exception>();
+        var threads = Enumerable.Range(0, Math.Max(1, Math.Min(files.Count, Environment.ProcessorCount / 2))).Select(_ => new Thread(() =>
         {
-            var text = read(name);
-            if (deadline is { } d && DateTime.UtcNow > d)
+            while (queue.TryDequeue(out var name))
             {
-                runs[name] = new FileRun(name, text, null, TimeSpan.Zero);
-                return;
-            }
+                try
+                {
+                    var text = read(name);
+                    if (deadline is { } d && DateTime.UtcNow > d)
+                    {
+                        runs[name] = new FileRun(name, text, null, TimeSpan.Zero);
+                        continue;
+                    }
 
-            var sw = Stopwatch.StartNew();
-            var result = SltRunner.Run(SltFile.Parse(name, text));
-            runs[name] = new FileRun(name, text, result, sw.Elapsed);
-        });
+                    var sw = Stopwatch.StartNew();
+                    var result = SltRunner.Run(SltFile.Parse(name, text));
+                    runs[name] = new FileRun(name, text, result, sw.Elapsed);
+                }
+                catch (Exception ex)
+                {
+                    errors.Enqueue(ex);
+                }
+            }
+        }, maxStackSize: 16 * 1024 * 1024) { IsBackground = true, Name = "slt-file" }).ToList();
+        threads.ForEach(t => t.Start());
+        threads.ForEach(t => t.Join());
+        if (!errors.IsEmpty)
+        {
+            throw new AggregateException(errors);
+        }
+
         return [.. files.Select(f => runs[f])];
     }
 

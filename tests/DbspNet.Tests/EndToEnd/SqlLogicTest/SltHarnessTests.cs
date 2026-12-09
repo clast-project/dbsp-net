@@ -157,4 +157,40 @@ public sealed class SltHarnessTests
         Assert.Equal([SltClasses.JoinReordering, null], result.Queries.Select(q => q.Class));
         Assert.Equal([SltStatus.Skip, SltStatus.Pass], result.Queries.Select(q => q.Status));
     }
+
+    /// <summary>Review of #29: an equi join pairs no NULL keys, so 400 × 400 rows keyed all NULL build no
+    /// pairs and run; they are not a cross product past the limit.</summary>
+    [Fact]
+    public void NullJoinKeys_PairWithNothing_InTheCount()
+    {
+        var sb = new StringBuilder();
+        foreach (var t in new[] { "x", "y" })
+        {
+            sb.Append(CultureInfo.InvariantCulture, $"statement ok\nCREATE TABLE {t}(k INTEGER, v INTEGER)\n\n");
+            sb.Append(CultureInfo.InvariantCulture, $"statement ok\nINSERT INTO {t} VALUES").AppendJoin(",", Enumerable.Range(1, 400).Select(i => $"(NULL, {i})")).Append("\n\n");
+        }
+
+        sb.Append("query I nosort\nSELECT COUNT(*) FROM x JOIN y ON x.k = y.k\n----\n0\n");
+        var result = SltRunner.Run(SltFile.Parse("t.test", sb.ToString()));
+        Assert.Equal([(SltStatus.Pass, (string?)null)], result.Queries.Select(q => (q.Status, q.Class)));
+    }
+
+    /// <summary>Review of #29: the replay passes through states the final tables no longer show. 400 rows in
+    /// each of x and y, then y deleted: the final cross product is empty, but the tick that inserts y builds
+    /// 160,000 pairs. The count covers every row the history ever inserted.</summary>
+    [Fact]
+    public void ACrossProductOnlyTheHistoryBuilds_IsSkippedBeforeItRuns()
+    {
+        var sb = new StringBuilder();
+        foreach (var t in new[] { "x", "y" })
+        {
+            sb.Append(CultureInfo.InvariantCulture, $"statement ok\nCREATE TABLE {t}(k INTEGER)\n\n");
+            sb.Append(CultureInfo.InvariantCulture, $"statement ok\nINSERT INTO {t} VALUES").AppendJoin(",", Enumerable.Range(1, 400).Select(i => $"({i})")).Append("\n\n");
+        }
+
+        sb.Append("statement ok\nDELETE FROM y\n\n");
+        sb.Append("query I nosort\nSELECT COUNT(*) FROM x, y\n----\n0\n");
+        var result = SltRunner.Run(SltFile.Parse("t.test", sb.ToString()));
+        Assert.Equal([(SltStatus.Skip, (string?)SltClasses.JoinReordering)], result.Queries.Select(q => (q.Status, q.Class)));
+    }
 }

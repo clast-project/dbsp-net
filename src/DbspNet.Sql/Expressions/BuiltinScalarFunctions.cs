@@ -553,18 +553,19 @@ internal static class BuiltinScalarFunctions
     internal static ResolvedFunctionCall ResolveNullIf(IReadOnlyList<ResolvedExpression> args)
     {
         RequireArity("nullif", args, 2);
-        var common = TypeInference.CommonComparableType(args[0].Type, args[1].Type);
-        var cast = new List<ResolvedExpression>(2)
-        {
-            MaybeCast(args[0], common),
-            MaybeCast(args[1], common),
-        };
+        var common = NullIfComparisonType(args[0].Type, args[1].Type);
 
-        // The comparison runs in the common type, and so does the value the call
-        // returns (its first argument, cast): declare that type, always nullable.
-        // ResolveNullIfCall casts it back to the first argument's own type.
-        return new ResolvedFunctionCall("nullif", cast, common.WithNullable(true));
+        // NULLIF(a, b) is CASE WHEN a = b THEN NULL ELSE a END, of a's type (Calcite's, so
+        // Feldera's). The arguments stay as written: the builders compare in the common type
+        // and return a itself, so a value the common type cannot hold exactly (BIGINT beside
+        // DOUBLE) comes back unchanged. An untyped NULL first argument takes the common type.
+        var type = args[0].Type is SqlNullType ? common : args[0].Type;
+        return new ResolvedFunctionCall("nullif", [args[0], args[1]], type.WithNullable(true));
     }
+
+    /// <summary>The type NULLIF compares its arguments in.</summary>
+    internal static SqlType NullIfComparisonType(SqlType a, SqlType b) =>
+        TypeInference.CommonComparableType(a, b);
 
     internal static bool AnyNullable(IReadOnlyList<ResolvedExpression> args)
     {
@@ -1061,11 +1062,22 @@ internal static class BuiltinScalarFunctions
         return Expression.Call(greatest ? GreatestRuntime : LeastRuntime, argArray);
     }
 
-    internal static Expression BuildNullIf(Expression x, Expression y, SqlType argType) =>
-        ExpressionCompiler.Once([x, y], o => BuildNullIfOver(o[0], o[1], argType));
+    internal static Expression BuildNullIf(Expression x, Expression y, ResolvedFunctionCall fn) =>
+        ExpressionCompiler.Once([x, y], o => BuildNullIfOver(o[0], o[1], fn));
 
-    private static Expression BuildNullIfOver(Expression x, Expression y, SqlType argType)
+    private static Expression BuildNullIfOver(Expression x, Expression y, ResolvedFunctionCall fn)
     {
+        var a = fn.Arguments[0];
+        var b = fn.Arguments[1];
+        if (a.Type is SqlNullType)
+        {
+            return NullObject;
+        }
+
+        var argType = NullIfComparisonType(a.Type, b.Type);
+        var xCommon = ExpressionCompiler.CastValue(new ResolvedCast(a, argType), x);
+        var yCommon = ExpressionCompiler.CastValue(new ResolvedCast(b, argType), y);
+
         // Semantics (matches PG):
         //   x IS NULL            → NULL
         //   y IS NULL            → x
@@ -1075,8 +1087,9 @@ internal static class BuiltinScalarFunctions
         var xIsNull = Expression.Equal(x, NullObject);
         var yIsNull = Expression.Equal(y, NullObject);
 
-        var xUnboxed = Expression.Convert(x, clr);
-        var yUnboxed = Expression.Convert(y, clr);
+        // Compare in the common type; return x as written.
+        var xUnboxed = Expression.Convert(xCommon, clr);
+        var yUnboxed = Expression.Convert(yCommon, clr);
 
         // All NULLIF-typed operands are value types in the current type
         // system; Expression.Equal resolves to op_Equality on the value
