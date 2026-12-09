@@ -20,14 +20,17 @@ internal static class IncrementalJoinCore
     /// amortize probing. An optional <paramref name="residual"/> (e.g. a
     /// non-equi WHERE conjunct spanning both sides, folded in by the optimizer)
     /// is applied during the cross-product enumeration so rejected rows never
-    /// enter the output Z-set.
+    /// enter the output Z-set. A data error the residual raises is held in
+    /// <paramref name="errors"/> against the pair, and raised only if the step's
+    /// pairs do not cancel it (<see cref="DeferredResidualErrors{TWeight}"/>).
     /// </summary>
     public static void JoinInto<TKey, TLeft, TRight, TOut, TWeight>(
         IndexedZSet<TKey, TLeft, TWeight> a,
         IndexedZSet<TKey, TRight, TWeight> b,
         Func<TKey, TLeft, TRight, TOut> combine,
         Func<TOut, bool>? residual,
-        ZSetBuilder<TOut, TWeight> output)
+        ZSetBuilder<TOut, TWeight> output,
+        DeferredResidualErrors<TWeight>? errors = null)
         where TKey : notnull
         where TLeft : notnull
         where TRight : notnull
@@ -54,7 +57,7 @@ internal static class IncrementalJoinCore
                     foreach (var (bv, bw) in bGroup)
                     {
                         var outRow = combine(key, av, bv);
-                        if (residual is null || residual(outRow))
+                        if (residual is null || Passes(residual, outRow, key, av, bv, TWeight.Multiply(aw, bw), errors))
                         {
                             output.Add(outRow, TWeight.Multiply(aw, bw));
                         }
@@ -77,13 +80,35 @@ internal static class IncrementalJoinCore
                     foreach (var (bv, bw) in bGroup)
                     {
                         var outRow = combine(key, av, bv);
-                        if (residual is null || residual(outRow))
+                        if (residual is null || Passes(residual, outRow, key, av, bv, TWeight.Multiply(aw, bw), errors))
                         {
                             output.Add(outRow, TWeight.Multiply(aw, bw));
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// <summary>The residual on one pair; a data error is held in <paramref name="errors"/> (the pair
+    /// then counts as rejected) rather than thrown, when there is somewhere to hold it.</summary>
+    internal static bool Passes<TKey, TLeft, TRight, TOut, TWeight>(
+        Func<TOut, bool> residual, TOut row, TKey key, TLeft left, TRight right, TWeight weight, DeferredResidualErrors<TWeight>? errors)
+        where TWeight : struct, IZRing<TWeight>
+    {
+        if (errors is null)
+        {
+            return residual(row);
+        }
+
+        try
+        {
+            return residual(row);
+        }
+        catch (Exception e) when (DeferredResidualErrors<TWeight>.IsDataError(e))
+        {
+            errors.Defer((key, left, right), weight, e);
+            return false;
         }
     }
 }

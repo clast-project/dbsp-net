@@ -711,6 +711,37 @@ public class InputContractTests
         Assert.Equal(0, WithSignedInputs(Rows));
     }
 
+    /// <summary>
+    /// Under signed inputs, an inner join is pruned only when nothing evaluated on its rows may raise:
+    /// rows that differ in a pruned column cancel once narrowed, and an error on them would vanish
+    /// (RandomProgramFindingsTests.SignedInputs_JoinPruning_KeepsTheWrittenPlansErrors). Comparisons
+    /// and plain columns cannot raise, so those joins stay pruned.
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT l.a, r.c FROM l JOIN r ON l.k = r.k", 2, 2)]
+    [InlineData("SELECT l.a, r.c FROM l JOIN r ON l.k = r.k AND l.a < r.c", 2, 2)]
+    [InlineData("SELECT l.a, r.c FROM l JOIN r ON l.k = r.k AND l.a + r.c > 3", 2, 3)]
+    [InlineData("SELECT l.a + r.c AS s FROM l JOIN r ON l.k = r.k", 2, 3)]
+    [InlineData("SELECT l.a, SUM(r.c * 2) FROM l JOIN r ON l.k = r.k GROUP BY l.a", 2, 3)]
+    public void SignedInputs_InnerJoin_IsPrunedUnlessAnExpressionMayRaise(string sql, int wellFormedWidth, int signedWidth)
+    {
+        const string l = "CREATE TABLE l (k INT NOT NULL, a INT NOT NULL, b INT NOT NULL)";
+        const string r = "CREATE TABLE r (k INT NOT NULL, c INT NOT NULL, d INT NOT NULL)";
+        int LeftWidth() => FindJoin(Plan(sql, l, r)).Left.Schema.Count;
+
+        Assert.Equal(wellFormedWidth, LeftWidth());
+        Assert.Equal(signedWidth, WithSignedInputs(LeftWidth));
+    }
+
+    private static JoinPlan FindJoin(LogicalPlan plan) => plan switch
+    {
+        JoinPlan j => j,
+        ProjectPlan p => FindJoin(p.Input),
+        AggregatePlan a => FindJoin(a.Input),
+        FilterPlan f => FindJoin(f.Input),
+        _ => throw new InvalidOperationException($"no join under {plan.GetType().Name}"),
+    };
+
     [Fact]
     public void SignedInputs_KeepsGlobalRankOnOneWorker()
     {

@@ -197,6 +197,19 @@ public sealed class CircuitBuilder
     }
 
     /// <summary>
+    /// A source that is <paramref name="first"/> on the circuit's first tick and <paramref name="rest"/>
+    /// on every later one. In a parallel build only worker 0 emits <paramref name="first"/>; every other
+    /// replica always sees <paramref name="rest"/>. The first tick is <see cref="RootCircuit.TickCount"/>
+    /// 0, and a restore restores the tick count, so a restored circuit does not emit it again.
+    /// </summary>
+    public Stream<T> FirstTick<T>(T first, T rest)
+    {
+        var output = new Stream<T>(rest);
+        _root.AddOperator(new FirstTickOp<T>(_root, output, first, rest, _parallel is null || _parallel.WorkerId == 0));
+        return output;
+    }
+
+    /// <summary>
     /// Pointwise stateless binary transform. For every tick, the output
     /// equals <c>transform(left.Current, right.Current)</c>.
     /// </summary>

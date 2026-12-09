@@ -3636,23 +3636,20 @@ public sealed class Resolver
     }
 
     /// <summary>
-    /// For nullable-operand <c>NOT IN (subquery)</c>: layer a hidden
-    /// "null_count" column onto <paramref name="plan"/> (per-correlation-
-    /// group when correlated, single global value when uncorrelated),
-    /// then add a <see cref="FilterPlan"/> that enforces SQL three-valued
-    /// semantics — drop the row if the probe is NULL or the subquery's
-    /// correlation group contains any NULL value.
+    /// For nullable-operand <c>NOT IN (subquery)</c>: layer two hidden count columns onto
+    /// <paramref name="plan"/> (per correlation group when correlated, one global value when
+    /// uncorrelated): the subquery's rows, and its rows whose value is NULL. Then add a
+    /// <see cref="FilterPlan"/> that enforces SQL three-valued semantics on what the anti-join
+    /// keeps (a row with no match): over an empty subquery <c>NOT IN</c> is TRUE whatever the probe,
+    /// so the row stays; otherwise it drops when the probe is NULL or the subquery holds a NULL.
     /// </summary>
     /// <remarks>
-    /// The null-count plan is built by filtering the decorrelated subquery
-    /// to value-is-NULL rows and aggregating <c>COUNT(*)</c> grouped by
-    /// the correlation columns. For uncorrelated cases the aggregate has
-    /// no group keys (single global count); for correlated cases it
-    /// groups by the correlation columns. Wraps via the existing
-    /// <see cref="ScalarSubqueryJoinPlan"/> / <see cref="CorrelatedScalarSubqueryJoinPlan"/>
-    /// machinery so the appended column is nullable (LEFT JOIN null-pad
-    /// covers correlation groups with no inner rows, and DbspNet's
-    /// aggregate emits no row for empty inputs).
+    /// Each count is an aggregate <c>COUNT(*)</c> over the decorrelated subquery (the second filtered
+    /// to value-is-NULL rows), grouped by the correlation columns, or with no group key when
+    /// uncorrelated. Each is layered through the <see cref="ScalarSubqueryJoinPlan"/> /
+    /// <see cref="CorrelatedScalarSubqueryJoinPlan"/> machinery, so the appended column is nullable
+    /// (the LEFT JOIN null-pad covers correlation groups with no inner rows), and a NULL count means
+    /// zero.
     /// </remarks>
     private static LogicalPlan LayerNullCountAndFilter(
         LogicalPlan plan,
@@ -3661,15 +3658,42 @@ public sealed class Resolver
         ResolvedExpression probe,
         int probeInnerIndex)
     {
-        // Step 1: Filter the decorrelated subquery to rows where the value
-        // column is NULL.
         var valueType = decorrelated.Schema[probeInnerIndex].Type;
         var valueColRef = new ResolvedColumn(probeInnerIndex, valueType);
         var isNullPred = new ResolvedIsNull(valueColRef, Negated: false, new SqlBooleanType(false));
-        LogicalPlan nullsOnly = new FilterPlan(decorrelated, isNullPred);
+        plan = LayerGroupCount(plan, decorrelated, correlationKeys, "$subcnt", out var totalCol);
+        plan = LayerGroupCount(plan, new FilterPlan(decorrelated, isNullPred), correlationKeys, "$nullcnt", out var nullCountCol);
 
-        // Step 2: Aggregate COUNT(*) over the NULL-filtered subquery,
-        // grouped by correlation columns (or no group key if uncorrelated).
+        // (total IS NULL OR total = 0) OR (probe IS NOT NULL AND (null_count IS NULL OR null_count = 0))
+        var boolNonNull = new SqlBooleanType(false);
+        var boolNullable = new SqlBooleanType(true);
+        ResolvedExpression probeNotNull = new ResolvedIsNull(probe, Negated: true, boolNonNull);
+        ResolvedExpression filter = new ResolvedBinary(
+            BinaryOperator.Or,
+            IsNullOrZero(totalCol),
+            new ResolvedBinary(BinaryOperator.And, probeNotNull, IsNullOrZero(nullCountCol), boolNullable),
+            boolNullable);
+        return new FilterPlan(plan, filter);
+
+        ResolvedExpression IsNullOrZero(ResolvedColumn count) => new ResolvedBinary(
+            BinaryOperator.Or,
+            new ResolvedIsNull(count, Negated: false, boolNonNull),
+            new ResolvedBinary(BinaryOperator.Equal, count, new ResolvedLiteral(LiteralKind.Integer, 0L, new SqlBigintType(false)), boolNullable),
+            boolNullable);
+    }
+
+    /// <summary>
+    /// Layer <c>COUNT(*)</c> of <paramref name="source"/> (per correlation group, or globally when
+    /// <paramref name="correlationKeys"/> is empty) as a hidden nullable BIGINT column at the end of
+    /// <paramref name="plan"/>'s schema; <paramref name="column"/> refers to it.
+    /// </summary>
+    private static LogicalPlan LayerGroupCount(
+        LogicalPlan plan,
+        LogicalPlan source,
+        IReadOnlyList<SemiJoinEqui> correlationKeys,
+        string namePrefix,
+        out ResolvedColumn column)
+    {
         var groupKeys = new List<ResolvedExpression>(correlationKeys.Count);
         var groupKeyCols = new List<SchemaColumn>(correlationKeys.Count);
         for (var i = 0; i < correlationKeys.Count; i++)
@@ -3680,60 +3704,19 @@ public sealed class Resolver
         }
 
         var countType = new SqlBigintType(false);
-        var aggregates = new List<AggregateCall>
-        {
-            new AggregateCall(AggregateKind.CountStar, Argument: null, countType),
-        };
+        var aggSchemaCols = new List<SchemaColumn>(groupKeyCols) { new SchemaColumn("__count", countType) };
+        LogicalPlan countPlan = new AggregatePlan(
+            source, groupKeys, [new AggregateCall(AggregateKind.CountStar, Argument: null, countType)], new Schema(aggSchemaCols));
 
-        var aggSchemaCols = new List<SchemaColumn>(groupKeyCols.Count + 1);
-        aggSchemaCols.AddRange(groupKeyCols);
-        aggSchemaCols.Add(new SchemaColumn("__null_count", countType));
-        LogicalPlan nullCountPlan = new AggregatePlan(
-            nullsOnly, groupKeys, aggregates, new Schema(aggSchemaCols));
-
-        // For the uncorrelated case the ScalarSubqueryJoinPlan expects a
-        // single-column subquery, which matches here (no group keys).
-        // For the correlated case the inner is [__null_corr_0..N, __null_count];
-        // the CorrelatedScalarSubqueryJoinPlan reads the last column.
-
-        // Step 3: Layer as hidden column on `plan`. The added column lands
-        // at index plan.Schema.Count and is nullable (LEFT JOIN null-pad).
+        // The uncorrelated ScalarSubqueryJoinPlan takes a single-column subquery (no group keys); the
+        // correlated one reads the last column of [__null_corr_0..N, __count].
         var hiddenColType = countType.WithNullable(true);
-        var hiddenColName = $"$nullcnt{plan.Schema.Count}";
         var augmentedSchema = plan.Schema.Concat(
-            new Schema([new SchemaColumn(hiddenColName, hiddenColType)]));
-        var nullCountColIndex = plan.Schema.Count;
-
-        if (correlationKeys.Count > 0)
-        {
-            var scalarIdx = nullCountPlan.Schema.Count - 1;
-            plan = new CorrelatedScalarSubqueryJoinPlan(
-                plan, nullCountPlan, correlationKeys, scalarIdx, augmentedSchema);
-        }
-        else
-        {
-            plan = new ScalarSubqueryJoinPlan(
-                plan, new List<LogicalPlan> { nullCountPlan }, augmentedSchema);
-        }
-
-        // Step 4: Build the 3VL filter predicate:
-        //   probe IS NOT NULL AND (null_count IS NULL OR null_count = 0)
-        var boolNonNull = new SqlBooleanType(false);
-        var boolNullable = new SqlBooleanType(true);
-        ResolvedExpression probeNotNull = new ResolvedIsNull(probe, Negated: true, boolNonNull);
-
-        var nullCountCol = new ResolvedColumn(nullCountColIndex, hiddenColType);
-        ResolvedExpression nullCountIsNull =
-            new ResolvedIsNull(nullCountCol, Negated: false, boolNonNull);
-        var zeroLit = new ResolvedLiteral(LiteralKind.Integer, 0L, countType);
-        ResolvedExpression nullCountEqZero = new ResolvedBinary(
-            BinaryOperator.Equal, nullCountCol, zeroLit, boolNullable);
-        ResolvedExpression nullCountIsNullOrZero = new ResolvedBinary(
-            BinaryOperator.Or, nullCountIsNull, nullCountEqZero, boolNullable);
-        ResolvedExpression filter = new ResolvedBinary(
-            BinaryOperator.And, probeNotNull, nullCountIsNullOrZero, boolNullable);
-
-        return new FilterPlan(plan, filter);
+            new Schema([new SchemaColumn($"{namePrefix}{plan.Schema.Count}", hiddenColType)]));
+        column = new ResolvedColumn(plan.Schema.Count, hiddenColType);
+        return correlationKeys.Count > 0
+            ? new CorrelatedScalarSubqueryJoinPlan(plan, countPlan, correlationKeys, countPlan.Schema.Count - 1, augmentedSchema)
+            : new ScalarSubqueryJoinPlan(plan, new List<LogicalPlan> { countPlan }, augmentedSchema);
     }
 
     /// <summary>

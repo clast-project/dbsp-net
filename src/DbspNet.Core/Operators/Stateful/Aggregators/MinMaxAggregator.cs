@@ -24,10 +24,10 @@ public sealed class MinMaxAggregator<T> : IAggregator<T, T>
     }
 
     public static MinMaxAggregator<T> Min(IComparer<T>? comparer = null)
-        => new(wantMin: true, comparer ?? Comparer<T>.Default);
+        => new(wantMin: true, comparer ?? SqlComparer<T>.Default);
 
     public static MinMaxAggregator<T> Max(IComparer<T>? comparer = null)
-        => new(wantMin: false, comparer ?? Comparer<T>.Default);
+        => new(wantMin: false, comparer ?? SqlComparer<T>.Default);
 
     public Optional<T> Compute(IMultiset<T, Z64> multiset)
     {

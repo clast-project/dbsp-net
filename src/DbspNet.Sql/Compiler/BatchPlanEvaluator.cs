@@ -550,11 +550,17 @@ internal static class BatchPlanEvaluator
         var result = new ZSetBuilder<StructuralRow, Z64>();
         var groupCount = plan.GroupKeys.Count;
         var aggCount = plan.Aggregates.Count;
+        var emitted = 0;
         foreach (var (key, gb) in groups)
         {
             var groupZSet = gb.Build();
             if (Z64.IsZero(groupZSet.SumWeights()))
             {
+                // No row, but the plan as written still evaluates each row's arguments, as the
+                // incremental aggregate does on its delta rows: under DBSPNET_SIGNED_INPUTS a
+                // group of rows whose weights cancel raises the same data errors (docs/design-
+                // robustness.md Phase 1, finding 9). Well-formed inputs never leave such a group.
+                RaiseArgumentErrors(plan, groupZSet);
                 continue;
             }
 
@@ -570,6 +576,13 @@ internal static class BatchPlanEvaluator
             }
 
             result.Add(ctx.Codec.AdoptRow(plan.Schema, vs), Z64.One);
+            emitted++;
+        }
+
+        // An aggregate without GROUP BY has one row even over no input (PlanToCircuit.WithEmptySetRow).
+        if (groupCount == 0 && aggCount > 0 && emitted == 0)
+        {
+            result.Add(ctx.Codec.AdoptRow(plan.Schema, PlanToCircuit.EmptySetRow(plan)), Z64.One);
         }
 
         return result.Build();
@@ -600,12 +613,13 @@ internal static class BatchPlanEvaluator
         Func<IReadOnlyList<object?>, object?>? orderFn =
             plan.OrderKey is { } sk ? ExpressionCompiler.CompileScalar(sk.Expression) : null;
         var descending = plan.OrderKey?.Descending ?? false;
+        var nullsFirst = plan.OrderKey?.NullsFirst ?? false;
         var preceding = plan.Frame?.Preceding;
         var aggCount = plan.Aggregates.Count;
 
         // Partition rows (keyed by the partition tuple); carry each row's order
         // value alongside.
-        var parts = new Dictionary<StructuralRow, List<(StructuralRow Row, long Weight, long Value)>>();
+        var parts = new Dictionary<StructuralRow, List<(StructuralRow Row, long Weight, long Value, bool Null)>>();
         foreach (var (row, w) in input)
         {
             var kvs = new object?[partFns.Length];
@@ -615,14 +629,16 @@ internal static class BatchPlanEvaluator
             }
 
             var key = new StructuralRow(kvs);
-            var value = orderFn is null ? 0L : orderFn(row) is { } v ? MonotoneKey.Extract(v) : long.MinValue;
+            var orderValue = orderFn?.Invoke(row);
+            var isNull = orderFn is not null && orderValue is null;
+            var value = orderValue is { } v ? MonotoneKey.Extract(v) : 0L;
             if (!parts.TryGetValue(key, out var lst))
             {
-                lst = new List<(StructuralRow, long, long)>();
+                lst = new List<(StructuralRow, long, long, bool)>();
                 parts[key] = lst;
             }
 
-            lst.Add((row, w.Value, value));
+            lst.Add((row, w.Value, value, isNull));
         }
 
         var result = new ZSetBuilder<StructuralRow, Z64>();
@@ -635,6 +651,15 @@ internal static class BatchPlanEvaluator
                 {
                     frame = ZSet.FromEntries(rows.Select(x => (x.Row, new Z64(x.Weight))));
                 }
+                else if (r.Null)
+                {
+                    // A NULL key's peers are the other NULLs. RANGE: its bounded frame is them; its
+                    // running frame is them and, when NULLs sort last, every value row before them.
+                    var running = preceding is null;
+                    frame = ZSet.FromEntries(rows
+                        .Where(x => x.Null || (running && !nullsFirst))
+                        .Select(x => (x.Row, new Z64(x.Weight))));
+                }
                 else
                 {
                     long lo, hi;
@@ -645,12 +670,15 @@ internal static class BatchPlanEvaluator
                     }
                     else
                     {
-                        lo = descending ? r.Value : r.Value - preceding.Value;
-                        hi = descending ? r.Value + preceding.Value : r.Value;
+                        lo = descending ? r.Value : Saturating(r.Value, -preceding.Value);
+                        hi = descending ? Saturating(r.Value, preceding.Value) : r.Value;
                     }
 
+                    // A value row's frame holds the NULLs only when it runs from the start and they
+                    // sort first.
+                    var nullsIn = preceding is null && nullsFirst;
                     frame = ZSet.FromEntries(rows
-                        .Where(x => x.Value >= lo && x.Value <= hi)
+                        .Where(x => x.Null ? nullsIn : x.Value >= lo && x.Value <= hi)
                         .Select(x => (x.Row, new Z64(x.Weight))));
                 }
 
@@ -674,6 +702,9 @@ internal static class BatchPlanEvaluator
 
         return result.Build();
     }
+
+    private static long Saturating(long a, long b) =>
+        b > 0 && a > long.MaxValue - b ? long.MaxValue : b < 0 && a < long.MinValue - b ? long.MinValue : a + b;
 
     // Batch LAG/LEAD — the from-scratch oracle for PartitionedOffsetOp. Sort each
     // partition by the total order, expand weights into positional slots, and read
@@ -973,6 +1004,23 @@ internal static class BatchPlanEvaluator
 
     // Local copy of the switch in PlanToCircuit, kept in sync by the
     // resolver producing the same AggregateCall shape.
+    private static void RaiseArgumentErrors(AggregatePlan plan, ZSet<StructuralRow, Z64> group)
+    {
+        foreach (var call in plan.Aggregates)
+        {
+            if (call.Argument is null)
+            {
+                continue;
+            }
+
+            var argument = ExpressionCompiler.CompileScalar(call.Argument);
+            foreach (var (row, _) in group)
+            {
+                argument(row);
+            }
+        }
+    }
+
     private static SqlAggregator BuildSqlAggregator(AggregateCall call) => call.Kind switch
     {
         AggregateKind.CountStar => new SqlCountStarAggregator(),
@@ -1054,10 +1102,13 @@ internal static class BatchPlanEvaluator
 
             if (hasNull)
             {
-                // NULL probe drops the row in both semi and anti modes —
-                // consistent with WHERE's NULL → drop semantics at the
-                // conjunct level. (Anti-semi-join callers are always WHERE
-                // conjuncts in v1.)
+                // A NULL key matches nothing: the semi-join drops the row, the anti-join keeps it
+                // (as PlanToCircuit.CompileSemiJoin).
+                if (plan.IsAnti)
+                {
+                    builder.Add(row, w);
+                }
+
                 continue;
             }
 

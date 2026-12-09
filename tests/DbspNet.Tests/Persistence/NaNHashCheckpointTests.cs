@@ -192,11 +192,57 @@ public class NaNHashCheckpointTests
         // ...but not as the version a build from before the change wrote.
         var key = await Snapshot.TryReadCurrentPointerAsync(fs, CancellationToken.None) + "/" + Snapshot.ManifestFile;
         var manifest = await SnapshotManifest.ReadAsync(fs, key);
-        Assert.Equal(5, manifest.SchemaVersion);
+        Assert.Equal(SnapshotManifest.CurrentSchemaVersion, manifest.SchemaVersion);
         await (manifest with { SchemaVersion = 4 }).WriteAsync(fs, key);
         var e = await Assert.ThrowsAsync<InvalidDataException>(
             async () => await Snapshot.ReadAsync(PlanToCircuit.Compile(plan, ArrowSqlSnapshotCodecs.Instance).Circuit, fs));
         Assert.Contains("predates NaN-equal hashing", e.Message);
+    }
+
+    /// <summary>
+    /// Version 6 refuses a version-5 snapshot: the DuckDB reference oracle's fixes changed results
+    /// held in operator state (BOOLEAN text here: a restored 'True' row would never be retracted by
+    /// a delete that now emits 'TRUE'). Found by Copilot's review of #28.
+    /// </summary>
+    [Fact]
+    public async Task SchemaVersion5_IsRefused_WithItsReason()
+    {
+        var resolver = new Resolver(new Catalog());
+        resolver.Resolve(Parser.ParseStatement("CREATE TABLE t (k INT, b BOOLEAN)"));
+        var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement("SELECT k, CAST(b AS VARCHAR) AS s FROM t"))).Query;
+        var fs = new InMemoryTableFileSystem();
+        using var layout = DbspNet.Persistence.Runs.StateLayout.Use(false);
+
+        var producer = PlanToCircuit.Compile(plan, ArrowSqlSnapshotCodecs.Instance);
+        producer.Table("t").Insert(1, true);
+        producer.Step();
+        await Snapshot.WriteAsync(producer.Circuit, fs);
+
+        var key = await Snapshot.TryReadCurrentPointerAsync(fs, CancellationToken.None) + "/" + Snapshot.ManifestFile;
+        var manifest = await SnapshotManifest.ReadAsync(fs, key);
+        Assert.Equal(6, manifest.SchemaVersion);
+        await (manifest with { SchemaVersion = 5 }).WriteAsync(fs, key);
+        var e = await Assert.ThrowsAsync<InvalidDataException>(
+            async () => await Snapshot.ReadAsync(PlanToCircuit.Compile(plan, ArrowSqlSnapshotCodecs.Instance).Circuit, fs));
+        Assert.Contains("predates the SQL result changes", e.Message);
+
+        // A parallel snapshot is refused through its workers' manifests, which are serial ones.
+        var nanPlan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement("SELECT k, COUNT(*) FROM t GROUP BY k"))).Query;
+        var pfs = new InMemoryTableFileSystem();
+        using (var producerW = Compile(nanPlan))
+        {
+            producerW.Table("t").Insert(1, true);
+            producerW.Step();
+            await ParallelSnapshot.WriteAsync(producerW.Circuit, pfs);
+        }
+
+        var workerKey = await Snapshot.TryReadCurrentPointerAsync(pfs, CancellationToken.None) + "/worker-1/" + Snapshot.ManifestFile;
+        var workerManifest = await SnapshotManifest.ReadAsync(pfs, workerKey);
+        Assert.Equal(6, workerManifest.SchemaVersion);
+        await (workerManifest with { SchemaVersion = 5 }).WriteAsync(pfs, workerKey);
+        using var consumerW = Compile(nanPlan);
+        e = await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelSnapshot.ReadAsync(consumerW.Circuit, pfs));
+        Assert.Contains("predates the SQL result changes", e.Message);
     }
 
     private static ParallelTypedCompiledQuery Compile(LogicalPlan plan)

@@ -209,8 +209,8 @@ public class StringFastPathTests
             Same(SqlCasts.NumericToUtf8(v), SqlCasts.NumericToString(v), "REAL");
         }
 
-        Same(SqlCasts.BoolToUtf8(true), true.ToString(), "BOOLEAN");
-        Same(SqlCasts.BoolToUtf8(false), false.ToString(), "BOOLEAN");
+        Same(SqlCasts.BoolToUtf8(true), "TRUE", "BOOLEAN");
+        Same(SqlCasts.BoolToUtf8(false), "FALSE", "BOOLEAN");
     }
 
     [Fact]

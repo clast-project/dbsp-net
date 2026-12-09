@@ -39,11 +39,11 @@ public class NullableNotInTests
     // ---------- Uncorrelated NOT IN with nullable operands ----------
 
     [Fact]
-    public void Uncorrelated_NullProbe_Filtered()
+    public void Uncorrelated_NullProbe_PassesOnlyAnEmptySubquery()
     {
-        // NULL probe → predicate is NULL → row drops, even when the
-        // subquery is empty (which would otherwise let any non-NULL probe
-        // pass).
+        // x NOT IN (empty) is TRUE for every x, NULL included (SQL, Calcite,
+        // Feldera, DuckDB): no comparison is made, so none is unknown. Found by
+        // the DuckDB reference oracle; this test asserted the old drop.
         var q = Compile(
             [
                 "CREATE TABLE orders (cust INT, amt INT NOT NULL)",
@@ -55,8 +55,15 @@ public class NullableNotInTests
         q.Table("orders").Insert(null, 50);
         q.Step();
 
-        // cust=1 not in (empty) → passes. cust=NULL → drops (NULL predicate).
+        // cust=1 and cust=NULL both pass. Once the subquery has a row, the
+        // NULL probe's predicate is NULL and it drops.
         Assert.Equal(1, WeightOf(q.Current, 1, 100));
+        Assert.Equal(1, WeightOf(q.Current, null, 50));
+        Assert.Equal(2, q.Current.Count);
+
+        q.Table("vips").Insert(7);
+        q.Step();
+        Assert.Equal(-1, WeightOf(q.Current, null, 50));
         Assert.Equal(1, q.Current.Count);
     }
 

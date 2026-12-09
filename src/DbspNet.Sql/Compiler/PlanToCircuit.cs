@@ -2717,7 +2717,7 @@ public static partial class PlanToCircuit
                 return CompileJoin(builder, j, ctx);
 
             case AggregatePlan a:
-                return CompileAggregate(builder, a, ctx);
+                return WithEmptySetRow(builder, a, CompileAggregate(builder, a, ctx), ctx);
 
             case ScalarSubqueryJoinPlan s:
                 return CompileScalarSubqueryJoin(builder, s, ctx);
@@ -3242,6 +3242,7 @@ public static partial class PlanToCircuit
 
         IComparer<StructuralRow> order;
         Func<StructuralRow, long>? orderValueOf = null;
+        Func<StructuralRow, bool>? orderIsNull = null;
         var descending = false;
         if (plan.OrderKey is { } sk)
         {
@@ -3254,8 +3255,16 @@ public static partial class PlanToCircuit
 
             // Ordered frames (running and bounded) use the numeric order value for
             // the RANGE arithmetic; the resolver constrains the key to an integer
-            // or temporal type. A NULL key sorts to the low end of the value space.
-            orderValueOf = row => scalar(row) is { } v ? MonotoneKey.Extract(v) : long.MinValue;
+            // or temporal type. A NULL key sits at the end of the value space it
+            // sorts to (NullOrderValue).
+            var nullValue = NullOrderValue(sk);
+            orderValueOf = row => scalar(row) is { } v ? MonotoneKey.Extract(v) : nullValue;
+
+            // A real BIGINT or TIMESTAMP can hold that end value too: the operator tells them apart.
+            if (sk.Expression.Type.Nullable)
+            {
+                orderIsNull = row => scalar(row) is null;
+            }
         }
         else
         {
@@ -3301,7 +3310,8 @@ public static partial class PlanToCircuit
             snapshotCodec: codec,
             frontier: frontier,
             blockFormat: chunkFormat is null ? null : TraceBlockFormats.Create(SyntheticKeySchema(plan.PartitionKeys), plan.Input.Schema),
-            chunkFormat: chunkFormat), Z("trace.arrows", reshardPlace, codec)));
+            chunkFormat: chunkFormat,
+            orderIsNull: orderIsNull), Z("trace.arrows", reshardPlace, codec)));
     }
 
     /// <summary>
@@ -5268,14 +5278,13 @@ public static partial class PlanToCircuit
 
         if (plan.IsAnti)
         {
-            // Anti-semi-join via Z-set subtraction: keep outer rows that
-            // did NOT match. NULL-key outer rows were filtered above and
-            // never entered the join, so they don't appear in `outer` here
-            // either; they're consistently dropped, matching SQL's
-            // WHERE-NULL-drops semantics at the conjunct level. Difference is
-            // linear, so at W>1 the unshuffled outerNonNull and the key-sharded
-            // matched rows need not share a worker; the result is unpartitioned.
-            return builder.Difference(outerNonNull, matched);
+            // Anti-semi-join via Z-set subtraction: keep outer rows that did NOT match. A NULL key
+            // matches nothing, so an outer row with a NULL probe or correlation key is kept: a
+            // correlated NOT EXISTS over no rows is TRUE, and NOT IN's filter above (the resolver's
+            // LayerNullCountAndFilter) decides a NULL probe by whether the subquery is empty.
+            // Difference is linear, so at W>1 the unshuffled outer and the key-sharded matched rows
+            // need not share a worker; the result is unpartitioned.
+            return builder.Difference(outer, matched);
         }
 
         // A semi-join emits each outer row on the worker its probe tuple hashed to.
@@ -5806,6 +5815,75 @@ public static partial class PlanToCircuit
         }
 
         return mapped;
+    }
+
+    /// <summary>
+    /// The RANGE-frame order value of a NULL window key: the end of the value space the NULL rows
+    /// sort to under <paramref name="key"/>, so a frame holds them exactly when the sort puts them
+    /// before (or among) the current row. A value frame reads "before" as lower for ASC and higher for
+    /// DESC, so NULLS FIRST is the minimum for ASC and the maximum for DESC, and NULLS LAST the
+    /// reverse. A real BIGINT or TIMESTAMP can hold the same end value, so the window operator is
+    /// also told which rows' keys are NULL (<c>orderIsNull</c>): a NULL is then a peer group of its
+    /// own just outside every value, and a NULL row's bounded frame is exactly its NULL peers.
+    /// </summary>
+    internal static long NullOrderValue(SortKey key) => NullOrderValue(key.Descending, key.NullsFirst);
+
+    /// <inheritdoc cref="NullOrderValue(SortKey)"/>
+    internal static long NullOrderValue(bool descending, bool nullsFirst) =>
+        nullsFirst != descending ? long.MinValue : long.MaxValue;
+
+    /// <summary>
+    /// An aggregate without GROUP BY has one row even over no input: COUNT 0 and every other
+    /// aggregate NULL (<see cref="EmptySetRow"/>). The aggregate itself emits no row for an empty
+    /// group, so this adds the empty-set row as Feldera's <c>ExpandAggregateZero</c> does:
+    /// <c>output = aggregate − map(aggregate → zero) + zero</c>, the last term on the first tick only
+    /// (<see cref="CircuitBuilder.FirstTick{T}"/>). Each aggregate row in the delta takes one zero row
+    /// out or puts one back, so the zero row is in the view exactly while the aggregate's is not. At
+    /// W&gt;1 the aggregate's rows go to worker 0 first, where the first-tick row is added, so both
+    /// rows live on one worker.
+    /// </summary>
+    private static Stream<ZSet<StructuralRow, Z64>> WithEmptySetRow(
+        CircuitBuilder builder,
+        AggregatePlan plan,
+        Stream<ZSet<StructuralRow, Z64>> output,
+        CompileContext ctx)
+    {
+        if (plan.GroupKeys.Count > 0 || plan.Aggregates.Count == 0)
+        {
+            return output;
+        }
+
+        var zero = ctx.Codec.AdoptRow(null, EmptySetRow(plan));
+        if (ctx.Workers > 1)
+        {
+            output = GatherToWorkerZero(builder, output);
+        }
+
+        var first = builder.FirstTick(1L, 0L);
+        var withZero = builder.Apply(output, first, (delta, once) =>
+        {
+            var w = once;
+            foreach (var kv in delta)
+            {
+                w -= kv.Value.Value;
+            }
+
+            return w == 0 ? delta : delta + ZSet.Singleton(zero, new Z64(w));
+        });
+        return MarkGathered(ctx, Array.Empty<ResolvedExpression>(), withZero);
+    }
+
+    /// <summary>The row an aggregate without GROUP BY has over no input: each aggregate's empty value
+    /// (0 for the counts, NULL for the rest).</summary>
+    internal static object?[] EmptySetRow(AggregatePlan plan)
+    {
+        var vs = new object?[plan.Aggregates.Count];
+        for (var i = 0; i < vs.Length; i++)
+        {
+            vs[i] = BuildSqlAggregator(plan.Aggregates[i]).EmptyValue;
+        }
+
+        return vs;
     }
 
     /// <summary>

@@ -2,7 +2,10 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using Apache.Arrow;
 using DbspNet.Arrow;
+using DbspNet.Core.Algebra;
+using DbspNet.Core.Collections;
 using DbspNet.Sql.Compiler;
+using DbspNet.Sql.TypeSystem;
 
 namespace DbspNet.Tests.EndToEnd.RandomPrograms;
 
@@ -389,5 +392,185 @@ public sealed class RandomProgramOracleTests
 
         Assert.Equal([5, 5, 3, 3], workers);
         Assert.Equal(2, engine.Executed);
+    }
+
+    // ---- The DuckDB reference oracle (docs/design-robustness.md, Phase 1, oracle 3) ----
+
+    private static Clast.DatabaseDecimal.Values.Decimal128 Dec(string text, int precision, int scale) =>
+        Clast.DatabaseDecimal.Text.DecimalText.ParseDecimal128(text.AsSpan(), Clast.DatabaseDecimal.DecimalType.Numeric(precision, scale));
+
+    private static RandomProgram Reference(string family, string sql, params object?[][] rows) =>
+        new(TypeFamily.ByName(family), 0, Signed: false, [new ProgramView("v1", sql, sql)], [[new Push("a", [.. rows.Select(r => (r, 1L))])]]);
+
+    /// <summary>The comparison diverges, or cannot run (DuckDB refuses the translated DDL).</summary>
+    private static bool Diverges(RandomProgram program, DuckDbDialect dialect)
+    {
+        try
+        {
+            return DuckDbReference.Run(program, dialect: dialect).Diverged;
+        }
+        catch (DuckDB.NET.Data.DuckDBException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>A program each dialect entry is needed for: it agrees with the entry and diverges without it.</summary>
+    private static readonly Dictionary<string, RandomProgram> EntryPrograms = new(StringComparer.Ordinal)
+    {
+        ["append-only"] = Reference("int", "SELECT k, x FROM a", [1, 2, 3L, 0]),
+        ["regexp-like"] = Reference("varchar", "SELECT k FROM a WHERE REGEXP_LIKE(x, '^[ab]')", [1, "ab", "b", 0], [2, "c", "b", 0]),
+        ["similar-to"] = Reference("varchar", "SELECT k FROM a WHERE x SIMILAR TO '(a|b)%'", [1, "ab", "b", 0]),
+        ["integer-division"] = Reference("int", "SELECT k, x / NULLIF(z, 0) AS e FROM a", [1, 7, 0L, 2]),
+        ["boolean-text"] = Reference("boolean", "SELECT k, CAST(x AS VARCHAR) AS e FROM a", [1, true, false, 0]),
+        ["decimal-avg"] = Reference("decimal", "SELECT k, AVG(x) AS m FROM a GROUP BY k", [1, Dec("1.00", 9, 2), Dec("1", 12, 4), 0], [1, Dec("2.00", 9, 2), Dec("1", 12, 4), 0]),
+        ["decimal-division"] = Reference("decimal", "SELECT k, x / NULLIF(y, 0) AS e FROM a", [1, Dec("1.00", 9, 2), Dec("3", 12, 4), 0]),
+        ["double-text"] = Reference("double", "SELECT k, CAST(x AS VARCHAR) AS e FROM a", [1, 1e300, 0.0, 0]),
+        ["sign-nan"] = Reference("double", "SELECT k, SIGN(x) AS g FROM a", [1, double.NaN, 0.0, 0]),
+        ["decimal-multiply-int64"] = Reference("decimal", "SELECT k, x * y AS g FROM a", [1, Dec("1234567.89", 9, 2), Dec("12345678.1234", 12, 4), 0]),
+        ["null-order"] = Reference("int", "SELECT k, x FROM a ORDER BY x DESC LIMIT 1", [1, null, 0L, 0], [2, 5, 0L, 0]),
+    };
+
+    public static TheoryData<string> DialectEntries() => [.. EntryPrograms.Keys];
+
+    [Theory]
+    [MemberData(nameof(DialectEntries))]
+    public void Reference_EveryDialectEntry_IsNeeded(string id)
+    {
+        var program = EntryPrograms[id];
+        var divergence = DuckDbReference.Run(program).Divergence;
+        Assert.True(divergence is null, divergence);
+        Assert.False(Diverges(program, DuckDbDialect.Default));
+        Assert.True(Diverges(program, DuckDbDialect.Default.Without(id)));
+    }
+
+    /// <summary>REGEXP_REPLACE without the 'g' flag replaces the first match, ours and DuckDB's alike
+    /// (PostgreSQL's rule), so the comparison takes it untranslated. Feldera replaces every match: an
+    /// open question in docs/design-robustness.md.</summary>
+    [Fact]
+    public void Reference_RegexpReplace_ReplacesTheFirstMatch_AsDuckDbDoes()
+    {
+        var o = DuckDbReference.Run(Reference("varchar", "SELECT k, REGEXP_REPLACE(x, 'a', 'Q') AS e FROM a", [1, "a%a", "b", 0]));
+        Assert.True(o.Divergence is null, o.Divergence);
+        Assert.Equal(1, o.Compared);
+    }
+
+    /// <summary>An error-only difference excuses one side's failure, not the view: with nothing failing,
+    /// the view is compared.</summary>
+    [Theory]
+    [InlineData("double", "SELECT k, SIGN(x) AS g FROM a")]
+    [InlineData("decimal", "SELECT k, x * y AS g FROM a")]
+    public void Reference_AnErrorOnlyDifference_StillComparesTheView(string family, string sql)
+    {
+        object?[] row = family == "double" ? [1, -2.0, 0.0, 0] : [1, Dec("1.50", 9, 2), Dec("2.0001", 12, 4), 0];
+        var o = DuckDbReference.Run(Reference(family, sql, row));
+        Assert.True(o.Divergence is null, o.Divergence);
+        Assert.Equal(1, o.Compared);
+        Assert.Empty(o.Excluded);
+    }
+
+    /// <summary>Every entry has a program above, except the thread count, which changes no result.</summary>
+    [Fact]
+    public void Reference_EveryDialectEntry_IsChecked()
+    {
+        var checkedIds = EntryPrograms.Keys.Append("threads");
+        Assert.Equal(DuckDbDialect.Default.Ids.Order(StringComparer.Ordinal), checkedIds.Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void Reference_ExactNumerics_CompareByValue()
+    {
+        var bigint = new SqlBigintType(true);
+        Assert.Equal(DuckDbReference.OurKey(5L, bigint), DuckDbReference.DuckValueKey(new System.Numerics.BigInteger(5), "HugeInt", bigint));
+        Assert.Equal(DuckDbReference.OurKey(5, new SqlIntegerType(true)), DuckDbReference.DuckValueKey((sbyte)5, "TinyInt", bigint));
+        var d92 = new SqlDecimalType(9, 2, true);
+        Assert.Equal(DuckDbReference.OurKey(Dec("1.25", 9, 2), d92), DuckDbReference.DuckValueKey(1.2500m, "Decimal", d92));
+        Assert.Equal(DuckDbReference.OurKey(Dec("-3.00", 9, 2), d92), DuckDbReference.DuckValueKey(-3L, "BigInt", d92));
+        Assert.NotEqual(DuckDbReference.OurKey(Dec("1.25", 9, 2), d92), DuckDbReference.DuckValueKey(1.26m, "Decimal", d92));
+
+        // A DOUBLE is not an exact numeric.
+        Assert.NotEqual(DuckDbReference.OurKey(1.0, new SqlDoubleType(true)), DuckDbReference.DuckValueKey(1m, "Decimal", d92));
+    }
+
+    [Fact]
+    public void Reference_ATimestampAtMidnight_IsADate_OnlyForADateColumn()
+    {
+        var date = new SqlDateType(true);
+        var stamp = new SqlTimestampType(true);
+        Assert.Equal(DuckDbReference.OurKey(Date32.Parse("2023-01-31"), date),
+            DuckDbReference.DuckValueKey(new DateTime(2023, 1, 31), "Timestamp", date));
+        Assert.NotEqual(DuckDbReference.OurKey(Date32.Parse("2023-01-31"), date),
+            DuckDbReference.DuckValueKey(new DateTime(2023, 1, 31, 1, 0, 0), "Timestamp", date));
+        Assert.Equal(DuckDbReference.OurKey(Timestamp.Parse("2023-01-31 00:00:00"), stamp),
+            DuckDbReference.DuckValueKey(new DateTime(2023, 1, 31), "Timestamp", stamp));
+    }
+
+    /// <summary>A DuckDB INTERVAL keeps days apart from microseconds; ours folds them in.</summary>
+    [Fact]
+    public void Reference_IntervalDays_FoldIntoMicroseconds()
+    {
+        var program = Reference("temporal", "SELECT k, y - CAST(x AS TIMESTAMP) AS d FROM a",
+            [1, Date32.Parse("2023-01-01"), Timestamp.Parse("2023-01-03 04:05:06"), 0]);
+        var o = DuckDbReference.Run(program);
+        Assert.Null(o.Divergence);
+        Assert.Equal(1, o.Compared);
+    }
+
+    [Fact]
+    public void Reference_OneSideFailingAlone_IsADivergence()
+    {
+        var ok = Reference("int", "SELECT k, x FROM a", [1, 2, 3L, 0]);
+        var ours = DuckDbReference.Run(ok, ours: _ => throw new OverflowException("injected"));
+        Assert.Contains("the batch oracle failed and DuckDB did not", ours.Divergence, StringComparison.Ordinal);
+
+        var overflow = Reference("int", "SELECT k, x * 2 AS e FROM a", [1, int.MaxValue, 0L, 0]);
+        var both = DuckDbReference.Run(overflow);
+        Assert.Null(both.Divergence);
+        Assert.Equal(1, both.BothFailed);
+
+        var duck = DuckDbReference.Run(overflow, ours: _ => ZSet<StructuralRow, Z64>.Empty);
+        Assert.Contains("DuckDB failed and the batch oracle did not", duck.Divergence, StringComparison.Ordinal);
+    }
+
+    /// <summary>DuckDB prunes a column the second view does not read, so it may never evaluate what
+    /// failed: a view over a view both failed on is counted, not compared.</summary>
+    [Fact]
+    public void Reference_AViewOverAFailedView_IsNotCompared()
+    {
+        var v1 = "SELECT k, x * 2 AS e FROM a";
+        var v2 = "SELECT k FROM v1";
+        var program = new RandomProgram(TypeFamily.ByName("int"), 0, Signed: false,
+            [new ProgramView("v1", v1, v1), new ProgramView("v2", v2, $"WITH v1 AS ({v1}) {v2}")],
+            [[new Push("a", [([1, int.MaxValue, 0L, 0], 1L)])]]);
+        var o = DuckDbReference.Run(program);
+        Assert.Null(o.Divergence);
+        Assert.Equal((1, 1, 0), (o.BothFailed, o.OverFailed, o.Compared));
+    }
+
+    [Fact]
+    public void Reference_ANegativeFinalWeight_SkipsTheProgram()
+    {
+        var sql = "SELECT k, x FROM a";
+        var program = new RandomProgram(TypeFamily.ByName("int"), 0, Signed: true, [new ProgramView("v1", sql, sql)],
+            [[new Push("a", [([1, 2, 3L, 0], -1L)])]]);
+        var o = DuckDbReference.Run(program);
+        Assert.Null(o.Divergence);
+        Assert.NotNull(o.Skipped);
+        Assert.Equal(0, o.Compared);
+    }
+
+    /// <summary>A row of weight 2 is loaded twice, and the comparison sees the multiplicity.</summary>
+    [Fact]
+    public void Reference_LoadsABag_AndComparesMultiplicities()
+    {
+        var sql = "SELECT k, x FROM a";
+        var program = new RandomProgram(TypeFamily.ByName("int"), 0, Signed: false, [new ProgramView("v1", sql, sql)],
+            [[new Push("a", [([1, 2, 3L, 0], 2L)])]]);
+        var o = DuckDbReference.Run(program);
+        Assert.Null(o.Divergence);
+        Assert.Equal(1, o.Compared);
+
+        var once = DuckDbReference.Run(program, ours: _ => ZSet.Singleton(new StructuralRow([1, 2]), new Z64(1)));
+        Assert.Contains("expected x1, got x2", once.Divergence, StringComparison.Ordinal);
     }
 }

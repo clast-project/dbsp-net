@@ -53,3 +53,10 @@ internal sealed class FusedSlotOp<T>(Stream<T> input, Stream<T> output, Type slo
 
     public void Step() => output.SetCurrent(input.Current);
 }
+
+/// <summary>The source of <see cref="CircuitBuilder.FirstTick{T}"/>: <c>first</c> while the circuit's tick
+/// count is 0 (on the one replica that emits it), <c>rest</c> otherwise.</summary>
+internal sealed class FirstTickOp<T>(RootCircuit root, Stream<T> output, T first, T rest, bool emits) : IOperator
+{
+    public void Step() => output.SetCurrent(emits && root.TickCount == 0 ? first : rest);
+}

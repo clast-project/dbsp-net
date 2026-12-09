@@ -61,6 +61,7 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
     private readonly Func<StructuralRow, long>? _monotoneKey;
     private readonly bool _cloneDeltas = DeltaPoolMode.Enabled;
     private readonly Func<IReadOnlyList<object?>, bool>? _residual;
+    private readonly DeferredResidualErrors<Z64> _residualErrors = new();
     private readonly Candidate? _candidate;
     private readonly BlockedJoinOutput _outputMode;
 
@@ -143,6 +144,7 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
             _left.Probe(key, ref visitor);
         }
 
+        _residualErrors.ThrowIfAny();
         var result = builder.Build();
         _lastOutputSize = result.Count;
         _output.SetCurrent(result);
@@ -150,6 +152,23 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
         Array.Clear(_decodedLhs);
         Array.Clear(_decodedRhs);
         CollectGarbage();
+    }
+
+    // The residual on one candidate pair. A data error is held against the pair (its cells: key,
+    // left row, right row) at its weight in this term, and raised after both terms only if the
+    // pair's weights do not cancel (DeferredResidualErrors): a pair that exists in neither state
+    // must not fail the step.
+    private bool Passes(IReadOnlyList<object?> candidate, Z64 weight)
+    {
+        try
+        {
+            return _residual!(candidate);
+        }
+        catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
+        {
+            _residualErrors.Defer(new StructuralRow([.. candidate]), weight, e);
+            return false;
+        }
     }
 
     // The trace keeps the delta; a pooled one is reused next tick, so take a copy.
@@ -282,7 +301,7 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
             op._candidate?.Right(value);
             foreach (var (left, leftWeight) in delta)
             {
-                if (op._residual is { } residual && !residual(op._candidate!.Left(left)))
+                if (op._residual is not null && !op.Passes(op._candidate!.Left(left), Z64.Multiply(leftWeight, weight)))
                 {
                     continue;
                 }
@@ -313,7 +332,7 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
 
             foreach (var (left, leftWeight) in delta)
             {
-                if (op._residual is { } residual && !residual(op._candidate!.Left(left)))
+                if (op._residual is not null && !op.Passes(op._candidate!.Left(left), Z64.Multiply(leftWeight, weight)))
                 {
                     continue;
                 }
@@ -337,7 +356,7 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
             op._candidate?.Left(value);
             foreach (var (right, rightWeight) in delta)
             {
-                if (op._residual is { } residual && !residual(op._candidate!.Right(right)))
+                if (op._residual is not null && !op.Passes(op._candidate!.Right(right), Z64.Multiply(weight, rightWeight)))
                 {
                     continue;
                 }
@@ -394,7 +413,7 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
             StructuralRow? leftRow = null;
             foreach (var (right, rightWeight) in delta)
             {
-                if (op._residual is { } residual && !residual(op._candidate!.Right(right)))
+                if (op._residual is not null && !op.Passes(op._candidate!.Right(right), Z64.Multiply(weight, rightWeight)))
                 {
                     continue;
                 }

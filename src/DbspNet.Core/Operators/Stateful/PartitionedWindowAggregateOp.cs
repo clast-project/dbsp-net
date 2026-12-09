@@ -57,6 +57,11 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
     private readonly Func<TInRow, TKey> _partitionOf;
     private readonly IComparer<TInRow> _order;
     private readonly Func<TInRow, long>? _orderValueOf;
+
+    // Whether a row's ORDER BY key is NULL (null when the key cannot be). A NULL key's order value
+    // is an end of the long range (PlanToCircuit.NullOrderValue), which a real BIGINT or TIMESTAMP
+    // can also hold; TieOf tells them apart, so a NULL is its own peer group outside every value.
+    private readonly Func<TInRow, bool>? _orderIsNull;
     private readonly long? _preceding;
     private readonly bool _descending;
     private readonly IAggregator<TInRow, TAgg> _aggregator;
@@ -120,7 +125,8 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
         IZSetTraceCodec<TInRow, Z64>? snapshotCodec = null,
         IFrontier? frontier = null,
         Blocks.ITraceBlockFormat? blockFormat = null,
-        Blocks.ITraceBlockFormat? chunkFormat = null)
+        Blocks.ITraceBlockFormat? chunkFormat = null,
+        Func<TInRow, bool>? orderIsNull = null)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(output);
@@ -132,8 +138,13 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
         _input = input;
         _output = output;
         _partitionOf = partitionOf;
-        _order = order;
         _orderValueOf = orderValueOf;
+        _orderIsNull = orderValueOf is null ? null : orderIsNull;
+
+        // Rows are held ascending by order value, ties in _order. Ascending, _order already puts a NULL
+        // on the side of a real extreme its value sits at (NULLS FIRST at long.MinValue, LAST at
+        // long.MaxValue); descending, it puts it on the other side, so the tie comparer flips that.
+        _order = _orderIsNull is not null && descending ? new TieFirst(order, TieOf, orderValueOf!) : order;
         _preceding = preceding;
         _descending = descending;
         _aggregator = aggregator;
@@ -386,6 +397,34 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
     // A row of a touched partition before (Old) and after (New) the delta; a weight of zero is
     // absence on that side.
     private readonly record struct Entry(TInRow Row, long Old, long New, long Value);
+
+    /// <summary>Where a row sits among the rows of its order value: -1 for a NULL key at
+    /// long.MinValue, +1 for one at long.MaxValue, 0 for a value. (Value, tie) is the row's place in
+    /// the ascending value order, a NULL outside every real value, the extremes included.</summary>
+    private int TieOf(TInRow row) =>
+        _orderIsNull is { } isNull && isNull(row) ? (_orderValueOf!(row) == long.MaxValue ? 1 : -1) : 0;
+
+    // Only a row at an end of the long range can be a NULL key, so most rows skip the key read.
+    private int TieOf(in Entry e) => e.Value is long.MinValue or long.MaxValue ? TieOf(e.Row) : 0;
+
+    private static int CompareAt(long value, int tie, long otherValue, int otherTie)
+    {
+        var c = value.CompareTo(otherValue);
+        return c != 0 ? c : tie.CompareTo(otherTie);
+    }
+
+    /// <summary>The total order, except between a NULL key and a value row at the same order value
+    /// (the end of the long range the NULL sits at): there the tie decides, -1 below and +1 above.
+    /// Every other pair keeps the total order, so the comparer only refines ties of the value.</summary>
+    private sealed class TieFirst(IComparer<TInRow> inner, Func<TInRow, int> tieOf, Func<TInRow, long> valueOf) : IComparer<TInRow>
+    {
+        public int Compare(TInRow? x, TInRow? y)
+        {
+            var tx = tieOf(x!);
+            var ty = tieOf(y!);
+            return tx != ty && valueOf(x!) == valueOf(y!) ? tx.CompareTo(ty) : inner.Compare(x, y);
+        }
+    }
 
     /// <summary>The union of a partition's rows before and after the delta, each with both
     /// weights, ascending by order value with ties in the total order — the order every output
@@ -670,8 +709,8 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
                 continue;
             }
 
-            var old = e.Old != 0 ? _widen(e.Row, whole ? wholeOld : _aggregator.Compute(FrameFor(rows, e.Value, old: true))) : default;
-            var now = e.New != 0 ? _widen(e.Row, whole ? wholeNew : _aggregator.Compute(FrameFor(rows, e.Value, old: false))) : default;
+            var old = e.Old != 0 ? _widen(e.Row, whole ? wholeOld : _aggregator.Compute(FrameFor(rows, e, old: true))) : default;
+            var now = e.New != 0 ? _widen(e.Row, whole ? wholeNew : _aggregator.Compute(FrameFor(rows, e, old: false))) : default;
             EmitRowDiff(builder, old, e.Old, now, e.New);
         }
     }
@@ -688,8 +727,9 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
         while (i < rows.Count)
         {
             var v = rows[i].Value;
+            var t = TieOf(rows[i]);
             var j = i;
-            while (j < rows.Count && rows[j].Value == v)
+            while (j < rows.Count && rows[j].Value == v && TieOf(rows[j]) == t)
             {
                 var e = rows[j];
                 if (e.Old != 0)
@@ -745,8 +785,9 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
         while (i < seq.Count)
         {
             var v = seq[i].Value;
+            var t = TieOf(seq[i]);
             var j = i;
-            while (j < seq.Count && seq[j].Value == v)
+            while (j < seq.Count && seq[j].Value == v && TieOf(seq[j]) == t)
             {
                 var e = seq[j];
                 if (e.Old != 0)
@@ -788,29 +829,45 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
         }
     }
 
-    /// <summary>The frame multiset (one side of the delta) for a row at order value
-    /// <paramref name="v"/> over the ascending-by-value <paramref name="rows"/>.</summary>
-    private ZSet<TInRow, Z64> FrameFor(List<Entry> rows, long v, bool old)
+    /// <summary>The frame multiset (one side of the delta) for the row <paramref name="at"/> over the
+    /// ascending-by-(value, tie) <paramref name="rows"/>. Frame ends are (value, tie) points, so a
+    /// NULL key is a peer group outside every value: a value row's bounded frame never reaches it,
+    /// a NULL row's bounded frame is its NULL peers, and a running frame takes the NULLs only when
+    /// they sort before the row.</summary>
+    private ZSet<TInRow, Z64> FrameFor(List<Entry> rows, Entry at, bool old)
     {
+        var v = at.Value;
+        var tie = TieOf(at);
         long lo, hi;
+        int loTie, hiTie;
         if (_preceding is null)
         {
-            // Running.
-            lo = _descending ? v : long.MinValue;
-            hi = _descending ? long.MaxValue : v;
+            // Running: from the start of the order to the row's peers (DESC: the ascending list's end).
+            (lo, loTie, hi, hiTie) = _descending ? (v, tie, long.MaxValue, 1) : (long.MinValue, -1, v, tie);
+        }
+        else if (tie != 0)
+        {
+            (lo, loTie, hi, hiTie) = (v, tie, v, tie);
         }
         else
         {
-            // Bounded.
-            lo = _descending ? v : v - _preceding.Value;
-            hi = _descending ? v + _preceding.Value : v;
+            // Bounded, over values only. Saturating keeps the bounds in range at the ends.
+            (lo, loTie, hi, hiTie) = _descending
+                ? (v, 0, Saturating(v, _preceding.Value), 0)
+                : (Saturating(v, -_preceding.Value), 0, v, 0);
         }
 
         var entries = new List<(TInRow, Z64)>();
         foreach (var r in rows)
         {
             var w = old ? r.Old : r.New;
-            if (w != 0 && r.Value >= lo && r.Value <= hi)
+            if (w == 0)
+            {
+                continue;
+            }
+
+            var rt = TieOf(r);
+            if (CompareAt(r.Value, rt, lo, loTie) >= 0 && CompareAt(r.Value, rt, hi, hiTie) <= 0)
             {
                 entries.Add((r.Row, new Z64(w)));
             }
@@ -876,6 +933,8 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
             {
                 // bucket is ascending by order value (ascending frame ⇒ _order
                 // refines the value), so stop once we reach the threshold.
+                // The key is never NULL here: a frontier comes from a LATENESS column, which the
+                // resolver requires to be NOT NULL.
                 if (_orderValueOf(row) >= threshold)
                 {
                     break;

@@ -154,7 +154,15 @@ public class InvalidUtf8Tests
 
         q.Step();
         Accumulate(q, net);
-        Assert.Empty(net);
+        if (sql.Contains("COUNT(DISTINCT", StringComparison.Ordinal))
+        {
+            // A global aggregate over no rows is its empty-set row: COUNT 0.
+            Assert.Equal(0L, Assert.Single(net).Key[0]);
+        }
+        else
+        {
+            Assert.Empty(net);
+        }
     }
 
     [Theory]

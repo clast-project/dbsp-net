@@ -25,14 +25,18 @@ The random-program oracles (`tests/DbspNet.Tests/EndToEnd/RandomPrograms`, Phase
 check each one after every tick, incremental ≡ batch and W=1 ≡ W=N. A second test checks serial
 runner ≡ parallel runner. Two checkpoint-chaos tests interrupt the same programs: they checkpoint at
 ticks (or runner batches) the seed picks, restore or re-shard, and must match the uninterrupted run.
+The reference test (`BatchOracleEqualsDuckDb`) compares each program's final views with DuckDB's,
+run in-process from the `DuckDB.NET.Data.Full` package, a test-only dependency with native
+libraries for linux-x64, linux-arm64 and osx; every CI job that runs the test suite loads it.
 The tests carry `[Trait("Category", "RandomPrograms")]`.
 
 - **PR CI** runs a fixed-seed subset in `build-test`, as part of the full suite: 30 programs per
-  family and stream mode, and 30 runner programs per family; and for checkpoint chaos, 15 engine
-  programs per family and stream mode and 15 runner programs per family. It takes a few seconds.
+  family and stream mode, and 30 runner programs per family; for checkpoint chaos, 15 engine
+  programs per family and stream mode and 15 runner programs per family; and for the DuckDB
+  reference, 30 programs per family and stream mode. It takes a few seconds.
 - **The nightly `random-programs` job** sets `DBSPNET_RANDOM_PROGRAMS=4000` (per family and stream
-  mode; the runner test takes a quarter of that, engine checkpoint chaos a quarter, runner
-  checkpoint chaos an eighth) and `DBSPNET_RANDOM_SEED` to the run id. The seed
+  mode, as does the DuckDB reference; the runner test takes a quarter of that, engine checkpoint
+  chaos a quarter, runner checkpoint chaos an eighth) and `DBSPNET_RANDOM_SEED` to the run id. The seed
   is the same on x64 and arm64, so a failure on one only is an architecture difference. The step
   summary records the seed. A failure is red, and `record-flakes` files it like any failed test.
   Triage relabels a real divergence `bug`.
@@ -54,7 +58,9 @@ The tests carry `[Trait("Category", "RandomPrograms")]`.
   algorithm, which gives the same sequence on every runtime and architecture.
 - **A real divergence** gets a fix and a regression test in `RandomProgramFindingsTests` that fails
   with the fix undone. If the divergence is deliberate, it is listed with its reason in
-  design-robustness.md, Phase 1. Never widen the comparison to make one pass. The comparison is
+  design-robustness.md, Phase 1; a deliberate difference from DuckDB also goes into
+  `DuckDbReference.Differences` (or, for a spelling, `Rewrites`) with a program in
+  `RandomProgramOracleTests` that needs it. Never widen the comparison to make one pass. The comparison is
   exact under the engine's own row equality: a double's -0.0 is 0.0 and every NaN is one value.
 
 ## Flaky tests

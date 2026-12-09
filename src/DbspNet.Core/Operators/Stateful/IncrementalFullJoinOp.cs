@@ -72,6 +72,7 @@ internal sealed class IncrementalFullJoinOp<TKey, TLeft, TRight, TOut, TWeight> 
     // A non-equi ON conjunct (docs/design-flat-trace-state.md §3.30): match-presence per
     // (key, preserved row), on each side.
     private readonly Func<TKey, TLeft, TRight, bool>? _residual;
+    private readonly DeferredResidualErrors<TWeight> _residualErrors = new();
     private readonly Func<TKey, TRight, TLeft, bool>? _residualFromRight;
     private long _lastGcFrontier = long.MinValue;
     private long _gcDropped;
@@ -169,7 +170,7 @@ internal sealed class IncrementalFullJoinOp<TKey, TLeft, TRight, TOut, TWeight> 
 
             if (_residual is { } residual)
             {
-                ResidualOuterJoin.JoinInto(builder, key, oldL, dlK, drK, newR, residual, _joinCombine);
+                ResidualOuterJoin.JoinInto(builder, key, oldL, dlK, drK, newR, residual, _joinCombine, _residualErrors);
                 ResidualOuterJoin.PadInto(builder, key, oldL, dlK, oldR, drK, newR, residual, _nullPadRightCombine);
                 ResidualOuterJoin.PadInto(builder, key, oldR, drK, oldL, dlK, newL, _residualFromRight!, _nullPadLeftCombine);
                 continue;
@@ -222,6 +223,7 @@ internal sealed class IncrementalFullJoinOp<TKey, TLeft, TRight, TOut, TWeight> 
             }
         }
 
+        _residualErrors.ThrowIfAny();
         var result = builder.Build();
         _lastOutputSize = result.Count;
         _output.SetCurrent(result);

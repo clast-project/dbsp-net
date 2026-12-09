@@ -3,6 +3,7 @@
 using System.Linq.Expressions;
 using System.Reflection;
 using Clast.DatabaseDecimal.Values;
+using DbspNet.Core.Collections;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
 
@@ -631,7 +632,7 @@ internal static class TypedBuiltinRuntime
         var best = args[0];
         for (var i = 1; i < args.Length; i++)
         {
-            if (args[i].CompareTo(best) > 0) best = args[i];
+            if (SqlComparer<T>.Compare(args[i], best) > 0) best = args[i];
         }
 
         return best;
@@ -643,7 +644,7 @@ internal static class TypedBuiltinRuntime
         var best = args[0];
         for (var i = 1; i < args.Length; i++)
         {
-            if (args[i].CompareTo(best) < 0) best = args[i];
+            if (SqlComparer<T>.Compare(args[i], best) < 0) best = args[i];
         }
 
         return best;
@@ -694,7 +695,7 @@ internal static class TypedBuiltinRuntime
         {
             if (!a.HasValue) continue;
             var v = a.GetValueOrDefault();
-            if (!hasBest || v.CompareTo(best) > 0) { best = v; hasBest = true; }
+            if (!hasBest || SqlComparer<T>.Compare(v, best) > 0) { best = v; hasBest = true; }
         }
 
         return hasBest ? best : null;
@@ -709,7 +710,7 @@ internal static class TypedBuiltinRuntime
         {
             if (!a.HasValue) continue;
             var v = a.GetValueOrDefault();
-            if (!hasBest || v.CompareTo(best) < 0) { best = v; hasBest = true; }
+            if (!hasBest || SqlComparer<T>.Compare(v, best) < 0) { best = v; hasBest = true; }
         }
 
         return hasBest ? best : null;

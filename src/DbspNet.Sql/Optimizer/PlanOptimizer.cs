@@ -469,6 +469,14 @@ public static class PlanOptimizer
             return agg;
         }
 
+        // DBSPNET_SIGNED_INPUTS: rows that differ only in a dropped column, at +1 and -1, cancel
+        // once narrowed, so a group key or argument that would raise a data error on them in the
+        // plan as written is never evaluated (as in PruneJoinInputs).
+        if (SignedInputsMode.Enabled && !NonLinearNarrowingAllowed(agg.Input) && ParentMayRaise(agg))
+        {
+            return agg;
+        }
+
         // Collect every input column the aggregate references.
         var used = new HashSet<int>();
         foreach (var g in agg.GroupKeys)
@@ -659,6 +667,17 @@ public static class PlanOptimizer
             return parent;
         }
 
+        // DBSPNET_SIGNED_INPUTS, likewise for errors: two rows that differ only in a pruned column,
+        // at +1 and -1, cancel once narrowed, so an expression over them that would raise a data
+        // error (a checked INTEGER overflow, a bad cast) in the plan as written is never evaluated.
+        // So a join whose residual, or whose parent's expressions, may raise keeps its whole rows
+        // (found by the random-program oracles, docs/design-robustness.md Phase 1, finding 9).
+        if (SignedInputsMode.Enabled && !NonLinearNarrowingAllowed(join)
+            && (MayRaise(join.Residual) || ParentMayRaise(parent)))
+        {
+            return parent;
+        }
+
         var leftCount = join.Left.Schema.Count;
         var rightCount = join.Right.Schema.Count;
         var total = leftCount + rightCount;
@@ -766,6 +785,32 @@ public static class PlanOptimizer
             _ => parent,
         };
     }
+
+    // Whether a parent of a join evaluates an expression on the join's rows that may raise.
+    private static bool ParentMayRaise(LogicalPlan parent) => parent switch
+    {
+        ProjectPlan p => p.Projections.Any(item => MayRaise(item.Expression)),
+        AggregatePlan a => a.GroupKeys.Any(MayRaise) || a.Aggregates.Any(call => MayRaise(call.Argument)),
+        _ => false,
+    };
+
+    /// <summary>
+    /// Whether evaluating <paramref name="e"/> may raise a data error. Conservative: only column
+    /// and literal reads, comparisons, AND / OR / NOT, IS NULL and safe casts are known not to;
+    /// any other node (arithmetic, a cast, a function call, CASE, IN) is assumed to.
+    /// </summary>
+    internal static bool MayRaise(ResolvedExpression? e) => e switch
+    {
+        null or ResolvedColumn or ResolvedLiteral or ResolvedCorrelationRef => false,
+        ResolvedBinary b when b.Operator is BinaryOperator.Equal or BinaryOperator.NotEqual
+            or BinaryOperator.Less or BinaryOperator.LessEqual or BinaryOperator.Greater
+            or BinaryOperator.GreaterEqual or BinaryOperator.And or BinaryOperator.Or
+            => MayRaise(b.Left) || MayRaise(b.Right),
+        ResolvedUnary { Operator: UnaryOperator.Not } u => MayRaise(u.Operand),
+        ResolvedIsNull n => MayRaise(n.Operand),
+        ResolvedCast { Safe: true } c => MayRaise(c.Operand),
+        _ => true,
+    };
 
     private static HashSet<int> ReferencedOutputColumns(LogicalPlan parent)
     {

@@ -124,6 +124,73 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
             + "Shrunk program:\n" + shrunk.Describe());
     }
 
+    /// <summary>
+    /// The reference oracle (<see cref="DuckDbReference"/>): every view of the program, evaluated by the
+    /// batch oracle over the final tables, must equal DuckDB's result over the same rows, except views
+    /// that a listed dialect difference covers. Signed programs whose final tables hold a negative
+    /// weight are skipped (a bag has no negative multiplicity). As many programs as the plain oracle.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Families))]
+    public void BatchOracleEqualsDuckDb(string family, bool signedStream)
+    {
+        var f = TypeFamily.ByName(family);
+        var settings = DbspNetSettings.Current;
+        var count = settings.RandomPrograms ?? PrPrograms;
+        var baseSeed = settings.RandomSeed ?? PrSeed;
+        var coverage = new Coverage();
+        var failures = new ConcurrentBag<(long Seed, string Message)>();
+        var sw = Stopwatch.StartNew();
+
+        Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = Parallelism(settings) }, i =>
+        {
+            var seed = baseSeed + i;
+            var program = RandomProgram.Generate(f, seed, signedStream);
+            try
+            {
+                var o = DuckDbReference.Run(program);
+                coverage.Record(o);
+                if (o.Diverged)
+                {
+                    failures.Add((seed, o.Divergence!));
+                }
+            }
+            catch (Exception ex)
+            {
+                failures.Add((seed, $"the comparison did not run: {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}"));
+            }
+        });
+
+        var what = signedStream ? "signed" : "well-formed";
+        output.WriteLine($"{family} ({what}, DuckDB): {count} programs from seed {baseSeed} in {sw.Elapsed.TotalSeconds:F1} s");
+        output.WriteLine(coverage.ToString());
+        if (failures.IsEmpty)
+        {
+            return;
+        }
+
+        var (firstSeed, firstMessage) = failures.OrderBy(x => x.Seed).First();
+        var failing = RandomProgram.Generate(f, firstSeed, signedStream);
+        var shrunk = ProgramOracle.Shrink(failing, p => DuckDbReference.Run(p).Diverged);
+        string shrunkMessage;
+        try
+        {
+            shrunkMessage = DuckDbReference.Run(shrunk).Divergence ?? firstMessage;
+        }
+        catch (Exception ex)
+        {
+            shrunkMessage = ex.ToString();
+        }
+
+        Assert.Fail(
+            $"random program seed {firstSeed} ({family}, {what} stream) differs from DuckDB; "
+            + $"{failures.Count} of {count} programs failed (seeds {string.Join(", ", failures.Select(x => x.Seed).Order().Take(10))}).\n"
+            + $"Replay: DBSPNET_RANDOM_SEED={firstSeed} DBSPNET_RANDOM_PROGRAMS=1 dotnet test tests/DbspNet.Tests "
+            + $"--filter \"FullyQualifiedName~{nameof(RandomProgramTests)}.{nameof(BatchOracleEqualsDuckDb)}\"\n"
+            + shrunkMessage + "\n"
+            + "Shrunk program:\n" + shrunk.Describe());
+    }
+
     public static TheoryData<string> FamilyNames()
     {
         var data = new TheoryData<string>();

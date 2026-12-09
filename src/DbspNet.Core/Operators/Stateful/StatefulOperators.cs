@@ -382,7 +382,8 @@ public static class StatefulOperators
         IZSetTraceCodec<StructuralRow, Z64>? snapshotCodec,
         IFrontier? frontier,
         Blocks.ITraceBlockFormat? blockFormat,
-        Blocks.ITraceBlockFormat? chunkFormat = null)
+        Blocks.ITraceBlockFormat? chunkFormat = null,
+        Func<StructuralRow, bool>? orderIsNull = null)
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(builder);
@@ -418,7 +419,7 @@ public static class StatefulOperators
 
         return builder.AddPartitionedWindowAggregate<StructuralRow, StructuralRow, StructuralRow, TKey>(
             input, partitionOf, order, orderValueOf, preceding, descending,
-            aggregator, Widen, partitionComparer, snapshotCodec, frontier, blockFormat, chunkFormat);
+            aggregator, Widen, partitionComparer, snapshotCodec, frontier, blockFormat, chunkFormat, orderIsNull);
     }
 
     /// <summary>
@@ -442,14 +443,15 @@ public static class StatefulOperators
         Func<TInRow, Optional<TAgg>, TOutRow> widen,
         IEqualityComparer<TKey>? partitionComparer = null,
         IZSetTraceCodec<TInRow, Z64>? snapshotCodec = null,
-        IFrontier? frontier = null)
+        IFrontier? frontier = null,
+        Func<TInRow, bool>? orderIsNull = null)
         where TInRow : notnull
         where TAgg : notnull
         where TOutRow : notnull
         where TKey : notnull =>
         builder.AddPartitionedWindowAggregate(
             input, partitionOf, order, orderValueOf, preceding, descending, aggregator, widen,
-            partitionComparer, snapshotCodec, frontier, blockFormat: null, chunkFormat: null);
+            partitionComparer, snapshotCodec, frontier, blockFormat: null, chunkFormat: null, orderIsNull);
 
     private static Stream<ZSet<TOutRow, Z64>> AddPartitionedWindowAggregate<TInRow, TAgg, TOutRow, TKey>(
         this CircuitBuilder builder,
@@ -465,7 +467,8 @@ public static class StatefulOperators
         IZSetTraceCodec<TInRow, Z64>? snapshotCodec,
         IFrontier? frontier,
         Blocks.ITraceBlockFormat? blockFormat,
-        Blocks.ITraceBlockFormat? chunkFormat)
+        Blocks.ITraceBlockFormat? chunkFormat,
+        Func<TInRow, bool>? orderIsNull = null)
         where TInRow : notnull
         where TAgg : notnull
         where TOutRow : notnull
@@ -481,7 +484,7 @@ public static class StatefulOperators
         var output = new Stream<ZSet<TOutRow, Z64>>(ZSet<TOutRow, Z64>.Empty);
         builder.AddRawOperator(new PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>(
             input, output, partitionOf, order, orderValueOf, preceding, descending,
-            aggregator, widen, partitionComparer, snapshotCodec, frontier, blockFormat, chunkFormat));
+            aggregator, widen, partitionComparer, snapshotCodec, frontier, blockFormat, chunkFormat, orderIsNull));
         return output;
     }
 

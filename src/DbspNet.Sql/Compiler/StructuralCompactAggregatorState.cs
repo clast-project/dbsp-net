@@ -76,7 +76,7 @@ internal sealed class SqlMinMaxHybridAggregator : SqlAggregator
 
     private bool Better(object v, object best)
     {
-        var cmp = ((IComparable)v).CompareTo(best);
+        var cmp = SqlValueOrder.Compare(v, best);
         return _wantMin ? cmp < 0 : cmp > 0;
     }
 
@@ -135,13 +135,13 @@ internal sealed class SqlMinMaxHybridAggregator : SqlAggregator
                     s.Best = v;
                     s.Count = 1;
                 }
-                else if (((IComparable)v).CompareTo(s.Best) == 0)
+                else if (SqlValueOrder.Compare(v, s.Best!) == 0)
                 {
                     s.Count++;
                 }
             }
             else if (s.Count == 0 || Better(v, s.Best!)
-                     || (((IComparable)v).CompareTo(s.Best) == 0 && --s.Count == 0))
+                     || (SqlValueOrder.Compare(v, s.Best!) == 0 && --s.Count == 0))
             {
                 // Lost the extreme (or the state is inconsistent): the next best is only
                 // in the trace. Rescan once into the sorted state the group keeps.
