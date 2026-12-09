@@ -193,6 +193,8 @@ public class FusedMd5ConcatTests
     // The counter: bytes the surrogate-key expression allocates per row. Fused, only the digest (a
     // Utf8String and its 32-byte array); the string path allocates each cast's string, its UTF-8 copy, the
     // argument array and the joined string. A form that falls back to the string path fails the bound.
+    // (The string path once evaluated each COALESCE argument twice, so its bytes doubled; it allocates
+    // ~5× the fused path now.)
     [Fact]
     public void The_fused_key_allocates_only_its_digest()
     {
@@ -200,7 +202,7 @@ public class FusedMd5ConcatTests
         var fusedBytes = BytesPerRow(fused: true);
         Console.WriteLine($"MD5CONCAT plain={plainBytes:F1} B/row fused={fusedBytes:F1} B/row");
         Assert.True(fusedBytes <= 96, $"fused {fusedBytes:F1} B/row");
-        Assert.True(fusedBytes * 8 < plainBytes, $"fused {fusedBytes:F1} B/row, string path {plainBytes:F1} B/row");
+        Assert.True(fusedBytes * 4 < plainBytes, $"fused {fusedBytes:F1} B/row, string path {plainBytes:F1} B/row");
     }
 
     private static double BytesPerRow(bool fused)

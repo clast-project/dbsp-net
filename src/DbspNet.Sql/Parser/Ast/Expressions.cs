@@ -118,7 +118,8 @@ public sealed record FunctionCallExpression(
     string FunctionName,
     IReadOnlyList<Expression> Arguments,
     bool IsStar,
-    bool Distinct = false) : Expression;
+    bool Distinct = false,
+    bool All = false) : Expression;
 
 /// <summary>The framing mode of a window <see cref="WindowFrame"/>. Only
 /// <see cref="Range"/> is supported by the resolver in v1; <see cref="Rows"/> /

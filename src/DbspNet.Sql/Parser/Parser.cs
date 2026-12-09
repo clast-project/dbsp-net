@@ -275,6 +275,12 @@ public sealed class Parser
             case TokenKind.Interval:
                 Advance();
                 return new SqlTypeSpec("INTERVAL", IntervalQualifier: ParseIntervalQualifier());
+            case TokenKind.Identifier when t.Text == "float":
+                // FLOAT is DOUBLE PRECISION (PostgreSQL's bare FLOAT, and Calcite's,
+                // so Feldera's). A contextual word, not a keyword, so a column may
+                // still be named float.
+                Advance();
+                return new SqlTypeSpec("DOUBLE PRECISION");
             case TokenKind.Row:
                 return ParseRowTypeSpec();
             default:
@@ -988,6 +994,17 @@ public sealed class Parser
         if (Peek().Kind == TokenKind.Table)
         {
             return ParseWindowTableFunction();
+        }
+
+        // `( a CROSS JOIN b )` / `( a JOIN b ON … )`: a parenthesized join, which
+        // groups its joins and takes no alias. A table name (or TABLE(…)) right
+        // after the parenthesis tells it from a derived table.
+        if (Peek().Kind == TokenKind.LParen && PeekAt(1).Kind is TokenKind.Identifier or TokenKind.Table)
+        {
+            Advance();
+            var joined = ParseJoinExpression();
+            Expect(TokenKind.RParen);
+            return joined;
         }
 
         // `(SELECT …)` / `(WITH … SELECT …)` / `(…UNION ALL…)` in FROM
@@ -2055,11 +2072,19 @@ public sealed class Parser
 
             // DISTINCT argument modifier — COUNT(DISTINCT x). Captured here for
             // any function spelling; the resolver accepts it only on COUNT.
+            // ALL is the explicit default (SUM(ALL x) = SUM(x)); the resolver
+            // accepts it only on an aggregate.
             var distinct = false;
+            var all = false;
             if (Peek().Kind == TokenKind.Distinct)
             {
                 Advance();
                 distinct = true;
+            }
+            else if (Peek().Kind == TokenKind.All)
+            {
+                Advance();
+                all = true;
             }
 
             var args = new List<Expression>();
@@ -2138,7 +2163,7 @@ public sealed class Parser
                 var arm = new CaseExpression(
                     new[] { new CaseWhenClause(filter, args[0]) }, ElseResult: null);
                 return new FunctionCallExpression(
-                    first.Text, new Expression[] { arm }, IsStar: false, Distinct: distinct);
+                    first.Text, new Expression[] { arm }, IsStar: false, Distinct: distinct, All: all);
             }
 
             // A trailing OVER (...) turns the call into a window function. The
@@ -2185,7 +2210,7 @@ public sealed class Parser
                     : start;
             }
 
-            return new FunctionCallExpression(first.Text, args, IsStar: false, Distinct: distinct);
+            return new FunctionCallExpression(first.Text, args, IsStar: false, Distinct: distinct, All: all);
         }
 
         return new ColumnReference(Qualifier: null, first.Text);
