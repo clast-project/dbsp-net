@@ -55,15 +55,41 @@ internal static class SltClasses
     public static SltClass Get(string name) => All.First(c => c.Name == name);
 
     /// <summary>
-    /// The class of a runtime error that the engine and the batch evaluator both raise, or null. Only
-    /// the two errors where SQLite (the corpus's reference) answers and PostgreSQL and Feldera raise.
+    /// The class of a runtime error that the engine and the batch evaluator both raise in the program
+    /// <paramref name="sql"/> (its tables, views and the query), or null. Only the two errors where SQLite (the corpus's reference) answers
+    /// and PostgreSQL and Feldera raise.
     /// </summary>
-    public static string? ClassifyError(Exception root) => root switch
+    public static string? ClassifyError(Exception root, string sql) => root switch
     {
         DivideByZeroException => DivisionByZero,
-        OverflowException => IntegerOverflow,
+        OverflowException o when IsIntegerOverflow(o, sql) => IntegerOverflow,
         _ => null,
     };
+
+    private static readonly Regex Decimal = new(@"\b(DECIMAL|NUMERIC)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Whether <paramref name="o"/> is an integer overflow: raised by checked integer arithmetic in a
+    /// compiled expression (the first frame past the runtime's throw helper is the expression's dynamic
+    /// method) or by a checked conversion to an integer (<c>Math.ConvertToInt32Checked</c> and kin), in a
+    /// query with no DECIMAL. Other overflows the engine raises are not SQLite's 64-bit arithmetic: a
+    /// DECIMAL's (from <c>Int128</c> in the decimal library), REAL's, TIMESTAMP's and BIGINT text input's
+    /// (each with its own message).
+    /// </summary>
+    internal static bool IsIntegerOverflow(OverflowException o, string sql)
+    {
+        if (Decimal.IsMatch(sql) || o.Message != new OverflowException().Message)
+        {
+            return false;
+        }
+
+        var frame = new System.Diagnostics.StackTrace(o, false).GetFrames()
+            .Select(f => f.GetMethod())
+            .FirstOrDefault(m => m?.DeclaringType?.Name is not ("ThrowHelper" or "ThrowHelpers"));
+        return frame is not null
+            && (frame.DeclaringType is null
+                || (frame.DeclaringType == typeof(Math) && frame.Name.StartsWith("ConvertToInt", StringComparison.Ordinal)));
+    }
 
     /// <summary>The class of the engine's refusal <paramref name="error"/> of <paramref name="sql"/>, or null
     /// when none applies.</summary>

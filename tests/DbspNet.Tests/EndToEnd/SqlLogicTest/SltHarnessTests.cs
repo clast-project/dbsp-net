@@ -94,6 +94,59 @@ public sealed class SltHarnessTests
         Assert.All(result.Queries, q => Assert.Equal(SltStatus.Skip, q.Status));
     }
 
+    /// <summary>Review of #29: only an integer overflow is the integer-overflow class. A DECIMAL's or a
+    /// REAL's overflow, agreed or not, is not SQLite's 64-bit arithmetic: it fails.</summary>
+    [Fact]
+    public void AnAgreedOverflow_ThatIsNotAnInteger_Fails()
+    {
+        var result = SltRunner.Run(SltFile.Parse("t.test", """
+            statement ok
+            CREATE TABLE t(a INTEGER)
+
+            statement ok
+            INSERT INTO t VALUES(5)
+
+            query I nosort
+            SELECT CAST(a AS DECIMAL(38,0)) * CAST(99999999999999999999999999999999999999 AS DECIMAL(38,0)) FROM t
+            ----
+            0
+
+            query R nosort
+            SELECT CAST(a * 1e300 AS REAL) FROM t
+            ----
+            0
+            """));
+        Assert.Equal([(SltStatus.Fail, (string?)null), (SltStatus.Fail, null)], result.Queries.Select(q => (q.Status, q.Class)));
+    }
+
+    /// <summary>The integer-overflow test reads the stack, not the SQL alone: a DECIMAL overflow is
+    /// refused even where the SQL never says DECIMAL.</summary>
+    [Fact]
+    public void IsIntegerOverflow_ReadsWhereTheOverflowWasRaised()
+    {
+        static OverflowException Raise(string sql)
+        {
+            var p = DbspNet.Sql.Compiler.SqlProgram.Compile(["CREATE TABLE t (a INTEGER)", "CREATE VIEW v AS " + sql], new HashSet<string> { "v" });
+            p.Table("t").Push([([5], 1L)]);
+            var ex = Assert.ThrowsAny<Exception>(() => p.Step());
+            return Assert.IsType<OverflowException>(RandomPrograms.ProgramOracle.Root(ex));
+        }
+
+        Assert.True(SltClasses.IsIntegerOverflow(Raise("SELECT a + 2147483647 AS x FROM t"), ""));
+        Assert.True(SltClasses.IsIntegerOverflow(Raise("SELECT CAST(a * 1e20 AS INTEGER) AS x FROM t"), ""));
+        Assert.False(SltClasses.IsIntegerOverflow(
+            Raise("SELECT CAST(a AS DECIMAL(38,0)) * CAST(99999999999999999999999999999999999999 AS DECIMAL(38,0)) AS x FROM t"), ""));
+
+        // The two guards behind the stack: a program that uses DECIMAL at all (should a DECIMAL kernel be
+        // inlined into the expression's method, the stack could not tell), and an overflow with a message
+        // of its own thrown straight from a compiled expression.
+        var integer = Raise("SELECT a + 2147483647 AS x FROM t");
+        Assert.False(SltClasses.IsIntegerOverflow(integer, "CREATE TABLE u (d decimal(10, 2))"));
+        var own = System.Linq.Expressions.Expression.Lambda<Action>(
+            System.Linq.Expressions.Expression.Throw(System.Linq.Expressions.Expression.Constant(new OverflowException("out of range for TIMESTAMP")))).Compile();
+        Assert.False(SltClasses.IsIntegerOverflow(Assert.Throws<OverflowException>(own), ""));
+    }
+
     /// <summary>A wrong answer that AVG typed as Calcite types it corrects is the AVG class; any other
     /// wrong answer beside an AVG still fails.</summary>
     [Fact]
@@ -156,6 +209,54 @@ public sealed class SltHarnessTests
         var result = SltRunner.Run(SltFile.Parse("t.test", sb.ToString()));
         Assert.Equal([SltClasses.JoinReordering, null], result.Queries.Select(q => q.Class));
         Assert.Equal([SltStatus.Skip, SltStatus.Pass], result.Queries.Select(q => q.Status));
+    }
+
+    /// <summary>Review of #29: INSERT … SELECT's source is a query like any other, so a SELECT without FROM
+    /// reads the one-row table there too; and a source column without a name (<c>a + 10</c>) is read by
+    /// position (its synthesized name was neither spellable nor unique).</summary>
+    [Fact]
+    public void InsertSelect_WithoutFrom_Inserts()
+    {
+        var result = SltRunner.Run(SltFile.Parse("t.test", """
+            statement ok
+            CREATE TABLE t(a INTEGER, b INTEGER)
+
+            statement ok
+            INSERT INTO t SELECT 1, 2
+
+            statement ok
+            INSERT INTO t SELECT a + 10, b * 2 FROM t
+
+            query II rowsort
+            SELECT a, b FROM t
+            ----
+            1
+            2
+            11
+            4
+            """));
+        Assert.True(result.Statements.Count == 0, string.Join("; ", result.Statements.Select(s => $"line {s.Line}: {s.Detail}")));
+        Assert.Equal([SltStatus.Pass], result.Queries.Select(q => q.Status));
+    }
+
+    /// <summary>Review of #29: a join reached through CTEs is counted too, whether the CTEs are its inputs or
+    /// the join sits inside one.</summary>
+    [Fact]
+    public void ACrossProductThroughCtes_IsSkippedBeforeItRuns()
+    {
+        var sb = new StringBuilder();
+        foreach (var t in new[] { "x", "y" })
+        {
+            sb.Append(CultureInfo.InvariantCulture, $"statement ok\nCREATE TABLE {t}(k INTEGER)\n\n");
+            sb.Append(CultureInfo.InvariantCulture, $"statement ok\nINSERT INTO {t} VALUES").AppendJoin(",", Enumerable.Range(1, 400).Select(i => $"({i})")).Append("\n\n");
+        }
+
+        sb.Append("query I nosort\nWITH a AS (SELECT * FROM x), b AS (SELECT * FROM y) SELECT COUNT(*) FROM a, b\n----\n160000\n\n");
+        sb.Append("query I nosort\nWITH c AS (SELECT x.k FROM x, y) SELECT COUNT(*) FROM c\n----\n160000\n");
+        var result = SltRunner.Run(SltFile.Parse("t.test", sb.ToString()));
+        Assert.Equal(
+            [(SltStatus.Skip, (string?)SltClasses.JoinReordering), (SltStatus.Skip, SltClasses.JoinReordering)],
+            result.Queries.Select(q => (q.Status, q.Class)));
     }
 
     /// <summary>Review of #29: an equi join pairs no NULL keys, so 400 × 400 rows keyed all NULL build no

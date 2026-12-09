@@ -28,7 +28,7 @@ internal static class SltJoinCost
     {
         try
         {
-            return Walk(plan, evaluate, limit);
+            return Walk(plan, evaluate, limit, new HashSet<CteRef>(ReferenceEqualityComparer.Instance));
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -39,13 +39,17 @@ internal static class SltJoinCost
     }
 
     /// <summary>Whether <paramref name="plan"/> joins at all.</summary>
-    public static bool HasJoin(LogicalPlan plan) => plan is JoinPlan || Children(plan).Any(HasJoin);
+    public static bool HasJoin(LogicalPlan plan) => HasJoin(plan, new HashSet<CteRef>(ReferenceEqualityComparer.Instance));
 
-    private static bool Walk(LogicalPlan plan, Func<LogicalPlan, ZSet<StructuralRow, Z64>> evaluate, double limit)
+    private static bool HasJoin(LogicalPlan plan, HashSet<CteRef> seen) =>
+        plan is JoinPlan || Children(plan, seen).Any(c => HasJoin(c, seen));
+
+    private static bool Walk(
+        LogicalPlan plan, Func<LogicalPlan, ZSet<StructuralRow, Z64>> evaluate, double limit, HashSet<CteRef> seen)
     {
-        foreach (var child in Children(plan))
+        foreach (var child in Children(plan, seen))
         {
-            if (Walk(child, evaluate, limit))
+            if (Walk(child, evaluate, limit, seen))
             {
                 return true;
             }
@@ -110,9 +114,21 @@ internal static class SltJoinCost
         return RandomPrograms.Cells.RowKey(cells);
     }
 
-    /// <summary>A node's input plans, found by type so that a new node kind is walked without a change here.</summary>
-    private static IEnumerable<LogicalPlan> Children(LogicalPlan plan)
+    /// <summary>A node's input plans, found by type so that a new node kind is walked without a change here.
+    /// A CTE scan's input is its CTE's plan, the first time that CTE is met (<paramref name="seen"/>: a CTE
+    /// read twice is checked once, and a recursive CTE's body, which scans itself, ends).</summary>
+    private static IEnumerable<LogicalPlan> Children(LogicalPlan plan, HashSet<CteRef> seen)
     {
+        if (plan is CteScanPlan scan)
+        {
+            if (seen.Add(scan.Cte))
+            {
+                yield return scan.Cte.Plan;
+            }
+
+            yield break;
+        }
+
         foreach (var p in plan.GetType().GetProperties())
         {
             if (p.GetIndexParameters().Length > 0)

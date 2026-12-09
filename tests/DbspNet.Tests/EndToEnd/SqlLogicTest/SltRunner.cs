@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
 using DbspNet.Sql.Compiler;
+using DbspNet.Sql.Parser.Ast;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
 using DbspNet.Tests.EndToEnd.RandomPrograms;
@@ -327,7 +328,9 @@ internal sealed class SltRunner
 
     private List<object?[]> InsertSelect(TableState table, List<string> columns, string selectSql)
     {
-        // The source query as a view, then a projection that casts each of its columns to the target's.
+        // The source query as a view, then a projection that casts each of its columns to the target's. It is
+        // a query like any other, so it gets the dialect's rewrites (a SELECT without FROM reads OneRow).
+        selectSql = SltDialect.Query(selectSql);
         var resolved = SqlProgram.Resolve([.. Ddl(), $"CREATE VIEW slt_insert_source AS {selectSql}"], new HashSet<string>(), true, NullCollation.Low, NumericDialect.Feldera);
         var source = resolved.Views[^1].Query.Schema;
         if (source.Count != columns.Count)
@@ -335,12 +338,22 @@ internal sealed class SltRunner
             throw new InvalidOperationException($"INSERT has {columns.Count} columns but its SELECT has {source.Count}");
         }
 
-        var cast = "SELECT " + string.Join(", ", table.Schema.Columns.Select(c =>
+        // Built as a plan, not SQL: an unnamed source column's synthesized name ($col) is neither
+        // spellable nor unique.
+        var sourcePlan = resolved.Views[^1].Query;
+        var items = table.Schema.Columns.Select(c =>
         {
             var at = columns.FindIndex(n => Same(n, c.Name));
-            return $"CAST({(at < 0 ? "NULL" : "slt_insert_source." + source[at].Name)} AS {TypeName(c.Type)})";
-        })) + " FROM slt_insert_source";
-        return Evaluate(cast, ("slt_insert_source", selectSql))
+            var type = c.Type.WithNullable(true);
+            ResolvedExpression value = at < 0
+                ? new ResolvedLiteral(LiteralKind.Null, null, type)
+                : source[at].Type == c.Type ? new ResolvedColumn(at, source[at].Type) : new ResolvedCast(new ResolvedColumn(at, source[at].Type), c.Type);
+            return new ProjectionItem(value, c.Name);
+        }).ToList();
+        var cast = new ProjectPlan(sourcePlan, items, new Schema(items.Select(it => new SchemaColumn(it.Name, it.Expression.Type)).ToList()));
+        var views = resolved.Views.Take(resolved.Views.Count - 1).Append(resolved.Views[^1] with { Query = cast }).ToList();
+        var state = _tables.ToDictionary(t => t.Name, t => t.State, StringComparer.OrdinalIgnoreCase);
+        return EvaluateViews(new ResolvedProgram(resolved.Tables, views), state, "slt_insert_source")
             .SelectMany(kv => Enumerable.Repeat(Cells(kv.Key), checked((int)kv.Value.Value)))
             .ToList();
     }
@@ -446,7 +459,7 @@ internal sealed class SltRunner
             {
                 return new SltOutcome(q.Line, SltStatus.Fail, "error (the batch evaluator agrees): " + Describe(ex), ex)
                 {
-                    Class = SltClasses.ClassifyError(ProgramOracle.Root(ex)),
+                    Class = SltClasses.ClassifyError(ProgramOracle.Root(ex), string.Join('\n', statements)),
                 };
             }
             catch (Exception batch)

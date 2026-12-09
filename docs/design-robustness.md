@@ -539,12 +539,15 @@ about finding those failures before users do.
     - `non-equi-correlation`: correlated subqueries correlated by `<` / `>` (skipped.md, Query
       constructs); most of select1–3.
     - `join-reordering`: a join that would build more than 100,000 pairs, counted exactly before
-      it runs (NULL keys pair with nothing) over the final tables and over every row the history
-      ever inserted, which bounds each tick of the replay (skipped.md, Compiler); most of select5.
+      it runs (NULL keys pair with nothing; joins inside and between CTEs included) over the final
+      tables and over every row the history ever inserted, which bounds each tick of the replay
+      (skipped.md, Compiler); most of select5.
     - `division-by-zero`, `integer-overflow` (dialect): an integer division by zero and a 32-bit
       INTEGER overflow are errors here, in PostgreSQL and in Feldera (sqllib's `div` and checked
       arithmetic panic); SQLite, whose answers the corpus holds, answers NULL or computes in 64
-      bits.
+      bits. Only an integer overflow is classified: one raised by checked integer arithmetic or
+      an integer conversion, in a program without DECIMAL. A DECIMAL, REAL or TIMESTAMP overflow
+      fails. (All 163 in the corpus still classify under that rule.)
     - `avg-type` (dialect): `AVG` of an INTEGER is DOUBLE here, as in DuckDB (PostgreSQL:
       NUMERIC); Calcite, so Feldera, types it INTEGER, and the corpus's answers need that where an
       AVG sits in a COALESCE beside integers (SQLite keeps the returned value's own type). Only a
