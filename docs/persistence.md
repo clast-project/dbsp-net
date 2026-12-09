@@ -322,7 +322,12 @@ schema version 3, so a build from before it refuses a new snapshot too instead o
 fingerprints include a NaN whose payload differs from `double.NaN`. The stream layout has no run
 files, so the serial manifest's schema version went to 5 at the same change. Snapshots and runs
 written before every NaN hashed alike (2026-12, docs/input-contract.md row K) are therefore
-refused in either layout, and the program starts from empty state.
+refused in either layout, and the program starts from empty state. Schema version 6 (2026-12)
+refuses version 5 the same way: the DuckDB reference oracle's fixes changed results that operator
+state holds (BOOLEAN text TRUE / FALSE, DOUBLE and REAL text as ryu's, NaN equal to itself and above
+every value, a RANGE window's NULL key where it sorts; docs/design-robustness.md, Phase 1), so a
+restored snapshot could retract rows the new build never emits. A parallel snapshot is refused too,
+since each worker's manifest is a serial one.
 `SnapshotCheckpointStore` implements both `ICheckpointStore` and `IParallelCheckpointStore`, and
 the parallel `ProgramRunner.CreateAsync` overload takes the latter. A persistent deploy with
 `DBSPNET_WORKERS > 1` therefore runs parallel instead of falling back to serial.

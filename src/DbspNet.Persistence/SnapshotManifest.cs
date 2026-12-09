@@ -62,8 +62,16 @@ public sealed record SnapshotManifest(
     /// row-hash fingerprint catches the runs layout but not the stream layout, so the version is
     /// bumped and a v4 snapshot of either layout is refused.
     /// </para>
+    /// <para>
+    /// v5 → v6: SQL results that operator state holds changed (docs/design-robustness.md, Phase 1,
+    /// the DuckDB reference oracle): BOOLEAN text is TRUE / FALSE, DOUBLE and REAL text is ryu's,
+    /// NaN equals itself and orders above every value, and a RANGE window orders a NULL key where it
+    /// sorts. A v5 snapshot can hold rows and orders under the old rules that the new build would
+    /// retract or place differently, without any change to the operator graph, so it is refused in
+    /// either layout, serial or parallel (each worker's manifest is a serial one).
+    /// </para>
     /// </summary>
-    public const int CurrentSchemaVersion = 5;
+    public const int CurrentSchemaVersion = 6;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {

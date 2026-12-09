@@ -861,7 +861,7 @@ internal sealed class TypedSqlMinMaxNullableAggregator<TIn, T> : TypedSqlAggrega
     private sealed class State
     {
         public Dictionary<T, long> Counts = new();
-        public SortedSet<T> Active = new();
+        public SortedSet<T> Active = new(SqlComparer<T>.Default); // SQL order: NaN above everything
     }
 
     public override Type ResultClrType => typeof(T);

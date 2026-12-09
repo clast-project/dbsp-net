@@ -373,6 +373,33 @@ public sealed class RandomProgramFindingsTests
     }
 
     /// <summary>
+    /// The typed MIN / MAX under every state kind, not just the default: the legacy kind's nullable
+    /// variant kept its active values in a SortedSet with .NET's order (NaN below everything), so
+    /// MIN was NaN and MAX 5. Found by Copilot's review of this PR. Tick 1 retracts a row, so the
+    /// incremental state, not just a first fold, is read.
+    /// </summary>
+    [Theory]
+    [InlineData("Legacy")]
+    [InlineData("RescanOnly")]
+    [InlineData("Hybrid")]
+    public void NaN_MinMax_UnderEveryTypedStateKind(string kind)
+    {
+        var previous = CompactAggregatorStateMode.MinMax;
+        CompactAggregatorStateMode.MinMax = Enum.Parse<MinMaxStateKind>(kind);
+        try
+        {
+            var rows = A([1, double.NaN, 2.0, 0], [1, 5.0, double.NaN, 0], [1, 3.0, 1.0, 0]);
+            var program = Program("double", "SELECT k, MAX(x) AS m, MIN(x) AS n, MIN(y) AS o, MAX(y) AS p FROM a GROUP BY k",
+                [rows], [A([1, 7.0, 0.5, 0]), Delete(A([1, 3.0, 1.0, 0]))]);
+            AllAgree(program);
+        }
+        finally
+        {
+            CompactAggregatorStateMode.MinMax = previous;
+        }
+    }
+
+    /// <summary>
     /// With INTEGER arithmetic checked, a join residual overflowed on a pair that exists in neither
     /// state: tick 1 deletes a's row and inserts c's, and the incremental join forms (old a, new c) at
     /// +1 and (deleted a, new c) at -1. Every incremental engine failed the step; the batch oracle,

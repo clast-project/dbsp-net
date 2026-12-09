@@ -505,9 +505,13 @@ public static class Snapshot
             throw new InvalidDataException(
                 $"snapshot schema version {manifest.SchemaVersion} not supported " +
                 $"(this build expects {SnapshotManifest.CurrentSchemaVersion})" +
-                (manifest.SchemaVersion == 4
-                    ? "; it predates NaN-equal hashing (docs/input-contract.md row K), so start the program from empty state"
-                    : string.Empty));
+                manifest.SchemaVersion switch
+                {
+                    4 => "; it predates NaN-equal hashing (docs/input-contract.md row K), so start the program from empty state",
+                    5 => "; it predates the SQL result changes of the DuckDB reference oracle (BOOLEAN and float text, " +
+                         "NaN order, RANGE NULL keys; docs/persistence.md), so start the program from empty state",
+                    _ => string.Empty,
+                });
         }
 
         var actual = SnapshotManifest.ComputeCircuitFingerprint(circuit);
