@@ -462,6 +462,9 @@ internal static class DuckDbReference
         sbyte or byte or short or ushort or int or uint or long => "x" + Convert.ToInt64(v, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture),
         ulong u => "x" + u.ToString(CultureInfo.InvariantCulture),
         BigInteger bi => "x" + bi.ToString(CultureInfo.InvariantCulture),
+        // HUGEINT (SUM of an integer): BigInteger from the 1.5 client, Int128 from 2.0.
+        Int128 h => "x" + h.ToString(CultureInfo.InvariantCulture),
+        UInt128 uh => "x" + uh.ToString(CultureInfo.InvariantCulture),
         decimal d => "x" + NormalizeDecimal(d),
         double d => Cells.Key(d),
         float f => Cells.Key(f),
