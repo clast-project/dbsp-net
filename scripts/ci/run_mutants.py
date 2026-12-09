@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+# Copyright (c) clast-project. All rights reserved.
+# Licensed under the MIT License. See LICENSE in the project root for license information.
+"""Scheduled mutation testing (docs/ci.md, "Mutation testing"; docs/design-robustness.md, Phase 1).
+
+  run_mutants.py [--check] [--only ID ...] [--shard I/N] [--out DIR] [--config C]
+                 [--confirm-limit N] [--file-issues] [--dry-run] [LIST ...]
+
+Each LIST is a TOML file of [[mutant]] entries (default: every tests/mutants/*.toml). A mutant is one
+exact text replacement in one source file:
+
+  [[mutant]]
+  id      = "join-residual-negated"           # unique, kebab-case; the issue title uses it
+  file    = "src/DbspNet.Core/.../IncrementalJoinCore.cs"
+  find    = "return residual(row);"           # exact text; must occur `count` times (default 1)
+  replace = "return !residual(row);"          # every occurrence is replaced
+  count   = 1                                 # optional
+  tests   = "FullyQualifiedName~JoinResidual"  # the dotnet test filter that should kill it
+  expect  = "killed"                          # killed | equivalent | open
+  reason  = "..."                             # required unless expect = killed
+  issue   = 23                                # optional: the issue an `open` mutant waits on
+  timeout = 600                               # optional: seconds for its test run (a hang = killed)
+  canary  = true                              # canaries only, with expect = killed | survives
+
+--check only validates the lists (fields, unique ids, every `find` present `count` times): no dotnet.
+
+A run:
+  1. Rebuilds clean (--no-incremental) and records each engine assembly's hash. Builds are
+     deterministic, so a hash says which source a binary came from. Then the union of every
+     mutant's filter must pass on the pristine code, or the run is invalid.
+  2. Runs the canaries (canary = true). Each must come out as it expects (one killed, one that
+     survives because its filter can't reach it), or the run is invalid: the runner can't tell a
+     survivor from a kill.
+  3. For each mutant: apply it; build (incremental); its assembly's hash must change (else rebuild
+     with --no-incremental; still unchanged = the edit compiles to the same IL: a list error); run
+     its filter; restore the file and touch it; rebuild; every hash must be back to pristine (else
+     the run aborts: a stale binary would score every later mutant wrongly).
+  4. A mutant that `expect = "killed"` and survives its filter reruns the whole suite (Flaky!~#).
+     Killed there = its filter is too narrow (a warning). Survived = a SURVIVOR; a coverage run of
+     the whole suite on the pristine code then says whether any test reaches the mutated lines
+     (a survivor nothing reaches needs a test that gets there; one that is reached needs an assertion).
+
+Exit status: 0 clean; 1 a survivor or a list error; 2 usage; 3 an invalid run (pristine red, canary
+wrong, a restore that didn't restore). Results go to --out (results.json, summary.md, logs/), and the
+summary to $GITHUB_STEP_SUMMARY too. --file-issues opens or comments on one issue per finding
+(label mutation-survivor, title "Surviving mutant: <id>" or "Mutant list entry broken: <id>").
+"""
+import glob
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import tomllib
+import xml.etree.ElementTree as ET
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+TEST_PROJECT = "tests/DbspNet.Tests"
+SUITE_FILTER = "Flaky!~#"
+EXPECTS = {"killed", "equivalent", "open"}
+CANARY_EXPECTS = {"killed", "survives"}
+LABEL = "mutation-survivor"
+
+# Outcomes of one mutant.
+KILLED = "killed"
+SURVIVED = "survived"                      # survived its filter and, if confirmed, the whole suite
+KILLED_OUTSIDE = "killed-outside-filter"   # survived its filter, killed by the whole suite
+UNCONFIRMED = "survived-unconfirmed"       # survived its filter; past --confirm-limit, not confirmed
+STALE_PATTERN = "stale-pattern"            # `find` no longer occurs `count` times
+BUILD_FAILED = "build-failed"
+NO_OP = "no-op"                            # the mutated assembly is byte-identical to pristine
+FILTER_EMPTY = "filter-empty"              # its filter runs no test
+LIST_ERRORS = {STALE_PATTERN, BUILD_FAILED, NO_OP, FILTER_EMPTY}
+
+
+class InvalidRun(Exception):
+    """The run can't be scored: pristine tests fail, a canary is wrong, or a restore didn't restore."""
+
+
+# ---------------------------------------------------------------------------------------------
+# The list
+
+
+def load_lists(paths):
+    """[mutant dict] from the TOML files, each with `list` (its file) set, in file order."""
+    mutants = []
+    for path in paths:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+        unknown = set(data) - {"mutant"}
+        if unknown:
+            raise ValueError(f"{path}: unknown top-level key(s) {sorted(unknown)}")
+        for m in data.get("mutant", []):
+            m = dict(m)
+            m["list"] = os.path.relpath(path, ROOT) if os.path.isabs(path) else path
+            mutants.append(m)
+    return mutants
+
+
+FIELDS = {"id", "file", "find", "replace", "count", "tests", "expect", "reason", "issue", "timeout", "canary", "list"}
+
+
+def check(mutants, root):
+    """List errors as strings (empty = valid): fields, unique ids, and each `find` present `count` times."""
+    errors, seen = [], set()
+    for m in mutants:
+        where = f"{m.get('list', '?')}: {m.get('id', '<no id>')}"
+        for key in ("id", "file", "find", "replace", "tests", "expect"):
+            if not isinstance(m.get(key), str) or (key != "replace" and not m.get(key)):
+                errors.append(f"{where}: `{key}` must be a non-empty string" if key != "replace"
+                              else f"{where}: `replace` must be a string")
+        extra = set(m) - FIELDS
+        if extra:
+            errors.append(f"{where}: unknown field(s) {sorted(extra)}")
+        if not isinstance(m.get("id"), str):
+            continue
+        if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", m["id"]):
+            errors.append(f"{where}: id must be kebab-case")
+        if m["id"] in seen:
+            errors.append(f"{where}: duplicate id")
+        seen.add(m["id"])
+        canary = m.get("canary", False)
+        allowed = CANARY_EXPECTS if canary else EXPECTS
+        if m.get("expect") not in allowed:
+            errors.append(f"{where}: expect must be one of {sorted(allowed)}")
+        if not canary and m.get("expect") in ("equivalent", "open") and not str(m.get("reason", "")).strip():
+            errors.append(f"{where}: expect = {m['expect']} needs a `reason`")
+        if m.get("expect") == "open" and not isinstance(m.get("issue"), int):
+            errors.append(f"{where}: expect = open needs the `issue` it waits on")
+        count = m.get("count", 1)
+        if not isinstance(count, int) or count < 1:
+            errors.append(f"{where}: count must be a positive integer")
+            continue
+        if not isinstance(m.get("file"), str) or not isinstance(m.get("find"), str):
+            continue
+        if m.get("find") == m.get("replace"):
+            errors.append(f"{where}: replace is the same as find")
+        path = os.path.join(root, m["file"])
+        if not os.path.isfile(path):
+            errors.append(f"{where}: no file {m['file']}")
+            continue
+        found = read_text(path).count(m["find"])
+        if found != count:
+            errors.append(f"{where}: `find` occurs {found} time(s) in {m['file']}, expected {count}")
+    return errors
+
+
+def read_text(path):
+    with open(path, encoding="utf-8", newline="") as f:
+        return f.read()
+
+
+def write_text(path, text):
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+
+
+def mutated_lines(text, find):
+    """1-based line numbers the occurrences of `find` span in `text` (the pristine file)."""
+    lines, start = [], 0
+    while (i := text.find(find, start)) >= 0:
+        first = text.count("\n", 0, i) + 1
+        lines.extend(range(first, first + max(1, find.count("\n") + (0 if find.endswith("\n") else 1))))
+        start = i + len(find)
+    return sorted(set(lines))
+
+
+# ---------------------------------------------------------------------------------------------
+# The toolchain: dotnet build/test and the assemblies' hashes. Tests replace it with a fake.
+
+
+def run_cmd(args, cwd, timeout):
+    """(exit code, output). On timeout the whole process group is killed and the code is 124."""
+    p = subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         start_new_session=True)
+    try:
+        out, _ = p.communicate(timeout=timeout)
+        return p.returncode, out
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        out, _ = p.communicate()
+        return 124, (out or "") + f"\n[run_mutants] timed out after {timeout} s; process group killed\n"
+
+
+class DotnetToolchain:
+    def __init__(self, root, config):
+        self.root, self.config = root, config
+        self.bin = os.path.join(root, TEST_PROJECT, "bin", config, "net10.0")
+
+    def build(self, no_incremental=False):
+        args = ["dotnet", "build", TEST_PROJECT, "-c", self.config, "--nologo"]
+        if no_incremental:
+            args.append("--no-incremental")
+        return run_cmd(args, self.root, 1800)
+
+    def test(self, test_filter, timeout, coverage_dir=None):
+        """(exit code, output, tests run or None)."""
+        args = ["dotnet", "test", TEST_PROJECT, "-c", self.config, "--no-build", "--nologo",
+                "--filter", test_filter]
+        if coverage_dir:
+            args += ["--collect", "XPlat Code Coverage", "--results-directory", coverage_dir]
+        code, out = run_cmd(args, self.root, timeout)
+        return code, out, tests_run(out)
+
+    def assembly_for(self, source_file):
+        """The output assembly a source file compiles into (src/<Project>/... -> <Project>.dll)."""
+        parts = source_file.replace("\\", "/").split("/")
+        if len(parts) > 2 and parts[0] in ("src", "tests"):
+            return os.path.join(self.bin, parts[1] + ".dll")
+        raise ValueError(f"{source_file}: not under src/ or tests/")
+
+    def assemblies(self):
+        return sorted(glob.glob(os.path.join(self.bin, "DbspNet*.dll")))
+
+    def hash(self, path):
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+
+
+def tests_run(output):
+    """Total tests run, from dotnet test's 'Passed!/Failed!' lines (summed over assemblies), or None."""
+    totals = [int(t) for t in re.findall(r"(?:Passed|Failed)!\s+-\s+Failed:\s+\d+,\s+Passed:\s+\d+,\s+Skipped:\s+\d+,\s+Total:\s+(\d+)", output)]
+    return sum(totals) if totals else (0 if "No test matches the given testcase filter" in output else None)
+
+
+def coverage_hits(coverage_dir, source_file, lines):
+    """{line: hits} for the given lines of source_file from the Cobertura reports under coverage_dir
+    (summed over reports). Lines with no sequence point are absent."""
+    hits, suffix = {}, "/" + source_file.replace("\\", "/")
+    for path in glob.glob(os.path.join(coverage_dir, "**", "coverage.cobertura.xml"), recursive=True):
+        try:
+            root = ET.parse(path).getroot()
+        except ET.ParseError:
+            continue
+        sources = [s.text or "" for s in root.iter("source")]
+        for cls in root.iter("class"):
+            name = (cls.get("filename") or "").replace("\\", "/")
+            full = [name] + [os.path.join(s, name).replace("\\", "/") for s in sources]
+            if not any(("/" + f.lstrip("/")).endswith(suffix) for f in full):
+                continue
+            for line in cls.iter("line"):
+                n = int(line.get("number", "0"))
+                if n in lines:
+                    hits[n] = hits.get(n, 0) + int(line.get("hits", "0"))
+    return hits
+
+
+# ---------------------------------------------------------------------------------------------
+# The run
+
+
+class Runner:
+    def __init__(self, tool, root, out_dir, confirm_limit, log=print):
+        self.tool, self.root, self.out_dir, self.confirm_limit, self.log = tool, root, out_dir, confirm_limit, log
+        self.pristine = {}
+        self.confirmations = 0
+        os.makedirs(os.path.join(out_dir, "logs"), exist_ok=True)
+
+    def write_log(self, name, text):
+        with open(os.path.join(self.out_dir, "logs", name + ".log"), "a", encoding="utf-8") as f:
+            f.write(text)
+
+    def hashes(self):
+        return {os.path.basename(a): self.tool.hash(a) for a in self.tool.assemblies()}
+
+    def prepare(self, mutants):
+        """Clean rebuild, pristine hashes, and every filter passing on the pristine code."""
+        code, out = self.tool.build(no_incremental=True)
+        self.write_log("pristine-build", out)
+        if code != 0:
+            raise InvalidRun("the pristine clean build failed (logs/pristine-build.log)")
+        self.pristine = self.hashes()
+        filters = sorted({m["tests"] for m in mutants})
+        union = "|".join(f"({f})" for f in filters)
+        code, out, ran = self.tool.test(f"({union})&{SUITE_FILTER}", 3600)
+        self.write_log("pristine-tests", out)
+        if code != 0:
+            raise InvalidRun("the mutants' filters fail on the pristine code (logs/pristine-tests.log)")
+        self.log(f"pristine: {len(self.pristine)} assemblies hashed, {ran} tests pass under the {len(filters)} filters")
+
+    def restore(self, path, text):
+        write_text(path, text)
+        os.utime(path, None)  # a restored file must look newer than the mutant's binary
+
+    def verify_pristine(self, label):
+        code, out = self.tool.build()
+        now = self.hashes()
+        if code != 0 or now != self.pristine:
+            code2, out2 = self.tool.build(no_incremental=True)
+            now = self.hashes()
+            self.write_log(label, out + out2)
+            if code2 != 0 or now != self.pristine:
+                changed = sorted(k for k in set(now) | set(self.pristine) if now.get(k) != self.pristine.get(k))
+                raise InvalidRun(f"after restoring {label}, the build is not pristine ({', '.join(changed) or 'build failed'})")
+            self.log(f"  note: the incremental build after {label} was stale; a clean build restored it")
+
+    def run_one(self, m):
+        mid, path = m["id"], os.path.join(self.root, m["file"])
+        res = {"id": mid, "list": m["list"], "file": m["file"], "expect": m["expect"],
+               "canary": bool(m.get("canary")), "tests": m["tests"], "issue": m.get("issue"),
+               "reason": m.get("reason", "")}
+        started = time.monotonic()
+        original = read_text(path)
+        count = m.get("count", 1)
+        if original.count(m["find"]) != count:
+            res.update(outcome=STALE_PATTERN, detail=f"`find` occurs {original.count(m['find'])} time(s), expected {count}")
+            return self.finish(res, started)
+        res["lines"] = mutated_lines(original, m["find"])
+        assembly = os.path.basename(self.tool.assembly_for(m["file"]))
+        write_text(path, original.replace(m["find"], m["replace"]))
+        try:
+            self.score(m, res, mid, assembly)
+        finally:
+            self.restore(path, original)
+        self.verify_pristine(mid)
+        if res["outcome"] == SURVIVED and not res["canary"] and m["expect"] == "killed":
+            res["reach"] = self.reach(m, res["lines"])
+        return self.finish(res, started)
+
+    def score(self, m, res, mid, assembly):
+        """Build the applied mutant and run its tests; sets res['outcome'] (and 'detail')."""
+        code, out = self.tool.build()
+        self.write_log(mid, out)
+        if code != 0:
+            errs = [l.strip() for l in out.splitlines() if " error " in l][:3]
+            res.update(outcome=BUILD_FAILED, detail="; ".join(errs) or "build failed")
+            return
+        if self.tool.hash(self.tool.assembly_for(m["file"])) == self.pristine.get(assembly):
+            code, out = self.tool.build(no_incremental=True)
+            self.write_log(mid, out)
+            if code != 0 or self.tool.hash(self.tool.assembly_for(m["file"])) == self.pristine.get(assembly):
+                res.update(outcome=NO_OP, detail=f"{assembly} is byte-identical to pristine with the mutant applied")
+                return
+            self.log(f"  note: the incremental build of {mid} was stale; a clean build picked the mutant up")
+        code, out, ran = self.tool.test(f"({m['tests']})&{SUITE_FILTER}", m.get("timeout", 600))
+        self.write_log(mid, out)
+        res["tests_run"] = ran
+        if ran == 0:
+            res.update(outcome=FILTER_EMPTY, detail="its filter runs no test")
+        elif code != 0:
+            res.update(outcome=KILLED, detail="timed out (a hang counts as killed)" if code == 124 else "")
+        elif m.get("canary") or m["expect"] != "killed":
+            res.update(outcome=SURVIVED)
+        elif self.confirmations >= self.confirm_limit:
+            res.update(outcome=UNCONFIRMED, detail=f"past --confirm-limit {self.confirm_limit}; the whole suite was not run")
+        else:
+            self.confirmations += 1
+            code, out, ran = self.tool.test(SUITE_FILTER, 3600)
+            self.write_log(mid + ".suite", out)
+            res["suite_tests_run"] = ran
+            if code != 0:
+                failed = sorted(set(re.findall(r"^\s*Failed (\S+)", out, re.M)))[:5]
+                res.update(outcome=KILLED_OUTSIDE, detail="killed by: " + (", ".join(failed) or "the whole suite"))
+            else:
+                res.update(outcome=SURVIVED)
+
+    def reach(self, m, lines):
+        """Whether any test of the whole suite runs the mutated lines (a coverage run, pristine code)."""
+        cov = os.path.join(self.out_dir, "coverage", m["id"])
+        code, out, _ = self.tool.test(SUITE_FILTER, 3600, coverage_dir=cov)
+        self.write_log(m["id"] + ".coverage", out)
+        hits = coverage_hits(cov, m["file"], set(lines))
+        if not hits:
+            return {"verdict": "unknown", "detail": "no coverage data for those lines"}
+        reached = sum(hits.values()) > 0
+        return {"verdict": "reached" if reached else "not-reached", "hits": {str(k): v for k, v in sorted(hits.items())}}
+
+    def finish(self, res, started):
+        res["seconds"] = round(time.monotonic() - started, 1)
+        res.setdefault("detail", "")
+        res["verdict"] = verdict(res)
+        self.log(f"{res['id']}: {res['outcome']} ({res['verdict']}, {res['seconds']} s){' - ' + res['detail'] if res['detail'] else ''}")
+        return res
+
+    def run(self, canaries, mutants):
+        self.prepare(canaries + mutants)
+        results = []
+        for m in canaries:
+            r = self.run_one(m)
+            results.append(r)
+            if r["verdict"] != "ok":
+                raise InvalidRun(f"canary {m['id']} came out {r['outcome']}, expected {m['expect']}", )
+        for m in mutants:
+            results.append(self.run_one(m))
+        return results
+
+
+def verdict(res):
+    """ok | note | warn | fail for one result."""
+    o, e = res["outcome"], res["expect"]
+    if res["canary"]:
+        return "ok" if (o == KILLED) == (e == "killed") and o in (KILLED, SURVIVED) else "fail"
+    if o in LIST_ERRORS:
+        return "fail"
+    if e == "killed":
+        return {KILLED: "ok", KILLED_OUTSIDE: "warn", UNCONFIRMED: "fail", SURVIVED: "fail"}[o]
+    return "ok" if o == SURVIVED else "note"  # an equivalent/open mutant now killed: its exemption can go
+
+
+# ---------------------------------------------------------------------------------------------
+# Reporting
+
+REACH_TEXT = {
+    "reached": "a test runs these lines but nothing checks what they do: add an assertion",
+    "not-reached": "no test runs these lines: a test must get there first (check it can, before calling it equivalent)",
+    "unknown": "coverage has no data for these lines",
+}
+
+
+def describe(res):
+    o = res["outcome"]
+    if o == SURVIVED:
+        reach = res.get("reach", {})
+        text = f"survived its filter and the whole suite; {REACH_TEXT.get(reach.get('verdict'), 'reach not measured')}"
+        return text
+    if o == UNCONFIRMED:
+        return "survived its filter; " + res["detail"]
+    if o == KILLED_OUTSIDE:
+        return "survived its filter but the whole suite killed it: widen `tests` (" + res["detail"] + ")"
+    if res["verdict"] == "note":
+        return f"expected {res['expect']} but killed: drop the exemption (or retarget it)"
+    return o + (": " + res["detail"] if res["detail"] else "")
+
+
+def summary_markdown(results, mutants_total, invalid=None):
+    lines = ["### Mutation testing", ""]
+    if invalid:
+        lines += [f"**Invalid run:** {invalid}", ""]
+    counts = {}
+    for r in results:
+        if not r["canary"]:
+            counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
+    lines.append(f"{len([r for r in results if not r['canary']])} of {mutants_total} mutants scored: " +
+                 (", ".join(f"{v} {k}" for k, v in sorted(counts.items())) or "none"))
+    flagged = [r for r in results if r["verdict"] != "ok"]
+    if flagged:
+        lines += ["", "| mutant | file | expect | result |", "|---|---|---|---|"]
+        for r in flagged:
+            lines.append(f"| `{r['id']}` | `{r['file']}` | {r['expect']} | **{r['verdict']}**: {describe(r)} |")
+    exempt = [r for r in results if not r["canary"] and r["expect"] in ("equivalent", "open") and r["verdict"] == "ok"]
+    if exempt:
+        lines += ["", "Accepted survivors (expect = equivalent / open):", ""]
+        lines += [f"- `{r['id']}` ({r['expect']}{', #' + str(r['issue']) if r.get('issue') else ''}): {r['reason']}" for r in exempt]
+    return "\n".join(lines) + "\n"
+
+
+ISSUE_INTRO = """This mutant was not detected by the weekly mutation run (docs/ci.md, "Mutation testing"). \
+A surviving mutant is a missing test until shown otherwise.
+
+Triage: if a test reaches the lines, add the assertion that kills it; if none does, write a test that \
+gets there. Only if the mutant cannot change any observable result, mark it `expect = "equivalent"` with \
+a `reason` in its list entry. A broken list entry (stale pattern, build failure, no-op, empty filter) is \
+fixed in the list itself.
+
+"""
+
+
+def issue_body(res, ctx):
+    fields = [
+        f"**Run:** {ctx.get('url') or 'local run (no run link)'}",
+        f"**Commit:** {ctx.get('sha', '?')}",
+        f"**List:** `{res['list']}`, entry `{res['id']}`",
+        f"**File:** `{res['file']}` lines {', '.join(map(str, res.get('lines', []))) or '?'}",
+        f"**Filter:** `{res['tests']}`",
+        f"**Result:** {describe(res)}",
+    ]
+    return "\n".join(fields)
+
+
+def issue_title(res):
+    return ("Mutant list entry broken: " if res["outcome"] in LIST_ERRORS else "Surviving mutant: ") + res["id"]
+
+
+def file_issues(results, ctx, github):
+    findings = [r for r in results if r["verdict"] == "fail" and not r["canary"]]
+    if not findings:
+        return
+    github.ensure_label()
+    for res in findings:
+        title, text = issue_title(res), issue_body(res, ctx)
+        issue = github.find(title)
+        if issue is None:
+            github.gh("issue", "create", "--title", title, "--label", LABEL, "--body-file", "-",
+                      input_text=ISSUE_INTRO + text, writes=True)
+            print(f"opened: {title}")
+            continue
+        n = str(issue["number"])
+        if issue["state"] != "OPEN":
+            github.gh("issue", "reopen", n, writes=True)
+        prefix = "Still undetected" + (" (reopened)" if issue["state"] != "OPEN" else "") + ".\n\n"
+        github.gh("issue", "comment", n, "--body-file", "-", input_text=prefix + text, writes=True)
+        print(f"commented on #{n}: {title}")
+
+
+def make_github(dry_run):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import report_test_failures as rtf
+
+    class GitHub(rtf.GitHub):
+        def ensure_label(self):
+            try:
+                self.gh("label", "create", LABEL, "--color", "d93f0b",
+                        "--description", "A mutant the tests don't detect (docs/ci.md)", writes=True)
+            except subprocess.CalledProcessError as e:
+                if "already exists" not in (e.stderr or ""):
+                    raise
+
+    return GitHub(dry_run), rtf.run_context()
+
+
+# ---------------------------------------------------------------------------------------------
+
+
+def parse_args(argv):
+    opts = {"check": False, "only": [], "shard": None, "out": os.path.join(ROOT, "TestResults", "mutants"),
+            "config": "Release", "confirm_limit": 10, "file_issues": False, "dry_run": False, "lists": []}
+    it = iter(argv)
+    for a in it:
+        if a == "--check":
+            opts["check"] = True
+        elif a == "--only":
+            opts["only"].append(next(it))
+        elif a == "--shard":
+            i, n = next(it).split("/")
+            opts["shard"] = (int(i), int(n))
+            if not 0 <= opts["shard"][0] < opts["shard"][1]:
+                raise ValueError("--shard I/N needs 0 <= I < N")
+        elif a == "--out":
+            opts["out"] = os.path.abspath(next(it))
+        elif a == "--config":
+            opts["config"] = next(it)
+        elif a == "--confirm-limit":
+            opts["confirm_limit"] = int(next(it))
+        elif a == "--file-issues":
+            opts["file_issues"] = True
+        elif a == "--dry-run":
+            opts["dry_run"] = True
+        elif a.startswith("--"):
+            raise ValueError(f"unknown option {a}")
+        else:
+            opts["lists"].append(a)
+    if not opts["lists"]:
+        opts["lists"] = sorted(glob.glob(os.path.join(ROOT, "tests", "mutants", "*.toml")))
+    return opts
+
+
+def select(mutants, only, shard):
+    canaries = [m for m in mutants if m.get("canary")]
+    rest = [m for m in mutants if not m.get("canary")]
+    if only:
+        missing = set(only) - {m["id"] for m in mutants}
+        if missing:
+            raise ValueError(f"--only: no mutant {sorted(missing)}")
+        rest = [m for m in rest if m["id"] in only]
+    if shard:
+        i, n = shard
+        rest = [m for k, m in enumerate(rest) if k % n == i]
+    return canaries, rest
+
+
+def main(argv, tool=None, github=None):
+    try:
+        opts = parse_args(argv)
+        mutants = load_lists(opts["lists"])
+    except (ValueError, StopIteration, OSError, tomllib.TOMLDecodeError) as e:
+        print(f"run_mutants: {e}", file=sys.stderr)
+        return 2
+    errors = check(mutants, ROOT if tool is None else tool.root)
+    if opts["check"]:
+        for e in errors:
+            print(e)
+        print(f"{len(mutants)} mutants in {len(opts['lists'])} list(s): " + ("OK" if not errors else f"{len(errors)} error(s)"))
+        return 1 if errors else 0
+    try:
+        canaries, chosen = select(mutants, opts["only"], opts["shard"])
+    except ValueError as e:
+        print(f"run_mutants: {e}", file=sys.stderr)
+        return 2
+    if not canaries:
+        print("run_mutants: no canary in the lists; a run without one can't be trusted", file=sys.stderr)
+        return 2
+    tool = tool or DotnetToolchain(ROOT, opts["config"])
+    runner = Runner(tool, tool.root, opts["out"], opts["confirm_limit"])
+    results, invalid = [], None
+    try:
+        results = runner.run(canaries, chosen)
+    except InvalidRun as e:
+        invalid = str(e)
+        print(f"run_mutants: INVALID RUN: {invalid}", file=sys.stderr)
+    with open(os.path.join(opts["out"], "results.json"), "w", encoding="utf-8") as f:
+        json.dump({"invalid": invalid, "results": results}, f, indent=2)
+    md = summary_markdown(results, len(chosen), invalid)
+    with open(os.path.join(opts["out"], "summary.md"), "w", encoding="utf-8") as f:
+        f.write(md)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+            f.write(md)
+    print(md)
+    if invalid:
+        return 3
+    if opts["file_issues"]:
+        gh, ctx = (github, {}) if github else make_github(opts["dry_run"])
+        file_issues(results, ctx, gh)
+    return 1 if any(r["verdict"] == "fail" for r in results) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
