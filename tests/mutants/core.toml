@@ -1,0 +1,636 @@
+# Mutants over DbspNet.Core (scripts/ci/run_mutants.py; docs/design-robustness.md, Phase 1 item 4).
+# Each one undoes a semantic rule of the engine: a weight's sign, a retraction, a zero weight
+# dropped, NULL / NaN / -0.0 handling, a frontier comparison, a restore path, an outer join's
+# unmatched rows, or a residual error held for a pair that cancels. Every one must fail a test.
+# Spine, sketches, spill and block-storage internals and the persistence codecs are out of scope.
+# The DbspNet.Sql list is tests/mutants/sql.toml.
+
+# ---------------------------------------------------------------------------------------------
+# Collections: Z-sets, indexed Z-sets, row equality and SQL order
+
+[[mutant]]
+id      = "zset-builder-keeps-zero-sum"
+file    = "src/DbspNet.Core/Collections/ZSetBuilder.cs"
+find    = '''
+                var total = TWeight.Add(had, weight);
+                if (TWeight.IsZero(total))'''
+replace = '''
+                var total = TWeight.Add(had, weight);
+                if (Environment.ProcessorCount < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.ZSetTests|FullyQualifiedName~DbspNet.Tests.Algebra"
+expect  = "killed"
+
+[[mutant]]
+id      = "zset-minus-adds"
+file    = "src/DbspNet.Core/Collections/ZSet.cs"
+find    = "  b.Add(k, TWeight.Negate(w));"
+replace = "  b.Add(k, w);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.ZSetTests|FullyQualifiedName~DbspNet.Tests.Algebra"
+expect  = "killed"
+
+[[mutant]]
+id      = "zset-negate-keeps-sign"
+file    = "src/DbspNet.Core/Collections/ZSet.cs"
+find    = "m[k] = TWeight.Negate(w);"
+replace = "m[k] = w;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.ZSetTests|FullyQualifiedName~DbspNet.Tests.Algebra"
+expect  = "killed"
+
+[[mutant]]
+id      = "zset-merge-keeps-zero-weight"
+file    = "src/DbspNet.Core/Collections/ZSet.cs"
+find    = '''
+                    var sum = TWeight.Add(current, dw);
+                    if (TWeight.IsZero(sum))
+                    {
+                        map.Remove(k);'''
+replace = '''
+                    var sum = TWeight.Add(current, dw);
+                    if (Environment.ProcessorCount < 0)
+                    {
+                        map.Remove(k);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IntegrateOpTests|FullyQualifiedName~DbspNet.Tests.Operators.Stateful.DistinctTests|FullyQualifiedName~DbspNet.Tests.Collections.ZSetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "zset-inline-merge-overwrites"
+file    = "src/DbspNet.Core/Collections/ZSet.cs"
+find    = "OneWeight = TWeight.Add(OneWeight, dw);"
+replace = "OneWeight = dw;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IntegrateOpTests|FullyQualifiedName~DbspNet.Tests.Operators.Stateful.DistinctTests|FullyQualifiedName~DbspNet.Tests.Collections.ZSetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "zset-gc-drops-key-at-frontier"
+file    = "src/DbspNet.Core/Collections/ZSet.cs"
+find    = "if (monotoneKey(key) < threshold)"
+replace = "if (monotoneKey(key) <= threshold)"
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.LatenessGcTests|FullyQualifiedName~DbspNet.Tests.Operators.Stateful.DistinctTests|FullyQualifiedName~DbspNet.Tests.Collections.ZSetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "indexed-merge-keeps-empty-group"
+file    = "src/DbspNet.Core/Collections/IndexedZSet.cs"
+find    = '''
+                if (currentGroup.IsEmpty)
+                {
+                    Groups.Remove(key);'''
+replace = '''
+                if (Environment.ProcessorCount < 0)
+                {
+                    Groups.Remove(key);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.IndexedZSetTests|FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalJoinTests|FullyQualifiedName~DbspNet.Tests.Operators.Stateful.LatenessGcTests|FullyQualifiedName~DbspNet.Tests.Collections.IndexedZSetMergeTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "indexed-gc-drops-key-at-frontier"
+file    = "src/DbspNet.Core/Collections/IndexedZSet.cs"
+find    = "if (monotoneKey(key) < threshold)"
+replace = "if (monotoneKey(key) <= threshold)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.LatenessGcTests|FullyQualifiedName~DbspNet.Tests.Collections.IndexedZSetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-order-nan-below-values"
+file    = "src/DbspNet.Core/Collections/SqlValueOrder.cs"
+find    = "return double.IsNaN(b) ? 0 : 1;"
+replace = "return double.IsNaN(b) ? 0 : -1;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-order-boxed-uses-ieee-compare"
+file    = "src/DbspNet.Core/Collections/SqlValueOrder.cs"
+find    = "double x when b is double y => Compare(x, y),"
+replace = "double x when b is double y => x.CompareTo(y),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-order-nullable-null-last"
+file    = "src/DbspNet.Core/Collections/SqlValueOrder.cs"
+find    = ": 1 : b is null ? 0 : -1);"
+replace = ": -1 : b is null ? 0 : 1);"
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections"
+expect  = "killed"
+
+[[mutant]]
+id      = "row-comparer-null-last"
+file    = "src/DbspNet.Core/Collections/StructuralRowComparer.cs"
+find    = "return b is null ? 0 : -1;"
+replace = "return b is null ? 0 : 1;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.StructuralRowComparerTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "row-hash-negative-zero-not-canonical"
+file    = "src/DbspNet.Core/Collections/StructuralRowHash.cs"
+find    = "value == 0.0 ? 0.0 : double.IsNaN(value) ? double.NaN : value;"
+replace = "double.IsNaN(value) ? double.NaN : value;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections"
+expect  = "killed"
+
+[[mutant]]
+id      = "cell-equals-nan-unequal"
+file    = "src/DbspNet.Core/Collections/StructuralRowHash.cs"
+find    = "a == b || (double.IsNaN(a) && double.IsNaN(b));"
+replace = "a == b;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NaNEqualityTests|FullyQualifiedName~DbspNet.Tests.Sql.TypedRowEmitterTests|FullyQualifiedName~DbspNet.Tests.Sql.TypedRowHashAgreementTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Linear operators
+
+[[mutant]]
+id      = "map-filter-drops-weight"
+file    = "src/DbspNet.Core/Operators/Linear/LinearOperators.cs"
+find    = "b.Add(value, w);"
+replace = "b.Add(value, TWeight.One);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.LinearOperatorTests|FullyQualifiedName~DbspNet.Tests.Sql.OperatorFusionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "difference-adds"
+file    = "src/DbspNet.Core/Operators/Linear/LinearOperators.cs"
+find    = "return builder.Apply(left, right, (a, b) => a - b);"
+replace = "return builder.Apply(left, right, (a, b) => a + b);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.LinearOperatorTests|FullyQualifiedName~DbspNet.Tests.Sql.SetOpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "input-pushes-not-summed"
+file    = "src/DbspNet.Core/Operators/Linear/LinearOperators.cs"
+find    = "sum.AddRange(part);"
+replace = "sum.AddRange(parts[^1]);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.LinearOperatorTests|FullyQualifiedName~DbspNet.Tests.Circuit.RootCircuitTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Integrate, distinct
+
+[[mutant]]
+id      = "integrate-total-weight-subtracts"
+file    = "src/DbspNet.Core/Operators/Stateful/IntegrateOp.cs"
+find    = '''
+            foreach (var (_, weight) in delta)
+            {
+                _totalWeight += weight.Value;'''
+replace = '''
+            foreach (var (_, weight) in delta)
+            {
+                _totalWeight -= weight.Value;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IntegrateOpTests|FullyQualifiedName~DbspNet.Tests.Sql.ViewRowCountTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "integrate-restore-keeps-stale-total"
+file    = "src/DbspNet.Core/Operators/Stateful/IntegrateOp.cs"
+find    = '''
+        _totalTracked = false;
+        await _view.LoadAsync'''
+replace = '''
+        await _view.LoadAsync'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.IntegrateSnapshotTests|FullyQualifiedName~DbspNet.Tests.Sql.ViewRowCountTests|FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IntegrateOpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "distinct-present-when-negative"
+file    = "src/DbspNet.Core/Operators/Stateful/DistinctOp.cs"
+find    = "var wasPresent = TWeight.IsPositive(before);"
+replace = "var wasPresent = !TWeight.IsZero(before);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.DistinctTests|FullyQualifiedName~DbspNet.Tests.Sql.SelectDistinctTests|FullyQualifiedName~DbspNet.Tests.Operators.SignedWeightOperatorTests"
+expect  = "killed"
+
+
+# ---------------------------------------------------------------------------------------------
+# Inner joins and the residual errors held for cancelling pairs
+
+[[mutant]]
+id      = "join-drops-delta-cross-term"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalJoinOp.cs"
+find    = "IncrementalJoinCore.JoinInto(dl, _rightTrace.Current, _combine, _residual, builder, _residualErrors);"
+replace = "IncrementalJoinCore.JoinInto(dl, _rightTrace.Current - dr, _combine, _residual, builder, _residualErrors);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "join-weight-not-multiplied"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalJoinCore.cs"
+find    = "output.Add(outRow, TWeight.Multiply(aw, bw));"
+replace = "output.Add(outRow, aw);"
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalJoinTests|FullyQualifiedName~DbspNet.Tests.Operators.SignedWeightOperatorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "join-core-catches-nothing"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalJoinCore.cs"
+find    = "catch (Exception e) when (DeferredResidualErrors<TWeight>.IsDataError(e))"
+replace = "catch (Exception e) when (Environment.ProcessorCount < 0 && e is not null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "deferred-error-raised-when-cancelled"
+file    = "src/DbspNet.Core/Operators/Stateful/DeferredResidualErrors.cs"
+find    = "if (!TWeight.IsZero(held.Weight))"
+replace = "if (Environment.ProcessorCount > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalJoinTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.RandomProgramFindingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "deferred-weights-not-summed"
+file    = "src/DbspNet.Core/Operators/Stateful/DeferredResidualErrors.cs"
+find    = "? (TWeight.Add(held.Weight, weight), held.Error)"
+replace = "? (weight, held.Error)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalJoinTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.RandomProgramFindingsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "join-real-residual-error-swallowed"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalJoinOp.cs"
+find    = "_residualErrors.ThrowIfAny();"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "shared-right-join-error-swallowed"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalJoinSharedRightOp.cs"
+find    = "_residualErrors.ThrowIfAny();"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.SharedArrangementTests|FullyQualifiedName~DbspNet.Tests.Sql.ArrangementSharingTests|FullyQualifiedName~DbspNet.Tests.Operators.SignedWeightOperatorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "blocked-join-catches-nothing"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedJoinOp.cs"
+find    = "catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))"
+replace = "catch (Exception e) when (Environment.ProcessorCount < 0 && e is not null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.RandomProgramFindingsTests|FullyQualifiedName~DbspNet.Tests.Sql.BlockedJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "blocked-join-error-swallowed"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedJoinOp.cs"
+find    = "_residualErrors.ThrowIfAny();"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.RandomProgramFindingsTests|FullyQualifiedName~DbspNet.Tests.Sql.BlockedJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "blocked-join-defers-at-unit-weight"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedJoinOp.cs"
+find    = "_residualErrors.Defer(new StructuralRow([.. candidate]), weight, e);"
+replace = "_residualErrors.Defer(new StructuralRow([.. candidate]), Z64.One, e);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.RandomProgramFindingsTests|FullyQualifiedName~DbspNet.Tests.Sql.BlockedJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "blocked-join-key-output-ignores-trace-weight"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedJoinOp.cs"
+find    = "total = Z64.Add(total, Z64.Multiply(weight, rightWeight));"
+replace = "total = Z64.Add(total, rightWeight);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.BlockedJoinTests|FullyQualifiedName~DbspNet.Tests.Sql.JoinColumnPruningTests|FullyQualifiedName~DbspNet.Tests.Sql.SemiJoinNarrowingTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Outer joins: unmatched rows padded, and re-padded when a match comes or goes
+
+[[mutant]]
+id      = "left-join-gained-match-pad-not-retracted"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalLeftJoinOp.cs"
+find    = "NullPadInto(builder, key, oldL.Negate());"
+replace = "NullPadInto(builder, key, oldL);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalLeftJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "left-join-lost-match-pads-delta-only"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalLeftJoinOp.cs"
+find    = "NullPadInto(builder, key, oldL + dlK);"
+replace = "NullPadInto(builder, key, dlK);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalLeftJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "left-join-residual-error-swallowed"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalLeftJoinOp.cs"
+find    = "_residualErrors.ThrowIfAny();"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalLeftJoinTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.RandomProgramFindingsTests|FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinResidualTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "full-join-gained-left-pad-not-retracted"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalFullJoinOp.cs"
+find    = "NullPadLeftInto(builder, key, oldR.Negate());"
+replace = "NullPadLeftInto(builder, key, oldR);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalFullJoinOpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "full-join-lost-left-pads-delta-only"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalFullJoinOp.cs"
+find    = "NullPadLeftInto(builder, key, newR);"
+replace = "NullPadLeftInto(builder, key, drK);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalFullJoinOpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "full-join-residual-error-swallowed"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalFullJoinOp.cs"
+find    = "_residualErrors.ThrowIfAny();"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalFullJoinOpTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.RandomProgramFindingsTests|FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinResidualTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "residual-outer-catches-nothing"
+file    = "src/DbspNet.Core/Operators/Stateful/ResidualOuterJoin.cs"
+find    = "catch (Exception e) when (DeferredResidualErrors<TWeight>.IsDataError(e))"
+replace = "catch (Exception e) when (Environment.ProcessorCount < 0 && e is not null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.RandomProgramFindingsTests|FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinResidualTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "residual-outer-other-delta-never-repads"
+file    = "src/DbspNet.Core/Operators/Stateful/ResidualOuterJoin.cs"
+find    = "if (!dO.IsEmpty)"
+replace = "if (dO.IsEmpty)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinResidualTests"
+expect  = "killed"
+
+
+# ---------------------------------------------------------------------------------------------
+# Aggregates
+
+[[mutant]]
+id      = "aggregate-retracts-as-insert"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalAggregateOp.cs"
+find    = "Emit(builder, key, oldAgg.Value, new Z64(-1));"
+replace = "Emit(builder, key, oldAgg.Value, new Z64(1));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "aggregate-checkpoint-drops-untouched-states"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalAggregateOp.cs"
+find    = "entries.Add((key, blob));"
+replace = "_ = (key, blob);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.FloatAggregateRestoreTests|FullyQualifiedName~DbspNet.Tests.Persistence.LazyRestoreTests|FullyQualifiedName~DbspNet.Tests.Persistence.BlockedCheckpointTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "aggregate-blob-rebuild-ignores-state"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalAggregateOp.cs"
+find    = '''
+        _aggregator.Update(ref state, Optional<TOut>.None, group, group);
+        _aggregator.MergePersistedState(ref state, blob);'''
+replace = '''
+        _aggregator.Update(ref state, Optional<TOut>.None, group, group);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.FloatAggregateRestoreTests|FullyQualifiedName~DbspNet.Tests.Persistence.LazyRestoreTests|FullyQualifiedName~DbspNet.Tests.Persistence.BlockedCheckpointTests|FullyQualifiedName~DbspNet.Tests.Operators.BlockedAggregateCacheTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "aggregate-gc-drops-cache-at-frontier"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalAggregateOp.cs"
+find    = ".Distinct().Where(k => monotone(k) < frontier)"
+replace = ".Distinct().Where(k => monotone(k) <= frontier)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.LatenessGcTests|FullyQualifiedName~DbspNet.Tests.Sql.LatenessSqlTests|FullyQualifiedName~DbspNet.Tests.Sql.BlockedAggregateTests|FullyQualifiedName~DbspNet.Tests.Operators.BlockedAggregateCacheTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "linear-aggregate-restore-forgets-last"
+file    = "src/DbspNet.Core/Operators/Stateful/LinearAggregateOp.cs"
+find    = '''
+            g.Last = _aggregator.Result(g.State);
+            g.HasLast = true;'''
+replace = '''
+            g.Last = _aggregator.Result(g.State);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LinearAggregateTests|FullyQualifiedName~DbspNet.Tests.Persistence.AggregateSnapshotTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "avg-count-ignores-weight"
+file    = "src/DbspNet.Core/Operators/Stateful/Aggregators/AvgAggregator.cs"
+find    = "count += weight;"
+replace = "count += 1;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalAggregateTests|FullyQualifiedName~DbspNet.Tests.Operators.AggregatorWeightAndOrderTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "max-uses-ieee-order"
+file    = "src/DbspNet.Core/Operators/Stateful/Aggregators/MinMaxAggregator.cs"
+find    = "=> new(wantMin: false, comparer ?? SqlComparer<T>.Default);"
+replace = "=> new(wantMin: false, comparer ?? Comparer<T>.Default);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalAggregateTests|FullyQualifiedName~DbspNet.Tests.Operators.AggregatorWeightAndOrderTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# TOP-K, rank, window aggregates
+
+[[mutant]]
+id      = "topk-offset-ignored"
+file    = "src/DbspNet.Core/Operators/Stateful/TopKOp.cs"
+find    = "var lo = Math.Max(start, _offset);"
+replace = "var lo = start;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OrderByLimitTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "topk-duplicate-takes-one-slot"
+file    = "src/DbspNet.Core/Operators/Stateful/TopKOp.cs"
+find    = "var end = pos + weight;"
+replace = "var end = pos + 1;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OrderByLimitTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "topk-restore-forgets-window"
+file    = "src/DbspNet.Core/Operators/Stateful/TopKOp.cs"
+find    = '''
+        // already materialised downstream, so record it without emitting.
+        _window = ComputeWindow();'''
+replace = '''
+        // already materialised downstream, so record it without emitting.
+        _window = new();'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.TopKSnapshotTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ptopk-rank-keeps-group-at-limit"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedTopKCompactOp.cs"
+find    = "var kept = _function == RankFunction.DenseRank ? _denseRank <= _limit : _rowsBefore < _limit;"
+replace = "var kept = _function == RankFunction.DenseRank ? _denseRank <= _limit : _rowsBefore <= _limit;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PartitionedTopKTests|FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ptopk-dense-rank-drops-last-rank"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedTopKCompactOp.cs"
+find    = "var kept = _function == RankFunction.DenseRank ? _denseRank <= _limit : _rowsBefore < _limit;"
+replace = "var kept = _function == RankFunction.DenseRank ? _denseRank < _limit : _rowsBefore < _limit;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PartitionedTopKTests|FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ptopk-row-number-keeps-all-duplicates"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedTopKCompactOp.cs"
+find    = "var take = Math.Min(weight, _limit - _rowsBefore);"
+replace = "var take = weight;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PartitionedTopKTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.PartitionedTopKCompactPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ptopk-legacy-rank-keeps-group-at-limit"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedTopKOp.cs"
+find    = "groupKept = dense ? denseRank <= _limit : rowsBefore < _limit;"
+replace = "groupKept = dense ? denseRank <= _limit : rowsBefore <= _limit;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.PartitionedTopKCompactPbtTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.PartitionedTopKSelectionTests|FullyQualifiedName~DbspNet.Tests.Persistence.PartitionedTopKSnapshotTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rank-duplicate-counts-once"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedRankOp.cs"
+find    = '''
+            _rowsBefore += weight;
+            return _groupRank;'''
+replace = '''
+            _rowsBefore += 1;
+            return _groupRank;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PartitionedRankTests|FullyQualifiedName~DbspNet.Tests.Sql.RankOldSideTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rank-change-ignored-when-weight-same"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedRankOp.cs"
+find    = "if (was == isNow && oldRank == newRank)"
+replace = "if (was == isNow)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PartitionedRankTests|FullyQualifiedName~DbspNet.Tests.Sql.RankOldSideTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-frame-lower-bound-exclusive"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedWindowAggregateOp.cs"
+find    = "if (CompareAt(r.Value, rt, lo, loTie) >= 0 && CompareAt(r.Value, rt, hi, hiTie) <= 0)"
+replace = "if (CompareAt(r.Value, rt, lo, loTie) > 0 && CompareAt(r.Value, rt, hi, hiTie) <= 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WindowAggregateTests|FullyQualifiedName~DbspNet.Tests.Sql.WindowOldSideTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-gc-drops-row-at-threshold"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedWindowAggregateOp.cs"
+find    = "if (_orderValueOf(row) >= threshold)"
+replace = "if (_orderValueOf(row) > threshold)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WindowAggregateTests|FullyQualifiedName~DbspNet.Tests.Sql.LatenessSqlTests|FullyQualifiedName~DbspNet.Tests.Persistence.WindowAggregateSnapshotTests"
+expect  = "killed"
+
+
+# ---------------------------------------------------------------------------------------------
+# LATENESS, frontiers, temporal filters
+
+[[mutant]]
+id      = "lateness-drops-row-at-frontier"
+file    = "src/DbspNet.Core/Operators/Stateful/LatenessOperator.cs"
+find    = '''
+                if (_monotone(row) < threshold)
+                {
+                    _droppedCount++;'''
+replace = '''
+                if (_monotone(row) <= threshold)
+                {
+                    _droppedCount++;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.LatenessOperatorTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.LatenessPbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "lateness-restore-leaves-frontier"
+file    = "src/DbspNet.Core/Operators/Stateful/LatenessOperator.cs"
+find    = '''
+            // with the GC'd downstream state restored alongside this op.
+            _frontier.AdvanceTo(SaturatingSub(_maxSeen, _lateness));'''
+replace = '''
+            // with the GC'd downstream state restored alongside this op.'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LatenessSnapshotTests|FullyQualifiedName~DbspNet.Tests.Persistence.ParallelLatenessCheckpointTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "min-frontier-reads-first-source"
+file    = "src/DbspNet.Core/Operators/Stateful/Frontier.cs"
+find    = '''
+            return min;'''
+replace = '''
+            return _sources[0].Value;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.LatenessGcTests|FullyQualifiedName~DbspNet.Tests.Sql.LatenessSqlTests|FullyQualifiedName~DbspNet.Tests.Operators.FrontierTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "transformed-frontier-transforms-unset"
+file    = "src/DbspNet.Core/Operators/Stateful/Frontier.cs"
+find    = "return v == long.MinValue ? long.MinValue : _transform(v);"
+replace = "return _transform(v);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.LatenessGcTests|FullyQualifiedName~DbspNet.Tests.Sql.LatenessSqlTests|FullyQualifiedName~DbspNet.Tests.Sql.MonotoneFunctionGcTests|FullyQualifiedName~DbspNet.Tests.Operators.FrontierTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "temporal-inclusive-appear-exclusive"
+file    = "src/DbspNet.Core/Operators/Stateful/TemporalFilterOp.cs"
+find    = "_appearInclusive ? now < lower : now <= lower"
+replace = "_appearInclusive ? now <= lower : now <= lower"
+tests   = "FullyQualifiedName~TemporalFilter"
+expect  = "killed"
+
+[[mutant]]
+id      = "temporal-inclusive-disappear-exclusive"
+file    = "src/DbspNet.Core/Operators/Stateful/TemporalFilterOp.cs"
+find    = "_disappearInclusive ? now > upper : now >= upper"
+replace = "_disappearInclusive ? now >= upper : now >= upper"
+count   = 2
+tests   = "FullyQualifiedName~TemporalFilter"
+expect  = "killed"
+
+[[mutant]]
+id      = "temporal-restore-reemits-window"
+file    = "src/DbspNet.Core/Operators/Stateful/TemporalFilterOp.cs"
+find    = "_emitted = ComputeValid(_clock.Value);"
+replace = "_emitted = new();"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LogicalClockSnapshotTests|FullyQualifiedName~DbspNet.Tests.Persistence.ParallelTemporalCheckpointTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Recursion: semi-naive inserts and DRED deletes
+
+[[mutant]]
+id      = "dred-no-rederive"
+file    = "src/DbspNet.Core/Operators/Nested/SemiNaiveFixpointOperator.cs"
+find    = "_r = SetUnion(survivors, rederived);"
+replace = "_r = survivors;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.FixpointOperatorTests|FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RecursiveCtePbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dred-rederives-over-deleted-edges"
+file    = "src/DbspNet.Core/Operators/Nested/SemiNaiveFixpointOperator.cs"
+find    = "rfront = SetIntersection(StepOnly(SetUnion(survivors, rederived), surviving), overDeleted);"
+replace = "rfront = SetIntersection(StepOnly(SetUnion(survivors, rederived), old), overDeleted);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.FixpointOperatorTests|FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RecursiveCtePbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dred-over-delete-not-transitive"
+file    = "src/DbspNet.Core/Operators/Nested/SemiNaiveFixpointOperator.cs"
+find    = "frontier = SetIntersection(StepOnly(frontier, old), _r);"
+replace = "frontier = ZSet<TRow, Z64>.Empty;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.FixpointOperatorTests|FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RecursiveCtePbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "fixpoint-restore-drops-result"
+file    = "src/DbspNet.Core/Operators/Nested/SemiNaiveFixpointOperator.cs"
+find    = "_r = await _resultCodec!.LoadAsync(reader, ResultFileName, cancellationToken).ConfigureAwait(false);"
+replace = "_ = await _resultCodec!.LoadAsync(reader, ResultFileName, cancellationToken).ConfigureAwait(false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.RecursiveCteSnapshotTests"
+expect  = "killed"
