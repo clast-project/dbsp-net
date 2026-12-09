@@ -176,11 +176,11 @@ internal sealed class NullIfFunction : IScalarFunction
     public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg)
     {
         var c = BuiltinScalarFunctions.CompileArgs(fn, buildArg);
-        return BuiltinScalarFunctions.BuildNullIf(c[0], c[1], fn.Arguments[0].Type);
+        return BuiltinScalarFunctions.BuildNullIf(c[0], c[1], fn);
     }
 
     public Expression? BuildTyped(ResolvedFunctionCall fn, IReadOnlyList<ResolvedExpression> a, Expression[] t) =>
-        TypedBuiltinScalarFunctions.BuildNullIf(t[0], t[1]);
+        TypedBuiltinScalarFunctions.BuildNullIf(t[0], t[1], fn);
 }
 
 internal sealed class SubstringFunction : IScalarFunction

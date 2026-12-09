@@ -723,6 +723,11 @@ public static class TypedExpressionCompiler
                 Expression.Catch(typeof(ArgumentException), nullResult)));
     }
 
+    /// <summary><paramref name="cast"/> applied to an already-built operand (only the cast's
+    /// operand <em>type</em> is read).</summary>
+    internal static Expression StrictCast(ResolvedCast cast, Expression operand) =>
+        cast.Operand.Type == cast.Type ? operand : BuildStrictCast(cast, operand);
+
     private static Expression BuildStrictCast(ResolvedCast cast, Expression operand)
     {
         var srcType = cast.Operand.Type;

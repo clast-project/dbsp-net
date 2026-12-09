@@ -195,6 +195,14 @@ public sealed record DbspNetSettings
     /// null is the fixed-seed subset's seed.</summary>
     public long? RandomSeed { get; init; }
 
+    /// <summary><c>DBSPNET_SLT_CORPUS</c> (test): the extracted sqllogictest corpus (its <c>test</c> directory)
+    /// the nightly gate runs; null runs only the vendored PR slice.</summary>
+    public string? SltCorpus { get; init; }
+
+    /// <summary><c>DBSPNET_SLT_FILES</c> (test): corpus files (relative to <see cref="SltCorpus"/>) the
+    /// nightly gate runs instead of the day's rotation.</summary>
+    public IReadOnlyList<string>? SltFiles { get; init; }
+
     // ---- Diagnostics ----------------------------------------------------------------------
 
     /// <summary><c>DBSPNET_PROFILE</c>: per-batch phase and operator profile on stderr.</summary>
@@ -551,6 +559,10 @@ public sealed record DbspNetSettings
             (s, v) => s with { RandomPrograms = Int(v, min: 1) }),
         T("RANDOM_SEED", "unset", "Seed of the first random program (program i has seed + i); a failure prints its seed, and this with DBSPNET_RANDOM_PROGRAMS=1 replays it.",
             (s, v) => s with { RandomSeed = Long(v, min: 0) }),
+        T("SLT_CORPUS", "unset", "The extracted sqllogictest corpus's test directory, which the nightly sqllogictest gate runs (scripts/sqllogictest/fetch.sh); unset runs only the vendored PR slice.",
+            (s, v) => s with { SltCorpus = v }),
+        T("SLT_FILES", "unset", "Comma-separated corpus files (relative to DBSPNET_SLT_CORPUS) the nightly sqllogictest gate runs instead of the day's rotation; a failure prints the setting that replays it.",
+            (s, v) => s with { SltFiles = List(v) }),
 
         // Diagnostics.
         D("PROFILE", "Per-batch phase and per-operator profile on stderr.", (s, v) => s with { Profile = Bool(v) }),

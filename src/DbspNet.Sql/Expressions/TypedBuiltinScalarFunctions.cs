@@ -102,50 +102,39 @@ internal static class TypedBuiltinScalarFunctions
     /// otherwise returns x. Result is always nullable. Unblocked by
     /// Phase N2's NULL-aware typed expression compiler.
     /// </summary>
-    internal static Expression BuildNullIf(Expression x, Expression y)
+    internal static Expression? BuildNullIf(Expression x, Expression y, ResolvedFunctionCall fn)
     {
-        // Lift both args to nullable to share a single result type.
-        var xN = TypedExpressionCompiler.IsNullable(x.Type) || !x.Type.IsValueType
-            ? x : TypedExpressionCompiler.LiftToNullable(x);
-        var yN = TypedExpressionCompiler.IsNullable(y.Type) || !y.Type.IsValueType
-            ? y : TypedExpressionCompiler.LiftToNullable(y);
+        var a = fn.Arguments[0];
+        var b = fn.Arguments[1];
+        if (a.Type is SqlNullType || b.Type is SqlNullType)
+        {
+            return null; // the structural compiler handles untyped NULLs
+        }
 
-        var resultType = xN.Type;
-        var nullConst = Expression.Constant(null, resultType);
+        // Evaluate each argument once, compare in the common type, and return x as written
+        // (a BIGINT beside a DOUBLE is compared as DOUBLE but returned exactly).
+        var xLocal = Expression.Variable(x.Type, "x");
+        var yLocal = Expression.Variable(y.Type, "y");
+        var common = BuiltinScalarFunctions.NullIfComparisonType(a.Type, b.Type);
+        var xC = Lift(TypedExpressionCompiler.StrictCast(new ResolvedCast(a, common), xLocal));
+        var yC = Lift(TypedExpressionCompiler.StrictCast(new ResolvedCast(b, common), yLocal));
+        var equal = Expression.AndAlso(
+            Expression.AndAlso(
+                Expression.Property(xC, nameof(Nullable<int>.HasValue)),
+                Expression.Property(yC, nameof(Nullable<int>.HasValue))),
+            Expression.Equal(
+                Expression.Property(xC, nameof(Nullable<int>.Value)),
+                Expression.Property(yC, nameof(Nullable<int>.Value))));
 
-        // Stash into locals so we don't re-evaluate.
-        var xLocal = Expression.Variable(xN.Type, "x");
-        var yLocal = Expression.Variable(yN.Type, "y");
-
-        // Compute equality at the underlying type. If either is null,
-        // not-equal (NULLIF returns x). If both non-null and equal,
-        // return null.
-        Expression xVal = TypedExpressionCompiler.IsNullable(xN.Type)
-            ? Expression.Property(xLocal, nameof(Nullable<int>.Value))
-            : xLocal;
-        Expression yVal = TypedExpressionCompiler.IsNullable(yN.Type)
-            ? Expression.Property(yLocal, nameof(Nullable<int>.Value))
-            : yLocal;
-        var equal = Expression.Equal(xVal, yVal);
-
-        // bothHaveValue: x is non-null and y is non-null.
-        Expression xHasValue = TypedExpressionCompiler.IsNullable(xN.Type)
-            ? Expression.Property(xLocal, nameof(Nullable<int>.HasValue))
-            : (Expression)Expression.Constant(true);
-        Expression yHasValue = TypedExpressionCompiler.IsNullable(yN.Type)
-            ? Expression.Property(yLocal, nameof(Nullable<int>.HasValue))
-            : (Expression)Expression.Constant(true);
-        var bothHaveValue = Expression.AndAlso(xHasValue, yHasValue);
-
-        // If both non-null AND equal → NULL; else → x.
+        var result = Lift(xLocal);
         return Expression.Block(
             new[] { xLocal, yLocal },
-            Expression.Assign(xLocal, xN),
-            Expression.Assign(yLocal, yN),
-            Expression.Condition(
-                Expression.AndAlso(bothHaveValue, equal),
-                nullConst,
-                xLocal));
+            Expression.Assign(xLocal, x),
+            Expression.Assign(yLocal, y),
+            Expression.Condition(equal, Expression.Constant(null, result.Type), result));
+
+        static Expression Lift(Expression e) =>
+            TypedExpressionCompiler.IsNullable(e.Type) || !e.Type.IsValueType ? e : TypedExpressionCompiler.LiftToNullable(e);
     }
 
     // ---- COALESCE ----
@@ -413,7 +402,9 @@ internal static class TypedBuiltinScalarFunctions
         var argType = astArgs[0].Type;
         if (argType is SqlIntegerType or SqlBigintType)
         {
-            return args[0];
+            // Nothing to round, but the scale is still evaluated (and may raise), as on the
+            // structural path.
+            return args.Length > 1 ? Expression.Block(args[1], args[0]) : args[0];
         }
 
         if (argType is SqlDecimalType decType)

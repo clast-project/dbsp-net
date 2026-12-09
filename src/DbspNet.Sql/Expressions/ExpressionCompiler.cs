@@ -47,13 +47,16 @@ public static class ExpressionCompiler
     private static readonly MethodInfo RowIndexer =
         typeof(IReadOnlyList<object?>).GetProperty("Item")!.GetGetMethod()!;
 
-    public static Func<IReadOnlyList<object?>, object?> CompileScalar(ResolvedExpression expr)
+    public static Func<IReadOnlyList<object?>, object?> CompileScalar(ResolvedExpression expr) =>
+        BuildLambda(expr).Compile();
+
+    /// <summary>The expression tree <see cref="CompileScalar"/> compiles (tests measure its size).</summary>
+    internal static Expression<Func<IReadOnlyList<object?>, object?>> BuildLambda(ResolvedExpression expr)
     {
         ArgumentNullException.ThrowIfNull(expr);
         var row = Expression.Parameter(typeof(IReadOnlyList<object?>), "row");
         var body = Build(expr, row);
-        var lambda = Expression.Lambda<Func<IReadOnlyList<object?>, object?>>(body, row);
-        return lambda.Compile();
+        return Expression.Lambda<Func<IReadOnlyList<object?>, object?>>(body, row);
     }
 
     /// <summary>
@@ -74,6 +77,48 @@ public static class ExpressionCompiler
     }
 
     // ---- Expression-tree construction ----
+
+    /// <summary>
+    /// Bind <paramref name="operands"/> to locals, in order, and build <paramref name="body"/> over the
+    /// locals. A builder that reads an operand twice (its NULL test, then its value) must read a local:
+    /// an expression tree is emitted once per reference, so a reused operand doubles the code, and its
+    /// evaluation, at every level of nesting. Nested arithmetic over CASE and NULLIF from the
+    /// sqllogictest corpus overflowed the stack that way. A constant or a parameter is read as it is.
+    /// Every operand is evaluated, left to right, as in the typed compiler's
+    /// <c>TypedExpressionCompiler.PropagateBinary</c> and in Feldera's generated code.
+    /// </summary>
+    internal static Expression Once(Expression[] operands, Func<Expression[], Expression> body)
+    {
+        var refs = new Expression[operands.Length];
+        var locals = new List<ParameterExpression>();
+        var steps = new List<Expression>();
+        for (var i = 0; i < operands.Length; i++)
+        {
+            if (operands[i] is ConstantExpression or ParameterExpression)
+            {
+                refs[i] = operands[i];
+                continue;
+            }
+
+            var local = Expression.Variable(operands[i].Type, "v" + i.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            locals.Add(local);
+            steps.Add(Expression.Assign(local, operands[i]));
+            refs[i] = local;
+        }
+
+        var result = body(refs);
+        if (locals.Count == 0)
+        {
+            return result;
+        }
+
+        steps.Add(result);
+        return Expression.Block(result.Type, locals, steps);
+    }
+
+    /// <summary>One operand: <see cref="Once(Expression[], Func{Expression[], Expression})"/>.</summary>
+    internal static Expression Once(Expression operand, Func<Expression, Expression> body) =>
+        Once([operand], o => body(o[0]));
 
     private static Expression Build(ResolvedExpression expr, ParameterExpression row) => expr switch
     {
@@ -166,9 +211,11 @@ public static class ExpressionCompiler
         return Expression.Convert(test, typeof(object));
     }
 
-    private static Expression BuildUnary(ResolvedUnary un, ParameterExpression row)
+    private static Expression BuildUnary(ResolvedUnary un, ParameterExpression row) =>
+        Once(Build(un.Operand, row), operand => BuildUnaryOver(un, operand));
+
+    private static Expression BuildUnaryOver(ResolvedUnary un, Expression operand)
     {
-        var operand = Build(un.Operand, row);
         if (un.Operator == UnOp.Not)
         {
             var asBool = Expression.TypeAs(operand, typeof(bool?));
@@ -191,6 +238,13 @@ public static class ExpressionCompiler
     {
         var l = Build(bin.Left, row);
         var r = Build(bin.Right, row);
+        return bin.Operator is BinOp.And or BinOp.Or
+            ? BuildBinaryOver(bin, l, r)
+            : Once([l, r], o => BuildBinaryOver(bin, o[0], o[1]));
+    }
+
+    private static Expression BuildBinaryOver(ResolvedBinary bin, Expression l, Expression r)
+    {
         switch (bin.Operator)
         {
             case BinOp.And:
@@ -504,7 +558,7 @@ public static class ExpressionCompiler
     private static Expression BuildCast(ResolvedCast cast, ParameterExpression row)
     {
         var operand = Build(cast.Operand, row);
-        if (!cast.Safe) return BuildCastValue(cast, operand);
+        if (!cast.Safe) return Once(operand, o => BuildCastValue(cast, o));
 
         // Evaluate the operand once, outside the conversion's error handler.
         var input = Expression.Variable(typeof(object), "castInput");
@@ -514,6 +568,11 @@ public static class ExpressionCompiler
                 Expression.Catch(typeof(OverflowException), NullObject),
                 Expression.Catch(typeof(ArgumentException), NullObject)));
     }
+
+    /// <summary><paramref name="cast"/> applied to an already-built operand (only the cast's
+    /// operand <em>type</em> is read).</summary>
+    internal static Expression CastValue(ResolvedCast cast, Expression operand) =>
+        cast.Operand.Type == cast.Type ? operand : BuildCastValue(cast, operand);
 
     private static Expression BuildCastValue(ResolvedCast cast, Expression operand)
     {

@@ -43,6 +43,10 @@ reflect that shape, not a backlog.
   AST node and a re-plan-with-bindings API.
 - **[P3]** `EXPLAIN`. The plan is reachable via the in-process API; no
   SQL surface for it.
+- **[P2]** `SELECT` without `FROM` (`SELECT 1 + 2`). Calcite, and so
+  Feldera, read it as a one-row `VALUES`. The sqllogictest harness
+  rewrites it to read a one-row table (`SltDialect.FromOneRow`), so the
+  corpus runs it; the parser still expects `FROM`.
 
 ### Query constructs
 - `IN (subquery)` / `EXISTS` / `NOT EXISTS` — **implemented** for the
@@ -85,7 +89,8 @@ reflect that shape, not a backlog.
   NULL OR null_count = 0)` before the anti-semi-join.
 
   Non-WHERE positions (`IN` / `EXISTS` / `NOT IN` / `NOT EXISTS` in
-  SELECT / HAVING / nested boolean) ship as a separate per-row
+  SELECT / HAVING / nested boolean, and an `IN` below WHERE's top-level
+  AND, under OR / NOT / CASE) ship as a separate per-row
   boolean shape: the resolver runs a pre-pass that lifts each such
   expression into a hidden per-correlation-group `COUNT(*)` column
   layered via `CorrelatedScalarSubqueryJoinPlan` (or
@@ -117,7 +122,12 @@ reflect that shape, not a backlog.
     - **[P2]** Non-equi correlation (`outer.col > inner.col`) and
       correlation in JOIN ON / HAVING / GROUP BY / aggregates.
       Rejected with explicit "only equi-correlation in inner WHERE
-      supported" errors.
+      supported" errors; a correlated scalar subquery whose only
+      correlation is non-equi is rejected as "inner aggregate must filter
+      the input directly". The sqllogictest gate classifies both as
+      `non-equi-correlation`: it is most of select1–3's skips
+      (`(SELECT count(*) FROM t1 AS x WHERE x.b<t1.b)`). Feldera
+      decorrelates these through Calcite.
 - ~~**[P2]** DBSP-paper-faithful retraction propagation for recursive CTEs.~~
   **Done.** `WITH RECURSIVE` evaluation is fully incremental on both trace
   families. Insert ticks extend the preserved fixpoint `R` semi-naïvely (per-tick
@@ -419,6 +429,9 @@ reflect that shape, not a backlog.
   family and parallelizes like any aggregate. `filter` stays a usable identifier
   (contextual keyword); the window form (`… FILTER (…) OVER (…)`) is rejected.
   Still open: `WITHIN DISTINCT`, and `DISTINCT` on non-COUNT aggregates.
+  (`MIN`/`MAX(DISTINCT x)` are accepted: they equal `MIN`/`MAX(x)`.
+  `SUM`/`AVG(DISTINCT x)` are refused; the sqllogictest gate classifies
+  them as `aggregate-distinct`.)
 - **[DONE]** Exact `COUNT(DISTINCT x)` — the number of distinct non-NULL argument
   values per group, on both compile paths and both trace families. The `DISTINCT`
   argument modifier is parsed onto `FunctionCallExpression` and accepted by the
@@ -428,7 +441,8 @@ reflect that shape, not a backlog.
   drops it without a rebuild and the incremental result equals a batch recompute
   exactly. Non-linear, so it bails out of aggregate-input column pruning like
   `MIN`/`MAX`/`APPROX_COUNT_DISTINCT`. Unlocks Nexmark q15/q16. `DISTINCT` on
-  other aggregates and `WITHIN DISTINCT` remain **[P1]**.
+  other aggregates (`SUM`, `AVG`; `MIN`/`MAX` accept it, since it changes
+  nothing) and `WITHIN DISTINCT` remain **[P1]**.
 - **[DONE]** `STDDEV` / `STDDEV_SAMP` / `STDDEV_POP` and `VARIANCE` /
   `VAR_SAMP` / `VAR_POP`. One invertible aggregator (`SqlStddevAggregator`)
   holding the three moments `n`, `Σ(value·weight)`, `Σ(value²·weight)`; the
@@ -1017,7 +1031,10 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   the input carries more columns than the aggregate references). Still
   deferred: <b>general top-down column liveness</b> across joins,
   <b>constant folding</b>, and <b>join reordering</b> (needs
-  statistics). The optimizer is not invoked automatically from
+  statistics). Without it a comma join builds its tables' product in FROM
+  order: the sqllogictest gate skips a query whose join would build more
+  than 100,000 pairs (class `join-reordering`; most of select5, whose
+  joins of up to 23 tables are linked only by later predicates). The optimizer is not invoked automatically from
   <c>PlanToCircuit.Compile</c> — callers opt in with
   <c>Compile(Optimize(plan))</c>.
 - **[P1]** Subquery decorrelation.

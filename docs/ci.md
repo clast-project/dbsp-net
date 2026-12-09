@@ -4,7 +4,7 @@ Two GitHub Actions workflows gate the repository (docs/design-robustness.md, Pha
 
 | Workflow | Job | What it checks |
 |---|---|---|
-| `ci.yml` (every push to main, every PR) | `build-test (x64, arm64)` | Release build with analyzers as errors, the full test suite, the Nexmark B/ev gate ([benchmarks-bev-gate.md](benchmarks-bev-gate.md)) |
+| `ci.yml` (every push to main, every PR) | `build-test (x64, arm64)` | Release build with analyzers as errors, the full test suite (with the sqllogictest PR slice, below), the Nexmark B/ev gate ([benchmarks-bev-gate.md](benchmarks-bev-gate.md)) |
 | | `ci-scripts` | the tests for `scripts/ci` (the flake reporter and the quarantine list) |
 | | `record-flakes` | push to main only: files the failed tests as issues (below) |
 | `nightly.yml` (07:17 UTC, manual, PRs that change it) | `bounded-memory (forced, forced-critical)` | the full suite under forced spilling ([design-bounded-memory.md](design-bounded-memory.md)) |
@@ -12,6 +12,7 @@ Two GitHub Actions workflows gate the repository (docs/design-robustness.md, Pha
 | | `nexmark-bev (x64, arm64)` | the B/ev gate on the newest 10.0.x runtime |
 | | `tpcdi-gold` | TPC-DI SF=3 gold output ([benchmarks-tpcdi-gate.md](benchmarks-tpcdi-gate.md)) |
 | | `random-programs (x64, arm64)` | the random-program oracles at nightly size (below) |
+| | `sqllogictest (x64, arm64)` | select4, select5 and the day's rotation of the sqllogictest corpus (below) |
 | | `record-flakes` | nightly on main only: files the failed tests as issues (below) |
 
 CI builds and tests in **Release**. A plain local `dotnet test` runs **Debug**, where the JIT keeps
@@ -62,6 +63,48 @@ The tests carry `[Trait("Category", "RandomPrograms")]`.
   `DuckDbReference.Differences` (or, for a spelling, `Rewrites`) with a program in
   `RandomProgramOracleTests` that needs it. Never widen the comparison to make one pass. The comparison is
   exact under the engine's own row equality: a double's -0.0 is 0.0 and every NaN is one value.
+
+## sqllogictest
+
+The sqllogictest gate (`tests/DbspNet.Tests/EndToEnd/SqlLogicTest`, Phase 1 item 3 of
+[design-robustness.md](design-robustness.md)) runs SQLite's sqllogictest corpus as Feldera runs it:
+hydromatic's `sql-logic-test` jar (0.3, MIT), whose `PostgresPolicy` decides which `skipif` /
+`onlyif` records apply (we answer to `postgresql`). Each query becomes a view over the tables'
+change history, pushed over three ticks with rows retracted and reinserted on the way, and checked
+incremental ≡ batch after each tick and against the file's answer after the last. A query passes,
+is skipped for a class in `SltClasses.cs` (each names a `docs/skipped.md` entry or a dialect
+difference; `EveryClass_PointsAtAWrittenReason` checks the entries exist), or fails. Only a
+refusal (the query does not compile) or an error the batch evaluator raises too is ever classified;
+a wrong answer never is.
+
+- **PR CI** runs the vendored slice in `build-test`, as part of the full suite
+  (`SltGateTests.PrSlice_MatchesTheBaseline`): select1–3 whole, and the first 500 queries of
+  select4 and 1,000 of one file from each `index/*` and `random/*` directory, 16 files gzipped in
+  `SqlLogicTest/corpus` (0.5 MB, with the corpus's LICENSE and NOTICE), cut by
+  `scripts/sqllogictest/slice.py`. Every record that does not pass is listed with its class in
+  `SqlLogicTest/baseline.txt`, and the run must match it exactly: a query that passed and now does
+  not fails the gate, and so does one that now passes. The baseline moves only deliberately: on a
+  mismatch the test writes the run's own baseline to `$TMPDIR/dbspnet-slt-baseline.txt` and names
+  it; review the diff and copy it over. About 30 s on the M4 (the files run in parallel).
+- **The nightly `sqllogictest` job** fetches the jar from Maven Central
+  (`scripts/sqllogictest/fetch.sh`, pinned by version and SHA-1, cached by actions/cache) and sets
+  `DBSPNET_SLT_CORPUS`. `SltGateTests.Nightly_HasNoUnexplainedFailure` runs select4 and select5
+  whole and the day's rotation: `SltGateTests.FilesPerNight` (20) consecutive files of the sorted
+  corpus (`evidence/` excepted: SQLite's language-feature files, triggers, REINDEX and the like), by UTC day, so the 610
+  files come round about monthly. It stops starting files after 20 minutes. It fails on any
+  failure no class explains; the step summary has the pass-rate table.
+- **A failure message** gives `file:line`, the detail (the differing values, or the error), the
+  record's SQL, and the replay:
+
+  ```
+  DBSPNET_SLT_CORPUS=<dir> DBSPNET_SLT_FILES=<file> dotnet test tests/DbspNet.Tests -c Release \
+    --filter "FullyQualifiedName~SltGateTests.Nightly"
+  ```
+
+  (`DBSPNET_SLT_FILES` takes a comma-separated list and runs it whole, with no time budget.)
+- **A real bug** gets a fix and a regression test in `SltFindingsTests` that fails with the fix
+  undone. A gap or a dialect difference gets a class with its written reason, never a wider
+  comparison.
 
 ## Flaky tests
 

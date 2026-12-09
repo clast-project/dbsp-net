@@ -553,16 +553,19 @@ internal static class BuiltinScalarFunctions
     internal static ResolvedFunctionCall ResolveNullIf(IReadOnlyList<ResolvedExpression> args)
     {
         RequireArity("nullif", args, 2);
-        var common = TypeInference.CommonComparableType(args[0].Type, args[1].Type);
-        var cast = new List<ResolvedExpression>(2)
-        {
-            MaybeCast(args[0], common),
-            MaybeCast(args[1], common),
-        };
+        var common = NullIfComparisonType(args[0].Type, args[1].Type);
 
-        // Result is either the first arg (type X) or NULL, so always nullable.
-        return new ResolvedFunctionCall("nullif", cast, args[0].Type.WithNullable(true));
+        // NULLIF(a, b) is CASE WHEN a = b THEN NULL ELSE a END, of a's type (Calcite's, so
+        // Feldera's). The arguments stay as written: the builders compare in the common type
+        // and return a itself, so a value the common type cannot hold exactly (BIGINT beside
+        // DOUBLE) comes back unchanged. An untyped NULL first argument takes the common type.
+        var type = args[0].Type is SqlNullType ? common : args[0].Type;
+        return new ResolvedFunctionCall("nullif", [args[0], args[1]], type.WithNullable(true));
     }
+
+    /// <summary>The type NULLIF compares its arguments in.</summary>
+    internal static SqlType NullIfComparisonType(SqlType a, SqlType b) =>
+        TypeInference.CommonComparableType(a, b);
 
     internal static bool AnyNullable(IReadOnlyList<ResolvedExpression> args)
     {
@@ -683,13 +686,16 @@ internal static class BuiltinScalarFunctions
 
     internal static Expression BuildCoalesce(Expression[] args)
     {
-        // Right-to-left fold: COALESCE(a, b, c) ≡ a ?? (b ?? c).
+        // Right-to-left fold: COALESCE(a, b, c) ≡ a ?? (b ?? c). Each argument is
+        // bound to a local inside its own fold step (it is read twice: its NULL
+        // test and its value), so a later argument is still evaluated only when
+        // every earlier one is NULL.
         Expression result = NullObject;
         for (var i = args.Length - 1; i >= 0; i--)
         {
-            var arg = args[i];
-            var isNull = Expression.Equal(arg, NullObject);
-            result = Expression.Condition(isNull, result, arg);
+            var rest = result;
+            result = ExpressionCompiler.Once(args[i], arg =>
+                Expression.Condition(Expression.Equal(arg, NullObject), rest, arg));
         }
 
         return result;
@@ -961,7 +967,10 @@ internal static class BuiltinScalarFunctions
         return NullPropagatingUnary(arg, clr, unboxed => Expression.Call(fallback, unboxed));
     }
 
-    internal static Expression BuildRound(Expression[] args, IReadOnlyList<ResolvedExpression> argTypes)
+    internal static Expression BuildRound(Expression[] args, IReadOnlyList<ResolvedExpression> argTypes) =>
+        ExpressionCompiler.Once(args, a => BuildRoundOver(a, argTypes));
+
+    private static Expression BuildRoundOver(Expression[] args, IReadOnlyList<ResolvedExpression> argTypes)
     {
         var argType = argTypes[0].Type;
         if (argType is SqlIntegerType or SqlBigintType)
@@ -1019,7 +1028,10 @@ internal static class BuiltinScalarFunctions
         return Expression.Condition(isNull, NullObject, Expression.Convert(call, typeof(object)));
     }
 
-    internal static Expression BuildPower(Expression x, Expression y, SqlType xType, SqlType yType)
+    internal static Expression BuildPower(Expression x, Expression y, SqlType xType, SqlType yType) =>
+        ExpressionCompiler.Once([x, y], o => BuildPowerOver(o[0], o[1], xType, yType));
+
+    private static Expression BuildPowerOver(Expression x, Expression y, SqlType xType, SqlType yType)
     {
         // Both operands widen to double; Math.Pow returns double.
         var isNull = Expression.OrElse(
@@ -1050,8 +1062,22 @@ internal static class BuiltinScalarFunctions
         return Expression.Call(greatest ? GreatestRuntime : LeastRuntime, argArray);
     }
 
-    internal static Expression BuildNullIf(Expression x, Expression y, SqlType argType)
+    internal static Expression BuildNullIf(Expression x, Expression y, ResolvedFunctionCall fn) =>
+        ExpressionCompiler.Once([x, y], o => BuildNullIfOver(o[0], o[1], fn));
+
+    private static Expression BuildNullIfOver(Expression x, Expression y, ResolvedFunctionCall fn)
     {
+        var a = fn.Arguments[0];
+        var b = fn.Arguments[1];
+        if (a.Type is SqlNullType)
+        {
+            return NullObject;
+        }
+
+        var argType = NullIfComparisonType(a.Type, b.Type);
+        var xCommon = ExpressionCompiler.CastValue(new ResolvedCast(a, argType), x);
+        var yCommon = ExpressionCompiler.CastValue(new ResolvedCast(b, argType), y);
+
         // Semantics (matches PG):
         //   x IS NULL            → NULL
         //   y IS NULL            → x
@@ -1061,8 +1087,9 @@ internal static class BuiltinScalarFunctions
         var xIsNull = Expression.Equal(x, NullObject);
         var yIsNull = Expression.Equal(y, NullObject);
 
-        var xUnboxed = Expression.Convert(x, clr);
-        var yUnboxed = Expression.Convert(y, clr);
+        // Compare in the common type; return x as written.
+        var xUnboxed = Expression.Convert(xCommon, clr);
+        var yUnboxed = Expression.Convert(yCommon, clr);
 
         // All NULLIF-typed operands are value types in the current type
         // system; Expression.Equal resolves to op_Equality on the value
@@ -1123,7 +1150,10 @@ internal static class BuiltinScalarFunctions
             : Expression.Call(TrimRuntime2, args[0], args[1], sideConst);
     }
 
-    internal static Expression BuildLog(Expression[] args)
+    internal static Expression BuildLog(Expression[] args) =>
+        ExpressionCompiler.Once(args, BuildLogOver);
+
+    private static Expression BuildLogOver(Expression[] args)
     {
         if (args.Length == 1)
         {
@@ -1150,7 +1180,14 @@ internal static class BuiltinScalarFunctions
         Expression operand,
         Type clr,
         Func<Expression, Expression> f,
-        Type? intermediateClr = null)
+        Type? intermediateClr = null) =>
+        ExpressionCompiler.Once(operand, o => NullPropagatingUnaryOver(o, clr, f, intermediateClr));
+
+    private static Expression NullPropagatingUnaryOver(
+        Expression operand,
+        Type clr,
+        Func<Expression, Expression> f,
+        Type? intermediateClr)
     {
         var isNull = Expression.Equal(operand, NullObject);
         Expression unboxed = Expression.Convert(operand, intermediateClr ?? clr);

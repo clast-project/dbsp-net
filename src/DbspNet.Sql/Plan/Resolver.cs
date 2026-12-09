@@ -340,10 +340,38 @@ public sealed class Resolver
             if (scalarConjuncts.Count > 0)
             {
                 var remaining = JoinAnd(scalarConjuncts);
+
+                // An IN (subquery) below the top-level AND (under OR, NOT, CASE …) is a
+                // per-row boolean: lift it to a hidden match-count column, as in SELECT.
+                var whereExists = new List<ExistsExpression>();
+                var whereIns = new List<InSubqueryExpression>();
+                CollectNonWhereBooleanSubqueries(remaining, whereExists, whereIns);
+                IReadOnlyDictionary<Expression, ResolvedExpression>? wherePreBound = null;
+                var beforeLift = plan.Schema;
+                if (whereIns.Count > 0)
+                {
+                    var (withIns, _, whereInMap) = WrapWithNonWhereBooleanSubqueries(plan, scope, [], whereIns);
+                    plan = withIns;
+                    wherePreBound = BuildPreBoundFromBoolMaps(new Dictionary<ExistsExpression, BooleanSubqueryBinding>(), whereInMap);
+                }
+
                 plan = WrapWithScalarSubqueries(plan, scope, CollectSubqueries(remaining), out var whereSubMap);
-                var pred = ResolveScalarExpression(remaining, plan.Schema, whereSubMap, outerSchema);
+                var pred = ResolveScalarExpression(remaining, plan.Schema, whereSubMap, outerSchema, wherePreBound);
                 EnsureBooleanCoercible(pred, "WHERE");
                 plan = new FilterPlan(plan, pred);
+
+                // The lift's match counts are the filter's own: drop them, so that nothing
+                // above (SELECT *, DISTINCT, GROUP BY) sees them.
+                if (whereIns.Count > 0)
+                {
+                    var keep = new List<ProjectionItem>(beforeLift.Count);
+                    for (var i = 0; i < beforeLift.Count; i++)
+                    {
+                        keep.Add(new ProjectionItem(new ResolvedColumn(i, beforeLift[i].Type), beforeLift[i].Name, beforeLift[i].Qualifier));
+                    }
+
+                    plan = new ProjectPlan(plan, keep, beforeLift);
+                }
             }
         }
 
@@ -403,10 +431,14 @@ public sealed class Resolver
         // schema. A key may be any scalar expression (e.g. CAST(ts AS DATE),
         // a + b); a bare column keeps its name/qualifier so SELECT/HAVING can
         // still reference it by name and the output column reads naturally.
+        // SELECT * names every column: expand it, so that each column must be a
+        // key (PostgreSQL accepts the star when every column is grouped).
+        stmt = stmt with { Items = ExpandStarsForGrouping(stmt.Items, plan.Schema) };
+
         var groupKeyExprs = new List<ResolvedExpression>();
         var groupKeyAstItems = new List<(Expression Ast, int OutputIndex)>();
         var groupCols = new List<SchemaColumn>();
-        var seenKeys = new HashSet<ResolvedExpression>();
+        var seenKeys = new Dictionary<ResolvedExpression, int>();
         for (var i = 0; i < stmt.GroupBy.Count; i++)
         {
             var gb = stmt.GroupBy[i];
@@ -431,13 +463,17 @@ public sealed class Resolver
                 col = new SchemaColumn(name, resolved.Type);
             }
 
-            if (!seenKeys.Add(resolved))
+            // A repeated key (GROUP BY a, a, or a and t.a) groups nothing more:
+            // it reads the first one's output column, as in PostgreSQL.
+            if (seenKeys.TryGetValue(resolved, out var first))
             {
-                throw new ResolveException("duplicate GROUP BY key");
+                groupKeyAstItems.Add((gb, first));
+                continue;
             }
 
+            seenKeys[resolved] = groupCols.Count;
+            groupKeyAstItems.Add((gb, groupCols.Count));
             groupKeyExprs.Add(resolved);
-            groupKeyAstItems.Add((gb, i));
             groupCols.Add(col);
         }
 
@@ -4882,18 +4918,23 @@ public sealed class Resolver
         Schema schema,
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? subqueryMap,
         Schema? outerSchema = null,
-        IReadOnlyDictionary<Expression, ResolvedExpression>? preBound = null)
+        IReadOnlyDictionary<Expression, ResolvedExpression>? preBound = null) =>
+        ResolveInList(il, e => ResolveScalarExpression(e, schema, subqueryMap, outerSchema, preBound));
+
+    /// <summary>An IN list whose probe and values resolve with <paramref name="resolve"/>: over a row, or
+    /// over a group's keys and aggregates (<c>COUNT(*) IN (1, 2)</c>).</summary>
+    private static ResolvedExpression ResolveInList(InListExpression il, Func<Expression, ResolvedExpression> resolve)
     {
         if (il.Values.Count == 0)
         {
             throw new ResolveException("IN (...) requires at least one value");
         }
 
-        var probe = ResolveScalarExpression(il.Probe, schema, subqueryMap, outerSchema, preBound);
+        var probe = resolve(il.Probe);
         var values = new List<ResolvedExpression>(il.Values.Count);
         foreach (var v in il.Values)
         {
-            values.Add(ResolveScalarExpression(v, schema, subqueryMap, outerSchema, preBound));
+            values.Add(resolve(v));
         }
 
         // Fold a common comparable type across probe and every value, then
@@ -4927,7 +4968,12 @@ public sealed class Resolver
         Schema schema,
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding>? subqueryMap,
         Schema? outerSchema = null,
-        IReadOnlyDictionary<Expression, ResolvedExpression>? preBound = null)
+        IReadOnlyDictionary<Expression, ResolvedExpression>? preBound = null) =>
+        ResolveCaseWhen(ce, e => ResolveScalarExpression(e, schema, subqueryMap, outerSchema, preBound));
+
+    /// <summary>A CASE whose conditions and results resolve with <paramref name="resolve"/>: over a row, or
+    /// over a group's keys and aggregates (<c>CASE WHEN COUNT(*) &gt; 1 THEN MAX(x) END</c>).</summary>
+    private static ResolvedExpression ResolveCaseWhen(CaseExpression ce, Func<Expression, ResolvedExpression> resolve)
     {
         if (ce.Whens.Count == 0)
         {
@@ -4941,7 +4987,7 @@ public sealed class Resolver
         var results = new List<ResolvedExpression>(ce.Whens.Count);
         foreach (var clause in ce.Whens)
         {
-            var cond = ResolveScalarExpression(clause.Condition, schema, subqueryMap, outerSchema, preBound);
+            var cond = resolve(clause.Condition);
             if (cond.Type is not SqlBooleanType)
             {
                 throw new ResolveException(
@@ -4949,12 +4995,10 @@ public sealed class Resolver
             }
 
             conditions.Add(cond);
-            results.Add(ResolveScalarExpression(clause.Result, schema, subqueryMap, outerSchema, preBound));
+            results.Add(resolve(clause.Result));
         }
 
-        ResolvedExpression? elseResult = ce.ElseResult is null
-            ? null
-            : ResolveScalarExpression(ce.ElseResult, schema, subqueryMap, outerSchema, preBound);
+        ResolvedExpression? elseResult = ce.ElseResult is null ? null : resolve(ce.ElseResult);
 
         var common = results[0].Type;
         for (var i = 1; i < results.Count; i++)
@@ -5099,7 +5143,7 @@ public sealed class Resolver
             case BinaryOperator.LessEqual:
             case BinaryOperator.Greater:
             case BinaryOperator.GreaterEqual:
-                var commonType = TypeInference.CommonComparableType(left.Type, right.Type);
+                var commonType = ComparisonType(left.Type, right.Type);
                 left = MaybeCast(left, commonType);
                 right = MaybeCast(right, commonType);
                 return new ResolvedBinary(bin.Operator, left, right,
@@ -5116,6 +5160,18 @@ public sealed class Resolver
             default:
                 throw new ResolveException($"unknown binary operator {bin.Operator}");
         }
+    }
+
+    /// <summary>
+    /// The type a comparison compares in. Two untyped NULLs (NULL &lt;&gt; NULL, or NULL BETWEEN NULL AND x)
+    /// give it none, and the comparison is NULL whatever it is: PostgreSQL resolves unknown against
+    /// unknown as text, and so do we, so that the comparison has a compile path. Over a row and over a
+    /// group's aggregates alike.
+    /// </summary>
+    private static SqlType ComparisonType(SqlType left, SqlType right)
+    {
+        var common = TypeInference.CommonComparableType(left, right);
+        return common is SqlNullType ? new SqlVarcharType(null, true) : common;
     }
 
     private static ResolvedExpression MaybeCast(ResolvedExpression e, SqlType target)
@@ -5406,6 +5462,18 @@ public sealed class Resolver
             args.Add(ResolveScalarExpression(a, schema, subqueryMap, outerSchema, preBound));
         }
 
+        return ResolveScalarCall(fn, args);
+    }
+
+    /// <summary>A scalar function call over its resolved arguments, in any context (a row, or a group's
+    /// keys and aggregates).</summary>
+    private static ResolvedExpression ResolveScalarCall(FunctionCallExpression fn, List<ResolvedExpression> args)
+    {
+        if (fn.All)
+        {
+            throw new ResolveException($"ALL applies only to an aggregate, not {fn.FunctionName.ToUpperInvariant()}");
+        }
+
         return ScalarFunctionRegistry.Resolve(fn.FunctionName, args);
     }
 
@@ -5458,6 +5526,8 @@ public sealed class Resolver
         IsNullExpression isn => HasAggregate(isn.Operand),
         CastExpression cast => HasAggregate(cast.Operand),
         InListExpression il => HasAggregate(il.Probe) || AnyHasAggregate(il.Values),
+        CaseExpression ce => ce.Whens.Any(w => HasAggregate(w.Condition) || HasAggregate(w.Result))
+            || (ce.ElseResult is not null && HasAggregate(ce.ElseResult)),
         // ExistsExpression / InSubqueryExpression / SubqueryExpression:
         // the inner subquery is a separate scope and its aggregates don't
         // count as outer aggregates.
@@ -5668,7 +5738,7 @@ public sealed class Resolver
         // the pre-aggregate schema yields exactly that.
         for (var i = 0; i < groupKeys.Count; i++)
         {
-            if (AstEqual(expr, groupKeys[i].Ast))
+            if (AstEqual(expr, groupKeys[i].Ast) || SameColumn(expr, groupKeys[i].Ast, preSchema))
             {
                 var keyType = ResolveScalarExpression(expr, preSchema).Type;
                 return new ResolvedColumn(groupKeys[i].OutputIndex, keyType);
@@ -5701,6 +5771,10 @@ public sealed class Resolver
             CastExpression cast => BuildCastPost(cast, preSchema, groupKeys, aggregates, aggIndex, aggStartColumn, subqueryMap, postSchema, preBound),
             FunctionCallExpression fn when ScalarFunctionRegistry.IsKnown(fn.FunctionName) && !IsAggregateName(fn.FunctionName, fn.IsStar)
                 => BuildBuiltinCallPost(fn, preSchema, groupKeys, aggregates, aggIndex, aggStartColumn, subqueryMap, postSchema, preBound),
+            CaseExpression ce => ResolveCaseWhen(ce, e => ResolvePostAggregateExpression(
+                e, preSchema, groupKeys, aggregates, aggIndex, aggStartColumn, subqueryMap, postSchema, preBound)),
+            InListExpression il => ResolveInList(il, e => ResolvePostAggregateExpression(
+                e, preSchema, groupKeys, aggregates, aggIndex, aggStartColumn, subqueryMap, postSchema, preBound)),
             ColumnReference cr => throw new ResolveException(
                 $"column '{(cr.Qualifier is null ? cr.Name : cr.Qualifier + "." + cr.Name)}' must appear in GROUP BY or in an aggregate"),
             _ => throw new ResolveException($"unsupported expression in aggregate query: {expr.GetType().Name}"),
@@ -5758,7 +5832,7 @@ public sealed class Resolver
             case BinaryOperator.LessEqual:
             case BinaryOperator.Greater:
             case BinaryOperator.GreaterEqual:
-                var common = TypeInference.CommonComparableType(l.Type, r.Type);
+                var common = ComparisonType(l.Type, r.Type);
                 return new ResolvedBinary(bin.Operator, MaybeCast(l, common), MaybeCast(r, common),
                     new SqlBooleanType(l.Type.Nullable || r.Type.Nullable));
             case BinaryOperator.And:
@@ -5818,7 +5892,7 @@ public sealed class Resolver
             args.Add(ResolvePostAggregateExpression(a, pre, gk, aggs, idx, start, subMap, postSchema, preBound));
         }
 
-        return ScalarFunctionRegistry.Resolve(fn.FunctionName, args);
+        return ResolveScalarCall(fn, args);
     }
 
     private static AggregateKind ToAggregateKind(FunctionCallExpression call)
@@ -5830,12 +5904,17 @@ public sealed class Resolver
 
         if (call.Distinct)
         {
-            // DISTINCT is only wired for COUNT; every other aggregate would
-            // silently ignore it, so reject rather than mislead.
-            return call.FunctionName == "count"
-                ? AggregateKind.CountDistinct
-                : throw new ResolveException(
-                    $"DISTINCT is not supported for {call.FunctionName.ToUpperInvariant()}");
+            // DISTINCT is wired for COUNT. MIN and MAX of the distinct values are
+            // MIN and MAX of all of them. Every other aggregate would silently
+            // ignore it, so reject rather than mislead.
+            return call.FunctionName switch
+            {
+                "count" => AggregateKind.CountDistinct,
+                "min" => AggregateKind.Min,
+                "max" => AggregateKind.Max,
+                _ => throw new ResolveException(
+                    $"DISTINCT is not supported for {call.FunctionName.ToUpperInvariant()}"),
+            };
         }
 
         return call.FunctionName switch
@@ -6042,6 +6121,71 @@ public sealed class Resolver
     // InListExpression.Values, CaseExpression.Whens) compare those lists by
     // reference, so two separately-parsed `LENGTH(name)` would compare unequal.
     // Hence an explicit structural walk that compares list members element-wise.
+    /// <summary>
+    /// Two column references that name one input column (<c>col1</c> and <c>cor0.col1</c>): the same
+    /// GROUP BY key, as in PostgreSQL. An ambiguous or unknown name matches nothing here; it fails where
+    /// it is resolved.
+    /// </summary>
+    private static bool SameColumn(Expression a, Expression b, Schema schema)
+    {
+        if (a is not ColumnReference x || b is not ColumnReference y)
+        {
+            return false;
+        }
+
+        try
+        {
+            var i = schema.TryResolve(x.Qualifier, x.Name);
+            return i >= 0 && i == schema.TryResolve(y.Qualifier, y.Name);
+        }
+        catch (ResolveException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>A grouped SELECT's items with each star replaced by a reference to every column it names
+    /// (the hidden subquery-join columns excepted, as <c>ResolveProjections</c> does).</summary>
+    private static IReadOnlyList<SelectItem> ExpandStarsForGrouping(IReadOnlyList<SelectItem> items, Schema schema)
+    {
+        if (!items.Any(i => i is StarSelectItem))
+        {
+            return items;
+        }
+
+        var result = new List<SelectItem>();
+        foreach (var item in items)
+        {
+            if (item is not StarSelectItem star)
+            {
+                result.Add(item);
+                continue;
+            }
+
+            var any = false;
+            foreach (var c in schema.Columns)
+            {
+                if (c.Name.StartsWith("$sub", StringComparison.Ordinal) && c.Qualifier is null)
+                {
+                    continue;
+                }
+
+                if (star.TableQualifier is null || string.Equals(c.Qualifier, star.TableQualifier, StringComparison.Ordinal))
+                {
+                    result.Add(new ExpressionSelectItem(new ColumnReference(c.Qualifier, c.Name), null));
+                    any = true;
+                }
+            }
+
+            if (!any && star.TableQualifier is not null)
+            {
+                throw new ResolveException($"unknown table '{star.TableQualifier}' in SELECT {star.TableQualifier}.*");
+            }
+        }
+
+        return result;
+    }
+
     private static bool AstEqual(Expression a, Expression b)
     {
         if (ReferenceEquals(a, b))
@@ -6065,7 +6209,7 @@ public sealed class Resolver
                 x.Safe == y.Safe && Equals(x.TargetType, y.TargetType) && AstEqual(x.Operand, y.Operand),
             (FunctionCallExpression x, FunctionCallExpression y) =>
                 string.Equals(x.FunctionName, y.FunctionName, StringComparison.Ordinal)
-                && x.IsStar == y.IsStar && AstListEqual(x.Arguments, y.Arguments),
+                && x.IsStar == y.IsStar && x.Distinct == y.Distinct && AstListEqual(x.Arguments, y.Arguments),
             (InListExpression x, InListExpression y) =>
                 x.IsNegated == y.IsNegated && AstEqual(x.Probe, y.Probe) && AstListEqual(x.Values, y.Values),
             (CaseExpression x, CaseExpression y) =>
