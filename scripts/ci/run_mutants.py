@@ -3,8 +3,9 @@
 # Licensed under the MIT License. See LICENSE in the project root for license information.
 """Scheduled mutation testing (docs/ci.md, "Mutation testing"; docs/design-robustness.md, Phase 1).
 
-  run_mutants.py [--check] [--only ID ...] [--shard I/N] [--out DIR] [--config C]
+  run_mutants.py [--check] [--only ID]... [--shard I/N] [--out DIR] [--config C]
                  [--confirm-limit N] [--file-issues] [--dry-run] [LIST ...]
+  run_mutants.py --file-issues-from RESULTS_JSON [--dry-run]
 
 Each LIST is a TOML file of [[mutant]] entries (default: every tests/mutants/*.toml). A mutant is one
 exact text replacement in one source file:
@@ -22,6 +23,7 @@ exact text replacement in one source file:
   timeout = 600                               # optional: seconds for its test run (a hang = killed)
   canary  = true                              # canaries only, with expect = killed | survives
 
+--only takes one id and repeats (--only a --only b); the canaries always run.
 --check only validates the lists (fields, unique ids, every `find` present `count` times): no dotnet.
 
 A run:
@@ -43,7 +45,9 @@ A run:
 Exit status: 0 clean; 1 a survivor or a list error; 2 usage; 3 an invalid run (pristine red, canary
 wrong, a restore that didn't restore). Results go to --out (results.json, summary.md, logs/), and the
 summary to $GITHUB_STEP_SUMMARY too. --file-issues opens or comments on one issue per finding
-(label mutation-survivor, title "Surviving mutant: <id>" or "Mutant list entry broken: <id>").
+(label mutation-survivor, title "Surviving mutant: <id>" or "Mutant list entry broken: <id>");
+--file-issues-from does the same from an earlier run's results.json (the workflow files issues in a
+separate job, the only one with issues: write). An invalid run files nothing: it has no findings.
 """
 import glob
 import hashlib
@@ -519,7 +523,8 @@ def make_github(dry_run):
 
 def parse_args(argv):
     opts = {"check": False, "only": [], "shard": None, "out": os.path.join(ROOT, "TestResults", "mutants"),
-            "config": "Release", "confirm_limit": 10, "file_issues": False, "dry_run": False, "lists": []}
+            "config": "Release", "confirm_limit": 10, "file_issues": False, "dry_run": False, "lists": [],
+            "issues_from": None}
     it = iter(argv)
     for a in it:
         if a == "--check":
@@ -539,6 +544,8 @@ def parse_args(argv):
             opts["confirm_limit"] = int(next(it))
         elif a == "--file-issues":
             opts["file_issues"] = True
+        elif a == "--file-issues-from":
+            opts["issues_from"] = next(it)
         elif a == "--dry-run":
             opts["dry_run"] = True
         elif a.startswith("--"):
@@ -564,11 +571,26 @@ def select(mutants, only, shard):
     return canaries, rest
 
 
+def restore_on_sigterm():
+    """A SIGTERM (the CI step's timeout, a kill from a terminal) raises KeyboardInterrupt, so the
+    `finally` around the current mutant restores its file, as Ctrl-C does. SIGKILL can't be caught:
+    after one, check `git status`."""
+    def handler(signum, frame):
+        raise KeyboardInterrupt(f"signal {signum}")
+    signal.signal(signal.SIGTERM, handler)
+
+
 def main(argv, tool=None, github=None):
     try:
         opts = parse_args(argv)
+        if opts["issues_from"]:
+            with open(opts["issues_from"], encoding="utf-8") as f:
+                data = json.load(f)
+            gh, ctx = (github, {}) if github else make_github(opts["dry_run"])
+            file_issues(data["results"], ctx, gh)
+            return 0
         mutants = load_lists(opts["lists"])
-    except (ValueError, StopIteration, OSError, tomllib.TOMLDecodeError) as e:
+    except (ValueError, StopIteration, OSError, KeyError, json.JSONDecodeError, tomllib.TOMLDecodeError) as e:
         print(f"run_mutants: {e}", file=sys.stderr)
         return 2
     errors = check(mutants, ROOT if tool is None else tool.root)
@@ -585,6 +607,8 @@ def main(argv, tool=None, github=None):
     if not canaries:
         print("run_mutants: no canary in the lists; a run without one can't be trusted", file=sys.stderr)
         return 2
+    if tool is None:
+        restore_on_sigterm()
     tool = tool or DotnetToolchain(ROOT, opts["config"])
     runner = Runner(tool, tool.root, opts["out"], opts["confirm_limit"])
     results, invalid = [], None

@@ -1,0 +1,108 @@
+# Weekly mutation testing (docs/ci.md, "Mutation testing"; docs/design-robustness.md, Phase 1 item 4).
+# scripts/ci/run_mutants.py applies each hand-written mutant in tests/mutants/*.toml to the source,
+# one at a time, and runs the tests that should kill it. A mutant that survives its tests and the
+# whole suite is a missing test: the job fails and, on main, each one gets an issue (label
+# mutation-survivor). A mutant accepted as equivalent, or waiting on an open question, says so in
+# its list entry (expect = "equivalent" / "open") and never fails the job.
+name: Mutation
+
+on:
+  schedule:
+    - cron: "23 5 * * 0" # 05:23 UTC Sundays
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Space-separated mutant ids to run (default: all)"
+        required: false
+        default: ""
+  # A PR that changes the runner, the lists or this workflow runs the whole list (issues are never
+  # filed from a PR). An engine change that moves a mutant's text is caught sooner, in ci.yml's
+  # ci-scripts job (test_run_mutants: the checked-in lists are valid).
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/mutation.yml
+      - scripts/ci/run_mutants.py
+      - tests/mutants/**
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+  NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-x64-${{ hashFiles('Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-x64-
+
+      # The runner builds for itself: one clean (--no-incremental) build to hash the pristine
+      # assemblies, then one incremental build per mutant and per restore, each checked by hash.
+      # Its own limit (130 min) sits inside the job's 150 so results still upload on a hang.
+      - name: Run the mutants
+        env:
+          ONLY: ${{ github.event.inputs.only }}
+        run: |
+          args=()
+          for id in $ONLY; do args+=(--only "$id"); done
+          status=0
+          timeout --kill-after=1m 130m \
+            python3 scripts/ci/run_mutants.py --out TestResults/mutants "${args[@]}" || status=$?
+          if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+            echo "::error::The mutation run hit its 130-minute limit (exit $status)."
+          elif [ "$status" -eq 3 ]; then
+            echo "::error::Invalid mutation run (pristine tests failed, a canary came out wrong, or a restore did not restore): see the summary."
+          fi
+          exit $status
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutation-results
+          path: TestResults/mutants
+          if-no-files-found: warn
+
+  # One issue per surviving mutant or broken list entry, or a comment on its open one (reopened if
+  # closed). Main only, never a PR; the only job with issues: write.
+  file-issues:
+    needs: [mutants]
+    if: ${{ failure() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: mutation-results
+          path: results
+
+      - name: Open or update mutation-survivor issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ ! -f results/results.json ]; then
+            echo "::error::No results.json: the mutation run did not get far enough to score anything."
+            exit 1
+          fi
+          python3 scripts/ci/run_mutants.py --file-issues-from results/results.json

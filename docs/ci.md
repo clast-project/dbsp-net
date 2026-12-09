@@ -1,11 +1,11 @@
 # CI
 
-Two GitHub Actions workflows gate the repository (docs/design-robustness.md, Phases 0 and 1).
+Three GitHub Actions workflows gate the repository (docs/design-robustness.md, Phases 0 and 1).
 
 | Workflow | Job | What it checks |
 |---|---|---|
 | `ci.yml` (every push to main, every PR) | `build-test (x64, arm64)` | Release build with analyzers as errors, the full test suite (with the sqllogictest PR slice, below), the Nexmark B/ev gate ([benchmarks-bev-gate.md](benchmarks-bev-gate.md)) |
-| | `ci-scripts` | the tests for `scripts/ci` (the flake reporter and the quarantine list) |
+| | `ci-scripts` | the tests for `scripts/ci` (the flake reporter, the quarantine list, the mutation runner), including that every checked-in mutant still applies to the source |
 | | `record-flakes` | push to main only: files the failed tests as issues (below) |
 | `nightly.yml` (07:17 UTC, manual, PRs that change it) | `bounded-memory (forced, forced-critical)` | the full suite under forced spilling ([design-bounded-memory.md](design-bounded-memory.md)) |
 | | `quarantined (x64, arm64)` | the quarantined tests, alone (below) |
@@ -14,6 +14,8 @@ Two GitHub Actions workflows gate the repository (docs/design-robustness.md, Pha
 | | `random-programs (x64, arm64)` | the random-program oracles at nightly size (below) |
 | | `sqllogictest (x64, arm64)` | select4, select5 and the day's rotation of the sqllogictest corpus (below) |
 | | `record-flakes` | nightly on main only: files the failed tests as issues (below) |
+| `mutation.yml` (Sundays 05:23 UTC, manual, PRs that change it or the lists) | `mutants` | the hand-written mutants of the core operators must each be killed (below) |
+| | `file-issues` | on main only: files each surviving mutant as an issue (below) |
 
 CI builds and tests in **Release**. A plain local `dotnet test` runs **Debug**, where the JIT keeps
 locals alive to the end of their method. A test about object lifetimes has to pass in both
@@ -105,6 +107,85 @@ a wrong answer never is.
 - **A real bug** gets a fix and a regression test in `SltFindingsTests` that fails with the fix
   undone. A gap or a dialect difference gets a class with its written reason, never a wider
   comparison.
+
+## Mutation testing
+
+`mutation.yml` runs `scripts/ci/run_mutants.py` weekly over the mutants in `tests/mutants/*.toml`
+(Phase 1 item 4 of [design-robustness.md](design-robustness.md)). A mutant is one exact text
+replacement in one source file: a flipped comparison, a negated weight, a dropped NULL check, or the
+reverted form of a past fix. Each names the tests that should kill it. A mutant the tests don't
+detect is a missing test.
+
+```toml
+[[mutant]]
+id      = "join-residual-negated"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalJoinCore.cs"
+find    = "return residual(row);"     # must occur `count` times (default 1); all are replaced
+replace = "return !residual(row);"
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinResidualPushdownTests"
+expect  = "killed"                    # killed | equivalent | open
+```
+
+**Scope.** The core operators: in `DbspNet.Core`, Z-set collections and row comparison, the linear
+operators, integrate/distinct, the joins (incl. residuals and deferred residual errors), aggregation,
+TOP-K and rank, window aggregates, LATENESS and temporal filters, and the semi-naive fixpoint; in
+`DbspNet.Sql`, the structural and typed aggregators, the two expression compilers (3VL, NULLs,
+checked arithmetic), join and aggregate emission in `PlanToCircuit`, and the optimizer's narrowing
+gates. Left out: `BatchPlanEvaluator` (the oracle), the parser and resolver (sqllogictest covers
+them), spine, sketches, spill internals and persistence codecs.
+
+**How a run scores.** Builds are deterministic, so an assembly's hash says which source it came from.
+The runner never trusts a timestamp (the stale-mutant landmine: a file restored from a backup keeps
+an old mtime and the incremental build keeps the mutant binary):
+
+1. A clean (`--no-incremental`) build; the engine assemblies' hashes are recorded. The union of
+   every mutant's filter must pass on this pristine build.
+2. The canaries (`tests/mutants/canary.toml`): one mutant its tests kill, and the same mutant under
+   a filter that can't reach it, which must survive. If either comes out otherwise, the run is
+   invalid (exit 3): the runner can't tell a kill from a survivor.
+3. Each mutant: apply, build, and require its assembly's hash to have changed (if not, a clean
+   rebuild; still unchanged = the edit compiles to the same IL, a list error). Run its filter.
+   Restore and touch the file, rebuild, and require every hash to be pristine again, or the run
+   aborts.
+4. A mutant expected killed that survives its filter reruns the whole suite (`Flaky!~#`). Killed
+   there is a warning (its filter is too narrow). Survived is a finding; a coverage run of the whole
+   suite on the pristine build then says whether any test runs the mutated lines, which separates
+   "add an assertion" from "no test gets there yet".
+
+**Reporting.** The job fails on a survivor or a broken list entry (a `find` that no longer matches,
+a mutant that doesn't build, compiles to the same bytes, or whose filter runs no test). The summary
+table is in the job summary, and `results.json`, `summary.md` and per-mutant logs are in the
+`mutation-results` artifact. On main, `file-issues` opens one issue per finding (label
+`mutation-survivor`; "Surviving mutant: <id>" or "Mutant list entry broken: <id>"), or comments on
+the open one, reopening it if closed.
+
+**Accepting a survivor.** Only after checking that the path is reachable (example: `IncrementalAggregateOp`
+keeps no cached state for groups of 8 rows or fewer, so a checkpoint mutant survives every test
+with small groups; that is a missing test, not an equivalent mutant):
+
+- `expect = "equivalent"` with a `reason`: no observable result can change.
+- `expect = "open"` with the `issue` it waits on: the mutant touches an undecided semantic question
+  (#23 division by ±0, #24 SIGN, #25 signed presence).
+
+Both still run every week without failing the job; if one is ever killed, the summary says the
+exemption can go.
+
+**Keeping the list alive.** `ci-scripts` checks on every PR that each `find` still occurs the
+expected number of times, so an engine change that moves a mutant's text fails there and the entry
+is updated in the same PR. A bug fix adds its reverted form as a mutant.
+
+**Running it locally.**
+
+```sh
+python3 scripts/ci/run_mutants.py --check                       # validate the lists, no dotnet
+python3 scripts/ci/run_mutants.py --only join-weight-not-multiplied --only sql-sum-bigint-unchecked  # chosen mutants (plus the canaries)
+python3 scripts/ci/run_mutants.py --confirm-limit 0             # skip whole-suite reruns while iterating
+```
+
+Results go to `TestResults/mutants` (give two concurrent runs different `--out` directories, and
+different worktrees: both rebuild the same `bin/`). The runner restores each file itself; Ctrl-C or
+SIGTERM restores the file it was on, SIGKILL can't, so check `git status` after an interrupted run.
 
 ## Flaky tests
 
