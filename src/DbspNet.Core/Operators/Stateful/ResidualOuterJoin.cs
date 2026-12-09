@@ -111,7 +111,9 @@ internal static class ResidualOuterJoin
 
                 foreach (var (o, _) in dO)
                 {
-                    // p is in both states (it is not in dP) and o in one of them, so the pair is real
+                    // p is in both states (it is not in dP) and o in one of them: its delta is non-zero,
+                    // so its old and new weights differ. That holds under SIGNED_INPUTS too, where a
+                    // delete never inserted leaves o in the new state at weight -1. So the pair is real
                     // and a data error the residual raises here is the step's.
                     var hit = residual(key, p, o);
                     if (hit)
