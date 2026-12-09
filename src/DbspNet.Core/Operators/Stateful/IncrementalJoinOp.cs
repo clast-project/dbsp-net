@@ -50,6 +50,7 @@ internal sealed class IncrementalJoinOp<TKey, TLeft, TRight, TOut, TWeight> : IO
 
     private readonly Func<TKey, TLeft, TRight, TOut> _combine;
     private readonly Func<TOut, bool>? _residual;
+    private readonly DeferredResidualErrors<TWeight> _residualErrors = new();
     private readonly IndexedZSetTrace<TKey, TLeft, TWeight> _leftTrace = new();
     private readonly IndexedZSetTrace<TKey, TRight, TWeight> _rightTrace = new();
     private readonly IIndexedZSetTraceCodec<TKey, TLeft, TWeight>? _leftSnapshotCodec;
@@ -146,9 +147,10 @@ internal sealed class IncrementalJoinOp<TKey, TLeft, TRight, TOut, TWeight> : IO
         }
 
         // dl ⋈ R_t
-        IncrementalJoinCore.JoinInto(dl, _rightTrace.Current, _combine, _residual, builder);
+        IncrementalJoinCore.JoinInto(dl, _rightTrace.Current, _combine, _residual, builder, _residualErrors);
         // L_{t-1} ⋈ dr
-        IncrementalJoinCore.JoinInto(_leftTrace.Current, dr, _combine, _residual, builder);
+        IncrementalJoinCore.JoinInto(_leftTrace.Current, dr, _combine, _residual, builder, _residualErrors);
+        _residualErrors.ThrowIfAny();
         var result = _pooledBuilder is not null ? builder.BuildShared() : builder.Build();
         _lastOutputSize = result.Count;
         _output.SetCurrent(result);

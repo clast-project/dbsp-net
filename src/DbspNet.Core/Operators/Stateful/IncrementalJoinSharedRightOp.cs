@@ -44,6 +44,7 @@ internal sealed class IncrementalJoinSharedRightOp<TKey, TLeft, TRight, TOut, TW
     private readonly Stream<ZSet<TOut, TWeight>> _output;
     private readonly Func<TKey, TLeft, TRight, TOut> _combine;
     private readonly Func<TOut, bool>? _residual;
+    private readonly DeferredResidualErrors<TWeight> _residualErrors = new();
     private readonly IndexedZSetTrace<TKey, TLeft, TWeight> _leftTrace = new();
 
     // Last tick's output count, used to pre-size this tick's delta builder
@@ -79,9 +80,10 @@ internal sealed class IncrementalJoinSharedRightOp<TKey, TLeft, TRight, TOut, TW
 
         var builder = Blocks.DeltaSpill.For<TOut, TWeight>(_output.DeltaFormat, _lastOutputSize);
         // dl ⋈ R_t — the shared arrangement already folded dr into R_t this tick.
-        IncrementalJoinCore.JoinInto(dl, _rightArrangement.Current, _combine, _residual, builder);
+        IncrementalJoinCore.JoinInto(dl, _rightArrangement.Current, _combine, _residual, builder, _residualErrors);
         // L_{t-1} ⋈ dr — the delayed left trace against this tick's right delta.
-        IncrementalJoinCore.JoinInto(_leftTrace.Current, dr, _combine, _residual, builder);
+        IncrementalJoinCore.JoinInto(_leftTrace.Current, dr, _combine, _residual, builder, _residualErrors);
+        _residualErrors.ThrowIfAny();
         var result = builder.Build();
         _lastOutputSize = result.Count;
         _output.SetCurrent(result);

@@ -142,4 +142,61 @@ public class IncrementalJoinTests
 
         Assert.Equal(expected.Build(), outAcc);
     }
+
+    // A residual that fails (as a checked INTEGER overflow would) on alice paired with "boom".
+    private static (
+        RootCircuit Circuit,
+        InputHandle<ZSet<Person, Z64>> Left,
+        InputHandle<ZSet<Role, Z64>> Right,
+        OutputHandle<ZSet<(int Id, string Name, string RoleName), Z64>> Output)
+        BuildFailingResidualCircuit()
+    {
+        InputHandle<ZSet<Person, Z64>>? li = null;
+        InputHandle<ZSet<Role, Z64>>? ri = null;
+        OutputHandle<ZSet<(int Id, string Name, string RoleName), Z64>>? oh = null;
+        var c = RootCircuit.Build(b =>
+        {
+            var (lh, ls) = b.ZSetInput<Person, Z64>();
+            var (rh, rs) = b.ZSetInput<Role, Z64>();
+            li = lh;
+            ri = rh;
+            var joined = b.IncrementalInnerJoin(
+                b.IndexBy(ls, p => p.Id),
+                b.IndexBy(rs, r => r.PersonId),
+                (_, p, r) => (p.Id, p.Name, r.RoleName),
+                residual: o => o.Name == "alice" && o.RoleName == "boom" ? throw new OverflowException() : true);
+            oh = b.Output(joined);
+        });
+        return (c, li!, ri!, oh!);
+    }
+
+    /// <summary>
+    /// Tick 2 deletes alice and inserts "boom": the join forms (alice, boom) at +1 (dR against the old
+    /// left) and at -1 (the deleted alice against the new right), a pair in neither state, so its
+    /// residual error must not fail the step (DeferredResidualErrors; RandomProgramFindingsTests
+    /// JoinResidual_ErrorOnAPairThatNeverExists_DoesNotFailTheStep covers the flat blocked join).
+    /// </summary>
+    [Fact]
+    public void ResidualError_OnAPairThatNeverExists_DoesNotFailTheStep()
+    {
+        var (c, left, right, oh) = BuildFailingResidualCircuit();
+        left.Push(ZSet.Singleton(new Person(1, "alice"), Z64.One));
+        c.Step();
+
+        left.Push(ZSet.Singleton(new Person(1, "alice"), new Z64(-1)));
+        right.Push(ZSet.Singleton(new Role(1, "boom"), Z64.One));
+        c.Step();
+        Assert.True(oh.Current.IsEmpty);
+    }
+
+    [Fact]
+    public void ResidualError_OnARealPair_FailsTheStep()
+    {
+        var (c, left, right, _) = BuildFailingResidualCircuit();
+        left.Push(ZSet.Singleton(new Person(1, "alice"), Z64.One));
+        c.Step();
+
+        right.Push(ZSet.Singleton(new Role(1, "boom"), Z64.One));
+        Assert.Throws<OverflowException>(() => c.Step());
+    }
 }

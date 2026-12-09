@@ -24,15 +24,16 @@ internal static class ResidualOuterJoin
         ZSet<TRight, TWeight> dR,
         ZSet<TRight, TWeight> newR,
         Func<TKey, TLeft, TRight, bool> residual,
-        Func<TKey, TLeft, TRight, TOut> combine)
+        Func<TKey, TLeft, TRight, TOut> combine,
+        DeferredResidualErrors<TWeight>? errors = null)
         where TKey : notnull
         where TLeft : notnull
         where TRight : notnull
         where TOut : notnull
         where TWeight : struct, IZRing<TWeight>
     {
-        Pairs(output, key, dL, newR, residual, combine);
-        Pairs(output, key, oldL, dR, residual, combine);
+        Pairs(output, key, dL, newR, residual, combine, errors);
+        Pairs(output, key, oldL, dR, residual, combine, errors);
     }
 
     private static void Pairs<TKey, TLeft, TRight, TOut, TWeight>(
@@ -41,7 +42,8 @@ internal static class ResidualOuterJoin
         ZSet<TLeft, TWeight> left,
         ZSet<TRight, TWeight> right,
         Func<TKey, TLeft, TRight, bool> residual,
-        Func<TKey, TLeft, TRight, TOut> combine)
+        Func<TKey, TLeft, TRight, TOut> combine,
+        DeferredResidualErrors<TWeight>? errors)
         where TKey : notnull
         where TLeft : notnull
         where TRight : notnull
@@ -57,7 +59,7 @@ internal static class ResidualOuterJoin
         {
             foreach (var (rv, rw) in right)
             {
-                if (residual(key, lv, rv))
+                if (Passes(residual, key, lv, rv, TWeight.Multiply(lw, rw), errors))
                 {
                     output.Add(combine(key, lv, rv), TWeight.Multiply(lw, rw));
                 }
@@ -71,7 +73,8 @@ internal static class ResidualOuterJoin
     /// their padding: for any other preserved row, the other-side rows satisfying the residual with
     /// it are unchanged. For each such row, old and new match-presence are scans of
     /// <paramref name="oldO"/> and <paramref name="newO"/>; it emits
-    /// <c>pad(p)·(w'(p)·[¬m'(p)] − w(p)·[¬m(p)])</c>.
+    /// <c>pad(p)·(w'(p)·[¬m'(p)] − w(p)·[¬m(p)])</c>. A match check runs only for a row present in
+    /// that state, against that state's rows, so every pair it evaluates exists.
     /// </summary>
     /// <param name="residual">The residual oriented (key, preserved row, other row).</param>
     public static void PadInto<TKey, TP, TO, TOut, TWeight>(
@@ -108,7 +111,10 @@ internal static class ResidualOuterJoin
 
                 foreach (var (o, _) in dO)
                 {
-                    if (residual(key, p, o))
+                    // p is in both states (it is not in dP) and o in one of them, so the pair is real
+                    // and a data error the residual raises here is the step's.
+                    var hit = residual(key, p, o);
+                    if (hit)
                     {
                         (candidates ??= new()).Add(p);
                         break;
@@ -151,5 +157,25 @@ internal static class ResidualOuterJoin
         }
 
         return false;
+    }
+
+    private static bool Passes<TKey, TLeft, TRight, TWeight>(
+        Func<TKey, TLeft, TRight, bool> residual, TKey key, TLeft left, TRight right, TWeight weight, DeferredResidualErrors<TWeight>? errors)
+        where TWeight : struct, IZRing<TWeight>
+    {
+        if (errors is null)
+        {
+            return residual(key, left, right);
+        }
+
+        try
+        {
+            return residual(key, left, right);
+        }
+        catch (Exception e) when (DeferredResidualErrors<TWeight>.IsDataError(e))
+        {
+            errors.Defer((key, left, right), weight, e);
+            return false;
+        }
     }
 }

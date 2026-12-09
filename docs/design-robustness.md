@@ -343,6 +343,22 @@ about finding those failures before users do.
        `OrderedFloat`, and DuckDB agrees: NaN equals NaN and is above every value, +Infinity
        included. `SqlValueOrder` is that order, used by every comparison and ordering of a DOUBLE
        or REAL.
+    8. Found by the PR's first nightly run, not by DuckDB: with INTEGER arithmetic checked (fix 3),
+       a join's residual could overflow on a pair that exists in neither state. A tick that
+       deletes a left row and inserts a right row with its key forms that pair twice, at +1 and
+       -1, in the two terms of the incremental join; every incremental engine failed the step
+       while the batch oracle, which never forms the pair, did not (int family, seed 48205535388,
+       x64 and arm64). A residual's data error (arithmetic or a bad text conversion) is now held
+       against its pair (`DeferredResidualErrors`) and raised at the end of the step only if the
+       pair's weights there do not cancel. It covers the blocked flat join, `IncrementalJoinOp` and
+       its shared-arrangement twin, and the residual LEFT and FULL joins, whose padding match
+       checks see only whole states and so still raise directly. The spine join applies its
+       residual as a filter after the join has consolidated the cancelling pair, so it was never
+       affected. Regression tests: `JoinResidual_*` and
+       `OuterJoinResidual_ErrorOnARealPair_FailsTheStep_WhenPaddingMatchesElsewhere` in
+       `RandomProgramFindingsTests`, and `IncrementalJoinTests.ResidualError_*` for the
+       operator the flat path reaches only with blocks off; each catch and each end-of-step raise
+       was mutated (10 mutants), and every mutant failed a test.
     Existing tests that asserted the old behaviour were changed: the bool and -0.0 text, the
     uncorrelated NOT IN with a NULL probe, and COUNT(DISTINCT) after every row is retracted.
   - *Oracle rules.* Tests in `RandomProgramOracleTests` fail with each rule undone. Every rewrite,
@@ -357,7 +373,7 @@ about finding those failures before users do.
     the checked arithmetic and the NaN comparisons; the resolver filter and both anti-joins; the
     window's NULL value and both saturations). Every mutant failed a test.
   - *What it found.* The first triage sweep, 24,000 programs, gave 792 divergences: the seven
-    engine bugs above, and the dialect entries. After the fixes, five sweeps at nightly size
+    engine bugs above (1–7), and the dialect entries. After the fixes, five sweeps at nightly size
     (240,000 programs, M4, Release, about 17 s each) found no divergence.
   - *Where it runs.* PR CI runs 30 programs per family and stream mode, inside `build-test` on x64
     and arm64, which also checks that DuckDB's native library loads on linux-x64 and linux-arm64.

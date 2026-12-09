@@ -371,4 +371,73 @@ public sealed class RandomProgramFindingsTests
             [A([1, double.NaN, 2.0, 0], [1, 5.0, double.NaN, 0], [2, double.PositiveInfinity, double.NaN, 0], [2, 1.0, 1.0, 0])]);
         AllAgree(program);
     }
+
+    /// <summary>
+    /// With INTEGER arithmetic checked, a join residual overflowed on a pair that exists in neither
+    /// state: tick 1 deletes a's row and inserts c's, and the incremental join forms (old a, new c) at
+    /// +1 and (deleted a, new c) at -1. Every incremental engine failed the step; the batch oracle,
+    /// which never forms the pair, did not. A residual's data error is now held against its pair and
+    /// raised only if the step's weights for the pair do not cancel (DeferredResidualErrors). Found by
+    /// the first nightly run of this PR (int, seed 48205535388, x64 and arm64).
+    /// </summary>
+    [Theory]
+    [InlineData("JOIN", false)]
+    [InlineData("LEFT JOIN", false)]
+    [InlineData("RIGHT JOIN", false)]
+    [InlineData("FULL JOIN", false)]
+    [InlineData("JOIN", true)]
+    [InlineData("LEFT JOIN", true)]
+    [InlineData("FULL JOIN", true)]
+    public void JoinResidual_ErrorOnAPairThatNeverExists_DoesNotFailTheStep(string join, bool mirrored)
+    {
+        var sql = $"SELECT a.k, a.x, c.x AS cx FROM a {join} c ON a.k = c.k AND a.x + c.x > -1";
+        var small = A([0, 1, -3L, 0]);
+        var big = new Push("c", [(new object?[] { 0, int.MaxValue }, 1L)]);
+        var program = mirrored
+            ? Program("int", sql, [big], [Delete(big), small])
+            : Program("int", sql, [small], [big, Delete(small)]);
+        AllAgree(program);
+    }
+
+    /// <summary>The pair is real (both rows stay), so the error is too: every engine fails the step.</summary>
+    [Theory]
+    [InlineData("JOIN")]
+    [InlineData("LEFT JOIN")]
+    [InlineData("FULL JOIN")]
+    public void JoinResidual_ErrorOnARealPair_FailsTheStep(string join)
+    {
+        var sql = $"SELECT a.k, a.x, c.x AS cx FROM a {join} c ON a.k = c.k AND a.x + c.x > -1";
+        var program = Program("int", sql, [A([0, 1, -3L, 0])], [new Push("c", [(new object?[] { 0, int.MaxValue }, 1L)])]);
+        var o = ProgramOracle.Run(program, workers: 3);
+        Assert.Null(o.Divergence);
+        Assert.StartsWith("OverflowException", o.AgreedError, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A real pair whose error only the joined-rows pass sees: one tick inserts a's (0, -5) and (0, 1)
+    /// and c's (0, 5) and (0, MAX). Only (0, 1) with MAX overflows, and each of those rows has a passing
+    /// partner, so padding's match checks can stop before they reach the failing pair; the error held
+    /// by the joined-rows pass must still be raised at the end of the step. Each row order is run,
+    /// since which partner a match check meets first follows the trace.
+    /// </summary>
+    [Theory]
+    [InlineData("LEFT JOIN", false, false)]
+    [InlineData("LEFT JOIN", false, true)]
+    [InlineData("LEFT JOIN", true, false)]
+    [InlineData("LEFT JOIN", true, true)]
+    [InlineData("FULL JOIN", false, false)]
+    [InlineData("FULL JOIN", false, true)]
+    [InlineData("FULL JOIN", true, false)]
+    [InlineData("FULL JOIN", true, true)]
+    public void OuterJoinResidual_ErrorOnARealPair_FailsTheStep_WhenPaddingMatchesElsewhere(string join, bool failingAFirst, bool failingCFirst)
+    {
+        var sql = $"SELECT a.k, a.x, c.x AS cx FROM a {join} c ON a.k = c.k AND a.x + c.x > -1";
+        object?[] aPass = [0, -5, 0L, 0], aFail = [0, 1, 0L, 0];
+        object?[] cPass = [0, 5], cFail = [0, int.MaxValue];
+        var a = new Push("a", failingAFirst ? [(aFail, 1L), (aPass, 1L)] : [(aPass, 1L), (aFail, 1L)]);
+        var c = new Push("c", failingCFirst ? [(cFail, 1L), (cPass, 1L)] : [(cPass, 1L), (cFail, 1L)]);
+        var o = ProgramOracle.Run(Program("int", sql, [a, c]), workers: 3);
+        Assert.Null(o.Divergence);
+        Assert.StartsWith("OverflowException", o.AgreedError, StringComparison.Ordinal);
+    }
 }
