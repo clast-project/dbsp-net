@@ -497,6 +497,28 @@ public sealed class RandomProgramFindingsTests
     }
 
     /// <summary>
+    /// Under SIGNED_INPUTS, a delete of a row that was never inserted leaves it in the new state at
+    /// weight -1: a delta row is never absent from both states, since its weights there differ. So
+    /// its pair with a's row is a real pair, which the batch plan joins too, and an error on it is
+    /// the step's in every engine, including outer-join padding's direct residual calls (Copilot's
+    /// review of #28 asked whether padding needed the deferral for it; it does not).
+    /// </summary>
+    [Theory]
+    [InlineData("JOIN")]
+    [InlineData("LEFT JOIN")]
+    [InlineData("RIGHT JOIN")]
+    [InlineData("FULL JOIN")]
+    public void SignedInputs_JoinResidual_ErrorOnADeleteNeverInserted_FailsTheStepEverywhere(string join)
+    {
+        var sql = $"SELECT a.k, a.x, c.x AS cx FROM a {join} c ON a.k = c.k AND a.x + c.x > -1";
+        var program = new RandomProgram(TypeFamily.ByName("int"), 0, Signed: true, [new ProgramView("v1", sql, sql)],
+            [[A([0, 1, 0L, 0])], [new Push("c", [(new object?[] { 0, int.MaxValue }, -1L)])]]);
+        var o = ProgramOracle.Run(program, workers: 3);
+        Assert.True(o.Divergence is null, o.Divergence);
+        Assert.StartsWith("OverflowException", o.AgreedError, StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// A real pair whose error only the joined-rows pass sees: one tick inserts a's (0, -5) and (0, 1)
     /// and c's (0, 5) and (0, MAX). Only (0, 1) with MAX overflows, and each of those rows has a passing
     /// partner, so padding's match checks can stop before they reach the failing pair; the error held

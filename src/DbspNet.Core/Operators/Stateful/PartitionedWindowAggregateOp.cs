@@ -144,7 +144,7 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
         // Rows are held ascending by order value, ties in _order. Ascending, _order already puts a NULL
         // on the side of a real extreme its value sits at (NULLS FIRST at long.MinValue, LAST at
         // long.MaxValue); descending, it puts it on the other side, so the tie comparer flips that.
-        _order = _orderIsNull is not null && descending ? new TieFirst(order, TieOf) : order;
+        _order = _orderIsNull is not null && descending ? new TieFirst(order, TieOf, orderValueOf!) : order;
         _preceding = preceding;
         _descending = descending;
         _aggregator = aggregator;
@@ -413,14 +413,16 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
         return c != 0 ? c : tie.CompareTo(otherTie);
     }
 
-    /// <summary>The total order with NULL keys moved by their tie: below every row for -1, above
-    /// for +1 (a NULL against a NULL, or a value against a value, keeps the total order).</summary>
-    private sealed class TieFirst(IComparer<TInRow> inner, Func<TInRow, int> tieOf) : IComparer<TInRow>
+    /// <summary>The total order, except between a NULL key and a value row at the same order value
+    /// (the end of the long range the NULL sits at): there the tie decides, -1 below and +1 above.
+    /// Every other pair keeps the total order, so the comparer only refines ties of the value.</summary>
+    private sealed class TieFirst(IComparer<TInRow> inner, Func<TInRow, int> tieOf, Func<TInRow, long> valueOf) : IComparer<TInRow>
     {
         public int Compare(TInRow? x, TInRow? y)
         {
-            var c = tieOf(x!).CompareTo(tieOf(y!));
-            return c != 0 ? c : inner.Compare(x, y);
+            var tx = tieOf(x!);
+            var ty = tieOf(y!);
+            return tx != ty && valueOf(x!) == valueOf(y!) ? tx.CompareTo(ty) : inner.Compare(x, y);
         }
     }
 
