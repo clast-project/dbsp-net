@@ -357,8 +357,27 @@ about finding those failures before users do.
        affected. Regression tests: `JoinResidual_*` and
        `OuterJoinResidual_ErrorOnARealPair_FailsTheStep_WhenPaddingMatchesElsewhere` in
        `RandomProgramFindingsTests`, and `IncrementalJoinTests.ResidualError_*` for the
-       operator the flat path reaches only with blocks off; each catch and each end-of-step raise
+       operator the flat path reaches only with blocks off. Each catch and each end-of-step raise
        was mutated (10 mutants), and every mutant failed a test.
+    9. Found by the PR's second nightly run, also a consequence of fix 3: under
+       `DBSPNET_SIGNED_INPUTS`, the optimizer's narrowing hid data errors. a's (0, MAX, -3, 0) at +1
+       and (0, MAX, 1, 0) at -1 (never inserted) differ only in a column the view does not read;
+       join column pruning narrows both to (0, MAX) at weight 0, so the engines never evaluated
+       `a.x + c.x` on them, while the plan as written (the batch oracle) joins both and overflows
+       (int, signed, seed 48213634238). As for the presence aggregates (#25), the optimized plan
+       must give the written plan's result. Under signed inputs, while the input's weights may be
+       negative (`PlanWeightPositivity`), a join is not pruned when its residual or its parent's
+       expressions may raise, and an aggregate's input is not narrowed when its keys or arguments
+       may raise (`PlanOptimizer.MayRaise`: conservative; columns, literals, comparisons,
+       AND/OR/NOT, IS NULL and safe casts cannot raise, anything else may). Checking the aggregate
+       case exposed the oracle's side: the batch aggregate dropped a group whose weights sum to zero
+       before evaluating its arguments, while the incremental aggregate evaluates them on every
+       delta row. The batch oracle now evaluates every argument in such a group too, as the plan
+       as written does. Well-formed inputs are unaffected: no weight goes negative, so narrowing
+       never cancels a row and no group sums to zero. Regression tests:
+       `SignedInputs_JoinPruning_KeepsTheWrittenPlansErrors` (with and without a row that keeps
+       the group present) and `InputContractTests.SignedInputs_InnerJoin_IsPrunedUnlessAnExpressionMayRaise`
+       (pruning stays on where nothing may raise). 7 mutants were all killed.
     Existing tests that asserted the old behaviour were changed: the bool and -0.0 text, the
     uncorrelated NOT IN with a NULL probe, and COUNT(DISTINCT) after every row is retracted.
   - *Oracle rules.* Tests in `RandomProgramOracleTests` fail with each rule undone. Every rewrite,

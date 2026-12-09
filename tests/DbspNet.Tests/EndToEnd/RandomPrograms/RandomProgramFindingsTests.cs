@@ -440,4 +440,38 @@ public sealed class RandomProgramFindingsTests
         Assert.Null(o.Divergence);
         Assert.StartsWith("OverflowException", o.AgreedError, StringComparison.Ordinal);
     }
+
+    /// <summary>
+    /// Under SIGNED_INPUTS, join column pruning collapsed rows that differ only in a pruned column:
+    /// a's (0, MAX, -3, 0) at +1 and (0, MAX, 1, 0) at -1 (never inserted) narrow to (0, MAX) at
+    /// weight 0, so the engines never evaluated the residual or the projection on them, while the
+    /// plan as written (and the batch oracle) joins both rows and overflows. As with the presence
+    /// aggregates (#25), the optimized plan must give the written plan's result: under signed
+    /// inputs a join whose residual, or whose parent's expressions, can raise a data error is not
+    /// pruned, and an aggregate whose keys or arguments can raise keeps its whole input. Found by
+    /// the second nightly run of this PR (int, signed, seed 48213634238); the aggregate cases by
+    /// a plan-shape test of the fix.
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT a.k, a.x, c.x AS cx FROM a JOIN c ON a.k = c.k AND a.x + c.x > 3", false)]
+    [InlineData("SELECT a.k, a.x, c.x AS cx FROM a JOIN c ON a.k = c.k AND a.x + c.x > 3", true)]
+    [InlineData("SELECT a.k, a.x + c.x AS s FROM a JOIN c ON a.k = c.k", false)]
+    [InlineData("SELECT a.k, a.x + c.x AS s FROM a JOIN c ON a.k = c.k", true)]
+    [InlineData("SELECT a.k, SUM(a.x + c.x) AS s FROM a JOIN c ON a.k = c.k GROUP BY a.k", false)]
+    [InlineData("SELECT a.k, SUM(a.x + c.x) AS s FROM a JOIN c ON a.k = c.k GROUP BY a.k", true)]
+    [InlineData("SELECT a.k, SUM(a.x + 1) AS s FROM a GROUP BY a.k", false)]
+    [InlineData("SELECT a.k, SUM(a.x + 1) AS s FROM a GROUP BY a.k", true)]
+    public void SignedInputs_JoinPruning_KeepsTheWrittenPlansErrors(string sql, bool withAPresentRow)
+    {
+        // withAPresentRow: a's (0, 5, 0, 0) at +1 beside the cancelling pair, so an aggregate's group
+        // has rows (the batch oracle evaluates it) and only narrowing hides the pair.
+        IReadOnlyList<(object?[] Row, long Weight)> aRows =
+            [(new object?[] { 0, int.MaxValue, -3L, 0 }, 1L), (new object?[] { 0, int.MaxValue, 1L, 0 }, -1L),
+             .. withAPresentRow ? [(new object?[] { 0, 5, 0L, 0 }, 1L)] : Array.Empty<(object?[], long)>()];
+        var program = new RandomProgram(TypeFamily.ByName("int"), 0, Signed: true, [new ProgramView("v1", sql, sql)],
+            [[new Push("c", [(new object?[] { 0, 1 }, 1L)])], [new Push("a", aRows)]]);
+        var o = ProgramOracle.Run(program, workers: 3);
+        Assert.True(o.Divergence is null, o.Divergence);
+        Assert.StartsWith("OverflowException", o.AgreedError, StringComparison.Ordinal);
+    }
 }

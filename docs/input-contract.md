@@ -72,7 +72,11 @@ signed Z-sets sets `DBSPNET_SIGNED_INPUTS=on` and pays for exact operators. Both
   input to the non-negativity rule that MIN and MAX already follow. That covers inner-join pruning
   below an aggregate, and narrowing below a NULLable SUM, whose exact form is NULL unless some
   non-NULL row has non-zero weight. The random-program oracles found both (design-robustness.md,
-  Phase 1). `append_only` narrowing needs no switch any more: B guarantees the
+  Phase 1). The same rule applies to data errors: an inner join is not pruned when its residual or
+  its parent's expressions may raise, and an aggregate's input is not narrowed when its keys or
+  arguments may raise (`PlanOptimizer.MayRaise`), since rows of cancelling weight that differ in a
+  dropped column would vanish together with the error the plan as written raises on them
+  (design-robustness.md, Phase 1, finding 9). `append_only` narrowing needs no switch any more: B guarantees the
   declared lineage is non-negative.
 
 Tests: `tests/DbspNet.Tests/Sql/InputContractTests.cs` runs B and C through eight ingest

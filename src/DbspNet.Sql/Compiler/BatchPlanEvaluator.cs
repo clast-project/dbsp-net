@@ -556,6 +556,11 @@ internal static class BatchPlanEvaluator
             var groupZSet = gb.Build();
             if (Z64.IsZero(groupZSet.SumWeights()))
             {
+                // No row, but the plan as written still evaluates each row's arguments, as the
+                // incremental aggregate does on its delta rows: under DBSPNET_SIGNED_INPUTS a
+                // group of rows whose weights cancel raises the same data errors (docs/design-
+                // robustness.md Phase 1, finding 9). Well-formed inputs never leave such a group.
+                RaiseArgumentErrors(plan, groupZSet);
                 continue;
             }
 
@@ -985,6 +990,23 @@ internal static class BatchPlanEvaluator
 
     // Local copy of the switch in PlanToCircuit, kept in sync by the
     // resolver producing the same AggregateCall shape.
+    private static void RaiseArgumentErrors(AggregatePlan plan, ZSet<StructuralRow, Z64> group)
+    {
+        foreach (var call in plan.Aggregates)
+        {
+            if (call.Argument is null)
+            {
+                continue;
+            }
+
+            var argument = ExpressionCompiler.CompileScalar(call.Argument);
+            foreach (var (row, _) in group)
+            {
+                argument(row);
+            }
+        }
+    }
+
     private static SqlAggregator BuildSqlAggregator(AggregateCall call) => call.Kind switch
     {
         AggregateKind.CountStar => new SqlCountStarAggregator(),
