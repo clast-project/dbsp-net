@@ -2071,7 +2071,48 @@ public static partial class TypedPlanCompiler
         // the first keySchema.Count columns — whether we exchanged or inherited a
         // finer partition, equal group keys are co-located (see PartitionKey).
         var outPartition = ctx.Workers > 1 ? BuildIota(keySchema.Count) : null;
+
+        // An aggregate without GROUP BY has one row even over no input: the structural compile's
+        // PlanToCircuit.WithEmptySetRow, over the emitted row type. At W>1 the output moves to
+        // worker 0 first, where the empty-set row's first-tick term is emitted.
+        if (plan.GroupKeys.Count == 0 && plan.Aggregates.Count > 0)
+        {
+            var zero = TypedRowEmitter.BuildBoxedFactory(finalSchema)!(PlanToCircuit.EmptySetRow(plan));
+            if (ctx.Workers > 1)
+            {
+                var toZero = Expression.Lambda(
+                    typeof(Func<,>).MakeGenericType(finalRowType, typeof(int)),
+                    Expression.Constant(0),
+                    Expression.Parameter(finalRowType, "r")).Compile();
+                flatStream = InvokeExchange(ctx.Builder, finalRowType, flatStream, toZero);
+            }
+
+            flatStream = typeof(TypedPlanCompiler)
+                .GetMethod(nameof(AddEmptySetRow), BindingFlags.NonPublic | BindingFlags.Static)!
+                .MakeGenericMethod(finalRowType)
+                .Invoke(null, [ctx.Builder, flatStream, zero])!;
+        }
+
         return new TypedNode(finalRowType, finalSchema, flatStream, PartitionKey: outPartition);
+    }
+
+    /// <summary>The typed <see cref="PlanToCircuit"/> <c>WithEmptySetRow</c>: <c>output + (first tick − Σ
+    /// weights(output)) · zero</c>, so the empty-set row is present exactly while the aggregate has no row.</summary>
+    private static Stream<ZSet<TRow, Z64>> AddEmptySetRow<TRow>(
+        CircuitBuilder builder, Stream<ZSet<TRow, Z64>> output, TRow zero)
+        where TRow : notnull
+    {
+        var first = builder.FirstTick(1L, 0L);
+        return builder.Apply(output, first, (delta, once) =>
+        {
+            var w = once;
+            foreach (var kv in delta)
+            {
+                w -= kv.Value.Value;
+            }
+
+            return w == 0 ? delta : delta + ZSet.Singleton(zero, new Z64(w));
+        });
     }
 
     /// <summary><c>[0, 1, …, n-1]</c>.</summary>
@@ -4035,7 +4076,8 @@ public static partial class TypedPlanCompiler
             // box per comparison. Order-equivalent to the boxed SortKeyComparer branch
             // (the long mapping is monotone; NULL / DESC / tiebreak logic is mirrored).
             order = new LongKeyComparer<TInRow>(keyOf, descending, nullsFirst, Comparer<TInRow>.Default);
-            orderValueOf = row => keyOf(row) ?? long.MinValue;
+            var nullValue = PlanToCircuit.NullOrderValue(descending, nullsFirst);
+            orderValueOf = row => keyOf(row) ?? nullValue;
         }
         else if (orderExtractor is Func<TInRow, object?> orderBoxed)
         {
@@ -4045,8 +4087,9 @@ public static partial class TypedPlanCompiler
 
             // Ordered frames use the numeric order value for the RANGE arithmetic;
             // the resolver constrains the key to an integer or temporal type. A
-            // NULL key sorts to the low end of the value space.
-            orderValueOf = row => orderBoxed(row) is { } v ? MonotoneKey.Extract(v) : long.MinValue;
+            // NULL key sits at the end of the value space it sorts to.
+            var nullValue = PlanToCircuit.NullOrderValue(descending, nullsFirst);
+            orderValueOf = row => orderBoxed(row) is { } v ? MonotoneKey.Extract(v) : nullValue;
         }
         else
         {

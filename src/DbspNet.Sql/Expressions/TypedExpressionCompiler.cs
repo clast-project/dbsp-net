@@ -362,7 +362,7 @@ public static class TypedExpressionCompiler
         {
             UnOp.Not when UnderlyingType(operand.Type) == typeof(bool) => BuildNot(operand),
             UnOp.Negate when IsNumericNonDecimal(UnderlyingType(operand.Type))
-                => PropagateUnary(operand, Expression.Negate),
+                => PropagateUnary(operand, Expression.NegateChecked),
             // Decimal128 has no unary minus operator: negate through the runtime helper.
             UnOp.Negate when UnderlyingType(operand.Type) == typeof(Decimal128)
                 => PropagateUnary(operand, v => Expression.Call(typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.Negate))!, v)),
@@ -461,9 +461,9 @@ public static class TypedExpressionCompiler
             if (rv.Type != arithClr) rv = Expression.Convert(rv, arithClr);
             return op switch
             {
-                BinOp.Add => Expression.Add(lv, rv),
-                BinOp.Subtract => Expression.Subtract(lv, rv),
-                BinOp.Multiply => Expression.Multiply(lv, rv),
+                BinOp.Add => Expression.AddChecked(lv, rv),
+                BinOp.Subtract => Expression.SubtractChecked(lv, rv),
+                BinOp.Multiply => Expression.MultiplyChecked(lv, rv),
                 BinOp.Divide => Expression.Divide(lv, rv),
                 BinOp.Modulo => Expression.Modulo(lv, rv),
                 _ => throw Unsupported(),
@@ -477,6 +477,28 @@ public static class TypedExpressionCompiler
         var ru = UnderlyingType(r.Type);
         if (lu != ru) throw Unsupported();
         if (!IsComparable(lu)) throw Unsupported();
+
+        if (lu == typeof(double) || lu == typeof(float))
+        {
+            // SQL order (SqlValueOrder): NaN equals NaN and is above every other value, as in
+            // Feldera and DuckDB; IEEE operators would make it unordered and unequal to itself.
+            var compare = typeof(DbspNet.Core.Collections.SqlValueOrder).GetMethod(nameof(DbspNet.Core.Collections.SqlValueOrder.Compare), [lu, lu])!;
+            var zero = Expression.Constant(0);
+            return PropagateBinary(l, r, (lv, rv) =>
+            {
+                var cmp = Expression.Call(compare, lv, rv);
+                return op switch
+                {
+                    BinOp.Equal => Expression.Equal(cmp, zero),
+                    BinOp.NotEqual => Expression.NotEqual(cmp, zero),
+                    BinOp.Less => Expression.LessThan(cmp, zero),
+                    BinOp.LessEqual => Expression.LessThanOrEqual(cmp, zero),
+                    BinOp.Greater => Expression.GreaterThan(cmp, zero),
+                    BinOp.GreaterEqual => Expression.GreaterThanOrEqual(cmp, zero),
+                    _ => throw Unsupported(),
+                };
+            });
+        }
 
         if (lu == typeof(bool) && op is not (BinOp.Equal or BinOp.NotEqual))
         {

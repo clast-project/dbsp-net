@@ -462,7 +462,7 @@ internal sealed class SortedValueCounts<T>
         for (var i = 0; i < length; i++)
         {
             var v = values[i];
-            if (cur is not null && cur.Entries[cur.Size - 1].Value.CompareTo(v) == 0)
+            if (cur is not null && SqlComparer<T>.Compare(cur.Entries[cur.Size - 1].Value, v) == 0)
             {
                 cur.Entries[cur.Size - 1].Count++;
                 continue;
@@ -508,7 +508,7 @@ internal sealed class SortedValueCounts<T>
         while (lo < hi)
         {
             var mid = (lo + hi) >>> 1;
-            if (_chunks[mid].Last.CompareTo(v) < 0)
+            if (SqlComparer<T>.Compare(_chunks[mid].Last, v) < 0)
             {
                 lo = mid + 1;
             }
@@ -529,7 +529,7 @@ internal sealed class SortedValueCounts<T>
         while (lo <= hi)
         {
             var mid = (lo + hi) >>> 1;
-            var cmp = e[mid].Value.CompareTo(v);
+            var cmp = SqlComparer<T>.Compare(e[mid].Value, v);
             if (cmp == 0)
             {
                 return mid;
@@ -732,7 +732,7 @@ internal sealed class SortedValueCounts<T>
     {
         public static readonly ValueComparer Instance = new();
 
-        public int Compare(T x, T y) => x.CompareTo(y);
+        public int Compare(T x, T y) => SqlComparer<T>.Compare(x, y);
     }
 }
 
@@ -787,7 +787,7 @@ internal sealed class TypedSqlMinMaxCompactAggregator<TIn, T> : TypedSqlAggregat
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool Better(T v, T best)
     {
-        var cmp = v.CompareTo(best);
+        var cmp = SqlComparer<T>.Compare(v, best);
         return _wantMin ? cmp < 0 : cmp > 0;
     }
 
@@ -813,7 +813,7 @@ internal sealed class TypedSqlMinMaxCompactAggregator<TIn, T> : TypedSqlAggregat
                 s.Best = raw;
                 s.Count = 1;
             }
-            else if (raw.CompareTo(s.Best) == 0)
+            else if (SqlComparer<T>.Compare(raw, s.Best) == 0)
             {
                 s.Count++;
             }
@@ -882,7 +882,7 @@ internal sealed class TypedSqlMinMaxCompactAggregator<TIn, T> : TypedSqlAggregat
                     s.Best = raw;
                     s.Count = 1;
                 }
-                else if (raw.CompareTo(s.Best) == 0)
+                else if (SqlComparer<T>.Compare(raw, s.Best) == 0)
                 {
                     s.Count++;
                 }
@@ -895,7 +895,7 @@ internal sealed class TypedSqlMinMaxCompactAggregator<TIn, T> : TypedSqlAggregat
                     break;
                 }
 
-                if (raw.CompareTo(s.Best) == 0 && --s.Count == 0)
+                if (SqlComparer<T>.Compare(raw, s.Best) == 0 && --s.Count == 0)
                 {
                     dirty = true;   // lost the extreme: the next one is only in the trace
                     break;

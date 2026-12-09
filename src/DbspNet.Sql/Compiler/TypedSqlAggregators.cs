@@ -755,7 +755,7 @@ internal sealed class TypedSqlMinMaxAggregator<TIn, T> : TypedSqlAggregator<TIn>
     private sealed class State
     {
         public Dictionary<T, long> Counts = new();
-        public SortedSet<T> Active = new(); // Comparer<T>.Default
+        public SortedSet<T> Active = new(SqlComparer<T>.Default); // SQL order: NaN above everything
     }
 
     public override Type ResultClrType => typeof(T);
@@ -779,7 +779,7 @@ internal sealed class TypedSqlMinMaxAggregator<TIn, T> : TypedSqlAggregator<TIn>
                 continue;
             }
 
-            var cmp = v.CompareTo(best);
+            var cmp = SqlComparer<T>.Compare(v, best);
             if (_wantMin ? cmp < 0 : cmp > 0)
             {
                 best = v;
@@ -883,7 +883,7 @@ internal sealed class TypedSqlMinMaxNullableAggregator<TIn, T> : TypedSqlAggrega
                 continue;
             }
 
-            var cmp = raw.CompareTo(best);
+            var cmp = SqlComparer<T>.Compare(raw, best);
             if (_wantMin ? cmp < 0 : cmp > 0) best = raw;
         }
 

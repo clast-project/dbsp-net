@@ -268,13 +268,19 @@ internal sealed class BatchOracle
         _state[table] += b.Build();
     }
 
-    public SortedDictionary<string, long> View(string view)
+    public SortedDictionary<string, long> View(string view) => Cells.Canonical(Evaluate(view));
+
+    /// <summary>The view's rows over the current tables, as the evaluator returns them.</summary>
+    public ZSet<StructuralRow, Z64> Evaluate(string view)
     {
         var ctx = new BatchEvalContext(
             new Dictionary<string, ZSet<StructuralRow, Z64>>(_state, StringComparer.Ordinal),
             new Dictionary<CteRef, ZSet<StructuralRow, Z64>>());
-        return Cells.Canonical(BatchPlanEvaluator.Evaluate(_plans[view], ctx));
+        return BatchPlanEvaluator.Evaluate(_plans[view], ctx);
     }
+
+    /// <summary>The view's output schema (its columns' SQL types).</summary>
+    public Schema Schema(string view) => _plans[view].Schema;
 
     public IEnumerable<string> Views => _program.Views.Select(v => v.Name);
 }

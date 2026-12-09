@@ -105,7 +105,7 @@ public sealed class SortKeyComparer<TRow> : IComparer<TRow>
             }
             else
             {
-                c = ((IComparable)a).CompareTo(b);
+                c = SqlValueOrder.Compare(a, b);
                 if (_descending[i])
                 {
                     c = -c;

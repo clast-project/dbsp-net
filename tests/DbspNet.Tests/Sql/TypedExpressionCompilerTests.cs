@@ -598,9 +598,9 @@ public class TypedExpressionCompilerTests
 
         var del = TypedExpressionCompiler.TryCompile(expr, rowType);
         Assert.NotNull(del);
-        // bool.ToString returns "True" / "False" (capitalised).
-        Assert.Equal(Utf8String.Of("True"), Invoke(del!, factory(new object?[] { true })));
-        Assert.Equal(Utf8String.Of("False"), Invoke(del!, factory(new object?[] { false })));
+        // TRUE / FALSE, as Calcite and Feldera spell them (not bool.ToString's "True").
+        Assert.Equal(Utf8String.Of("TRUE"), Invoke(del!, factory(new object?[] { true })));
+        Assert.Equal(Utf8String.Of("FALSE"), Invoke(del!, factory(new object?[] { false })));
     }
 
     [Fact]

@@ -102,6 +102,9 @@ internal static class RunnerOracle
 
             var pending = tables.ToDictionary(x => x, _ => new Queue<IReadOnlyList<(object?[] Row, long Weight)>>(), StringComparer.Ordinal);
             var t = 0;
+            // The runners take a start tick (no input) in the first batch that has no source version
+            // when they have not stepped yet (ProgramRunner.DrainAsync).
+            var stepped = false;
             for (var batch = 0; batch < ends.Count; batch++)
             {
                 // A runner that crashed before committing the previous batch redoes it on its own first,
@@ -236,10 +239,13 @@ internal static class RunnerOracle
                         + string.Concat(chaosErrors.Take(1).Select(c => "    first checkpointed runner error's stack:\n" + ProgramOracle.Root(c.Error).StackTrace)));
                 }
 
-                if (serialTicks != steps)
+                var startTick = !stepped && steps == 0 ? 1 : 0;
+                if (serialTicks != steps + startTick)
                 {
-                    return Diverge($"batch {batch}: the serial runner ran {serialTicks} ticks for {steps} source versions");
+                    return Diverge($"batch {batch}: the serial runner ran {serialTicks} ticks for {steps} source versions{(startTick == 1 ? " and a start tick" : "")}");
                 }
+
+                stepped |= serialTicks > 0;
 
                 if (serialTicks != parallelTicks)
                 {

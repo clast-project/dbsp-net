@@ -9,6 +9,7 @@
     <PackageReference Include="xunit.runner.visualstudio" />
     <PackageReference Include="coverlet.collector" />
     <PackageReference Include="CsCheck" />
+    <PackageReference Include="DuckDB.NET.Data.Full" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\DbspNet.Core\DbspNet.Core.csproj" />

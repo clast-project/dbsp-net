@@ -1071,8 +1071,13 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   *rejects* the pair for a column comparison, but SQL Server / Oracle / MySQL /
   DuckDB / Spark / Calcite (Feldera) all coerce — all three ivm-bench engines do,
   so the benchmark harness turns it on (`dim_account`'s `USING (broker_id)`).
-- **[P2]** `OVERFLOW` semantics on integer arithmetic — v1 uses `checked`.
-- **[P2]** Floating-point edge cases: NaN, ±Inf, subnormals.
+- `OVERFLOW` semantics on integer arithmetic — **implemented**: INTEGER / BIGINT `+`, `-`, `*`
+  and unary minus are checked on both expression compilers and fail the step, as Feldera and
+  DuckDB do (they wrapped until the DuckDB reference oracle found it, docs/design-robustness.md).
+- **[P2]** Floating-point edge cases: NaN, ±Inf, subnormals. Done: NaN is one value, equal to
+  itself and above every other value in comparisons, MIN / MAX, ORDER BY, TOP-K and GREATEST /
+  LEAST (`SqlValueOrder`, Feldera's `OrderedFloat` order); DOUBLE / REAL text is Feldera's ryu
+  format. Open: `SIGN(NaN)` (#23 and #24 cover the rest).
 - **[P2]** Decimal precision/scale overflow.
 
 ## Test surface

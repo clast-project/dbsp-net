@@ -129,7 +129,8 @@ public sealed class RandomProgramFindingsTests
     /// -0.0 and 0.0 are one value under row equality, and a Z-set keeps whichever it saw first, so
     /// the batch oracle's table held (1, -0.0) twice while the incremental program cast each tick's
     /// row on its own: CAST(x AS VARCHAR) gave '-0' then '0' against the oracle's '-0' twice. Text
-    /// now renders equal values equally (-0.0 as 0): CAST, and the cast fused into CONCAT_WS / MD5. Found by double
+    /// now renders equal values equally (-0.0 as 0.0, which Feldera's ryu would print "-0.0"; a
+    /// dialect difference, docs/design-robustness.md): CAST, and the cast fused into CONCAT_WS / MD5. Found by double
     /// programs (seed 48103950830, the first nightly, x64 and arm64).
     /// </summary>
     [Theory]
@@ -141,7 +142,7 @@ public sealed class RandomProgramFindingsTests
     {
         string[] ddl = ["CREATE TABLE a (k INT, x DOUBLE)"];
         var sql = $"SELECT k, {expression} AS e FROM a";
-        AllEqual(RunAll(ddl, sql, "a", [([1, -0.0], 1), ([1, 0.0], 1)]), "(n1, s'0')x2");
+        AllEqual(RunAll(ddl, sql, "a", [([1, -0.0], 1), ([1, 0.0], 1)]), "(n1, s'0.0')x2");
 
         // Two ticks, -0.0 first: each tick's delta is rendered on its own.
         var program = SqlProgram.Compile([.. ddl, "CREATE VIEW v AS " + sql], new HashSet<string> { "v" });
@@ -149,7 +150,7 @@ public sealed class RandomProgramFindingsTests
         program.Step();
         program.Table("a").Push([([1, 0.0], 1L)]);
         program.Step();
-        Assert.Equal("(n1, s'0')x2", string.Join(" ", Cells.Canonical(program.Outputs["v"].CurrentView).Select(kv => $"{kv.Key}x{kv.Value}")));
+        Assert.Equal("(n1, s'0.0')x2", string.Join(" ", Cells.Canonical(program.Outputs["v"].CurrentView).Select(kv => $"{kv.Key}x{kv.Value}")));
     }
 
     /// <summary>
@@ -197,5 +198,177 @@ public sealed class RandomProgramFindingsTests
         {
             SignedInputsMode.Reset();
         }
+    }
+
+    // ---- Found by the DuckDB reference oracle (docs/design-robustness.md, Phase 1, oracle 3) ----
+
+    private static RandomProgram Program(string family, string sql, params IReadOnlyList<Push>[] ticks) =>
+        new(TypeFamily.ByName(family), 0, Signed: false, [new ProgramView("v1", sql, sql)], ticks);
+
+    private static Push A(params object?[][] rows) => new("a", [.. rows.Select(r => (r, 1L))]);
+
+    private static Push B(params object?[][] rows) => new("b", [.. rows.Select(r => (r, 1L))]);
+
+    private static Push Delete(Push push) => push with { Changes = [.. push.Changes.Select(c => (c.Row, -c.Weight))] };
+
+    /// <summary>The batch oracle's v1 after every tick.</summary>
+    private static string Final(RandomProgram program)
+    {
+        var oracle = new BatchOracle(program);
+        foreach (var push in program.Ticks.SelectMany(t => t))
+        {
+            oracle.Push(push.Table, push.Changes);
+        }
+
+        return string.Join(" ", oracle.View("v1").Select(kv => $"{kv.Key}x{kv.Value}"));
+    }
+
+    /// <summary>Every incremental engine (W=1 and W=3, structural and typed) equals the batch oracle after
+    /// every tick, and the batch oracle equals DuckDB at the end (<paramref name="duck"/>: the view is
+    /// compared, not left out as a dialect difference).</summary>
+    private static void AllAgree(RandomProgram program, bool duck = true)
+    {
+        var o = ProgramOracle.Run(program, workers: 3);
+        Assert.Null(o.Divergence);
+        Assert.Null(o.AgreedError);
+        var d = DuckDbReference.Run(program);
+        Assert.Null(d.Divergence);
+        Assert.Equal(duck ? 1 : 0, d.Compared);
+    }
+
+    /// <summary>
+    /// An aggregate without GROUP BY over no rows had no row; SQL (and Feldera's AggregateZero,
+    /// ExpandAggregateZero) gives one: COUNT 0, every other aggregate NULL. Now every compile adds the
+    /// empty-set row while the aggregate has none, and a runner that has not stepped takes a start tick,
+    /// so the row is there from the first batch. Found by every family (about 1 in 12 programs).
+    /// </summary>
+    [Fact]
+    public async Task EmptyGlobalAggregate_HasTheEmptySetRow()
+    {
+        var row = A([1, 5, 7L, 0]);
+        var program = Program("int", "SELECT COUNT(*) AS n, SUM(x) AS s, MAX(y) AS m FROM a", [], [row], [Delete(row)]);
+        Assert.Equal("(n0, ∅, ∅)x1", Final(program));
+        AllAgree(program);
+        Assert.Null((await RunnerOracle.RunAsync(program, workers: 2)).Divergence);
+    }
+
+    /// <summary>BOOLEAN to text gave .NET's "True"; Feldera's cast_to_s_b gives "TRUE". Found by boolean
+    /// programs (11 of 2,000).</summary>
+    [Fact]
+    public void BooleanText_IsUpperCase()
+    {
+        var program = Program("boolean", "SELECT k, CAST(x AS VARCHAR) AS e FROM a", [A([1, true, null, 0], [2, false, null, 0])]);
+        Assert.Equal("(n1, s'TRUE')x1 (n2, s'FALSE')x1", Final(program));
+        AllAgree(program);
+    }
+
+    /// <summary>INTEGER arithmetic wrapped on overflow (docs/skipped.md says v1 is checked); Feldera and
+    /// DuckDB both fail. Now +, -, * and unary minus are checked on both expression compilers. Found by
+    /// int programs.</summary>
+    [Theory]
+    [InlineData("x * 2", int.MaxValue)]
+    [InlineData("x + 1", int.MaxValue)]
+    [InlineData("x - 1", int.MinValue)]
+    [InlineData("-x", int.MinValue)]
+    public void IntegerOverflow_Fails(string expression, int x)
+    {
+        var program = Program("int", $"SELECT k, {expression} AS e FROM a", [A([1, x, 0L, 0])]);
+        var o = ProgramOracle.Run(program, workers: 3);
+        Assert.Null(o.Divergence);
+        Assert.StartsWith("OverflowException", o.AgreedError, StringComparison.Ordinal);
+        var d = DuckDbReference.Run(program);
+        Assert.Null(d.Divergence);
+        Assert.Equal(1, d.BothFailed);
+    }
+
+    /// <summary>
+    /// <c>NULL NOT IN (empty)</c> is TRUE, as for any probe: no comparison is made. The resolver's NOT IN
+    /// filter dropped it, and the anti-join under it dropped every NULL-keyed row, which also made a
+    /// correlated NOT EXISTS FALSE for a NULL correlation key (it is TRUE: nothing matches NULL). Found by
+    /// every family.
+    /// </summary>
+    [Fact]
+    public void NullNotInAnEmptySubquery_IsTrue()
+    {
+        // The subquery has rows (one NULL), then none: the NULL probe drops, then passes.
+        var b = B([1, 7, 0], [9, null, 0]);
+        var program = Program("int", "SELECT k, x FROM a WHERE x NOT IN (SELECT x FROM b)",
+            [A([1, null, 0L, 0], [2, 5, 0L, 0]), b], [Delete(b)]);
+        Assert.Equal("(n1, ∅)x1 (n2, n5)x1", Final(program));
+        AllAgree(program);
+    }
+
+    [Fact]
+    public void CorrelatedNotExists_KeepsANullCorrelationKey()
+    {
+        var program = Program("int", "SELECT k, x FROM a WHERE NOT EXISTS (SELECT b.w FROM b WHERE b.k = a.k)",
+            [A([1, 4, 0L, 0], [2, 5, 0L, 0], [null, 6, 0L, 0]), B([1, 7, 0])]);
+        Assert.Equal("(n2, n5)x1 (∅, n6)x1", Final(program));
+        AllAgree(program);
+    }
+
+    /// <summary>DOUBLE and REAL to text used .NET's round-trip format ("1E+300", "∞"); Feldera's
+    /// cast_to_s_fp uses ryu: shortest round-trip digits, plain up to 16 (REAL: 13) integer digits with a
+    /// ".0" and down to 0.00001 (REAL: 0.000001), else an exponent with no "+". Found by double programs. DuckDB spells these differently (the
+    /// double-text dialect difference), so this checks the text directly.</summary>
+    [Fact]
+    public void DoubleText_IsRyus()
+    {
+        (double X, string Double, string Real)[] cases =
+        [
+            (3.0, "3.0", "3.0"), (0.1, "0.1", "0.1"), (1e30, "1e30", "1e30"), (double.NaN, "NaN", "NaN"),
+            (double.PositiveInfinity, "inf", "inf"), (double.NegativeInfinity, "-inf", "-inf"), (1e-7, "1e-7", "1e-7"),
+            (1e16, "1e16", "1e16"), (1e15, "1000000000000000.0", "1e15"), (123456789.0, "123456789.0", "123456790.0"),
+            (0.0001, "0.0001", "0.0001"), (1e-6, "1e-6", "0.000001"), (-2.5, "-2.5", "-2.5"),
+        ];
+        var program = Program("double", "SELECT k, CAST(x AS VARCHAR) AS e, CAST(CAST(x AS REAL) AS VARCHAR) AS r FROM a",
+            [A([.. cases.Select((c, i) => new object?[] { i, c.X, 0.0, 0 })])]);
+        Assert.Equal(
+            string.Join(" ", cases.Select((c, i) => $"(n{i}, s'{c.Double}', s'{c.Real}')x1").Order(StringComparer.Ordinal)),
+            Final(program));
+        AllAgree(program, duck: false);
+    }
+
+    /// <summary>
+    /// A RANGE window put a NULL order key at the low end of the value space whatever the sort, so under
+    /// the default ASC NULLS LAST a NULL row's frame was the NULLs alone and every other row's frame held
+    /// the NULLs; a bounded frame's arithmetic could also overflow at that end. Now a NULL sits at the end
+    /// it sorts to, and the frame bounds saturate (the NULL rows' own bounds sit at that end: DESC and
+    /// NULLS FIRST overflowed without it). Found by int and temporal programs.
+    /// </summary>
+    [Theory]
+    [InlineData("ORDER BY x")]
+    [InlineData("ORDER BY x DESC")]
+    [InlineData("ORDER BY x NULLS FIRST")]
+    [InlineData("ORDER BY x DESC NULLS LAST")]
+    [InlineData("ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW")]
+    [InlineData("ORDER BY x DESC RANGE BETWEEN 1 PRECEDING AND CURRENT ROW")]
+    [InlineData("ORDER BY x NULLS FIRST RANGE BETWEEN 1 PRECEDING AND CURRENT ROW")]
+    public void RangeWindow_PutsNullKeysWhereTheySort(string order)
+    {
+        var program = Program("int", $"SELECT k, x, SUM(y) OVER (PARTITION BY k {order}) AS s FROM a",
+            [A([1, null, 100L, 0], [1, 1, 1L, 0], [1, 2, 10L, 0], [1, 4, 1000L, 0], [1, -3, 10000L, 0], [1, null, 100000L, 0])]);
+        AllAgree(program);
+    }
+
+    /// <summary>
+    /// DOUBLE comparisons and orders were IEEE's and .NET's: NaN unequal to itself and unordered in
+    /// comparisons, and below everything in MIN / MAX / ORDER BY / GREATEST. Feldera's F64 (an
+    /// OrderedFloat) and DuckDB put NaN equal to itself and above every value, +Infinity included; so does
+    /// SqlValueOrder now, everywhere a double is compared. Found by double programs.
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT k, MAX(x) AS m, MIN(y) AS n FROM a GROUP BY k")]
+    [InlineData("SELECT k, x FROM a WHERE x > y")]
+    [InlineData("SELECT k, x FROM a WHERE x = x")]
+    [InlineData("SELECT k, x FROM a WHERE x <> y")]
+    [InlineData("SELECT k, GREATEST(x, y) AS g, LEAST(x, y) AS l FROM a")]
+    [InlineData("SELECT k, x FROM a ORDER BY x DESC LIMIT 2")]
+    [InlineData("SELECT k, x, y FROM a WHERE x IN (SELECT y FROM a)")]
+    public void NaN_IsEqualToItself_AndAboveEveryValue(string sql)
+    {
+        var program = Program("double", sql,
+            [A([1, double.NaN, 2.0, 0], [1, 5.0, double.NaN, 0], [2, double.PositiveInfinity, double.NaN, 0], [2, 1.0, 1.0, 0])]);
+        AllAgree(program);
     }
 }

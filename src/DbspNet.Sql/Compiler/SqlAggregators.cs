@@ -488,7 +488,7 @@ internal sealed class SqlMinMaxAggregator : SqlAggregator
             return;
         }
 
-        var cmp = ((IComparable)v).CompareTo(acc.Best);
+        var cmp = SqlValueOrder.Compare(v, acc.Best);
         if (_wantMin ? cmp < 0 : cmp > 0)
         {
             acc.Best = v;
@@ -514,7 +514,7 @@ internal sealed class SqlMinMaxAggregator : SqlAggregator
     {
         public static readonly ComparableComparer Instance = new();
 
-        public int Compare(object? x, object? y) => ((IComparable)x!).CompareTo(y);
+        public int Compare(object? x, object? y) => SqlValueOrder.Compare(x!, y!);
     }
 
     public override object? Compute(IMultiset<StructuralRow, Z64> rows)
@@ -539,7 +539,7 @@ internal sealed class SqlMinMaxAggregator : SqlAggregator
                 continue;
             }
 
-            var cmp = ((IComparable)v).CompareTo(best);
+            var cmp = SqlValueOrder.Compare(v, best);
             if (_wantMin ? cmp < 0 : cmp > 0)
             {
                 best = v;

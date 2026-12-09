@@ -329,7 +329,12 @@ internal static class ProgramOracle
     /// that still diverges and keeps the stream inside the program's contract (a well-formed stream
     /// stays well-formed). Deterministic, so the shrunk program is reproducible from the seed.
     /// </summary>
-    public static RandomProgram Shrink(RandomProgram program, int workers, ChaosPlan? chaos = null, int budget = 300)
+    public static RandomProgram Shrink(RandomProgram program, int workers, ChaosPlan? chaos = null, int budget = 300) =>
+        Shrink(program, candidate => Run(candidate, workers, chaos).Diverged, budget);
+
+    /// <summary>Shrink <paramref name="program"/> while <paramref name="diverges"/> holds (an exception
+    /// counts as a divergence).</summary>
+    public static RandomProgram Shrink(RandomProgram program, Func<RandomProgram, bool> diverges, int budget = 300)
     {
         var current = program;
         var progress = true;
@@ -348,17 +353,17 @@ internal static class ProgramOracle
                     continue;
                 }
 
-                Outcome o;
+                bool diverged;
                 try
                 {
-                    o = Run(candidate, workers, chaos);
+                    diverged = diverges(candidate);
                 }
-                catch (Exception ex)
+                catch (Exception)
                 {
-                    o = new Outcome(ex.GetType().Name, null, [], 0);
+                    diverged = true;
                 }
 
-                if (o.Diverged)
+                if (diverged)
                 {
                     current = candidate;
                     progress = true;
@@ -464,6 +469,32 @@ internal sealed class Coverage
         if (o.ChaosEvents > 0)
         {
             Add("chaos events carried out", o.ChaosEvents);
+        }
+    }
+
+    public void Record(ReferenceOutcome o)
+    {
+        Add("programs");
+        if (o.Skipped is { } why)
+        {
+            Add("duckdb: program skipped, " + why);
+            return;
+        }
+
+        Add("duckdb: views compared", o.Compared);
+        if (o.BothFailed > 0)
+        {
+            Add("duckdb: views where both failed", o.BothFailed);
+        }
+
+        if (o.OverFailed > 0)
+        {
+            Add("duckdb: view not compared, reads a view that failed", o.OverFailed);
+        }
+
+        foreach (var id in o.Excluded)
+        {
+            Add("duckdb: view not compared, dialect difference " + id);
         }
     }
 

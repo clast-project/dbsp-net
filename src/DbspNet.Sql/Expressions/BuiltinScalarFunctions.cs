@@ -9,6 +9,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using DbspNet.Core.Collections;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
 
@@ -1929,7 +1930,7 @@ internal static class SqlBuiltinRuntime
                 continue;
             }
 
-            if (best is null || ((IComparable)a).CompareTo(best) > 0)
+            if (best is null || SqlValueOrder.Compare(a, best) > 0)
             {
                 best = a;
             }
@@ -1948,7 +1949,7 @@ internal static class SqlBuiltinRuntime
                 continue;
             }
 
-            if (best is null || ((IComparable)a).CompareTo(best) < 0)
+            if (best is null || SqlValueOrder.Compare(a, best) < 0)
             {
                 best = a;
             }

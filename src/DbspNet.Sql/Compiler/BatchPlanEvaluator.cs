@@ -550,6 +550,7 @@ internal static class BatchPlanEvaluator
         var result = new ZSetBuilder<StructuralRow, Z64>();
         var groupCount = plan.GroupKeys.Count;
         var aggCount = plan.Aggregates.Count;
+        var emitted = 0;
         foreach (var (key, gb) in groups)
         {
             var groupZSet = gb.Build();
@@ -570,6 +571,13 @@ internal static class BatchPlanEvaluator
             }
 
             result.Add(ctx.Codec.AdoptRow(plan.Schema, vs), Z64.One);
+            emitted++;
+        }
+
+        // An aggregate without GROUP BY has one row even over no input (PlanToCircuit.WithEmptySetRow).
+        if (groupCount == 0 && aggCount > 0 && emitted == 0)
+        {
+            result.Add(ctx.Codec.AdoptRow(plan.Schema, PlanToCircuit.EmptySetRow(plan)), Z64.One);
         }
 
         return result.Build();
@@ -600,6 +608,7 @@ internal static class BatchPlanEvaluator
         Func<IReadOnlyList<object?>, object?>? orderFn =
             plan.OrderKey is { } sk ? ExpressionCompiler.CompileScalar(sk.Expression) : null;
         var descending = plan.OrderKey?.Descending ?? false;
+        var nullValue = plan.OrderKey is { } nk ? PlanToCircuit.NullOrderValue(nk) : 0L;
         var preceding = plan.Frame?.Preceding;
         var aggCount = plan.Aggregates.Count;
 
@@ -615,7 +624,7 @@ internal static class BatchPlanEvaluator
             }
 
             var key = new StructuralRow(kvs);
-            var value = orderFn is null ? 0L : orderFn(row) is { } v ? MonotoneKey.Extract(v) : long.MinValue;
+            var value = orderFn is null ? 0L : orderFn(row) is { } v ? MonotoneKey.Extract(v) : nullValue;
             if (!parts.TryGetValue(key, out var lst))
             {
                 lst = new List<(StructuralRow, long, long)>();
@@ -645,8 +654,8 @@ internal static class BatchPlanEvaluator
                     }
                     else
                     {
-                        lo = descending ? r.Value : r.Value - preceding.Value;
-                        hi = descending ? r.Value + preceding.Value : r.Value;
+                        lo = descending ? r.Value : Saturating(r.Value, -preceding.Value);
+                        hi = descending ? Saturating(r.Value, preceding.Value) : r.Value;
                     }
 
                     frame = ZSet.FromEntries(rows
@@ -674,6 +683,9 @@ internal static class BatchPlanEvaluator
 
         return result.Build();
     }
+
+    private static long Saturating(long a, long b) =>
+        b > 0 && a > long.MaxValue - b ? long.MaxValue : b < 0 && a < long.MinValue - b ? long.MinValue : a + b;
 
     // Batch LAG/LEAD — the from-scratch oracle for PartitionedOffsetOp. Sort each
     // partition by the total order, expand weights into positional slots, and read
@@ -1054,10 +1066,13 @@ internal static class BatchPlanEvaluator
 
             if (hasNull)
             {
-                // NULL probe drops the row in both semi and anti modes —
-                // consistent with WHERE's NULL → drop semantics at the
-                // conjunct level. (Anti-semi-join callers are always WHERE
-                // conjuncts in v1.)
+                // A NULL key matches nothing: the semi-join drops the row, the anti-join keeps it
+                // (as PlanToCircuit.CompileSemiJoin).
+                if (plan.IsAnti)
+                {
+                    builder.Add(row, w);
+                }
+
                 continue;
             }
 

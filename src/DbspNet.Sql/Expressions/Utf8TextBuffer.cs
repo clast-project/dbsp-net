@@ -124,14 +124,14 @@ internal sealed class Utf8TextBuffer
                     Format(l, default);
                     return true;
                 case float f:
-                    // -0.0 renders as 0, as CAST does (SqlCasts.CanonicalZero).
-                    Format(SqlCasts.CanonicalZero(f), default);
+                    // As CAST writes it (FloatText: Feldera's layout, -0.0 as 0.0).
+                    WriteFloat(f);
                     return true;
                 case double d:
-                    Format(SqlCasts.CanonicalZero(d), default);
+                    WriteFloat(d);
                     return true;
                 case bool b:
-                    Write(b ? "True"u8 : "False"u8);
+                    Write(b ? "TRUE"u8 : "FALSE"u8); // as CAST (SqlCasts.BoolToUtf8)
                     return true;
                 case Date32 date:
                     Format(date.ToDateOnly(), "yyyy-MM-dd");
@@ -216,6 +216,18 @@ internal sealed class Utf8TextBuffer
         }
 
         _length += written;
+    }
+
+    private void WriteFloat(double d)
+    {
+        Span<byte> buf = stackalloc byte[FloatText.MaxLength];
+        Write(buf[..FloatText.Format(d, buf)]);
+    }
+
+    private void WriteFloat(float f)
+    {
+        Span<byte> buf = stackalloc byte[FloatText.MaxLength];
+        Write(buf[..FloatText.Format(f, buf)]);
     }
 
     private void Write(ReadOnlySpan<byte> bytes)

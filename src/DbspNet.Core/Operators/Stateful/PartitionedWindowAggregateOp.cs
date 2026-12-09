@@ -801,9 +801,10 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
         }
         else
         {
-            // Bounded.
-            lo = _descending ? v : v - _preceding.Value;
-            hi = _descending ? v + _preceding.Value : v;
+            // Bounded. Saturating: a NULL order key sits at an end of the value space
+            // (PlanToCircuit.NullOrderValue), and its frame is its NULL peers.
+            lo = _descending ? v : Saturating(v, -_preceding.Value);
+            hi = _descending ? Saturating(v, _preceding.Value) : v;
         }
 
         var entries = new List<(TInRow, Z64)>();

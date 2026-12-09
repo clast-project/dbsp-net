@@ -523,6 +523,23 @@ public sealed class ProgramRunner
         }
         while (progressed);
 
+        // A start tick: a program that has drained nothing yet steps once with no input, so its views
+        // are SQL's over empty tables from the first batch on (a global aggregate's empty-set row,
+        // COUNT 0, is there before any input arrives). A clock program's clock-only tick below does
+        // the same. Journaled as a tick that read no source, which replay steps over.
+        if (_program.TickCount == 0 && !_program.UsesClock)
+        {
+            _program.Step();
+            AccumulateIncrementalChanges();
+            if (_policy.Journal && _checkpoint is not null)
+            {
+                _pendingTicks.Add(new JournalTick(_program.TickCount, null, null, null));
+            }
+
+            AfterTick?.Invoke(ticks);
+            ticks++;
+        }
+
         // A clock-only tick (docs/design-program-temporal.md §2 Q1): when time has moved since the
         // last step, step once more with no input, so this batch's output shows NOW() as of its end,
         // retractions of rows that aged out included. Feldera steps on a timer for the same reason.

@@ -217,9 +217,9 @@ about finding those failures before users do.
          value. A Z-set keeps whichever representative it saw first, so the text depended on
          arrival order. The batch oracle's table held (1, -0.0) twice, while the incremental
          program cast each tick's row on its own and gave `-0` and then `0`. The same order
-         dependence can make W=1 differ from W=N. Text now renders -0.0 as `0` for DOUBLE and
-         REAL, both in CAST and in the cast fused into CONCAT_WS and MD5, so equal values render
-         equally. Feldera has the same order dependence: its F64 is an `OrderedFloat`, and
+         dependence can make W=1 differ from W=N. Text now renders -0.0 as 0.0 for DOUBLE and
+         REAL (`0` here, `0.0` since the reference oracle's fix 5), both in CAST and in the cast
+         fused into CONCAT_WS and MD5, so equal values render equally. Feldera has the same order dependence: its F64 is an `OrderedFloat`, and
          ryu prints `-0.0`. The first nightly run on this PR found it (seed 48103950830, x64 and
          arm64 alike).
     - Deliberate, and left as they are:
@@ -230,9 +230,9 @@ about finding those failures before users do.
       - A view with an INTERVAL column has no Arrow sink, so the runner oracle skips it and counts it.
       - The resolver refuses a RANGE window ordered by anything but an integer or temporal key, and
         the rank column beside a `rn <= k` filter. The generator follows both restrictions.
-      - Errors that every engine raises: CAST overflow into a DECIMAL, and `SIGN(NaN)`. SIGN
-        resolves to INTEGER here, while Calcite returns the argument's type, so NaN has no
-        result value. That is an open question
+      - Errors that every engine raises: CAST overflow into a DECIMAL, INTEGER overflow (since the
+        reference oracle's fix 3), and `SIGN(NaN)`. SIGN resolves to INTEGER here, while Calcite
+        returns the argument's type, so NaN has no result value. That is an open question
         ([#24](https://github.com/clast-project/dbsp-net/issues/24)), not a divergence.
     - Open for a decision ([#25](https://github.com/clast-project/dbsp-net/issues/25)): under `SIGNED_INPUTS` the exact aggregates count presence per row, not
       per value. So their result depends on which columns sit below them, even with no optimizer
@@ -243,8 +243,165 @@ about finding those failures before users do.
     depend on arrival order and on W. Feldera's `fp_div` behaves the same way. Dividing by the
     canonical zero would fix it at the cost of IEEE's signed infinities. The generator only divides
     by `NULLIF(y, 0)`, so it never reaches this.
-  - *Not done yet in Phase 1:* the reference oracle (DuckDB and Feldera), sqllogictest and
-    scheduled mutation testing.
+  - *Not done yet in Phase 1:* the Feldera reference (proposed below), sqllogictest and scheduled
+    mutation testing.
+
+  **Oracle 3, DuckDB: done (2026-12-08).** `RandomProgramTests.BatchOracleEqualsDuckDb`, for every
+  family and both stream modes; the code is in `RandomPrograms/DuckDbReference.cs`.
+  - *What it compares.* A program's final tables (the accepted pushes of every tick, summed) are
+    loaded into an in-process DuckDB (`DuckDB.NET.Data.Full` 1.5.6.1, DuckDB v1.5.6, a test-only
+    dependency of `tests/DbspNet.Tests`) through its appender, each row once per unit of weight.
+    Each view's SQL (a second view carries the first as a CTE) runs there after translation, and
+    its rows are compared with the batch oracle's view over the same tables. The batch oracle is
+    itself compared with every incremental engine after every tick, so this checks the semantics
+    they all share. It does not check incremental behaviour; oracles 1 and 2 do.
+  - *Comparison rules.* The comparison is on values, not types. Exact numerics compare by exact
+    value, so DuckDB's HUGEINT SUM or TINYINT SIGN equals our BIGINT or INT, and a DECIMAL(12,4)
+    1.2500 equals a DECIMAL(9,2) 1.25. A DOUBLE never equals an exact numeric. Doubles compare under
+    our row equality (-0.0 is 0.0, every NaN is one value), which DuckDB's equality shares. A DuckDB
+    INTERVAL's days fold into its microseconds. DuckDB's DATE ± INTERVAL is a TIMESTAMP: where our
+    column is a DATE, a TIMESTAMP at midnight is that date, and any other TIMESTAMP is not. Nothing
+    is rounded and no tolerance is applied. Both engines failing on a view agree, messages not
+    compared; one failing alone is a divergence. A view that reads a view both failed on is not
+    compared, and is counted: DuckDB prunes the columns a view does not read, so it may never
+    evaluate the failing expression. A program whose final tables hold a negative weight is skipped
+    and counted: a bag has no negative multiplicity, so such a state has no SQL meaning to compare.
+    Only signed streams reach one (about 65% of them), so the signed mode compares about a third
+    of its programs. DuckDB runs with one thread and with NULLs ordered as ours (`SET
+    default_null_order = 'nulls_last_on_asc_first_on_desc'`, PostgreSQL's order, which only an
+    ORDER BY without NULLS FIRST / LAST reads).
+  - *Rewrites.* SQL is translated only where the dialects differ in spelling, not in meaning
+    (`DuckDbReference.Rewrites`):
+    - `append-only`: `WITH ('append_only' = 'true')` is dropped. DuckDB has no table properties;
+      the contract it states is checked by the engine oracles, and rejected pushes reach neither side.
+    - `regexp-like`: `REGEXP_LIKE(s, p)` (a match anywhere) is DuckDB's `regexp_matches(s, p)`.
+    - `similar-to`: DuckDB reads a SIMILAR TO pattern as a regular expression, where `%` is a
+      literal. The generated `(a|b)%` becomes `regexp_full_match(x, '(?s)(a|b).*')`.
+    - `integer-division` (int family): INTEGER / INTEGER truncates toward zero; DuckDB's `/` on
+      integers is a DOUBLE, and `//` is its truncating division.
+    - `boolean-text` (boolean family): a BOOLEAN's text is `TRUE` / `FALSE` (Feldera's
+      `cast_to_s_b`); DuckDB spells it `true` / `false`, so its cast is wrapped in `UPPER`. In that
+      family only a BOOLEAN or an INTEGER is cast, and UPPER leaves digits alone.
+    `REGEXP_REPLACE` needs no rewrite: without the `g` flag ours replaces the first match
+    (PostgreSQL's rule, as `ResolveRegexpReplace` documents), and so does DuckDB. A first draft
+    rewrote it to DuckDB's replace-all, on the belief that we follow Feldera there; no generated
+    value holds two matches, so only the rewrite's own rule test showed it was wrong.
+  - *Dialect differences.* Each is a `DuckDbDifference`; the views it covers are counted per run
+    under its id. Where we differ from DuckDB we match Feldera, since our numeric dialect is
+    Feldera's (`NumericDialect.Feldera`):
+    - `decimal-avg`: AVG(DECIMAL) is a DECIMAL of the argument's scale (Feldera); DuckDB's is a
+      DOUBLE. Not compared (about 4% of decimal views).
+    - `decimal-division`: DECIMAL / DECIMAL is a DECIMAL with Feldera's result scale; DuckDB's is a
+      DOUBLE. Not compared (about 1.5%).
+    - `double-text`: a DOUBLE's text is ryu's shortest round trip, as Feldera's `cast_to_s_fp`
+      writes it (`1e300`, `NaN`, `inf`); DuckDB writes `1e+300` and `nan` / `-nan`. We also write
+      -0.0 as `0.0` where Feldera and DuckDB write `-0.0`: the two are one value under row
+      equality, so their text must be one too (finding 5 of the first step). Not compared (under 1%
+      of double views).
+    - `sign-nan`, error only: SIGN resolves to INTEGER, so `SIGN(NaN)` fails the step, where
+      Feldera (Calcite's ARG0) returns NaN and DuckDB 0. Such a view is compared, and only our
+      failing with that message while DuckDB does not is excused. Open question
+      [#24](https://github.com/clast-project/dbsp-net/issues/24).
+    - `decimal-multiply-int64`, error only: DuckDB multiplies two DECIMALs of at most 18 digits in
+      64-bit integers and fails when the product overflows them ("Overflow in multiplication of
+      DECIMAL(18)"), though its declared result type (DECIMAL(21,6) for the generated operands)
+      holds it. Ours and Feldera's is exact in the declared type. Only DuckDB failing with that
+      message is excused.
+  - *Fixed in the engine.* Each has a regression test in `RandomProgramFindingsTests` that checks
+    the batch oracle's view against the expected rows, every incremental engine (W=1 and W=3,
+    structural and typed) and DuckDB, and fails with its fix undone:
+    1. An aggregate without GROUP BY over no rows emitted no row. SQL, and Feldera, give one:
+       COUNT 0, every other aggregate NULL. Feldera compiles it as `DBSPAggregateZeroOperator`
+       (`CalciteToDBSPCompiler`), expanded by `ExpandAggregateZero` into `aggregate −
+       map(aggregate → zero) + zero`. Each compile now does the same (`PlanToCircuit.WithEmptySetRow`,
+       the typed `AddEmptySetRow`, the batch evaluator): the empty-set row's weight is 1 on the first
+       tick minus the delta's total weight, so the row is present exactly while the aggregate has
+       none. At W>1 the aggregate's output moves to worker 0 first. A `ProgramRunner` that has not
+       stepped takes a start tick with no input (journaled as a tick that read no source), so the
+       row is there from the first batch. This was a known quirk (the resolver's NOT IN filter
+       carried a workaround for it). It changes a global aggregate's operator graph, so a snapshot
+       of such a program taken before this fix refuses to restore (operator count).
+    2. BOOLEAN to text gave .NET's `True`; Feldera gives `TRUE`.
+    3. INTEGER `+`, `-`, `*` and unary minus wrapped on overflow, though docs/skipped.md says v1 is
+       checked; Feldera and DuckDB fail. Both expression compilers now use checked arithmetic.
+    4. `NULL NOT IN (empty subquery)` dropped the row; it is TRUE, since no comparison is made. The
+       anti-join under NOT IN also dropped every row with a NULL key, which made a correlated NOT
+       EXISTS FALSE for a NULL correlation key: nothing matches NULL, so it is TRUE. The anti-join
+       now keeps those rows, and the resolver's NOT IN filter layers the subquery's total count
+       beside its NULL count, so a NULL probe passes exactly when the subquery is empty.
+    5. DOUBLE and REAL to text used .NET's round-trip format. They now write what Feldera's ryu
+       writes (`FloatText`): the shortest round-trip digits, plain up to 16 integer digits for
+       DOUBLE and 13 for REAL with a `.0`, and down to 1e-5 (REAL: 1e-6), otherwise an exponent
+       with no `+`; NaN, inf and -inf. Checked once against ryu 1.0.23 itself on 800,000 values
+       (random bit patterns and scaled decimals): all equal but -0.0.
+    6. A RANGE window put a NULL order key at the low end of the value space, whatever the sort.
+       Under the default ASC NULLS LAST a NULL row's frame held only its NULL peers' predecessors,
+       and every other row's frame held the NULLs. A NULL now sits at the end it sorts to
+       (`PlanToCircuit.NullOrderValue`), and a bounded frame's bounds saturate there.
+    7. DOUBLE comparisons were IEEE's (NaN unequal to itself and unordered), and MIN / MAX, ORDER
+       BY, TOP-K and GREATEST / LEAST used .NET's order (NaN below everything). Feldera's F64 is an
+       `OrderedFloat`, and DuckDB agrees: NaN equals NaN and is above every value, +Infinity
+       included. `SqlValueOrder` is that order, used by every comparison and ordering of a DOUBLE
+       or REAL.
+    Existing tests that asserted the old behaviour were changed: the bool and -0.0 text, the
+    uncorrelated NOT IN with a NULL probe, and COUNT(DISTINCT) after every row is retracted.
+  - *Oracle rules.* Tests in `RandomProgramOracleTests` fail with each rule undone. Every rewrite,
+    difference and session setting has a program that agrees with it and diverges without it
+    (`DuckDbDialect.Without`), except the thread count, which changes no result; a test checks that
+    no entry is missing from that list. The value rules (exact numerics by value, decimals
+    normalized, a DOUBLE never exact, the DATE rule, interval days), both-failed against one-failed,
+    an error-only difference still comparing a view that does not fail, the view over a failed
+    view, the negative-weight skip and the bag load each have a test. Each was also mutated in
+    `DuckDbReference` (12 mutants), and each engine fix above was undone on every path it touches
+    (18 mutants: batch, structural, typed and runner for the empty-set row; both compilers for
+    the checked arithmetic and the NaN comparisons; the resolver filter and both anti-joins; the
+    window's NULL value and both saturations). Every mutant failed a test.
+  - *What it found.* The first triage sweep, 24,000 programs, gave 792 divergences: the seven
+    engine bugs above, and the dialect entries. After the fixes, five sweeps at nightly size
+    (240,000 programs, M4, Release, about 17 s each) found no divergence.
+  - *Where it runs.* PR CI runs 30 programs per family and stream mode, inside `build-test` on x64
+    and arm64, which also checks that DuckDB's native library loads on linux-x64 and linux-arm64.
+    The nightly `random-programs` job runs `DBSPNET_RANDOM_PROGRAMS` (4,000) per family and mode.
+  - *Open, found beside the oracle.* Feldera's three-argument `REGEXP_REPLACE` replaces every
+    match (`regexp_replace3___` calls `replace_all`); ours and DuckDB's replace the first. Which
+    rule we want is a decision, not a bug fix; the generator never reaches it.
+  - *Not covered.* Intermediate states (oracles 1 and 2 cover them); signed programs with a negative
+    final weight; the views behind a dialect difference. DuckDB is no help where we follow Feldera
+    deliberately, which is where the Feldera reference below would come in.
+
+  **Proposed, not built: Feldera as a reference oracle.**
+  - *What it would catch that DuckDB cannot.* Feldera is the dialect we follow, so the views DuckDB
+    leaves out (DECIMAL AVG and division, float text, SIGN) would be compared, not excused. It is an
+    incremental engine with the same change-stream model: it can be compared after every tick, on
+    signed streams with negative weights, which DuckDB never sees, and on its error behaviour
+    (where a step fails, and what Feldera does with an INTEGER overflow inside an aggregate). And it
+    would arbitrate the open questions (#23, #24, #25, REGEXP_REPLACE) with a run rather than a reading of its
+    source.
+  - *Build cost and caching.* A Feldera program is SQL compiled by the Java SQL-to-DBSP compiler
+    (Calcite) into a Rust crate, built with cargo against `dbsp` and `sqllib`. Locally that needs
+    Feldera's own toolchain, rustc 1.93.1 (the machine default, 1.98, ICEs in the trait solver), and
+    a cold release build of the workspace takes minutes. The Nexmark pregen patch is not needed: it
+    only changes how the Nexmark benchmark generates events. One crate per random program is far
+    too slow, so batch them, as Feldera's own sqllogictest runner does (`DBSPExecutor` compiles 500
+    queries into one crate). A nightly job would generate N programs per family (e.g. 50: the
+    program count is set by compile time, not run time), compile them all into one crate with one
+    circuit function per program, and build once. Cache the cargo `target` directory and the
+    compiler JAR keyed on the pinned Feldera commit, so a night that changes only the generated SQL
+    rebuilds only the generated crate. Pin the commit in the repo and move it deliberately, as the
+    ivm-bench pin is moved. Run it in its own nightly job, on one architecture, so a Feldera build
+    failure never blocks the other gates.
+  - *Feeding programs and change streams.* The generator writes, per program, the DDL and views
+    (with Feldera's spellings, the same rewrite mechanism as DuckDB's) and the change stream as one
+    file per tick: Feldera's JSON insert/delete format, with a weight as repeated rows. A small Rust
+    harness, generated beside the circuits, builds each circuit with `DBSPHandle`, pushes each
+    tick's file into the input handles, steps, and writes each view's output delta per tick. The
+    pipeline manager and its HTTP API are not needed and would add a server to the loop.
+  - *Comparing outputs.* Read the per-tick deltas back in the test, integrate them, and compare each
+    tick's view with the batch oracle's, under the same value rules as DuckDB's (exact numerics by
+    value, doubles by row equality). Errors: a Feldera panic in a step is that program's failure at
+    that tick, matched against our agreed error. Every difference is fixed or listed, as with DuckDB,
+    in its own list (`FelderaDifference`), with an empty list as the goal. A failure prints the
+    seed and the replay command, like the other oracles, plus the generated crate's path.
 - **Checkpoint chaos inside property runs.** At a random tick: checkpoint, then either
   restore into a fresh process image, or reshard W→W′ and continue. The results must
   match an uninterrupted run.
@@ -281,6 +438,9 @@ about finding those failures before users do.
     drain belong to Phase 2's crash loops; the existing simulated-file-system tests cover crashes
     inside a checkpoint and a re-shard. The single-query compiles take no snapshot codecs, so only
     programs are checkpointed, which is also all the server checkpoints.
+    The chaos oracle compares outputs, not operator state, so a restored state that is wrong but
+    invisible in the views is caught only if a later batch touches it. Closing that needs a
+    per-operator state digest.
   - *Oracle rules.* Tests in `RandomProgramOracleTests` fail with each rule undone. A restore that
     loses its state must diverge, for the serial engine and for the parallel engine on its own. A
     runner restart that skips the restore must trip the restart-tick check. A restart that

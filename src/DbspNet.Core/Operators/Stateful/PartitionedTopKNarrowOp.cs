@@ -403,7 +403,7 @@ internal sealed class OrderRowComparer<TRow> : IComparer<OrderRowKey<TRow>>
         }
         else
         {
-            c = ((IComparable)a).CompareTo(b);
+            c = SqlValueOrder.Compare(a, b);
             if (_descending)
             {
                 c = -c;
@@ -423,7 +423,7 @@ internal sealed class OrderRowComparer<TRow> : IComparer<OrderRowKey<TRow>>
             return a is null && b is null;
         }
 
-        return ((IComparable)a).CompareTo(b) == 0;
+        return SqlValueOrder.Compare(a, b) == 0;
     }
 }
 
