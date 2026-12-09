@@ -2487,7 +2487,11 @@ public static partial class TypedPlanCompiler
             return Activator.CreateInstance(closed, argExtract);
         }
 
-        // Non-decimal AVG always produces a double-running-total
+        // AVG of an integer typed as the integer (NumericDialect.Feldera) has no typed
+        // aggregator: the structural path's SqlAvgAggregator computes it.
+        if (call.ResultType is not SqlDoubleType) return null;
+
+        // Any other AVG produces a double-running-total
         // aggregator. Recompile the arg expression widened to double
         // (or double? for nullable args).
         var avgTargetClr = argNullable ? typeof(double?) : typeof(double);

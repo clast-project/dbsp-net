@@ -548,12 +548,12 @@ about finding those failures before users do.
       bits. Only an integer overflow is classified: one raised by checked integer arithmetic or
       an integer conversion, in a program without DECIMAL. A DECIMAL, REAL or TIMESTAMP overflow
       fails. (All 163 in the corpus still classify under that rule.)
-    - `avg-type` (dialect): `AVG` of an INTEGER is DOUBLE here, as in DuckDB (PostgreSQL:
-      NUMERIC); Calcite, so Feldera, types it INTEGER, and the corpus's answers need that where an
-      AVG sits in a COALESCE beside integers (SQLite keeps the returned value's own type). Only a
-      wrong answer that turns right with every `AVG(x)` written `SUM(x) / COUNT(x)` is classified.
-      **Open for a decision:** whether to follow Calcite here. 58 queries in the corpus.
     - `slt-condition` (dialect): the record's own `skipif` / `onlyif` excludes postgresql.
+
+    `AVG` of an INTEGER was a class too (`avg-type`, 58 queries, all in `random/expr`): it was
+    DOUBLE, and the corpus's answers need Calcite's INTEGER where an AVG sits in a COALESCE beside
+    integers. `NumericDialect.Feldera`, which the gate runs under, now types it as the argument
+    (sum over count, truncated toward zero); `Default` keeps DOUBLE, as DuckDB does. All 58 pass.
   - *Gate.* PR CI runs a vendored slice (select1–3 whole, 500 queries of select4, 1,000 of one
     file per `index/*` and `random/*` directory; 0.5 MB gzipped) and must match
     `baseline.txt` (every record that does not pass, with its class) exactly. The nightly runs
@@ -564,7 +564,7 @@ about finding those failures before users do.
     queries run pass (select1–4 59.6%, every `index/*` and `random/*` slice 97.8–100%).
     The whole corpus, all 610 files (swept on the M4, 2026-12-09, Release; the files that failed
     the first pass were rerun after their fixes): no query fails, and 99.24% of the queries run
-    pass. Classified: 38,157 `aggregate-distinct`, 2,351 `non-equi-correlation`, 642 `join-reordering`, 163 `integer-overflow`, 93 `division-by-zero`, 58 `avg-type`.
+    pass. Classified: 38,157 `aggregate-distinct`, 2,351 `non-equi-correlation`, 642 `join-reordering`, 163 `integer-overflow`, 93 `division-by-zero`.
 
   | corpus | files | pass | skip (condition) | skip (classified) | fail | pass rate (of run) |
   |---|---:|---:|---:|---:|---:|---:|
@@ -577,11 +577,11 @@ about finding those failures before users do.
   | index/random | 26 | 187,774 | 51,160 | 675 | 0 | 99.6% |
   | index/view | 16 | 53,490 | 0 | 0 | 0 | 100.0% |
   | random/aggregates | 130 | 1,160,012 | 628,069 | 12,912 | 0 | 98.9% |
-  | random/expr | 120 | 1,174,395 | 683,071 | 24,531 | 0 | 98.0% |
+  | random/expr | 120 | 1,174,453 | 683,071 | 24,473 | 0 | 98.0% |
   | random/groupby | 14 | 118,404 | 25,816 | 353 | 0 | 99.7% |
   | random/select | 127 | 1,120,329 | 342,667 | 0 | 0 | 100.0% |
   | select1–5 | 5 | 5,891 | 0 | 2,993 | 0 | 66.3% |
-  | total | 610 | 5,422,777 | 1,730,783 | 41,464 | 0 | 99.24% |
+  | total | 610 | 5,422,835 | 1,730,783 | 41,406 | 0 | 99.24% |
 
   - *What it found* (each fixed, with a test in `SltFindingsTests` that fails with the fix
     undone; every fix mutation-checked with a `--no-incremental` rebuild):

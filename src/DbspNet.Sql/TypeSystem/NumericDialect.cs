@@ -18,18 +18,27 @@ namespace DbspNet.Sql.TypeSystem;
 /// zero, so a later <c>ROUND(…, n)</c> sees the truncated digits rather than an
 /// already-rounded quotient. With half-even, <c>ROUND(0.05844998…, 4)</c> computed through
 /// a scale-6 quotient gives 0.0585. Feldera, and the exact value, give 0.0584.</description></item>
+/// <item><description><b><c>AVG</c> of an INTEGER or BIGINT:</b> its type.
+/// <see cref="Default"/> makes it DOUBLE, as DuckDB does. <see cref="Feldera"/> gives it the
+/// argument's type, as Calcite does: the sum, kept in a wider integer so it cannot overflow,
+/// divided by the count and truncated toward zero, so <c>AVG</c> of 1 and 2 is 1 and of
+/// −1 and −2 is −1. (PostgreSQL's is NUMERIC, which neither dialect follows.) AVG of a
+/// DECIMAL or a DOUBLE is the same in both.</description></item>
 /// </list>
-/// <para>Found by the TPC-DI re-validation against Feldera (issue #6). The ivm-bench models
+/// <para>The first two were found by the TPC-DI re-validation against Feldera (issue #6), and AVG by
+/// the sqllogictest gate, which runs under <see cref="Feldera"/>. The ivm-bench models
 /// are written against Feldera, so <c>DbspNetEngine</c> compiles with <see cref="Feldera"/>.
 /// It sits beside <see cref="NullCollation"/> and numeric-string coercion, the other two
 /// Feldera-compatibility switches.</para>
 /// </remarks>
 public enum NumericDialect
 {
-    /// <summary>DbspNet's long-standing behaviour: microsecond epoch casts, half-even decimal division.</summary>
+    /// <summary>DbspNet's long-standing behaviour: microsecond epoch casts, half-even decimal division,
+    /// AVG of an integer as a DOUBLE.</summary>
     Default,
 
-    /// <summary>Feldera's (Calcite/sqllib) behaviour: millisecond epoch casts, toward-zero decimal division.</summary>
+    /// <summary>Feldera's (Calcite/sqllib) behaviour: millisecond epoch casts, toward-zero decimal division,
+    /// AVG of an integer in the integer's type.</summary>
     Feldera,
 }
 

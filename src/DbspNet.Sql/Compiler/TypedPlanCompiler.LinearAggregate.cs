@@ -124,8 +124,11 @@ public static partial class TypedPlanCompiler
                     ? Linear(typeof(LinearDecimalAggregator<>), typeof(Decimal128?), true)
                     : null;
 
-            case AggregateKind.Avg:
+            case AggregateKind.Avg when call.ResultType is SqlDoubleType:
                 return Linear(typeof(LinearDoubleAggregator<>), typeof(double?), true);
+
+            // AVG of an integer typed as the integer (NumericDialect.Feldera) has no linear
+            // unit; the trace-backed operator's SqlAvgAggregator computes it.
 
             default:
                 return null;

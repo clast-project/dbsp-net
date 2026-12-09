@@ -189,4 +189,120 @@ public class NumericDialectTests
         prog.Step();
         Assert.Matches("^6+7$", Digits(Assert.Single(prog.Outputs["v"].CurrentView).Key[0]));
     }
+    // ---- AVG of an integer: DOUBLE by default, the argument's type under Feldera ----
+
+    // With snapshot codecs, so a typed GROUP BY of COUNT/SUM/AVG takes the trace-free linear aggregate.
+    private static CompiledProgram AvgProgram(string ddl, string select, NumericDialect dialect, bool typed)
+        => SqlProgram.Compile(
+            [ddl, $"CREATE VIEW v AS {select}"],
+            new HashSet<string>(StringComparer.Ordinal) { "v" },
+            DbspNet.Persistence.ArrowSqlSnapshotCodecs.Instance,
+            options: new CompileOptions { TypeEligibleProgramViews = typed },
+            numericDialect: dialect);
+
+    /// <summary>The view's live rows, as (group key, AVG) sorted by key.</summary>
+    private static List<(object? Key, object? Avg)> AvgRows(CompiledProgram prog)
+        => [.. prog.Outputs["v"].CurrentView.Where(e => e.Value.Value != 0)
+            .Select(e => (e.Key[0], e.Key[1]))
+            .OrderBy(r => Convert.ToInt64(r.Item1, CultureInfo.InvariantCulture))];
+
+    [Theory, MemberData(nameof(BothPaths))]
+    public void AvgOfAnInteger_Default_IsADouble(bool typed)
+    {
+        var prog = AvgProgram("CREATE TABLE t (k INTEGER NOT NULL, x INTEGER)", "SELECT k, AVG(x) FROM t GROUP BY k",
+            NumericDialect.Default, typed);
+        Assert.IsType<SqlDoubleType>(prog.Outputs["v"].Schema.Columns[1].Type);
+        prog.Table("t").Insert(1, 1);
+        prog.Table("t").Insert(1, 2);
+        prog.Step();
+        Assert.Equal([(1, (object?)1.5)], AvgRows(prog));
+    }
+
+    [Theory, MemberData(nameof(BothPaths))]
+    public void AvgOfAnInteger_Feldera_TruncatesTowardZero_InTheArgumentsType(bool typed)
+    {
+        // Calcite types AVG(INTEGER) as INTEGER, and Feldera divides the sum by the count
+        // as integers: 3/2 is 1, and -3/2 is -1 (toward zero, not -2). NULLs are not counted.
+        var prog = AvgProgram("CREATE TABLE t (k INTEGER NOT NULL, x INTEGER)", "SELECT k, AVG(x) FROM t GROUP BY k",
+            NumericDialect.Feldera, typed);
+        var type = prog.Outputs["v"].Schema.Columns[1].Type;
+        Assert.IsType<SqlIntegerType>(type);
+        Assert.True(type.Nullable);
+
+        prog.Table("t").Insert(1, 1);
+        prog.Table("t").Insert(1, 2);
+        prog.Table("t").Insert(1, null);
+        prog.Table("t").Insert(2, -1);
+        prog.Table("t").Insert(2, -2);
+        prog.Table("t").Insert(3, null);
+        prog.Step();
+        Assert.Equal([(1, (object?)1), (2, -1), (3, null)], AvgRows(prog));
+    }
+
+    [Theory, MemberData(nameof(BothPaths))]
+    public void AvgOfABigint_Feldera_DoesNotOverflowItsSum(bool typed)
+    {
+        // Σ of two BIGINT maxima overflows a long; Feldera sums in a wider integer, so the
+        // mean is the maximum itself.
+        var prog = AvgProgram("CREATE TABLE t (k INTEGER NOT NULL, x BIGINT NOT NULL)", "SELECT k, AVG(x) FROM t GROUP BY k",
+            NumericDialect.Feldera, typed);
+        Assert.IsType<SqlBigintType>(prog.Outputs["v"].Schema.Columns[1].Type);
+        prog.Table("t").Insert(1, long.MaxValue);
+        prog.Table("t").Insert(1, long.MaxValue - 1);
+        prog.Table("t").Insert(2, long.MinValue);
+        prog.Table("t").Insert(2, long.MinValue + 1);
+        prog.Step();
+        Assert.Equal([(1, (object?)(long.MaxValue - 1)), (2, long.MinValue + 1)], AvgRows(prog));
+    }
+
+    [Theory, MemberData(nameof(BothPaths))]
+    public void AvgOfAnInteger_Feldera_FollowsInsertsAndDeletes(bool typed)
+    {
+        var prog = AvgProgram("CREATE TABLE t (k INTEGER NOT NULL, x INTEGER)", "SELECT k, AVG(x) FROM t GROUP BY k",
+            NumericDialect.Feldera, typed);
+        prog.Table("t").Insert(1, 4);
+        prog.Table("t").Insert(1, 7);
+        prog.Step();
+        Assert.Equal([(1, (object?)5)], AvgRows(prog));
+
+        prog.Table("t").Insert(1, 10);
+        prog.Step();
+        Assert.Equal([(1, (object?)7)], AvgRows(prog));
+
+        prog.Table("t").Delete(1, 4);
+        prog.Table("t").Delete(1, 10);
+        prog.Step();
+        Assert.Equal([(1, (object?)7)], AvgRows(prog));
+
+        prog.Table("t").Delete(1, 7);
+        prog.Table("t").Insert(1, null);
+        prog.Step();
+        Assert.Equal([(1, (object?)null)], AvgRows(prog));
+    }
+
+    [Theory, MemberData(nameof(BothPaths))]
+    public void AvgOfAnInteger_Feldera_OverAWindow(bool typed)
+    {
+        var prog = AvgProgram(
+            "CREATE TABLE t (k INTEGER NOT NULL, x INTEGER NOT NULL)",
+            "SELECT x, AVG(x) OVER (PARTITION BY k) AS m FROM t", NumericDialect.Feldera, typed);
+        Assert.IsType<SqlIntegerType>(prog.Outputs["v"].Schema.Columns[1].Type);
+        prog.Table("t").Insert(1, 1);
+        prog.Table("t").Insert(1, 4);
+        prog.Step();
+        Assert.Equal([(1, (object?)2), (4, 2)], AvgRows(prog));
+    }
+
+    [Theory, MemberData(nameof(BothPaths))]
+    public void AvgOfADecimalOrDouble_IsTheSameInBothDialects(bool typed)
+    {
+        foreach (var dialect in new[] { NumericDialect.Default, NumericDialect.Feldera })
+        {
+            var prog = AvgProgram(
+                "CREATE TABLE t (k INTEGER NOT NULL, d DOUBLE NOT NULL, m DECIMAL(9,2) NOT NULL)",
+                "SELECT k, AVG(d), AVG(m) FROM t GROUP BY k", dialect, typed);
+            Assert.IsType<SqlDoubleType>(prog.Outputs["v"].Schema.Columns[1].Type);
+            Assert.IsType<SqlDecimalType>(prog.Outputs["v"].Schema.Columns[2].Type);
+        }
+    }
 }
