@@ -249,8 +249,12 @@ about finding those failures before users do.
   **Oracle 3, DuckDB: done (2026-12-08).** `RandomProgramTests.BatchOracleEqualsDuckDb`, for every
   family and both stream modes; the code is in `RandomPrograms/DuckDbReference.cs`.
   - *What it compares.* A program's final tables (the accepted pushes of every tick, summed) are
-    loaded into an in-process DuckDB (`DuckDB.NET.Data.Full` 1.5.6.1, DuckDB v1.5.6, a test-only
-    dependency of `tests/DbspNet.Tests`) through its appender, each row once per unit of weight.
+    loaded into an in-process DuckDB (`DuckDB.NET.Data.Full` 2.0.1-preview.1, DuckDB v2.0.1, a
+    test-only dependency of `tests/DbspNet.Tests`) through its appender, each row once per unit of
+    weight. It was 1.5.6 until 2026-12-09, when DuckDB 1.5.6's filter pushdown dropped every row of
+    `WHERE x IS NOT TRUE OR x IS TRUE` with x NULL in every row (a nightly seed on #29); 2.0.1
+    answers it, and `Reference_KeepsANullRow_ThatIsNotTrueOrIsTrueAccepts` pins that. 2.0's
+    client returns HUGEINT as `Int128` (1.5's: `BigInteger`); both compare as integers.
     Each view's SQL (a second view carries the first as a CTE) runs there after translation, and
     its rows are compared with the batch oracle's view over the same tables. The batch oracle is
     itself compared with every incremental engine after every tick, so this checks the semantics

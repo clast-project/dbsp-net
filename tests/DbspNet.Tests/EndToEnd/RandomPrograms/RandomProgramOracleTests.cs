@@ -444,6 +444,31 @@ public sealed class RandomProgramOracleTests
         Assert.True(Diverges(program, DuckDbDialect.Default.Without(id)));
     }
 
+    /// <summary>
+    /// The reference must not be DuckDB 1.5.6, whose filter pushdown dropped every row of
+    /// <c>WHERE x IS NOT TRUE OR x IS TRUE</c> when x was NULL in every row (nightly random-programs on
+    /// #29, seed 48358842543). Such a predicate is TRUE for NULL. DuckDB 2.0.1 answers it.
+    /// </summary>
+    [Fact]
+    public void Reference_KeepsANullRow_ThatIsNotTrueOrIsTrueAccepts()
+    {
+        using var c = new DuckDB.NET.Data.DuckDBConnection("DataSource=:memory:");
+        c.Open();
+        foreach (var sql in new[] { "CREATE TABLE a (k INT, x BOOLEAN)", "INSERT INTO a VALUES (1, NULL)" })
+        {
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = sql;
+            cmd.ExecuteNonQuery();
+        }
+
+        foreach (var where in new[] { "x IS NOT TRUE OR x IS TRUE", "x IS NOT FALSE OR x IS FALSE" })
+        {
+            using var q = c.CreateCommand();
+            q.CommandText = $"SELECT COUNT(*) FROM a WHERE {where}";
+            Assert.Equal(1L, Convert.ToInt64(q.ExecuteScalar(), System.Globalization.CultureInfo.InvariantCulture));
+        }
+    }
+
     /// <summary>REGEXP_REPLACE without the 'g' flag replaces the first match, ours and DuckDB's alike
     /// (PostgreSQL's rule), so the comparison takes it untranslated. Feldera replaces every match: an
     /// open question in docs/design-robustness.md.</summary>
@@ -482,6 +507,8 @@ public sealed class RandomProgramOracleTests
     {
         var bigint = new SqlBigintType(true);
         Assert.Equal(DuckDbReference.OurKey(5L, bigint), DuckDbReference.DuckValueKey(new System.Numerics.BigInteger(5), "HugeInt", bigint));
+        Assert.Equal(DuckDbReference.OurKey(-7L, bigint), DuckDbReference.DuckValueKey((Int128)(-7), "HugeInt", bigint)); // the 2.0 client
+        Assert.Equal(DuckDbReference.OurKey(7L, bigint), DuckDbReference.DuckValueKey((UInt128)7, "UHugeInt", bigint));
         Assert.Equal(DuckDbReference.OurKey(5, new SqlIntegerType(true)), DuckDbReference.DuckValueKey((sbyte)5, "TinyInt", bigint));
         var d92 = new SqlDecimalType(9, 2, true);
         Assert.Equal(DuckDbReference.OurKey(Dec("1.25", 9, 2), d92), DuckDbReference.DuckValueKey(1.2500m, "Decimal", d92));
