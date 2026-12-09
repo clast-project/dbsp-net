@@ -628,6 +628,13 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         public long NonNullCount;
     }
 
+    private sealed class AvgStateInteger
+    {
+        // Int128 so Σ(value × weight) over BIGINT cannot wrap: the mean narrows back.
+        public Int128 Sum;
+        public long NonNullCount;
+    }
+
     private sealed class AvgStateDecimal128
     {
         // Int256 accumulator for the same reason as SumStateDecimal128.
@@ -637,8 +644,42 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         public long NonNullCount;
     }
 
+    private bool IsInteger => _resultType is SqlIntegerType or SqlBigintType;
+
+    /// <summary>The integer AVG (NumericDialect.Feldera): Σ / n truncated toward zero, in the
+    /// argument's type. NULL when the non-NULL rows' weights sum to zero, as for the other forms.</summary>
+    private object? FinishInteger(Int128 sum, long count)
+    {
+        if (count == 0)
+        {
+            return null;
+        }
+
+        var mean = sum / count;
+        return _resultType is SqlIntegerType ? (object)checked((int)mean) : checked((long)mean);
+    }
+
     public override object? Compute(IMultiset<StructuralRow, Z64> rows)
     {
+        if (IsInteger)
+        {
+            Int128 sum = 0;
+            long count = 0;
+            foreach (var (row, w) in rows)
+            {
+                var v = _argExtract(row);
+                if (v is null)
+                {
+                    continue;
+                }
+
+                sum += (Int128)Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
+                count += w.Value;
+            }
+
+            return FinishInteger(sum, count);
+        }
+
         if (_resultType is SqlDecimalType)
         {
             Int256 sum = Int256.Zero;
@@ -688,6 +729,25 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         ZSet<StructuralRow, Z64> delta,
         IMultiset<StructuralRow, Z64> after)
     {
+        if (IsInteger)
+        {
+            var s = state as AvgStateInteger ?? new AvgStateInteger();
+            foreach (var (row, w) in delta)
+            {
+                var v = _argExtract(row);
+                if (v is null)
+                {
+                    continue;
+                }
+
+                s.Sum += (Int128)Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
+                s.NonNullCount += w.Value;
+            }
+
+            state = s;
+            return FinishInteger(s.Sum, s.NonNullCount);
+        }
+
         if (_resultType is SqlDecimalType)
         {
             var s = state as AvgStateDecimal128 ?? new AvgStateDecimal128();
@@ -728,9 +788,9 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         }
     }
 
-    // As with SUM: the DECIMAL form accumulates an exact Int256 mantissa, so only the
+    // As with SUM: the DECIMAL and integer forms accumulate exactly, so only the
     // DOUBLE accumulator can drift when re-derived by folding.
-    public override bool CanPersistState => _resultType is not SqlDecimalType;
+    public override bool CanPersistState => _resultType is SqlDoubleType;
 
     public override void WriteState(IBufferWriter<byte> writer, object? state)
     {

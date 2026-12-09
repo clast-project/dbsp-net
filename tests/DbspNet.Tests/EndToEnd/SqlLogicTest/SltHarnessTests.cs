@@ -147,10 +147,10 @@ public sealed class SltHarnessTests
         Assert.False(SltClasses.IsIntegerOverflow(Assert.Throws<OverflowException>(own), ""));
     }
 
-    /// <summary>A wrong answer that AVG typed as Calcite types it corrects is the AVG class; any other
-    /// wrong answer beside an AVG still fails.</summary>
+    /// <summary>The query that was the AVG class: the gate runs under NumericDialect.Feldera, where AVG of an
+    /// INTEGER is an INTEGER as in Calcite, so -AVG(63) is -63 and 74 / -63 is -1.</summary>
     [Fact]
-    public void AWrongAnswer_ThatCalcitesAvgTypingCorrects_IsTheAvgClass()
+    public void AvgOfAnInteger_IsAnInteger_AsTheCorpusExpects()
     {
         var result = SltRunner.Run(SltFile.Parse("t.test", """
             query I nosort
@@ -158,19 +158,18 @@ public sealed class SltHarnessTests
             ----
             3
 
-            query I nosort
-            SELECT 74 / + + COALESCE ( - 40, - AVG ( + - 63 ), COALESCE ( + - 12, + 33 ) ) + 4
-            ----
-            99
-            """));
-        Assert.Equal([SltClasses.AvgType, null], result.Queries.Select(q => q.Class));
-        Assert.Equal([SltStatus.Skip, SltStatus.Fail], result.Queries.Select(q => q.Status));
+            statement ok
+            CREATE TABLE t (x INTEGER)
 
-        // ALL is dropped; AVG(DISTINCT …) is left alone (it is refused as aggregate-distinct).
-        var rewritten = SltDialect.AvgAsCalcite("SELECT AVG ( ALL x ), avg(y + (1)), AVG ( DISTINCT z ) FROM t");
-        Assert.Equal("SELECT(SUM(x)/COUNT(x)),(SUM(y+(1))/COUNT(y+(1))),AVG(DISTINCTz)FROMt",
-            string.Concat(rewritten!.Where(c => !char.IsWhiteSpace(c))));
-        Assert.Null(SltDialect.AvgAsCalcite("SELECT a FROM t"));
+            statement ok
+            INSERT INTO t VALUES (1), (2), (-7), (NULL)
+
+            query I nosort
+            SELECT AVG ( x ) FROM t
+            ----
+            -1
+            """));
+        Assert.Equal([SltStatus.Pass, SltStatus.Pass], result.Queries.Select(q => q.Status));
     }
 
     /// <summary>A wrong answer is never classified, whatever its text.</summary>

@@ -16,66 +16,6 @@ internal static class SltDialect
 
     public static string Statement(string sql) => Trim(sql);
 
-    private static readonly Regex Avg = new(@"\bAVG\s*\(", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-    private static readonly Regex LeadingAll = new(@"^\s*ALL\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
-    /// <summary>
-    /// <paramref name="sql"/> with every <c>AVG(x)</c> typed as Calcite (so Feldera) types it, the type of
-    /// its argument: <c>(SUM(x) / COUNT(x))</c>, which divides as <c>x</c>'s type does. Not a rewrite the
-    /// gate passes a query with: it only confirms that a wrong answer is the AVG typing difference
-    /// (<see cref="SltClasses.AvgType"/>). Null when there is no AVG.
-    /// </summary>
-    public static string? AvgAsCalcite(string sql)
-    {
-        var any = false;
-        var at = 0;
-        while (Avg.Match(sql, at) is { Success: true } m)
-        {
-            var open = m.Index + m.Length - 1;
-            var depth = 0;
-            var close = -1;
-            for (var i = open; i < sql.Length && close < 0; i++)
-            {
-                if (sql[i] == '\'')
-                {
-                    i = sql.IndexOf('\'', i + 1);
-                    if (i < 0)
-                    {
-                        return null;
-                    }
-                }
-                else if (sql[i] == '(')
-                {
-                    depth++;
-                }
-                else if (sql[i] == ')' && --depth == 0)
-                {
-                    close = i;
-                }
-            }
-
-            if (close < 0)
-            {
-                return null;
-            }
-
-            var arg = sql[(open + 1)..close];
-            if (Regex.IsMatch(arg, @"^\s*DISTINCT\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
-            {
-                at = close;
-                continue;
-            }
-
-            arg = LeadingAll.Replace(arg, "");
-            var replacement = $"( SUM ( {arg} ) / COUNT ( {arg} ) )";
-            sql = sql[..m.Index] + replacement + sql[(close + 1)..];
-            at = m.Index + replacement.Length;
-            any = true;
-        }
-
-        return any ? sql : null;
-    }
-
     public static string Query(string sql) => FromOneRow(Trim(sql));
 
     private static string Trim(string sql) => sql.Trim().TrimEnd(';').Trim();

@@ -30,7 +30,6 @@ internal static class SltClasses
         new(JoinReordering, "docs/skipped.md, Compiler: join reordering is deferred, so a comma join of many tables is a cross product", "join reordering", null),
         new("aggregate-distinct", "docs/skipped.md, Aggregate functions: DISTINCT on aggregates other than COUNT, MIN and MAX",
             "`DISTINCT` on non-COUNT aggregates", R(@"DISTINCT is not supported for (SUM|AVG)")),
-        new(AvgType, "dialect: AVG of an INTEGER is DOUBLE here, as in DuckDB (PostgreSQL: NUMERIC); Calcite, so Feldera, types it INTEGER, which is what the corpus's answers need where an AVG sits in a COALESCE beside integers. Classified only when the query with AVG(x) as SUM(x) / COUNT(x) passes", null, null),
         new(DivisionByZero, "dialect: an integer division by zero is an error, as in PostgreSQL and Feldera (sqllib's div panics); SQLite, the corpus's reference, answers NULL", null, null),
         new(IntegerOverflow, "dialect: INTEGER is 32 bits and an overflow is an error, as in PostgreSQL and Feldera (sqllib's checked arithmetic panics); SQLite computes in 64 bits (and then floats)", null, null),
         new("non-equi-correlation", "docs/skipped.md, Query constructs: a correlated subquery whose correlation is not outer.col = inner.col",
@@ -42,9 +41,6 @@ internal static class SltClasses
             "Non-equi correlation (`outer.col > inner.col`)", R(@"correlated scalar subquery's inner aggregate must filter the input directly"),
             R(@"\w+\.\w+\s*(<>|<=|>=|<|>)\s*\w+\.\w+")),
     ];
-
-    /// <summary>A wrong answer that AVG typed as Calcite types it corrects (<see cref="SltDialect.AvgAsCalcite"/>).</summary>
-    public const string AvgType = "avg-type";
 
     /// <summary>A division by zero the batch evaluator raises too.</summary>
     public const string DivisionByZero = "division-by-zero";

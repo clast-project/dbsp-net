@@ -114,14 +114,6 @@ internal sealed class SltRunner
                     {
                         outcome = outcome with { Status = SltStatus.Skip, Class = qc };
                     }
-                    else if (outcome is { Status: SltStatus.Fail, Error: null } && IsWrongAnswer(outcome)
-                        && SltDialect.AvgAsCalcite(q.Sql) is { } calcite
-                        && runner.Query(q with { Sql = calcite }).Status == SltStatus.Pass)
-                    {
-                        // A wrong answer is never classified by its text; this one is right under
-                        // Calcite's typing of AVG, and only that.
-                        outcome = outcome with { Status = SltStatus.Skip, Class = SltClasses.AvgType };
-                    }
 
                     queries.Add(outcome);
                     break;
@@ -133,13 +125,6 @@ internal sealed class SltRunner
 
         return new SltFileResult(file.Name, queries, statements);
     }
-
-    /// <summary>The final view differs from the file's answer (and agreed with the batch evaluator on the
-    /// way): not a divergence, an error or a refusal.</summary>
-    private static bool IsWrongAnswer(SltOutcome o) =>
-        o.Detail.StartsWith("values differ", StringComparison.Ordinal)
-        || o.Detail.StartsWith("hash ", StringComparison.Ordinal)
-        || o.Detail.StartsWith("expected ", StringComparison.Ordinal);
 
     private static readonly Regex UnknownObject = new(@"unknown table '(\w+)'|no view (\w+)$", RegexOptions.CultureInvariant);
 
