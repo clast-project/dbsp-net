@@ -243,8 +243,8 @@ about finding those failures before users do.
     depend on arrival order and on W. Feldera's `fp_div` behaves the same way. Dividing by the
     canonical zero would fix it at the cost of IEEE's signed infinities. The generator only divides
     by `NULLIF(y, 0)`, so it never reaches this.
-  - *Not done yet in Phase 1:* the Feldera reference (proposed below), sqllogictest and scheduled
-    mutation testing.
+  - *Not done yet in Phase 1:* the Feldera reference (proposed below) and scheduled mutation
+    testing. (sqllogictest: done, below.)
 
   **Oracle 3, DuckDB: done (2026-12-08).** `RandomProgramTests.BatchOracleEqualsDuckDb`, for every
   family and both stream modes; the code is in `RandomPrograms/DuckDbReference.cs`.
@@ -515,6 +515,103 @@ about finding those failures before users do.
     took 48 s on the M4.
 - **SQL Logic Test corpus.** Run the sqllogictest subset that Feldera runs, scored as a
   pass rate with an explicit skip list cross-referenced to `docs/skipped.md`.
+
+  **Done (2026-12-09).** The code is in `tests/DbspNet.Tests/EndToEnd/SqlLogicTest`; docs/ci.md
+  has the jobs.
+  - *Corpus.* SQLite's sqllogictest files as Feldera runs them: hydromatic's `sql-logic-test`
+    jar 0.3 (MIT), pinned by version and SHA-1 (`scripts/sqllogictest/fetch.sh`). Records are
+    admitted as its `PostgresPolicy` admits them: we answer to `postgresql`. `evidence/` (hand-written
+    files of SQLite's own features) is left out.
+  - *How a query runs.* Statements build a change history, not a database: an `INSERT`'s rows
+    and the rows a `DELETE` removes are evaluated by our batch evaluator and recorded at +1 and as
+    retractions. Each query is a view in a fresh program (the server's compile settings), and the
+    history goes in over three ticks, with every second row of the first tick retracted in the
+    second and reinserted in the third, so every file exercises retractions. After each tick the
+    view must equal the batch evaluator over the same tables (incremental ≡ batch); after the
+    last, the file's answer (I/R/T rendering, `nosort`/`rowsort`/`valuesort`, MD5 above the hash
+    threshold). An error at an intermediate tick that the batch evaluator raises too reruns the
+    query in one tick.
+  - *Classes.* A query passes, is skipped for a class, or fails. Only a refusal (the query does
+    not resolve), a join too large to run, or an error the batch evaluator raises too is ever
+    classified, and a wrong answer only by the one verified rule below. Each class names a
+    `docs/skipped.md` entry (checked to exist) or a dialect difference:
+    - `aggregate-distinct`: `SUM`/`AVG(DISTINCT x)` (skipped.md, Aggregate functions).
+    - `non-equi-correlation`: correlated subqueries correlated by `<` / `>` (skipped.md, Query
+      constructs); most of select1–3.
+    - `join-reordering`: a join that would build more than 100,000 pairs, counted exactly before
+      it runs (skipped.md, Compiler); most of select5.
+    - `division-by-zero`, `integer-overflow` (dialect): an integer division by zero and a 32-bit
+      INTEGER overflow are errors here, in PostgreSQL and in Feldera (sqllib's `div` and checked
+      arithmetic panic); SQLite, whose answers the corpus holds, answers NULL or computes in 64
+      bits.
+    - `avg-type` (dialect): `AVG` of an INTEGER is DOUBLE here, as in DuckDB (PostgreSQL:
+      NUMERIC); Calcite, so Feldera, types it INTEGER, and the corpus's answers need that where an
+      AVG sits in a COALESCE beside integers (SQLite keeps the returned value's own type). Only a
+      wrong answer that turns right with every `AVG(x)` written `SUM(x) / COUNT(x)` is classified.
+      **Open for a decision:** whether to follow Calcite here. 58 queries in the corpus.
+    - `slt-condition` (dialect): the record's own `skipif` / `onlyif` excludes postgresql.
+  - *Gate.* PR CI runs a vendored slice (select1–3 whole, 500 queries of select4, 1,000 of one
+    file per `index/*` and `random/*` directory; 0.5 MB gzipped) and must match
+    `baseline.txt` (every record that does not pass, with its class) exactly. The nightly runs
+    select4 and select5 whole and 20 more files a day in rotation, and fails on any failure no
+    class explains. Failures print `file:line`, the SQL and a `DBSPNET_SLT_FILES` replay.
+  - *Numbers.* PR slice: 17,820 queries; 14,263 pass, 1,186 excluded by their own conditions,
+    2,371 classified (2,351 `non-equi-correlation`, 20 `aggregate-distinct`), 0 fail: 85.7% of the
+    queries run pass (select1–4 59.6%, every `index/*` and `random/*` slice 97.8–100%).
+    The whole corpus, all 610 files (swept on the M4, 2026-12-09, Release; the files that failed
+    the first pass were rerun after their fixes): no query fails, and 99.24% of the queries run
+    pass. Classified: 38,157 `aggregate-distinct`, 2,351 `non-equi-correlation`, 642 `join-reordering`, 163 `integer-overflow`, 93 `division-by-zero`, 58 `avg-type`.
+
+  | corpus | files | pass | skip (condition) | skip (classified) | fail | pass rate (of run) |
+  |---|---:|---:|---:|---:|---:|---:|
+  | index/between | 13 | 122,771 | 0 | 0 | 0 | 100.0% |
+  | index/commute | 52 | 507,515 | 0 | 0 | 0 | 100.0% |
+  | index/delete | 14 | 40,525 | 0 | 0 | 0 | 100.0% |
+  | index/in | 13 | 130,065 | 0 | 0 | 0 | 100.0% |
+  | index/orderby | 31 | 310,620 | 0 | 0 | 0 | 100.0% |
+  | index/orderby_nosort | 49 | 490,986 | 0 | 0 | 0 | 100.0% |
+  | index/random | 26 | 187,774 | 51,160 | 675 | 0 | 99.6% |
+  | index/view | 16 | 53,490 | 0 | 0 | 0 | 100.0% |
+  | random/aggregates | 130 | 1,160,012 | 628,069 | 12,912 | 0 | 98.9% |
+  | random/expr | 120 | 1,174,395 | 683,071 | 24,531 | 0 | 98.0% |
+  | random/groupby | 14 | 118,404 | 25,816 | 353 | 0 | 99.7% |
+  | random/select | 127 | 1,120,329 | 342,667 | 0 | 0 | 100.0% |
+  | select1–5 | 5 | 5,891 | 0 | 2,993 | 0 | 66.3% |
+  | total | 610 | 5,422,777 | 1,730,783 | 41,464 | 0 | 99.24% |
+
+  - *What it found* (each fixed, with a test in `SltFindingsTests` that fails with the fix
+    undone; every fix mutation-checked with a `--no-incremental` rebuild):
+    - `FLOAT` did not parse as a type, so every `index/*` file failed at its first `CREATE
+      TABLE`. It is `DOUBLE PRECISION`, as in PostgreSQL and Calcite.
+    - The `ALL` quantifier (`COUNT(ALL x)`), and `MIN`/`MAX(DISTINCT x)`, were refused.
+    - `NULLIF` of mixed integer types failed the step with an `InvalidCastException`: it
+      returned the common type but was declared as its first argument's.
+    - A comparison of two untyped NULLs (`NULL <> NULL`, `NULL BETWEEN NULL AND x`) failed the
+      step ("no CLR mapping for NULL"), over a row and, separately, over aggregates.
+    - **Exponential expression trees.** The structural expression compiler duplicated an
+      operand's whole tree wherever it read the operand twice (a NULL test and a use), so each
+      nesting level doubled the tree: random/expr/slt_good_0.test:8234 crashed the test host with
+      a stack overflow. Every operand read more than once is now bound to a local once
+      (`ExpressionCompiler.Once`); a theory over 28 nested operator templates checks both
+      compilers' trees grow linearly. Side effects: COALESCE no longer evaluates its argument
+      twice (the md5 surrogate-key string path allocates half what it did), and arithmetic and
+      comparison evaluate both operands, so `NULL + 1/0` raises, as on the typed path and in
+      Feldera.
+    - `GROUP BY`: a key spelled differently in SELECT (`col1` and `cor0.col1`) was "not in
+      GROUP BY"; a repeated key was refused; `SELECT *` was refused even when every column is a
+      key. All three are accepted as in PostgreSQL.
+    - A parenthesized join in FROM (`FROM ( t0 AS a CROSS JOIN t1 AS b )`) did not parse.
+    - `CASE` and `IN (list)` over aggregates were refused, and a query whose only aggregates sat
+      inside a `CASE` was not seen as an aggregate query.
+    - `IN (subquery)` below WHERE's top-level AND (under `OR` / `NOT`) was refused; it is lifted
+      to a per-row three-valued boolean as in SELECT. This was most of `index/in`, `index/between`
+      and `index/view`.
+  - *Open questions not touched.* The corpus has no `SIGN` (#24) and no `REGEXP_REPLACE`, and
+    the harness never makes a row's net weight negative (#25). #23 (DOUBLE division by ±0) is
+    reachable in principle (`index/*` divides by FLOAT columns) but no record hit it.
+  - *Not covered.* Only queries are compared: a statement's own result is not checked
+    (`statement error` records are run, and must fail). Queries run single-worker, in the serial
+    program.
 - **Scheduled mutation testing.** We already do this by hand. Run it on the core operators
   weekly, and treat surviving mutants as missing tests. Mind the landmine: clean-rebuild
   `DbspNet.Sql` before scoring.

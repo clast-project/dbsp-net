@@ -22,6 +22,7 @@ on:
       - src/DbspNet.Benchmarks/DbspNet.Benchmarks.csproj
       - src/DbspNet.Benchmarks/Baselines/tpcdi-*.json
       - scripts/tpcdi-gold/**
+      - scripts/sqllogictest/**
 
 permissions:
   contents: read
@@ -270,6 +271,80 @@ jobs:
           path: TestResults
           if-no-files-found: warn
 
+  # The sqllogictest gate (docs/design-robustness.md, Phase 1 item 3; tests/DbspNet.Tests/EndToEnd/
+  # SqlLogicTest): SQLite's sqllogictest corpus, as Feldera runs it (hydromatic's sql-logic-test jar,
+  # pinned by version and SHA-1, cached). PR CI runs the vendored slice against its baseline; this
+  # runs select4 and select5 whole and the day's rotation of the rest (SltGateTests.FilesPerNight
+  # files by UTC day), on both architectures. It fails on any failure no skip class explains; each
+  # prints its file:line, its SQL, and the DBSPNET_SLT_FILES setting that replays it.
+  sqllogictest:
+    name: sqllogictest (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-${{ matrix.arch }}-
+
+      # The jar is architecture-independent; the key is the fetch script, which pins version and SHA-1.
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/slt
+          key: sqllogictest-${{ hashFiles('scripts/sqllogictest/fetch.sh') }}
+
+      - name: Fetch the corpus
+        run: echo "DBSPNET_SLT_CORPUS=$(scripts/sqllogictest/fetch.sh "$RUNNER_TEMP/slt")" >> "$GITHUB_ENV"
+
+      - name: Build (Release)
+        run: dotnet build tests/DbspNet.Tests -c Release
+
+      # Its own limit (55 min) sits inside the job's 75. The gate stops starting files after 20 min,
+      # and the corpus's largest files (index/in/1000) take ~5 min each on the M4 under load.
+      - name: Test (sqllogictest)
+        run: |
+          mkdir -p TestResults
+          set +e
+          timeout --kill-after=1m 55m \
+            dotnet test tests/DbspNet.Tests -c Release --no-build \
+            --filter "FullyQualifiedName~SltGateTests.Nightly&Flaky!~#" \
+            --logger "trx;LogFileName=results.trx" --logger "console;verbosity=detailed" \
+            --results-directory TestResults | tee TestResults/console.txt
+          status=${PIPESTATUS[0]}
+          set -e
+          echo "$status" > TestResults/test-exit-code.txt
+          {
+            echo "### sqllogictest (${{ matrix.arch }})"
+            sed -n 's/^.*\(| .*|\)$/\1/p' TestResults/console.txt | sed 's/^ *//' | awk '!seen[$0]++'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+            echo "::error::The test run hit its 55-minute limit (exit $status)."
+          fi
+          exit $status
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-sqllogictest-${{ matrix.arch }}
+          path: TestResults
+          if-no-files-found: warn
+
   # The Nexmark B/ev gate (docs/benchmarks-bev-gate.md): each w1profile query's managed
   # allocation per event at W=1, against the pinned baseline. B/ev is deterministic and
   # host-independent, so one baseline (written on any machine) gates both architectures, and
@@ -404,7 +479,7 @@ jobs:
   # never write issues. It only reports: the failed jobs stay red, so the run stays red. The B/ev
   # and TPC-DI gates are deterministic checks, not tests: their failures show as red jobs.
   record-flakes:
-    needs: [bounded-memory, quarantined, random-programs]
+    needs: [bounded-memory, quarantined, random-programs, sqllogictest]
     if: ${{ failure() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -429,6 +504,6 @@ jobs:
             [ -d "$d" ] || continue
             d=${d%/}
             label=${d#results/}
-            dirs+=("${label#nightly-}=$d")  # forced, forced-critical, random-programs-<arch>, quarantined-<arch>
+            dirs+=("${label#nightly-}=$d")  # forced, forced-critical, random-programs-<arch>, sqllogictest-<arch>, quarantined-<arch>
           done
           python3 scripts/ci/report_test_failures.py --file-issues "${dirs[@]}"
