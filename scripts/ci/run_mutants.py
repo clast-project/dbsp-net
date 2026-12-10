@@ -52,6 +52,7 @@ summary to $GITHUB_STEP_SUMMARY too. --file-issues opens or comments on one issu
 --file-issues-from does the same from an earlier run's results.json (the workflow files issues in a
 separate job, the only one with issues: write). An invalid run files nothing: it has no findings.
 """
+import contextlib
 import glob
 import hashlib
 import json
@@ -401,8 +402,17 @@ class Runner:
         self.log(f"pristine: {len(self.pristine)} assemblies hashed, {ran} tests pass under the {len(filters)} filters")
 
     def restore(self, path, text):
-        write_text(path, text)
-        os.utime(path, None)  # a restored file must look newer than the mutant's binary
+        """Put the pristine text back, uninterruptibly: SIGINT/SIGTERM are held until it is done (then
+        delivered), and the text goes to a temporary file that replaces the source in one rename, so
+        the file is never half-written. Read back before returning."""
+        with signals_deferred():
+            temp = path + ".mutant-restore"
+            write_text(temp, text)
+            shutil.copymode(path, temp)
+            os.replace(temp, path)
+            os.utime(path, None)  # a restored file must look newer than the mutant's binary
+            if read_text(path) != text:
+                raise InvalidRun(f"restoring {path} did not restore it; check `git status`")
 
     def verify_pristine(self, label):
         code, out = self.tool.build()
@@ -738,6 +748,19 @@ def select(mutants, only, shard):
         i, n = shard
         rest = [m for k, m in enumerate(rest) if k % n == i]
     return canaries, rest
+
+
+@contextlib.contextmanager
+def signals_deferred():
+    """Hold SIGINT and SIGTERM for the duration (POSIX); one that arrives is delivered on exit."""
+    if not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 def restore_on_sigterm():

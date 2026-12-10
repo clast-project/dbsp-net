@@ -452,6 +452,31 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("interrupted (signal 15)", self.invalid)
         self.assert_pristine_source()
 
+    @unittest.skipUnless(hasattr(signal, "pthread_sigmask"), "POSIX signal masks")
+    def test_a_sigterm_during_the_restore_waits_for_it_to_finish(self):
+        real, sent = rm.write_text, []
+
+        def signalled(path, text):
+            if text == SOURCE and not sent:  # the first restore: SIGTERM arrives mid-write
+                sent.append(path)
+                real(path, text[:len(text) // 2])
+                os.kill(os.getpid(), signal.SIGTERM)
+            real(path, text)
+        previous = signal.getsignal(signal.SIGTERM)
+        rm.restore_on_sigterm()
+        rm.write_text = signalled
+        try:
+            code = self.run_list(toml_entry(id="weight-negated", file="src/DbspNet.Core/Join.cs", find="=> w;",
+                                            replace="=> -w;", tests="WeightTests", expect="killed"))
+        finally:
+            rm.write_text = real
+            signal.signal(signal.SIGTERM, previous)
+        self.assertTrue(sent)
+        self.assertEqual(code, 3)
+        self.assertIn("interrupted (signal 15)", self.invalid)
+        self.assert_pristine_source()
+        self.assertEqual(os.listdir(os.path.join(self.root, "src/DbspNet.Core")), ["Join.cs"])
+
     def test_a_pristine_recheck_that_crashes_invalidates_the_run_rather_than_reporting_a_survivor(self):
         # The mutant fails only BrokenTests (outside the filter); rerunning that on pristine crashes,
         # which says nothing about the mutant, so it must not be filed as a survivor.

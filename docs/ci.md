@@ -151,7 +151,8 @@ an old mtime and the incremental build keeps the mutant binary):
    code = a no-op, a list error. Run its filter (a failure with no test summary, such as a crashed
    test host, counts as a kill only if the same filter passes on the pristine build; if it fails
    there too, the run is invalid). Restore and touch the file (an interrupt at any point after the
-   write, even mid-write, restores it), rebuild, and require every hash to be pristine again, or the
+   write, even mid-write, restores it; the restore itself holds SIGINT/SIGTERM until done and swaps
+   the file in with one rename, so it is never half-written), rebuild, and require every hash to be pristine again, or the
    run aborts.
 4. A mutant expected killed that survives its filter reruns the whole suite (`Flaky!~#`). The tests
    that fail there run again on the pristine build: one that fails there too (broken, flaky) didn't
