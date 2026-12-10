@@ -649,9 +649,8 @@ internal static class BuiltinScalarFunctions
 
         // Typed by the argument, as Calcite (ReturnTypes.ARG0) and Feldera: -1 / 0 / 1 in
         // INTEGER, BIGINT, REAL, DOUBLE or the argument's DECIMAL(p, s); NaN gives NaN.
-        // An untyped NULL takes DOUBLE.
-        var arg = args[0].Type is SqlNullType ? MaybeCast(args[0], new SqlDoubleType(true)) : args[0];
-        return new ResolvedFunctionCall("sign", new[] { arg }, arg.Type);
+        // An untyped NULL is refused above, as ABS / LN / EXP refuse it.
+        return new ResolvedFunctionCall("sign", args, args[0].Type);
     }
 
     internal static ResolvedFunctionCall ResolveUnaryDouble(string name, IReadOnlyList<ResolvedExpression> args)
