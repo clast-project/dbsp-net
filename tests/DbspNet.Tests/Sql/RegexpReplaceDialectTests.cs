@@ -180,6 +180,52 @@ public sealed class RegexpReplaceDialectTests
             "(n1, s'bQnana')x1", "(n2, s'Qa')x1");
     }
 
+    /// <summary>The stamp survives filter pushdown: to a join's right input, which shifts the call's
+    /// column indices, and past a projection, which substitutes the projected call for its alias.</summary>
+    [Theory]
+    [InlineData(SqlDialect.Feldera, "(n1, s'banana')x1")]
+    [InlineData(SqlDialect.Default)]
+    public void SurvivesFilterPushdown_ToAJoinInput(SqlDialect dialect, params string[] expected)
+    {
+        string[] ddl = ["CREATE TABLE a (k INT, pad1 INT, pad2 INT)", "CREATE TABLE b (pad INT, k INT, s VARCHAR)"];
+        (object?[] Row, long Weight)[] aRows = [([1, 7, 8], 1), ([2, 7, 8], 1)];
+        (object?[] Row, long Weight)[] bRows = [([0, 1, Utf8String.Of("banana")], 1), ([0, 2, Utf8String.Of("aa")], 1)];
+        AllEqual(RunAll(ddl, "SELECT a.k, b.s FROM a JOIN b ON a.k = b.k WHERE REGEXP_REPLACE(b.s, 'a', 'Q') = 'bQnQnQ'",
+            [("a", aRows), ("b", bRows)], dialect), expected);
+    }
+
+    [Theory]
+    [InlineData(SqlDialect.Feldera, "(n2)x1")]
+    [InlineData(SqlDialect.Default)]
+    public void SurvivesFilterPushdown_PastAProjection(SqlDialect dialect, params string[] expected)
+    {
+        // The call sits in the predicate, over a projected column, so substitution rebuilds it.
+        AllEqual(RunOne("SELECT k2 FROM (SELECT k + 1 AS k2, s || '' AS e FROM t) AS x WHERE REGEXP_REPLACE(e, 'a', 'Q') = 'bQnQnQ'", dialect),
+            expected);
+    }
+
+    // ---------- The Default (PostgreSQL) runtime and surrogate pairs ----------
+
+    /// <summary>.NET searches UTF-16 code units, so an empty match can fall between the halves of a
+    /// surrogate pair; PostgreSQL matches characters and never does. Such a match is skipped, and does
+    /// not use up the first-match replacement.</summary>
+    [Theory]
+    [InlineData("a😀b", @"\B", null, "a😀b")]
+    [InlineData("a😀b", @"\B", "g", "a😀b")]
+    [InlineData("a😀b", "", null, "-a😀b")]
+    [InlineData("a😀b", "", "g", "-a-😀-b-")]
+    [InlineData("a😀b", @"\B|b", null, "a😀-")]
+    [InlineData("a😀b", "x*", "g", "-a-😀-b-")]
+    [InlineData("😀😀", "x*", "g", "-😀-😀-")]
+    public void Default_Runtime_NoEmptyMatchInsideASurrogatePair(string value, string pattern, string? flags, string expected)
+    {
+        var got = flags is null
+            ? SqlBuiltinRuntime.RegexpReplace(Utf8String.Of(value), Utf8String.Of(pattern), Utf8String.Of("-"))
+            : SqlBuiltinRuntime.RegexpReplaceFlags(
+                Utf8String.Of(value), Utf8String.Of(pattern), Utf8String.Of("-"), Utf8String.Of(flags));
+        Assert.Equal(expected, ((Utf8String)got!).ToStringDecoded());
+    }
+
     // ---------- Feldera's runtime, against Rust's regex 1.12.3 ----------
 
     [Theory]

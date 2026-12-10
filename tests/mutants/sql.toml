@@ -572,8 +572,16 @@ expect  = "killed"
 [[mutant]]
 id      = "regexp-replace-default-replaces-all"
 file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
-find    = "var result = global ? re.Replace(input, net) : re.Replace(input, net, 1);"
-replace = "var result = re.Replace(input, net);"
+find    = '''
+            if (!global)
+            {
+                break;
+            }'''
+replace = '''
+            if (Environment.ProcessorCount < 0)
+            {
+                break;
+            }'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQualifiedName~DbspNet.Tests.Sql.RegexpTests"
 expect  = "killed"
 
@@ -616,8 +624,47 @@ expect  = "killed"
 [[mutant]]
 id      = "regexp-replace-feldera-empty-match-in-surrogate-pair"
 file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
-find    = "&& char.IsHighSurrogate(input[m.Index - 1]) && char.IsLowSurrogate(input[m.Index]))"
-replace = "&& char.IsHighSurrogate(input[m.Index - 1]) && char.IsLowSurrogate(input[m.Index]) && Environment.ProcessorCount < 0)"
+find    = '''
+                && SqlPatternMatch.IsInsideSurrogatePair(input, m.Index))
+            {
+                // .NET searches'''
+replace = '''
+                && SqlPatternMatch.IsInsideSurrogatePair(input, m.Index) && Environment.ProcessorCount < 0)
+            {
+                // .NET searches'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQualifiedName~DbspNet.Tests.Sql.RegexpTests"
+expect  = "killed"
+
+# The Default (and four-argument) form split a surrogate pair with an empty match inside it.
+[[mutant]]
+id      = "regexp-replace-default-empty-match-in-surrogate-pair"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = '''
+                && SqlPatternMatch.IsInsideSurrogatePair(input, m.Index))
+            {
+                continue;'''
+replace = '''
+                && SqlPatternMatch.IsInsideSurrogatePair(input, m.Index) && Environment.ProcessorCount < 0)
+            {
+                continue;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQualifiedName~DbspNet.Tests.Sql.RegexpTests"
+expect  = "killed"
+
+# The filter-pushdown rewriters rebuilt a call with `new`, dropping its Dialect: Shift (a filter
+# pushed to a join's right input), Substitute (a filter pushed past a projection).
+[[mutant]]
+id      = "rewriter-shift-drops-function-dialect"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "ResolvedFunctionCall fn => fn with { Arguments = ShiftArgs(fn.Arguments, delta) },"
+replace = "ResolvedFunctionCall fn => new ResolvedFunctionCall(fn.FunctionName, ShiftArgs(fn.Arguments, delta), fn.Type),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQualifiedName~DbspNet.Tests.Sql.RegexpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rewriter-substitute-drops-function-dialect"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "ResolvedFunctionCall fn => fn with { Arguments = SubstituteArgs(fn.Arguments, projection) },"
+replace = "ResolvedFunctionCall fn => new ResolvedFunctionCall(fn.FunctionName, SubstituteArgs(fn.Arguments, projection), fn.Type),"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQualifiedName~DbspNet.Tests.Sql.RegexpTests"
 expect  = "killed"
 

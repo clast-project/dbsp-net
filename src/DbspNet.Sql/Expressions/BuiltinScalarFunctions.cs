@@ -1568,9 +1568,37 @@ internal static class SqlBuiltinRuntime
         var input = ((Utf8String)value).ToStringDecoded();
         var net = SqlPatternMatch.TranslateReplacement(((Utf8String)replacement).ToStringDecoded());
 
-        // PostgreSQL: without the `g` flag, only the first match is replaced.
-        var result = global ? re.Replace(input, net) : re.Replace(input, net, 1);
-        return Utf8String.Of(result);
+        // Regex.Replace's own iteration, less any empty match inside a surrogate pair: .NET searches
+        // UTF-16 code units, so `\B` in 'a😀b' matches between the halves, and replacing there would
+        // split the character. PostgreSQL matches characters and never reports one there.
+        StringBuilder? sb = null;
+        var copied = 0;
+        for (var m = re.Match(input); m.Success; m = m.NextMatch())
+        {
+            if (m.Length == 0
+                && SqlPatternMatch.IsInsideSurrogatePair(input, m.Index))
+            {
+                continue;
+            }
+
+            sb ??= new StringBuilder(input.Length + net.Length);
+            sb.Append(input, copied, m.Index - copied).Append(m.Result(net));
+            copied = m.Index + m.Length;
+
+            // PostgreSQL: without the `g` flag, only the first match is replaced.
+            if (!global)
+            {
+                break;
+            }
+        }
+
+        if (sb is null)
+        {
+            return Utf8String.Of(input);
+        }
+
+        sb.Append(input, copied, input.Length - copied);
+        return Utf8String.Of(sb.ToString());
     }
 
     /// <summary>
@@ -1609,8 +1637,8 @@ internal static class SqlBuiltinRuntime
             }
 
             var end = m.Index + m.Length;
-            if (m.Length == 0 && m.Index > 0 && m.Index < input.Length
-                && char.IsHighSurrogate(input[m.Index - 1]) && char.IsLowSurrogate(input[m.Index]))
+            if (m.Length == 0
+                && SqlPatternMatch.IsInsideSurrogatePair(input, m.Index))
             {
                 // .NET searches UTF-16 code units, so an empty match can fall between the halves of
                 // a surrogate pair (`\B` in 'a😀b'). Rust searches code points and never reports a
@@ -2145,6 +2173,11 @@ internal static class SqlPatternMatch
     /// pattern is <b>not</b> anchored; it is handed to .NET's engine directly
     /// (POSIX ERE is, for the common constructs, a subset of .NET's syntax).
     /// </summary>
+    /// <summary>Whether UTF-16 index <paramref name="i"/> falls between the halves of a surrogate
+    /// pair: a position no code-point regex engine (PostgreSQL, Rust) can match at.</summary>
+    public static bool IsInsideSurrogatePair(string s, int i) =>
+        i > 0 && i < s.Length && char.IsHighSurrogate(s[i - 1]) && char.IsLowSurrogate(s[i]);
+
     public static Regex CompileRegex(string pattern, RegexOptions options) =>
         PosixCache.GetOrAdd((pattern, options), static k => new Regex(k.Pattern, k.Options));
 

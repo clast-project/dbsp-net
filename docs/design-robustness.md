@@ -671,10 +671,11 @@ about finding those failures before users do.
     per-value presence); it is `expect = "open"`. Division by ±0 (#23) and SIGN (#24), decided
     2026-12-10, have must-kill mutants (`expr-divide-by-negative-zero`,
     `typed-expr-divide-by-negative-zero`, `expr-sign-nan-is-zero`, `fn-sign-decimal-unscaled`).
-    So does the three-argument REGEXP_REPLACE, decided the same day: nine `regexp-replace-*`
-    mutants and `rewriter-remap-drops-function-dialect` in `sql.toml` (each dialect's match rule, the
-    resolver's stamp, the build's dispatch, Rust's replacement and empty-match rules (surrogate pairs included), and the
-    optimizer keeping the stamp through column remapping).
+    So does the three-argument REGEXP_REPLACE, decided the same day: ten `regexp-replace-*`
+    mutants and three `rewriter-*-drops-function-dialect` in `sql.toml` (each dialect's match rule,
+    the resolver's stamp, the build's dispatch, Rust's replacement and empty-match rules, no empty
+    match inside a surrogate pair in either dialect, and the optimizer keeping the stamp through
+    column remapping and both filter pushdowns).
   - *Cost.* About 16 minutes locally for the whole list (M4); CI budget 130 minutes.
 - **Done when:** the nightly runs complete thousands of random programs per type family,
   across all three oracles, with zero unexplained differences.
