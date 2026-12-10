@@ -534,14 +534,19 @@ class Runner:
         if code == 0:
             res["detail"] = "killed by: " + (", ".join(killers[:5]) or "the whole suite (a crash)")
             return
+        if not killers:
+            # The mutant's run crashed naming no test, and pristine fails too: nothing to compare.
+            raise InvalidRun(f"{res['id']}: the whole suite crashed with the mutant applied and fails on the "
+                             f"pristine build as well ({', '.join(failed_tests(out)[:5])}), so the crash can't "
+                             f"be scored (logs/{res['id']}.pristine-recheck.log)")
         also = set(failed_tests(out))
-        genuine = [k for k in killers if k not in also] if killers and also else []
+        genuine = [k for k in killers if k not in also]
         if genuine:
             res["detail"] = "killed by: " + ", ".join(genuine[:5])
         else:
             res.update(outcome=SURVIVED,
                        detail="the whole suite's failures also fail on pristine, so they don't count: "
-                              + (", ".join(sorted(also)[:5]) or "the suite fails on pristine"))
+                              + ", ".join(sorted(also)[:5]))
 
     def reach(self, m, lines):
         """Whether any test of the whole suite runs the mutated lines (a coverage run, pristine code)."""

@@ -47,6 +47,7 @@ class FakeToolchain:
         self.interrupt_on = None         # a test filter mentioning this raises KeyboardInterrupt
         self.crash = None                # predicate over the built source: the test host crashes
         self.crash_filter = None         # a test filter containing this crashes the test host
+        self.crash_whole = None          # predicate over the built source: the whole-suite run crashes
 
     def source(self):
         with open(os.path.join(self.root, "src/DbspNet.Core/Join.cs")) as f:
@@ -78,6 +79,8 @@ class FakeToolchain:
                 f.write(f'<coverage><sources><source>{self.root}</source></sources><packages><package><classes>'
                         f'<class filename="src/DbspNet.Core/Join.cs"><lines>{lines}</lines></class>'
                         f'</classes></package></packages></coverage>')
+        if whole and self.crash_whole and self.crash_whole(src):
+            return 134, "The active test run was aborted. Reason: Test host process crashed", None
         if self.crash_filter and self.crash_filter in test_filter:
             return 134, "The active test run was aborted. Reason: Test host process crashed", None
         if self.crash and self.crash(src) and not whole:
@@ -361,6 +364,26 @@ class RunnerTests(unittest.TestCase):
         r = self.by_id["weight-negated"]
         self.assertEqual(r["outcome"], rm.KILLED_OUTSIDE)
         self.assertEqual(r["detail"], "killed by: N.WeightTests")
+
+    def test_a_whole_suite_crash_with_pristine_failing_too_invalidates_the_run(self):
+        # The mutant's whole-suite run crashes (no failed test named); pristine fails BrokenTests.
+        # The crash can't be compared with that, so it is neither a kill nor a survivor.
+        self.tool.tests["BrokenTests"] = lambda src: False
+        self.tool.crash_whole = lambda src: "=> 2;" in src
+        code = self.run_list(toml_entry(id="unused-changed", file="src/DbspNet.Core/Join.cs",
+                                        find="=> 1;", replace="=> 2;", tests="KeepTests", expect="killed"))
+        self.assertEqual(code, 3)
+        self.assertIn("crashed with the mutant applied", self.invalid)
+        self.assertNotIn("unused-changed", self.by_id)
+        self.assert_pristine_source()
+
+    def test_a_whole_suite_crash_that_pristine_passes_is_a_kill(self):
+        self.tool.crash_whole = lambda src: "=> 2;" in src
+        code = self.run_list(toml_entry(id="unused-changed", file="src/DbspNet.Core/Join.cs",
+                                        find="=> 1;", replace="=> 2;", tests="KeepTests", expect="killed"))
+        self.assertEqual(code, 0)
+        r = self.by_id["unused-changed"]
+        self.assertEqual((r["outcome"], r["detail"]), (rm.KILLED_OUTSIDE, "killed by: the whole suite (a crash)"))
 
     def test_a_kill_by_one_theory_case_counts_when_another_case_is_broken(self):
         # Case 1 fails only with the mutant; case 2 fails regardless. Same method, different cases:

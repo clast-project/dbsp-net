@@ -157,7 +157,8 @@ an old mtime and the incremental build keeps the mutant binary):
 4. A mutant expected killed that survives its filter reruns the whole suite (`Flaky!~#`). The tests
    that fail there run again on the pristine build: one that fails there too (broken, flaky) didn't
    kill the mutant (compared case by case: another case of the same theory failing doesn't count); a rerun that times out or fails without naming a test makes the run invalid
-   rather than calling the mutant a survivor. Killed by the rest is a warning (its filter is too narrow). Survived is a
+   rather than calling the mutant a survivor, as does a mutant run that crashed (naming no test)
+   against a pristine run with failures of its own. Killed by the rest is a warning (its filter is too narrow). Survived is a
    finding; a coverage run of the whole suite on the pristine build then says whether any test runs
    the mutated lines, which separates "add an assertion" from "no test gets there yet".
 
