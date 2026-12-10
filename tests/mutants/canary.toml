@@ -1,0 +1,26 @@
+# The runner's own check (scripts/ci/run_mutants.py; docs/ci.md, "Mutation testing"). Every run
+# scores these first, and stops as invalid unless each comes out as it expects: one mutant that its
+# tests kill, and the same mutant under a filter that cannot reach it, which must survive. A runner
+# that reported every mutant killed (a stale binary, a filter that fails for another reason) or
+# none (tests that never see the mutant) fails here before it scores the list.
+
+[[mutant]]
+id      = "canary-killed"
+canary  = true
+expect  = "killed"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalJoinCore.cs"
+find    = "return residual(row);"
+replace = "return !residual(row);"
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinResidualPushdownTests"
+
+[[mutant]]
+id      = "canary-survives"
+canary  = true
+expect  = "survives"
+file    = "src/DbspNet.Core/Operators/Stateful/IncrementalJoinCore.cs"
+find    = "return residual(row);"
+replace = "return !residual(row);"
+count   = 2
+# Ring laws over plain values: no join, so no residual, runs here.
+tests   = "FullyQualifiedName~DbspNet.Tests.Algebra.RingLawTests"

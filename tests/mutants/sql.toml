@@ -1,0 +1,717 @@
+# Mutants over DbspNet.Sql: the aggregators, both expression compilers, a slice of the scalar
+# functions, join and aggregate emission, and the optimizer's narrowing gates (docs/ci.md,
+# "Mutation testing"; docs/design-robustness.md, Phase 1 item 4). Each is a semantic rule
+# undone; several are past fixes reverted. Format: scripts/ci/run_mutants.py.
+#
+# Left out on purpose: SqlAvgAggregator's integer form (NumericDialect.Feldera), BatchPlanEvaluator
+# (the oracle), and Feldera's three-argument REGEXP_REPLACE (open: all matches or the first).
+
+# ---------------------------------------------------------------------------------------------
+# Structural aggregators (Compiler/SqlAggregators.cs)
+
+[[mutant]]
+id      = "sql-count-counts-null-compute"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = '''
+            if (_argExtract(row) is null)
+            {
+                continue;
+            }
+
+            total += w.Value;'''
+replace = '''
+            total += w.Value;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomQueryPbtTests|FullyQualifiedName~DbspNet.Tests.Sql.WindowAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-count-counts-null-update"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = '''
+            if (_argExtract(row) is null)
+            {
+                continue;
+            }
+
+            s.Count += w.Value;'''
+replace = '''
+            s.Count += w.Value;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-count-counts-null-partial"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "if (_argExtract(row) is not null)"
+replace = "if (_argExtract(row) is not null || Environment.ProcessorCount > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WindowFrameAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-countstar-ignores-retraction"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = '''
+        var s = state as CountState ?? new CountState();
+        foreach (var (_, w) in delta)
+        {
+            s.Count += w.Value;'''
+replace = '''
+        var s = state as CountState ?? new CountState();
+        foreach (var (_, w) in delta)
+        {
+            s.Count += Math.Abs(w.Value);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-countstar-empty-value-null"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = '''
+internal sealed class SqlCountStarAggregator : SqlAggregator
+{
+    public override object? EmptyValue => 0L;'''
+replace = '''
+internal sealed class SqlCountStarAggregator : SqlAggregator
+{
+    public override object? EmptyValue => null;'''
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.EmptyGlobalAggregate"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-sum-all-null-is-zero-compute"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "return any ? sum : null;"
+replace = "return any || sum == 0 ? sum : null;"
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomQueryPbtTests|FullyQualifiedName~DbspNet.Tests.Sql.WindowAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-sum-all-null-is-zero-update"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "return s.DistinctNonNullRows > 0 ? (object)s.Sum : null;"
+replace = "return (object)s.Sum;"
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-sum-bigint-unchecked"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "s.Sum = checked(s.Sum + (Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value));"
+replace = "s.Sum = unchecked(s.Sum + (Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SumOverflowTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-minmax-keeps-retracted-value"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = '''
+                    s.Counts.Remove(v);
+                    s.Active.Remove(v);'''
+replace = '''
+                    s.Counts.Remove(v);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-minmax-partial-ignores-weight"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "if (weight > 0 && _argExtract(row) is { } v)"
+replace = "if (_argExtract(row) is { } v)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WindowFrameAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-avg-double-all-null-compute"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "return count == 0 ? null : sum / count;"
+replace = "return sum / count;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WindowFrameAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-avg-double-update-ignores-retraction"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = '''
+                s.Sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
+                s.NonNullCount += w.Value;'''
+replace = '''
+                s.Sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
+                s.NonNullCount += 1;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-stddev-sample-is-population"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "var denom = _sample ? n - 1 : n;"
+replace = "var denom = n;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CompilerTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-countdistinct-keeps-retracted-value"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = '''
+                if (c == 0)
+                {
+                    s.Counts.Remove(v);
+                }'''
+replace = '''
+                if (c < 0)
+                {
+                    s.Counts.Remove(v);
+                }'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-composite-gate-off-compute"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "if (Z64.IsZero(multiset.SumWeights()))"
+replace = "if (Z64.IsZero(multiset.SumWeights()) && Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WindowFrameAggregateTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-composite-gate-off-update"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "if (Z64.IsZero(afterMultiset.SumWeights()))"
+replace = "if (Z64.IsZero(afterMultiset.SumWeights()) && Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-composite-gate-off-partial"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "if (p.Total == 0)"
+replace = "if (p.Total == 0 && Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WindowFrameAggregateTests"
+expect  = "killed"
+
+# Fix 3 of the random-program oracles, undone: a window frame of zero weight gave NULL counts.
+[[mutant]]
+id      = "sql-window-empty-frame-null-count"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "results[i] = _aggs[i].EmptyValue;"
+replace = "results[i] = null;"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.WindowCount_OverAFrameOfZeroWeight"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Typed aggregators (Compiler/TypedSqlAggregators.cs: the trace-backed ones)
+
+[[mutant]]
+id      = "typed-sum-long-unchecked"
+file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
+find    = "s.Sum = checked(s.Sum + v.GetValueOrDefault() * w.Value);"
+replace = "s.Sum = unchecked(s.Sum + v.GetValueOrDefault() * w.Value);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SumOverflowTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "typed-count-nullable-counts-null"
+file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
+find    = "if (_hasValue(row)) s += w.Value;"
+replace = "s += w.Value;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "typed-sum-nullable-all-null-is-zero-update"
+file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
+find    = "return s.DistinctNonNullRows > 0 ? (object)s.Sum : null;"
+replace = "return (object)s.Sum;"
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "typed-minmax-keeps-retracted-value"
+file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
+find    = '''
+                    s.Counts.Remove(raw);
+                    s.Active.Remove(raw);'''
+replace = '''
+                    s.Counts.Remove(raw);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "typed-avg-double-nullable-all-null-update"
+file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
+find    = "return s.NonNullCount == 0 ? null : (object)(s.Sum / s.NonNullCount);"
+replace = "return s.NonNullCount < 0 ? null : (object)(s.Sum / s.NonNullCount);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "typed-countdistinct-keeps-retracted-value"
+file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
+find    = "if (c == 0) s.Counts.Remove(v);"
+replace = "if (c < 0) s.Counts.Remove(v);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "typed-composite-gate-off-update"
+file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
+find    = "if (Z64.IsZero(afterMultiset.SumWeights()))"
+replace = "if (Z64.IsZero(afterMultiset.SumWeights()) && Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Typed linear aggregators (Compiler/TypedLinearAggregators.cs: the trace-free default)
+
+[[mutant]]
+id      = "linear-count-counts-null"
+file    = "src/DbspNet.Sql/Compiler/TypedLinearAggregators.cs"
+find    = "if (_hasValue is null || _hasValue(row)) s.N += w.Value;"
+replace = "s.N += w.Value;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "linear-sum-long-unchecked"
+file    = "src/DbspNet.Sql/Compiler/TypedLinearAggregators.cs"
+find    = "s.Sum = checked(s.Sum + v.GetValueOrDefault() * w.Value);"
+replace = "s.Sum = unchecked(s.Sum + v.GetValueOrDefault() * w.Value);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SumOverflowTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "linear-sum-long-all-null-is-zero"
+file    = "src/DbspNet.Sql/Compiler/TypedLinearAggregators.cs"
+find    = "results[slots[0]] = s.N != 0 ? s.Sum : null;"
+replace = "results[slots[0]] = s.Sum;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "linear-double-all-null"
+file    = "src/DbspNet.Sql/Compiler/TypedLinearAggregators.cs"
+find    = "results[slots[0]] = s.N == 0 ? null : _avg ? s.Sum / s.N : s.Sum;"
+replace = "results[slots[0]] = s.N < 0 ? null : _avg ? s.Sum / s.N : s.Sum;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "linear-countdistinct-ignores-retraction"
+file    = "src/DbspNet.Sql/Compiler/TypedLinearAggregators.cs"
+find    = "Distinct[j] += after > 0 ? 1 : -1;"
+replace = "Distinct[j] += 1;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Three-valued logic (TypeSystem/ThreeValuedLogic.cs, called by both expression compilers)
+
+[[mutant]]
+id      = "3vl-and-false-does-not-dominate-null"
+file    = "src/DbspNet.Sql/TypeSystem/ThreeValuedLogic.cs"
+find    = "if (a == false || b == false)"
+replace = "if (a == false && b == false)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "3vl-or-true-does-not-dominate-null"
+file    = "src/DbspNet.Sql/TypeSystem/ThreeValuedLogic.cs"
+find    = "if (a == true || b == true)"
+replace = "if (a == true && b == true)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "3vl-not-null-is-true"
+file    = "src/DbspNet.Sql/TypeSystem/ThreeValuedLogic.cs"
+find    = "public static bool? Not(bool? a) => a is null ? null : !a.Value;"
+replace = "public static bool? Not(bool? a) => a is null ? true : !a.Value;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Structural expression compiler (Expressions/ExpressionCompiler.cs)
+
+[[mutant]]
+id      = "expr-where-null-passes"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "return row => f(row) is bool b && b;"
+replace = "return row => f(row) is not false;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "expr-is-not-null-ignored"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = '''
+        Expression test = Expression.Equal(inner, NullObject);
+        if (isn.Negated)'''
+replace = '''
+        Expression test = Expression.Equal(inner, NullObject);
+        if (isn.Negated && Environment.ProcessorCount < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ExpressionCompilerTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "expr-negate-unchecked"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = ": Expression.NegateChecked(unboxed);"
+replace = ": Expression.Negate(unboxed);"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.IntegerOverflow_Fails"
+expect  = "killed"
+
+[[mutant]]
+id      = "expr-add-unchecked"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "BinOp.Add => Expression.AddChecked(lv, rv),"
+replace = "BinOp.Add => Expression.Add(lv, rv),"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.IntegerOverflow_Fails"
+expect  = "killed"
+
+[[mutant]]
+id      = "expr-arith-null-needs-both"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = '''
+        var isNull = Expression.OrElse(
+            Expression.Equal(l, NullObject),
+            Expression.Equal(r, NullObject));
+
+        Expression compute;
+        if (resultType is SqlDecimalType decResult)'''
+replace = '''
+        var isNull = Expression.AndAlso(
+            Expression.Equal(l, NullObject),
+            Expression.Equal(r, NullObject));
+
+        Expression compute;
+        if (resultType is SqlDecimalType decResult)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ExpressionCompilerTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "expr-case-null-condition-taken"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "public static bool ConditionIsTrue(object? condition) => condition is bool b && b;"
+replace = "public static bool ConditionIsTrue(object? condition) => condition is not false;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CaseWhenTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "expr-in-list-null-is-false"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "return hasNull ? null : (object?)isNegated;"
+replace = "return hasNull && probe is null ? null : (object?)isNegated;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.InListTests"
+expect  = "killed"
+
+# Fix 5 of the random-program oracles, undone: -0.0 rendered as "-0".
+[[mutant]]
+id      = "expr-canonical-zero-off"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "public static double CanonicalZero(double v) => v == 0.0 ? 0.0 : v;"
+replace = "public static double CanonicalZero(double v) => v;"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.NegativeZero"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Typed expression compiler (Expressions/TypedExpressionCompiler.cs)
+
+[[mutant]]
+id      = "typed-expr-null-propagates-only-when-both"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = '''
+            bothHaveValue = Expression.AndAlso(
+                Expression.Property(lLocal, nameof(Nullable<int>.HasValue)),'''
+replace = '''
+            bothHaveValue = Expression.OrElse(
+                Expression.Property(lLocal, nameof(Nullable<int>.HasValue)),'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TypedExpressionCompilerTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "typed-expr-is-not-null-ignored"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = "return isn.Negated ? (Expression)Expression.Not(isNullExpr) : isNullExpr;"
+replace = "return isNullExpr;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TypedExpressionCompilerTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "typed-expr-multiply-unchecked"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = "BinOp.Multiply => Expression.MultiplyChecked(lv, rv),"
+replace = "BinOp.Multiply => Expression.Multiply(lv, rv),"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.IntegerOverflow_Fails"
+expect  = "killed"
+
+[[mutant]]
+id      = "typed-expr-negate-unchecked"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = "=> PropagateUnary(operand, Expression.NegateChecked),"
+replace = "=> PropagateUnary(operand, Expression.Negate),"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.IntegerOverflow_Fails"
+expect  = "killed"
+
+[[mutant]]
+id      = "typed-expr-case-null-condition-taken"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = "? (Expression)Expression.Call(cond, getValueOrDefault)"
+replace = "? (Expression)Expression.Call(cond, typeof(bool?).GetMethod(nameof(Nullable<bool>.GetValueOrDefault), [typeof(bool)])!, Expression.Constant(true))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Scalar functions (Expressions/BuiltinScalarFunctions.cs)
+
+[[mutant]]
+id      = "fn-coalesce-takes-null"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "Expression.Condition(Expression.Equal(arg, NullObject), rest, arg));"
+replace = "Expression.Condition(Expression.Equal(arg, NullObject), arg, rest));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ExpressionCompilerTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "fn-nullif-null-second-argument"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "var yIsNullBranch = Expression.Condition(yIsNull, x, inner);"
+replace = "var yIsNullBranch = Expression.Condition(yIsNull, NullObject, inner);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFunctionTests|FullyQualifiedName~SltFindingsTests.NullIf"
+expect  = "killed"
+
+# SLT finding, undone: NULLIF returned its first argument in the common type, not as written.
+[[mutant]]
+id      = "fn-nullif-returns-common-type"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "var inner = Expression.Condition(equal, NullObject, x);"
+replace = "var inner = Expression.Condition(equal, NullObject, xCommon);"
+tests   = "FullyQualifiedName~SltFindingsTests.NullIf"
+expect  = "killed"
+
+[[mutant]]
+id      = "fn-round-double-bankers"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "public static double Round(double x, int digits) => Math.Round(x, digits, MidpointRounding.AwayFromZero);"
+replace = "public static double Round(double x, int digits) => Math.Round(x, digits);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundHalfAwayFromZeroTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "fn-round-null-digits"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = '''
+        var isNull = Expression.OrElse(
+            Expression.Equal(args[0], NullObject),
+            Expression.Equal(args[1], NullObject));
+        var unboxedX = Expression.Convert(args[0], clr);'''
+replace = '''
+        var isNull = Expression.Equal(args[0], NullObject);
+        var unboxedX = Expression.Convert(args[0], clr);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundHalfAwayFromZeroTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Join and aggregate emission (Compiler/PlanToCircuit.cs)
+
+# DuckDB fix 4, undone: the anti-join under NOT IN / NOT EXISTS dropped NULL-keyed outer rows.
+[[mutant]]
+id      = "emit-anti-join-drops-null-key"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "return builder.Difference(outer, matched);"
+replace = "return builder.Difference(outerNonNull, matched);"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.CorrelatedNotExists|FullyQualifiedName~RandomProgramFindingsTests.NullNotInAnEmptySubquery"
+expect  = "killed"
+
+[[mutant]]
+id      = "emit-left-join-drops-null-key-rows"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''
+        var result = nullKeyLeft is null
+            ? joined'''
+replace = '''
+        var result = nullKeyLeft is null || Environment.ProcessorCount > 0
+            ? joined'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+[[mutant]]
+id      = "emit-outer-residual-null-matches"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "residual: row => residualScalar(row) is true,"
+replace = "residual: row => residualScalar(row) is not false,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinResidualTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "emit-outer-residual-blocked-null-matches"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "residual: cells => residualScalar(cells) is true);"
+replace = "residual: cells => residualScalar(cells) is not false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.KeylessOuterJoinResidualTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "emit-outer-residual-no-unmatched-left"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''
+        if (plan.JoinType is DbspNet.Sql.Parser.Ast.JoinType.LeftOuter
+            or DbspNet.Sql.Parser.Ast.JoinType.FullOuter)
+        {
+            var unmatchedLeft'''
+replace = '''
+        if (plan.JoinType is DbspNet.Sql.Parser.Ast.JoinType.FullOuter)
+        {
+            var unmatchedLeft'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinResidualTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "emit-outer-residual-presence-positive-only"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "return builder.Union(positive, negative);"
+replace = "return positive;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.KeylessOuterJoinResidualTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "emit-empty-set-row-ignores-retraction"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "w -= kv.Value.Value;"
+replace = "w -= Math.Abs(kv.Value.Value);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CompilerTests|FullyQualifiedName~RandomProgramFindingsTests.EmptyGlobalAggregate"
+expect  = "killed"
+
+# DuckDB fix 6, undone: a NULL window order key sat at the low end whatever the sort.
+[[mutant]]
+id      = "emit-null-order-key-always-low"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "nullsFirst != descending ? long.MinValue : long.MaxValue;"
+replace = "long.MinValue;"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.RangeWindow"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Optimizer gates (Optimizer/PlanOptimizer.cs, Optimizer/PlanWeightPositivity.cs)
+
+# Random-program fix 9, undone: anything may be narrowed away under signed inputs.
+[[mutant]]
+id      = "opt-mayraise-never"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = '''
+        ResolvedCast { Safe: true } c => MayRaise(c.Operand),
+        _ => true,'''
+replace = '''
+        ResolvedCast { Safe: true } c => MayRaise(c.Operand),
+        _ => false,'''
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.SignedInputs_JoinPruning"
+expect  = "killed"
+
+[[mutant]]
+id      = "opt-mayraise-unsafe-cast"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "ResolvedCast { Safe: true } c => MayRaise(c.Operand),"
+replace = "ResolvedCast c => MayRaise(c.Operand),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SignedInputsNarrowingErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "opt-mayraise-arith-under-comparison"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "=> MayRaise(b.Left) || MayRaise(b.Right),"
+replace = "=> false,"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.SignedInputs_JoinPruning|FullyQualifiedName~DbspNet.Tests.Sql.InputContractTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "opt-signed-aggregate-narrowing-ignores-errors"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "if (SignedInputsMode.Enabled && !NonLinearNarrowingAllowed(agg.Input) && ParentMayRaise(agg))"
+replace = "if (SignedInputsMode.Enabled && !NonLinearNarrowingAllowed(agg.Input) && ParentMayRaise(agg) && Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SignedInputsNarrowingErrorTests"
+expect  = "killed"
+
+# Random-program fix 4, undone: a presence aggregate's join input pruned under signed inputs.
+[[mutant]]
+id      = "opt-signed-join-pruning-ignores-presence"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "&& HasPresenceAggregate(agg) && !NonLinearNarrowingAllowed(join))"
+replace = "&& HasPresenceAggregate(agg) && !NonLinearNarrowingAllowed(join) && Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.SignedInputs_AggregateOverAJoin"
+expect  = "killed"
+
+[[mutant]]
+id      = "opt-signed-nullable-sum-not-presence"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "if (call.Kind == AggregateKind.Sum && call.Argument is { Type.Nullable: true })"
+replace = "if (call.Kind == AggregateKind.Sum && call.Argument is { Type.Nullable: true } && Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.SignedInputs_AggregateOverAJoin|FullyQualifiedName~DbspNet.Tests.Sql.InputContractTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "opt-signed-outer-join-pruned"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "|| (join.JoinType != JoinType.Inner && (join.Residual is not null || SignedInputsMode.Enabled)))"
+replace = "|| (join.JoinType != JoinType.Inner && join.Residual is not null))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.InputContractTests|FullyQualifiedName~DbspNet.Tests.Sql.JoinColumnPruningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "opt-min-not-presence"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = '''
+            if (call.Kind is AggregateKind.Min or AggregateKind.Max
+                or AggregateKind.ApproxCountDistinct or AggregateKind.CountDistinct)'''
+replace = '''
+            if (call.Kind is AggregateKind.Max
+                or AggregateKind.ApproxCountDistinct or AggregateKind.CountDistinct)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NonLinearNarrowingTests|FullyQualifiedName~DbspNet.Tests.Sql.PlanOptimizerTests"
+expect  = "open"
+issue   = 25
+reason  = "Narrowing MIN's input only changes a result when two rows that differ in a dropped column cancel (+1, -1), which needs DBSPNET_SIGNED_INPUTS; the written plan's MIN then sees the +1 row's value (per-row presence) and the narrowed one does not (per-value presence). Which rule is right is #25; a test pinning the per-row answer for MIN would decide it."
+
+[[mutant]]
+id      = "positivity-scan-ignores-append-only"
+file    = "src/DbspNet.Sql/Optimizer/PlanWeightPositivity.cs"
+find    = "ScanPlan s => s.AppendOnly,"
+replace = "ScanPlan => true,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanWeightPositivityTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "positivity-join-either-side"
+file    = "src/DbspNet.Sql/Optimizer/PlanWeightPositivity.cs"
+find    = "JoinPlan j => IsNonNegative(j.Left, activeCtes) && IsNonNegative(j.Right, activeCtes),"
+replace = "JoinPlan j => IsNonNegative(j.Left, activeCtes) || IsNonNegative(j.Right, activeCtes),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PlanWeightPositivityTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "positivity-semi-join-always"
+file    = "src/DbspNet.Sql/Optimizer/PlanWeightPositivity.cs"
+find    = "SemiJoinPlan sj => IsNonNegative(sj.Input, activeCtes),"
+replace = "SemiJoinPlan => true,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SemiJoinWeightPositivityTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Typed plan compiler (Compiler/TypedPlanCompiler.cs)
+
+# DuckDB fix 1, undone on the typed path: no empty-set row for a global aggregate over no rows.
+[[mutant]]
+id      = "typed-plan-no-empty-set-row"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "if (plan.GroupKeys.Count == 0 && plan.Aggregates.Count > 0)"
+replace = "if (plan.GroupKeys.Count == 0 && plan.Aggregates.Count > 0 && Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.EmptyGlobalAggregate"
+expect  = "killed"
+
+[[mutant]]
+id      = "typed-plan-empty-set-row-ignores-retraction"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "w -= kv.Value.Value;"
+replace = "w -= Math.Abs(kv.Value.Value);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TypedPlanCompilerTests|FullyQualifiedName~RandomProgramFindingsTests.EmptyGlobalAggregate"
+expect  = "killed"

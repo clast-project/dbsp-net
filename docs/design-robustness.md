@@ -243,8 +243,8 @@ about finding those failures before users do.
     depend on arrival order and on W. Feldera's `fp_div` behaves the same way. Dividing by the
     canonical zero would fix it at the cost of IEEE's signed infinities. The generator only divides
     by `NULLIF(y, 0)`, so it never reaches this.
-  - *Not done yet in Phase 1:* the Feldera reference (proposed below) and scheduled mutation
-    testing. (sqllogictest: done, below.)
+  - *Not done yet in Phase 1:* the Feldera reference (proposed below). (sqllogictest and
+    scheduled mutation testing: done, below.)
 
   **Oracle 3, DuckDB: done (2026-12-08).** `RandomProgramTests.BatchOracleEqualsDuckDb`, for every
   family and both stream modes; the code is in `RandomPrograms/DuckDbReference.cs`.
@@ -622,6 +622,36 @@ about finding those failures before users do.
 - **Scheduled mutation testing.** We already do this by hand. Run it on the core operators
   weekly, and treat surviving mutants as missing tests. Mind the landmine: clean-rebuild
   `DbspNet.Sql` before scoring.
+
+  **Done (2026-12-09).** `mutation.yml` runs weekly (Sundays), `scripts/ci/run_mutants.py` over
+  the hand-written lists in `tests/mutants/` (reference: [ci.md](ci.md), "Mutation testing").
+  - *Approach.* Our own runner, one text replacement per mutant, as we did by hand. Not
+    Stryker.NET: its mutant schemata instrument every hot loop (perturbing the allocation and
+    lifetime tests) and mutate everything in scope, leaving hundreds of survivors to triage and
+    `// Stryker disable` comments in engine source to record equivalents.
+  - *The landmine, handled by hash.* Builds are deterministic, so the runner never trusts a
+    timestamp: one clean build records each assembly's hash; a mutant's assembly must change
+    (else a clean rebuild; still unchanged = a no-op mutant); after the restore every hash must
+    be pristine again, or the run aborts. A canary pair (one mutant killed, the same one under a
+    filter that can't reach it, which survives) must come out right before anything is scored.
+  - *Lists.* 140 mutants: 68 in `core.toml` (Z-sets and row order, linear ops, integrate and
+    distinct, every join with its residual errors, aggregation and its checkpoint paths, TOP-K
+    and rank, window frames, LATENESS, temporal filters, DRED) and 72 in `sql.toml` (structural,
+    typed and linear aggregators, 3VL, both expression compilers, COALESCE/NULLIF/ROUND/canonical
+    zero, join and aggregate emission, the optimizer's signed-input gates, weight positivity).
+    `SqlAvgAggregator`'s integer (Feldera) form is not in the first list.
+  - *What the first run found.* 16 of the 68 Core mutants survived their filters, and 15 Sql
+    mutants survived the whole suite. A few needed a wider filter, four typed-aggregator mutants moved from a
+    `Compute` no test reaches to the `Update` paths, and 28 were missing tests, now written
+    (12 files, e.g. `SqlValueOrder` had no direct test; checked SUM overflow on all three
+    aggregator paths; ROUND half away from zero; a blocked aggregate group of more than 8 rows
+    restored lazily; join weight products under retraction). No engine bug; no mutant accepted
+    as equivalent.
+  - *Open, not decided.* `opt-min-not-presence` (taking MIN out of the presence-aggregate gate)
+    changes a result only under `DBSPNET_SIGNED_INPUTS`, where it is exactly #25 (per-row vs
+    per-value presence); it is `expect = "open"`. Nothing in the lists mutates division by ±0
+    (#23), SIGN (#24) or REGEXP_REPLACE.
+  - *Cost.* About 16 minutes locally for the whole list (M4); CI budget 130 minutes.
 - **Done when:** the nightly runs complete thousands of random programs per type family,
   across all three oracles, with zero unexplained differences.
 
