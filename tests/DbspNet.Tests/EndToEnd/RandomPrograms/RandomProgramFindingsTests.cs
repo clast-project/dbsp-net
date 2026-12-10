@@ -232,16 +232,18 @@ public sealed class RandomProgramFindingsTests
     }
 
     /// <summary>
-    /// Under DBSPNET_SIGNED_INPUTS the exact COUNT(DISTINCT), MIN, MAX and NULLable SUM test whether
+    /// Under DBSPNET_SIGNED_INPUTS the exact COUNT(DISTINCT), MIN, MAX and NULLable SUM tested whether
     /// some row carrying a value has positive (non-zero) weight. Pruning a join input below such an
     /// aggregate merged two join rows that differ only in a pruned column, at +1 and -1, so the value
     /// vanished: the optimized program disagreed with the batch oracle over the unoptimized plan.
     /// Found by signed double and decimal programs (seeds 157, 1142) for COUNT(DISTINCT) and an int
-    /// program (seed 502545) for SUM.
+    /// program (seed 502545) for SUM. PR #22 stopped the pruning; #25 (2026-12-10) decided presence
+    /// per value instead, so the written plan gives the pruned plan's answer (w=7 and y=10 net 0), and
+    /// the pruning is back.
     /// </summary>
     [Theory]
-    [InlineData("SELECT a.k, COUNT(DISTINCT b.w) AS dw FROM a JOIN b ON a.x = b.x GROUP BY a.k", "(n2, n2)x1")]
-    [InlineData("SELECT a.k, SUM(a.y) AS s, COUNT(*) AS c FROM a JOIN b ON a.x = b.x GROUP BY a.k", "(n2, n0, n1)x1")]
+    [InlineData("SELECT a.k, COUNT(DISTINCT b.w) AS dw FROM a JOIN b ON a.x = b.x GROUP BY a.k", "(n2, n1)x1")]
+    [InlineData("SELECT a.k, SUM(a.y) AS s, COUNT(*) AS c FROM a JOIN b ON a.x = b.x GROUP BY a.k", "(n2, ∅, n1)x1")]
     public void SignedInputs_AggregateOverAJoin_MatchesTheBatchOracle(string sql, string expected)
     {
         string[] ddl =

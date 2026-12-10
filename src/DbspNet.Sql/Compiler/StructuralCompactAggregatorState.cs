@@ -26,9 +26,11 @@ internal static class StructuralCompactAggregatorStateMode
         set => _minMax = value;
     }
 
-    /// <summary>The aggregator the structural compilers build for MIN/MAX.</summary>
+    /// <summary>The aggregator the structural compilers build for MIN/MAX. Under
+    /// DBSPNET_SIGNED_INPUTS, the per-value form (#25), whatever the state kind.</summary>
     internal static SqlAggregator BuildMinMax(Func<StructuralRow, object?> argExtract, bool wantMin)
-        => MinMax == StructuralMinMaxStateKind.Hybrid
+        => SignedInputsMode.Enabled ? new SqlMinMaxPerValueAggregator(argExtract, wantMin)
+        : MinMax == StructuralMinMaxStateKind.Hybrid
             ? new SqlMinMaxHybridAggregator(argExtract, wantMin)
             : new SqlMinMaxAggregator(argExtract, wantMin);
 }

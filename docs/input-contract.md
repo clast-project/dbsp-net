@@ -65,14 +65,19 @@ signed Z-sets sets `DBSPNET_SIGNED_INPUTS=on` and pays for exact operators. Both
   Keeping only the positive rows would make the scalar subquery the one operator to drop them.
 - F, G (scale): `ArrowColumns.Extract`.
 - H: `ArrowProjection` (Delta CDF) and `ArrowIpc` (`__weight`).
-- A: `SignedInputsMode` switches off the linear typed aggregates (`LinearAggregateMode`),
-  outer-join input pruning (`PlanOptimizer.PruneJoinInputs`) and range ranks
-  (`RangeRankMode`), overriding any per-thread test override of those, and replaces row E's
-  count with the distinct and per-row checks. It also holds every narrowing of an aggregate's
-  input to the non-negativity rule that MIN and MAX already follow. That covers inner-join pruning
-  below an aggregate, and narrowing below a NULLable SUM, whose exact form is NULL unless some
-  non-NULL row has non-zero weight. The random-program oracles found both (design-robustness.md,
-  Phase 1). The same rule applies to data errors: an inner join is not pruned when its residual or
+- A: `SignedInputsMode` switches off outer-join input pruning (`PlanOptimizer.PruneJoinInputs`)
+  and range ranks (`RangeRankMode`), overriding any per-thread test override of those, and
+  replaces row E's count with the distinct and per-row checks. It compiles the presence
+  aggregates **per value** (#25, decided 2026-12-10; `SignedPresenceAggregators.cs`): MIN, MAX,
+  COUNT(DISTINCT) and APPROX_COUNT_DISTINCT count a value present while its summed weight is
+  positive, and a NULLable SUM is NULL iff its non-NULL rows' summed weight is zero (Feldera's
+  linear SUM). Their per-row forms, which the default build keeps, made a result depend on the
+  columns below the aggregate. With per-value presence the optimizer narrows below them and
+  prunes inner joins under them over any input (the default build, whose forms are per row,
+  narrows MIN, MAX and COUNT(DISTINCT) only over a provably non-negative one). The typed linear
+  aggregates (`LinearAggregateMode`) decide presence that way already but stay off: their DOUBLE
+  state is dropped when the non-NULL count reaches zero, which loses the sum under negative
+  weights. The rule that remains is for data errors: an inner join is not pruned when its residual or
   its parent's expressions may raise, and an aggregate's input is not narrowed when its keys or
   arguments may raise (`PlanOptimizer.MayRaise`), since rows of cancelling weight that differ in a
   dropped column would vanish together with the error the plan as written raises on them
@@ -81,7 +86,8 @@ signed Z-sets sets `DBSPNET_SIGNED_INPUTS=on` and pays for exact operators. Both
 
 Tests: `tests/DbspNet.Tests/Sql/InputContractTests.cs` runs B and C through eight ingest
 surfaces (single-query, structural, typed, parallel structural rows and columns, parallel typed,
-program, parallel program), and pins D–H and the three `SIGNED_INPUTS` corners. A mutation of
+program, parallel program), and pins D–H and the `SIGNED_INPUTS` corners.
+`tests/DbspNet.Tests/EndToEnd/RandomPrograms/SignedPresenceTests.cs` checks #25 on every path. A mutation of
 each check (11) fails it.
 
 ## The inventory (2026-12-02)

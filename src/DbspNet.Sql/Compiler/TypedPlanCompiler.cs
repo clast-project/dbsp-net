@@ -2246,6 +2246,18 @@ public static partial class TypedPlanCompiler
         var icmp = typeof(IComparable<>).MakeGenericType(underlyingClr);
         if (!icmp.IsAssignableFrom(underlyingClr)) return null;
 
+        // DBSPNET_SIGNED_INPUTS: the per-value form (#25, SignedPresenceAggregators.cs); an
+        // argument that doesn't lower to T? falls back to the structural path. The default build
+        // keeps the per-row states below.
+        if (SignedInputsMode.Enabled)
+        {
+            return BuildNullableExtractor(call.Argument, inputRowType, underlyingClr) is { } unboxed
+                ? Activator.CreateInstance(
+                    typeof(TypedMinMaxPerValueAggregator<,>).MakeGenericType(inputRowType, underlyingClr),
+                    unboxed, wantMin)
+                : null;
+        }
+
         var minMaxKind = CompactAggregatorStateMode.MinMax;
         if (minMaxKind != MinMaxStateKind.Legacy)
         {
@@ -2278,6 +2290,20 @@ public static partial class TypedPlanCompiler
         return Activator.CreateInstance(closedNonNull, argExtract, wantMin);
     }
 
+    /// <summary>The argument lowered to <c>Nullable&lt;T&gt;</c> of value type <paramref name="underlying"/>,
+    /// as a <c>Func&lt;TIn, T?&gt;</c>; null when it lowers to another type or not at all.</summary>
+    private static Delegate? BuildNullableExtractor(ResolvedExpression argument, Type inputRowType, Type underlying)
+    {
+        if (!underlying.IsValueType) return null;
+        var inParam = Expression.Parameter(inputRowType, "in");
+        var built = TypedExpressionCompiler.TryBuildInto(argument, inParam);
+        if (built is null || TypedExpressionCompiler.UnderlyingType(built.Type) != underlying) return null;
+        var nullableType = typeof(Nullable<>).MakeGenericType(underlying);
+        var asNullable = built.Type == nullableType ? built : Expression.Convert(built, nullableType);
+        return Expression.Lambda(
+            typeof(Func<,>).MakeGenericType(inputRowType, nullableType), asNullable, inParam).Compile();
+    }
+
     private static object? BuildCountDistinctAggregator(AggregateCall call, Type inputRowType)
     {
         if (call.Argument is null) return null;
@@ -2293,6 +2319,17 @@ public static partial class TypedPlanCompiler
         var boxed = Expression.Convert(built, typeof(object));
         var delegateType = typeof(Func<,>).MakeGenericType(inputRowType, typeof(object));
         var argExtract = Expression.Lambda(delegateType, boxed, inParam).Compile();
+
+        // DBSPNET_SIGNED_INPUTS: the per-value form (#25) over a DistinctWeightTable<T>; an argument
+        // of reference type falls back to the structural path.
+        if (SignedInputsMode.Enabled)
+        {
+            var underlying = TypedExpressionCompiler.UnderlyingType(built.Type);
+            return BuildNullableExtractor(call.Argument, inputRowType, underlying) is { } unboxed
+                ? Activator.CreateInstance(
+                    typeof(TypedCountDistinctPerValueAggregator<,>).MakeGenericType(inputRowType, underlying), unboxed)
+                : null;
+        }
 
         var open = typeof(TypedCountDistinctAggregator<>);
         var closed = open.MakeGenericType(inputRowType);
@@ -2316,7 +2353,9 @@ public static partial class TypedPlanCompiler
         var delegateType = typeof(Func<,>).MakeGenericType(inputRowType, typeof(object));
         var argExtract = Expression.Lambda(delegateType, boxed, inParam).Compile();
 
-        var open = typeof(TypedApproxCountDistinctAggregator<>);
+        var open = SignedInputsMode.Enabled
+            ? typeof(TypedApproxCountDistinctPerValueAggregator<>)
+            : typeof(TypedApproxCountDistinctAggregator<>);
         var closed = open.MakeGenericType(inputRowType);
         return Activator.CreateInstance(closed, argExtract);
     }
@@ -2412,6 +2451,8 @@ public static partial class TypedPlanCompiler
     private static object? BuildSumAggregator(AggregateCall call, Type inputRowType)
     {
         if (call.Argument is null) return null;
+
+        // A nullable argument's SUM takes DBSPNET_SIGNED_INPUTS's summed-weight NULL rule (#25).
         var argNullable = call.Argument.Type.Nullable;
         var argExtract = BuildTypedScalarDelegate(call.Argument, inputRowType, out var resultClr);
         if (argExtract is null) return null;
@@ -2434,7 +2475,9 @@ public static partial class TypedPlanCompiler
                 ? typeof(TypedSumLongNullableAggregator<>)
                 : typeof(TypedSumLongAggregator<>);
             var closed = open.MakeGenericType(inputRowType);
-            return Activator.CreateInstance(closed, widened);
+            return argNullable
+                ? Activator.CreateInstance(closed, widened, SignedInputsMode.Enabled)
+                : Activator.CreateInstance(closed, widened);
         }
 
         if (call.ResultType is SqlDoubleType)
@@ -2448,7 +2491,9 @@ public static partial class TypedPlanCompiler
                 ? typeof(TypedSumDoubleNullableAggregator<>)
                 : typeof(TypedSumDoubleAggregator<>);
             var closed = open.MakeGenericType(inputRowType);
-            return Activator.CreateInstance(closed, widened);
+            return argNullable
+                ? Activator.CreateInstance(closed, widened, SignedInputsMode.Enabled)
+                : Activator.CreateInstance(closed, widened);
         }
 
         if (call.ResultType is SqlDecimalType)
@@ -2461,7 +2506,9 @@ public static partial class TypedPlanCompiler
                 ? typeof(TypedSumDecimalNullableAggregator<>)
                 : typeof(TypedSumDecimalAggregator<>);
             var closed = open.MakeGenericType(inputRowType);
-            return Activator.CreateInstance(closed, argExtract);
+            return argNullable
+                ? Activator.CreateInstance(closed, argExtract, SignedInputsMode.Enabled)
+                : Activator.CreateInstance(closed, argExtract);
         }
 
         return null;
@@ -2572,7 +2619,9 @@ public static partial class TypedPlanCompiler
         var units = new List<object>(aggregates.Count);
         var unitSlots = new List<int[]>(aggregates.Count);
         var handled = new bool[aggregates.Count];
-        if (CompactAggregatorStateMode.CompactDistinct)
+        // DBSPNET_SIGNED_INPUTS: the shared tables count per row; each call takes the per-value
+        // aggregator instead (#25).
+        if (CompactAggregatorStateMode.CompactDistinct && !SignedInputsMode.Enabled)
         {
             BuildSharedCountDistinct(aggregates, inputRowType, handled, units, unitSlots);
         }

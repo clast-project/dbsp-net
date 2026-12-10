@@ -603,39 +603,47 @@ public class InputContractTests
 
     private const string SignedDdl = "CREATE TABLE t (k INT NOT NULL, v BIGINT, d INT NOT NULL)";
 
-    private static long? NullableSum(bool signed) => (signed ? WithSignedInputs(Run) : Run());
+    private static long? NullableSum(bool signed, bool projected) => signed ? WithSignedInputs(() => Run(projected)) : Run(projected);
 
-    private static long? Run()
+    private static long? Run(bool projected)
     {
         // Integrated rows {+1 (v=4), -1 (v=2), +1 (v=NULL)}: the -1 deletes a row never inserted.
-        var q = PlanToCircuit.Compile(Plan("SELECT k, SUM(v) AS s FROM t GROUP BY k", SignedDdl));
+        var from = projected ? "(SELECT k, v FROM t) AS p" : "t";
+        var q = PlanToCircuit.Compile(Plan($"SELECT k, SUM(v) AS s FROM {from} GROUP BY k", SignedDdl));
         q.Table("t").Push([([1, 4L, 1], 1), ([1, 2L, 2], -1), ([1, null, 3], 1)]);
         q.Step();
         var (row, _) = Assert.Single(q.Current);
         return (long?)row[1];
     }
 
+    /// <summary>#25: under the setting a NULLable SUM is NULL iff its non-NULL rows' weights sum to
+    /// zero, as Feldera's linear SUM and the default build's linear SUM. It used to test per row (2
+    /// here), and so changed with the columns below it.</summary>
     [Fact]
-    public void SignedInputs_NullableSum_IsTraceExact()
+    public void SignedInputs_NullableSum_IsNullWhenTheNonNullWeightsCancel()
     {
-        Assert.Null(NullableSum(signed: false)); // the accepted divergence, as Feldera
-        Assert.Equal(2L, NullableSum(signed: true));
+        Assert.Null(NullableSum(signed: false, projected: false));
+        Assert.Null(NullableSum(signed: true, projected: false));
+        Assert.Null(NullableSum(signed: true, projected: true));
     }
 
+    /// <summary>#25: under the setting COUNT(DISTINCT) counts a value whose summed weight is positive,
+    /// whatever other columns its rows hold (it used to count 5 here: some row holding it was at +1).</summary>
     [Fact]
-    public void SignedInputs_CountDistinct_IsTraceExact()
+    public void SignedInputs_CountDistinct_IsPerValue()
     {
-        long Count()
+        long Count(string from)
         {
-            var q = PlanToCircuit.Compile(Plan("SELECT k, COUNT(DISTINCT v) AS c FROM t GROUP BY k", SignedDdl));
+            var q = PlanToCircuit.Compile(Plan($"SELECT k, COUNT(DISTINCT v) AS c FROM {from} GROUP BY k", SignedDdl));
             q.Table("t").Push([([1, 5L, 1], 1), ([1, 5L, 2], -1), ([1, 7L, 3], 1)]);
             q.Step();
             var (row, _) = Assert.Single(q.Current);
             return (long)row[1]!;
         }
 
-        Assert.Equal(1L, Count());
-        Assert.Equal(2L, WithSignedInputs(Count));
+        Assert.Equal(1L, Count("t"));
+        Assert.Equal(1L, WithSignedInputs(() => Count("t")));
+        Assert.Equal(1L, WithSignedInputs(() => Count("(SELECT k, v FROM t) AS p")));
     }
 
     [Theory]

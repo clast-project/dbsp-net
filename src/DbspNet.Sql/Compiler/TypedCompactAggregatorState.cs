@@ -560,7 +560,12 @@ internal sealed class SortedValueCounts<T>
             return;
         }
 
-        idx = ~idx;
+        InsertAt(ci, c, ~idx, v, 1);
+    }
+
+    // Insert v, not present, at idx of chunk ci with the given count.
+    private void InsertAt(int ci, Chunk c, int idx, T v, long count)
+    {
         if (c.Size == c.Entries.Length)
         {
             if (c.Entries.Length < ChunkMax)
@@ -573,7 +578,7 @@ internal sealed class SortedValueCounts<T>
                 // only lands past a chunk's end on the last chunk: start a new
                 // chunk instead of splitting, so the full one stays full.
                 var top = new Chunk(MinCapacity);
-                top.Entries[0] = new Entry { Value = v, Count = 1 };
+                top.Entries[0] = new Entry { Value = v, Count = count };
                 top.Size = 1;
                 InsertChunk(_chunkCount, top);
                 DistinctCount++;
@@ -583,7 +588,7 @@ internal sealed class SortedValueCounts<T>
             {
                 // Prepending below the bottom: likewise.
                 var bottom = new Chunk(MinCapacity);
-                bottom.Entries[0] = new Entry { Value = v, Count = 1 };
+                bottom.Entries[0] = new Entry { Value = v, Count = count };
                 bottom.Size = 1;
                 InsertChunk(0, bottom);
                 DistinctCount++;
@@ -612,7 +617,7 @@ internal sealed class SortedValueCounts<T>
             Array.Copy(c.Entries, idx, c.Entries, idx + 1, c.Size - idx);
         }
 
-        c.Entries[idx] = new Entry { Value = v, Count = 1 };
+        c.Entries[idx] = new Entry { Value = v, Count = count };
         c.Size++;
         DistinctCount++;
     }
@@ -641,6 +646,13 @@ internal sealed class SortedValueCounts<T>
             return true;
         }
 
+        RemoveAt(ci, c, idx);
+        return true;
+    }
+
+    // Remove the entry at idx of chunk ci.
+    private void RemoveAt(int ci, Chunk c, int idx)
+    {
         c.Size--;
         if (idx < c.Size)
         {
@@ -660,8 +672,80 @@ internal sealed class SortedValueCounts<T>
                 MergeSmall(ci);
             }
         }
+    }
 
-        return true;
+    /// <summary>
+    /// Net-weight mode, for MIN/MAX under DBSPNET_SIGNED_INPUTS (#25): add <paramref name="weight"/>
+    /// to <paramref name="v"/>'s summed weight, dropping the value when it reaches zero. A value is
+    /// present while its sum is positive (<see cref="TryPositiveMin"/>, <see cref="TryPositiveMax"/>).
+    /// Not to be mixed with <see cref="Add"/> / <see cref="Remove"/>, which count rows. (No field
+    /// is added for it: the default build's promoted MIN/MAX state keeps its size.)
+    /// </summary>
+    public void AddNet(T v, long weight)
+    {
+        if (weight == 0)
+        {
+            return;
+        }
+
+        var ci = _chunkCount == 1 ? 0 : ChunkFor(v);
+        var c = _chunks[ci];
+        var idx = c.Size == 0 ? ~0 : Search(c, v);
+        if (idx < 0)
+        {
+            InsertAt(ci, c, ~idx, v, weight);
+            return;
+        }
+
+        var after = checked(c.Entries[idx].Count + weight);
+        if (after == 0)
+        {
+            RemoveAt(ci, c, idx);
+        }
+        else
+        {
+            c.Entries[idx].Count = after;
+        }
+    }
+
+    /// <summary>Net-weight mode: the smallest value whose summed weight is positive.</summary>
+    public bool TryPositiveMin(out T value)
+    {
+        for (var i = 0; i < _chunkCount; i++)
+        {
+            var c = _chunks[i];
+            for (var j = 0; j < c.Size; j++)
+            {
+                if (c.Entries[j].Count > 0)
+                {
+                    value = c.Entries[j].Value;
+                    return true;
+                }
+            }
+        }
+
+        value = default;
+        return false;
+    }
+
+    /// <summary>Net-weight mode: the largest value whose summed weight is positive.</summary>
+    public bool TryPositiveMax(out T value)
+    {
+        for (var i = _chunkCount - 1; i >= 0; i--)
+        {
+            var c = _chunks[i];
+            for (var j = c.Size - 1; j >= 0; j--)
+            {
+                if (c.Entries[j].Count > 0)
+                {
+                    value = c.Entries[j].Value;
+                    return true;
+                }
+            }
+        }
+
+        value = default;
+        return false;
     }
 
     // Merge chunk ci into its smaller neighbour when the two fit in half a chunk,

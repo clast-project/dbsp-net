@@ -5944,18 +5944,23 @@ public static partial class PlanToCircuit
                 return new SqlCountStarAggregator();
             case AggregateKind.Count:
                 return new SqlCountAggregator(ExpressionCompiler.CompileScalar(call.Argument!));
+            // DBSPNET_SIGNED_INPUTS: the presence aggregates sum each value's weights (#25,
+            // SignedPresenceAggregators.cs); the default build keeps the per-row forms.
             case AggregateKind.CountDistinct:
-                return new SqlCountDistinctAggregator(
-                    ExpressionCompiler.CompileScalar(call.Argument!));
+                return SignedInputsMode.Enabled
+                    ? new SqlCountDistinctPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!))
+                    : new SqlCountDistinctAggregator(ExpressionCompiler.CompileScalar(call.Argument!));
             case AggregateKind.ApproxCountDistinct:
-                return new SqlApproxCountDistinctAggregator(
-                    ExpressionCompiler.CompileScalar(call.Argument!));
+                return SignedInputsMode.Enabled
+                    ? new SqlApproxCountDistinctPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!))
+                    : new SqlApproxCountDistinctAggregator(ExpressionCompiler.CompileScalar(call.Argument!));
             case AggregateKind.ApproxPercentile:
                 return DdSketchSupport.BuildStructuralPercentile(call);
             case AggregateKind.Sum:
                 return new SqlSumAggregator(
                     ExpressionCompiler.CompileScalar(call.Argument!),
-                    call.ResultType);
+                    call.ResultType,
+                    summedWeightPresence: SignedInputsMode.Enabled);
             case AggregateKind.Min:
                 return StructuralCompactAggregatorStateMode.BuildMinMax(
                     ExpressionCompiler.CompileScalar(call.Argument!),

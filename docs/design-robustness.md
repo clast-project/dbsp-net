@@ -212,7 +212,9 @@ about finding those failures before users do.
          COUNT(DISTINCT) and NULLable SUM, in their exact forms, test whether *some row* holding a
          value has positive weight. Two rows at +1 and -1 that differ only in a pruned column
          cancel once narrowed. Both rewrites now follow the non-negativity rule that
-         `NarrowAggregateInput` already applied to MIN and MAX.
+         `NarrowAggregateInput` already applied to MIN and MAX. (Superseded by #25, decided
+         2026-12-10, below: the aggregates now test presence per value under the setting, which
+         narrowing preserves, so the rewrites are taken again.)
       5. `CAST(x AS VARCHAR)` printed -0.0 as `-0`, although row equality makes -0.0 and 0.0 one
          value. A Z-set keeps whichever representative it saw first, so the text depended on
          arrival order. The batch oracle's table held (1, -0.0) twice, while the incremental
@@ -234,10 +236,68 @@ about finding those failures before users do.
         the reference oracle's fix 3). `SIGN(NaN)` was one until
         [#24](https://github.com/clast-project/dbsp-net/issues/24) was decided (2026-12-10): SIGN
         now takes its argument's type, as Calcite and Feldera, and `SIGN(NaN)` is NaN.
-    - Open for a decision ([#25](https://github.com/clast-project/dbsp-net/issues/25)): under `SIGNED_INPUTS` the exact aggregates count presence per row, not
-      per value. So their result depends on which columns sit below them, even with no optimizer
-      involved. Feldera's COUNT(DISTINCT) counts a value whose summed weight is positive. Item 4
-      keeps the optimized plan equal to the plan as written, but does not settle which rule is right.
+    - Decided ([#25](https://github.com/clast-project/dbsp-net/issues/25), 2026-12-10): under
+      `SIGNED_INPUTS` the exact aggregates counted presence per row, not per value, so their result
+      depended on which columns sat below them, even with no optimizer involved: (k, y=10, z=0) at
+      +1 and (k, y=10, z=1) at -1 held y=10 for `COUNT(DISTINCT y)` over `a`, but not over
+      `(SELECT k, y FROM a)`. Item 4 only kept the optimized plan equal to the plan as written.
+      Now, under the setting, MIN, MAX, COUNT(DISTINCT) and APPROX_COUNT_DISTINCT count a value
+      present while its **summed weight is positive**, as Feldera's COUNT(DISTINCT) does (Calcite
+      expands it to a DISTINCT over summed weights); a NULLable SUM is NULL iff the **summed weight
+      of its non-NULL rows is zero**, Feldera's linear SUM rule and already our linear SUM's and
+      AVG's. A result is then a function of the weights summed per (group, argument value), which
+      a projection or a join pruning that keeps the keys and arguments does not change.
+      - *Where it lives.* Per-group state that sums each value's weight
+        (`SignedPresenceAggregators.cs`: `ValueWeights` for the structural per-value MIN/MAX,
+        COUNT(DISTINCT) and APPROX_COUNT_DISTINCT; `SortedValueCounts<T>.AddNet` and
+        `DistinctWeightTable<T>` for the typed ones; SUM's `summedWeightPresence` flag). The
+        compilers pick them only under the setting: the structural factory (program serial and
+        parallel, single query, spine and flat state, window aggregates), the typed compiler
+        (single query, typed program views, typed windows) and the batch oracle. The incremental
+        fold just adds a delta row's weight to its value, so it no longer probes the trace for the
+        row's weight; the rescan folds per row while every weight is positive and sums per value
+        only when one is not. The per-value MIN/MAX have no exact partials, so a window's chunked
+        frames rescan. The typed linear aggregate (§4G) already used both rules, but stays off
+        under the setting: its DOUBLE accumulator drops a group when the non-NULL count reaches
+        zero, which loses the sum once a negative weight takes the count through zero with rows
+        left. This change's first sweep found that when it had switched it on (double, signed,
+        seed 91001558; `SignedPresenceTests.DoubleSumThroughAZeroCount_KeepsTheRowsLeft`).
+      - *The optimizer.* `PlanOptimizer.HasPresenceAggregate` (item 4's guard) is gone: under the
+        setting the presence aggregates no longer block aggregate-input narrowing or join pruning.
+        The default build's rule is unchanged (MIN, MAX and COUNT(DISTINCT) narrow only a provably
+        non-negative input), and so are its plans. The `MayRaise` guards (item 9 below) stay: they
+        are about errors, not presence. Outer joins stay unpruned under the setting; their padding
+        is a per-row match test of its own, not part of #25.
+      - *Feldera, where we differ.* Its MIN and MAX (`Min`/`MinSome1` over a value-indexed trace)
+        take a value whose summed weight is non-zero, so a value held only at -1 counts; ours, like
+        its COUNT(DISTINCT), needs it positive. Its DOUBLE SUM is a fold (`NonLinearAggregate`),
+        per row over whatever columns reach it; ours takes the summed-weight rule for every type.
+        Both only matter under signed inputs (docs/skipped.md).
+      - *The default build* constructs the same aggregators as before; with no negative weight the
+        two rules agree. The SUM's NULL test became a branch on a constant flag, which allocates
+        nothing (the B/ev gate checks it).
+      - *Tests.* `SignedPresenceTests`: the #25 example, MIN, MAX, NULLable SUM,
+        APPROX_COUNT_DISTINCT, several at once, a global aggregate and window MIN/MAX/SUM, each as
+        a plain view and over a projection, through the batch oracle and every engine (serial and
+        parallel program, single query and typed, serial and parallel), spine, blocks off, small
+        blocks with chunked windows, and typed program views; a value at net -1 tells positive from
+        non-zero. The grouped cases run again with the optimizer's narrowing off
+        (`GroupedAggregate_SameWithoutNarrowing`): with it on, both views narrow to (k, y), which
+        consolidates the cancelling rows first, and the first mutation run found the per-row
+        COUNT(DISTINCT) forms survived there. Item 4's `SignedInputs_AggregateOverAJoin` now expects the per-value answers. The
+        random-program generator's signed mode retracts, half the time, a live row with one column
+        changed, so the nightly makes this shape on purpose. 17 must-kill mutants (`signed-*`,
+        `value-weights-*`, `sorted-net-nonzero-is-present`, the SUM rule's,
+        `opt-signed-presence-blocks-narrowing`), and
+        `opt-min-not-presence` is must-kill.
+      - *Cost under the setting* (Nexmark B/ev gate run with `DBSPNET_SIGNED_INPUTS=on`, M4): q4,
+        the gate's one query with a presence aggregate (a MAX per auction), allocates 860.3 B/ev
+        against 821.5 before (+4.7%): each group keeps a sorted run of (value, summed weight)
+        (`SortedValueCounts<T>.AddNet`, unboxed) where the default form keeps (best, count) until
+        its best is retracted. A first cut over a boxed `Dictionary` + `SortedSet` cost +14%. The
+        other nine queries are byte-identical, and so is every query in the default build. The
+        typed COUNT(DISTINCT) keeps an unboxed `DistinctWeightTable<T>` per call; the structural
+        forms keep a `Dictionary` of boxed values (a structural row holds them boxed already).
   - Decided ([#23](https://github.com/clast-project/dbsp-net/issues/23), 2026-12-10): DOUBLE and
     REAL division by a zero followed IEEE, so `1 / x` was -Infinity for -0.0 and +Infinity for 0.0.
     Those two results are unequal, so, as with item 5, the result could depend on arrival order
@@ -384,8 +444,7 @@ about finding those failures before users do.
        and (0, MAX, 1, 0) at -1 (never inserted) differ only in a column the view does not read;
        join column pruning narrows both to (0, MAX) at weight 0, so the engines never evaluated
        `a.x + c.x` on them, while the plan as written (the batch oracle) joins both and overflows
-       (int, signed, seed 48213634238). As for the presence aggregates (#25), the optimized plan
-       must give the written plan's result. Under signed inputs, while the input's weights may be
+       (int, signed, seed 48213634238). The optimized plan must give the written plan's result. Under signed inputs, while the input's weights may be
        negative (`PlanWeightPositivity`), a join is not pruned when its residual or its parent's
        expressions may raise, and an aggregate's input is not narrowed when its keys or arguments
        may raise (`PlanOptimizer.MayRaise`: conservative; columns, literals, comparisons,
@@ -633,7 +692,7 @@ about finding those failures before users do.
       and `index/view`.
   - *Open questions not touched.* The corpus has no `SIGN` (#24) and no `REGEXP_REPLACE` (whose
     three-argument form the harness, running under `SqlDialect.Feldera`, would now replace in
-    every match), and the harness never makes a row's net weight negative (#25). #23 (DOUBLE division by ±0, now
+    every match), and the harness never makes a row's net weight negative (#25, decided per value). #23 (DOUBLE division by ±0, now
     decided) is reachable in principle (`index/*` divides by FLOAT columns) but no record hit it.
   - *Not covered.* Only queries are compared: a statement's own result is not checked
     (`statement error` records are run, and must fail). Queries run single-worker, in the serial
@@ -666,10 +725,12 @@ about finding those failures before users do.
     aggregator paths; ROUND half away from zero; a blocked aggregate group of more than 8 rows
     restored lazily; join weight products under retraction). No engine bug; no mutant accepted
     as equivalent.
-  - *Open, not decided.* `opt-min-not-presence` (taking MIN out of the presence-aggregate gate)
-    changes a result only under `DBSPNET_SIGNED_INPUTS`, where it is exactly #25 (per-row vs
-    per-value presence); it is `expect = "open"`. Division by ±0 (#23) and SIGN (#24), decided
-    2026-12-10, have must-kill mutants (`expr-divide-by-negative-zero`,
+  - *Decided since.* `opt-min-not-presence` (taking MIN out of the presence-aggregate gate) was
+    `expect = "open"` while #25 was undecided. The gate now governs the default build only, and a
+    plan test pins it (`SignedPresenceTests.Narrowing_*`), so it is must-kill. #25 added 17 more
+    and retired the two that removed PR #22's guard (`opt-signed-join-pruning-ignores-presence`,
+    `opt-signed-nullable-sum-not-presence`), whose code is gone. Division by ±0 (#23) and SIGN
+    (#24), decided 2026-12-10, have must-kill mutants (`expr-divide-by-negative-zero`,
     `typed-expr-divide-by-negative-zero`, `expr-sign-nan-is-zero`, `fn-sign-decimal-unscaled`).
     So does the three-argument REGEXP_REPLACE, decided the same day: ten `regexp-replace-*`
     mutants and three `rewriter-*-drops-function-dialect` in `sql.toml` (each dialect's match rule,

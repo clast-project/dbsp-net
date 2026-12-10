@@ -401,6 +401,16 @@ reflect that shape, not a backlog.
 
 ### Aggregate functions
 - **[P1]** `MIN`, `MAX` are included in v1 via per-group multiset tracking.
+- **Presence under `DBSPNET_SIGNED_INPUTS` (#25, decided 2026-12-10)** — MIN, MAX,
+  COUNT(DISTINCT) and APPROX_COUNT_DISTINCT count a value present while its summed weight is
+  positive; a NULLable SUM is NULL iff its non-NULL rows' summed weight is zero
+  (design-robustness.md, Phase 1). Two Feldera rules not followed, both reachable only when a
+  value's summed weight is negative: Feldera's MIN / MAX (`Min`, `MinSome1` over a value-indexed
+  trace) take a value whose summed weight is **non-zero**, so a value held only at -1 counts (we
+  follow its COUNT(DISTINCT), which needs it positive, so the three agree); and its DOUBLE SUM is
+  a fold (`NonLinearAggregate`) that is NULL only when no row with a non-NULL argument reaches it,
+  per row over whatever columns reach it, where we apply the summed-weight rule (its linear SUM's)
+  to every type. The default build assumes no negative weight, where the rules all agree.
 - **[DONE]** `APPROX_COUNT_DISTINCT(expr)` — HyperLogLog (precision 12, 4&#160;KiB
   per group) on both compile paths and both trace families. Non-linear (depends
   on which distinct values have positive weight), so it bails out of
@@ -409,6 +419,9 @@ reflect that shape, not a backlog.
   the sketch from the post-delta multiset. The sketch is a deterministic
   function of the present value set, so the incremental result equals a
   from-scratch batch recompute exactly (not merely within the error bound).
+  Under `DBSPNET_SIGNED_INPUTS` a value is present while its summed weight is
+  positive (#25): the sketch is rebuilt from the group every tick, and the
+  input is narrowed like any other.
 - **[DONE]** Approximate quantiles — `APPROX_PERCENTILE(x, f)`, `MEDIAN(x)`, and
   the ANSI ordered-set spellings `PERCENTILE_CONT(f) WITHIN GROUP (ORDER BY x)`
   / `PERCENTILE_DISC` (all lowered to one DDSketch aggregator) on both compile

@@ -519,8 +519,11 @@ outer `AVG(final) GROUP BY category` does. Its inner `MAX(price)` keeps the trac
   `{+1 (id1,v=5), −1 (id2,v=5), +1 v=7}` gives G 1 and trace 2.
   `Corner_CountDistinctUnderNegativeRowWeights_*` pins this.
   (Since 2026-12-06 this is row A of [input-contract.md](input-contract.md): assumed by default, as
-  Feldera does; `DBSPNET_SIGNED_INPUTS=on` compiles the trace-backed aggregate instead. The same
-  holds for §4G.1 and §9.6.)
+  Feldera does; `DBSPNET_SIGNED_INPUTS=on` compiled the trace-backed aggregate instead, for §4G.1
+  too, and it still leaves §9.6's outer joins unpruned. Since #25, 2026-12-10, G's rule is the
+  setting's own: the trace-backed COUNT(DISTINCT) and NULLable SUM compile per value under it. G
+  still stays off there, because its DOUBLE units drop a group's state when the non-NULL count is
+  zero, which negative weights can reach with rows left.)
 - **Pre-existing bug found.** The trace-backed `TypedAvgDecimalAggregator`
   (AVG of a DECIMAL NOT NULL argument) divides by its count on every Update, so
   emptying a group throws `DivideByZeroException`. G only asks for a result while

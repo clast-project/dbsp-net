@@ -218,11 +218,17 @@ internal sealed class SqlSumAggregator : SqlAggregator
 {
     private readonly Func<StructuralRow, object?> _argExtract;
     private readonly SqlType _resultType;
+    private readonly bool _summedWeight;
 
-    public SqlSumAggregator(Func<StructuralRow, object?> argExtract, SqlType resultType)
+    /// <param name="summedWeightPresence">DBSPNET_SIGNED_INPUTS (#25): the sum is NULL iff the
+    /// summed weight of the non-NULL rows is zero (Feldera's linear SUM, and our linear SUM and
+    /// AVG), not iff no non-NULL row has non-zero weight. Both agree when no row weight is
+    /// negative; only the summed form is independent of the columns below the aggregate.</param>
+    public SqlSumAggregator(Func<StructuralRow, object?> argExtract, SqlType resultType, bool summedWeightPresence = false)
     {
         _argExtract = argExtract;
         _resultType = resultType;
+        _summedWeight = summedWeightPresence;
     }
 
     // State tracks the running sum plus the count of *distinct* non-null-valued
@@ -230,7 +236,9 @@ internal sealed class SqlSumAggregator : SqlAggregator
     // That distinct-row count — not the net weight — is what matches Compute's
     // "any non-null row observed" null-vs-value decision, since Z-set weights
     // can cancel across rows (e.g. {(5,+1), (3,-1)} has net non-null weight 0
-    // yet SUM is 5·1 + 3·(-1) = 2, not NULL).
+    // yet SUM is 5·1 + 3·(-1) = 2, not NULL). Under summed-weight presence
+    // (DBSPNET_SIGNED_INPUTS) the same field holds the non-NULL rows' summed weight
+    // instead, and that example is NULL.
     private sealed class SumStateLong
     {
         public long Sum;
@@ -264,6 +272,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
                 {
                     long sum = 0;
                     var any = false;
+                    long n = 0;
                     foreach (var (row, w) in rows)
                     {
                         var v = _argExtract(row);
@@ -274,15 +283,17 @@ internal sealed class SqlSumAggregator : SqlAggregator
 
                         sum = checked(sum + (Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value));
                         any = true;
+                        n = checked(n + w.Value);
                     }
 
-                    return any ? sum : null;
+                    return SumPresence.Present(_summedWeight, any, n) ? sum : null;
                 }
 
             case SqlDoubleType:
                 {
                     double sum = 0;
                     var any = false;
+                    long n = 0;
                     foreach (var (row, w) in rows)
                     {
                         var v = _argExtract(row);
@@ -293,15 +304,17 @@ internal sealed class SqlSumAggregator : SqlAggregator
 
                         sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
                         any = true;
+                        n = checked(n + w.Value);
                     }
 
-                    return any ? sum : null;
+                    return SumPresence.Present(_summedWeight, any, n) ? sum : null;
                 }
 
             case SqlDecimalType:
                 {
                     Int256 sum = Int256.Zero;
                     var any = false;
+                    long n = 0;
                     foreach (var (row, w) in rows)
                     {
                         var v = _argExtract(row);
@@ -314,9 +327,10 @@ internal sealed class SqlSumAggregator : SqlAggregator
                         // long weight widens implicitly. No silent wrap.
                         sum += (Int256)((Decimal128)v).Mantissa * w.Value;
                         any = true;
+                        n = checked(n + w.Value);
                     }
 
-                    return any ? (object)DecimalRuntime.NarrowToDecimal128(sum) : null;
+                    return SumPresence.Present(_summedWeight, any, n) ? (object)DecimalRuntime.NarrowToDecimal128(sum) : null;
                 }
 
             default:
@@ -343,21 +357,12 @@ internal sealed class SqlSumAggregator : SqlAggregator
                             continue;
                         }
 
-                        var afterW = after.WeightOf(row);
-                        var beforeW = afterW.Value - w.Value;
                         s.Sum = checked(s.Sum + (Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value));
-                        if (beforeW == 0 && afterW.Value != 0)
-                        {
-                            s.DistinctNonNullRows++;
-                        }
-                        else if (beforeW != 0 && afterW.Value == 0)
-                        {
-                            s.DistinctNonNullRows--;
-                        }
+                        SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, row, w.Value, after);
                     }
 
                     state = s;
-                    return s.DistinctNonNullRows > 0 ? (object)s.Sum : null;
+                    return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)s.Sum : null;
                 }
 
             case SqlDoubleType:
@@ -371,21 +376,12 @@ internal sealed class SqlSumAggregator : SqlAggregator
                             continue;
                         }
 
-                        var afterW = after.WeightOf(row);
-                        var beforeW = afterW.Value - w.Value;
                         s.Sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
-                        if (beforeW == 0 && afterW.Value != 0)
-                        {
-                            s.DistinctNonNullRows++;
-                        }
-                        else if (beforeW != 0 && afterW.Value == 0)
-                        {
-                            s.DistinctNonNullRows--;
-                        }
+                        SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, row, w.Value, after);
                     }
 
                     state = s;
-                    return s.DistinctNonNullRows > 0 ? (object)s.Sum : null;
+                    return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)s.Sum : null;
                 }
 
             case SqlDecimalType:
@@ -399,21 +395,12 @@ internal sealed class SqlSumAggregator : SqlAggregator
                             continue;
                         }
 
-                        var afterW = after.WeightOf(row);
-                        var beforeW = afterW.Value - w.Value;
                         s.Sum += (Int256)((Decimal128)v).Mantissa * w.Value;
-                        if (beforeW == 0 && afterW.Value != 0)
-                        {
-                            s.DistinctNonNullRows++;
-                        }
-                        else if (beforeW != 0 && afterW.Value == 0)
-                        {
-                            s.DistinctNonNullRows--;
-                        }
+                        SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, row, w.Value, after);
                     }
 
                     state = s;
-                    return s.DistinctNonNullRows > 0
+                    return SumPresence.Present(_summedWeight, s.DistinctNonNullRows)
                         ? (object)DecimalRuntime.NarrowToDecimal128(s.Sum)
                         : null;
                 }
