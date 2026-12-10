@@ -3,8 +3,9 @@
 namespace DbspNet.Sql.TypeSystem;
 
 /// <summary>
-/// The numeric behaviours SQL leaves implementation-defined, as a unit: pick the target
-/// engine whose results a program must reproduce.
+/// The behaviours SQL leaves implementation-defined, as a unit: pick the target engine whose
+/// results a program must reproduce. (Named <c>NumericDialect</c> until it covered more than
+/// numbers.)
 /// </summary>
 /// <remarks>
 /// <para>What a dialect decides:</para>
@@ -31,7 +32,7 @@ namespace DbspNet.Sql.TypeSystem;
 /// It sits beside <see cref="NullCollation"/> and numeric-string coercion, the other two
 /// Feldera-compatibility switches.</para>
 /// </remarks>
-public enum NumericDialect
+public enum SqlDialect
 {
     /// <summary>DbspNet's long-standing behaviour: microsecond epoch casts, half-even decimal division,
     /// AVG of an integer as a DOUBLE.</summary>
@@ -43,22 +44,22 @@ public enum NumericDialect
 }
 
 /// <summary>
-/// The <see cref="NumericDialect"/> in force while a program is resolved. The resolver
+/// The <see cref="SqlDialect"/> in force while a program is resolved. The resolver
 /// stamps it onto the nodes it affects (<c>ResolvedCast.NumericEpochMillis</c>,
 /// <c>ResolvedBinary.DecimalDivisionTowardZero</c>), so both expression compilers read it
 /// from the plan and never from this thread-static.
 /// </summary>
-internal static class NumericDialectMode
+internal static class SqlDialectMode
 {
     [ThreadStatic]
-    private static NumericDialect _dialect;
+    private static SqlDialect _dialect;
 
-    /// <summary>The active dialect; <see cref="NumericDialect.Default"/> on an unset thread.</summary>
-    internal static NumericDialect Dialect
+    /// <summary>The active dialect; <see cref="SqlDialect.Default"/> on an unset thread.</summary>
+    internal static SqlDialect Dialect
     {
         get => _dialect;
         set => _dialect = value;
     }
 
-    internal static bool IsFeldera => _dialect == NumericDialect.Feldera;
+    internal static bool IsFeldera => _dialect == SqlDialect.Feldera;
 }

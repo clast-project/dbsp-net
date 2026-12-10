@@ -26,7 +26,7 @@ Robustness work that already exists:
   tick journal v1. The schema and operator-shape fingerprints in `SchemaFingerprint` and
   `SnapshotManifest` refuse a restore into a changed circuit.
 - **Input dialect.** `Sql/InvalidUtf8Tests`, `NullOnErrorAndJsonTests` and
-  `NumericDialect.Feldera`.
+  `SqlDialect.Feldera`.
 - **Resources.** Bounded memory with residency and mid-batch spilling (the forced and
   forced+critical suites), plus per-operator stats (`CollectStats`, `IIntrospectable`).
 - **Parallel failures.** `ParallelCircuit` aggregates worker exceptions and cancels the
@@ -301,8 +301,8 @@ about finding those failures before users do.
     rewrote it to DuckDB's replace-all, on the belief that we follow Feldera there; no generated
     value holds two matches, so only the rewrite's own rule test showed it was wrong.
   - *Dialect differences.* Each is a `DuckDbDifference`; the views it covers are counted per run
-    under its id. Where we differ from DuckDB we match Feldera, since our numeric dialect is
-    Feldera's (`NumericDialect.Feldera`):
+    under its id. Where we differ from DuckDB we match Feldera, since our dialect is
+    Feldera's (`SqlDialect.Feldera`):
     - `decimal-avg`: AVG(DECIMAL) is a DECIMAL of the argument's scale (Feldera); DuckDB's is a
       DOUBLE. Not compared (about 4% of decimal views).
     - `decimal-division`: DECIMAL / DECIMAL is a DECIMAL with Feldera's result scale; DuckDB's is a
@@ -558,7 +558,7 @@ about finding those failures before users do.
 
     `AVG` of an INTEGER was a class too (`avg-type`, 58 queries, all in `random/expr`): it was
     DOUBLE, and the corpus's answers need Calcite's INTEGER where an AVG sits in a COALESCE beside
-    integers. `NumericDialect.Feldera`, which the gate runs under, now types it as the argument
+    integers. `SqlDialect.Feldera`, which the gate runs under, now types it as the argument
     (sum over count, truncated toward zero); `Default` keeps DOUBLE, as DuckDB does. All 58 pass.
   - *Gate.* PR CI runs a vendored slice (select1–3 whole, 500 queries of select4, 1,000 of one
     file per `index/*` and `random/*` directory; 0.5 MB gzipped) and must match

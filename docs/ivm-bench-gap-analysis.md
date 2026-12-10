@@ -689,7 +689,7 @@ They need `duckdb<2`.
 ### Results
 
 At `792e8ac`, read correctly, 13 of 16 views were identical. Two of the three residuals were
-DbspNet differences, fixed in `fdaa90a` under `NumericDialect.Feldera`, which `DbspNetEngine`
+DbspNet differences, fixed in `fdaa90a` under `SqlDialect.Feldera`, which `DbspNetEngine`
 compiles with. Both behaviours are implementation-defined in SQL:
 
 | View | Diff at `792e8ac` | Cause | At `fdaa90a` |

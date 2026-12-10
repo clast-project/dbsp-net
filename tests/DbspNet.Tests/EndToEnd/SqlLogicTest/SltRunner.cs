@@ -203,7 +203,7 @@ internal sealed class SltRunner
                 throw new InvalidOperationException($"table {name} already exists");
             }
 
-            var resolved = SqlProgram.Resolve([.. _tables.Select(t => t.Ddl), sql], new HashSet<string>(), true, NullCollation.Low, NumericDialect.Feldera);
+            var resolved = SqlProgram.Resolve([.. _tables.Select(t => t.Ddl), sql], new HashSet<string>(), true, NullCollation.Low, SqlDialect.Feldera);
             var plan = resolved.Tables[^1];
             _tables.Add(new TableState(name, sql, plan.Schema));
             return;
@@ -217,7 +217,7 @@ internal sealed class SltRunner
                 throw new InvalidOperationException($"view {name} already exists");
             }
 
-            SqlProgram.Resolve([.. Ddl(), sql], new HashSet<string>(), true, NullCollation.Low, NumericDialect.Feldera);
+            SqlProgram.Resolve([.. Ddl(), sql], new HashSet<string>(), true, NullCollation.Low, SqlDialect.Feldera);
             _views.Add((name, sql));
             return;
         }
@@ -316,7 +316,7 @@ internal sealed class SltRunner
         // The source query as a view, then a projection that casts each of its columns to the target's. It is
         // a query like any other, so it gets the dialect's rewrites (a SELECT without FROM reads OneRow).
         selectSql = SltDialect.Query(selectSql);
-        var resolved = SqlProgram.Resolve([.. Ddl(), $"CREATE VIEW slt_insert_source AS {selectSql}"], new HashSet<string>(), true, NullCollation.Low, NumericDialect.Feldera);
+        var resolved = SqlProgram.Resolve([.. Ddl(), $"CREATE VIEW slt_insert_source AS {selectSql}"], new HashSet<string>(), true, NullCollation.Low, SqlDialect.Feldera);
         var source = resolved.Views[^1].Query.Schema;
         if (source.Count != columns.Count)
         {
@@ -362,7 +362,7 @@ internal sealed class SltRunner
         var statements = Ddl().ToList();
         statements.AddRange(extraViews.Select(v => $"CREATE VIEW {v.Name} AS {v.Sql}"));
         statements.Add($"CREATE VIEW slt_eval AS {select}");
-        var resolved = SqlProgram.Resolve(statements, new HashSet<string>(), true, NullCollation.Low, NumericDialect.Feldera);
+        var resolved = SqlProgram.Resolve(statements, new HashSet<string>(), true, NullCollation.Low, SqlDialect.Feldera);
         var state = _tables.ToDictionary(t => t.Name, t => t.State, StringComparer.OrdinalIgnoreCase);
         return EvaluateViews(resolved, state, "slt_eval");
     }
@@ -398,7 +398,7 @@ internal sealed class SltRunner
         ResolvedProgram resolved;
         try
         {
-            resolved = SqlProgram.Resolve(statements, outputs, true, NullCollation.Low, NumericDialect.Feldera);
+            resolved = SqlProgram.Resolve(statements, outputs, true, NullCollation.Low, SqlDialect.Feldera);
         }
         catch (Exception ex)
         {
@@ -520,7 +520,7 @@ internal sealed class SltRunner
     private ZSet<StructuralRow, Z64> RunTicks(
         List<string> statements, HashSet<string> outputs, ResolvedProgram resolved, List<List<Change>> ticks, ref bool incremental)
     {
-        var program = SqlProgram.Compile(statements, outputs, null, null, true, NullCollation.Low, NumericDialect.Feldera);
+        var program = SqlProgram.Compile(statements, outputs, null, null, true, NullCollation.Low, SqlDialect.Feldera);
         var state = _tables.ToDictionary(t => t.Name, _ => ZSet<StructuralRow, Z64>.Empty, StringComparer.OrdinalIgnoreCase);
         for (var t = 0; t < ticks.Count; t++)
         {

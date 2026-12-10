@@ -43,11 +43,11 @@ public sealed record ResolvedBinary(
 {
     /// <summary>
     /// A DECIMAL division cuts its quotient to the result scale toward zero, rather than
-    /// half-even (<see cref="NumericDialect.Feldera"/>). Captured from the dialect in force
+    /// half-even (<see cref="SqlDialect.Feldera"/>). Captured from the dialect in force
     /// when the node is built, which is during resolve. Ignored for any other operator or
     /// result type. A rewriter that rebuilds the node must use <c>with</c> to keep it.
     /// </summary>
-    public bool DecimalDivisionTowardZero { get; init; } = NumericDialectMode.IsFeldera;
+    public bool DecimalDivisionTowardZero { get; init; } = SqlDialectMode.IsFeldera;
 }
 
 public sealed record ResolvedUnary(
@@ -61,11 +61,11 @@ public sealed record ResolvedCast(ResolvedExpression Operand, SqlType Type, bool
 {
     /// <summary>
     /// A numeric-to-TIMESTAMP cast reads its operand as milliseconds since the epoch,
-    /// not microseconds (<see cref="NumericDialect.Feldera"/>). Captured from the dialect
+    /// not microseconds (<see cref="SqlDialect.Feldera"/>). Captured from the dialect
     /// in force when the node is built, which is during resolve. Ignored for any other
     /// cast. A rewriter that rebuilds the node must use <c>with</c> to keep it.
     /// </summary>
-    public bool NumericEpochMillis { get; init; } = NumericDialectMode.IsFeldera;
+    public bool NumericEpochMillis { get; init; } = SqlDialectMode.IsFeldera;
 }
 
 /// <summary>

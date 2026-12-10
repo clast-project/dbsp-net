@@ -646,7 +646,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
 
     private bool IsInteger => _resultType is SqlIntegerType or SqlBigintType;
 
-    /// <summary>The integer AVG (NumericDialect.Feldera): Σ / n truncated toward zero, in the
+    /// <summary>The integer AVG (SqlDialect.Feldera): Σ / n truncated toward zero, in the
     /// argument's type. NULL when the non-NULL rows' weights sum to zero, as for the other forms.</summary>
     private object? FinishInteger(Int128 sum, long count)
     {

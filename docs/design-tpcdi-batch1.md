@@ -1051,7 +1051,7 @@ computed from exact counters; "estimated" means computed from sampled types and 
      into the buffer as bytes, and build only the final `Utf8String`.
    - Cost: S–M.
    - Risk: `sk_trade_id` is an output column, so each cast's text must be byte-identical. Watch
-     timestamp formatting under `NumericDialect.Feldera`.
+     timestamp formatting under `SqlDialect.Feldera`.
 5. **Allocate a key row only for a new group: ~1.2 GiB, ~39M objects (estimated, after 1).**
    - Mechanism: indexed deltas take 24.8M rows into 5.17M groups, so 19.6M key rows are garbage on
      arrival.
@@ -1507,7 +1507,7 @@ committed; run `m0`) wrapped every `md5` over a `||` chain. It read
   - `DECIMAL(p, s)`: `DecimalText.TryFormat` into the buffer, as `DecimalRuntime.ToUtf8`.
   - `CONCAT_WS`'s buffer gains the same three.
   - Anything else, such as an interval or a function result, is still evaluated and its bytes copied.
-- Text casts do not depend on `NumericDialect`. The dialect changes values that reach a cast, such as
+- Text casts do not depend on `SqlDialect`. The dialect changes values that reach a cast, such as
   `CAST(bigint AS TIMESTAMP)`, but not how the cast formats them. The tests run both dialects anyway.
 - The temporary switch `DBSPNET_MD5_CONCAT` is gone. `BuiltinScalarFunctions.FusedMd5Concat`, an
   internal property that is always on, stays as the tests' route to the string path, as
@@ -1516,7 +1516,7 @@ committed; run `m0`) wrapped every `md5` over a `||` chain. It read
   varchar))`, has no `||`. It still takes the string path, for 2.8K rows (not counted above).
 
 **Tests (`FusedMd5ConcatTests`, 13 cases).**
-- Identity, string path against fused, under `NumericDialect.Default` and `Feldera`: 1,500 random rows
+- Identity, string path against fused, under `SqlDialect.Default` and `Feldera`: 1,500 random rows
   through seven query shapes.
   - Types: INT, BIGINT, DOUBLE, REAL, BOOLEAN, DATE, VARCHAR, TIMESTAMP, TIME, DECIMAL(10, 2) and
     DECIMAL(38, 10).

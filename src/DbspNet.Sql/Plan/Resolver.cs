@@ -6001,13 +6001,13 @@ public sealed class Resolver
                     throw new ResolveException("AVG requires a numeric argument");
                 }
 
-                // AVG of an integer is DOUBLE by default (as in DuckDB). NumericDialect.Feldera
+                // AVG of an integer is DOUBLE by default (as in DuckDB). SqlDialect.Feldera
                 // types it as the argument, as Calcite does: the mean of the group's integers,
                 // truncated toward zero (SqlAvgAggregator's integer form).
                 return argType switch
                 {
                     SqlDecimalType => argType.WithNullable(true),
-                    SqlIntegerType or SqlBigintType when NumericDialectMode.IsFeldera => argType.WithNullable(true),
+                    SqlIntegerType or SqlBigintType when SqlDialectMode.IsFeldera => argType.WithNullable(true),
                     _ => new SqlDoubleType(true),
                 };
             case AggregateKind.VarSamp:

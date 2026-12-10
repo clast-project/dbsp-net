@@ -3,7 +3,7 @@
 # "Mutation testing"; docs/design-robustness.md, Phase 1 item 4). Each is a semantic rule
 # undone; several are past fixes reverted. Format: scripts/ci/run_mutants.py.
 #
-# Left out on purpose: SqlAvgAggregator's integer form (NumericDialect.Feldera), BatchPlanEvaluator
+# Left out on purpose: SqlAvgAggregator's integer form (SqlDialect.Feldera), BatchPlanEvaluator
 # (the oracle), and Feldera's three-argument REGEXP_REPLACE (open: all matches or the first).
 
 # ---------------------------------------------------------------------------------------------

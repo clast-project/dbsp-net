@@ -29,9 +29,9 @@ public static class SqlProgram
         CompileOptions? options = null,
         bool numericStringCoercion = false,
         NullCollation nullCollation = NullCollation.High,
-        NumericDialect numericDialect = NumericDialect.Default)
+        SqlDialect dialect = SqlDialect.Default)
     {
-        var resolved = Resolve(statements, outputViews, numericStringCoercion, nullCollation, numericDialect);
+        var resolved = Resolve(statements, outputViews, numericStringCoercion, nullCollation, dialect);
         return PlanToCircuit.CompileProgram(resolved.Tables, resolved.Views, snapshotCodecs, options);
     }
 
@@ -55,9 +55,9 @@ public static class SqlProgram
         CompileOptions? options = null,
         bool numericStringCoercion = false,
         NullCollation nullCollation = NullCollation.High,
-        NumericDialect numericDialect = NumericDialect.Default)
+        SqlDialect dialect = SqlDialect.Default)
     {
-        var resolved = Resolve(statements, outputViews, numericStringCoercion, nullCollation, numericDialect);
+        var resolved = Resolve(statements, outputViews, numericStringCoercion, nullCollation, dialect);
         return PlanToCircuit.TryCompileProgramParallel(
             resolved.Tables, resolved.Views, workers, out compiled, snapshotCodecs, options);
     }
@@ -74,9 +74,9 @@ public static class SqlProgram
         CompileOptions? options = null,
         bool numericStringCoercion = false,
         NullCollation nullCollation = NullCollation.High,
-        NumericDialect numericDialect = NumericDialect.Default)
+        SqlDialect dialect = SqlDialect.Default)
     {
-        var resolved = Resolve(statements, outputViews, numericStringCoercion, nullCollation, numericDialect);
+        var resolved = Resolve(statements, outputViews, numericStringCoercion, nullCollation, dialect);
         return PlanToCircuit.ProgramParallelBlockers(resolved.Views, options);
     }
 
@@ -89,25 +89,25 @@ public static class SqlProgram
     /// off = PostgreSQL-faithful). <paramref name="nullCollation"/> selects the default NULL
     /// placement for a bare <c>ORDER BY</c> key (<see cref="NullCollation.High"/> =
     /// PostgreSQL/DuckDB default; <see cref="NullCollation.Low"/> = Calcite/Feldera).
-    /// <paramref name="numericDialect"/> selects the implementation-defined numeric
-    /// behaviours (epoch-cast unit, DECIMAL division rounding); see <see cref="NumericDialect"/>.
+    /// <paramref name="dialect"/> selects the implementation-defined behaviours (epoch-cast
+    /// unit, DECIMAL division rounding, AVG of an integer); see <see cref="SqlDialect"/>.
     /// </summary>
     public static ResolvedProgram Resolve(
         IReadOnlyList<string> statements,
         ISet<string> outputViews,
         bool numericStringCoercion = false,
         NullCollation nullCollation = NullCollation.High,
-        NumericDialect numericDialect = NumericDialect.Default)
+        SqlDialect dialect = SqlDialect.Default)
     {
         ArgumentNullException.ThrowIfNull(statements);
         ArgumentNullException.ThrowIfNull(outputViews);
 
         var previousCoercion = NumericStringCoercionMode.Enabled;
         var previousCollation = NullCollationMode.Collation;
-        var previousDialect = NumericDialectMode.Dialect;
+        var previousDialect = SqlDialectMode.Dialect;
         NumericStringCoercionMode.Enabled = numericStringCoercion;
         NullCollationMode.Collation = nullCollation;
-        NumericDialectMode.Dialect = numericDialect;
+        SqlDialectMode.Dialect = dialect;
         try
         {
             return ResolveCore(statements, outputViews);
@@ -116,7 +116,7 @@ public static class SqlProgram
         {
             NumericStringCoercionMode.Enabled = previousCoercion;
             NullCollationMode.Collation = previousCollation;
-            NumericDialectMode.Dialect = previousDialect;
+            SqlDialectMode.Dialect = previousDialect;
         }
     }
 

@@ -826,7 +826,7 @@ public static class TypedExpressionCompiler
         if (IsNumericNonDecimal(srcClr) && dstClr == typeof(Timestamp))
         {
             // CAST(numeric AS timestamp): microseconds since the epoch, or milliseconds
-            // under NumericDialect.Feldera. Same helper as the structural compiler.
+            // under SqlDialect.Feldera. Same helper as the structural compiler.
             return PropagateUnary(operand, op => SqlCasts.NumericToTimestamp(op, cast.NumericEpochMillis));
         }
 

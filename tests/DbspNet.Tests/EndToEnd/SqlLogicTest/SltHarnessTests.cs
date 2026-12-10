@@ -147,7 +147,7 @@ public sealed class SltHarnessTests
         Assert.False(SltClasses.IsIntegerOverflow(Assert.Throws<OverflowException>(own), ""));
     }
 
-    /// <summary>The query that was the AVG class: the gate runs under NumericDialect.Feldera, where AVG of an
+    /// <summary>The query that was the AVG class: the gate runs under SqlDialect.Feldera, where AVG of an
     /// INTEGER is an INTEGER as in Calcite, so -AVG(63) is -63 and 74 / -63 is -1.</summary>
     [Fact]
     public void AvgOfAnInteger_IsAnInteger_AsTheCorpusExpects()

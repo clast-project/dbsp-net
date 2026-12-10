@@ -240,7 +240,7 @@ internal static class CalciteRuleCensus
             var program = DbspNet.Sql.Compiler.SqlProgram.Compile(
                 statements, outputs, options: new DbspNet.Sql.Compiler.CompileOptions(),
                 numericStringCoercion: true, nullCollation: DbspNet.Sql.TypeSystem.NullCollation.Low,
-                numericDialect: DbspNet.Sql.TypeSystem.NumericDialect.Feldera);
+                dialect: DbspNet.Sql.TypeSystem.SqlDialect.Feldera);
             var views = DbspNet.Sql.Compiler.StateAttribution.ViewsOf(program.Circuit)
                         ?? throw new InvalidOperationException("no captured views");
             return new StateAttribution.Model(views);

@@ -127,7 +127,7 @@ public static partial class TypedPlanCompiler
             case AggregateKind.Avg when call.ResultType is SqlDoubleType:
                 return Linear(typeof(LinearDoubleAggregator<>), typeof(double?), true);
 
-            // AVG of an integer typed as the integer (NumericDialect.Feldera) has no linear
+            // AVG of an integer typed as the integer (SqlDialect.Feldera) has no linear
             // unit; the trace-backed operator's SqlAvgAggregator computes it.
 
             default:

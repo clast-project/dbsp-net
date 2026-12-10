@@ -11,23 +11,23 @@ using DbspNet.Sql.TypeSystem;
 namespace DbspNet.Tests.Sql;
 
 /// <summary>
-/// <see cref="NumericDialect"/>: the two implementation-defined numeric behaviours the
+/// <see cref="SqlDialect"/>: the two implementation-defined numeric behaviours the
 /// TPC-DI re-validation against Feldera turned up (issue #6). Each case runs on the
 /// structural compiler and, with <see cref="CompileOptions.TypeEligibleProgramViews"/>,
 /// on the typed one. Both read the flag the resolver stamped on the node.
 /// </summary>
-public class NumericDialectTests
+public class SqlDialectTests
 {
     public static TheoryData<bool> BothPaths => new() { false, true };
 
     private static object? EvalOne(
-        string ddl, string select, object?[] row, NumericDialect dialect, bool typed)
+        string ddl, string select, object?[] row, SqlDialect dialect, bool typed)
     {
         var prog = SqlProgram.Compile(
             [ddl, $"CREATE VIEW v AS {select}"],
             new HashSet<string>(StringComparer.Ordinal) { "v" },
             options: new CompileOptions { TypeEligibleProgramViews = typed },
-            numericDialect: dialect);
+            dialect: dialect);
         prog.Table("t").Insert(row);
         prog.Step();
         var live = prog.Outputs["v"].CurrentView.Where(e => e.Value.Value != 0).ToList();
@@ -42,7 +42,7 @@ public class NumericDialectTests
     {
         var ts = Assert.IsType<Timestamp>(EvalOne(
             "CREATE TABLE t (n BIGINT NOT NULL)", "SELECT CAST(n AS TIMESTAMP) FROM t",
-            [6440L], NumericDialect.Default, typed));
+            [6440L], SqlDialect.Default, typed));
         Assert.Equal(6440L, ts.Microseconds);
     }
 
@@ -53,7 +53,7 @@ public class NumericDialectTests
         // dim_account / dim_customer effective_timestamp. Feldera gives 00:00:06.44.
         var ts = Assert.IsType<Timestamp>(EvalOne(
             "CREATE TABLE t (n BIGINT NOT NULL)", "SELECT CAST(n AS TIMESTAMP) FROM t",
-            [6440L], NumericDialect.Feldera, typed));
+            [6440L], SqlDialect.Feldera, typed));
         Assert.Equal(6_440_000L, ts.Microseconds);
     }
 
@@ -62,11 +62,11 @@ public class NumericDialectTests
     {
         var ts = Assert.IsType<Timestamp>(EvalOne(
             "CREATE TABLE t (n INT)", "SELECT CAST(n AS TIMESTAMP) FROM t",
-            [-1500], NumericDialect.Feldera, typed));
+            [-1500], SqlDialect.Feldera, typed));
         Assert.Equal(-1_500_000L, ts.Microseconds);
         Assert.Null(EvalOne(
             "CREATE TABLE t (n INT)", "SELECT CAST(n AS TIMESTAMP) FROM t",
-            [null], NumericDialect.Feldera, typed));
+            [null], SqlDialect.Feldera, typed));
     }
 
     [Theory, MemberData(nameof(BothPaths))]
@@ -77,10 +77,10 @@ public class NumericDialectTests
         // multiply, so this pins the tie rule rather than float noise.
         Assert.Equal(2L, Assert.IsType<Timestamp>(EvalOne(
             "CREATE TABLE t (n DOUBLE NOT NULL)", "SELECT CAST(n AS TIMESTAMP) FROM t",
-            [0.0025], NumericDialect.Feldera, typed)).Microseconds);
+            [0.0025], SqlDialect.Feldera, typed)).Microseconds);
         Assert.Equal(1_500L, Assert.IsType<Timestamp>(EvalOne(
             "CREATE TABLE t (n DOUBLE NOT NULL)", "SELECT CAST(n AS TIMESTAMP) FROM t",
-            [1.5], NumericDialect.Feldera, typed)).Microseconds);
+            [1.5], SqlDialect.Feldera, typed)).Microseconds);
     }
 
     // ---- DECIMAL division: half-even by default, toward zero under Feldera ----
@@ -95,15 +95,15 @@ public class NumericDialectTests
     [Theory, MemberData(nameof(BothPaths))]
     public void DecimalDivide_Default_RoundsHalfEven(bool typed)
     {
-        Assert.Matches("^6+7$", Digits(EvalOne(DivDdl, DivSelect, [2L, 3L], NumericDialect.Default, typed)));
-        Assert.Matches("^-6+7$", Digits(EvalOne(DivDdl, DivSelect, [-2L, 3L], NumericDialect.Default, typed)));
+        Assert.Matches("^6+7$", Digits(EvalOne(DivDdl, DivSelect, [2L, 3L], SqlDialect.Default, typed)));
+        Assert.Matches("^-6+7$", Digits(EvalOne(DivDdl, DivSelect, [-2L, 3L], SqlDialect.Default, typed)));
     }
 
     [Theory, MemberData(nameof(BothPaths))]
     public void DecimalDivide_Feldera_TruncatesTowardZero(bool typed)
     {
-        Assert.Matches("^6+$", Digits(EvalOne(DivDdl, DivSelect, [2L, 3L], NumericDialect.Feldera, typed)));
-        Assert.Matches("^-6+$", Digits(EvalOne(DivDdl, DivSelect, [-2L, 3L], NumericDialect.Feldera, typed)));
+        Assert.Matches("^6+$", Digits(EvalOne(DivDdl, DivSelect, [2L, 3L], SqlDialect.Feldera, typed)));
+        Assert.Matches("^-6+$", Digits(EvalOne(DivDdl, DivSelect, [-2L, 3L], SqlDialect.Feldera, typed)));
     }
 
     [Theory, MemberData(nameof(BothPaths))]
@@ -117,8 +117,8 @@ public class NumericDialectTests
         const string select = "SELECT ROUND(v * 100.0 / NULLIF(total, 0), 4) FROM t";
         object?[] row = [375_022_299_280L, 641_612_352_619_912L];
         // Mantissas at the result's scale 6 (the parquet column is DECIMAL(38,6)).
-        Assert.Equal("58400", Digits(EvalOne(ddl, select, row, NumericDialect.Feldera, typed)));
-        Assert.Equal("58500", Digits(EvalOne(ddl, select, row, NumericDialect.Default, typed)));
+        Assert.Equal("58400", Digits(EvalOne(ddl, select, row, SqlDialect.Feldera, typed)));
+        Assert.Equal("58500", Digits(EvalOne(ddl, select, row, SqlDialect.Default, typed)));
     }
 
     [Fact]
@@ -127,7 +127,7 @@ public class NumericDialectTests
         var prog = SqlProgram.Compile(
             [DivDdl, $"CREATE VIEW v AS {DivSelect}"],
             new HashSet<string>(StringComparer.Ordinal) { "v" },
-            numericDialect: NumericDialect.Feldera);
+            dialect: SqlDialect.Feldera);
         prog.Table("t").Insert(1L, 0L);
         Assert.ThrowsAny<DivideByZeroException>(() => prog.Step());
     }
@@ -149,7 +149,7 @@ public class NumericDialectTests
                 "AND CAST(r.n AS TIMESTAMP) = TIMESTAMP '1970-01-01 00:00:06.44'",
             ],
             new HashSet<string>(StringComparer.Ordinal) { "v" },
-            numericDialect: NumericDialect.Feldera);
+            dialect: SqlDialect.Feldera);
         prog.Table("l").Insert(1, "x");
         prog.Table("r").Insert(1, 2L, 3L, 6440L);
         prog.Step();
@@ -172,7 +172,7 @@ public class NumericDialectTests
                 "WHERE da / b < 0.6666666666665 AND CAST(n AS TIMESTAMP) = TIMESTAMP '1970-01-01 00:00:06.44'",
             ],
             new HashSet<string>(StringComparer.Ordinal) { "v" },
-            numericDialect: NumericDialect.Feldera);
+            dialect: SqlDialect.Feldera);
         prog.Table("t").Insert(2L, 3L, 6440L);
         prog.Step();
         var live = prog.Outputs["v"].CurrentView.Where(e => e.Value.Value != 0).ToList();
@@ -192,13 +192,13 @@ public class NumericDialectTests
     // ---- AVG of an integer: DOUBLE by default, the argument's type under Feldera ----
 
     // With snapshot codecs, so a typed GROUP BY of COUNT/SUM/AVG takes the trace-free linear aggregate.
-    private static CompiledProgram AvgProgram(string ddl, string select, NumericDialect dialect, bool typed)
+    private static CompiledProgram AvgProgram(string ddl, string select, SqlDialect dialect, bool typed)
         => SqlProgram.Compile(
             [ddl, $"CREATE VIEW v AS {select}"],
             new HashSet<string>(StringComparer.Ordinal) { "v" },
             DbspNet.Persistence.ArrowSqlSnapshotCodecs.Instance,
             options: new CompileOptions { TypeEligibleProgramViews = typed },
-            numericDialect: dialect);
+            dialect: dialect);
 
     /// <summary>The view's live rows, as (group key, AVG) sorted by key.</summary>
     private static List<(object? Key, object? Avg)> AvgRows(CompiledProgram prog)
@@ -210,7 +210,7 @@ public class NumericDialectTests
     public void AvgOfAnInteger_Default_IsADouble(bool typed)
     {
         var prog = AvgProgram("CREATE TABLE t (k INTEGER NOT NULL, x INTEGER)", "SELECT k, AVG(x) FROM t GROUP BY k",
-            NumericDialect.Default, typed);
+            SqlDialect.Default, typed);
         Assert.IsType<SqlDoubleType>(prog.Outputs["v"].Schema.Columns[1].Type);
         prog.Table("t").Insert(1, 1);
         prog.Table("t").Insert(1, 2);
@@ -224,7 +224,7 @@ public class NumericDialectTests
         // Calcite types AVG(INTEGER) as INTEGER, and Feldera divides the sum by the count
         // as integers: 3/2 is 1, and -3/2 is -1 (toward zero, not -2). NULLs are not counted.
         var prog = AvgProgram("CREATE TABLE t (k INTEGER NOT NULL, x INTEGER)", "SELECT k, AVG(x) FROM t GROUP BY k",
-            NumericDialect.Feldera, typed);
+            SqlDialect.Feldera, typed);
         var type = prog.Outputs["v"].Schema.Columns[1].Type;
         Assert.IsType<SqlIntegerType>(type);
         Assert.True(type.Nullable);
@@ -245,7 +245,7 @@ public class NumericDialectTests
         // Σ of two BIGINT maxima overflows a long; Feldera sums in a wider integer, so the
         // mean is the maximum itself.
         var prog = AvgProgram("CREATE TABLE t (k INTEGER NOT NULL, x BIGINT NOT NULL)", "SELECT k, AVG(x) FROM t GROUP BY k",
-            NumericDialect.Feldera, typed);
+            SqlDialect.Feldera, typed);
         Assert.IsType<SqlBigintType>(prog.Outputs["v"].Schema.Columns[1].Type);
         prog.Table("t").Insert(1, long.MaxValue);
         prog.Table("t").Insert(1, long.MaxValue - 1);
@@ -259,7 +259,7 @@ public class NumericDialectTests
     public void AvgOfAnInteger_Feldera_FollowsInsertsAndDeletes(bool typed)
     {
         var prog = AvgProgram("CREATE TABLE t (k INTEGER NOT NULL, x INTEGER)", "SELECT k, AVG(x) FROM t GROUP BY k",
-            NumericDialect.Feldera, typed);
+            SqlDialect.Feldera, typed);
         prog.Table("t").Insert(1, 4);
         prog.Table("t").Insert(1, 7);
         prog.Step();
@@ -285,7 +285,7 @@ public class NumericDialectTests
     {
         var prog = AvgProgram(
             "CREATE TABLE t (k INTEGER NOT NULL, x INTEGER NOT NULL)",
-            "SELECT x, AVG(x) OVER (PARTITION BY k) AS m FROM t", NumericDialect.Feldera, typed);
+            "SELECT x, AVG(x) OVER (PARTITION BY k) AS m FROM t", SqlDialect.Feldera, typed);
         Assert.IsType<SqlIntegerType>(prog.Outputs["v"].Schema.Columns[1].Type);
         prog.Table("t").Insert(1, 1);
         prog.Table("t").Insert(1, 4);
@@ -296,7 +296,7 @@ public class NumericDialectTests
     [Theory, MemberData(nameof(BothPaths))]
     public void AvgOfADecimalOrDouble_IsTheSameInBothDialects(bool typed)
     {
-        foreach (var dialect in new[] { NumericDialect.Default, NumericDialect.Feldera })
+        foreach (var dialect in new[] { SqlDialect.Default, SqlDialect.Feldera })
         {
             var prog = AvgProgram(
                 "CREATE TABLE t (k INTEGER NOT NULL, d DOUBLE NOT NULL, m DECIMAL(9,2) NOT NULL)",

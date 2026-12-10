@@ -47,11 +47,11 @@ public class FusedMd5ConcatTests
         "md5(concat_ws('|', cast(ts as text), cast(w as text))) AS k FROM t",
     };
 
-    private static CompiledQuery Compile(string query, bool fused, NumericDialect dialect)
+    private static CompiledQuery Compile(string query, bool fused, SqlDialect dialect)
     {
-        var saved = (BuiltinScalarFunctions.FusedMd5Concat, NumericDialectMode.Dialect);
+        var saved = (BuiltinScalarFunctions.FusedMd5Concat, SqlDialectMode.Dialect);
         BuiltinScalarFunctions.FusedMd5Concat = fused;
-        NumericDialectMode.Dialect = dialect;
+        SqlDialectMode.Dialect = dialect;
         try
         {
             var resolver = new Resolver(new Catalog());
@@ -61,7 +61,7 @@ public class FusedMd5ConcatTests
         }
         finally
         {
-            (BuiltinScalarFunctions.FusedMd5Concat, NumericDialectMode.Dialect) = saved;
+            (BuiltinScalarFunctions.FusedMd5Concat, SqlDialectMode.Dialect) = saved;
         }
     }
 
@@ -108,7 +108,7 @@ public class FusedMd5ConcatTests
     [MemberData(nameof(Queries))]
     public void Fused_md5_matches_the_string_path(string query)
     {
-        foreach (var dialect in new[] { NumericDialect.Default, NumericDialect.Feldera })
+        foreach (var dialect in new[] { SqlDialect.Default, SqlDialect.Feldera })
         {
             var plain = Compile(query, fused: false, dialect);
             var fused = Compile(query, fused: true, dialect);
@@ -127,7 +127,7 @@ public class FusedMd5ConcatTests
     [InlineData(true)]
     public void The_digest_is_md5_of_the_joined_text(bool fused)
     {
-        var q = Compile("SELECT " + Key("i", "ts", "m", "s", "tm") + " AS k FROM t", fused, NumericDialect.Feldera);
+        var q = Compile("SELECT " + Key("i", "ts", "m", "s", "tm") + " AS k FROM t", fused, SqlDialect.Feldera);
         q.Table("t").Insert(7, null, null, null, null, null, null, Timestamp.Parse("2015-07-21 10:00:00.120"), null, "-0.10", null);
         q.Step();
         var expected = Hex(
@@ -145,7 +145,7 @@ public class FusedMd5ConcatTests
     {
         foreach (var fused in new[] { false, true })
         {
-            var q = Compile("SELECT md5(coalesce(s || cast(i as varchar), 'none') || '-') AS k FROM t", fused, NumericDialect.Default);
+            var q = Compile("SELECT md5(coalesce(s || cast(i as varchar), 'none') || '-') AS k FROM t", fused, SqlDialect.Default);
             q.Table("t").Insert(5, null, null, null, null, null, null, null, null, null, null);
             q.Step();
             Assert.Equal(Hex("none-"u8), ((Utf8String)Assert.Single(q.Current).Key[0]!).ToStringDecoded());
@@ -157,7 +157,7 @@ public class FusedMd5ConcatTests
     {
         foreach (var fused in new[] { false, true })
         {
-            var q = Compile("SELECT md5(cast(i as varchar) || '-' || s) AS k FROM t", fused, NumericDialect.Default);
+            var q = Compile("SELECT md5(cast(i as varchar) || '-' || s) AS k FROM t", fused, SqlDialect.Default);
             q.Table("t").Insert(1, null, null, null, null, null, null, null, null, null, null);
             q.Step();
             Assert.Null(Assert.Single(q.Current).Key[0]);
@@ -172,19 +172,19 @@ public class FusedMd5ConcatTests
         var huge = new Timestamp(long.MaxValue / 10);
         foreach (var fused in new[] { false, true })
         {
-            var q = Compile("SELECT md5(coalesce(try_cast(ts as varchar), 'bad') || '-' || 'x') AS k FROM t", fused, NumericDialect.Default);
+            var q = Compile("SELECT md5(coalesce(try_cast(ts as varchar), 'bad') || '-' || 'x') AS k FROM t", fused, SqlDialect.Default);
             q.Table("t").Insert(1, null, null, null, null, null, null, huge, null, null, null);
             q.Step();
             var expected = Hex("bad-x"u8);
             Assert.Equal(expected, ((Utf8String)Assert.Single(q.Current).Key[0]!).ToStringDecoded());
 
-            var strict = Compile("SELECT md5(cast(ts as varchar) || '-' || 'x') AS k FROM t", fused, NumericDialect.Default);
+            var strict = Compile("SELECT md5(cast(ts as varchar) || '-' || 'x') AS k FROM t", fused, SqlDialect.Default);
             strict.Table("t").Insert(1, null, null, null, null, null, null, huge, null, null, null);
             Assert.ThrowsAny<ArgumentException>(() => strict.Step());
 
             // Every part is evaluated, as the string path evaluates its argument array: a NULL part before
             // a failing one does not hide the failure.
-            var after = Compile("SELECT md5(s || '-' || cast(ts as varchar)) AS k FROM t", fused, NumericDialect.Default);
+            var after = Compile("SELECT md5(s || '-' || cast(ts as varchar)) AS k FROM t", fused, SqlDialect.Default);
             after.Table("t").Insert(1, null, null, null, null, null, null, huge, null, null, null);
             Assert.ThrowsAny<ArgumentException>(() => after.Step());
         }
