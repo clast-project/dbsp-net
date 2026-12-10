@@ -249,7 +249,8 @@ about finding those failures before users do.
       a projection or a join pruning that keeps the keys and arguments does not change.
       - *Where it lives.* Per-group state that sums each value's weight
         (`SignedPresenceAggregators.cs`: `ValueWeights` for the structural per-value MIN/MAX,
-        COUNT(DISTINCT) and APPROX_COUNT_DISTINCT; `SortedValueCounts<T>.AddNet` and
+        COUNT(DISTINCT) and APPROX_COUNT_DISTINCT; `SortedValueCounts<T>.AddPositive` (with
+        `NegativeWeights<T>` once a value goes below zero) and
         `DistinctWeightTable<T>` for the typed ones; SUM's `summedWeightPresence` flag). The
         compilers pick them only under the setting: the structural factory (program serial and
         parallel, single query, spine and flat state, window aggregates), the typed compiler
@@ -268,6 +269,13 @@ about finding those failures before users do.
         non-negative input), and so are its plans. The `MayRaise` guards (item 9 below) stay: they
         are about errors, not presence. Outer joins stay unpruned under the setting; their padding
         is a per-row match test of its own, not part of #25.
+        SUM's own checked arithmetic is not a `MayRaise` case (PR #35 review): rows (y = 2^63-1)
+        at +2 and -2 that differ only in a dropped column overflow `y·w` in the plan as written
+        and cancel once narrowed, which returns the in-range sum. That was already true of a NOT
+        NULL SUM under the setting, and Calcite's projection pushdown gives Feldera the narrowed
+        plan. A running checked sum's overflow also depends on fold order, so no plan makes it a
+        function of the data. Guarding it would block narrowing and join pruning below every
+        integer and DECIMAL SUM under the setting.
       - *Feldera, where we differ.* Its MIN and MAX (`Min`/`MinSome1` over a value-indexed trace)
         take a value whose summed weight is non-zero, so a value held only at -1 counts; ours, like
         its COUNT(DISTINCT), needs it positive. Its DOUBLE SUM is a fold (`NonLinearAggregate`),
@@ -286,14 +294,14 @@ about finding those failures before users do.
         consolidates the cancelling rows first, and the first mutation run found the per-row
         COUNT(DISTINCT) forms survived there. Item 4's `SignedInputs_AggregateOverAJoin` now expects the per-value answers. The
         random-program generator's signed mode retracts, half the time, a live row with one column
-        changed, so the nightly makes this shape on purpose. 17 must-kill mutants (`signed-*`,
-        `value-weights-*`, `sorted-net-nonzero-is-present`, the SUM rule's,
+        changed, so the nightly makes this shape on purpose. 18 must-kill mutants (`signed-*`,
+        `value-weights-*`, `sorted-run-keeps-negative`, `negative-weights-forgotten`, the SUM rule's,
         `opt-signed-presence-blocks-narrowing`), and
         `opt-min-not-presence` is must-kill.
       - *Cost under the setting* (Nexmark B/ev gate run with `DBSPNET_SIGNED_INPUTS=on`, M4): q4,
         the gate's one query with a presence aggregate (a MAX per auction), allocates 860.3 B/ev
         against 821.5 before (+4.7%): each group keeps a sorted run of (value, summed weight)
-        (`SortedValueCounts<T>.AddNet`, unboxed) where the default form keeps (best, count) until
+        (`SortedValueCounts<T>.AddPositive`, unboxed) where the default form keeps (best, count) until
         its best is retracted. A first cut over a boxed `Dictionary` + `SortedSet` cost +14%. The
         other nine queries are byte-identical, and so is every query in the default build. The
         typed COUNT(DISTINCT) keeps an unboxed `DistinctWeightTable<T>` per call; the structural
@@ -727,7 +735,7 @@ about finding those failures before users do.
     as equivalent.
   - *Decided since.* `opt-min-not-presence` (taking MIN out of the presence-aggregate gate) was
     `expect = "open"` while #25 was undecided. The gate now governs the default build only, and a
-    plan test pins it (`SignedPresenceTests.Narrowing_*`), so it is must-kill. #25 added 17 more
+    plan test pins it (`SignedPresenceTests.Narrowing_*`), so it is must-kill. #25 added 18 more
     and retired the two that removed PR #22's guard (`opt-signed-join-pruning-ignores-presence`,
     `opt-signed-nullable-sum-not-presence`), whose code is gone. Division by ±0 (#23) and SIGN
     (#24), decided 2026-12-10, have must-kill mutants (`expr-divide-by-negative-zero`,

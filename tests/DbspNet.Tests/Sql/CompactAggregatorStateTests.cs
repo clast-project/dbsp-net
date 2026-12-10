@@ -531,4 +531,41 @@ public sealed class CompactAggregatorStateTests : IDisposable
         Assert.Equal(0, table.Count);
         Assert.All(table.Distinct, d => Assert.Equal(0, d));
     }
+
+    /// <summary>
+    /// Typed per-value MIN/MAX under SIGNED_INPUTS (#25, PR #35 review): a value whose summed weight
+    /// is below zero stays out of the sorted run, so MIN/MAX read the run's ends instead of scanning
+    /// past negative entries, and its sum is still known when it climbs back.
+    /// </summary>
+    [Fact]
+    public void SignedPositiveRun_KeepsNegativeValuesOut()
+    {
+        var run = new SortedValueCounts<long>();
+        Dictionary<long, long>? negative = null;
+
+        // Retract 1,000 values never inserted: nothing enters the run.
+        for (var v = 0L; v < 1_000; v++)
+        {
+            NegativeWeights<long>.Add(run, ref negative, v, -1);
+        }
+
+        Assert.True(run.IsEmpty);
+        Assert.Equal(1_000, negative!.Count);
+
+        // +1 on value 5 cancels it (absent), +2 on value 7 makes it present at net 1.
+        NegativeWeights<long>.Add(run, ref negative, 5, 1);
+        NegativeWeights<long>.Add(run, ref negative, 7, 2);
+        Assert.Equal(1, run.DistinctCount);
+        Assert.Equal(7L, run.Min);
+        Assert.DoesNotContain(5L, negative!.Keys);
+
+        // A present value taken below zero leaves the run and is remembered.
+        NegativeWeights<long>.Add(run, ref negative, 2_000, 1);
+        NegativeWeights<long>.Add(run, ref negative, 2_000, -3);
+        Assert.Equal(7L, run.Max);
+        Assert.Equal(-2, negative![2_000]);
+        NegativeWeights<long>.Add(run, ref negative, 2_000, 3);
+        Assert.Equal(2_000L, run.Max);
+        Assert.Equal([(7L, 1L), (2_000L, 1L)], run.Entries());
+    }
 }

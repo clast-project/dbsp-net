@@ -988,14 +988,22 @@ replace = '''
 tests   = "FullyQualifiedName~SignedPresenceTests"
 expect  = "killed"
 
-# The typed sorted run's MIN/MAX takes a value of negative summed weight.
+# The typed sorted run keeps a value whose summed weight went below zero, so MIN/MAX can take it.
 [[mutant]]
-id      = "sorted-net-nonzero-is-present"
+id      = "sorted-run-keeps-negative"
 file    = "src/DbspNet.Sql/Compiler/TypedCompactAggregatorState.cs"
-find    = "                if (c.Entries[j].Count > 0)"
-replace = "                if (c.Entries[j].Count != 0)"
-count   = 2
-tests   = "FullyQualifiedName~SignedPresenceTests"
+find    = "        if (after <= 0)"
+replace = "        if (after == 0)"
+tests   = "FullyQualifiedName~SignedPresenceTests|FullyQualifiedName~CompactAggregatorStateTests.SignedPositiveRun"
+expect  = "killed"
+
+# A value's negative summed weight forgotten, so a later +1 makes it present.
+[[mutant]]
+id      = "negative-weights-forgotten"
+file    = "src/DbspNet.Sql/Compiler/SignedPresenceAggregators.cs"
+find    = "            (negative ??= new Dictionary<T, long>())[v] = after;"
+replace = "            negative ??= new Dictionary<T, long>();"
+tests   = "FullyQualifiedName~SignedPresenceTests|FullyQualifiedName~CompactAggregatorStateTests.SignedPositiveRun"
 expect  = "killed"
 
 # A value whose summed weight drops to zero stays the MIN/MAX.

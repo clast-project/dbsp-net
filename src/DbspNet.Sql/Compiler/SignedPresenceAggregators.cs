@@ -309,9 +309,13 @@ internal sealed class TypedApproxCountDistinctPerValueAggregator<TIn> : TypedSql
     }
 }
 
-/// <summary>Typed MIN/MAX under SIGNED_INPUTS over an unboxed value type: a sorted run of each
-/// value's summed weight (<see cref="SortedValueCounts{T}.AddNet"/>), so no value is boxed per row.
-/// An argument this can't type compiles on the structural path.</summary>
+/// <summary>
+/// Typed MIN/MAX under SIGNED_INPUTS over an unboxed value type. The state is a sorted run of the
+/// values whose summed weight is positive (<see cref="SortedValueCounts{T}.AddPositive"/>), so the
+/// result is an end of the run, plus, once some value's sum goes below zero, a side table of those
+/// (<see cref="NegativeWeights{T}"/>); a group that never goes negative keeps only the run. An
+/// argument this can't type compiles on the structural path.
+/// </summary>
 internal sealed class TypedMinMaxPerValueAggregator<TIn, T> : TypedSqlAggregator<TIn>
     where TIn : notnull
     where T : struct, IComparable<T>
@@ -331,16 +335,17 @@ internal sealed class TypedMinMaxPerValueAggregator<TIn, T> : TypedSqlAggregator
     {
         if (!ValueWeights.AllPositive(rows))
         {
-            var s = new SortedValueCounts<T>();
+            var run = new SortedValueCounts<T>();
+            Dictionary<T, long>? negative = null;
             foreach (var (row, w) in rows)
             {
                 if (_argExtract(row) is { } v)
                 {
-                    s.AddNet(v, w.Value);
+                    NegativeWeights<T>.Add(run, ref negative, v, w.Value);
                 }
             }
 
-            return Result(s);
+            return Result(run);
         }
 
         var any = false;
@@ -365,24 +370,77 @@ internal sealed class TypedMinMaxPerValueAggregator<TIn, T> : TypedSqlAggregator
 
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
     {
-        var s = state as SortedValueCounts<T> ?? new SortedValueCounts<T>();
+        var withNegative = state as NegativeWeights<T>;
+        var run = withNegative?.Run ?? state as SortedValueCounts<T> ?? new SortedValueCounts<T>();
+        var negative = withNegative?.Negative;
         foreach (var (row, w) in delta)
         {
             if (_argExtract(row) is { } v)
             {
-                s.AddNet(v, w.Value);
+                NegativeWeights<T>.Add(run, ref negative, v, w.Value);
             }
         }
 
-        state = s.IsEmpty ? null : s;
-        return Result(s);
+        if (negative is { Count: > 0 })
+        {
+            withNegative ??= new NegativeWeights<T>(run);
+            withNegative.Negative = negative;
+            state = withNegative;
+        }
+        else
+        {
+            state = run.IsEmpty ? null : run;
+        }
+
+        return Result(run);
     }
 
-    private object? Result(SortedValueCounts<T> s)
+    private object? Result(SortedValueCounts<T> run) => run.IsEmpty ? null : _wantMin ? run.Min : run.Max;
+}
+
+/// <summary>A typed per-value MIN/MAX group's state once some value's summed weight is negative:
+/// the run of positive values and a table of the negative ones.</summary>
+internal sealed class NegativeWeights<T>
+    where T : struct, IComparable<T>
+{
+    public NegativeWeights(SortedValueCounts<T> run) => Run = run;
+
+    public SortedValueCounts<T> Run { get; }
+
+    public Dictionary<T, long>? Negative { get; set; }
+
+    /// <summary>Add <paramref name="weight"/> to <paramref name="v"/>'s summed weight, in the run
+    /// while it is positive and in <paramref name="negative"/> while it is below zero.</summary>
+    public static void Add(SortedValueCounts<T> run, ref Dictionary<T, long>? negative, T v, long weight)
     {
-        T v;
-        var found = _wantMin ? s.TryPositiveMin(out v) : s.TryPositiveMax(out v);
-        return found ? v : null;
+        if (weight == 0)
+        {
+            return;
+        }
+
+        if (negative is not null && negative.TryGetValue(v, out var sum))
+        {
+            sum = checked(sum + weight);
+            if (sum < 0)
+            {
+                negative[v] = sum;
+                return;
+            }
+
+            negative.Remove(v);
+            if (sum > 0)
+            {
+                run.AddPositive(v, sum);
+            }
+
+            return;
+        }
+
+        var after = run.AddPositive(v, weight);
+        if (after < 0)
+        {
+            (negative ??= new Dictionary<T, long>())[v] = after;
+        }
     }
 }
 

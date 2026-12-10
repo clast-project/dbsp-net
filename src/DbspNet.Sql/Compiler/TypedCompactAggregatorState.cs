@@ -675,30 +675,29 @@ internal sealed class SortedValueCounts<T>
     }
 
     /// <summary>
-    /// Net-weight mode, for MIN/MAX under DBSPNET_SIGNED_INPUTS (#25): add <paramref name="weight"/>
-    /// to <paramref name="v"/>'s summed weight, dropping the value when it reaches zero. A value is
-    /// present while its sum is positive (<see cref="TryPositiveMin"/>, <see cref="TryPositiveMax"/>).
-    /// Not to be mixed with <see cref="Add"/> / <see cref="Remove"/>, which count rows. (No field
-    /// is added for it: the default build's promoted MIN/MAX state keeps its size.)
+    /// Positive-net mode, for MIN/MAX under DBSPNET_SIGNED_INPUTS (#25): add <paramref name="weight"/>
+    /// to <paramref name="v"/>'s summed weight (zero when absent) and return the sum. Only a positive
+    /// sum is kept, so <see cref="Min"/> and <see cref="Max"/> are the present extremes; the caller
+    /// keeps a negative one elsewhere. Not to be mixed with <see cref="Add"/> / <see cref="Remove"/>,
+    /// which count rows.
     /// </summary>
-    public void AddNet(T v, long weight)
+    public long AddPositive(T v, long weight)
     {
-        if (weight == 0)
-        {
-            return;
-        }
-
         var ci = _chunkCount == 1 ? 0 : ChunkFor(v);
         var c = _chunks[ci];
         var idx = c.Size == 0 ? ~0 : Search(c, v);
         if (idx < 0)
         {
-            InsertAt(ci, c, ~idx, v, weight);
-            return;
+            if (weight > 0)
+            {
+                InsertAt(ci, c, ~idx, v, weight);
+            }
+
+            return weight;
         }
 
         var after = checked(c.Entries[idx].Count + weight);
-        if (after == 0)
+        if (after <= 0)
         {
             RemoveAt(ci, c, idx);
         }
@@ -706,46 +705,8 @@ internal sealed class SortedValueCounts<T>
         {
             c.Entries[idx].Count = after;
         }
-    }
 
-    /// <summary>Net-weight mode: the smallest value whose summed weight is positive.</summary>
-    public bool TryPositiveMin(out T value)
-    {
-        for (var i = 0; i < _chunkCount; i++)
-        {
-            var c = _chunks[i];
-            for (var j = 0; j < c.Size; j++)
-            {
-                if (c.Entries[j].Count > 0)
-                {
-                    value = c.Entries[j].Value;
-                    return true;
-                }
-            }
-        }
-
-        value = default;
-        return false;
-    }
-
-    /// <summary>Net-weight mode: the largest value whose summed weight is positive.</summary>
-    public bool TryPositiveMax(out T value)
-    {
-        for (var i = _chunkCount - 1; i >= 0; i--)
-        {
-            var c = _chunks[i];
-            for (var j = c.Size - 1; j >= 0; j--)
-            {
-                if (c.Entries[j].Count > 0)
-                {
-                    value = c.Entries[j].Value;
-                    return true;
-                }
-            }
-        }
-
-        value = default;
-        return false;
+        return after;
     }
 
     // Merge chunk ci into its smaller neighbour when the two fit in half a chunk,
