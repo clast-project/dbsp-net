@@ -2167,17 +2167,17 @@ internal static class SqlPatternMatch
             (pattern, escape, caseInsensitive, similar),
             static k => Build(k.Pattern, k.Escape, k.Ci, k.Similar));
 
+    /// <summary>Whether UTF-16 index <paramref name="i"/> falls between the halves of a surrogate
+    /// pair: a position no code-point regex engine (PostgreSQL, Rust) can match at.</summary>
+    public static bool IsInsideSurrogatePair(string s, int i) =>
+        i > 0 && i < s.Length && char.IsHighSurrogate(s[i - 1]) && char.IsLowSurrogate(s[i]);
+
     /// <summary>
     /// Compile (and cache) a POSIX-style regex for the <c>REGEXP_*</c>
     /// functions. Unlike LIKE / SIMILAR TO these are substring matches, so the
     /// pattern is <b>not</b> anchored; it is handed to .NET's engine directly
     /// (POSIX ERE is, for the common constructs, a subset of .NET's syntax).
     /// </summary>
-    /// <summary>Whether UTF-16 index <paramref name="i"/> falls between the halves of a surrogate
-    /// pair: a position no code-point regex engine (PostgreSQL, Rust) can match at.</summary>
-    public static bool IsInsideSurrogatePair(string s, int i) =>
-        i > 0 && i < s.Length && char.IsHighSurrogate(s[i - 1]) && char.IsLowSurrogate(s[i]);
-
     public static Regex CompileRegex(string pattern, RegexOptions options) =>
         PosixCache.GetOrAdd((pattern, options), static k => new Regex(k.Pattern, k.Options));
 
