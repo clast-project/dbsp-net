@@ -155,6 +155,83 @@ public sealed class RandomProgramFindingsTests
     }
 
     /// <summary>
+    /// DOUBLE and REAL division followed IEEE, so <c>1 / x</c> was -Infinity for -0.0 and +Infinity for
+    /// 0.0. The two are one value under row equality and a Z-set keeps whichever it saw first, so the
+    /// batch oracle (whose table held (1, -0.0) twice) and the incremental program (each tick divided on
+    /// its own) disagreed, as CAST did before the test above. A -0.0 divisor now divides as +0.0 (#23).
+    /// </summary>
+    [Theory]
+    [InlineData("1e0 / x")]
+    [InlineData("CAST(-2 AS REAL) / CAST(x AS REAL)")]
+    public void NegativeZeroDivisor_DividesAsZero_SoTheQuotientIsTheSameForEqualValues(string expression)
+    {
+        string[] ddl = ["CREATE TABLE a (k INT, x DOUBLE)"];
+        var sql = $"SELECT k, {expression} AS e FROM a";
+        var isDouble = expression.StartsWith("1e0", StringComparison.Ordinal);
+        var inf = isDouble ? "dInfinity" : "f-Infinity";
+        var results = RunAll(ddl, sql, "a", [([1, -0.0], 1), ([1, 0.0], 1)]);
+        Assert.Equal(isDouble, results.ContainsKey("typed")); // the typed compiler takes no REAL cast
+        AllEqual(results, $"(n1, {inf})x2");
+
+        // Two ticks, -0.0 first: each tick's delta is divided on its own.
+        var program = SqlProgram.Compile([.. ddl, "CREATE VIEW v AS " + sql], new HashSet<string> { "v" });
+        program.Table("a").Push([([1, -0.0], 1L)]);
+        program.Step();
+        program.Table("a").Push([([1, 0.0], 1L)]);
+        program.Step();
+        Assert.Equal($"(n1, {inf})x2", string.Join(" ", Cells.Canonical(program.Outputs["v"].CurrentView).Select(kv => $"{kv.Key}x{kv.Value}")));
+    }
+
+    /// <summary>
+    /// SIGN cast its argument to DOUBLE, called Math.Sign and returned INTEGER, so SIGN(NaN) threw and
+    /// failed the step (double programs, an agreed error in every engine). SIGN now takes its argument's
+    /// type, as Calcite (ReturnTypes.ARG0) and Feldera: -1, 0 or 1 in INTEGER, BIGINT, REAL, DOUBLE or the
+    /// argument's DECIMAL(p, s), and NaN for NaN (#24).
+    /// </summary>
+    [Fact]
+    public void Sign_TakesItsArgumentsType_AndNaNIsNaN()
+    {
+        string[] ddl = ["CREATE TABLE a (k INT, x DOUBLE, i INT, b BIGINT, d DECIMAL(9,2))"];
+        const string sql = "SELECT k, SIGN(x) AS sx, SIGN(i) AS si, SIGN(b) AS sb, SIGN(d) AS sd FROM a";
+        var results = RunAll(ddl, sql, "a",
+        [
+            ([1, double.NaN, -5, -5L, Dec("-12.50")], 1),
+            ([2, -0.0, 0, 0L, Dec("0.00")], 1),
+            ([3, double.NegativeInfinity, 7, long.MaxValue, Dec("1.25")], 1),
+            ([4, 2.5, null, null, null], 1),
+        ]);
+        Assert.Contains("typed", results.Keys);
+        AllEqual(results,
+            "(n1, dNaN, n-1, n-1, Decimal128:-100)x1",
+            "(n2, d0, n0, n0, Decimal128:0)x1",
+            "(n3, d-1, n1, n1, Decimal128:100)x1",
+            "(n4, d1, ∅, ∅, ∅)x1");
+        Assert.Equal(
+            ["INTEGER", "DOUBLE PRECISION", "INTEGER", "BIGINT", "DECIMAL(9,2)"],
+            SingleQueryEngine.Resolve(ddl, sql).Schema.Columns.Select(c => c.Type.Name).ToArray());
+
+        // REAL (the typed compiler takes no REAL cast; the others still agree).
+        const string real = "SELECT k, SIGN(CAST(x AS REAL)) AS sr FROM a";
+        AllEqual(RunAll(ddl, real, "a", [([1, double.NaN, 0, 0L, null], 1), ([2, -0.0, 0, 0L, null], 1), ([3, -3.5, 0, 0L, null], 1)]),
+            "(n1, fNaN)x1", "(n2, f0)x1", "(n3, f-1)x1");
+        Assert.Equal("REAL", SingleQueryEngine.Resolve(ddl, real).Schema.Columns[1].Type.Name);
+    }
+
+    /// <summary>A DECIMAL(p, p) cannot hold 1, so SIGN of a nonzero value there is an overflow (Feldera's
+    /// conversion back to SqlDecimal&lt;P, S&gt; panics); SIGN of zero is zero.</summary>
+    [Fact]
+    public void Sign_OfANonzeroDecimalWithNoIntegerDigits_Overflows()
+    {
+        string[] ddl = ["CREATE TABLE a (k INT, d DECIMAL(4,4))"];
+        var program = SqlProgram.Compile([.. ddl, "CREATE VIEW v AS SELECT k, SIGN(d) AS s FROM a"], new HashSet<string> { "v" });
+        program.Table("a").Push([([1, Clast.DatabaseDecimal.Text.DecimalText.ParseDecimal128("0".AsSpan(), Clast.DatabaseDecimal.DecimalType.Numeric(4, 4))], 1L)]);
+        program.Step();
+        Assert.Equal("(n1, Decimal128:0)x1", string.Join(" ", Cells.Canonical(program.Outputs["v"].CurrentView).Select(kv => $"{kv.Key}x{kv.Value}")));
+        program.Table("a").Push([([2, Clast.DatabaseDecimal.Text.DecimalText.ParseDecimal128("0.5".AsSpan(), Clast.DatabaseDecimal.DecimalType.Numeric(4, 4))], 1L)]);
+        Assert.ThrowsAny<OverflowException>(program.Step);
+    }
+
+    /// <summary>
     /// Under DBSPNET_SIGNED_INPUTS the exact COUNT(DISTINCT), MIN, MAX and NULLable SUM test whether
     /// some row carrying a value has positive (non-zero) weight. Pruning a join input below such an
     /// aggregate merged two join rows that differ only in a pruned column, at +1 and -1, so the value

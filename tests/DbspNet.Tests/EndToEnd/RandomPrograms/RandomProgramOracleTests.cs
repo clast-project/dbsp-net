@@ -426,7 +426,8 @@ public sealed class RandomProgramOracleTests
         ["decimal-avg"] = Reference("decimal", "SELECT k, AVG(x) AS m FROM a GROUP BY k", [1, Dec("1.00", 9, 2), Dec("1", 12, 4), 0], [1, Dec("2.00", 9, 2), Dec("1", 12, 4), 0]),
         ["decimal-division"] = Reference("decimal", "SELECT k, x / NULLIF(y, 0) AS e FROM a", [1, Dec("1.00", 9, 2), Dec("3", 12, 4), 0]),
         ["double-text"] = Reference("double", "SELECT k, CAST(x AS VARCHAR) AS e FROM a", [1, 1e300, 0.0, 0]),
-        ["sign-nan"] = Reference("double", "SELECT k, SIGN(x) AS g FROM a", [1, double.NaN, 0.0, 0]),
+        ["double-sign"] = Reference("double", "SELECT k, SIGN(x) AS g FROM a", [1, double.NaN, 0.0, 0], [2, -1.5, 0.0, 0]),
+        ["double-division-zero"] = Reference("double", "SELECT k, y / x AS e FROM a", [1, -0.0, 0.5, 0]),
         ["decimal-multiply-int64"] = Reference("decimal", "SELECT k, x * y AS g FROM a", [1, Dec("1234567.89", 9, 2), Dec("12345678.1234", 12, 4), 0]),
         ["null-order"] = Reference("int", "SELECT k, x FROM a ORDER BY x DESC LIMIT 1", [1, null, 0L, 0], [2, 5, 0L, 0]),
     };
@@ -483,11 +484,10 @@ public sealed class RandomProgramOracleTests
     /// <summary>An error-only difference excuses one side's failure, not the view: with nothing failing,
     /// the view is compared.</summary>
     [Theory]
-    [InlineData("double", "SELECT k, SIGN(x) AS g FROM a")]
     [InlineData("decimal", "SELECT k, x * y AS g FROM a")]
     public void Reference_AnErrorOnlyDifference_StillComparesTheView(string family, string sql)
     {
-        object?[] row = family == "double" ? [1, -2.0, 0.0, 0] : [1, Dec("1.50", 9, 2), Dec("2.0001", 12, 4), 0];
+        object?[] row = [1, Dec("1.50", 9, 2), Dec("2.0001", 12, 4), 0];
         var o = DuckDbReference.Run(Reference(family, sql, row));
         Assert.True(o.Divergence is null, o.Divergence);
         Assert.Equal(1, o.Compared);

@@ -443,8 +443,27 @@ internal static class BuiltinScalarFunctions
         return true;
     }
 
-    internal static Expression BuildSign(Expression arg) =>
-        NullPropagatingUnary(arg, typeof(double), v => Expression.Call(MathSignDouble, v));
+    internal static Expression BuildSign(Expression arg, SqlType argType) =>
+        NullPropagatingUnary(arg, ClrOf(argType), v => SignOf(v, argType));
+
+    /// <summary>
+    /// <c>SIGN</c> over an unboxed value, in the argument's own type (both compilers):
+    /// <see cref="SqlCasts.Sign(double)"/> and its overloads, or
+    /// <see cref="DecimalRuntime.Sign"/> with the precision and scale baked in.
+    /// </summary>
+    internal static Expression SignOf(Expression v, SqlType argType)
+    {
+        if (argType is SqlDecimalType d)
+        {
+            return Expression.Call(
+                typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.Sign))!,
+                v, Expression.Constant((byte)d.Precision), Expression.Constant((byte)d.Scale));
+        }
+
+        var method = typeof(SqlCasts).GetMethod(nameof(SqlCasts.Sign), new[] { v.Type })
+            ?? throw new InvalidOperationException($"no SqlCasts.Sign({v.Type.Name}) overload");
+        return Expression.Call(method, v);
+    }
 
     internal static Expression BuildLnExp(Expression arg, bool exp) =>
         NullPropagatingUnary(arg, typeof(double), v => Expression.Call(exp ? MathExp : MathLog, v));
@@ -628,11 +647,10 @@ internal static class BuiltinScalarFunctions
         RequireArity("sign", args, 1);
         RequireNumeric("sign", args[0]);
 
-        // Compute over DOUBLE (sign is exact for every representable value),
-        // result is INTEGER (-1 / 0 / 1). Casting up front keeps Build free
-        // of per-type dispatch — notably no Decimal128 internals.
-        var asDouble = MaybeCast(args[0], new SqlDoubleType(args[0].Type.Nullable));
-        return new ResolvedFunctionCall("sign", new[] { asDouble }, new SqlIntegerType(args[0].Type.Nullable));
+        // Typed by the argument, as Calcite (ReturnTypes.ARG0) and Feldera: -1 / 0 / 1 in
+        // INTEGER, BIGINT, REAL, DOUBLE or the argument's DECIMAL(p, s); NaN gives NaN.
+        // An untyped NULL is refused above, as ABS / LN / EXP refuse it.
+        return new ResolvedFunctionCall("sign", args, args[0].Type);
     }
 
     internal static ResolvedFunctionCall ResolveUnaryDouble(string name, IReadOnlyList<ResolvedExpression> args)
@@ -1126,8 +1144,6 @@ internal static class BuiltinScalarFunctions
         typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.SplitPart))!;
     internal static readonly MethodInfo PositionRuntime =
         typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.Position))!;
-    internal static readonly MethodInfo MathSignDouble =
-        typeof(Math).GetMethod(nameof(Math.Sign), new[] { typeof(double) })!;
     internal static readonly MethodInfo MathLog =
         typeof(Math).GetMethod(nameof(Math.Log), new[] { typeof(double) })!;
     internal static readonly MethodInfo MathLog2 =

@@ -464,7 +464,7 @@ public static class TypedExpressionCompiler
                 BinOp.Add => Expression.AddChecked(lv, rv),
                 BinOp.Subtract => Expression.SubtractChecked(lv, rv),
                 BinOp.Multiply => Expression.MultiplyChecked(lv, rv),
-                BinOp.Divide => Expression.Divide(lv, rv),
+                BinOp.Divide => Expression.Divide(lv, ExpressionCompiler.CanonicalDivisor(rv)),
                 BinOp.Modulo => Expression.Modulo(lv, rv),
                 _ => throw Unsupported(),
             };

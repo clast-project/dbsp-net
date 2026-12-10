@@ -553,6 +553,22 @@ public class ScalarFunctionTests
         Assert.Equal(1, EvalSignInt(7));
     }
 
+    /// <summary>SIGN of a typed NULL is a NULL of that type; an untyped NULL is refused, as ABS, LN and
+    /// EXP refuse it (Copilot's review of #33: SIGN no longer casts its argument to DOUBLE, so an
+    /// untyped-NULL branch there was dead code).</summary>
+    [Fact]
+    public void Sign_OfNull_IsTypedNull_AndUntypedNullIsRefused()
+    {
+        Assert.Null(EvalOne(
+            ["CREATE TABLE t (x DECIMAL(9,2))"], "SELECT SIGN(x) FROM t",
+            q => q.Table("t").Insert((object?)null)));
+        Assert.Equal(new SqlDecimalType(9, 2, true), ResolvePlan("SELECT SIGN(x) FROM t", "CREATE TABLE t (x DECIMAL(9,2))").Query.Schema.Columns[0].Type);
+
+        var ex = Assert.Throws<ResolveException>(() => ResolvePlan("SELECT SIGN(NULL) FROM t", "CREATE TABLE t (x INT)"));
+        Assert.Contains("SIGN requires a numeric argument", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(new SqlDoubleType(true), ResolvePlan("SELECT SIGN(CAST(NULL AS DOUBLE)) FROM t", "CREATE TABLE t (x INT)").Query.Schema.Columns[0].Type);
+    }
+
     // ---- LN / EXP / LOG ----
 
     private static double EvalDouble(string expr) => (double)EvalOne(

@@ -128,6 +128,11 @@ internal static class DuckDbReference
             "DuckDB's SIMILAR TO reads its pattern as a regular expression, where % is a literal. The SQL pattern (a|b)% is the full-match regular expression (a|b).* ((?s): . matches a newline too, as % does)."),
         new("integer-division", ["int"], new Regex(@" / NULLIF\("), " // NULLIF(",
             "INTEGER / INTEGER is an integer, truncated toward zero; DuckDB's / on integers gives a DOUBLE, and // is its truncating integer division."),
+        new("double-sign", ["double"], new Regex(@"\bSIGN\(([\w.]+)\)"), "CASE WHEN isnan($1) THEN $1 ELSE CAST(SIGN($1) AS DOUBLE) END",
+            "SIGN(DOUBLE) is a DOUBLE, and SIGN(NaN) is NaN (Calcite's ARG0, Feldera's sign_d; #24); DuckDB's SIGN is a TINYINT, and 0 for NaN."),
+        new("double-division-zero", ["double"], new Regex(@" / ([\w.]+)(?![\w.(])"), " / ($1 + 0.0)",
+            "A -0.0 divisor divides as +0.0, so 1/x is +Infinity for both zeros (#23): the two are one value under row equality, so their quotients must be one too. "
+            + "DuckDB (and Feldera) divide by -0.0 as IEEE does, giving -Infinity; adding 0.0 maps DuckDB's -0.0 divisor to +0.0 and leaves every other value alone."),
         new("boolean-text", ["boolean"], new Regex(@"CAST\((\w+) AS VARCHAR\)"), "UPPER(CAST($1 AS VARCHAR))",
             "A BOOLEAN's text is TRUE / FALSE (Feldera's cast_to_s_b); DuckDB spells it true / false. In the boolean family only a BOOLEAN or an INTEGER is cast, and UPPER leaves digits alone."),
     ];
@@ -142,9 +147,6 @@ internal static class DuckDbReference
         new("double-text", ["double"], new Regex(@" AS VARCHAR\)"),
             "A DOUBLE's text is ryu's shortest round trip, as Feldera's cast_to_s_fp (1e300, NaN, inf); DuckDB writes 1e+300, nan / -nan. "
             + "We also write -0.0 as 0.0, where Feldera and DuckDB write -0.0: the two are one value under row equality, so their text must be one too."),
-        new("sign-nan", ["double"], new Regex(@"\bSIGN\("),
-            "SIGN resolves to INTEGER, so SIGN(NaN) has no result and fails the step; Feldera (Calcite's ARG0) returns NaN, DuckDB 0. Open question #24.",
-            OurError: new Regex("Not-a-Number")),
         new("decimal-multiply-int64", ["decimal"], new Regex(@" \* "),
             "DuckDB multiplies two DECIMALs of at most 18 digits in 64-bit integers and fails when the product overflows them, though its declared result type (here DECIMAL(21,6)) holds it, and asks for a wider cast. Ours (and Feldera's) is exact in the declared type.",
             DuckError: new Regex(@"Overflow in multiplication of DECIMAL\(18\)")),

@@ -416,6 +416,24 @@ replace = "public static double CanonicalZero(double v) => v;"
 tests   = "FullyQualifiedName~RandomProgramFindingsTests.NegativeZero"
 expect  = "killed"
 
+# #23 undone: a -0.0 divisor divides as IEEE does (-Infinity), unlike +0.0, an equal value.
+[[mutant]]
+id      = "expr-divide-by-negative-zero"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "BinOp.Divide => Expression.Divide(lv, CanonicalDivisor(rv)),"
+replace = "BinOp.Divide => Expression.Divide(lv, rv),"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.NegativeZeroDivisor"
+expect  = "killed"
+
+# #24 undone in part: SIGN(NaN) is 0 (DuckDB's answer), not NaN.
+[[mutant]]
+id      = "expr-sign-nan-is-zero"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "public static double Sign(double v) => v > 0.0 ? 1.0 : v < 0.0 ? -1.0 : v == 0.0 ? 0.0 : v;"
+replace = "public static double Sign(double v) => v > 0.0 ? 1.0 : v < 0.0 ? -1.0 : 0.0;"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.Sign_"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Typed expression compiler (Expressions/TypedExpressionCompiler.cs)
 
@@ -456,6 +474,14 @@ tests   = "FullyQualifiedName~RandomProgramFindingsTests.IntegerOverflow_Fails"
 expect  = "killed"
 
 [[mutant]]
+id      = "typed-expr-divide-by-negative-zero"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = "BinOp.Divide => Expression.Divide(lv, ExpressionCompiler.CanonicalDivisor(rv)),"
+replace = "BinOp.Divide => Expression.Divide(lv, rv),"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.NegativeZeroDivisor"
+expect  = "killed"
+
+[[mutant]]
 id      = "typed-expr-case-null-condition-taken"
 file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
 find    = "? (Expression)Expression.Call(cond, getValueOrDefault)"
@@ -465,6 +491,15 @@ expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
 # Scalar functions (Expressions/BuiltinScalarFunctions.cs)
+
+# #24: SIGN of a DECIMAL is 1 in the argument's scale (1.00 at scale 2), not a raw mantissa of 1.
+[[mutant]]
+id      = "fn-sign-decimal-unscaled"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = "return new Decimal128(v.Mantissa < Int128.Zero ? -one : one);"
+replace = "return new Decimal128(v.Mantissa < Int128.Zero ? -Int128.One : Int128.One);"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.Sign_"
+expect  = "killed"
 
 [[mutant]]
 id      = "fn-coalesce-takes-null"

@@ -37,13 +37,12 @@ internal static class TypedBuiltinScalarFunctions
     internal static Expression BuildLnExp(Expression arg, bool exp) =>
         BuildUnaryDouble(arg, exp ? MathExp : MathLog);
 
-    // ---- Numeric (sign / ln / log / exp) ----
+    // ---- Numeric (ln / log / exp) ----
     //
     // The resolver casts every operand to DOUBLE, so on the typed path the
     // argument expression is already double / double?; no per-type dispatch.
+    // SIGN keeps its argument's type (BuiltinScalarFunctions.SignOf).
 
-    internal static readonly MethodInfo MathSignDouble =
-        typeof(Math).GetMethod(nameof(Math.Sign), new[] { typeof(double) })!;
     internal static readonly MethodInfo MathLog =
         typeof(Math).GetMethod(nameof(Math.Log), new[] { typeof(double) })!;
     internal static readonly MethodInfo MathLog2 =
@@ -53,8 +52,8 @@ internal static class TypedBuiltinScalarFunctions
     internal static readonly MethodInfo MathExp =
         typeof(Math).GetMethod(nameof(Math.Exp), new[] { typeof(double) })!;
 
-    internal static Expression BuildSign(Expression arg) =>
-        TypedExpressionCompiler.PropagateUnary(arg, v => Expression.Call(MathSignDouble, v));
+    internal static Expression BuildSign(Expression arg, SqlType argType) =>
+        TypedExpressionCompiler.PropagateUnary(arg, v => BuiltinScalarFunctions.SignOf(v, argType));
 
     internal static Expression BuildUnaryDouble(Expression arg, MethodInfo math) =>
         TypedExpressionCompiler.PropagateUnary(arg, v => Expression.Call(math, v));

@@ -872,10 +872,17 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   `MD5` (32-char lowercase hex over the UTF-8 bytes, PG/Spark-compatible) and
   `CONCAT_WS(sep, …)` (separator-join skipping NULL values; NULL sep → NULL)
   are structural-only.
-  `SIGN`/`LN`/`LOG`/`EXP` cast the operand to DOUBLE in the resolver, so the
+  `LN`/`LOG`/`EXP` cast the operand to DOUBLE in the resolver; the
   multi-arg string functions and the temporal functions fall back from the
   typed-row fast path to the structural compile (matching temporal
   arithmetic / comparison behaviour).
+  `SIGN` takes its argument's type, as Calcite (`ReturnTypes.ARG0`) and Feldera
+  do: -1, 0 or 1 as an INTEGER, BIGINT, REAL, DOUBLE or the argument's
+  DECIMAL(p, s), and NaN for NaN (both zeros give 0.0). **Result-type change
+  (2026-12-10, #24):** SIGN used to return INTEGER for every argument (and failed
+  the step on NaN), so a view over `SIGN(x)` of a DOUBLE, REAL, BIGINT or DECIMAL
+  now has a column of that type. SIGN of a nonzero DECIMAL(p, p) overflows: 1
+  does not fit (Feldera's conversion panics there).
   Missing and commonly needed: other math (`SIN`/`COS`/`TAN`, `MOD`,
   `TRUNC`). `NOW`/`CURRENT_TIMESTAMP` is **not** a scalar function — it is
   non-deterministic (breaks the purity the registry and the incremental≡batch
@@ -1094,7 +1101,9 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
 - **[P2]** Floating-point edge cases: NaN, ±Inf, subnormals. Done: NaN is one value, equal to
   itself and above every other value in comparisons, MIN / MAX, ORDER BY, TOP-K and GREATEST /
   LEAST (`SqlValueOrder`, Feldera's `OrderedFloat` order); DOUBLE / REAL text is Feldera's ryu
-  format. Open: `SIGN(NaN)` (#23 and #24 cover the rest).
+  format. `SIGN(NaN)` is NaN (#24). A -0.0 divisor divides as +0.0, so `1 / x` is +Infinity for
+  both zeros (#23): equal values give equal results, at the cost of IEEE's signed infinity, where
+  Feldera's `fp_div` and DuckDB return -Infinity.
 - **[P2]** Decimal precision/scale overflow.
 
 ## Test surface
