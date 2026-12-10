@@ -112,6 +112,10 @@ def load_lists(paths):
 FIELDS = {"id", "file", "find", "replace", "count", "tests", "expect", "reason", "issue", "timeout", "canary", "list"}
 
 
+def positive_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 def check(mutants, root, patterns=True):
     """List errors as strings (empty = valid): fields, unique ids, and (with patterns) each `find`
     present `count` times. A run refuses the list on any error but a pattern's: a typo such as
@@ -134,24 +138,39 @@ def check(mutants, root, patterns=True):
             errors.append(f"{where}: duplicate id")
         seen.add(m["id"])
         canary = m.get("canary", False)
+        if not isinstance(canary, bool):
+            errors.append(f"{where}: canary must be true or false")
+            canary = False
         allowed = CANARY_EXPECTS if canary else EXPECTS
         if m.get("expect") not in allowed:
             errors.append(f"{where}: expect must be one of {sorted(allowed)}")
-        if not canary and m.get("expect") in ("equivalent", "open") and not str(m.get("reason", "")).strip():
+        if "reason" in m and not isinstance(m["reason"], str):
+            errors.append(f"{where}: reason must be a string")
+        elif not canary and m.get("expect") in ("equivalent", "open") and not m.get("reason", "").strip():
             errors.append(f"{where}: expect = {m['expect']} needs a `reason`")
-        if m.get("expect") == "open" and not isinstance(m.get("issue"), int):
+        if "issue" in m and not positive_int(m["issue"]):
+            errors.append(f"{where}: issue must be an issue number (a positive integer)")
+        elif m.get("expect") == "open" and "issue" not in m:
             errors.append(f"{where}: expect = open needs the `issue` it waits on")
+        if "timeout" in m and not positive_int(m["timeout"]):
+            errors.append(f"{where}: timeout must be a positive integer (seconds)")
         count = m.get("count", 1)
-        if not isinstance(count, int) or count < 1:
+        if not positive_int(count):
             errors.append(f"{where}: count must be a positive integer")
+        if not isinstance(m.get("file"), str) or not isinstance(m.get("find"), str):
             continue
-        if not patterns or not isinstance(m.get("file"), str) or not isinstance(m.get("find"), str):
-            continue
-        if m.get("find") == m.get("replace"):
+        if m["find"] == m.get("replace"):
             errors.append(f"{where}: replace is the same as find")
+        # The file is checked on every run, not only with patterns: a typo must not reach the scoring.
+        parts = os.path.normpath(m["file"]).replace("\\", "/").split("/")
+        if os.path.isabs(m["file"]) or parts[0] not in ("src", "tests") or len(parts) < 3 or ".." in parts:
+            errors.append(f"{where}: file must be a path under src/<Project>/ or tests/<Project>/")
+            continue
         path = os.path.join(root, m["file"])
         if not os.path.isfile(path):
             errors.append(f"{where}: no file {m['file']}")
+            continue
+        if not patterns or not positive_int(count):
             continue
         found = read_text(path).count(m["find"])
         if found != count:

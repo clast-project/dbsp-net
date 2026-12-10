@@ -378,6 +378,23 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("expect must be", err.getvalue())
         self.assertEqual(self.tool.builds, [])
 
+    def test_a_mistyped_file_or_timeout_refuses_the_run_too(self):
+        # Not only --check: a path that doesn't exist, or a timeout of the wrong type, would otherwise
+        # escape the scoring as an exception and leave no results.
+        for entry, needle in (({"file": "src/DbspNet.Core/Jion.cs"}, "no file"), ({"timeout": "600"}, "timeout must be")):
+            with self.subTest(needle):
+                fields = dict(id="typo", file="src/DbspNet.Core/Join.cs", find="=> 1;", replace="=> 2;",
+                              tests="KeepTests", expect="killed")
+                fields.update(entry)
+                path = os.path.join(self.root, "list.toml")
+                with open(path, "w") as f:
+                    f.write(CANARIES + toml_entry(**fields))
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    code = rm.main(["--out", self.out, path], tool=self.tool)
+                self.assertEqual(code, 2)
+                self.assertIn(needle, err.getvalue())
+                self.assertEqual(self.tool.builds, [])
+
     def test_an_interrupted_run_keeps_its_results_and_files_nothing(self):
         # SIGTERM (the workflow's time limit) arrives during the second mutant's tests.
         self.tool.interrupt_on = "(WeightTests|Unrelated)&"
@@ -423,11 +440,19 @@ class CheckTests(unittest.TestCase):
             ({"id": "eq", "expect": "equivalent"}, None, "needs a `reason`"),
             ({"id": "op", "expect": "open", "reason": "r"}, None, "needs the `issue`"),
             ({"id": "cnt", "find": "public"}, None, "occurs 4 time(s)"),
-            ({"id": "nofile", "file": "src/X.cs"}, None, "no file"),
+            ({"id": "nofile", "file": "src/DbspNet.Core/X.cs"}, None, "no file"),
             ({"id": "same", "replace": "=> w;"}, None, "same as find"),
             ({"id": "exp", "expect": "maybe"}, None, "expect must be"),
             ({"id": "can", "canary": True, "expect": "equivalent", "reason": "r"}, None, "expect must be"),
             ({"id": "typo", "test": "T"}, None, "unknown field"),
+            ({"id": "tmo", "timeout": "600"}, None, "timeout must be"),
+            ({"id": "tm0", "timeout": 0}, None, "timeout must be"),
+            ({"id": "cnb", "count": True}, None, "count must be"),
+            ({"id": "cny", "canary": "yes", "expect": "killed"}, None, "canary must be"),
+            ({"id": "iss", "expect": "open", "reason": "r", "issue": "#25"}, None, "issue must be"),
+            ({"id": "rsn", "expect": "equivalent", "reason": 5}, None, "reason must be"),
+            ({"id": "abs", "file": "/etc/hosts"}, None, "file must be"),
+            ({"id": "esc", "file": "src/../../x.cs"}, None, "file must be"),
         ]
         for first, second, needle in cases:
             with self.subTest(needle):
