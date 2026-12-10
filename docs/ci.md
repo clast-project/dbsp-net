@@ -148,7 +148,9 @@ an old mtime and the incremental build keeps the mutant binary):
    rebuild). The code must have changed too: a second hash zeroes what a deterministic build derives
    from the PDB or the content hash (PDB id and checksum, MVID, timestamps), since a whitespace-only
    edit changes those bytes (71 of `DbspNet.Core.dll` for one blank line) and nothing else. Same
-   code = a no-op, a list error. Run its filter. Restore and touch the file, rebuild, and require
+   code = a no-op, a list error. Run its filter (a failure with no test summary, such as a crashed test host, counts as a kill only
+if the same filter passes on the pristine build; if it fails there too, the run is invalid). Restore
+and touch the file, rebuild, and require
    every hash to be pristine again, or the run aborts.
 4. A mutant expected killed that survives its filter reruns the whole suite (`Flaky!~#`). The tests
    that fail there run again on the pristine build: one that fails there too (broken, flaky) didn't

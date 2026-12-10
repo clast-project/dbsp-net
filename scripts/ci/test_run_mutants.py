@@ -45,6 +45,7 @@ class FakeToolchain:
         self.builds, self.test_calls = [], []
         self.coverage = {}               # line -> hits, written by a coverage run
         self.interrupt_on = None         # a test filter mentioning this raises KeyboardInterrupt
+        self.crash = None                # predicate over the built source: the test host crashes
 
     def source(self):
         with open(os.path.join(self.root, "src/DbspNet.Core/Join.cs")) as f:
@@ -76,6 +77,8 @@ class FakeToolchain:
                 f.write(f'<coverage><sources><source>{self.root}</source></sources><packages><package><classes>'
                         f'<class filename="src/DbspNet.Core/Join.cs"><lines>{lines}</lines></class>'
                         f'</classes></package></packages></coverage>')
+        if self.crash and self.crash(src) and not whole:
+            return 134, "The active test run was aborted. Reason: Test host process crashed", None
         failed = [n for n in chosen if not self.tests[n](src)]
         out = "".join(f"  Failed N.{n} [1 ms]\n" for n in failed)
         out += f"{'Failed' if failed else 'Passed'}!  - Failed: {len(failed)}, Passed: {len(chosen) - len(failed)}, Skipped: 0, Total: {len(chosen)}"
@@ -413,6 +416,56 @@ class RunnerTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(rm.main(["--file-issues-from", os.path.join(self.out, "results.json")], github=gh), 0)
         self.assertEqual(gh.writes, [])
+
+
+    def test_a_mutant_that_crashes_the_test_host_is_killed(self):
+        # No test summary, and the same filter passes on pristine: the mutant did it.
+        self.tool.crash = lambda src: "=> -w;" in src
+        code = self.run_list(toml_entry(id="weight-negated", file="src/DbspNet.Core/Join.cs", find="=> w;",
+                                        replace="=> -w;", tests="WeightTests", expect="killed"))
+        self.assertEqual(code, 0)
+        r = self.by_id["weight-negated"]
+        self.assertEqual(r["outcome"], rm.KILLED)
+        self.assertIn("Test host process crashed", r["detail"])
+        self.assertNotIn("unsummarized", r)
+
+    def test_a_test_run_that_fails_without_a_summary_on_pristine_too_invalidates_the_run(self):
+        # Infrastructure: the filter's tests fail with no summary whatever the source. Without the
+        # pristine recheck every mutant here would look killed.
+        state = {"broken": False}
+        real_test = self.tool.test
+
+        def test(test_filter, timeout, coverage_dir=None):
+            if state["broken"] and "WeightTests|Unrelated" in test_filter:
+                return 1, "error: testhost.dll not found", None
+            return real_test(test_filter, timeout, coverage_dir)
+        self.tool.test = test
+        real_build = self.tool.build
+
+        def build(no_incremental=False):
+            state["broken"] = "=> -w;" in self.tool.source() or state["broken"]
+            return real_build(no_incremental)
+        self.tool.build = build
+        code = self.run_list(toml_entry(id="weight-negated", file="src/DbspNet.Core/Join.cs", find="=> w;",
+                                        replace="=> -w;", tests="WeightTests|Unrelated", expect="killed"))
+        self.assertEqual(code, 3)
+        self.assertIn("fail on the pristine build too", self.invalid)
+        self.assertIn("testhost.dll not found", self.invalid)
+        self.assert_pristine_source()
+
+    def test_a_test_run_that_passes_without_a_summary_invalidates_the_run(self):
+        real_test = self.tool.test
+
+        def test(test_filter, timeout, coverage_dir=None):
+            if test_filter.startswith("(WeightTests|Unrelated)&"):
+                return 0, "", None
+            return real_test(test_filter, timeout, coverage_dir)
+        self.tool.test = test
+        code = self.run_list(toml_entry(id="weight-negated", file="src/DbspNet.Core/Join.cs", find="=> w;",
+                                        replace="=> -w;", tests="WeightTests|Unrelated", expect="killed"))
+        self.assertEqual(code, 3)
+        self.assertIn("no test summary", self.invalid)
+        self.assert_pristine_source()
 
 
 class CheckTests(unittest.TestCase):

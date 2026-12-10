@@ -425,6 +425,8 @@ class Runner:
         finally:
             self.restore(path, original)
         self.verify_pristine(mid)
+        if res.get("unsummarized") is not None:
+            self.recheck_unsummarized(m, res)
         if res["outcome"] == KILLED_OUTSIDE:
             self.recheck_on_pristine(res)
         if res["outcome"] == SURVIVED and not res["canary"] and m["expect"] == "killed":
@@ -452,7 +454,13 @@ class Runner:
         code, out, ran = self.tool.test(f"({m['tests']})&{SUITE_FILTER}", m.get("timeout", 600))
         self.write_log(mid, out)
         res["tests_run"] = ran
-        if ran == 0:
+        if ran is None and code not in (0, 124):
+            # No test summary: the test host crashed (a mutant can recurse forever) or the run never
+            # got going (infrastructure). run_one() reruns the filter on pristine to tell which.
+            res.update(outcome=KILLED, unsummarized=out.strip().splitlines()[-3:])
+        elif ran is None and code == 0:
+            raise InvalidRun(f"{mid}: dotnet test exited 0 with no test summary; can't tell what ran (logs/{mid}.log)")
+        elif ran == 0:
             res.update(outcome=FILTER_EMPTY, detail="its filter runs no test")
         elif code != 0:
             res.update(outcome=KILLED, detail="timed out (a hang counts as killed)" if code == 124 else "")
@@ -470,6 +478,19 @@ class Runner:
                 res.update(outcome=KILLED_OUTSIDE)
             else:
                 res.update(outcome=SURVIVED)
+
+    def recheck_unsummarized(self, m, res):
+        """A test run that failed without a summary counts as a kill only if the same filter passes on
+        the pristine build (prepare() ran it as part of the union, which is not the same process). If it
+        fails there too, nothing can be scored: the run is invalid."""
+        tail = res.pop("unsummarized")
+        code, out, ran = self.tool.test(f"({m['tests']})&{SUITE_FILTER}", m.get("timeout", 600))
+        self.write_log(m["id"] + ".pristine-recheck", out)
+        if code != 0 or not ran:
+            raise InvalidRun(f"{m['id']}: its tests failed without a test summary, and fail on the pristine build "
+                             f"too (infrastructure, not the mutant): {' / '.join(tail) or 'no output'}")
+        res["detail"] = "the test process failed without a test summary (a crash?) and passes on pristine: " + \
+            (" / ".join(tail) or "no output")
 
     def recheck_on_pristine(self, res):
         """The whole-suite tests that failed with the mutant, run again on the pristine build (only
