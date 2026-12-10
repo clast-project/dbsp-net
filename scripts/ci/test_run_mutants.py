@@ -46,6 +46,7 @@ class FakeToolchain:
         self.coverage = {}               # line -> hits, written by a coverage run
         self.interrupt_on = None         # a test filter mentioning this raises KeyboardInterrupt
         self.crash = None                # predicate over the built source: the test host crashes
+        self.crash_filter = None         # a test filter containing this crashes the test host
 
     def source(self):
         with open(os.path.join(self.root, "src/DbspNet.Core/Join.cs")) as f:
@@ -77,6 +78,8 @@ class FakeToolchain:
                 f.write(f'<coverage><sources><source>{self.root}</source></sources><packages><package><classes>'
                         f'<class filename="src/DbspNet.Core/Join.cs"><lines>{lines}</lines></class>'
                         f'</classes></package></packages></coverage>')
+        if self.crash_filter and self.crash_filter in test_filter:
+            return 134, "The active test run was aborted. Reason: Test host process crashed", None
         if self.crash and self.crash(src) and not whole:
             return 134, "The active test run was aborted. Reason: Test host process crashed", None
         failed = [n for n in chosen if not self.tests[n](src)]
@@ -417,6 +420,36 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(rm.main(["--file-issues-from", os.path.join(self.out, "results.json")], github=gh), 0)
         self.assertEqual(gh.writes, [])
 
+
+    def test_an_interrupt_while_the_mutant_is_written_still_restores_the_file(self):
+        real = rm.write_text
+
+        def torn(path, text):
+            if "=> -w;" in text:  # the mutant: truncate the file, then SIGTERM arrives
+                real(path, text[:len(text) // 2])
+                raise KeyboardInterrupt("signal 15")
+            real(path, text)
+        rm.write_text = torn
+        try:
+            code = self.run_list(toml_entry(id="weight-negated", file="src/DbspNet.Core/Join.cs", find="=> w;",
+                                            replace="=> -w;", tests="WeightTests", expect="killed"))
+        finally:
+            rm.write_text = real
+        self.assertEqual(code, 3)
+        self.assertIn("interrupted (signal 15)", self.invalid)
+        self.assert_pristine_source()
+
+    def test_a_pristine_recheck_that_crashes_invalidates_the_run_rather_than_reporting_a_survivor(self):
+        # The mutant fails only BrokenTests (outside the filter); rerunning that on pristine crashes,
+        # which says nothing about the mutant, so it must not be filed as a survivor.
+        self.tool.tests["BrokenTests"] = lambda src: False
+        self.tool.crash_filter = "FullyQualifiedName="
+        code = self.run_list(toml_entry(id="unused-changed", file="src/DbspNet.Core/Join.cs",
+                                        find="=> 1;", replace="=> 2;", tests="KeepTests", expect="killed"))
+        self.assertEqual(code, 3)
+        self.assertIn("failed without naming a failed test", self.invalid)
+        self.assertNotIn("unused-changed", self.by_id)
+        self.assert_pristine_source()
 
     def test_a_mutant_that_crashes_the_test_host_is_killed(self):
         # No test summary, and the same filter passes on pristine: the mutant did it.

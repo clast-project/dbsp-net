@@ -301,7 +301,11 @@ def without_debug_identifiers(data):
         for e in range(debug_size // 28):
             entry = start + 28 * e
             struct.pack_into("<I", b, entry + 4, 0)
-            size, _, pointer = struct.unpack_from("<III", b, entry + 16)
+            # IMAGE_DEBUG_DIRECTORY: Characteristics, TimeDateStamp, Major/MinorVersion (2+2),
+            # Type @12, SizeOfData @16, AddressOfRawData @20, PointerToRawData @24.
+            kind, size, _, pointer = struct.unpack_from("<IIII", b, entry + 12)
+            if kind == 2 and b[pointer:pointer + 4] != b"RSDS":  # CodeView: a misparse must not pass silently
+                raise ValueError("the CodeView debug entry does not point at an RSDS record")
             b[pointer:pointer + size] = bytes(size)
     cli_rva, _ = struct.unpack_from("<II", b, dirs + 8 * 14)
     if cli_rva:
@@ -419,8 +423,8 @@ class Runner:
             return self.finish(res, started)
         res["lines"] = mutated_lines(original, m["find"])
         assembly = os.path.basename(self.tool.assembly_for(m["file"]))
-        write_text(path, original.replace(m["find"], m["replace"]))
-        try:
+        try:  # the write too: an interrupt mid-write must still restore the file
+            write_text(path, original.replace(m["find"], m["replace"]))
             self.score(m, res, mid, assembly)
         finally:
             self.restore(path, original)
@@ -501,8 +505,13 @@ class Runner:
             test_filter = "|".join(f"FullyQualifiedName={k}" for k in killers)
         else:  # the run failed with no failed test named (a crash): the whole suite again
             test_filter = SUITE_FILTER
-        code, out, _ = self.tool.test(test_filter, 3600)
+        code, out, ran = self.tool.test(test_filter, 3600)
         self.write_log(res["id"] + ".pristine-recheck", out)
+        if code != 0 and (ran is None or code == 124 or not failed_tests(out)):
+            # Timed out, crashed or failed naming no test: that says nothing about the mutant.
+            raise InvalidRun(f"{res['id']}: rerunning its whole-suite failures on the pristine build "
+                             f"{'timed out' if code == 124 else 'failed without naming a failed test'} "
+                             f"(logs/{res['id']}.pristine-recheck.log)")
         if code == 0:
             res["detail"] = "killed by: " + (", ".join(killers[:5]) or "the whole suite (a crash)")
             return
