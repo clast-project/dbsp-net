@@ -69,7 +69,7 @@ class FakeToolchain:
         if self.interrupt_on and self.interrupt_on in test_filter:
             raise KeyboardInterrupt("signal 15")
         whole = test_filter == rm.SUITE_FILTER
-        chosen = [n for n in self.tests if whole or n in test_filter]
+        chosen = [n for n in self.tests if whole or n.split("(", 1)[0] in test_filter]
         src = self.built.get("DbspNet.Core.dll", "")
         if coverage_dir:
             os.makedirs(os.path.join(coverage_dir, "g"), exist_ok=True)
@@ -362,6 +362,19 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(r["outcome"], rm.KILLED_OUTSIDE)
         self.assertEqual(r["detail"], "killed by: N.WeightTests")
 
+    def test_a_kill_by_one_theory_case_counts_when_another_case_is_broken(self):
+        # Case 1 fails only with the mutant; case 2 fails regardless. Same method, different cases:
+        # case 2 failing on pristine must not cancel case 1's kill.
+        self.tool.tests['TheoryTests.Case(x: 1, s: "a b")'] = lambda src: "=> 2;" not in src
+        self.tool.tests['TheoryTests.Case(x: 2, s: "a b")'] = lambda src: False
+        code = self.run_list(toml_entry(id="unused-changed", file="src/DbspNet.Core/Join.cs",
+                                        find="=> 1;", replace="=> 2;", tests="KeepTests", expect="killed"))
+        self.assertEqual(code, 0)
+        r = self.by_id["unused-changed"]
+        self.assertEqual(r["outcome"], rm.KILLED_OUTSIDE)
+        self.assertEqual(r["detail"], 'killed by: N.TheoryTests.Case(x: 1, s: "a b")')
+        self.assertIn("FullyQualifiedName=N.TheoryTests.Case", self.tool.test_calls)
+
     def test_reach_ignores_an_earlier_runs_coverage(self):
         stale = os.path.join(self.out, "coverage", "unused-changed", "old")
         os.makedirs(stale)
@@ -562,6 +575,18 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(rm.tests_run(out), 8)
         self.assertEqual(rm.tests_run("No test matches the given testcase filter `X` in /a.dll"), 0)
         self.assertIsNone(rm.tests_run("crashed"))
+
+    def test_failed_tests_keeps_each_cases_arguments(self):
+        out = ('  Failed N.C.Plain [< 1 ms]\n'
+               '  Failed N.C.Theory(join: "FULL JOIN", mirrored: False) [12 ms]\n'
+               '  Failed N.C.Theory(join: "JOIN", mirrored: False) [6 ms]\n'
+               '  Failed N.C.Long(sql: "SELECT l.a FROM l LE"\u00b7\u00b7\u00b7) [2 s]\n'
+               '  Failed to negotiate protocol, waiting for response timed out\n'
+               'Failed!  - Failed:     4, Passed:     0, Skipped:     0, Total:     4, Duration: 1 s - A.dll\n')
+        self.assertEqual(rm.failed_tests(out), [
+            'N.C.Long(sql: "SELECT l.a FROM l LE"\u00b7\u00b7\u00b7)', "N.C.Plain",
+            'N.C.Theory(join: "FULL JOIN", mirrored: False)', 'N.C.Theory(join: "JOIN", mirrored: False)'])
+        self.assertEqual(rm.test_method('N.C.Theory(join: "JOIN", mirrored: False)'), "N.C.Theory")
 
     def test_mutated_lines_spans_each_occurrence(self):
         text = "a\nfoo\nb\nfoo(\n  x)\n"

@@ -327,8 +327,14 @@ def without_debug_identifiers(data):
 
 
 def failed_tests(output):
-    """The failed tests' full names in dotnet test output, a theory's arguments dropped."""
-    return sorted({n.split("(", 1)[0] for n in re.findall(r"^\s*Failed (\S+)", output, re.M)})
+    """The failed test cases in dotnet test output: each full name with a theory's arguments, as in
+    `  Failed N.C.M(a: 1, b: "x y") [3 ms]` (arguments can hold spaces; the timing ends the line)."""
+    return sorted(set(re.findall(r"^\s*Failed ([A-Za-z_][^\s(]*(?:\(.*\))?) \[[^\]]*\]\s*$", output, re.M)))
+
+
+def test_method(case):
+    """A test case's method, its arguments dropped: what a FullyQualifiedName filter can select."""
+    return case.split("(", 1)[0]
 
 
 def tests_run(output):
@@ -498,11 +504,14 @@ class Runner:
 
     def recheck_on_pristine(self, res):
         """The whole-suite tests that failed with the mutant, run again on the pristine build (only
-        prepare()'s filters were checked there). A test that fails on pristine too (broken, flaky,
-        order-dependent) didn't kill the mutant; if no killer is left, the mutant survived."""
+        prepare()'s filters were checked there). A test case that fails on pristine too (broken,
+        flaky, order-dependent) didn't kill the mutant; if no killer is left, the mutant survived.
+        Cases compare with their arguments: another case of the same theory failing on pristine
+        doesn't cancel this one."""
         killers = res.pop("killers", [])
         if killers:
-            test_filter = "|".join(f"FullyQualifiedName={k}" for k in killers)
+            # A filter can't pick one case of a theory: rerun the methods, compare the cases.
+            test_filter = "|".join(f"FullyQualifiedName={m}" for m in sorted({test_method(k) for k in killers}))
         else:  # the run failed with no failed test named (a crash): the whole suite again
             test_filter = SUITE_FILTER
         code, out, ran = self.tool.test(test_filter, 3600)
