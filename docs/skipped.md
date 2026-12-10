@@ -336,7 +336,11 @@ reflect that shape, not a backlog.
   (`REGEXP_REPLACE(s, pat)`, an empty replacement) is refused; and the **pattern**
   is .NET syntax in both dialects, not Rust's (Rust's `(?P<name>…)` doesn't parse,
   and .NET numbers named groups after the unnamed ones, so `$N` beside a named
-  group can pick a different group than Feldera's). `REGEXP_SUBSTR` returns the first match or NULL. Regular
+  group can pick a different group than Feldera's). .NET also matches UTF-16 code
+  units where Rust matches code points: `.` matches half of a surrogate pair
+  (`REGEXP_REPLACE('😀', '.', '-')` is `--` here, `-` in Feldera). The Feldera
+  rule does skip an empty match between the halves of a pair, as Rust never
+  reports one. `REGEXP_SUBSTR` returns the first match or NULL. Regular
   registry entries; ordinary function-call syntax. The Spark/Hive infix
   `[NOT] RLIKE` operator is **implemented** as a contextual-keyword parser arm
   that desugars to `REGEXP_LIKE` (same substring-POSIX semantics), mirroring

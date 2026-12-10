@@ -612,6 +612,15 @@ replace = "sb.Append(repl);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQualifiedName~DbspNet.Tests.Sql.RegexpTests"
 expect  = "killed"
 
+# .NET's search: an empty match between the halves of a surrogate pair is replaced, splitting it.
+[[mutant]]
+id      = "regexp-replace-feldera-empty-match-in-surrogate-pair"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "&& char.IsHighSurrogate(input[m.Index - 1]) && char.IsLowSurrogate(input[m.Index]))"
+replace = "&& char.IsHighSurrogate(input[m.Index - 1]) && char.IsLowSurrogate(input[m.Index]) && Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQualifiedName~DbspNet.Tests.Sql.RegexpTests"
+expect  = "killed"
+
 # .NET's rule: $1x is group 1 then 'x'; Rust's is the group named 1x.
 [[mutant]]
 id      = "regexp-replace-feldera-shortest-name"

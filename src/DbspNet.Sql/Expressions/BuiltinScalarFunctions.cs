@@ -1581,7 +1581,8 @@ internal static class SqlBuiltinRuntime
     /// than .NET's <c>Regex.Replace</c>: an empty match that starts where the previous match
     /// ended is skipped (<c>'baaac' ~ 'a*' → '-'</c> gives <c>-b-c-</c>, not .NET's
     /// <c>-b--c-</c>), and a reference to a group that doesn't exist is empty rather than
-    /// literal text. The pattern itself is still .NET syntax.
+    /// literal text; and an empty match between the halves of a surrogate pair is skipped, since
+    /// Rust matches code points. The pattern itself is still .NET syntax.
     /// </summary>
     public static object? RegexpReplaceFeldera(object? value, object? pattern, object? replacement)
     {
@@ -1608,6 +1609,16 @@ internal static class SqlBuiltinRuntime
             }
 
             var end = m.Index + m.Length;
+            if (m.Length == 0 && m.Index > 0 && m.Index < input.Length
+                && char.IsHighSurrogate(input[m.Index - 1]) && char.IsLowSurrogate(input[m.Index]))
+            {
+                // .NET searches UTF-16 code units, so an empty match can fall between the halves of
+                // a surrogate pair (`\B` in 'a😀b'). Rust searches code points and never reports a
+                // match inside one; replacing there would also split the pair.
+                start = m.Index + 1;
+                continue;
+            }
+
             if (m.Length == 0 && end == lastEnd)
             {
                 // Rust's iterator never reports an empty match at the previous match's end:
@@ -2249,8 +2260,8 @@ internal static class SqlPatternMatch
         var digits = name.StartsWith('+') ? name.AsSpan(1) : name.AsSpan();
         if (digits.Length > 0 && !digits.ContainsAnyExceptInRange('0', '9'))
         {
+            // A number that names no group gives a failed Group, whose Value is empty.
             return int.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out var index)
-                && Array.IndexOf(re.GetGroupNumbers(), index) >= 0
                 ? m.Groups[index].Value
                 : string.Empty;
         }

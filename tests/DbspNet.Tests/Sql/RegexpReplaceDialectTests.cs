@@ -187,6 +187,8 @@ public sealed class RegexpReplaceDialectTests
     [InlineData("abc", "x*", "-", "-a-b-c-")]
     [InlineData("aa", "", "-", "-a-a-")]
     [InlineData("😀b", "x*", "-", "-😀-b-")]           // steps over a surrogate pair whole
+    [InlineData("a😀b", @"\B", "-", "a😀b")]            // no empty match inside a surrogate pair
+    [InlineData("a😀b", "", "-", "-a-😀-b-")]
     [InlineData("aaa", "a", "b", "bbb")]
     [InlineData("xyz", "a", "b", "xyz")]
     [InlineData("aXa", "a", "[$0]", "[a]X[a]")]
