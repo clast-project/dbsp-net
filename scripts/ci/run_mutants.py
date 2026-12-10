@@ -34,16 +34,19 @@ A run:
      survives because its filter can't reach it), or the run is invalid: the runner can't tell a
      survivor from a kill.
   3. For each mutant: apply it; build (incremental); its assembly's hash must change (else rebuild
-     with --no-incremental; still unchanged = the edit compiles to the same IL: a list error); run
-     its filter; restore the file and touch it; rebuild; every hash must be back to pristine (else
+     with --no-incremental; still unchanged = a list error), and so must its hash without debug
+     identifiers (PDB id, MVID, timestamps: a whitespace edit changes only those), or it is a no-op;
+     run its filter; restore the file and touch it; rebuild; every hash must be back to pristine (else
      the run aborts: a stale binary would score every later mutant wrongly).
   4. A mutant that `expect = "killed"` and survives its filter reruns the whole suite (Flaky!~#).
-     Killed there = its filter is too narrow (a warning). Survived = a SURVIVOR; a coverage run of
+     The tests that fail there rerun on the pristine build; one failing there too didn't kill it.
+     Killed by the rest = its filter is too narrow (a warning). Survived = a SURVIVOR; a coverage run of
      the whole suite on the pristine code then says whether any test reaches the mutated lines
      (a survivor nothing reaches needs a test that gets there; one that is reached needs an assertion).
 
-Exit status: 0 clean; 1 a survivor or a list error; 2 usage; 3 an invalid run (pristine red, canary
-wrong, a restore that didn't restore). Results go to --out (results.json, summary.md, logs/), and the
+Exit status: 0 clean; 1 a survivor or a list error; 2 usage or a malformed list (refused before
+anything builds); 3 an invalid run (pristine red, canary wrong, a restore that didn't restore,
+interrupted by Ctrl-C or SIGTERM: what was scored is still written). Results go to --out (results.json, summary.md, logs/), and the
 summary to $GITHUB_STEP_SUMMARY too. --file-issues opens or comments on one issue per finding
 (label mutation-survivor, title "Surviving mutant: <id>" or "Mutant list entry broken: <id>");
 --file-issues-from does the same from an earlier run's results.json (the workflow files issues in a
@@ -54,7 +57,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -107,8 +112,10 @@ def load_lists(paths):
 FIELDS = {"id", "file", "find", "replace", "count", "tests", "expect", "reason", "issue", "timeout", "canary", "list"}
 
 
-def check(mutants, root):
-    """List errors as strings (empty = valid): fields, unique ids, and each `find` present `count` times."""
+def check(mutants, root, patterns=True):
+    """List errors as strings (empty = valid): fields, unique ids, and (with patterns) each `find`
+    present `count` times. A run refuses the list on any error but a pattern's: a typo such as
+    expect = "killled" must not become an exemption. A stale pattern is scored and reported instead."""
     errors, seen = [], set()
     for m in mutants:
         where = f"{m.get('list', '?')}: {m.get('id', '<no id>')}"
@@ -138,7 +145,7 @@ def check(mutants, root):
         if not isinstance(count, int) or count < 1:
             errors.append(f"{where}: count must be a positive integer")
             continue
-        if not isinstance(m.get("file"), str) or not isinstance(m.get("find"), str):
+        if not patterns or not isinstance(m.get("file"), str) or not isinstance(m.get("find"), str):
             continue
         if m.get("find") == m.get("replace"):
             errors.append(f"{where}: replace is the same as find")
@@ -190,6 +197,15 @@ def run_cmd(args, cwd, timeout):
             pass
         out, _ = p.communicate()
         return 124, (out or "") + f"\n[run_mutants] timed out after {timeout} s; process group killed\n"
+    except BaseException:
+        # Ctrl-C or SIGTERM (KeyboardInterrupt): kill and reap the build or test before the caller
+        # restores the mutated file, so nothing still running can race the restore or outlive us.
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.communicate()  # reap it and close the pipe
+        raise
 
 
 class DotnetToolchain:
@@ -225,6 +241,71 @@ class DotnetToolchain:
     def hash(self, path):
         with open(path, "rb") as f:
             return hashlib.sha256(f.read()).hexdigest()
+
+    def il_hash(self, path):
+        with open(path, "rb") as f:
+            return hashlib.sha256(without_debug_identifiers(f.read())).hexdigest()
+
+
+def without_debug_identifiers(data):
+    """The PE image with every field a deterministic build derives from the PDB or the content hash
+    zeroed: the COFF and debug-directory timestamps, the PE checksum, the debug directory's data
+    (CodeView PDB id, PdbChecksum), and the #GUID heap (the MVID). A whitespace-only edit moves
+    sequence points, so it changes the PDB and therefore these bytes (measured: 71 bytes of
+    DbspNet.Core.dll for one blank line), but nothing else: what remains is the code and metadata."""
+    b = bytearray(data)
+    pe = struct.unpack_from("<I", b, 0x3C)[0]
+    if b[pe:pe + 4] != b"PE\0\0":
+        raise ValueError("not a PE image")
+    coff = pe + 4
+    sections, = struct.unpack_from("<H", b, coff + 2)
+    struct.pack_into("<I", b, coff + 4, 0)
+    opt_size, = struct.unpack_from("<H", b, coff + 16)
+    opt = coff + 20
+    magic, = struct.unpack_from("<H", b, opt)
+    struct.pack_into("<I", b, opt + 64, 0)
+    dirs = opt + (96 if magic == 0x10B else 112)
+    table = []
+    for i in range(sections):
+        vsize, va, rsize, rptr = struct.unpack_from("<IIII", b, opt + opt_size + 40 * i + 8)
+        table.append((va, max(vsize, rsize), rptr))
+
+    def offset(rva):
+        for va, size, rptr in table:
+            if va <= rva < va + size:
+                return rva - va + rptr
+        raise ValueError(f"RVA {rva:#x} is in no section")
+
+    debug_rva, debug_size = struct.unpack_from("<II", b, dirs + 8 * 6)
+    if debug_rva:
+        start = offset(debug_rva)
+        for e in range(debug_size // 28):
+            entry = start + 28 * e
+            struct.pack_into("<I", b, entry + 4, 0)
+            size, _, pointer = struct.unpack_from("<III", b, entry + 16)
+            b[pointer:pointer + size] = bytes(size)
+    cli_rva, _ = struct.unpack_from("<II", b, dirs + 8 * 14)
+    if cli_rva:
+        root = offset(struct.unpack_from("<I", b, offset(cli_rva) + 8)[0])
+        if struct.unpack_from("<I", b, root)[0] != 0x424A5342:
+            raise ValueError("no CLI metadata root")
+        version_length, = struct.unpack_from("<I", b, root + 12)
+        p = root + 16 + version_length + 2
+        streams, = struct.unpack_from("<H", b, p)
+        p += 2
+        for _ in range(streams):
+            stream_offset, stream_size = struct.unpack_from("<II", b, p)
+            end = b.index(0, p + 8)
+            name = b[p + 8:end].decode("ascii")
+            p = (end + 4) & ~3
+            if name == "#GUID":
+                b[root + stream_offset:root + stream_offset + stream_size] = bytes(stream_size)
+    return bytes(b)
+
+
+def failed_tests(output):
+    """The failed tests' full names in dotnet test output, a theory's arguments dropped."""
+    return sorted({n.split("(", 1)[0] for n in re.findall(r"^\s*Failed (\S+)", output, re.M)})
 
 
 def tests_run(output):
@@ -262,8 +343,9 @@ def coverage_hits(coverage_dir, source_file, lines):
 class Runner:
     def __init__(self, tool, root, out_dir, confirm_limit, log=print):
         self.tool, self.root, self.out_dir, self.confirm_limit, self.log = tool, root, out_dir, confirm_limit, log
-        self.pristine = {}
+        self.pristine, self.pristine_il = {}, {}
         self.confirmations = 0
+        self.results = []
         os.makedirs(os.path.join(out_dir, "logs"), exist_ok=True)
 
     def write_log(self, name, text):
@@ -280,6 +362,7 @@ class Runner:
         if code != 0:
             raise InvalidRun("the pristine clean build failed (logs/pristine-build.log)")
         self.pristine = self.hashes()
+        self.pristine_il = {os.path.basename(a): self.tool.il_hash(a) for a in self.tool.assemblies()}
         filters = sorted({m["tests"] for m in mutants})
         union = "|".join(f"({f})" for f in filters)
         code, out, ran = self.tool.test(f"({union})&{SUITE_FILTER}", 3600)
@@ -323,6 +406,8 @@ class Runner:
         finally:
             self.restore(path, original)
         self.verify_pristine(mid)
+        if res["outcome"] == KILLED_OUTSIDE:
+            self.recheck_on_pristine(res)
         if res["outcome"] == SURVIVED and not res["canary"] and m["expect"] == "killed":
             res["reach"] = self.reach(m, res["lines"])
         return self.finish(res, started)
@@ -342,6 +427,9 @@ class Runner:
                 res.update(outcome=NO_OP, detail=f"{assembly} is byte-identical to pristine with the mutant applied")
                 return
             self.log(f"  note: the incremental build of {mid} was stale; a clean build picked the mutant up")
+        if self.tool.il_hash(self.tool.assembly_for(m["file"])) == self.pristine_il.get(assembly):
+            res.update(outcome=NO_OP, detail=f"{assembly} differs from pristine only in debug identifiers (PDB id, MVID, timestamps): the code is the same")
+            return
         code, out, ran = self.tool.test(f"({m['tests']})&{SUITE_FILTER}", m.get("timeout", 600))
         self.write_log(mid, out)
         res["tests_run"] = ran
@@ -359,14 +447,38 @@ class Runner:
             self.write_log(mid + ".suite", out)
             res["suite_tests_run"] = ran
             if code != 0:
-                failed = sorted(set(re.findall(r"^\s*Failed (\S+)", out, re.M)))[:5]
-                res.update(outcome=KILLED_OUTSIDE, detail="killed by: " + (", ".join(failed) or "the whole suite"))
+                res["killers"] = failed_tests(out)
+                res.update(outcome=KILLED_OUTSIDE)
             else:
                 res.update(outcome=SURVIVED)
+
+    def recheck_on_pristine(self, res):
+        """The whole-suite tests that failed with the mutant, run again on the pristine build (only
+        prepare()'s filters were checked there). A test that fails on pristine too (broken, flaky,
+        order-dependent) didn't kill the mutant; if no killer is left, the mutant survived."""
+        killers = res.pop("killers", [])
+        if killers:
+            test_filter = "|".join(f"FullyQualifiedName={k}" for k in killers)
+        else:  # the run failed with no failed test named (a crash): the whole suite again
+            test_filter = SUITE_FILTER
+        code, out, _ = self.tool.test(test_filter, 3600)
+        self.write_log(res["id"] + ".pristine-recheck", out)
+        if code == 0:
+            res["detail"] = "killed by: " + (", ".join(killers[:5]) or "the whole suite (a crash)")
+            return
+        also = set(failed_tests(out))
+        genuine = [k for k in killers if k not in also] if killers and also else []
+        if genuine:
+            res["detail"] = "killed by: " + ", ".join(genuine[:5])
+        else:
+            res.update(outcome=SURVIVED,
+                       detail="the whole suite's failures also fail on pristine, so they don't count: "
+                              + (", ".join(sorted(also)[:5]) or "the suite fails on pristine"))
 
     def reach(self, m, lines):
         """Whether any test of the whole suite runs the mutated lines (a coverage run, pristine code)."""
         cov = os.path.join(self.out_dir, "coverage", m["id"])
+        shutil.rmtree(cov, ignore_errors=True)  # only this run's report may count
         code, out, _ = self.tool.test(SUITE_FILTER, 3600, coverage_dir=cov)
         self.write_log(m["id"] + ".coverage", out)
         hits = coverage_hits(cov, m["file"], set(lines))
@@ -384,15 +496,14 @@ class Runner:
 
     def run(self, canaries, mutants):
         self.prepare(canaries + mutants)
-        results = []
         for m in canaries:
             r = self.run_one(m)
-            results.append(r)
+            self.results.append(r)
             if r["verdict"] != "ok":
-                raise InvalidRun(f"canary {m['id']} came out {r['outcome']}, expected {m['expect']}", )
+                raise InvalidRun(f"canary {m['id']} came out {r['outcome']}, expected {m['expect']}")
         for m in mutants:
-            results.append(self.run_one(m))
-        return results
+            self.results.append(self.run_one(m))
+        return self.results
 
 
 def verdict(res):
@@ -586,6 +697,9 @@ def main(argv, tool=None, github=None):
         if opts["issues_from"]:
             with open(opts["issues_from"], encoding="utf-8") as f:
                 data = json.load(f)
+            if data.get("invalid"):
+                print(f"run_mutants: the run was invalid ({data['invalid']}); no issues filed")
+                return 0
             gh, ctx = (github, {}) if github else make_github(opts["dry_run"])
             file_issues(data["results"], ctx, gh)
             return 0
@@ -593,12 +707,19 @@ def main(argv, tool=None, github=None):
     except (ValueError, StopIteration, OSError, KeyError, json.JSONDecodeError, tomllib.TOMLDecodeError) as e:
         print(f"run_mutants: {e}", file=sys.stderr)
         return 2
-    errors = check(mutants, ROOT if tool is None else tool.root)
+    root = ROOT if tool is None else tool.root
     if opts["check"]:
+        errors = check(mutants, root)
         for e in errors:
             print(e)
         print(f"{len(mutants)} mutants in {len(opts['lists'])} list(s): " + ("OK" if not errors else f"{len(errors)} error(s)"))
         return 1 if errors else 0
+    errors = check(mutants, root, patterns=False)
+    if errors:
+        for e in errors:
+            print(f"run_mutants: {e}", file=sys.stderr)
+        print("run_mutants: the lists are invalid; nothing was run", file=sys.stderr)
+        return 2
     try:
         canaries, chosen = select(mutants, opts["only"], opts["shard"])
     except ValueError as e:
@@ -611,11 +732,17 @@ def main(argv, tool=None, github=None):
         restore_on_sigterm()
     tool = tool or DotnetToolchain(ROOT, opts["config"])
     runner = Runner(tool, tool.root, opts["out"], opts["confirm_limit"])
-    results, invalid = [], None
+    invalid = None
     try:
-        results = runner.run(canaries, chosen)
+        runner.run(canaries, chosen)
     except InvalidRun as e:
         invalid = str(e)
+    except KeyboardInterrupt as e:
+        # Ctrl-C, or SIGTERM from the workflow's time limit: keep what was scored, and report the run
+        # as invalid (it is incomplete), so no issue is filed from it.
+        invalid = f"interrupted ({e or 'Ctrl-C'}) after {len(runner.results)} result(s)"
+    results = runner.results
+    if invalid:
         print(f"run_mutants: INVALID RUN: {invalid}", file=sys.stderr)
     with open(os.path.join(opts["out"], "results.json"), "w", encoding="utf-8") as f:
         json.dump({"invalid": invalid, "results": results}, f, indent=2)

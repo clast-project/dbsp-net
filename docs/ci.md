@@ -145,15 +145,20 @@ an old mtime and the incremental build keeps the mutant binary):
    a filter that can't reach it, which must survive. If either comes out otherwise, the run is
    invalid (exit 3): the runner can't tell a kill from a survivor.
 3. Each mutant: apply, build, and require its assembly's hash to have changed (if not, a clean
-   rebuild; still unchanged = the edit compiles to the same IL, a list error). Run its filter.
-   Restore and touch the file, rebuild, and require every hash to be pristine again, or the run
-   aborts.
-4. A mutant expected killed that survives its filter reruns the whole suite (`Flaky!~#`). Killed
-   there is a warning (its filter is too narrow). Survived is a finding; a coverage run of the whole
-   suite on the pristine build then says whether any test runs the mutated lines, which separates
-   "add an assertion" from "no test gets there yet".
+   rebuild). The code must have changed too: a second hash zeroes what a deterministic build derives
+   from the PDB or the content hash (PDB id and checksum, MVID, timestamps), since a whitespace-only
+   edit changes those bytes (71 of `DbspNet.Core.dll` for one blank line) and nothing else. Same
+   code = a no-op, a list error. Run its filter. Restore and touch the file, rebuild, and require
+   every hash to be pristine again, or the run aborts.
+4. A mutant expected killed that survives its filter reruns the whole suite (`Flaky!~#`). The tests
+   that fail there run again on the pristine build: one that fails there too (broken, flaky) didn't
+   kill the mutant. Killed by the rest is a warning (its filter is too narrow). Survived is a
+   finding; a coverage run of the whole suite on the pristine build then says whether any test runs
+   the mutated lines, which separates "add an assertion" from "no test gets there yet".
 
-**Reporting.** The job fails on a survivor or a broken list entry (a `find` that no longer matches,
+**Reporting.** A list with a malformed entry (a typo in `expect`, an `equivalent` without a
+`reason`) is refused before anything builds (exit 2): a typo must not become an exemption. The job
+fails on a survivor or a broken list entry (a `find` that no longer matches,
 a mutant that doesn't build, compiles to the same bytes, or whose filter runs no test). The summary
 table is in the job summary, and `results.json`, `summary.md` and per-mutant logs are in the
 `mutation-results` artifact. On main, `file-issues` opens one issue per finding (label
@@ -185,7 +190,9 @@ python3 scripts/ci/run_mutants.py --confirm-limit 0             # skip whole-sui
 
 Results go to `TestResults/mutants` (give two concurrent runs different `--out` directories, and
 different worktrees: both rebuild the same `bin/`). The runner restores each file itself; Ctrl-C or
-SIGTERM restores the file it was on, SIGKILL can't, so check `git status` after an interrupted run.
+SIGTERM kills the build or test in flight, restores the file it was on, and writes what was
+scored as an invalid run (exit 3; the workflow's time limit ends a run this way, and no issue is
+filed from it). SIGKILL can't be caught, so check `git status` after one.
 
 ## Flaky tests
 

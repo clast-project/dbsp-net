@@ -7,13 +7,17 @@ import hashlib
 import io
 import json
 import os
+import signal
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run_mutants as rm  # noqa: E402
 from test_report_test_failures import FakeGitHub  # noqa: E402
+
+BUILT_CORE = os.path.join(rm.ROOT, rm.TEST_PROJECT, "bin", "Release", "net10.0", "DbspNet.Core.dll")
 
 SOURCE = """namespace N;
 public static class Join
@@ -27,7 +31,8 @@ public static class Join
 
 class FakeToolchain:
     """A deterministic fake 'build': an assembly's hash is the hash of its project's sources as last
-    built, after stripping spaces (so a whitespace-only edit compiles to the same bytes). `tests` maps a
+    built, and its IL hash the same after stripping spaces (so a whitespace-only edit changes the
+    bytes, as it changes a real DLL's PDB id, but not the code). `tests` maps a
     test name to a predicate over the built source of src/DbspNet.Core (True = passes); a filter selects
     the tests whose names it mentions, or all of them for the whole-suite filter."""
 
@@ -39,6 +44,7 @@ class FakeToolchain:
         self.broken_marker = None        # source containing this fails to build
         self.builds, self.test_calls = [], []
         self.coverage = {}               # line -> hits, written by a coverage run
+        self.interrupt_on = None         # a test filter mentioning this raises KeyboardInterrupt
 
     def source(self):
         with open(os.path.join(self.root, "src/DbspNet.Core/Join.cs")) as f:
@@ -58,6 +64,8 @@ class FakeToolchain:
 
     def test(self, test_filter, timeout, coverage_dir=None):
         self.test_calls.append(test_filter)
+        if self.interrupt_on and self.interrupt_on in test_filter:
+            raise KeyboardInterrupt("signal 15")
         whole = test_filter == rm.SUITE_FILTER
         chosen = [n for n in self.tests if whole or n in test_filter]
         src = self.built.get("DbspNet.Core.dll", "")
@@ -80,6 +88,9 @@ class FakeToolchain:
         return [os.path.join(self.root, "bin", "DbspNet.Core.dll")]
 
     def hash(self, path):
+        return hashlib.sha256(self.built.get(os.path.basename(path), "").encode()).hexdigest()
+
+    def il_hash(self, path):
         text = self.built.get(os.path.basename(path), "")
         return hashlib.sha256("".join(text.split()).encode()).hexdigest()
 
@@ -241,6 +252,7 @@ class RunnerTests(unittest.TestCase):
                                         find="=> w;", replace="=>  w;", tests="WeightTests", expect="killed"))
         self.assertEqual(code, 1)
         self.assertEqual(self.by_id["whitespace"]["outcome"], rm.NO_OP)
+        self.assertIn("debug identifiers", self.by_id["whitespace"]["detail"])
 
     def test_a_restore_that_does_not_restore_invalidates_the_run(self):
         entries = (toml_entry(id="weight-negated", file="src/DbspNet.Core/Join.cs", find="=> w;", replace="=> -w;",
@@ -322,6 +334,70 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("no test runs these lines", body)
 
 
+    def test_a_whole_suite_failure_that_fails_on_pristine_too_does_not_kill(self):
+        # BrokenTests fails with or without the mutant: it is outside every filter, so prepare()
+        # never ran it. The survivor must still be reported.
+        self.tool.tests["BrokenTests"] = lambda src: False
+        self.tool.coverage = {6: 3}
+        code = self.run_list(toml_entry(id="unused-changed", file="src/DbspNet.Core/Join.cs",
+                                        find="=> 1;", replace="=> 2;", tests="KeepTests", expect="killed"))
+        self.assertEqual(code, 1)
+        r = self.by_id["unused-changed"]
+        self.assertEqual((r["outcome"], r["verdict"]), (rm.SURVIVED, "fail"))
+        self.assertIn("N.BrokenTests", r["detail"])
+        self.assertIn("FullyQualifiedName=N.BrokenTests", self.tool.test_calls)
+
+    def test_a_genuine_kill_beside_a_broken_test_still_counts(self):
+        self.tool.tests["BrokenTests"] = lambda src: False
+        code = self.run_list(toml_entry(id="weight-negated", file="src/DbspNet.Core/Join.cs",
+                                        find="=> w;", replace="=> -w;", tests="KeepTests", expect="killed"))
+        self.assertEqual(code, 0)
+        r = self.by_id["weight-negated"]
+        self.assertEqual(r["outcome"], rm.KILLED_OUTSIDE)
+        self.assertEqual(r["detail"], "killed by: N.WeightTests")
+
+    def test_reach_ignores_an_earlier_runs_coverage(self):
+        stale = os.path.join(self.out, "coverage", "unused-changed", "old")
+        os.makedirs(stale)
+        with open(os.path.join(stale, "coverage.cobertura.xml"), "w") as f:
+            f.write('<coverage><packages><package><classes><class filename="src/DbspNet.Core/Join.cs">'
+                    '<lines><line number="6" hits="99"/></lines></class></classes></package></packages></coverage>')
+        self.tool.coverage = {6: 0}
+        self.run_list(toml_entry(id="unused-changed", file="src/DbspNet.Core/Join.cs",
+                                 find="=> 1;", replace="=> 2;", tests="KeepTests", expect="killed"))
+        self.assertEqual(self.by_id["unused-changed"]["reach"]["verdict"], "not-reached")
+
+    def test_bad_metadata_refuses_the_run_before_anything_builds(self):
+        path = os.path.join(self.root, "list.toml")
+        with open(path, "w") as f:
+            f.write(CANARIES + toml_entry(id="typo", file="src/DbspNet.Core/Join.cs", find="=> 1;",
+                                          replace="=> 2;", tests="KeepTests", expect="killled"))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = rm.main(["--out", self.out, path], tool=self.tool)
+        self.assertEqual(code, 2)
+        self.assertIn("expect must be", err.getvalue())
+        self.assertEqual(self.tool.builds, [])
+
+    def test_an_interrupted_run_keeps_its_results_and_files_nothing(self):
+        # SIGTERM (the workflow's time limit) arrives during the second mutant's tests.
+        self.tool.interrupt_on = "(WeightTests|Unrelated)&"
+        self.tool.coverage = {6: 0}
+        code = self.run_list(
+            toml_entry(id="unused-changed", file="src/DbspNet.Core/Join.cs", find="=> 1;", replace="=> 2;",
+                       tests="KeepTests", expect="killed") +
+            toml_entry(id="weight-negated", file="src/DbspNet.Core/Join.cs", find="=> w;", replace="=> -w;",
+                       tests="WeightTests|Unrelated", expect="killed"))
+        self.assertEqual(code, 3)
+        self.assertIn("interrupted (signal 15)", self.invalid)
+        self.assertEqual(self.by_id["unused-changed"]["outcome"], rm.SURVIVED)  # scored before the interrupt
+        self.assertNotIn("weight-negated", self.by_id)
+        self.assert_pristine_source()                                          # the mutant in flight was restored
+        gh = FakeGitHub({})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(rm.main(["--file-issues-from", os.path.join(self.out, "results.json")], github=gh), 0)
+        self.assertEqual(gh.writes, [])
+
+
 class CheckTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -381,6 +457,47 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(rm.mutated_lines(text, "foo"), [2, 4])
         self.assertEqual(rm.mutated_lines(text, "foo(\n  x)"), [4, 5])
         self.assertEqual(rm.mutated_lines(text, "b\n"), [3])
+
+    def test_an_interrupt_kills_the_process_group_before_it_propagates(self):
+        pidfile = os.path.join(tempfile.mkdtemp(), "pid")
+        child = ("import os, subprocess, time; subprocess.Popen(['sleep', '30']); "
+                 f"open({pidfile!r}, 'w').write(str(os.getpgid(0))); time.sleep(30)")
+
+        def interrupt(signum, frame):
+            raise KeyboardInterrupt
+        old = signal.signal(signal.SIGALRM, interrupt)
+        signal.setitimer(signal.ITIMER_REAL, 1.0)
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                rm.run_cmd([sys.executable, "-c", child], None, 60)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
+        with open(pidfile) as f:
+            group = int(f.read())
+        for _ in range(50):  # the orphaned `sleep` is reaped by init a moment later
+            try:
+                os.killpg(group, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        self.fail(f"process group {group} still alive")
+
+    @unittest.skipUnless(os.path.isfile(BUILT_CORE), "needs a Release build of DbspNet.Tests")
+    def test_the_il_hash_ignores_debug_identifiers_but_not_code(self):
+        with open(BUILT_CORE, "rb") as f:
+            data = bytearray(f.read())
+        base = rm.without_debug_identifiers(bytes(data))
+        # The CodeView entry's PDB GUID (as a whitespace edit changes it): ignored.
+        guid = bytes(data).index(b"RSDS") + 4
+        debug = bytearray(data)
+        debug[guid] ^= 0xFF
+        self.assertEqual(rm.without_debug_identifiers(bytes(debug)), base)
+        # A user string in the metadata (as a changed literal would be): not ignored.
+        name = bytes(data).index("IncrementalJoinCore".encode())
+        code = bytearray(data)
+        code[name] ^= 0x01
+        self.assertNotEqual(rm.without_debug_identifiers(bytes(code)), base)
 
     def test_a_timeout_kills_the_process_group(self):
         code, out = rm.run_cmd([sys.executable, "-c", "import time; time.sleep(30)"], None, 1)
