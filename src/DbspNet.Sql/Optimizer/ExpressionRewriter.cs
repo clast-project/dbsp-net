@@ -216,10 +216,7 @@ internal static class ExpressionRewriter
             ResolvedIsNull isn => new ResolvedIsNull(
                 ShiftColumnIndices(isn.Operand, delta), isn.Negated, isn.Type),
             ResolvedCast cast => cast with { Operand = ShiftColumnIndices(cast.Operand, delta) },
-            ResolvedFunctionCall fn => new ResolvedFunctionCall(
-                fn.FunctionName,
-                ShiftArgs(fn.Arguments, delta),
-                fn.Type),
+            ResolvedFunctionCall fn => fn with { Arguments = ShiftArgs(fn.Arguments, delta) },
             ResolvedInList il => new ResolvedInList(
                 ShiftColumnIndices(il.Probe, delta),
                 ShiftArgs(il.Values, delta),
@@ -288,10 +285,7 @@ internal static class ExpressionRewriter
             ResolvedIsNull isn => new ResolvedIsNull(
                 RemapColumnIndices(isn.Operand, remap), isn.Negated, isn.Type),
             ResolvedCast cast => cast with { Operand = RemapColumnIndices(cast.Operand, remap) },
-            ResolvedFunctionCall fn => new ResolvedFunctionCall(
-                fn.FunctionName,
-                RemapArgs(fn.Arguments, remap),
-                fn.Type),
+            ResolvedFunctionCall fn => fn with { Arguments = RemapArgs(fn.Arguments, remap) },
             ResolvedInList il => new ResolvedInList(
                 RemapColumnIndices(il.Probe, remap),
                 RemapArgs(il.Values, remap),
@@ -355,10 +349,7 @@ internal static class ExpressionRewriter
             ResolvedIsNull isn => new ResolvedIsNull(
                 SubstituteViaProjection(isn.Operand, projection), isn.Negated, isn.Type),
             ResolvedCast cast => cast with { Operand = SubstituteViaProjection(cast.Operand, projection) },
-            ResolvedFunctionCall fn => new ResolvedFunctionCall(
-                fn.FunctionName,
-                SubstituteArgs(fn.Arguments, projection),
-                fn.Type),
+            ResolvedFunctionCall fn => fn with { Arguments = SubstituteArgs(fn.Arguments, projection) },
             ResolvedInList il => new ResolvedInList(
                 SubstituteViaProjection(il.Probe, projection),
                 SubstituteArgs(il.Values, projection),

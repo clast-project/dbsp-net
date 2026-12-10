@@ -75,7 +75,18 @@ public sealed record ResolvedCast(ResolvedExpression Operand, SqlType Type, bool
 public sealed record ResolvedFunctionCall(
     string FunctionName,
     IReadOnlyList<ResolvedExpression> Arguments,
-    SqlType Type) : ResolvedExpression(Type);
+    SqlType Type) : ResolvedExpression(Type)
+{
+    /// <summary>
+    /// The <see cref="SqlDialect"/> whose rule this call follows, for a function whose meaning
+    /// depends on it; <see cref="SqlDialect.Default"/> for every other call. Set explicitly by the
+    /// function's resolve, never taken from the thread's dialect: today only the three-argument
+    /// <c>REGEXP_REPLACE</c> under <see cref="SqlDialect.Feldera"/> sets it. Both expression
+    /// compilers read it from the plan. A rewriter that rebuilds the node must use <c>with</c>
+    /// to keep it.
+    /// </summary>
+    public SqlDialect Dialect { get; init; }
+}
 
 /// <summary>
 /// <c>probe [NOT] IN (v1, ..., vN)</c> — literal-list form. Probe and every

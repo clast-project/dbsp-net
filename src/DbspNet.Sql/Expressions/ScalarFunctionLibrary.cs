@@ -293,7 +293,9 @@ internal sealed class RegexpLikeFunction : IScalarFunction
 }
 
 /// <summary><c>REGEXP_REPLACE(value, pattern, replacement [, flags])</c> —
-/// first match (or all with the <c>g</c> flag), PostgreSQL semantics.</summary>
+/// first match (or all with the <c>g</c> flag), PostgreSQL semantics; the three-argument
+/// form under <c>SqlDialect.Feldera</c> replaces every match, Feldera's rule
+/// (<see cref="BuiltinScalarFunctions.ResolveRegexpReplace"/>). Structural only.</summary>
 internal sealed class RegexpReplaceFunction : IScalarFunction
 {
     public string Name => "regexp_replace";

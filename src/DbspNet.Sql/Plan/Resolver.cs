@@ -6078,6 +6078,7 @@ public sealed class Resolver
                 return x.Safe == y.Safe && ResolvedExprEqual(x.Operand, y.Operand);
             case (ResolvedFunctionCall x, ResolvedFunctionCall y):
                 return string.Equals(x.FunctionName, y.FunctionName, StringComparison.Ordinal)
+                    && x.Dialect == y.Dialect
                     && ResolvedListEqual(x.Arguments, y.Arguments);
             case (ResolvedInList x, ResolvedInList y):
                 return x.IsNegated == y.IsNegated

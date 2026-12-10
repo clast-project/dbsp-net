@@ -296,10 +296,12 @@ about finding those failures before users do.
       none: exact numerics compare by value.)
     - `double-division-zero` (double family): a -0.0 divisor divides as +0.0 (#23); DuckDB divides
       by -0.0 as IEEE does. `y / x` becomes `y / (x + 0.0)`, which maps only -0.0 to +0.0.
-    `REGEXP_REPLACE` needs no rewrite: without the `g` flag ours replaces the first match
-    (PostgreSQL's rule, as `ResolveRegexpReplace` documents), and so does DuckDB. A first draft
-    rewrote it to DuckDB's replace-all, on the belief that we follow Feldera there; no generated
-    value holds two matches, so only the rewrite's own rule test showed it was wrong.
+    `REGEXP_REPLACE` needs no rewrite: random programs compile under `SqlDialect.Default`, where
+    the three-argument form replaces the first match (PostgreSQL's rule), and so does DuckDB.
+    `SqlDialect.Feldera` replaces every match (decided 2026-12-10, below), but no random program
+    runs under it. A first draft rewrote it to DuckDB's replace-all, on the belief that we follow
+    Feldera there; no generated value holds two matches, so only the rewrite's own rule test
+    showed it was wrong.
   - *Dialect differences.* Each is a `DuckDbDifference`; the views it covers are counted per run
     under its id. Where we differ from DuckDB we match Feldera, since our dialect is
     Feldera's (`SqlDialect.Feldera`):
@@ -415,9 +417,19 @@ about finding those failures before users do.
   - *Where it runs.* PR CI runs 30 programs per family and stream mode, inside `build-test` on x64
     and arm64, which also checks that DuckDB's native library loads on linux-x64 and linux-arm64.
     The nightly `random-programs` job runs `DBSPNET_RANDOM_PROGRAMS` (4,000) per family and mode.
-  - *Open, found beside the oracle.* Feldera's three-argument `REGEXP_REPLACE` replaces every
-    match (`regexp_replace3___` calls `replace_all`); ours and DuckDB's replace the first. Which
-    rule we want is a decision, not a bug fix; the generator never reaches it.
+  - *Decided (2026-12-10), found beside the oracle.* Feldera's three-argument `REGEXP_REPLACE`
+    replaces every match (`regexp_replace3___` calls Rust's `replace_all`); PostgreSQL's and
+    DuckDB's replace the first. The rule now follows the dialect, which was renamed from
+    `NumericDialect` to `SqlDialect` for it. `SqlDialect.Default` keeps the first match and
+    PostgreSQL's `\1` references. `SqlDialect.Feldera` replaces every match and reads the
+    replacement as Rust does: `$1`, `${1}`, `$name`, the longest name (`$1a` is the group `1a`),
+    `$$` for a dollar, a missing group as empty, backslashes literal; and, like Rust, it skips an
+    empty match where the previous match ended (`'baaac' ~ 'a*'` gives `-b-c-`, .NET `-b--c-`).
+    The resolver stamps the dialect on the call (`ResolvedFunctionCall.Dialect`); the function is
+    structural-only, so the typed compiler needed nothing. The four-argument form is PostgreSQL's
+    in both. Tests: `RegexpReplaceDialectTests`, on the program, parallel program, single query and
+    batch oracle, with the Rust cases taken from the regex crate Feldera calls (1.12.3). The
+    generator still never reaches the Feldera rule (random programs compile under Default).
   - *Not covered.* Intermediate states (oracles 1 and 2 cover them); signed programs with a negative
     final weight; the views behind a dialect difference. DuckDB is no help where we follow Feldera
     deliberately, which is where the Feldera reference below would come in.
@@ -619,8 +631,9 @@ about finding those failures before users do.
     - `IN (subquery)` below WHERE's top-level AND (under `OR` / `NOT`) was refused; it is lifted
       to a per-row three-valued boolean as in SELECT. This was most of `index/in`, `index/between`
       and `index/view`.
-  - *Open questions not touched.* The corpus has no `SIGN` (#24) and no `REGEXP_REPLACE`, and
-    the harness never makes a row's net weight negative (#25). #23 (DOUBLE division by ±0, now
+  - *Open questions not touched.* The corpus has no `SIGN` (#24) and no `REGEXP_REPLACE` (whose
+    three-argument form the harness, running under `SqlDialect.Feldera`, would now replace in
+    every match), and the harness never makes a row's net weight negative (#25). #23 (DOUBLE division by ±0, now
     decided) is reachable in principle (`index/*` divides by FLOAT columns) but no record hit it.
   - *Not covered.* Only queries are compared: a statement's own result is not checked
     (`statement error` records are run, and must fail). Queries run single-worker, in the serial
@@ -658,7 +671,10 @@ about finding those failures before users do.
     per-value presence); it is `expect = "open"`. Division by ±0 (#23) and SIGN (#24), decided
     2026-12-10, have must-kill mutants (`expr-divide-by-negative-zero`,
     `typed-expr-divide-by-negative-zero`, `expr-sign-nan-is-zero`, `fn-sign-decimal-unscaled`).
-    Nothing in the lists mutates REGEXP_REPLACE.
+    So does the three-argument REGEXP_REPLACE, decided the same day: eight `regexp-replace-*`
+    mutants and `rewriter-remap-drops-function-dialect` in `sql.toml` (each dialect's match rule, the
+    resolver's stamp, the build's dispatch, Rust's replacement and empty-match rules, and the
+    optimizer keeping the stamp through column remapping).
   - *Cost.* About 16 minutes locally for the whole list (M4); CI budget 130 minutes.
 - **Done when:** the nightly runs complete thousands of random programs per type family,
   across all three oracles, with zero unexplained differences.

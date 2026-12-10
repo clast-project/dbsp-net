@@ -327,7 +327,16 @@ reflect that shape, not a backlog.
   (dot matches newline), `g` (global — `REGEXP_REPLACE` only). `REGEXP_REPLACE`
   follows PostgreSQL: replaces the **first** match by default, all with `g`;
   the replacement string supports `\1`…`\9` and `\&` backreferences (translated
-  to .NET `$1`/`$0`). `REGEXP_SUBSTR` returns the first match or NULL. Regular
+  to .NET `$1`/`$0`). The exception is the three-argument form under
+  `SqlDialect.Feldera` (decided 2026-12-10), which follows Feldera's
+  `regexp_replace3___` (Rust's `replace_all`): it replaces **every** match, reads
+  the replacement with Rust's syntax (`$1`, `${1}`, `$name`, `$$`; a missing group
+  is empty; backslashes are literal), and skips an empty match where the previous
+  match ended. *Not followed from Feldera:* its two-argument form
+  (`REGEXP_REPLACE(s, pat)`, an empty replacement) is refused; and the **pattern**
+  is .NET syntax in both dialects, not Rust's (Rust's `(?P<name>…)` doesn't parse,
+  and .NET numbers named groups after the unnamed ones, so `$N` beside a named
+  group can pick a different group than Feldera's). `REGEXP_SUBSTR` returns the first match or NULL. Regular
   registry entries; ordinary function-call syntax. The Spark/Hive infix
   `[NOT] RLIKE` operator is **implemented** as a contextual-keyword parser arm
   that desugars to `REGEXP_LIKE` (same substring-POSIX semantics), mirroring

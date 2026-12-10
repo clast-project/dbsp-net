@@ -3,8 +3,8 @@
 # "Mutation testing"; docs/design-robustness.md, Phase 1 item 4). Each is a semantic rule
 # undone; several are past fixes reverted. Format: scripts/ci/run_mutants.py.
 #
-# Left out on purpose: SqlAvgAggregator's integer form (SqlDialect.Feldera), BatchPlanEvaluator
-# (the oracle), and Feldera's three-argument REGEXP_REPLACE (open: all matches or the first).
+# Left out on purpose: SqlAvgAggregator's integer form (SqlDialect.Feldera) and BatchPlanEvaluator
+# (the oracle).
 
 # ---------------------------------------------------------------------------------------------
 # Structural aggregators (Compiler/SqlAggregators.cs)
@@ -546,6 +546,97 @@ replace = '''
         var isNull = Expression.Equal(args[0], NullObject);
         var unboxedX = Expression.Convert(args[0], clr);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundHalfAwayFromZeroTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# REGEXP_REPLACE by dialect (Expressions/BuiltinScalarFunctions.cs, Optimizer/ExpressionRewriter.cs).
+# Decided 2026-12-10: the three-argument form replaces the first match under SqlDialect.Default
+# (PostgreSQL, DuckDB) and every match, with Rust's replacement syntax, under SqlDialect.Feldera.
+
+[[mutant]]
+id      = "regexp-replace-resolver-ignores-dialect"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "Dialect = args.Count == 3 && SqlDialectMode.IsFeldera ? SqlDialect.Feldera : SqlDialect.Default,"
+replace = "Dialect = SqlDialect.Default,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQualifiedName~DbspNet.Tests.Sql.RegexpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "regexp-replace-build-ignores-dialect"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = ": fn.Dialect == SqlDialect.Feldera"
+replace = ": Environment.ProcessorCount < 0"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQualifiedName~DbspNet.Tests.Sql.RegexpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "regexp-replace-default-replaces-all"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "var result = global ? re.Replace(input, net) : re.Replace(input, net, 1);"
+replace = "var result = re.Replace(input, net);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQualifiedName~DbspNet.Tests.Sql.RegexpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "regexp-replace-feldera-first-match-only"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = '''
+            copied = end;
+            lastEnd = end;
+            start = end;'''
+replace = '''
+            copied = end;
+            lastEnd = end;
+            start = input.Length + 1;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQualifiedName~DbspNet.Tests.Sql.RegexpTests"
+expect  = "killed"
+
+# .NET's rule: an empty match right after a non-empty one is replaced too ('baaac' ~ 'a*' → -b--c-).
+[[mutant]]
+id      = "regexp-replace-feldera-empty-match-after-match"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = '''
+            copied = end;
+            lastEnd = end;'''
+replace = '''
+            copied = end;
+            lastEnd = m.Length == 0 ? end : -1;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQualifiedName~DbspNet.Tests.Sql.RegexpTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "regexp-replace-feldera-replacement-literal"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "SqlPatternMatch.ExpandRustReplacement(re, m, repl, sb);"
+replace = "sb.Append(repl);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQualifiedName~DbspNet.Tests.Sql.RegexpTests"
+expect  = "killed"
+
+# .NET's rule: $1x is group 1 then 'x'; Rust's is the group named 1x.
+[[mutant]]
+id      = "regexp-replace-feldera-shortest-name"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "while (next < replacement.Length && IsRustCaptureLetter(replacement[next]))"
+replace = "if (next < replacement.Length && IsRustCaptureLetter(replacement[next]))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQualifiedName~DbspNet.Tests.Sql.RegexpTests"
+expect  = "killed"
+
+# .NET's rule: a reference to a group that doesn't exist stays as text.
+[[mutant]]
+id      = "regexp-replace-feldera-missing-group-literal"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "return re.GroupNumberFromName(name) >= 0 ? m.Groups[name].Value : string.Empty;"
+replace = "return re.GroupNumberFromName(name) >= 0 ? m.Groups[name].Value : \"$\" + name;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQualifiedName~DbspNet.Tests.Sql.RegexpTests"
+expect  = "killed"
+
+# The column-remapping rewriter rebuilt a call with `new`, dropping its Dialect.
+[[mutant]]
+id      = "rewriter-remap-drops-function-dialect"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "ResolvedFunctionCall fn => fn with { Arguments = RemapArgs(fn.Arguments, remap) },"
+replace = "ResolvedFunctionCall fn => new ResolvedFunctionCall(fn.FunctionName, RemapArgs(fn.Arguments, remap), fn.Type),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQualifiedName~DbspNet.Tests.Sql.RegexpTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
