@@ -139,7 +139,7 @@ internal interface IScalarFunction
 
     // Arity validation + result-type inference + any argument coercion
     // (DECIMAL scale promotion, VARCHAR length, COALESCE/GREATEST unification,
-    // the SIGN/LN/LOG/EXP cast-to-DOUBLE). Returns the resolved call carrying
+    // the LN/LOG/EXP cast-to-DOUBLE). Returns the resolved call carrying
     // (possibly re-cast) args and the result SqlType. Throws ResolveException
     // on bad arity/types — same behaviour as today.
     ResolvedFunctionCall Resolve(IReadOnlyList<ResolvedExpression> args);

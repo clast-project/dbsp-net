@@ -230,19 +230,21 @@ about finding those failures before users do.
       - A view with an INTERVAL column has no Arrow sink, so the runner oracle skips it and counts it.
       - The resolver refuses a RANGE window ordered by anything but an integer or temporal key, and
         the rank column beside a `rn <= k` filter. The generator follows both restrictions.
-      - Errors that every engine raises: CAST overflow into a DECIMAL, INTEGER overflow (since the
-        reference oracle's fix 3), and `SIGN(NaN)`. SIGN resolves to INTEGER here, while Calcite
-        returns the argument's type, so NaN has no result value. That is an open question
-        ([#24](https://github.com/clast-project/dbsp-net/issues/24)), not a divergence.
+      - Errors that every engine raises: CAST overflow into a DECIMAL, and INTEGER overflow (since
+        the reference oracle's fix 3). `SIGN(NaN)` was one until
+        [#24](https://github.com/clast-project/dbsp-net/issues/24) was decided (2026-12-10): SIGN
+        now takes its argument's type, as Calcite and Feldera, and `SIGN(NaN)` is NaN.
     - Open for a decision ([#25](https://github.com/clast-project/dbsp-net/issues/25)): under `SIGNED_INPUTS` the exact aggregates count presence per row, not
       per value. So their result depends on which columns sit below them, even with no optimizer
       involved. Feldera's COUNT(DISTINCT) counts a value whose summed weight is positive. Item 4
       keeps the optimized plan equal to the plan as written, but does not settle which rule is right.
-  - Open for a decision ([#23](https://github.com/clast-project/dbsp-net/issues/23)): DOUBLE division by a zero follows IEEE, so `1 / x` is -Infinity for
-    -0.0 and +Infinity for 0.0. Those two results are unequal, so, as with item 5, the result can
-    depend on arrival order and on W. Feldera's `fp_div` behaves the same way. Dividing by the
-    canonical zero would fix it at the cost of IEEE's signed infinities. The generator only divides
-    by `NULLIF(y, 0)`, so it never reaches this.
+  - Decided ([#23](https://github.com/clast-project/dbsp-net/issues/23), 2026-12-10): DOUBLE and
+    REAL division by a zero followed IEEE, so `1 / x` was -Infinity for -0.0 and +Infinity for 0.0.
+    Those two results are unequal, so, as with item 5, the result could depend on arrival order
+    and on W. A -0.0 divisor now divides as +0.0 (`SqlCasts.CanonicalZero`, both expression
+    compilers), giving up IEEE's signed infinities; Feldera's `fp_div` and DuckDB keep them (the
+    DuckDB dialect's `double-division-zero` rewrite). The double family now also divides by `x`
+    directly, not only by `NULLIF(y, 0)`, so the nightly reaches it.
   - *Not done yet in Phase 1:* the Feldera reference (proposed below). (sqllogictest and
     scheduled mutation testing: done, below.)
 
@@ -274,7 +276,9 @@ about finding those failures before users do.
     of its programs. DuckDB runs with one thread and with NULLs ordered as ours (`SET
     default_null_order = 'nulls_last_on_asc_first_on_desc'`, PostgreSQL's order, which only an
     ORDER BY without NULLS FIRST / LAST reads).
-  - *Rewrites.* SQL is translated only where the dialects differ in spelling, not in meaning
+  - *Rewrites.* SQL is translated only where the dialects differ in spelling, not in meaning, or
+    (`double-sign`, `double-division-zero`) where we chose a rule DuckDB lacks and DuckDB can
+    state ours exactly, so the views stay compared rather than excused
     (`DuckDbReference.Rewrites`):
     - `append-only`: `WITH ('append_only' = 'true')` is dropped. DuckDB has no table properties;
       the contract it states is checked by the engine oracles, and rejected pushes reach neither side.
@@ -286,6 +290,12 @@ about finding those failures before users do.
     - `boolean-text` (boolean family): a BOOLEAN's text is `TRUE` / `FALSE` (Feldera's
       `cast_to_s_b`); DuckDB spells it `true` / `false`, so its cast is wrapped in `UPPER`. In that
       family only a BOOLEAN or an INTEGER is cast, and UPPER leaves digits alone.
+    - `double-sign` (double family): SIGN(DOUBLE) is a DOUBLE and SIGN(NaN) is NaN (#24); DuckDB's
+      SIGN is a TINYINT, and 0 for NaN. `SIGN(x)` becomes
+      `CASE WHEN isnan(x) THEN x ELSE CAST(SIGN(x) AS DOUBLE) END`. (DECIMAL and integer SIGN need
+      none: exact numerics compare by value.)
+    - `double-division-zero` (double family): a -0.0 divisor divides as +0.0 (#23); DuckDB divides
+      by -0.0 as IEEE does. `y / x` becomes `y / (x + 0.0)`, which maps only -0.0 to +0.0.
     `REGEXP_REPLACE` needs no rewrite: without the `g` flag ours replaces the first match
     (PostgreSQL's rule, as `ResolveRegexpReplace` documents), and so does DuckDB. A first draft
     rewrote it to DuckDB's replace-all, on the belief that we follow Feldera there; no generated
@@ -302,10 +312,6 @@ about finding those failures before users do.
       -0.0 as `0.0` where Feldera and DuckDB write `-0.0`: the two are one value under row
       equality, so their text must be one too (finding 5 of the first step). Not compared (under 1%
       of double views).
-    - `sign-nan`, error only: SIGN resolves to INTEGER, so `SIGN(NaN)` fails the step, where
-      Feldera (Calcite's ARG0) returns NaN and DuckDB 0. Such a view is compared, and only our
-      failing with that message while DuckDB does not is excused. Open question
-      [#24](https://github.com/clast-project/dbsp-net/issues/24).
     - `decimal-multiply-int64`, error only: DuckDB multiplies two DECIMALs of at most 18 digits in
       64-bit integers and fails when the product overflows them ("Overflow in multiplication of
       DECIMAL(18)"), though its declared result type (DECIMAL(21,6) for the generated operands)
@@ -418,12 +424,12 @@ about finding those failures before users do.
 
   **Proposed, not built: Feldera as a reference oracle.**
   - *What it would catch that DuckDB cannot.* Feldera is the dialect we follow, so the views DuckDB
-    leaves out (DECIMAL AVG and division, float text, SIGN) would be compared, not excused. It is an
+    leaves out (DECIMAL AVG and division, float text) or rewrites (SIGN, division by -0.0) would be compared directly. It is an
     incremental engine with the same change-stream model: it can be compared after every tick, on
     signed streams with negative weights, which DuckDB never sees, and on its error behaviour
     (where a step fails, and what Feldera does with an INTEGER overflow inside an aggregate). And it
-    would arbitrate the open questions (#23, #24, #25, REGEXP_REPLACE) with a run rather than a reading of its
-    source.
+    would check the decisions taken from reading its source (#23, #24, #25, REGEXP_REPLACE) with a
+    run.
   - *Build cost and caching.* A Feldera program is SQL compiled by the Java SQL-to-DBSP compiler
     (Calcite) into a Rust crate, built with cargo against `dbsp` and `sqllib`. Locally that needs
     Feldera's own toolchain, rustc 1.93.1 (the machine default, 1.98, ICEs in the trait solver), and
@@ -614,8 +620,8 @@ about finding those failures before users do.
       to a per-row three-valued boolean as in SELECT. This was most of `index/in`, `index/between`
       and `index/view`.
   - *Open questions not touched.* The corpus has no `SIGN` (#24) and no `REGEXP_REPLACE`, and
-    the harness never makes a row's net weight negative (#25). #23 (DOUBLE division by ±0) is
-    reachable in principle (`index/*` divides by FLOAT columns) but no record hit it.
+    the harness never makes a row's net weight negative (#25). #23 (DOUBLE division by ±0, now
+    decided) is reachable in principle (`index/*` divides by FLOAT columns) but no record hit it.
   - *Not covered.* Only queries are compared: a statement's own result is not checked
     (`statement error` records are run, and must fail). Queries run single-worker, in the serial
     program.
@@ -649,8 +655,10 @@ about finding those failures before users do.
     as equivalent.
   - *Open, not decided.* `opt-min-not-presence` (taking MIN out of the presence-aggregate gate)
     changes a result only under `DBSPNET_SIGNED_INPUTS`, where it is exactly #25 (per-row vs
-    per-value presence); it is `expect = "open"`. Nothing in the lists mutates division by ±0
-    (#23), SIGN (#24) or REGEXP_REPLACE.
+    per-value presence); it is `expect = "open"`. Division by ±0 (#23) and SIGN (#24), decided
+    2026-12-10, have must-kill mutants (`expr-divide-by-negative-zero`,
+    `typed-expr-divide-by-negative-zero`, `expr-sign-nan-is-zero`, `fn-sign-decimal-unscaled`).
+    Nothing in the lists mutates REGEXP_REPLACE.
   - *Cost.* About 16 minutes locally for the whole list (M4); CI budget 130 minutes.
 - **Done when:** the nightly runs complete thousands of random programs per type family,
   across all three oracles, with zero unexplained differences.

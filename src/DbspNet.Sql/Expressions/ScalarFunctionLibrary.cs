@@ -322,9 +322,9 @@ internal sealed class SignFunction : IScalarFunction
     public ResolvedFunctionCall Resolve(IReadOnlyList<ResolvedExpression> args) =>
         BuiltinScalarFunctions.ResolveSign(args);
     public Expression BuildStructural(ResolvedFunctionCall fn, Func<ResolvedExpression, Expression> buildArg) =>
-        BuiltinScalarFunctions.BuildSign(BuiltinScalarFunctions.CompileArgs(fn, buildArg)[0]);
+        BuiltinScalarFunctions.BuildSign(BuiltinScalarFunctions.CompileArgs(fn, buildArg)[0], fn.Arguments[0].Type);
     public Expression? BuildTyped(ResolvedFunctionCall fn, IReadOnlyList<ResolvedExpression> a, Expression[] t) =>
-        TypedBuiltinScalarFunctions.BuildSign(t[0]);
+        TypedBuiltinScalarFunctions.BuildSign(t[0], a[0].Type);
 }
 
 internal sealed class LnExpFunction(string name, bool isExp) : IScalarFunction

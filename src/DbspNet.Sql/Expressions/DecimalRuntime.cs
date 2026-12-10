@@ -169,6 +169,35 @@ internal static class DecimalRuntime
     public static Decimal128 Abs(Decimal128 v) => new(Int128.Abs(v.Mantissa));
 
     /// <summary>
+    /// <c>SIGN</c> on a fixed-point decimal: -1, 0 or 1 in the argument's own type
+    /// (Calcite types SIGN by its argument; Feldera's <c>sign_SqlDecimal</c> converts
+    /// the sign back to <c>SqlDecimal&lt;P, S&gt;</c>). A DECIMAL(p, p) cannot hold 1,
+    /// so a nonzero argument there throws <see cref="OverflowException"/>, where
+    /// Feldera's conversion panics.
+    /// </summary>
+    public static Decimal128 Sign(Decimal128 v, byte precision, byte scale)
+    {
+        if (v.Mantissa == Int128.Zero)
+        {
+            return v;
+        }
+
+        if (scale >= precision)
+        {
+            throw new OverflowException(
+                $"SIGN: 1 does not fit DECIMAL({precision}, {scale})");
+        }
+
+        Int128 one = Int128.One;
+        for (var i = 0; i < scale; i++)
+        {
+            one *= 10;
+        }
+
+        return new Decimal128(v.Mantissa < Int128.Zero ? -one : one);
+    }
+
+    /// <summary>
     /// <c>FLOOR</c> rounded toward −∞. Result has the same type (precision /
     /// scale) as input — fractional digits become zeros, e.g.
     /// <c>FLOOR(1.75)</c> at scale 2 → <c>1.00</c>.

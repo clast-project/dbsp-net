@@ -177,7 +177,7 @@ with small groups; that is a missing test, not an equivalent mutant):
 
 - `expect = "equivalent"` with a `reason`: no observable result can change.
 - `expect = "open"` with the `issue` it waits on: the mutant touches an undecided semantic question
-  (#23 division by ±0, #24 SIGN, #25 signed presence).
+  (#25 signed presence, today).
 
 Both still run every week without failing the job; if one is ever killed, the summary says the
 exemption can go.

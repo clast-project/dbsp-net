@@ -272,6 +272,7 @@ internal sealed class TypeFamily
                 (r, x, y) => $"{x} + {y}",
                 (r, x, y) => $"{x} * {y}",
                 (r, x, y) => $"{x} / NULLIF({y}, 0)",
+                (r, x, y) => $"{y} / {x}",
                 (r, x, y) => $"FLOOR({x})",
                 (r, x, y) => $"ABS({x})",
                 (r, x, y) => $"-{x}",

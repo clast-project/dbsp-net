@@ -276,6 +276,17 @@ public static class ExpressionCompiler
         }
     }
 
+    /// <summary>
+    /// A DOUBLE/REAL divisor with -0.0 mapped to +0.0 (<see cref="SqlCasts.CanonicalZero(double)"/>),
+    /// so <c>1/x</c> is +Infinity for both zeros. Row equality makes the two zeros one value and a
+    /// Z-set keeps whichever it saw first, so a quotient that told them apart would depend on
+    /// arrival order (#23). Integer divisors are returned unchanged. Shared by both compilers.
+    /// </summary>
+    internal static Expression CanonicalDivisor(Expression divisor) =>
+        divisor.Type == typeof(double) || divisor.Type == typeof(float)
+            ? Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.CanonicalZero), new[] { divisor.Type })!, divisor)
+            : divisor;
+
     private static Expression Call3VL(MethodInfo method, Expression l, Expression r)
     {
         var lQ = Expression.TypeAs(l, typeof(bool?));
@@ -310,7 +321,7 @@ public static class ExpressionCompiler
                 BinOp.Add => Expression.AddChecked(lv, rv),
                 BinOp.Subtract => Expression.SubtractChecked(lv, rv),
                 BinOp.Multiply => Expression.MultiplyChecked(lv, rv),
-                BinOp.Divide => Expression.Divide(lv, rv),
+                BinOp.Divide => Expression.Divide(lv, CanonicalDivisor(rv)),
                 BinOp.Modulo => Expression.Modulo(lv, rv),
                 _ => throw new InvalidOperationException(),
             };
@@ -1127,6 +1138,22 @@ internal static class SqlCasts
 
     /// <inheritdoc cref="CanonicalZero(double)"/>
     public static float CanonicalZero(float v) => v == 0f ? 0f : v;
+
+    /// <summary>
+    /// <c>SIGN</c> of a DOUBLE: -1.0, 0.0 or 1.0, and NaN for NaN (Feldera's <c>sign_d</c>;
+    /// <see cref="Math.Sign(double)"/> throws on NaN). Both zeros give 0.0: they are one
+    /// value under row equality, so their results must be equal too.
+    /// </summary>
+    public static double Sign(double v) => v > 0.0 ? 1.0 : v < 0.0 ? -1.0 : v == 0.0 ? 0.0 : v;
+
+    /// <inheritdoc cref="Sign(double)"/>
+    public static float Sign(float v) => v > 0f ? 1f : v < 0f ? -1f : v == 0f ? 0f : v;
+
+    /// <summary><c>SIGN</c> of an INTEGER, in its own type.</summary>
+    public static int Sign(int v) => Math.Sign(v);
+
+    /// <summary><c>SIGN</c> of a BIGINT, in its own type.</summary>
+    public static long Sign(long v) => Math.Sign(v);
 
     public static string NumericToString(decimal v) => v.ToString(CultureInfo.InvariantCulture);
 }
