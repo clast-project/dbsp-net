@@ -341,9 +341,9 @@ public sealed class DbspNetEngineTests : IDisposable
     [Theory]
     [InlineData(1)]
     [InlineData(4)]
-    public async Task FelderaNumericDialect_EpochCastAndDecimalDivision(int workers)
+    public async Task FelderaSqlDialect_EpochCastAndDecimalDivision(int workers)
     {
-        // The server compiles under NumericDialect.Feldera (issue #6): CAST(BIGINT AS TIMESTAMP)
+        // The server compiles under SqlDialect.Feldera (issue #6): CAST(BIGINT AS TIMESTAMP)
         // reads milliseconds (ivm-bench's cdc_dsn → effective_timestamp) and DECIMAL division
         // truncates its quotient. Both serial and parallel compile sites must pass the dialect.
         var companyDir = Path.Combine(_root, $"d{workers}_company");

@@ -3,8 +3,9 @@
 namespace DbspNet.Sql.TypeSystem;
 
 /// <summary>
-/// The numeric behaviours SQL leaves implementation-defined, as a unit: pick the target
-/// engine whose results a program must reproduce.
+/// The behaviours SQL leaves implementation-defined, as a unit: pick the target engine whose
+/// results a program must reproduce. (Named <c>NumericDialect</c> until it covered more than
+/// numbers.)
 /// </summary>
 /// <remarks>
 /// <para>What a dialect decides:</para>
@@ -24,41 +25,48 @@ namespace DbspNet.Sql.TypeSystem;
 /// divided by the count and truncated toward zero, so <c>AVG</c> of 1 and 2 is 1 and of
 /// −1 and −2 is −1. (PostgreSQL's is NUMERIC, which neither dialect follows.) AVG of a
 /// DECIMAL or a DOUBLE is the same in both.</description></item>
+/// <item><description><b>Three-argument <c>REGEXP_REPLACE</c>:</b> which matches it replaces and how it
+/// reads the replacement. <see cref="Default"/> replaces the first match, with PostgreSQL's
+/// <c>\1</c> references, as PostgreSQL and DuckDB do. <see cref="Feldera"/> replaces every match
+/// with Rust's <c>$1</c> / <c>${name}</c> references, as Feldera's <c>regexp_replace3___</c> does.
+/// The four-argument form, with flags, is PostgreSQL's in both. Decided 2026-12-10; the resolver
+/// stamps it on the call (<c>ResolvedFunctionCall.Dialect</c>).</description></item>
 /// </list>
-/// <para>The first two were found by the TPC-DI re-validation against Feldera (issue #6), and AVG by
-/// the sqllogictest gate, which runs under <see cref="Feldera"/>. The ivm-bench models
+/// <para>The first two were found by the TPC-DI re-validation against Feldera (issue #6), AVG by
+/// the sqllogictest gate, which runs under <see cref="Feldera"/>, and REGEXP_REPLACE beside the
+/// DuckDB reference oracle. The ivm-bench models
 /// are written against Feldera, so <c>DbspNetEngine</c> compiles with <see cref="Feldera"/>.
 /// It sits beside <see cref="NullCollation"/> and numeric-string coercion, the other two
 /// Feldera-compatibility switches.</para>
 /// </remarks>
-public enum NumericDialect
+public enum SqlDialect
 {
     /// <summary>DbspNet's long-standing behaviour: microsecond epoch casts, half-even decimal division,
-    /// AVG of an integer as a DOUBLE.</summary>
+    /// AVG of an integer as a DOUBLE, REGEXP_REPLACE of the first match.</summary>
     Default,
 
     /// <summary>Feldera's (Calcite/sqllib) behaviour: millisecond epoch casts, toward-zero decimal division,
-    /// AVG of an integer in the integer's type.</summary>
+    /// AVG of an integer in the integer's type, REGEXP_REPLACE of every match.</summary>
     Feldera,
 }
 
 /// <summary>
-/// The <see cref="NumericDialect"/> in force while a program is resolved. The resolver
+/// The <see cref="SqlDialect"/> in force while a program is resolved. The resolver
 /// stamps it onto the nodes it affects (<c>ResolvedCast.NumericEpochMillis</c>,
-/// <c>ResolvedBinary.DecimalDivisionTowardZero</c>), so both expression compilers read it
+/// <c>ResolvedBinary.DecimalDivisionTowardZero</c>, <c>ResolvedFunctionCall.Dialect</c>), so both expression compilers read it
 /// from the plan and never from this thread-static.
 /// </summary>
-internal static class NumericDialectMode
+internal static class SqlDialectMode
 {
     [ThreadStatic]
-    private static NumericDialect _dialect;
+    private static SqlDialect _dialect;
 
-    /// <summary>The active dialect; <see cref="NumericDialect.Default"/> on an unset thread.</summary>
-    internal static NumericDialect Dialect
+    /// <summary>The active dialect; <see cref="SqlDialect.Default"/> on an unset thread.</summary>
+    internal static SqlDialect Dialect
     {
         get => _dialect;
         set => _dialect = value;
     }
 
-    internal static bool IsFeldera => _dialect == NumericDialect.Feldera;
+    internal static bool IsFeldera => _dialect == SqlDialect.Feldera;
 }

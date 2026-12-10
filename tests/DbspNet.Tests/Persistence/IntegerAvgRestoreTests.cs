@@ -7,7 +7,7 @@ using DbspNet.Sql.TypeSystem;
 namespace DbspNet.Tests.Persistence;
 
 /// <summary>
-/// AVG of an INTEGER under <see cref="NumericDialect.Feldera"/> keeps an exact Int128 sum, so its
+/// AVG of an INTEGER under <see cref="SqlDialect.Feldera"/> keeps an exact Int128 sum, so its
 /// per-group state is rebuilt by folding the restored group rather than persisted
 /// (<c>SqlAvgAggregator.CanPersistState</c> is the DOUBLE form's only). Persisting it through the
 /// DOUBLE form's writer would restore a zero sum, and the first tick after the restore would
@@ -37,7 +37,7 @@ public class IntegerAvgRestoreTests : IDisposable
             new HashSet<string>(["v"], StringComparer.Ordinal),
             ArrowSqlSnapshotCodecs.Instance,
             new CompileOptions { TypeEligibleProgramViews = typed },
-            numericDialect: NumericDialect.Feldera);
+            dialect: SqlDialect.Feldera);
 
     // More rows than IncrementalAggregateOp.SmallGroup: a smaller group keeps no cached state
     // and is refolded on every touch, so its checkpoint writes none.

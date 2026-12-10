@@ -37,7 +37,7 @@ internal static class DecimalRuntime
 
     /// <summary>
     /// <see cref="Divide"/> with the quotient cut to the result scale <b>toward zero</b>
-    /// (<see cref="NumericDialect.Feldera"/>; Clast.DatabaseDecimal has no such rounding
+    /// (<see cref="SqlDialect.Feldera"/>; Clast.DatabaseDecimal has no such rounding
     /// mode). The prescale goes on whichever operand keeps it exact, so the one
     /// <see cref="Int128"/> division is the only place digits drop. That division
     /// truncates, and it throws <see cref="DivideByZeroException"/> on a zero divisor as

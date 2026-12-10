@@ -90,7 +90,7 @@ public class IvmBatchProfile
         var program = SqlProgram.Compile(
             spec.Program, outputViews, options: options,
             snapshotCodecs: persistent ? DbspNet.Persistence.ArrowSqlSnapshotCodecs.Instance : null,
-            numericStringCoercion: true, nullCollation: NullCollation.Low, numericDialect: NumericDialect.Feldera);
+            numericStringCoercion: true, nullCollation: NullCollation.Low, dialect: SqlDialect.Feldera);
 
         if (typeViews)
         {

@@ -174,14 +174,22 @@ internal static class BuiltinScalarFunctions
     }
 
     /// <summary>
-    /// <c>REGEXP_REPLACE(value, pattern, replacement [, flags])</c> — replaces
-    /// the first match (or all matches with the <c>g</c> flag, PostgreSQL
-    /// semantics). Result is VARCHAR, NULL iff any operand is NULL.
+    /// <c>REGEXP_REPLACE(value, pattern, replacement [, flags])</c>. Result is VARCHAR, NULL iff
+    /// any operand is NULL. The three-argument form depends on the <see cref="SqlDialect"/>:
+    /// <see cref="SqlDialect.Default"/> replaces the first match, as PostgreSQL and DuckDB do,
+    /// with <c>\1</c>-style references in the replacement; <see cref="SqlDialect.Feldera"/>
+    /// replaces every match, with Rust's <c>$1</c>-style references, as Feldera's
+    /// <c>regexp_replace3___</c> does (see <see cref="SqlBuiltinRuntime.RegexpReplaceFeldera"/>).
+    /// The decision is stamped on the call (<see cref="ResolvedFunctionCall.Dialect"/>). The
+    /// four-argument form is PostgreSQL's in both: first match, all with the <c>g</c> flag.
     /// </summary>
     internal static ResolvedFunctionCall ResolveRegexpReplace(IReadOnlyList<ResolvedExpression> args)
     {
         RequireRegexpArgs("regexp_replace", args, min: 3, max: 4);
-        return new ResolvedFunctionCall("regexp_replace", args, new SqlVarcharType(null, AnyNullable(args)));
+        return new ResolvedFunctionCall("regexp_replace", args, new SqlVarcharType(null, AnyNullable(args)))
+        {
+            Dialect = args.Count == 3 && SqlDialectMode.IsFeldera ? SqlDialect.Feldera : SqlDialect.Default,
+        };
     }
 
     /// <summary>
@@ -375,6 +383,8 @@ internal static class BuiltinScalarFunctions
         typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.RegexpReplace))!;
     internal static readonly MethodInfo RegexpReplaceFlagsRuntime =
         typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.RegexpReplaceFlags))!;
+    internal static readonly MethodInfo RegexpReplaceFelderaRuntime =
+        typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.RegexpReplaceFeldera))!;
     internal static readonly MethodInfo RegexpSubstrRuntime =
         typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.RegexpSubstr))!;
     internal static readonly MethodInfo RegexpSubstrFlagsRuntime =
@@ -406,7 +416,9 @@ internal static class BuiltinScalarFunctions
     internal static Expression BuildRegexpReplace(ResolvedFunctionCall fn, Expression[] c) =>
         fn.Arguments.Count == 4
             ? Expression.Call(RegexpReplaceFlagsRuntime, c[0], c[1], c[2], c[3])
-            : Expression.Call(RegexpReplaceRuntime, c[0], c[1], c[2]);
+            : fn.Dialect == SqlDialect.Feldera
+                ? Expression.Call(RegexpReplaceFelderaRuntime, c[0], c[1], c[2])
+                : Expression.Call(RegexpReplaceRuntime, c[0], c[1], c[2]);
 
     internal static Expression BuildRegexpSubstr(ResolvedFunctionCall fn, Expression[] c) =>
         fn.Arguments.Count == 3
@@ -1556,9 +1568,113 @@ internal static class SqlBuiltinRuntime
         var input = ((Utf8String)value).ToStringDecoded();
         var net = SqlPatternMatch.TranslateReplacement(((Utf8String)replacement).ToStringDecoded());
 
-        // PostgreSQL: without the `g` flag, only the first match is replaced.
-        var result = global ? re.Replace(input, net) : re.Replace(input, net, 1);
-        return Utf8String.Of(result);
+        // Regex.Replace's own iteration, less any empty match inside a surrogate pair: .NET searches
+        // UTF-16 code units, so `\B` in 'a😀b' matches between the halves, and replacing there would
+        // split the character. PostgreSQL matches characters and never reports one there.
+        StringBuilder? sb = null;
+        var copied = 0;
+        for (var m = re.Match(input); m.Success; m = m.NextMatch())
+        {
+            if (m.Length == 0
+                && SqlPatternMatch.IsInsideSurrogatePair(input, m.Index))
+            {
+                continue;
+            }
+
+            sb ??= new StringBuilder(input.Length + net.Length);
+            sb.Append(input, copied, m.Index - copied).Append(m.Result(net));
+            copied = m.Index + m.Length;
+
+            // PostgreSQL: without the `g` flag, only the first match is replaced.
+            if (!global)
+            {
+                break;
+            }
+        }
+
+        if (sb is null)
+        {
+            return Utf8String.Of(input);
+        }
+
+        sb.Append(input, copied, input.Length - copied);
+        return Utf8String.Of(sb.ToString());
+    }
+
+    /// <summary>
+    /// The three-argument <c>REGEXP_REPLACE</c> under <see cref="SqlDialect.Feldera"/>: Feldera's
+    /// <c>regexp_replace3___</c>, which is Rust's <c>Regex::replace_all</c> (regex crate 1.12).
+    /// Every match is replaced, and the replacement is read with Rust's syntax (see
+    /// <see cref="SqlPatternMatch.ExpandRustReplacement"/>). Two details follow Rust rather
+    /// than .NET's <c>Regex.Replace</c>: an empty match that starts where the previous match
+    /// ended is skipped (<c>'baaac' ~ 'a*' → '-'</c> gives <c>-b-c-</c>, not .NET's
+    /// <c>-b--c-</c>), and a reference to a group that doesn't exist is empty rather than
+    /// literal text; and an empty match between the halves of a surrogate pair is skipped, since
+    /// Rust matches code points. The pattern itself is still .NET syntax.
+    /// </summary>
+    public static object? RegexpReplaceFeldera(object? value, object? pattern, object? replacement)
+    {
+        if (value is null || pattern is null || replacement is null)
+        {
+            return null;
+        }
+
+        var re = SqlPatternMatch.CompileRegex(
+            ((Utf8String)pattern).ToStringDecoded(), SqlPatternMatch.ParseFlags(null, out _));
+        var input = ((Utf8String)value).ToStringDecoded();
+        var repl = ((Utf8String)replacement).ToStringDecoded();
+
+        StringBuilder? sb = null;
+        var copied = 0;     // input[..copied] is already in sb
+        var lastEnd = -1;   // end of the previous reported match
+        var start = 0;
+        while (start <= input.Length)
+        {
+            var m = re.Match(input, start);
+            if (!m.Success)
+            {
+                break;
+            }
+
+            var end = m.Index + m.Length;
+            if (m.Length == 0
+                && SqlPatternMatch.IsInsideSurrogatePair(input, m.Index))
+            {
+                // .NET searches UTF-16 code units, so an empty match can fall between the halves of
+                // a surrogate pair (`\B` in 'a😀b'). Rust searches code points and never reports a
+                // match inside one; replacing there would also split the pair.
+                start = m.Index + 1;
+                continue;
+            }
+
+            if (m.Length == 0 && end == lastEnd)
+            {
+                // Rust's iterator never reports an empty match at the previous match's end:
+                // step one code point past it and search again.
+                if (m.Index >= input.Length)
+                {
+                    break;
+                }
+
+                start = m.Index + (char.IsHighSurrogate(input[m.Index]) && m.Index + 1 < input.Length ? 2 : 1);
+                continue;
+            }
+
+            sb ??= new StringBuilder(input.Length + repl.Length);
+            sb.Append(input, copied, m.Index - copied);
+            SqlPatternMatch.ExpandRustReplacement(re, m, repl, sb);
+            copied = end;
+            lastEnd = end;
+            start = end;
+        }
+
+        if (sb is null)
+        {
+            return value;
+        }
+
+        sb.Append(input, copied, input.Length - copied);
+        return Utf8String.Of(sb.ToString());
     }
 
     public static object? RegexpSubstr(object? value, object? pattern) =>
@@ -2051,6 +2167,11 @@ internal static class SqlPatternMatch
             (pattern, escape, caseInsensitive, similar),
             static k => Build(k.Pattern, k.Escape, k.Ci, k.Similar));
 
+    /// <summary>Whether UTF-16 index <paramref name="i"/> falls between the halves of a surrogate
+    /// pair: a position no code-point regex engine (PostgreSQL, Rust) can match at.</summary>
+    public static bool IsInsideSurrogatePair(string s, int i) =>
+        i > 0 && i < s.Length && char.IsHighSurrogate(s[i - 1]) && char.IsLowSurrogate(s[i]);
+
     /// <summary>
     /// Compile (and cache) a POSIX-style regex for the <c>REGEXP_*</c>
     /// functions. Unlike LIKE / SIMILAR TO these are substring matches, so the
@@ -2090,6 +2211,95 @@ internal static class SqlPatternMatch
         }
 
         return options;
+    }
+
+    /// <summary>
+    /// Append <paramref name="replacement"/> for match <paramref name="m"/>, read as the Rust regex
+    /// crate reads it (<c>Captures::expand</c>, the syntax Feldera documents for
+    /// <c>REGEXP_REPLACE</c>): <c>$$</c> is a literal <c>$</c>; <c>$name</c> takes the longest run
+    /// of letters, digits and underscores, so <c>$1a</c> names the group <c>1a</c>, not group 1
+    /// then <c>a</c>; <c>${name}</c> ends at the brace; a name that parses as a number is a group
+    /// index (0 is the whole match), any other is a group name. A group that doesn't exist, or
+    /// didn't take part in the match, is empty. A <c>$</c> that starts no reference, and every
+    /// backslash, is literal.
+    /// </summary>
+    public static void ExpandRustReplacement(Regex re, Match m, string replacement, StringBuilder sb)
+    {
+        var i = 0;
+        while (i < replacement.Length)
+        {
+            var dollar = replacement.IndexOf('$', i);
+            if (dollar < 0)
+            {
+                break;
+            }
+
+            sb.Append(replacement, i, dollar - i);
+            i = dollar;
+            if (i + 1 < replacement.Length && replacement[i + 1] == '$')
+            {
+                sb.Append('$');
+                i += 2;
+                continue;
+            }
+
+            string? name = null;
+            int next;
+            if (i + 1 < replacement.Length && replacement[i + 1] == '{')
+            {
+                var close = replacement.IndexOf('}', i + 2);
+                if (close >= 0)
+                {
+                    name = replacement.Substring(i + 2, close - i - 2);
+                }
+
+                next = close + 1;
+            }
+            else
+            {
+                next = i + 1;
+                while (next < replacement.Length && IsRustCaptureLetter(replacement[next]))
+                {
+                    next++;
+                }
+
+                if (next > i + 1)
+                {
+                    name = replacement.Substring(i + 1, next - i - 1);
+                }
+            }
+
+            if (name is null)
+            {
+                sb.Append('$');
+                i++;
+                continue;
+            }
+
+            sb.Append(RustGroupValue(re, m, name));
+            i = next;
+        }
+
+        sb.Append(replacement, i, replacement.Length - i);
+    }
+
+    private static bool IsRustCaptureLetter(char ch) =>
+        ch is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '_';
+
+    // Rust parses the name with usize::from_str: optional '+', then ASCII digits; a value past
+    // usize (or past any group we can have) names no group.
+    private static string RustGroupValue(Regex re, Match m, string name)
+    {
+        var digits = name.StartsWith('+') ? name.AsSpan(1) : name.AsSpan();
+        if (digits.Length > 0 && !digits.ContainsAnyExceptInRange('0', '9'))
+        {
+            // A number that names no group gives a failed Group, whose Value is empty.
+            return int.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out var index)
+                ? m.Groups[index].Value
+                : string.Empty;
+        }
+
+        return re.GroupNumberFromName(name) >= 0 ? m.Groups[name].Value : string.Empty;
     }
 
     /// <summary>

@@ -465,7 +465,7 @@ public static class ExpressionCompiler
             BinOp.Add => nameof(DecimalRuntime.Add),
             BinOp.Subtract => nameof(DecimalRuntime.Subtract),
             BinOp.Multiply => nameof(DecimalRuntime.Multiply),
-            // NumericDialect.Feldera truncates the quotient (see ResolvedBinary.DecimalDivisionTowardZero).
+            // SqlDialect.Feldera truncates the quotient (see ResolvedBinary.DecimalDivisionTowardZero).
             BinOp.Divide => divisionTowardZero ? nameof(DecimalRuntime.DivideTowardZero) : nameof(DecimalRuntime.Divide),
             BinOp.Modulo => nameof(DecimalRuntime.Modulus),
             _ => throw new InvalidOperationException(),
@@ -737,7 +737,7 @@ public static class ExpressionCompiler
         else if (IsNumeric(srcClr) && dstClr == typeof(Timestamp))
         {
             // CAST(numeric AS timestamp): MICROSECONDS since the Unix epoch by default
-            // (Timestamp's native unit); MILLISECONDS under NumericDialect.Feldera, which
+            // (Timestamp's native unit); MILLISECONDS under SqlDialect.Feldera, which
             // ivm-bench needs: cdc_dsn reaches effective_timestamp through this cast (#6).
             // Spark/Hive read SECONDS. SQL leaves the unit to the implementation.
             var toTs = SqlCasts.NumericToTimestamp(
@@ -924,7 +924,7 @@ internal static class SqlCasts
     /// <c>CAST(numeric AS TIMESTAMP)</c> over an already-unboxed numeric
     /// <paramref name="value"/>. By default the number is microseconds since the epoch
     /// (<see cref="Timestamp"/>'s native unit, unchecked as before). With
-    /// <paramref name="epochMillis"/> (<see cref="DbspNet.Sql.TypeSystem.NumericDialect.Feldera"/>)
+    /// <paramref name="epochMillis"/> (<see cref="DbspNet.Sql.TypeSystem.SqlDialect.Feldera"/>)
     /// it is milliseconds. Integers convert exactly and throw on overflow. Floating-point
     /// values round half-even to the microsecond, as Feldera's sqllib does. Shared by both
     /// expression compilers.

@@ -2487,7 +2487,7 @@ public static partial class TypedPlanCompiler
             return Activator.CreateInstance(closed, argExtract);
         }
 
-        // AVG of an integer typed as the integer (NumericDialect.Feldera) has no typed
+        // AVG of an integer typed as the integer (SqlDialect.Feldera) has no typed
         // aggregator: the structural path's SqlAvgAggregator computes it.
         if (call.ResultType is not SqlDoubleType) return null;
 

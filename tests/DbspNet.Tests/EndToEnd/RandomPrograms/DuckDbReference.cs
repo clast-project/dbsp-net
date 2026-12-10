@@ -141,9 +141,9 @@ internal static class DuckDbReference
     public static readonly DuckDbDifference[] Differences =
     [
         new("decimal-avg", ["decimal"], new Regex(@"\bAVG\("),
-            "AVG(DECIMAL) is a DECIMAL of the argument's scale, rounded (Feldera, NumericDialect.Feldera); DuckDB's is a DOUBLE."),
+            "AVG(DECIMAL) is a DECIMAL of the argument's scale, rounded (Feldera, SqlDialect.Feldera); DuckDB's is a DOUBLE."),
         new("decimal-division", ["decimal"], new Regex(@" / "),
-            "DECIMAL / DECIMAL is a DECIMAL with Feldera's result scale (NumericDialect.Feldera); DuckDB's is a DOUBLE."),
+            "DECIMAL / DECIMAL is a DECIMAL with Feldera's result scale (SqlDialect.Feldera); DuckDB's is a DOUBLE."),
         new("double-text", ["double"], new Regex(@" AS VARCHAR\)"),
             "A DOUBLE's text is ryu's shortest round trip, as Feldera's cast_to_s_fp (1e300, NaN, inf); DuckDB writes 1e+300, nan / -nan. "
             + "We also write -0.0 as 0.0, where Feldera and DuckDB write -0.0: the two are one value under row equality, so their text must be one too."),
