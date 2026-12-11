@@ -361,7 +361,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         var savedBudget = BlockCache.Budget;
         var savedSpiller = BlockAccess.Spiller;
         using var layout = StateLayout.Use(true);
-        int detected = 0, unread = 0;
+        int detected = 0, detectedRaw = 0, unread = 0;
         try
         {
             // The twin: the same ticks, nothing spilled.
@@ -374,8 +374,10 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
                 expected.Add(Digest(v => twin.Outputs[v].CurrentView));
             }
 
-            for (var trial = 0; trial < 8; trial++)
+            for (var trial = 0; trial < 16; trial++)
             {
+                // Odd trials spill uncompressed blocks: a local file's block is read in place, by another path.
+                using var codec = trial % 2 == 1 ? BlockCompression.Use(BlockCodec.None) : null;
                 var dir = Path.Combine(Path.GetTempPath(), "dbspnet-spill-corrupt-" + Guid.NewGuid().ToString("N"));
                 BlockAccess.Spiller = new RunSpiller(dir, 0);
                 BlockCache.Budget = 1; // every admitted body is evicted at once: every read goes to the file
@@ -425,6 +427,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
                     var corrupt = Corrupt(thrown) ?? throw new Xunit.Sdk.XunitException($"trial {trial}: a damaged spill file failed with {thrown}");
                     Assert.Equal(Path.GetFileName(victim), Path.GetFileName(corrupt.Path));
                     detected++;
+                    detectedRaw += trial % 2;
                 }
                 finally
                 {
@@ -449,8 +452,9 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
             BlockCache.Clear();
         }
 
-        output.WriteLine($"spill: {detected} refused, {unread} merged away unread");
+        output.WriteLine($"spill: {detected} refused ({detectedRaw} uncompressed), {unread} merged away unread");
         Assert.True(detected > 0, "no damaged spill file was ever read");
+        Assert.True(detectedRaw > 0, "no damaged uncompressed spill file was ever read");
     }
 
     // ---- verify ----
@@ -526,8 +530,14 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         var fs = await StoreOfAsync(files);
         var snap = (await Snapshot.TryReadCurrentPointerAsync(fs, default))!;
         var key = (c.Workers == 1 ? snap : snap + "/worker-0") + "/" + RunIndex.FileName;
-        var payload = SealedFile.Open(key, files[key]).ToArray();
-        await fs.WriteAllBytesAsync(key, SealedFile.Seal([.. payload, (byte)'\n'], out _)); // the same chains, resealed
+        // The same chains in another order, resealed: the same length, so only the checksum can tell.
+        var lines = System.Text.Encoding.UTF8.GetString(SealedFile.Open(key, files[key]).Span).Split('\n');
+        var chains = lines.Where(l => l.Length > 0).ToList();
+        Assert.True(chains.Count > 1);
+        chains.Reverse();
+        var reordered = string.Join('\n', chains) + string.Concat(Enumerable.Repeat("\n", lines.Length - chains.Count));
+        Assert.Equal(files[key].Length - SealedFile.SealBytes, System.Text.Encoding.UTF8.GetByteCount(reordered));
+        await fs.WriteAllBytesAsync(key, SealedFile.Seal(System.Text.Encoding.UTF8.GetBytes(reordered), out _));
 
         var report = await CheckpointVerifier.VerifyAsync(fs);
         Assert.Contains(report.Problems, p => p.Path == key);
