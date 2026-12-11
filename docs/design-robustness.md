@@ -796,7 +796,7 @@ about finding those failures before users do.
       harmless (a block no later tick read, which verify flagged). 150 flips per configuration in PR
       CI; the nightly `corruption` job runs 5,000 (30,000 in all, about a minute). One finding: a
       seal's hex digits were parsed case-insensitively, so a flip of the case bit went unseen; the
-      parser now takes only the lowercase form it writes. 33 must-kill mutants in
+      parser now takes only the lowercase form it writes. 37 must-kill mutants in
       `tests/mutants/checksums.toml` (skipped checks, wrong ranges, a wrong offset in the error, a
       merge error swallowed or forgotten on retry, verify skipping a check), all killed: none is
       `equivalent` (a byte appended past the recorded length, and a re-sealed `parallel.json` the

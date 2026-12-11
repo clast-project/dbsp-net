@@ -715,8 +715,7 @@ public static class Snapshot
         ITableFileSystem fs, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(fs);
-        var current = await TryReadCurrentPointerAsync(fs, cancellationToken).ConfigureAwait(false);
-        if (current is null)
+        if (await TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false) is not var (current, marker))
         {
             return null;
         }
@@ -727,7 +726,8 @@ public static class Snapshot
             return null;
         }
 
-        var manifest = await SnapshotManifest.ReadAsync(fs, manifestKey, cancellationToken).ConfigureAwait(false);
+        // The manifest the pointer committed, not a re-sealed replacement (docs/design-robustness.md, Phase 2).
+        var (manifest, _) = await SnapshotManifest.ReadCheckedAsync(fs, manifestKey, marker, cancellationToken).ConfigureAwait(false);
         return manifest.Metadata ?? new Dictionary<string, string>();
     }
 

@@ -815,7 +815,7 @@ public class IncrementalCheckpointTests
 
     /// <summary>An in-memory store whose mutations start failing (IOException) after a count, and
     /// which keeps a durable image (only what was synced) for a power-loss restart.</summary>
-    private sealed class FailingFileSystem(InMemoryTableFileSystem inner) : IDurableTableFileSystem
+    internal sealed class FailingFileSystem(InMemoryTableFileSystem inner) : IDurableTableFileSystem
     {
         private readonly Dictionary<string, byte[]> _durable = new(StringComparer.Ordinal);
         private int _mutations;

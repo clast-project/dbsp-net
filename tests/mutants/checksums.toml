@@ -290,3 +290,36 @@ find    = "                report.Problems.Add(new VerifyProblem(path, $\"a WAL 
 replace = "                if (Environment.ProcessorCount < 0) report.Problems.Add(new VerifyProblem(path, $\"a WAL segment file for table"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.EveryFlippedByte_InAWal"
 expect  = "killed"
+
+[[mutant]]
+id      = "metadata-ignores-pointer-checksum"
+file    = "src/DbspNet.Persistence/Snapshot.cs"
+find    = "SnapshotManifest.ReadCheckedAsync(fs, manifestKey, marker, cancellationToken)"
+replace = "SnapshotManifest.ReadCheckedAsync(fs, manifestKey, null, cancellationToken)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.AManifestItsParentDidNotRecord"
+expect  = "killed"
+
+[[mutant]]
+id      = "parallel-readers-ignore-pointer-checksum"
+file    = "src/DbspNet.Persistence/ParallelSnapshot.cs"
+find    = "ParallelSnapshotManifest.ReadCheckedAsync(fs, key, marker, cancellationToken)"
+replace = "ParallelSnapshotManifest.ReadCheckedAsync(fs, key, null, cancellationToken)"
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.AManifestItsParentDidNotRecord"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-failed-snapshot-recloses-segment"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "        if (!_currentClosed)"
+replace = "        if (Environment.ProcessorCount > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.AWalSnapshotThatFails"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-steps-unrecorded-after-failed-snapshot"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "        if (_currentClosed)"
+replace = "        if (Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.AWalSnapshotThatFails"
+expect  = "killed"

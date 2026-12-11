@@ -580,6 +580,18 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         Assert.NotNull(e);
         Assert.Equal(key, e!.Path);
         Assert.Contains("named by its", e.Message, StringComparison.Ordinal);
+
+        // The readers that look at the committed manifest without restoring check the pointer too:
+        // metadata (a resume position, say) or a worker count from an uncommitted manifest is refused.
+        if (c.Workers == 1)
+        {
+            Assert.Equal(key, (await Assert.ThrowsAsync<CorruptStateException>(async () => await Snapshot.ReadMetadataAsync(fs))).Path);
+        }
+        else if (topLevel)
+        {
+            Assert.Equal(key, (await Assert.ThrowsAsync<CorruptStateException>(async () => await ParallelSnapshot.ReadMetadataAsync(fs))).Path);
+            Assert.Equal(key, (await Assert.ThrowsAsync<CorruptStateException>(async () => await ParallelSnapshot.RecordedWorkersAsync(fs))).Path);
+        }
     }
 
     [Theory]
@@ -872,6 +884,56 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    public async Task AWalSnapshotThatFails_KeepsTheClosedSegmentsChecksums_AcrossARetryAndAClose()
+    {
+        // A snapshot closes the current segment before it writes; if the write fails, a retry must
+        // not close it again (no files: empty digests) or record it twice, and a close after the
+        // failure must leave a WAL that replays. No tick may be stepped while it is closed.
+        string[] ddl = ["CREATE TABLE t (id INT NOT NULL, name VARCHAR)"];
+        const string Query = "SELECT name, COUNT(*) FROM t GROUP BY name";
+        // No retry; a retry that fails too; a retry that succeeds. Each then closes the recorder.
+        foreach (var (retry, retryFails) in new[] { (false, false), (true, true), (true, false) })
+        {
+            var walFs = new InMemoryTableFileSystem();
+            var snapFs = new IncrementalCheckpointTests.FailingFileSystem(new InMemoryTableFileSystem());
+            var query = Compile(ddl, Query);
+            var wal = await WalRecorder.CreateAsync(query, walFs, snapFs);
+            for (var t = 0; t < 3; t++)
+            {
+                query.Table("t").Insert(t, "n" + (t % 2));
+                await wal.StepAsync();
+            }
+
+            snapFs.FailAfter = snapFs.Mutations; // the snapshot's first write fails
+            await Assert.ThrowsAsync<IOException>(async () => await wal.WriteSnapshotAsync());
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await wal.StepAsync());
+            if (retry && retryFails)
+            {
+                snapFs.FailAfter = snapFs.Mutations;
+                await Assert.ThrowsAsync<IOException>(async () => await wal.WriteSnapshotAsync());
+            }
+            else if (retry)
+            {
+                snapFs.FailAfter = int.MaxValue;
+                await wal.WriteSnapshotAsync();
+                query.Table("t").Insert(9, "n9");
+                await wal.StepAsync();
+            }
+
+            snapFs.FailAfter = int.MaxValue;
+            await wal.DisposeAsync();
+
+            var manifest = await WalManifest.ReadAsync(walFs, "manifest.json");
+            Assert.Equal(manifest.Segments.Count, manifest.Segments.Select(x => x.Id).Distinct().Count());
+            Assert.All(manifest.Segments.Where(x => x.Ticks > 0), x => Assert.True(x.Files is { Count: > 0 }, $"segment {x.Id} has ticks but no checksums"));
+            Assert.True((await CheckpointVerifier.VerifyAsync(walFs)).Ok);
+            var restored = Compile(ddl, Query);
+            await using var replay = await WalRecorder.CreateAsync(restored, walFs, snapFs);
+            Assert.Equal(query.Circuit.TickCount, restored.Circuit.TickCount);
+        }
+    }
+
     private static CompiledQuery Compile(string[] ddl, string query)
     {
         var catalog = new DbspNet.Sql.Plan.Catalog();
@@ -882,6 +944,6 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         }
 
         var plan = ((DbspNet.Sql.Plan.SelectPlan)resolver.Resolve(DbspNet.Sql.Parser.Parser.ParseStatement(query))).Query;
-        return PlanToCircuit.Compile(plan);
+        return PlanToCircuit.Compile(plan, ArrowSqlSnapshotCodecs.Instance);
     }
 }

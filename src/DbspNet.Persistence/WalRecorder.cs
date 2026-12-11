@@ -75,6 +75,12 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
     // The current segment's table files, once closed: their lengths and checksums (manifest v3).
     private Dictionary<string, FileDigest>? _closedDigests;
 
+    // A snapshot closed the current segment and has not rotated to a new one yet (it failed, or is
+    // in flight): a retry must not close or record it again, and no tick may be stepped unrecorded.
+    // _currentInSegments: it had ticks, so it is already in _segments with its digests.
+    private bool _currentClosed;
+    private bool _currentInSegments;
+
     private List<WalSegment> _segments = new();
     private int _currentSegmentTicks;
     private int _currentSegmentId;
@@ -185,6 +191,12 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
     public ValueTask StepAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_currentClosed)
+        {
+            throw new InvalidOperationException(
+                "a WAL snapshot failed after closing the current segment; retry WriteSnapshotAsync before stepping, " +
+                "or this tick would not be recorded");
+        }
 
         foreach (var table in _writers.Keys)
         {
@@ -221,18 +233,21 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         EnsureBuffersEmpty();
 
         // Close current segment writers — IPC streams need the trailer
-        // before they can be replayed by another reader.
-        await CloseWritersAsync().ConfigureAwait(false);
-
-        // Move the just-closed pending segment into _segments so the
-        // prune step can drop it (its end-tick equals snapshotTick).
-        if (_currentSegmentTicks > 0)
+        // before they can be replayed by another reader — and move the
+        // just-closed segment into _segments so the prune step can drop it
+        // (its end-tick equals snapshotTick). Once only: a retry after a
+        // failed snapshot finds it closed, its digests kept.
+        if (!_currentClosed)
         {
-            _segments.Add(new WalSegment(
-                _currentSegmentId, _currentSegmentTicks, _currentSegmentStartTick, _closedDigests));
+            await CloseWritersAsync().ConfigureAwait(false);
+            _currentClosed = true;
+            if (_currentSegmentTicks > 0)
+            {
+                _segments.Add(new WalSegment(
+                    _currentSegmentId, _currentSegmentTicks, _currentSegmentStartTick, _closedDigests));
+                _currentInSegments = true;
+            }
         }
-
-        _closedDigests = null;
 
         using (CheckpointCleanup.Inline())
         {
@@ -262,6 +277,9 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         _currentSegmentId++;
         _currentSegmentStartTick = snapshotTick;
         _currentSegmentTicks = 0;
+        _closedDigests = null;
+        _currentClosed = false;
+        _currentInSegments = false;
         await OpenWritersAsync(cancellationToken).ConfigureAwait(false);
         await WriteManifestAsync(cancellationToken).ConfigureAwait(false);
 
@@ -296,6 +314,11 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
     // Close the current segment's files and record each one's length and checksum.
     private async ValueTask CloseWritersAsync()
     {
+        if (_writers.Count == 0)
+        {
+            return; // already closed (a failed snapshot): keep the digests recorded then
+        }
+
         var digests = new Dictionary<string, FileDigest>(StringComparer.Ordinal);
         foreach (var (table, (writer, file)) in _writers)
         {
@@ -530,7 +553,10 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         // older than the snapshot. An empty segment file is fine: replay
         // opens it, reads 0 batches, closes.
         var snapshot = _segments.ToList();
-        snapshot.Add(new WalSegment(_currentSegmentId, _currentSegmentTicks, _currentSegmentStartTick, _writers.Count == 0 ? _closedDigests : null));
+        if (!_currentInSegments)
+        {
+            snapshot.Add(new WalSegment(_currentSegmentId, _currentSegmentTicks, _currentSegmentStartTick, _writers.Count == 0 ? _closedDigests : null));
+        }
 
         var manifest = new WalManifest(
             WalManifest.CurrentSchemaVersion,

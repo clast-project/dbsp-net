@@ -173,8 +173,7 @@ public static class ParallelSnapshot
         ITableFileSystem fs, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(fs);
-        var current = await Snapshot.TryReadCurrentPointerAsync(fs, cancellationToken).ConfigureAwait(false);
-        if (current is null)
+        if (await Snapshot.TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false) is not var (current, marker))
         {
             return null;
         }
@@ -185,7 +184,8 @@ public static class ParallelSnapshot
             return 1;
         }
 
-        var manifest = await ParallelSnapshotManifest.ReadAsync(fs, key, cancellationToken).ConfigureAwait(false);
+        // The parallel.json the pointer committed, not a re-sealed replacement.
+        var manifest = await ParallelSnapshotManifest.ReadCheckedAsync(fs, key, marker, cancellationToken).ConfigureAwait(false);
         return manifest.Workers;
     }
 
@@ -321,8 +321,7 @@ public static class ParallelSnapshot
         ITableFileSystem fs, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(fs);
-        var current = await Snapshot.TryReadCurrentPointerAsync(fs, cancellationToken).ConfigureAwait(false);
-        if (current is null)
+        if (await Snapshot.TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false) is not var (current, marker))
         {
             return null;
         }
@@ -333,7 +332,8 @@ public static class ParallelSnapshot
             return null;
         }
 
-        var manifest = await ParallelSnapshotManifest.ReadAsync(fs, key, cancellationToken).ConfigureAwait(false);
+        // The parallel.json the pointer committed, not a re-sealed replacement.
+        var manifest = await ParallelSnapshotManifest.ReadCheckedAsync(fs, key, marker, cancellationToken).ConfigureAwait(false);
         return manifest.Metadata ?? new Dictionary<string, string>();
     }
 
