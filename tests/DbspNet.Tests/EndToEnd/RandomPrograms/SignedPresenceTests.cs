@@ -94,6 +94,32 @@ public sealed class SignedPresenceTests
         }
     }
 
+    /// <summary>
+    /// A SUM whose argument is NOT NULL (here a COALESCE) takes only a NULLable argument's rule in
+    /// name (PR #35 review): its non-NULL rows' summed weight is the group's total, and a group whose
+    /// weights cancel has no row at all. The global form's zero total takes the empty values (NULL),
+    /// as with no rows.
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT k, SUM(COALESCE(y, 0)) AS r FROM a GROUP BY k",
+        "SELECT k, SUM(COALESCE(y, 0)) AS r FROM (SELECT k, y FROM a) AS p GROUP BY k",
+        "", "(n5, n7)x1")]
+    [InlineData("SELECT SUM(COALESCE(y, 0)) AS r FROM a",
+        "SELECT SUM(COALESCE(y, 0)) AS r FROM (SELECT y FROM a) AS p",
+        "(∅)x1", "(n7)x1")]
+    public void NotNullSum_OfCancellingWeights_HasNoGroup(string plain, string projected, string first, string second)
+    {
+        var program = new RandomProgram(TypeFamily.ByName("int"), 0, Signed: true,
+            [new ProgramView("plain", plain, plain), new ProgramView("projected", projected, projected)],
+            [
+                [new("a", [([5, 1, 7L, 0], 1), ([5, 1, 8L, 1], -1)])],
+                [new("a", [([5, 1, 8L, 1], 1)])],
+            ]);
+        AssertOracle(program, [first, second]);
+        AssertEngines(program);
+        AssertStateForms(program);
+    }
+
     /// <summary>Several presence aggregates in one GROUP BY (the trace-backed typed composite, not the
     /// linear one), and a global aggregate.</summary>
     [Theory]

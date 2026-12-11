@@ -902,7 +902,7 @@ expect  = "killed"
 [[mutant]]
 id      = "signed-sum-structural-per-row"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "summedWeightPresence: SignedInputsMode.Enabled);"
+find    = "summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable);"
 replace = "summedWeightPresence: false);"
 tests   = "FullyQualifiedName~SignedPresenceTests"
 expect  = "killed"

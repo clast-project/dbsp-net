@@ -294,7 +294,10 @@ about finding those failures before users do.
         consolidates the cancelling rows first, and the first mutation run found the per-row
         COUNT(DISTINCT) forms survived there. Item 4's `SignedInputs_AggregateOverAJoin` now expects the per-value answers. The
         random-program generator's signed mode retracts, half the time, a live row with one column
-        changed, so the nightly makes this shape on purpose. 18 must-kill mutants (`signed-*`,
+        changed, so the nightly makes this shape on purpose. Signed MIN/MAX no longer reach the window
+        chunks' partial accumulators, which two existing mutants relied on
+        (`sql-minmax-partial-ignores-weight`, `sql-composite-gate-off-partial`); a signed chunked
+        COUNT window over a zero-weight frame and a direct MIN-partial test now cover them. 18 must-kill mutants (`signed-*`,
         `value-weights-*`, `sorted-run-keeps-negative`, `negative-weights-forgotten`, the SUM rule's,
         `opt-signed-presence-blocks-narrowing`), and
         `opt-min-not-presence` is must-kill.

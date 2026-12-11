@@ -1032,7 +1032,7 @@ internal static class BatchPlanEvaluator
         AggregateKind.ApproxCountDistinct when SignedInputsMode.Enabled => new SqlApproxCountDistinctPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!)),
         AggregateKind.ApproxCountDistinct => new SqlApproxCountDistinctAggregator(ExpressionCompiler.CompileScalar(call.Argument!)),
         AggregateKind.ApproxPercentile => DdSketchSupport.BuildStructuralPercentile(call),
-        AggregateKind.Sum => new SqlSumAggregator(ExpressionCompiler.CompileScalar(call.Argument!), call.ResultType, summedWeightPresence: SignedInputsMode.Enabled),
+        AggregateKind.Sum => new SqlSumAggregator(ExpressionCompiler.CompileScalar(call.Argument!), call.ResultType, summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable),
         AggregateKind.Min when SignedInputsMode.Enabled => new SqlMinMaxPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: true),
         AggregateKind.Min => new SqlMinMaxAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: true),
         AggregateKind.Max when SignedInputsMode.Enabled => new SqlMinMaxPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: false),

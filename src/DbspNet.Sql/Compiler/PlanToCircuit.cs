@@ -5957,10 +5957,14 @@ public static partial class PlanToCircuit
             case AggregateKind.ApproxPercentile:
                 return DdSketchSupport.BuildStructuralPercentile(call);
             case AggregateKind.Sum:
+                // A NULLable argument's SUM takes DBSPNET_SIGNED_INPUTS's summed-weight NULL rule
+                // (#25), as in the typed compiler. A NOT NULL argument's summed weight is the
+                // group's total, whose zero drops the group (or, in a frame or global aggregate,
+                // takes the empty values) before SUM's rule is read.
                 return new SqlSumAggregator(
                     ExpressionCompiler.CompileScalar(call.Argument!),
                     call.ResultType,
-                    summedWeightPresence: SignedInputsMode.Enabled);
+                    summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable);
             case AggregateKind.Min:
                 return StructuralCompactAggregatorStateMode.BuildMinMax(
                     ExpressionCompiler.CompileScalar(call.Argument!),
