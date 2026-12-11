@@ -99,7 +99,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
                 .Order(StringComparer.Ordinal))));
 
     /// <summary>One configuration of the sweep: how the checkpoint is written and how it is restored.</summary>
-    public sealed record Config(string Name, bool Runs, int Workers, int RestoreWorkers)
+    public sealed record Config(string Name, bool Runs, int Workers, int RestoreWorkers, bool Raw = false)
     {
         public override string ToString() => Name;
     }
@@ -110,11 +110,14 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
     [
         new("serial-runs", Runs: true, Workers: 1, RestoreWorkers: 1),
         new("serial-stream", Runs: false, Workers: 1, RestoreWorkers: 1),
+        new("serial-runs-uncompressed", Runs: true, Workers: 1, RestoreWorkers: 1, Raw: true),
         new("parallel-runs", Runs: true, Workers: 3, RestoreWorkers: 3),
         new("parallel-stream", Runs: false, Workers: 3, RestoreWorkers: 3),
         new("reshard-runs", Runs: true, Workers: 3, RestoreWorkers: 2),
         new("reshard-stream", Runs: false, Workers: 2, RestoreWorkers: 4),
     ];
+
+    private static Config Named(string name) => AllConfigs.Single(x => x.Name == name);
 
     // The checkpoint's files, and the digests after each later tick of the uninterrupted run.
     private static async Task<(Dictionary<string, byte[]> Files, List<string> Expected)> CheckpointAsync(Config c)
@@ -132,6 +135,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
             }
 
             using (StateLayout.Use(c.Runs))
+            using (c.Raw ? BlockCompression.Use(BlockCodec.None) : null)
             {
                 await store.SaveAsync(p.Circuit, [], default);
             }
@@ -253,7 +257,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
     [MemberData(nameof(Configs))]
     public async Task EveryFlippedByte_IsDetected_NotRead(string config)
     {
-        var c = AllConfigs.Single(x => x.Name == config);
+        var c = Named(config);
         var flips = DbspNetSettings.Current.CorruptionFlips ?? PrFlips;
         var (files, expected) = await CheckpointAsync(c);
 
@@ -261,6 +265,20 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         var clean = await CheckpointVerifier.VerifyAsync(await StoreOfAsync(files));
         Assert.True(clean.Ok, string.Join("\n", clean.Problems));
         Assert.Equal(expected, await RestoreAndRunAsync(c, await StoreOfAsync(files)));
+
+        // The uncompressed configuration must hold uncompressed blocks (the codec override is per thread).
+        var fsOf = await StoreOfAsync(files);
+        var codecs = new HashSet<BlockCodec>();
+        foreach (var run in files.Keys.Where(k => k.StartsWith(RunSweep.RunsPrefix, StringComparison.Ordinal)))
+        {
+            await using var reader = await RunReader.OpenForVerifyAsync(fsOf, run, default);
+            codecs.UnionWith(reader.Blocks.Select(b => b.Codec));
+        }
+
+        if (c.Raw)
+        {
+            Assert.Equal([BlockCodec.None], codecs);
+        }
 
         var paths = files.Keys.Order(StringComparer.Ordinal).ToArray();
         var total = files.Values.Sum(b => (long)b.Length);
@@ -440,7 +458,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
     [Fact]
     public async Task Verify_NamesAMissingAnUnlistedAndADamagedFile()
     {
-        var (files, _) = await CheckpointAsync(AllConfigs[1]); // stream: op files in the snapshot directory
+        var (files, _) = await CheckpointAsync(Named("serial-stream")); // stream: op files in the snapshot directory
         var op = files.Keys.First(k => k.StartsWith("snap-", StringComparison.Ordinal) && k.Contains("/op-", StringComparison.Ordinal));
 
         var missing = new Dictionary<string, byte[]>(files, StringComparer.Ordinal);
@@ -453,7 +471,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         report = await CheckpointVerifier.VerifyAsync(await StoreOfAsync(extra));
         Assert.Contains(report.Problems, p => p.Path == dir + "/stray.bin");
 
-        (files, _) = await CheckpointAsync(AllConfigs[0]); // runs: the state is in runs/
+        (files, _) = await CheckpointAsync(Named("serial-runs")); // runs: the state is in runs/
         var run = files.Keys.First(k => k.StartsWith(RunSweep.RunsPrefix, StringComparison.Ordinal));
         var damaged = new Dictionary<string, byte[]>(files, StringComparer.Ordinal) { [run] = files[run].ToArray() };
         long first;
@@ -480,7 +498,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
     {
         // Each manifest is sealed, so a damaged one is caught by itself; one that is whole but not the
         // one its parent recorded (a stale copy, another snapshot's) is caught by the cross-reference.
-        var c = AllConfigs.Single(x => x.Name == config);
+        var c = Named(config);
         var (files, _) = await CheckpointAsync(c);
         var fs = await StoreOfAsync(files);
         var snap = (await Snapshot.TryReadCurrentPointerAsync(fs, default))!;
@@ -496,10 +514,32 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         Assert.Contains("named by its", e.Message, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("serial-runs")]
+    [InlineData("parallel-runs")]
+    public async Task ARunIndexItsManifestDidNotRecord_IsRefused(string config)
+    {
+        // runs.txt is sealed, so a flip in it fails its seal; a whole one that is not the one its
+        // manifest listed (an older snapshot's, say) is caught by the manifest's digest of it.
+        var c = Named(config);
+        var (files, _) = await CheckpointAsync(c);
+        var fs = await StoreOfAsync(files);
+        var snap = (await Snapshot.TryReadCurrentPointerAsync(fs, default))!;
+        var key = (c.Workers == 1 ? snap : snap + "/worker-0") + "/" + RunIndex.FileName;
+        var payload = SealedFile.Open(key, files[key]).ToArray();
+        await fs.WriteAllBytesAsync(key, SealedFile.Seal([.. payload, (byte)'\n'], out _)); // the same chains, resealed
+
+        var report = await CheckpointVerifier.VerifyAsync(fs);
+        Assert.Contains(report.Problems, p => p.Path == key);
+        var e = Corrupt(await Record.ExceptionAsync(() => RestoreAndRunAsync(c, fs)));
+        Assert.NotNull(e);
+        Assert.Equal(key, e!.Path);
+    }
+
     [Fact]
     public async Task VerifyCommand_ExitCodes()
     {
-        var (files, _) = await CheckpointAsync(AllConfigs[2]);
+        var (files, _) = await CheckpointAsync(Named("parallel-runs"));
         var dir = Path.Combine(Path.GetTempPath(), "dbspnet-verify-" + Guid.NewGuid().ToString("N"));
         try
         {
