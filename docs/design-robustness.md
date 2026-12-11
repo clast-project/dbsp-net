@@ -794,7 +794,8 @@ about finding those failures before users do.
       parallel, run and stream layouts, uncompressed runs, restore and re-shard), journals, WALs and spill files. Every
       flip is flagged by verify, and is either refused with an error naming the file or provably
       harmless (a block no later tick read, which verify flagged). 150 flips per configuration in PR
-      CI; the nightly `corruption` job runs 5,000 (30,000 in all, about a minute). One finding: a
+      CI; the nightly `corruption` job runs 5,000 (35,000 in all, about 4 minutes on the runners; on
+      its first run every flip was flagged, 33,553 refused and 1,447 in blocks no later tick read). One finding: a
       seal's hex digits were parsed case-insensitively, so a flip of the case bit went unseen; the
       parser now takes only the lowercase form it writes. 37 must-kill mutants in
       `tests/mutants/checksums.toml` (skipped checks, wrong ranges, a wrong offset in the error, a

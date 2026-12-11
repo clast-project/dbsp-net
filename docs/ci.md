@@ -71,8 +71,8 @@ The tests carry `[Trait("Category", "RandomPrograms")]`.
 
 `ChecksumCorruptionTests` (`tests/DbspNet.Tests/Persistence`, `[Trait("Category", "Corruption")]`;
 Phase 2 of [design-robustness.md](design-robustness.md), content checksums in
-[persistence.md](persistence.md)) writes real checkpoints in six configurations (serial and
-parallel, run and stream layouts, restore and re-shard) and flips one bit per trial anywhere in any
+[persistence.md](persistence.md)) writes real checkpoints in seven configurations (serial and
+parallel, run and stream layouts, uncompressed runs, restore and re-shard) and flips one bit per trial anywhere in any
 file. Offline verify must flag every flip; the restore and the ticks after it must either fail with a
 `CorruptStateException` naming the flipped file or (a block no later tick read) match the
 uncorrupted run. Any other exception or a different answer fails the test. The same class flips
@@ -80,8 +80,8 @@ every byte of a tick journal, sampled bytes of a WAL, and spill files under forc
 
 - **PR CI** runs 150 flips per configuration in `build-test`, as part of the full suite (about
   5 seconds).
-- **The nightly `corruption` job** sets `DBSPNET_CORRUPTION_FLIPS=5000` (about a minute locally on
-  the M4). Flip i of a configuration is seeded by i, so the nightly is a superset of PR CI, and a
+- **The nightly `corruption` job** sets `DBSPNET_CORRUPTION_FLIPS=5000`: 35,000 checkpoint flips
+  per architecture (about 4 minutes on the runners). Flip i of a configuration is seeded by i, so the nightly is a superset of PR CI, and a
   failure, which names its configuration and flip, replays with `DBSPNET_CORRUPTION_FLIPS=<i + 1>`
   and `--filter "FullyQualifiedName~ChecksumCorruptionTests"`. A failure is red, and `record-flakes`
   files it like any failed test.

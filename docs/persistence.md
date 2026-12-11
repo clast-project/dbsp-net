@@ -252,7 +252,7 @@ lazy restore 49 → 52 ms, stream-layout checkpoint and restore within their noi
 of 1.46 GiB (docs/design-robustness.md, Phase 2). There is no setting to turn checks off.
 
 **Tests.** `ChecksumCorruptionTests` flips one bit per trial anywhere in real checkpoints (serial
-and parallel, run and stream layouts, restore and reshard; 150 flips per configuration in PR CI,
+and parallel, run and stream layouts, uncompressed runs, restore and reshard: seven configurations; 150 flips per configuration in PR CI,
 5,000 nightly via `DBSPNET_CORRUPTION_FLIPS`), every byte of a journal, and sampled bytes of a WAL
 and of spill files. Each flip must be flagged by verify, and the restore and later steps must either
 fail with a `CorruptStateException` naming the flipped file or (a block no later tick read) match
