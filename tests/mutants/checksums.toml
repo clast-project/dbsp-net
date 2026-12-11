@@ -1,0 +1,214 @@
+# Mutants over content checksums (scripts/ci/run_mutants.py; docs/design-robustness.md, Phase 2).
+# Each one skips a check, checks the wrong range, names the wrong offset, or drops the error, and
+# must fail a test: the corruption sweep (ChecksumCorruptionTests) flips bits in real checkpoints,
+# spill files, journals and WALs; the merge test damages a background compaction's input.
+
+# ---------------------------------------------------------------------------------------------
+# Run blocks: restore, lazy cold reads, spill reloads, compaction
+
+[[mutant]]
+id      = "block-read-into-unchecked-compressed"
+file    = "src/DbspNet.Persistence/Runs/BlockCompression.cs"
+find    = '''
+            read(stored);
+            index.Verify(path, stored);'''
+replace = '''
+            read(stored);
+            if (Environment.ProcessorCount < 0) index.Verify(path, stored);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "block-read-into-unchecked-uncompressed"
+file    = "src/DbspNet.Persistence/Runs/BlockCompression.cs"
+find    = '''
+            read(destination);
+            index.Verify(path, destination);'''
+replace = '''
+            read(destination);
+            if (Environment.ProcessorCount < 0) index.Verify(path, destination);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests|FullyQualifiedName~DbspNet.Tests.Persistence.RunCompressionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "lazy-block-unchecked"
+file    = "src/DbspNet.Persistence/Blocks/BlockedTraceCheckpoint.cs"
+find    = "_index.Verify(_path, stored.Span); // before it is adopted or decompressed"
+replace = "if (Environment.ProcessorCount < 0) _index.Verify(_path, stored.Span);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "run-reader-blocks-unchecked"
+file    = "src/DbspNet.Persistence/Runs/RunReader.cs"
+find    = "block.Verify(_name, bytes.Memory.Span);"
+replace = "if (Environment.ProcessorCount < 0) block.Verify(_name, bytes.Memory.Span);"
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests|FullyQualifiedName~DbspNet.Tests.Persistence.IncrementalCheckpointTests.ABackgroundMerge"
+expect  = "killed"
+
+[[mutant]]
+id      = "run-block-checksum-off-by-one"
+file    = "src/DbspNet.Persistence/Runs/RunFile.cs"
+find    = "ContentChecksum.Verify(path, Offset, stored[..Length], Checksum, \"run block\");"
+replace = "ContentChecksum.Verify(path, Offset, stored[..(Length - 1)], Checksum, \"run block\");"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "run-block-error-wrong-offset"
+file    = "src/DbspNet.Persistence/Runs/RunFile.cs"
+find    = "ContentChecksum.Verify(path, Offset, stored[..Length], Checksum, \"run block\");"
+replace = "ContentChecksum.Verify(path, 0, stored[..Length], Checksum, \"run block\");"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Run framing: footer, header, tail
+
+[[mutant]]
+id      = "run-footer-unchecked"
+file    = "src/DbspNet.Persistence/Runs/RunReader.cs"
+find    = "ContentChecksum.Verify(path, footerAt, f, footerChecksum, \"run footer\");"
+replace = "if (Environment.ProcessorCount < 0) ContentChecksum.Verify(path, footerAt, f, footerChecksum, \"run footer\");"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "run-header-unchecked"
+file    = "src/DbspNet.Persistence/Runs/RunReader.cs"
+find    = "ContentChecksum.Verify(path, 0, header, footer.HeaderChecksum, \"run header\");"
+replace = "if (Environment.ProcessorCount < 0) ContentChecksum.Verify(path, 0, header, footer.HeaderChecksum, \"run header\");"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "run-tail-unchecked"
+file    = "src/DbspNet.Persistence/Runs/RunReader.cs"
+find    = "ContentChecksum.Verify(path, tailAt, bytes.Memory.Span[..(int)(footerAt - tailAt)], footer.TailChecksum, \"run tail\");"
+replace = "if (Environment.ProcessorCount < 0) ContentChecksum.Verify(path, tailAt, bytes.Memory.Span[..(int)(footerAt - tailAt)], footer.TailChecksum, \"run tail\");"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Whole files: op files a manifest lists, sealed small files, spill files, WAL segments
+
+[[mutant]]
+id      = "listed-file-unchecked"
+file    = "src/DbspNet.Persistence/SnapshotFiles.cs"
+find    = "            await ContentChecksum.VerifyFileAsync(file, path, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);"
+replace = "            if (Environment.ProcessorCount < 0) await ContentChecksum.VerifyFileAsync(file, path, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "listed-bytes-unchecked"
+file    = "src/DbspNet.Persistence/SnapshotFiles.cs"
+find    = "        ContentChecksum.Verify(path, 0, bytes, digest.Checksum, \"file\");"
+replace = "        if (Environment.ProcessorCount < 0) ContentChecksum.Verify(path, 0, bytes, digest.Checksum, \"file\");"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "whole-file-length-unchecked"
+file    = "src/DbspNet.Core/IO/ContentChecksum.cs"
+find    = "        if (actualLength != length)"
+replace = "        if (Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
+expect  = "equivalent"
+reason  = "A flip never changes a length, and a hash over the shorter or longer file mismatches anyway (VerifyFileAsync then reads past the end and throws): the length check names the damage sooner, it does not catch more."
+
+[[mutant]]
+id      = "seal-unchecked"
+file    = "src/DbspNet.Core/IO/ContentChecksum.cs"
+find    = "        ContentChecksum.Verify(path, 0, span[..payloadLength], expected, \"sealed file\");"
+replace = "        if (Environment.ProcessorCount < 0) ContentChecksum.Verify(path, 0, span[..payloadLength], expected, \"sealed file\");"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "seal-off-by-one"
+file    = "src/DbspNet.Core/IO/ContentChecksum.cs"
+find    = "        ContentChecksum.Verify(path, 0, span[..payloadLength], expected, \"sealed file\");"
+replace = "        ContentChecksum.Verify(path, 0, span[..(payloadLength - 1)], expected, \"sealed file\");"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "seal-hex-any-case"
+file    = "src/DbspNet.Core/IO/ContentChecksum.cs"
+find    = "            if (c is not ((>= '0' and <= '9') or (>= 'a' and <= 'f')))"
+replace = "            if (!char.IsAsciiHexDigit(c))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "spine-spill-unchecked"
+file    = "src/DbspNet.Core/Operators/Stateful/Spine/SpineBatch.cs"
+find    = "            await ContentChecksum.VerifyFileAsync(file, filename, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);"
+replace = "            if (Environment.ProcessorCount < 0) await ContentChecksum.VerifyFileAsync(file, filename, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.Spine.SpineBatchIdentityTests.ADamagedSpillFile"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-segment-unchecked"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "                        await ContentChecksum.VerifyFileAsync(file, key, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);"
+replace = "                        if (Environment.ProcessorCount < 0) await ContentChecksum.VerifyFileAsync(file, key, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.EveryFlippedByte_InAWal"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Cross-references: pointer -> manifest -> worker manifests
+
+[[mutant]]
+id      = "manifest-parent-checksum-ignored"
+file    = "src/DbspNet.Persistence/SnapshotManifest.cs"
+find    = "if (expected is { } e && e != checksum && manifest.SchemaVersion == CurrentSchemaVersion)"
+replace = "if (Environment.ProcessorCount < 0 && expected is { } e && e != checksum && manifest.SchemaVersion == CurrentSchemaVersion)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.AManifestItsParentDidNotRecord"
+expect  = "killed"
+
+[[mutant]]
+id      = "parallel-manifest-pointer-checksum-ignored"
+file    = "src/DbspNet.Persistence/ParallelSnapshot.cs"
+find    = "if (expected is { } e && e != checksum && manifest.SchemaVersion == CurrentSchemaVersion)"
+replace = "if (Environment.ProcessorCount < 0 && expected is { } e && e != checksum && manifest.SchemaVersion == CurrentSchemaVersion)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
+expect  = "equivalent"
+reason  = "parallel.json is sealed: a flip in it fails its seal first. Only a whole parallel.json the pointer did not record reaches this check, which no flip makes; the worker-manifest cross-reference has its own killed mutant."
+
+# ---------------------------------------------------------------------------------------------
+# Background merges and the offline verifier
+
+[[mutant]]
+id      = "merge-corruption-swallowed"
+file    = "src/DbspNet.Persistence/Runs/RunCheckpoint.cs"
+find    = "if (job.Merge.Exception?.InnerException is CorruptStateException corrupt)"
+replace = "if (Environment.ProcessorCount < 0 && job.Merge.Exception?.InnerException is CorruptStateException corrupt)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.IncrementalCheckpointTests.ABackgroundMerge"
+expect  = "killed"
+
+[[mutant]]
+id      = "verify-unlisted-ignored"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "if (relative != Snapshot.ManifestFile && !listed.ContainsKey(relative))"
+replace = "if (Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.Verify_"
+expect  = "killed"
+
+[[mutant]]
+id      = "verify-skips-blocks"
+file    = "src/DbspNet.Persistence/Runs/RunReader.cs"
+find    = "                block.Verify(_name, stored.Memory.Span);"
+replace = "                if (Environment.ProcessorCount < 0) block.Verify(_name, stored.Memory.Span);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "verify-ignores-pointer-record"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "var expected = dir == current ? marker : (ulong?)null;"
+replace = "var expected = (ulong?)null;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.AManifestItsParentDidNotRecord"
+expect  = "killed"

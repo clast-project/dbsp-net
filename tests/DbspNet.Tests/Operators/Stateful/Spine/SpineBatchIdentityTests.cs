@@ -113,6 +113,32 @@ public class SpineBatchIdentityTests
         Assert.Equal(2, resident.Count);
     }
 
+    [Fact]
+    public async Task ADamagedSpillFile_IsRefused_NotDecoded()
+    {
+        // Content checksums (docs/design-robustness.md, Phase 2): a spill file is checked whole against
+        // the checksum recorded as it was written, before the batch is decoded from it.
+        var fs = new InMemoryTableFileSystem();
+        var codec = new JsonIntCodec();
+        await codec.SaveAsync(new SpillContext(fs), "batch_1.arrows", Z((1, 1), (2, 3)));
+        var clean = await fs.ReadAllBytesAsync("batch_1.arrows");
+        for (var offset = 0; offset < clean.Length; offset++)
+        {
+            var damaged = clean.ToArray();
+            damaged[offset] ^= (byte)(1 << (offset % 8));
+            await fs.WriteAllBytesAsync("batch_1.arrows", damaged);
+            var spilled = new SpilledSpineBatch<int, Z64>(fs, "batch_1.arrows", codec, Comparer<int>.Default, bloom: null, count: 2, id: 7);
+            var e = Assert.ThrowsAny<Exception>(() => spilled.Materialise(Comparer<int>.Default));
+            var corrupt = e as DbspNet.Core.IO.CorruptStateException ?? e.InnerException as DbspNet.Core.IO.CorruptStateException;
+            Assert.True(corrupt is not null, $"byte {offset}: {e}");
+            Assert.Equal("batch_1.arrows", corrupt!.Path);
+        }
+
+        await fs.WriteAllBytesAsync("batch_1.arrows", clean);
+        Assert.Equal(2, new SpilledSpineBatch<int, Z64>(fs, "batch_1.arrows", codec, Comparer<int>.Default, bloom: null, count: 2, id: 7)
+            .Materialise(Comparer<int>.Default).Count);
+    }
+
     /// <summary>Minimal JSON codec so the spill path has something to serialise with.</summary>
     private sealed class JsonIntCodec : IZSetTraceCodec<int, Z64>
     {

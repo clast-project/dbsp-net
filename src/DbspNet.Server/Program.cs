@@ -2,6 +2,12 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using DbspNet.Server;
 
+// `verify <checkpoint-dir> [--quick]`: check a checkpoint offline and exit (docs/persistence.md).
+if (args is ["verify", ..])
+{
+    return await VerifyCommand.RunAsync(args[1..], Console.Out);
+}
+
 // Fail at startup, naming every problem, on an unknown DBSPNET_* name, a bad value or a combination
 // that cannot work (docs/settings.md) — not at the first deploy.
 DbspNet.Core.Configuration.DbspNetSettings.Validate();
@@ -46,3 +52,4 @@ app.MapPost("/pause", () => Results.Ok(new { status = "ok" }));
 app.MapGet("/stats", (DbspNetEngine engine) => Results.Ok(engine.GetStats()));
 
 app.Run();
+return 0;

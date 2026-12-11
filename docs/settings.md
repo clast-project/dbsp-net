@@ -104,6 +104,7 @@ programs").
 | `DBSPNET_STEP_SPILL_STATS` | unset | File the test assembly writes step-spill counts to at exit (the nightly's proof that the forced suite spilled). |
 | `DBSPNET_RANDOM_PROGRAMS` | unset | Random programs per type family in the random-program oracles (the nightly runs thousands); unset runs the fixed-seed PR subset. |
 | `DBSPNET_RANDOM_SEED` | unset | Seed of the first random program (program i has seed + i); a failure prints its seed, and this with DBSPNET_RANDOM_PROGRAMS=1 replays it. |
+| `DBSPNET_CORRUPTION_FLIPS` | unset | Byte flips per configuration in the checkpoint corruption sweep (the nightly runs thousands); unset runs the PR slice. Flip i of a configuration is seeded by i, so a failure names the flip that replays it. |
 | `DBSPNET_SLT_CORPUS` | unset | The extracted sqllogictest corpus's test directory, which the nightly sqllogictest gate runs (scripts/sqllogictest/fetch.sh); unset runs only the vendored PR slice. |
 | `DBSPNET_SLT_FILES` | unset | Comma-separated corpus files (relative to DBSPNET_SLT_CORPUS) the nightly sqllogictest gate runs instead of the day's rotation; a failure prints the setting that replays it. |
 

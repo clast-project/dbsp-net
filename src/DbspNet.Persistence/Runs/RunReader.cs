@@ -97,9 +97,51 @@ internal sealed class RunReader : IAsyncDisposable, IDisposable
 
     /// <summary>Open a run over an already-open file, which the reader then owns. Checks the footer,
     /// header and tail checksums (format 6) before it parses or keeps any of them.</summary>
-    internal static async ValueTask<RunReader> OpenAsync(
+    internal static ValueTask<RunReader> OpenAsync(
         IRandomAccessFile file, Func<StructuralRow, int> hash, string path, Func<StructuralRow, int>? fingerprint,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) =>
+        OpenAsync(file, hash, path, fingerprint, checkFingerprint: true, cancellationToken);
+
+    /// <summary>Open the run at <paramref name="path"/> to check it offline (<see cref="CheckpointVerifier"/>):
+    /// every checksum, but not the row-hash fingerprint, which only a reader that probes needs.</summary>
+    internal static async ValueTask<RunReader> OpenForVerifyAsync(ITableFileSystem fs, string path, CancellationToken cancellationToken)
+    {
+        var file = await fs.OpenReadAsync(path, cancellationToken).ConfigureAwait(false);
+        var run = await OpenAsync(file, static r => r.GetHashCode(), path, null, checkFingerprint: false, cancellationToken).ConfigureAwait(false);
+        run._store = fs;
+        run._path = path;
+        return run;
+    }
+
+    /// <summary>Read every block as stored and check it against its checksum; decodes nothing.
+    /// Returns the stored bytes checked.</summary>
+    internal async ValueTask<long> VerifyBlocksAsync(CancellationToken cancellationToken)
+    {
+        var file = _file ?? await _store!.OpenReadAsync(_path!, cancellationToken).ConfigureAwait(false);
+        long bytes = 0;
+        try
+        {
+            foreach (var block in _blocks)
+            {
+                using var stored = await file.ReadAsync(new FileRange(block.Offset, block.Length), cancellationToken).ConfigureAwait(false);
+                block.Verify(_name, stored.Memory.Span);
+                bytes += block.Length;
+            }
+        }
+        finally
+        {
+            if (_file is null)
+            {
+                await file.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+
+        return bytes;
+    }
+
+    private static async ValueTask<RunReader> OpenAsync(
+        IRandomAccessFile file, Func<StructuralRow, int> hash, string path, Func<StructuralRow, int>? fingerprint,
+        bool checkFingerprint, CancellationToken cancellationToken)
     {
         try
         {
@@ -151,7 +193,7 @@ internal sealed class RunReader : IAsyncDisposable, IDisposable
                 footer = Parse(path, f, footerAt);
             }
 
-            if (footer.Fingerprint != (fingerprint ?? hash)(RunFile.FingerprintRow))
+            if (checkFingerprint && footer.Fingerprint != (fingerprint ?? hash)(RunFile.FingerprintRow))
             {
                 throw new InvalidDataException(
                     $"run '{path}' was ordered by a different hash function than this process has; it cannot be read in place");

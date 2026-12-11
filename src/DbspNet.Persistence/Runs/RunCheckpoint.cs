@@ -164,6 +164,13 @@ internal static class RunCheckpoint
     // Merges share the machine with the steps: at most two at a time.
     private static readonly SemaphoreSlim CompactionSlots = new(2);
 
+    /// <summary>Tests: the merge slots (hold them all and no merge reads its input until released).</summary>
+    internal static SemaphoreSlim CompactionSlotsForTest => CompactionSlots;
+
+    /// <summary>Tests: the input runs of the merges of <paramref name="store"/>'s chains not yet adopted.</summary>
+    internal static List<string> MergeInputsForTest(ITableFileSystem store) =>
+        [.. Jobs.Where(j => ReferenceEquals(j.Value.Input.Store, store)).SelectMany(j => j.Value.Input.Paths)];
+
     /// <summary>On unless a test turns it off with <see cref="UseCompaction"/> (then chains are only
     /// ever rewritten inline, at <see cref="RunChain.MaxRuns"/>).</summary>
     internal static bool CompactionEnabled => CompactionOverride.Value ?? true;

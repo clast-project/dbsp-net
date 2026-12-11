@@ -33,7 +33,16 @@ public static class ContentChecksum
     /// <summary>Parse <see cref="Format"/>'s form; false if it is not 16 hex digits.</summary>
     public static bool TryParse(ReadOnlySpan<char> text, out ulong checksum)
     {
+        // Exactly what Format writes (lowercase): a flipped case bit is damage, not another spelling.
         checksum = 0;
+        foreach (var c in text)
+        {
+            if (c is not ((>= '0' and <= '9') or (>= 'a' and <= 'f')))
+            {
+                return false;
+            }
+        }
+
         return text.Length == 16 && ulong.TryParse(text, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out checksum);
     }
 

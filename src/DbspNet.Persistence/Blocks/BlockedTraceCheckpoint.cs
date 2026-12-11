@@ -401,11 +401,30 @@ internal static class BlockedTraceCheckpoint
 
         var fs = chain.Store;
         var bytes = await fs.ReadAllBytesAsync(chain.Paths[0], cancellationToken).ConfigureAwait(false);
-        var payload = SealedFile.Open(chain.Paths[0], bytes).ToArray();
+        var (meta, paths, refs) = ParseBlockSet(chain.Paths[0], bytes);
+        var schema = codec.Blocks ?? throw new InvalidOperationException("a block set's schema has no block encoding");
+        var blocks = new ITraceBlock[refs.Length];
+        for (var i = 0; i < blocks.Length; i++)
+        {
+            var (f, index) = refs[i];
+            var lazy = new LazyTraceBlock(schema, fs, paths[f], index) { Durable = true };
+            RunPins.Add(lazy, fs, [paths[f]]);
+            blocks[i] = lazy;
+        }
+
+        LastBlockSet.AddOrUpdate(owner, Tuple.Create(fs, chain, bytes));
+        return (meta, blocks);
+    }
+
+    /// <summary>A block set's manifest (sealed, checked here): its metadata, its block files, and each
+    /// block's file and index entry (with the block's checksum).</summary>
+    internal static (byte[] Meta, string[] Paths, (int File, RunBlock Index)[] Blocks) ParseBlockSet(string path, byte[] bytes)
+    {
+        var payload = SealedFile.Open(path, bytes).ToArray();
         using var r = new System.IO.BinaryReader(new System.IO.MemoryStream(payload), System.Text.Encoding.UTF8);
         if (r.ReadUInt32() != BlockSetMagic || r.ReadInt32() != BlockSetVersion)
         {
-            throw new InvalidDataException($"'{chain.Paths[0]}' is not a block set this version reads");
+            throw new InvalidDataException($"'{path}' is not a block set this version reads");
         }
 
         var meta = r.ReadBytes(r.ReadInt32());
@@ -415,21 +434,21 @@ internal static class BlockedTraceCheckpoint
             paths[p] = r.ReadString();
         }
 
-        var schema = codec.Blocks ?? throw new InvalidOperationException("a block set's schema has no block encoding");
-        var blocks = new ITraceBlock[r.ReadInt32()];
+        var blocks = new (int, RunBlock)[r.ReadInt32()];
         for (var i = 0; i < blocks.Length; i++)
         {
             var f = r.ReadInt32();
-            var index = new RunBlock(
+            if (f < 0 || f >= paths.Length)
+            {
+                throw new InvalidDataException($"'{path}' block {i} names file {f} of {paths.Length}");
+            }
+
+            blocks[i] = (f, new RunBlock(
                 r.ReadUInt32(), r.ReadUInt32(), r.ReadInt64(), r.ReadInt32(), r.ReadInt32(), r.ReadInt32(), r.ReadInt32(),
-                (BlockCodec)r.ReadInt32(), r.ReadUInt64());
-            var lazy = new LazyTraceBlock(schema, fs, paths[f], index) { Durable = true };
-            RunPins.Add(lazy, fs, [paths[f]]);
-            blocks[i] = lazy;
+                (BlockCodec)r.ReadInt32(), r.ReadUInt64()));
         }
 
-        LastBlockSet.AddOrUpdate(owner, Tuple.Create(fs, chain, bytes));
-        return (meta, blocks);
+        return (meta, paths, blocks);
     }
 
     /// <summary>Write <paramref name="run"/> to <paramref name="path"/> outside any checkpoint and

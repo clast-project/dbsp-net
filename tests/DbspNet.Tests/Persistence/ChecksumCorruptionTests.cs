@@ -1,0 +1,647 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+// Content checksums (docs/design-robustness.md, Phase 2; docs/persistence.md "Content checksums").
+// Required: a corrupted byte anywhere in a checkpoint or a spill is detected, not read.
+//   1. The sweep: real checkpoints (serial, parallel; runs and stream layouts; restore and reshard),
+//      one bit flipped per trial anywhere in any file. Offline verify flags every flip. A restore
+//      followed by more ticks either fails with a CorruptStateException naming the flipped file, or
+//      (a block the remaining ticks never read, which verify did flag) matches the uncorrupted run.
+//      Anything else (another exception, a wrong answer) fails the test.
+//   2. Spill: a flipped bit in a spill file fails the step that reads it (or a later checkpoint),
+//      as a CorruptStateException naming the file; the process carries on.
+//   3. verify: a clean checkpoint is OK; a missing, an unlisted or a damaged file is named; the
+//      server's `verify` subcommand exits 0, 1 or 2.
+using System.Globalization;
+using DbspNet.Connectors.Abstractions;
+using DbspNet.Core.Algebra;
+using DbspNet.Core.Collections;
+using DbspNet.Core.Configuration;
+using DbspNet.Core.IO;
+using DbspNet.Core.Operators.Stateful.Blocks;
+using DbspNet.Persistence;
+using DbspNet.Persistence.Blocks;
+using DbspNet.Persistence.IO;
+using DbspNet.Persistence.IO.Local;
+using DbspNet.Persistence.Runs;
+using DbspNet.Sql.Compiler;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace DbspNet.Tests.Persistence;
+
+[Collection(nameof(BlockedCheckpointTests))] // sets the process-wide cache budget and spiller
+[Trait("Category", "Corruption")]
+public class ChecksumCorruptionTests(ITestOutputHelper output)
+{
+    /// <summary>Flips per configuration on a PR run; the nightly sets <c>DBSPNET_CORRUPTION_FLIPS</c>.</summary>
+    internal const int PrFlips = 150;
+
+    private static readonly string[] Sql =
+    [
+        "CREATE TABLE a (k INT NOT NULL, s VARCHAR, x BIGINT)",
+        "CREATE TABLE b (k INT NOT NULL, t VARCHAR)",
+        "CREATE VIEW j AS SELECT a.k, a.s, a.x, b.t FROM a JOIN b ON a.k = b.k",
+        "CREATE VIEW g AS SELECT k, COUNT(*) AS n, SUM(x) AS sx, MAX(s) AS ms FROM a GROUP BY k",
+        "CREATE VIEW d AS SELECT DISTINCT t FROM b",
+        "CREATE VIEW top AS SELECT k, x FROM a ORDER BY x DESC, k LIMIT 5",
+    ];
+
+    private static readonly HashSet<string> Views = new(["j", "g", "d", "top"], StringComparer.Ordinal);
+
+    private const int Before = 6;
+    private const int After = 4;
+
+    private static CompiledProgram Compile()
+    {
+        using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 16, blockEntries: 64);
+        return SqlProgram.Compile(Sql, Views, ArrowSqlSnapshotCodecs.Instance);
+    }
+
+    private static ParallelCompiledProgram CompileParallel(int workers)
+    {
+        using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 16, blockEntries: 64);
+        Assert.True(SqlProgram.TryCompileParallel(Sql, Views, workers, out var p, ArrowSqlSnapshotCodecs.Instance));
+        return p!;
+    }
+
+    // Key 0 is a giant group in the first ticks (a run of many blocks); later ticks insert and delete around it.
+    private static void Push(Func<string, dynamic> table, int tick)
+    {
+        var rng = new Random(tick);
+        for (var i = 0; i < (tick < 3 ? 300 : 40); i++)
+        {
+            var giant = tick < 3;
+            table("a").Insert(giant ? 0 : rng.Next(1, 12), (giant ? new string('g', 60) : "s") + tick + "-" + i, (long)rng.Next(100));
+        }
+
+        if (tick > 0)
+        {
+            var old = new Random(tick - 1);
+            for (var i = 0; i < 6; i++)
+            {
+                var giant = tick - 1 < 3;
+                table("a").Delete(giant ? 0 : old.Next(1, 12), (giant ? new string('g', 60) : "s") + (tick - 1) + "-" + i, (long)old.Next(100));
+            }
+        }
+
+        table("b").Insert(rng.Next(0, 12), "t" + rng.Next(3));
+        if (tick == 0)
+        {
+            table("b").Insert(0, "giant");
+        }
+    }
+
+    private static string Digest(Func<string, ZSet<StructuralRow, Z64>> view) =>
+        string.Join(
+            "\n",
+            Views.Order(StringComparer.Ordinal).Select(v => v + ": " + string.Join("; ", view(v)
+                .Select(e => string.Join("|", Enumerable.Range(0, e.Key.Count).Select(i => FormattableString.Invariant($"{e.Key[i]}"))) + "#" + e.Value.Value)
+                .Order(StringComparer.Ordinal))));
+
+    /// <summary>One configuration of the sweep: how the checkpoint is written and how it is restored.</summary>
+    public sealed record Config(string Name, bool Runs, int Workers, int RestoreWorkers)
+    {
+        public override string ToString() => Name;
+    }
+
+    public static TheoryData<string> Configs() => new(AllConfigs.Select(c => c.Name));
+
+    private static readonly Config[] AllConfigs =
+    [
+        new("serial-runs", Runs: true, Workers: 1, RestoreWorkers: 1),
+        new("serial-stream", Runs: false, Workers: 1, RestoreWorkers: 1),
+        new("parallel-runs", Runs: true, Workers: 3, RestoreWorkers: 3),
+        new("parallel-stream", Runs: false, Workers: 3, RestoreWorkers: 3),
+        new("reshard-runs", Runs: true, Workers: 3, RestoreWorkers: 2),
+        new("reshard-stream", Runs: false, Workers: 2, RestoreWorkers: 4),
+    ];
+
+    // The checkpoint's files, and the digests after each later tick of the uninterrupted run.
+    private static async Task<(Dictionary<string, byte[]> Files, List<string> Expected)> CheckpointAsync(Config c)
+    {
+        var fs = new InMemoryTableFileSystem();
+        var store = new SnapshotCheckpointStore(fs);
+        var expected = new List<string>();
+        if (c.Workers == 1)
+        {
+            var p = Compile();
+            for (var t = 0; t < Before; t++)
+            {
+                Push(n => p.Table(n), t);
+                p.Step();
+            }
+
+            using (StateLayout.Use(c.Runs))
+            {
+                await store.SaveAsync(p.Circuit, [], default);
+            }
+
+            for (var t = Before; t < Before + After; t++)
+            {
+                Push(n => p.Table(n), t);
+                p.Step();
+                expected.Add(Digest(v => p.Outputs[v].CurrentView));
+            }
+        }
+        else
+        {
+            using var p = CompileParallel(c.Workers);
+            for (var t = 0; t < Before; t++)
+            {
+                Push(n => p.Table(n), t);
+                p.Step();
+            }
+
+            using (StateLayout.Use(c.Runs))
+            {
+                await store.SaveAsync(p.Circuit, [], default);
+            }
+
+            for (var t = Before; t < Before + After; t++)
+            {
+                Push(n => p.Table(n), t);
+                p.Step();
+                expected.Add(Digest(v => p.Outputs[v].CurrentView));
+            }
+        }
+
+        var files = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        await foreach (var e in fs.ListAsync(string.Empty))
+        {
+            files[e.Path] = await fs.ReadAllBytesAsync(e.Path);
+        }
+
+        return (files, expected);
+    }
+
+    private static async Task<InMemoryTableFileSystem> StoreOfAsync(Dictionary<string, byte[]> files)
+    {
+        var fs = new InMemoryTableFileSystem();
+        foreach (var (path, bytes) in files)
+        {
+            await fs.WriteAllBytesAsync(path, bytes.ToArray());
+        }
+
+        return fs;
+    }
+
+    // Restore from fs and run the later ticks; returns the digests (throws what the restore or a step threw).
+    private static async Task<List<string>> RestoreAndRunAsync(Config c, ITableFileSystem fs, System.Runtime.CompilerServices.StrongBox<bool>? restored = null)
+    {
+        BlockCache.Clear(); // nothing read before may stand in for a damaged block
+        var store = new SnapshotCheckpointStore(fs);
+        var digests = new List<string>();
+        if (c.Workers == 1)
+        {
+            var p = Compile();
+            using (StateLayout.Use(c.Runs))
+            {
+                _ = await store.TryRestoreAsync(p.Circuit, default) ?? throw new InvalidOperationException("nothing restored");
+            }
+
+            restored?.Value = true;
+
+            for (var t = Before; t < Before + After; t++)
+            {
+                Push(n => p.Table(n), t);
+                p.Step();
+                digests.Add(Digest(v => p.Outputs[v].CurrentView));
+            }
+        }
+        else
+        {
+            using var p = CompileParallel(c.RestoreWorkers);
+            using (StateLayout.Use(c.Runs))
+            {
+                await store.ReshardAsync(p, default);
+                _ = await store.TryRestoreAsync(p.Circuit, default) ?? throw new InvalidOperationException("nothing restored");
+            }
+
+            restored?.Value = true;
+
+            for (var t = Before; t < Before + After; t++)
+            {
+                Push(n => p.Table(n), t);
+                p.Step();
+                digests.Add(Digest(v => p.Outputs[v].CurrentView));
+            }
+        }
+
+        return digests;
+    }
+
+    /// <summary>The CorruptStateException behind <paramref name="e"/> (a worker's, a step's), or null.</summary>
+    internal static CorruptStateException? Corrupt(Exception? e)
+    {
+        for (; e is not null; e = e.InnerException)
+        {
+            if (e is CorruptStateException c)
+            {
+                return c;
+            }
+
+            if (e is AggregateException a)
+            {
+                return a.InnerExceptions.Select(Corrupt).FirstOrDefault(x => x is not null);
+            }
+        }
+
+        return null;
+    }
+
+    [Theory]
+    [MemberData(nameof(Configs))]
+    public async Task EveryFlippedByte_IsDetected_NotRead(string config)
+    {
+        var c = AllConfigs.Single(x => x.Name == config);
+        var flips = DbspNetSettings.Current.CorruptionFlips ?? PrFlips;
+        var (files, expected) = await CheckpointAsync(c);
+
+        // The clean checkpoint verifies, restores and goes on exactly.
+        var clean = await CheckpointVerifier.VerifyAsync(await StoreOfAsync(files));
+        Assert.True(clean.Ok, string.Join("\n", clean.Problems));
+        Assert.Equal(expected, await RestoreAndRunAsync(c, await StoreOfAsync(files)));
+
+        var paths = files.Keys.Order(StringComparer.Ordinal).ToArray();
+        var total = files.Values.Sum(b => (long)b.Length);
+        int detected = 0, inStep = 0, unread = 0;
+        for (var i = 0; i < flips; i++)
+        {
+            // Half the flips pick a file (so small files are hit as often as big ones), half a byte.
+            var r = new Random(i);
+            string path;
+            if (i % 2 == 0)
+            {
+                path = paths[r.Next(paths.Length)];
+            }
+            else
+            {
+                var at = r.NextInt64(total);
+                path = paths.First(p => (at -= files[p].Length) < 0);
+            }
+
+            var bytes = files[path];
+            if (bytes.Length == 0)
+            {
+                continue;
+            }
+
+            var offset = r.Next(bytes.Length);
+            var bit = (byte)(1 << r.Next(8));
+            var what = string.Create(CultureInfo.InvariantCulture, $"{config} flip {i}: '{path}' byte {offset} of {bytes.Length}, bit 0x{bit:x2}");
+            var damaged = new Dictionary<string, byte[]>(files, StringComparer.Ordinal) { [path] = bytes.ToArray() };
+            damaged[path][offset] ^= bit;
+
+            var report = await CheckpointVerifier.VerifyAsync(await StoreOfAsync(damaged));
+            Assert.False(report.Ok, $"{what}: verify found nothing");
+            Assert.Contains(report.Problems, p => p.Path == path);
+
+            List<string>? got = null;
+            Exception? thrown = null;
+            var restored = new System.Runtime.CompilerServices.StrongBox<bool>();
+            try
+            {
+                got = await RestoreAndRunAsync(c, await StoreOfAsync(damaged), restored);
+            }
+            catch (Exception e)
+            {
+                thrown = e;
+            }
+
+            if (thrown is not null)
+            {
+                var corrupt = Corrupt(thrown) ?? throw new Xunit.Sdk.XunitException($"{what}: failed with something other than a CorruptStateException: {thrown}");
+                Assert.True(corrupt.Path.EndsWith(path, StringComparison.Ordinal), $"{what}: the error names '{corrupt.Path}': {corrupt.Message}");
+                Assert.InRange(corrupt.Offset, 0, bytes.Length);
+                detected++;
+                inStep += restored.Value ? 1 : 0;
+            }
+            else
+            {
+                // Never read: the damaged byte is in a block the later ticks did not touch (verify flagged it).
+                Assert.True(expected.SequenceEqual(got!), $"{what}: a damaged checkpoint restored to a different answer");
+                unread++;
+            }
+        }
+
+        output.WriteLine($"{config}: {files.Count} files, {total:N0} bytes; {flips} flips: {detected} refused ({inStep} by a step after the restore), {unread} never read (verify flagged every one)");
+        Assert.True(detected > 0, "no flip was refused: the sweep is not reaching the checks");
+
+        // Under the run layout the restore is lazy: a damaged block is found by the step that reads it,
+        // as that step's failure (a worker's, under parallel), not a crash elsewhere.
+        if (c.Runs && c.Workers == c.RestoreWorkers && flips >= PrFlips) // a reshard reads every block up front
+        {
+            Assert.True(inStep > 0, "no damaged block was found by a step: the lazy reads are not checked");
+        }
+    }
+
+    // ---- Spill ----
+
+    [Fact]
+    public async Task AFlippedByte_InASpillFile_FailsTheStepThatReadsIt()
+    {
+        var savedBudget = BlockCache.Budget;
+        var savedSpiller = BlockAccess.Spiller;
+        using var layout = StateLayout.Use(true);
+        int detected = 0, unread = 0;
+        try
+        {
+            // The twin: the same ticks, nothing spilled.
+            var twin = Compile();
+            var expected = new List<string>();
+            for (var t = 0; t < Before + After; t++)
+            {
+                Push(n => twin.Table(n), t);
+                twin.Step();
+                expected.Add(Digest(v => twin.Outputs[v].CurrentView));
+            }
+
+            for (var trial = 0; trial < 8; trial++)
+            {
+                var dir = Path.Combine(Path.GetTempPath(), "dbspnet-spill-corrupt-" + Guid.NewGuid().ToString("N"));
+                BlockAccess.Spiller = new RunSpiller(dir, 0);
+                BlockCache.Budget = 1; // every admitted body is evicted at once: every read goes to the file
+                try
+                {
+                    var p = Compile();
+                    for (var t = 0; t < Before; t++)
+                    {
+                        Push(n => p.Table(n), t);
+                        p.Step();
+                    }
+
+                    var spilled = Directory.GetFiles(dir, "*.run").Order(StringComparer.Ordinal).ToArray();
+                    Assert.NotEmpty(spilled);
+                    var r = new Random(trial);
+                    var victim = spilled[r.Next(spilled.Length)];
+                    var bytes = await File.ReadAllBytesAsync(victim);
+                    var offset = r.Next(bytes.Length);
+                    bytes[offset] ^= (byte)(1 << r.Next(8));
+                    await File.WriteAllBytesAsync(victim, bytes);
+                    BlockCache.Clear();
+
+                    Exception? thrown = null;
+                    try
+                    {
+                        for (var t = Before; t < Before + After; t++)
+                        {
+                            Push(n => p.Table(n), t);
+                            p.Step();
+                            Assert.Equal(expected[t], Digest(v => p.Outputs[v].CurrentView));
+                        }
+
+                        // A checkpoint reads every spilled block it copies.
+                        await Snapshot.WriteAsync(p.Circuit, new InMemoryTableFileSystem(), retainCount: 1);
+                    }
+                    catch (Exception e) when (e is not Xunit.Sdk.XunitException)
+                    {
+                        thrown = e;
+                    }
+
+                    if (thrown is null)
+                    {
+                        unread++; // merged away before anything read it
+                        continue;
+                    }
+
+                    var corrupt = Corrupt(thrown) ?? throw new Xunit.Sdk.XunitException($"trial {trial}: a damaged spill file failed with {thrown}");
+                    Assert.Equal(Path.GetFileName(victim), Path.GetFileName(corrupt.Path));
+                    detected++;
+                }
+                finally
+                {
+                    BlockAccess.Spiller = savedSpiller;
+                    BlockCache.Clear();
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    try
+                    {
+                        Directory.Delete(dir, recursive: true);
+                    }
+                    catch (IOException)
+                    {
+                    }
+                }
+            }
+        }
+        finally
+        {
+            BlockAccess.Spiller = savedSpiller;
+            BlockCache.Budget = savedBudget;
+            BlockCache.Clear();
+        }
+
+        output.WriteLine($"spill: {detected} refused, {unread} merged away unread");
+        Assert.True(detected > 0, "no damaged spill file was ever read");
+    }
+
+    // ---- verify ----
+
+    [Fact]
+    public async Task Verify_NamesAMissingAnUnlistedAndADamagedFile()
+    {
+        var (files, _) = await CheckpointAsync(AllConfigs[1]); // stream: op files in the snapshot directory
+        var op = files.Keys.First(k => k.StartsWith("snap-", StringComparison.Ordinal) && k.Contains("/op-", StringComparison.Ordinal));
+
+        var missing = new Dictionary<string, byte[]>(files, StringComparer.Ordinal);
+        missing.Remove(op);
+        var report = await CheckpointVerifier.VerifyAsync(await StoreOfAsync(missing));
+        Assert.Contains(report.Problems, p => p.Path == op && p.Message.Contains("missing", StringComparison.Ordinal));
+
+        var dir = op[..op.IndexOf('/', StringComparison.Ordinal)];
+        var extra = new Dictionary<string, byte[]>(files, StringComparer.Ordinal) { [dir + "/stray.bin"] = [1, 2, 3] };
+        report = await CheckpointVerifier.VerifyAsync(await StoreOfAsync(extra));
+        Assert.Contains(report.Problems, p => p.Path == dir + "/stray.bin");
+
+        (files, _) = await CheckpointAsync(AllConfigs[0]); // runs: the state is in runs/
+        var run = files.Keys.First(k => k.StartsWith(RunSweep.RunsPrefix, StringComparison.Ordinal));
+        var damaged = new Dictionary<string, byte[]>(files, StringComparer.Ordinal) { [run] = files[run].ToArray() };
+        long first;
+        await using (var reader = await RunReader.OpenForVerifyAsync(await StoreOfAsync(files), run, default))
+        {
+            first = reader.Blocks[0].Offset;
+        }
+
+        damaged[run][first + 1] ^= 0x10; // inside the first block
+        report = await CheckpointVerifier.VerifyAsync(await StoreOfAsync(damaged));
+        var problem = Assert.Single(report.Problems);
+        Assert.Equal(run, problem.Path);
+        Assert.Contains("run block", problem.Message, StringComparison.Ordinal);
+        Assert.Contains(FormattableString.Invariant($"at offset {first} "), problem.Message, StringComparison.Ordinal);
+
+        // --quick reads no block: the damaged block passes, the footer and cross-references are checked.
+        Assert.True((await CheckpointVerifier.VerifyAsync(await StoreOfAsync(damaged), quick: true)).Ok);
+    }
+
+    [Theory]
+    [InlineData("serial-stream")]
+    [InlineData("parallel-stream")]
+    public async Task AManifestItsParentDidNotRecord_IsRefused(string config)
+    {
+        // Each manifest is sealed, so a damaged one is caught by itself; one that is whole but not the
+        // one its parent recorded (a stale copy, another snapshot's) is caught by the cross-reference.
+        var c = AllConfigs.Single(x => x.Name == config);
+        var (files, _) = await CheckpointAsync(c);
+        var fs = await StoreOfAsync(files);
+        var snap = (await Snapshot.TryReadCurrentPointerAsync(fs, default))!;
+        var dir = c.Workers == 1 ? snap : snap + "/worker-1";
+        var key = dir + "/" + Snapshot.ManifestFile;
+        await CheckpointForgery.EditSealedJsonAsync(fs, key, json => json["forged"] = 1);
+
+        var report = await CheckpointVerifier.VerifyAsync(fs);
+        Assert.Contains(report.Problems, p => p.Path == key);
+        var e = Corrupt(await Record.ExceptionAsync(() => RestoreAndRunAsync(c, fs)));
+        Assert.NotNull(e);
+        Assert.Equal(key, e!.Path);
+        Assert.Contains("named by its", e.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task VerifyCommand_ExitCodes()
+    {
+        var (files, _) = await CheckpointAsync(AllConfigs[2]);
+        var dir = Path.Combine(Path.GetTempPath(), "dbspnet-verify-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var fs = new LocalTableFileSystem(dir);
+            foreach (var (path, bytes) in files)
+            {
+                await fs.WriteAllBytesAsync(path, bytes);
+            }
+
+            var text = new StringWriter();
+            Assert.Equal(0, await DbspNet.Server.VerifyCommand.RunAsync([dir], text));
+            Assert.Contains("OK:", text.ToString(), StringComparison.Ordinal);
+
+            var victim = files.Keys.First(k => k.EndsWith("/" + ParallelSnapshot.ParallelManifestFile, StringComparison.Ordinal));
+            var bytes2 = files[victim].ToArray();
+            bytes2[3] ^= 1;
+            await fs.WriteAllBytesAsync(victim, bytes2);
+            text = new StringWriter();
+            Assert.Equal(1, await DbspNet.Server.VerifyCommand.RunAsync([dir, "--quick"], text));
+            Assert.Contains("CORRUPT " + victim, text.ToString(), StringComparison.Ordinal);
+
+            Assert.Equal(2, await DbspNet.Server.VerifyCommand.RunAsync([], new StringWriter()));
+            Assert.Equal(2, await DbspNet.Server.VerifyCommand.RunAsync([dir + "-nope"], new StringWriter()));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    // ---- Journal and WAL ----
+
+    [Fact]
+    public async Task EveryFlippedByte_InTheJournal_IsRefused()
+    {
+        var fs = new InMemoryTableFileSystem();
+        var journal = new TickJournal(fs);
+        await journal.AppendAsync([new JournalTick(1, "t", "0"), new JournalTick(2, "t", "1")]);
+        await journal.AppendAsync([new JournalTick(3, "u", "7", Clock: 42)]);
+        var files = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        await foreach (var e in fs.ListAsync(string.Empty))
+        {
+            files[e.Path] = await fs.ReadAllBytesAsync(e.Path);
+        }
+
+        Assert.Equal(3, (await new TickJournal(await StoreOfAsync(files)).ReadAfterAsync(0)).Count);
+        var flips = 0;
+        foreach (var (path, bytes) in files)
+        {
+            for (var offset = 0; offset < bytes.Length; offset++)
+            {
+                var damaged = new Dictionary<string, byte[]>(files, StringComparer.Ordinal) { [path] = bytes.ToArray() };
+                damaged[path][offset] ^= (byte)(1 << (offset % 8));
+                var e = await Assert.ThrowsAsync<CorruptStateException>(async () => await new TickJournal(await StoreOfAsync(damaged)).ReadAfterAsync(0));
+                Assert.Equal(path, e.Path);
+                flips++;
+            }
+        }
+
+        output.WriteLine($"journal: {files.Count} files, {flips} flips, every one refused");
+    }
+
+    [Fact]
+    public async Task EveryFlippedByte_InAWal_IsRefused()
+    {
+        string[] ddl = ["CREATE TABLE t (id INT NOT NULL, name VARCHAR)"];
+        const string Query = "SELECT name, COUNT(*) FROM t GROUP BY name";
+        var source = Path.Combine(Path.GetTempPath(), "dbspnet-wal-corrupt-" + Guid.NewGuid().ToString("N"));
+        var copy = source + "-copy";
+        try
+        {
+            // Two sessions: a closed segment and the one after it, both with ticks.
+            for (var session = 0; session < 2; session++)
+            {
+                var query = Compile(ddl, Query);
+                await using var wal = await WalRecorder.CreateAsync(query, source);
+                for (var t = 0; t < 3; t++)
+                {
+                    query.Table("t").Insert((session * 10) + t, "n" + (t % 2));
+                    await wal.StepAsync();
+                }
+            }
+
+            Assert.True((await CheckpointVerifier.VerifyAsync(source)).Ok);
+            var files = Directory.GetFiles(source).Where(f => !f.EndsWith(".tmp", StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToArray();
+            var flips = 0;
+            foreach (var file in files)
+            {
+                var bytes = await File.ReadAllBytesAsync(file);
+                var r = new Random(flips);
+                foreach (var offset in Enumerable.Range(0, 24).Select(_ => r.Next(bytes.Length)).Distinct())
+                {
+                    if (Directory.Exists(copy))
+                    {
+                        Directory.Delete(copy, recursive: true);
+                    }
+
+                    Directory.CreateDirectory(copy);
+                    foreach (var f in files)
+                    {
+                        File.Copy(f, Path.Combine(copy, Path.GetFileName(f)));
+                    }
+
+                    var damaged = bytes.ToArray();
+                    damaged[offset] ^= (byte)(1 << r.Next(8));
+                    await File.WriteAllBytesAsync(Path.Combine(copy, Path.GetFileName(file)), damaged);
+                    var what = $"'{Path.GetFileName(file)}' byte {offset}";
+
+                    Assert.False((await CheckpointVerifier.VerifyAsync(copy)).Ok, $"{what}: verify found nothing");
+                    var e = await Assert.ThrowsAsync<CorruptStateException>(async () =>
+                    {
+                        await using var replay = await WalRecorder.CreateAsync(Compile(ddl, Query), copy);
+                    });
+                    Assert.Equal(Path.GetFileName(file), Path.GetFileName(e.Path));
+                    flips++;
+                }
+            }
+
+            output.WriteLine($"wal: {files.Length} files, {flips} flips, every one refused");
+        }
+        finally
+        {
+            foreach (var d in new[] { source, copy })
+            {
+                if (Directory.Exists(d))
+                {
+                    Directory.Delete(d, recursive: true);
+                }
+            }
+        }
+    }
+
+    private static CompiledQuery Compile(string[] ddl, string query)
+    {
+        var catalog = new DbspNet.Sql.Plan.Catalog();
+        var resolver = new DbspNet.Sql.Plan.Resolver(catalog);
+        foreach (var s in ddl)
+        {
+            resolver.Resolve(DbspNet.Sql.Parser.Parser.ParseStatement(s));
+        }
+
+        var plan = ((DbspNet.Sql.Plan.SelectPlan)resolver.Resolve(DbspNet.Sql.Parser.Parser.ParseStatement(query))).Query;
+        return PlanToCircuit.Compile(plan);
+    }
+}
