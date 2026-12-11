@@ -266,3 +266,27 @@ find    = "                        if (length != digest.Length)"
 replace = "                        if (Environment.ProcessorCount < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.EveryFlippedByte_InAWal"
 expect  = "killed"
+
+[[mutant]]
+id      = "wal-replay-skips-closed-empty-segment"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "if (segment.Ticks > 0 || segment.Files is not null)"
+replace = "if (segment.Ticks > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.Verify_"
+expect  = "killed"
+
+[[mutant]]
+id      = "verify-quick-block-set-ranges-unchecked"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "if (index.Offset < 0 || index.Length < 0 || index.Offset + index.Length > lengths[f])"
+replace = "if (Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.VerifyQuick_"
+expect  = "killed"
+
+[[mutant]]
+id      = "verify-wal-unlisted-table-ignored"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "                report.Problems.Add(new VerifyProblem(path, $\"a WAL segment file for table"
+replace = "                if (Environment.ProcessorCount < 0) report.Problems.Add(new VerifyProblem(path, $\"a WAL segment file for table"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.EveryFlippedByte_InAWal"
+expect  = "killed"

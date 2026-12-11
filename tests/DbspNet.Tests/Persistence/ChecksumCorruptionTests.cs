@@ -504,6 +504,58 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         Assert.True((await CheckpointVerifier.VerifyAsync(await StoreOfAsync(damaged), quick: true)).Ok);
     }
 
+    [Fact]
+    public async Task VerifyQuick_ChecksTheFilesABlockSetNames()
+    {
+        // --quick reads no block, but a block set's data files must be there and hold its blocks. A
+        // window store's large partitions checkpoint as a block set (WindowStoreCheckpointTests).
+        CompiledProgram p;
+        using (TraceBlocksMode.Use(join: true, window: true))
+        using (TraceBlocksMode.UseChunks(promoteRows: 8, chunkRows: 4))
+        {
+            p = SqlProgram.Compile(
+                ["CREATE TABLE w (a INT NOT NULL, b INT NOT NULL)",
+                 "CREATE VIEW lg AS SELECT a, b, LAG(b) OVER (PARTITION BY a ORDER BY b) AS p FROM w"],
+                new HashSet<string>(["lg"], StringComparer.Ordinal), ArrowSqlSnapshotCodecs.Instance);
+        }
+
+        for (var b = 0; b < 40; b++)
+        {
+            p.Table("w").Insert(1, b);
+        }
+
+        p.Step();
+        var store = new InMemoryTableFileSystem();
+        using (StateLayout.Use(true))
+        {
+            await Snapshot.WriteAsync(p.Circuit, store);
+        }
+
+        await CheckpointCleanup.WaitAsync(store);
+        var files = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        await foreach (var e in store.ListAsync(string.Empty))
+        {
+            files[e.Path] = await store.ReadAllBytesAsync(e.Path);
+        }
+
+        var set = files.Keys.Where(k => k.StartsWith(RunSweep.RunsPrefix, StringComparison.Ordinal) && k.EndsWith(".manifest", StringComparison.Ordinal))
+            .Order(StringComparer.Ordinal).First();
+        var (_, paths, _) = DbspNet.Persistence.Blocks.BlockedTraceCheckpoint.ParseBlockSet(set, files[set]);
+        Assert.NotEmpty(paths);
+        Assert.True((await CheckpointVerifier.VerifyAsync(await StoreOfAsync(files), quick: true)).Ok);
+
+        var missing = new Dictionary<string, byte[]>(files, StringComparer.Ordinal);
+        missing.Remove(paths[0]);
+        var report = await CheckpointVerifier.VerifyAsync(await StoreOfAsync(missing), quick: true);
+        Assert.Contains(report.Problems, x => x.Path == set || x.Path == paths[0]);
+
+        var truncated = new Dictionary<string, byte[]>(files, StringComparer.Ordinal) { [paths[0]] = files[paths[0]][..1] };
+        report = await CheckpointVerifier.VerifyAsync(await StoreOfAsync(truncated), quick: true);
+        // The data file is also a run of the chain runs.txt lists, so its own footer check fails too;
+        // the block set's check names the set, and holds even for a set naming a file outside its chain.
+        Assert.Contains(report.Problems, x => x.Path == paths[0] && x.Message.Contains("block set '" + set + "'", StringComparison.Ordinal));
+    }
+
     [Theory]
     [InlineData("serial-stream", false)]
     [InlineData("parallel-stream", false)]
@@ -752,6 +804,13 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         var victim = segments[0]!;
         report = await VerifyCopyAsync(d => File.WriteAllBytes(Path.Combine(d, victim), []), quick: true);
         Assert.Contains(report.Problems, p => Path.GetFileName(p.Path) == victim);
+
+        // A segment file the manifest does not name: a leftover id is a note, an unknown table a problem.
+        report = await VerifyCopyAsync(d => File.Copy(Path.Combine(d, victim), Path.Combine(d, "t.999.arrows")));
+        Assert.True(report.Ok, string.Join("; ", report.Problems));
+        Assert.Contains(report.Notes, n => n.Contains("does not name", StringComparison.Ordinal));
+        report = await VerifyCopyAsync(d => File.Copy(Path.Combine(d, victim), Path.Combine(d, "nosuch.1.arrows")));
+        Assert.Contains(report.Problems, p => Path.GetFileName(p.Path) == "nosuch.1.arrows");
     }
 
     [Fact]
@@ -771,7 +830,36 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
             Assert.True((await CheckpointVerifier.VerifyAsync(dir)).Ok);
 
             var key = string.Create(CultureInfo.InvariantCulture, $"{manifest.Tables[0]}.{closed.Id}.arrows");
-            File.Delete(Path.Combine(dir, key));
+
+            // Replay checks it too, before decoding: it has no ticks, but its digest is recorded. Replay
+            // reaches a segment only past the snapshot's tick, so the manifest is forged to put it there.
+            var local = new DbspNet.Persistence.IO.Local.LocalTableFileSystem(dir);
+            var path = Path.Combine(dir, key);
+            var clean = await File.ReadAllBytesAsync(path);
+            Assert.NotEmpty(clean);
+            var damaged = clean.ToArray();
+            damaged[clean.Length / 2] ^= 0x04;
+            await File.WriteAllBytesAsync(path, damaged);
+            var manifestBytes = await File.ReadAllBytesAsync(Path.Combine(dir, "manifest.json"));
+            await CheckpointForgery.EditSealedJsonAsync(local, "manifest.json", json =>
+            {
+                foreach (var seg in json["segments"]!.AsArray())
+                {
+                    if ((int)seg!["id"]! == closed.Id)
+                    {
+                        seg["start_tick"] = 1_000;
+                    }
+                }
+            });
+            var e = await Assert.ThrowsAsync<CorruptStateException>(async () =>
+            {
+                await using var replay = await WalRecorder.CreateAsync(Compile(ddl, Query), dir);
+            });
+            Assert.Equal(key, Path.GetFileName(e.Path));
+            await File.WriteAllBytesAsync(path, clean);
+            await File.WriteAllBytesAsync(Path.Combine(dir, "manifest.json"), manifestBytes);
+
+            File.Delete(path);
             var report = await CheckpointVerifier.VerifyAsync(dir);
             Assert.Contains(report.Problems, p => Path.GetFileName(p.Path) == key);
         }

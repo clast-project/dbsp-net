@@ -206,7 +206,7 @@ use XxHash3, which is already a dependency, vectorizes, and gives 64 bits.
 | Block set (`.manifest`, version 3) | sealed; each block's index entry carries its checksum |
 | Op files of a stream-layout snapshot, `runs.txt` | listed in the snapshot's manifest (`files`: path → length and `xxh3`), checked whole before decode; a file not listed is refused |
 | `manifest.json` (v7), `parallel.json` (v4), `runs.txt`, `current.txt`, journal files (v2), WAL `manifest.json` (v3) | **sealed**: a last line `xxh3:<16 lowercase hex>` over everything before it |
-| WAL segment files | length and checksum recorded in the WAL manifest when the segment closes; checked whole before replay |
+| WAL segment files | length and checksum recorded in the WAL manifest when the segment closes (with ticks or without); checked whole before replay |
 | Spine spill files | length and checksum recorded as written (in process), checked whole on every reload |
 | Step-spill runs (`DBSPNET_BLOCK_SPILL_DIR`) | run files, so per block as above |
 
@@ -238,10 +238,12 @@ cross-reference, without compiling a program; it also checks the journal (sealed
 the current snapshot, or from tick zero when nothing is committed, as recovery replays it; an
 interrupted write's temporary is a note), and a WAL store if the directory is one (every closed
 segment, with ticks or without; WAL segment files with no WAL manifest are a problem, not an empty
-store). It reports files a manifest lists that are missing, files in a snapshot directory no
+store; a segment file for a table the manifest does not list is a problem, one with an id it does
+not name is a note, since a pruned segment's delete is best effort and replay ignores it). It reports files a manifest lists that are missing, files in a snapshot directory no
 manifest lists, incomplete snapshot directories (an interrupted write; a note), and run files no
 snapshot names (a note). `--quick` reads manifests, run footers and cross-references only, and
-checks listed files' and WAL segments' lengths: no op file or block is read. Exit code 0 intact, 1 damage found (each
+checks listed files' and WAL segments' lengths, and that every block a block set names lies within
+its file: no op file or block is read. Exit code 0 intact, 1 damage found (each
 problem printed with its file), 2 usage. Run it on a stopped process's directory or a copy: a live
 checkpoint may be mid-write.
 

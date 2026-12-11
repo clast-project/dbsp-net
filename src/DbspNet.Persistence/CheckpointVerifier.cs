@@ -337,7 +337,28 @@ public static class CheckpointVerifier
                 referencedRuns.Add(p);
             }
 
-            if (!quick)
+            if (quick)
+            {
+                // No block is read, but every file the set names is there and holds each block's range.
+                var lengths = new long[paths.Length];
+                for (var f = 0; f < paths.Length; f++)
+                {
+                    await using var file = await fs.OpenReadAsync(paths[f], cancellationToken).ConfigureAwait(false);
+                    lengths[f] = await file.GetLengthAsync(cancellationToken).ConfigureAwait(false);
+                    report.Files++;
+                }
+
+                foreach (var (f, index) in blocks)
+                {
+                    if (index.Offset < 0 || index.Length < 0 || index.Offset + index.Length > lengths[f])
+                    {
+                        throw new CorruptStateException(paths[f], index.Offset, index.Length, string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"block set '{path}' names bytes {index.Offset}..{index.Offset + index.Length} of '{paths[f]}', which is {lengths[f]} bytes"));
+                    }
+                }
+            }
+            else
             {
                 foreach (var (f, index) in blocks)
                 {
@@ -381,6 +402,38 @@ public static class CheckpointVerifier
         }
 
         report.Snapshots.Add("wal");
+
+        // Segment files the manifest does not name. Ids are never reused, so one with a listed table
+        // is a pruned segment whose best-effort delete did not happen, or a roll interrupted before
+        // its manifest: replay ignores it (a note). A table the manifest does not list is a problem.
+        var all = new List<string>();
+        await foreach (var e in fs.ListAsync(string.Empty, cancellationToken).ConfigureAwait(false))
+        {
+            all.Add(e.Path);
+        }
+
+        var expected = manifest.Segments
+            .SelectMany(seg => manifest.Tables.Select(t => string.Create(CultureInfo.InvariantCulture, $"{t}.{seg.Id}.arrows")))
+            .ToHashSet(StringComparer.Ordinal);
+        var tables = manifest.Tables.ToHashSet(StringComparer.Ordinal);
+        var leftovers = 0;
+        foreach (var path in all.Where(IsWalSegment).Where(p => !expected.Contains(p)))
+        {
+            var table = path[..path[..^".arrows".Length].LastIndexOf('.')];
+            if (tables.Contains(table))
+            {
+                leftovers++;
+            }
+            else
+            {
+                report.Problems.Add(new VerifyProblem(path, $"a WAL segment file for table '{table}', which the WAL manifest does not list"));
+            }
+        }
+
+        if (leftovers > 0)
+        {
+            report.Notes.Add(string.Create(CultureInfo.InvariantCulture, $"{leftovers} WAL segment file(s) the manifest does not name (a pruned segment not yet deleted, or an interrupted roll; replay ignores them; not checked)"));
+        }
         foreach (var segment in manifest.Segments)
         {
             foreach (var table in manifest.Tables)

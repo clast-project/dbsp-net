@@ -411,9 +411,10 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
                 }
 
                 var file = await _fs.OpenReadAsync(key, cancellationToken).ConfigureAwait(false);
-                if (segment.Ticks > 0)
+                if (segment.Ticks > 0 || segment.Files is not null)
                 {
-                    // Checked whole before a batch of it is decoded.
+                    // Checked whole before any of it is decoded: a segment with ticks, or one closed
+                    // without any (its digests recorded); only the pending segment has neither.
                     try
                     {
                         var digest = segment.Files is { } files && files.TryGetValue(table, out var d)
