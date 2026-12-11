@@ -86,6 +86,26 @@ public sealed record SnapshotManifest(
         WriteIndented = true,
     };
 
+    /// <summary>Throws unless the manifest is this build's schema version, saying why an older one is
+    /// not read. Every restore checks this after reading the manifest, before anything it names.</summary>
+    internal void EnsureSchemaVersion()
+    {
+        if (SchemaVersion != CurrentSchemaVersion)
+        {
+            throw new InvalidDataException(
+                $"snapshot schema version {SchemaVersion} not supported " +
+                $"(this build expects {CurrentSchemaVersion})" +
+                SchemaVersion switch
+                {
+                    4 => "; it predates NaN-equal hashing (docs/input-contract.md row K), so start the program from empty state",
+                    5 => "; it predates the SQL result changes of the DuckDB reference oracle (BOOLEAN and float text, " +
+                         "NaN order, RANGE NULL keys; docs/persistence.md), so start the program from empty state",
+                    6 => "; it predates content checksums (docs/design-robustness.md, Phase 2), so start the program from empty state",
+                    _ => FormatAge.Advice(SchemaVersion, CurrentSchemaVersion),
+                });
+        }
+    }
+
     public static async ValueTask<SnapshotManifest> ReadAsync(
         ITableFileSystem fs, string key, CancellationToken cancellationToken = default)
     {
@@ -127,7 +147,8 @@ public sealed record SnapshotManifest(
     }
 
     // The schema version of a manifest written before manifests were sealed, or null if the bytes are
-    // not one (then the seal failure stands: damage, not age).
+    // not one (then the seal failure stands: damage, not age). A sealed file is never one: its checksum
+    // line is not JSON, so a sealed manifest whose damage lowered its version is still damage.
     internal static int? UncheckedVersion(byte[] bytes, string property = "schema_version")
     {
         try

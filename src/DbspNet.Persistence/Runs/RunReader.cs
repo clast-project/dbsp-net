@@ -256,7 +256,8 @@ internal sealed class RunReader : IAsyncDisposable, IDisposable
         if (version < RunFile.OldestReadableVersion || version > RunFile.FormatVersion)
         {
             throw new InvalidDataException(
-                $"run '{path}' has format version {version}, expected {RunFile.OldestReadableVersion}–{RunFile.FormatVersion}");
+                $"run '{path}' has format version {version}, expected {RunFile.OldestReadableVersion}–{RunFile.FormatVersion}" +
+                FormatAge.Advice(version, version < RunFile.OldestReadableVersion ? RunFile.OldestReadableVersion : RunFile.FormatVersion));
         }
 
         var kind = (RunFile.Kind)BinaryPrimitives.ReadInt32LittleEndian(f[at..]);

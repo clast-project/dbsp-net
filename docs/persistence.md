@@ -272,24 +272,27 @@ stream-layout op files, WAL segments) are covered by the manifest that lists the
 
 **Policy (decided 2026-12-11).**
 
-- *Until the first tagged release:* a build reads the generation it writes and no other. That keeps
-  the freedom to change formats before anything is released; every break must be deliberate:
+- *Until the first tagged release:* a build reads each format at the version it writes and no
+  other, so it reads the generation it writes, and of an older generation only the stores whose
+  formats have not moved since. That keeps the freedom to change formats before anything is
+  released; every break must be deliberate:
   - a change to what a format means bumps that format's version (as every bump so far did), and
     adds a corpus generation for the new versions;
-  - the replaced generation stays in the corpus, marked as no longer read, and its entries become
-    refusal tests;
-  - a refusal is an `InvalidDataException` raised before any state is restored, saying why and that
-    the program must start from empty state. The restore and the deploy fail; the operator removes
-    the store. The engine never discards state on its own, since re-ingesting from the sources
-    could duplicate output into a sink that does not truncate.
+  - the replaced generation stays in the corpus unchanged; its stores that use the bumped format
+    become refusal tests, and the rest keep being restored;
+  - a refusal is an `InvalidDataException`, raised before the program runs, saying why and that the
+    program must start from empty state (every reader's message for a version it does not read
+    ends that way). The restore and the deploy fail; the operator removes the store. The engine
+    never discards state on its own, since re-ingesting from the sources could duplicate output
+    into a sink that does not truncate.
 - *From the first tagged release:*
   - release N reads its own generation and release N−1's;
   - it migrates by reading the old format and writing the current one at its next checkpoint (as a
     stream-layout snapshot becomes runs today); old files are never rewritten in place;
   - once N has written a checkpoint there is no rollback to N−1, which cannot read it; release
     notes say so;
-  - support for a generation is dropped no earlier than the release after the last one that wrote
-    it, and dropping it turns its corpus entries into refusal tests.
+  - support for a format version is dropped no earlier than the release after the last one that
+    wrote it, and dropping it turns the corpus entries that use it into refusal tests.
 - *Never:* an older build reading a newer generation. Every reader checks for its exact version.
   A field may be added without a bump only where an older reader that ignores it stays correct (the
   manifest's `metadata` is the precedent).
@@ -301,8 +304,10 @@ stream-layout op files, WAL segments) are covered by the manifest that lists the
   bump. This may be revisited if checkpoints come to store their plans as well as their state.
 
 **The corpus.** `tests/checkpoint-corpus/<generation>/` holds one directory per entry, each a store
-as the engine leaves it, and a `generation.json` (its versions, the recipe that wrote it, whether
-this build reads it, and for one it no longer reads, the text its refusal must contain). The
+as the engine leaves it, and a `generation.json` (its versions and the recipe that wrote it). A
+generation is never edited once committed: what this build does with each file follows from that
+file's format version (`CheckpointCorpus.Reads`, what each reader accepts), so retiring a version is
+a change to its reader, and the corpus test then expects every store using it to be refused. The
 entries, written by recipe 1 (`tests/DbspNet.Tests/Persistence/Corpus/CheckpointCorpus.cs`):
 
 | Entry | Program | Shape |
@@ -319,29 +324,40 @@ The mixed program has a block-held join, GROUP BY with exact and DOUBLE aggregat
 state is persisted), DISTINCT and TOP-K; the window program LAG, RANK and a framed SUM. A generation
 is about 360 KiB. Two generations are checked in: `m7-p4-r6-b3-j2-w3`, the current one, and
 `m6-p3-r5-b2-j1-w2`, written by the same recipe on `b287f16` (the last build before content
-checksums), which is no longer read.
+checksums), none of whose versions is read.
 
 **What the tests require** (`CheckpointCorpusTests`, in every PR run, about a second):
 
-- each entry of a generation this build reads passes `DbspNet.Server verify` (full and `--quick`),
-  restores, and the ticks after it match an uninterrupted run of the same recipe; a parallel entry
-  is also re-sharded to 2 workers and does the same;
-- each entry of a generation no longer read is refused with its generation's refusal text, before
-  any tick is restored, and `verify` flags it; and every file of it with a version of its own is
-  refused by its own format's reader (a journal-only or WAL-only store has no pointer, so each
-  version check is reached), across all six formats and the pointer;
-- a generation exists for exactly the versions this build writes, and it is the only one read;
+- each entry whose formats this build all reads passes `DbspNet.Server verify` (full and
+  `--quick`), restores, and the ticks after it match an uninterrupted run of the same recipe; a
+  parallel entry is also re-sharded to 2 workers and does the same;
+- each entry with a format this build does not read is refused, saying to start from empty state
+  (never reported as damage), and `verify` flags it;
+- every file with a version of its own, in every generation, goes through its own format's reader
+  and version check, as production restores it (a journal-only or WAL-only store has no pointer,
+  and a whole-store restore stops at its first refusal, so this is how each check sees old bytes):
+  it is read if its version is read and refused if not, across all six formats and the pointer;
+- a sealed file whose version field is damaged to an older version (one bit) is reported as damage,
+  not refused as old: only a file with no checksum line predates checksums;
+- a generation exists for exactly the versions this build writes;
 - writing an entry twice gives the same bytes.
 
-Must-kill mutants for each check are in `tests/mutants/compat.toml` (21, all killed): each version
+Retiring each format's current version was tried, one at a time, against this corpus (bump it,
+write the new generation, run the tests): only the stores using that format were refused, each
+with its reader's message, and the rest of the older generation restored to the oracle.
+
+Must-kill mutants for each check are in `tests/mutants/compat.toml` (23, all killed): each version
 bumped with no generation; symmetric format changes that every round-trip test passes (the seal tag,
 the checksum seed, the run and block-set magic, a manifest property name, the journal's `ticks`
-property name, the WAL segment name); each old-version refusal dropped; a timestamp in a manifest.
+property name, the WAL segment name); each old-version refusal dropped; the block set's taking a
+sealed file with a damaged version for old, and the JSON formats' version sniff reading a sealed
+file; a timestamp in a manifest.
 
 **Changing a format.** Bump its version; run `scripts/regen-checkpoint-corpus.sh` (it refuses with
-any `DBSPNET_*` variable set, and refuses to overwrite a generation unless given `--force`, which
-is only for one not yet merged); set the replaced generation's `read` to false and its `refusal` to
-the text the new refusal message contains; commit both. Never edit recipe 1: the old generations'
+any `DBSPNET_*` variable set, naming them, and refuses to overwrite a generation unless given
+`--force`, which is only for one not yet merged); commit the new generation beside the old ones.
+The older generations' stores that use the bumped format now must be refused, so the reader's
+message for the old version must say to start from empty state (the readers' defaults do). Never edit recipe 1: the old generations'
 bytes and the oracle that judges them both come from it. A new shape is a new entry; a different
 program or input is a recipe 2 beside it.
 

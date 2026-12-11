@@ -109,7 +109,8 @@ public sealed class TickJournal
                 ?? throw new InvalidDataException($"journal file {key} is empty");
             if (file.Version != FormatVersion)
             {
-                throw new InvalidDataException($"journal file {key} has format version {file.Version}, expected {FormatVersion}");
+                throw new InvalidDataException(
+                    $"journal file {key} has format version {file.Version}, expected {FormatVersion}" + FormatAge.Advice(file.Version, FormatVersion));
             }
 
             foreach (var t in file.Ticks)

@@ -56,6 +56,18 @@ public sealed record WalManifest(
         WriteIndented = true,
     };
 
+    /// <summary>Throws unless the manifest is this build's schema version, saying why another is not
+    /// read. The recorder checks this on reopen, before replaying anything.</summary>
+    internal void EnsureSchemaVersion()
+    {
+        if (SchemaVersion != CurrentSchemaVersion)
+        {
+            throw new InvalidDataException(
+                $"WAL schema version {SchemaVersion} not supported (this build expects {CurrentSchemaVersion})" +
+                FormatAge.Advice(SchemaVersion, CurrentSchemaVersion));
+        }
+    }
+
     public static async ValueTask<WalManifest> ReadAsync(
         ITableFileSystem fs, string key, CancellationToken cancellationToken = default)
     {

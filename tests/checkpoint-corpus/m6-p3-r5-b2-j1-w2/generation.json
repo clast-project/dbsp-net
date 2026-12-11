@@ -8,7 +8,5 @@
     "run_file": 5,
     "snapshot_manifest": 6,
     "wal_manifest": 2
-  },
-  "read": false,
-  "refusal": "start the program from empty state"
+  }
 }

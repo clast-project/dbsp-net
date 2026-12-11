@@ -208,6 +208,18 @@ public static class SealedFile
         return sealedBytes;
     }
 
+    /// <summary>
+    /// Whether <paramref name="bytes"/> end in a checksum line (checked or not). A reader that refuses
+    /// a file written before content checksums for its age asks this first: a file with a seal line was
+    /// written by a build that seals, so a failed check of it is damage, even where the damage made its
+    /// version field read as an older one.
+    /// </summary>
+    public static bool HasSealLine(ReadOnlySpan<byte> bytes)
+    {
+        var payloadLength = bytes.Length - SealBytes;
+        return payloadLength >= 0 && bytes[^1] == (byte)'\n' && bytes.Slice(payloadLength, Tag.Length).SequenceEqual(Tag);
+    }
+
     /// <summary>The payload of sealed file <paramref name="path"/>, checked; throws
     /// <see cref="CorruptStateException"/> if the seal is missing or does not match.</summary>
     public static ReadOnlyMemory<byte> Open(string path, ReadOnlyMemory<byte> bytes) => Open(path, bytes, out _);
@@ -217,7 +229,7 @@ public static class SealedFile
     {
         var span = bytes.Span;
         var payloadLength = span.Length - SealBytes;
-        if (payloadLength < 0 || span[^1] != (byte)'\n' || !span.Slice(payloadLength, Tag.Length).SequenceEqual(Tag))
+        if (!HasSealLine(span))
         {
             throw CorruptStateException.Framing(
                 path, Math.Max(0, payloadLength),

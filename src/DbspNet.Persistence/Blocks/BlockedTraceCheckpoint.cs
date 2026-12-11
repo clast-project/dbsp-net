@@ -425,20 +425,28 @@ internal static class BlockedTraceCheckpoint
         {
             payload = SealedFile.Open(path, bytes).ToArray();
         }
-        catch (CorruptStateException) when (bytes.Length >= 8
+        catch (CorruptStateException) when (!SealedFile.HasSealLine(bytes) && bytes.Length >= 8
             && System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes) == BlockSetMagic
             && System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(4)) is > 0 and < BlockSetVersion)
         {
-            // An unsealed set of an older version is refused for its age, not reported as damage.
+            // An unsealed set of an older version is refused for its age, not reported as damage; a sealed
+            // one that fails its check is damage, even if the damage is to its version field.
             throw new InvalidDataException(
                 $"block set '{path}' is version {System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(4))}, " +
                 "written before content checksums (docs/design-robustness.md, Phase 2); this build does not read it, so start the program from empty state");
         }
 
         using var r = new System.IO.BinaryReader(new System.IO.MemoryStream(payload), System.Text.Encoding.UTF8);
-        if (r.ReadUInt32() != BlockSetMagic || r.ReadInt32() != BlockSetVersion)
+        if (r.ReadUInt32() != BlockSetMagic)
         {
-            throw new InvalidDataException($"'{path}' is not a block set this version reads");
+            throw new InvalidDataException($"'{path}' is not a block set");
+        }
+
+        var version = r.ReadInt32();
+        if (version != BlockSetVersion)
+        {
+            throw new InvalidDataException(
+                $"block set '{path}' is version {version}, this build reads {BlockSetVersion}" + FormatAge.Advice(version, BlockSetVersion));
         }
 
         var meta = r.ReadBytes(r.ReadInt32());

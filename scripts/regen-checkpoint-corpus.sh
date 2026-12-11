@@ -5,6 +5,6 @@
 # Usage: scripts/regen-checkpoint-corpus.sh [--force]
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-# Any DBSPNET_* variable could change what is written; the writer refuses to run with one set.
-exec env $(env | sed -n 's/^\(DBSPNET_[^=]*\)=.*/-u \1/p') \
-  dotnet run --project "$root/tests/DbspNet.Tests" -c Release -- write-checkpoint-corpus "$root/tests/checkpoint-corpus" "$@"
+# Any DBSPNET_* variable could change what is written; the writer refuses to run with one set and
+# names it, so unset it yourself (it is not cleared here, where a setting you meant would vanish).
+exec dotnet run --project "$root/tests/DbspNet.Tests" -c Release -- write-checkpoint-corpus "$root/tests/checkpoint-corpus" "$@"

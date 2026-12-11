@@ -78,6 +78,27 @@ internal static class CheckpointCorpus
         ["wal_manifest"] = WalManifest.CurrentSchemaVersion,
     };
 
+    /// <summary>
+    /// Whether this build reads <paramref name="format"/> at <paramref name="version"/>: what each
+    /// format's reader accepts. The policy (docs/persistence.md, "Format compatibility") is a floor on
+    /// this: until the first tagged release, the version this build writes; after it, that and the one
+    /// before. A version not read must be refused with <see cref="RefusalText"/>, never read as damage.
+    /// </summary>
+    public static bool Reads(string format, int version) => format switch
+    {
+        "run_file" => version >= RunFile.OldestReadableVersion && version <= RunFile.FormatVersion,
+        _ => version == CurrentFormats()[format],
+    };
+
+    /// <summary>
+    /// The snapshot pointer (<c>current.txt</c>) has no version of its own: it was first sealed with
+    /// snapshot manifest 7, and an unsealed one is refused. Whether a generation's pointers are read.
+    /// </summary>
+    public static bool ReadsPointer(IReadOnlyDictionary<string, int> formats) => formats["snapshot_manifest"] >= 7;
+
+    /// <summary>What every refusal of a version this build does not read tells the operator.</summary>
+    public const string RefusalText = "start the program from empty state";
+
     /// <summary>A generation's directory name: each format's version, in a fixed order.</summary>
     public static string GenerationName(IReadOnlyDictionary<string, int> formats) => string.Create(
         CultureInfo.InvariantCulture,
@@ -525,7 +546,7 @@ internal static class CheckpointCorpus
             log.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{name}/{entry.Name}: {files.Count} files, {size:N0} bytes"));
         }
 
-        await File.WriteAllTextAsync(Path.Combine(dir, GenerationFile.FileName), GenerationFile.Describe(name, formats, Recipe, read: true, refusal: null));
+        await File.WriteAllTextAsync(Path.Combine(dir, GenerationFile.FileName), GenerationFile.Describe(name, formats, Recipe));
         log.WriteLine(string.Create(CultureInfo.InvariantCulture, $"{name}: {Entries.Length} entries, {total:N0} bytes"));
         return dir;
     }

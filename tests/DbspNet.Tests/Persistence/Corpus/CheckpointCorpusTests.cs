@@ -1,16 +1,20 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 // Format compatibility (docs/persistence.md, "Format compatibility"; docs/design-robustness.md,
-// Phase 2). Required, for every entry of every generation in tests/checkpoint-corpus/:
-//   1. a generation this build reads: the entry passes `DbspNet.Server verify` (full and --quick),
+// Phase 2). What this build must do with a file follows from its format's version in its
+// generation.json (CheckpointCorpus.Reads), so a generation is never edited and a format whose version
+// did not move keeps being read from older generations. Required, for every entry of every generation
+// in tests/checkpoint-corpus/:
+//   1. an entry whose every format is read: it passes `DbspNet.Server verify` (full and --quick),
 //      restores with the current code, and the ticks after it match an uninterrupted run (the
 //      oracle); a parallel entry also re-shards to another worker count and does the same;
-//   2. a generation this build no longer reads: the restore is refused with an InvalidDataException
-//      saying why (generation.json's refusal text), before any tick is restored, and verify flags it;
-//   3. the guard: a generation exists for exactly the formats this build writes, so a format version
+//   2. an entry with a format not read: the restore is refused with an InvalidDataException saying
+//      to start from empty state (never a CorruptStateException), and verify flags it;
+//   3. every versioned file, through its own format's reader and version check: read if its version
+//      is read, refused if not, so each format's check is reached with real bytes of each version;
+//   4. the guard: a generation exists for exactly the formats this build writes, so a format version
 //      cannot move past the corpus without a new generation (scripts/regen-checkpoint-corpus.sh);
-//   4. writing the corpus is deterministic: the same recipe writes the same bytes.
-using System.Globalization;
+//   5. writing the corpus is deterministic: the same recipe writes the same bytes.
 using DbspNet.Connectors.Abstractions;
 using DbspNet.Core.IO;
 using DbspNet.Persistence;
@@ -71,12 +75,10 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
         Assert.True(
             Directory.Exists(dir),
             $"this build writes formats {name}, which the checkpoint corpus has no generation for. A persisted " +
-            "format's version moved: run scripts/regen-checkpoint-corpus.sh to add the generation, and retire the " +
-            "one it replaces in its generation.json (read: false, the refusal text) as docs/persistence.md, " +
-            "\"Format compatibility\", says.");
+            "format's version moved: run scripts/regen-checkpoint-corpus.sh to add the generation, and commit it " +
+            "beside the older ones, as docs/persistence.md, \"Format compatibility\", says.");
         var gen = GenerationFile.Load(dir);
         Assert.Equal(current, gen.Formats);
-        Assert.True(gen.Read, $"{name} is what this build writes, so it must be read");
         Assert.Equal(CheckpointCorpus.Recipe, gen.Recipe);
     }
 
@@ -91,16 +93,18 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
             Assert.Equal(Path.GetFileName(dir), gen.Generation);
             Assert.Equal(gen.Generation, CheckpointCorpus.GenerationName(gen.Formats));
             Assert.Equal(CheckpointCorpus.Recipe, gen.Recipe); // a recipe 2 would keep recipe 1 beside it
-            Assert.True(gen.Read || !string.IsNullOrWhiteSpace(gen.Refusal), $"{gen.Generation}: a generation not read names the refusal it expects");
+            Assert.Equal(CheckpointCorpus.CurrentFormats().Keys, gen.Formats.Keys);
             Assert.Equal(
                 CheckpointCorpus.Entries.Select(e => e.Name).Order(StringComparer.Ordinal),
                 Directory.GetDirectories(dir).Select(Path.GetFileName).Order(StringComparer.Ordinal));
         }
 
-        // Every generation this build reads is the one it writes: until the first tagged release the
-        // policy is to read the current generation only (docs/persistence.md, "Format compatibility").
-        var current = CheckpointCorpus.GenerationName(CheckpointCorpus.CurrentFormats());
-        Assert.Equal([current], gens.Select(GenerationFile.Load).Where(g => g.Read).Select(g => g.Generation));
+        // The policy's floor (docs/persistence.md, "Format compatibility"): until the first tagged
+        // release, each format is read at the version this build writes. After it, add the one before.
+        foreach (var (format, version) in CheckpointCorpus.CurrentFormats())
+        {
+            Assert.True(CheckpointCorpus.Reads(format, version), $"this build does not read {format} {version}, which it writes");
+        }
     }
 
     // ---------------------------------------------------------------- determinism
@@ -137,16 +141,20 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
                 : [copy];
             foreach (var store in stores)
             {
+                var unread = Unread(gen, store);
                 foreach (var quick in new[] { false, true })
                 {
                     var text = new StringWriter();
                     string[] args = quick ? [store, "--quick"] : [store];
                     var code = await DbspNet.Server.VerifyCommand.RunAsync(args, text);
-                    Assert.True(gen.Read ? code == 0 : code == 1, $"{generation}/{name}: verify {string.Join(' ', args[1..])} exited {code}:\n{text}");
+                    Assert.True(
+                        unread.Count == 0 ? code == 0 : code == 1,
+                        $"{generation}/{name}: verify {string.Join(' ', args[1..])} of a store with {Describe(unread)} exited {code}:\n{text}");
                 }
             }
 
-            if (gen.Read)
+            var unreadFormats = Unread(gen, copy);
+            if (unreadFormats.Count == 0)
             {
                 await RestoreAndContinueAsync(entry, copy);
                 if (entry.Workers > 1)
@@ -161,11 +169,14 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
             }
             else
             {
+                // A refusal may come after part of the store is loaded (a WAL's or a journal's version is
+                // checked after the snapshot it starts from): the deploy fails either way, and the
+                // program never runs on that state.
                 var e = await Record.ExceptionAsync(() => RestoreAndContinueAsync(entry, copy));
                 var refusal = Refusal(e);
-                Assert.True(refusal is not null, $"{generation}/{name}: expected a refusal, got {(e is null ? "a restore" : e.ToString())}");
-                Assert.Contains(gen.Refusal!, refusal!.Message, StringComparison.Ordinal);
-                output.WriteLine($"{generation}/{name}: refused: {refusal.Message}");
+                Assert.True(refusal is not null, $"{generation}/{name}: with {Describe(unreadFormats)}, expected a refusal, got {(e is null ? "a restore" : e.ToString())}");
+                Assert.Contains(CheckpointCorpus.RefusalText, refusal!.Message, StringComparison.Ordinal);
+                output.WriteLine($"{generation}/{name}: refused ({Describe(unreadFormats)}): {refusal.Message}");
             }
         }
         finally
@@ -178,56 +189,159 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// A restore of an old store stops at the first file it reads (the pointer, usually), so the other
-    /// formats' version checks never see old bytes there. This reads every versioned file of each
-    /// refused generation with its own format's reader, as a store holding only that file would (a
-    /// journal-only or a WAL-only store has no pointer), and each must be refused for its version, not
-    /// read as damage. Between them the entries must reach every format.
+    /// Every versioned file of every generation, read by its own format's reader and version check,
+    /// as a store holding only that file would read it (a journal-only or a WAL-only store has no
+    /// pointer; a restore of a whole store stops at the first file it refuses, so the other formats'
+    /// checks would not see old bytes there). A file whose version this build reads must be read; one
+    /// whose version it does not must be refused for its version, not read as damage. Between them,
+    /// each generation's entries must reach every format.
     /// </summary>
     [Fact]
-    public async Task ARefusedGeneration_IsRefusedByEveryFormatsOwnReader()
+    public async Task EveryVersionedFile_IsReadOrRefused_ByItsOwnFormatsReader()
     {
-        foreach (var genDir in GenerationDirs().Where(g => !GenerationFile.Load(g).Read))
+        foreach (var genDir in GenerationDirs())
         {
             var gen = GenerationFile.Load(genDir);
             var reached = new SortedSet<string>(StringComparer.Ordinal);
             foreach (var root in Directory.GetDirectories(genDir).Order(StringComparer.Ordinal))
             {
-                var fs = new LocalTableFileSystem(root);
-                foreach (var file in Directory.GetFiles(root, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal))
+                foreach (var (path, format, read) in VersionedFiles(root))
                 {
-                    var path = Path.GetRelativePath(root, file).Replace(Path.DirectorySeparatorChar, '/');
-                    var leaf = path[(path.LastIndexOf('/') + 1)..];
-                    var dir = path.Contains('/', StringComparison.Ordinal) ? path[..path.LastIndexOf('/')] : string.Empty;
-                    (string Format, Func<Task> Read)? probe = (path, leaf) switch
+                    var what = $"{gen.Generation}/{Path.GetFileName(root)}: '{path}' ({format} {(format == "pointer" ? string.Empty : gen.Formats[format])})";
+                    var e = await Record.ExceptionAsync(read);
+                    if (IsRead(gen, format))
                     {
-                        (_, "current.txt") => ("pointer", async () => await Snapshot.TryReadPointerAsync(new LocalTableFileSystem(Path.Combine(root, dir)), default)),
-                        (_, ParallelSnapshot.ParallelManifestFile) => ("parallel_manifest", async () => await ParallelSnapshotManifest.ReadAsync(fs, path)),
-                        ("wal/manifest.json", _) => ("wal_manifest", async () => await WalManifest.ReadAsync(fs, path)),
-                        (_, Snapshot.ManifestFile) => ("snapshot_manifest", async () => await SnapshotManifest.ReadAsync(fs, path)),
-                        _ when path.StartsWith("journal/", StringComparison.Ordinal) => ("journal", async () => await new TickJournal(fs).ReadAfterAsync(0)),
-                        _ when path.Contains("runs/", StringComparison.Ordinal) && leaf.EndsWith(".manifest", StringComparison.Ordinal) =>
-                            ("block_set", async () => BlockedTraceCheckpoint.ParseBlockSet(path, await fs.ReadAllBytesAsync(path))),
-                        _ when path.Contains("runs/", StringComparison.Ordinal) => ("run_file", async () => await (await RunReader.OpenForVerifyAsync(fs, path, default)).DisposeAsync()),
-                        _ => null, // an op file, runs.txt or a WAL segment: no version of its own, checked through its manifest
-                    };
-
-                    if (probe is not { } p)
+                        Assert.True(e is null, $"{what} is a version this build reads, but reading it threw: {e}");
+                    }
+                    else
                     {
-                        continue;
+                        var refusal = Refusal(e);
+                        Assert.True(refusal is not null, $"{what} was not refused for its version: {(e is null ? "it was read" : e.ToString())}");
+                        Assert.Contains(CheckpointCorpus.RefusalText, refusal!.Message, StringComparison.Ordinal);
                     }
 
-                    var what = $"{gen.Generation}/{Path.GetFileName(root)}: '{path}' ({p.Format})";
-                    var e = await Record.ExceptionAsync(p.Read);
-                    var refusal = Refusal(e);
-                    Assert.True(refusal is not null, $"{what} was not refused for its version: {(e is null ? "it was read" : e.ToString())}");
-                    Assert.Contains(gen.Refusal!, refusal!.Message, StringComparison.Ordinal);
-                    reached.Add(p.Format);
+                    reached.Add(format);
                 }
             }
 
-            output.WriteLine($"{gen.Generation}: every versioned file refused by its own reader: {string.Join(", ", reached)}");
+            output.WriteLine($"{gen.Generation}: every versioned file read or refused by its own reader: {string.Join(", ", reached)}");
             Assert.Equal([.. gen.Formats.Keys.Append("pointer").Order(StringComparer.Ordinal)], reached);
+        }
+    }
+
+    /// <summary>
+    /// A sealed file whose damage falls on its version field, making it read as an older version, is
+    /// damage (a CorruptStateException), not a refusal for its age: only a file without a seal line
+    /// predates content checksums. One flipped bit in each sealed format's version.
+    /// </summary>
+    [Fact]
+    public async Task ASealedFile_WithADamagedVersion_IsDamage_NotOld()
+    {
+        var current = CheckpointCorpus.GenerationName(CheckpointCorpus.CurrentFormats());
+        var probed = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var source in Directory.GetDirectories(Path.Combine(CorpusRoot, current)).Order(StringComparer.Ordinal))
+        {
+            foreach (var (path, format, _) in VersionedFiles(source))
+            {
+                if (format is "pointer" or "run_file" || !probed.Add(format))
+                {
+                    continue; // the pointer has no version field; a run's is covered by its block checksums
+                }
+
+                var copy = Path.Combine(Path.GetTempPath(), "dbspnet-corpus-" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    CopyDirectory(source, copy);
+                    var file = Path.Combine(copy, path.Replace('/', Path.DirectorySeparatorChar));
+                    var bytes = await File.ReadAllBytesAsync(file);
+                    await File.WriteAllBytesAsync(file, OlderVersion(format, bytes));
+                    var (_, _, read) = VersionedFiles(copy).Single(f => f.Path == path);
+                    var e = await Record.ExceptionAsync(read);
+                    Assert.True(
+                        e is CorruptStateException,
+                        $"'{path}' ({format}) with its version lowered by one bit: expected a CorruptStateException, got {(e is null ? "a read" : e.ToString())}");
+                }
+                finally
+                {
+                    if (Directory.Exists(copy))
+                    {
+                        Directory.Delete(copy, recursive: true);
+                    }
+                }
+            }
+        }
+
+        Assert.Equal(["block_set", "journal", "parallel_manifest", "snapshot_manifest", "wal_manifest"], probed);
+    }
+
+    // bytes with one bit of its version field cleared (the lowest set bit), so it reads as an older version.
+    private static byte[] OlderVersion(string format, byte[] bytes)
+    {
+        var copy = (byte[])bytes.Clone();
+        if (format == "block_set")
+        {
+            copy[4] ^= (byte)(copy[4] & -copy[4]); // little-endian int32 after the magic
+            return copy;
+        }
+
+        var key = format == "journal" ? "\"version\":"u8.ToArray() : "\"schema_version\":"u8.ToArray();
+        var at = copy.AsSpan().IndexOf(key);
+        Assert.True(at >= 0, $"no version field in a {format}");
+        at += key.Length;
+        while (copy[at] == (byte)' ')
+        {
+            at++;
+        }
+
+        Assert.True(copy[at] is > (byte)'0' and <= (byte)'9' && copy[at + 1] is < (byte)'0' or > (byte)'9', $"a {format}'s version is not one digit");
+        copy[at] = (byte)(copy[at] ^ ((copy[at] - '0') & -(copy[at] - '0'))); // clear the digit's low set bit
+        return copy;
+    }
+
+    // Whether this build reads a format of this generation.
+    private static bool IsRead(GenerationFile gen, string format) =>
+        format == "pointer" ? CheckpointCorpus.ReadsPointer(gen.Formats) : CheckpointCorpus.Reads(format, gen.Formats[format]);
+
+    // The formats of the store at root (its versioned files' formats) that this build does not read.
+    private static SortedSet<string> Unread(GenerationFile gen, string root) =>
+        new(VersionedFiles(root).Select(f => f.Format).Where(f => !IsRead(gen, f)), StringComparer.Ordinal);
+
+    private static string Describe(SortedSet<string> unread) =>
+        unread.Count == 0 ? "every format read" : "unread formats " + string.Join(", ", unread);
+
+    /// <summary>
+    /// The files under <paramref name="root"/> with a version of their own (and the pointer, which is
+    /// refused when unsealed), each with its format and a read through that format's reader and version
+    /// check, as production restores it. Op files, runs.txt and WAL segments have no version of their
+    /// own: their manifest checks them.
+    /// </summary>
+    private static IEnumerable<(string Path, string Format, Func<Task> Read)> VersionedFiles(string root)
+    {
+        var fs = new LocalTableFileSystem(root);
+        foreach (var file in Directory.GetFiles(root, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal))
+        {
+            var path = Path.GetRelativePath(root, file).Replace(Path.DirectorySeparatorChar, '/');
+            var leaf = path[(path.LastIndexOf('/') + 1)..];
+            var dir = path.Contains('/', StringComparison.Ordinal) ? path[..path.LastIndexOf('/')] : string.Empty;
+            (string Format, Func<Task> Read)? probe = (path, leaf) switch
+            {
+                (_, "current.txt") => ("pointer", async () => await Snapshot.TryReadPointerAsync(new LocalTableFileSystem(Path.Combine(root, dir)), default)),
+                (_, ParallelSnapshot.ParallelManifestFile) => ("parallel_manifest", async () => (await ParallelSnapshotManifest.ReadAsync(fs, path)).EnsureSchemaVersion(path)),
+                (_, "manifest.json") when path.EndsWith("wal/manifest.json", StringComparison.Ordinal) || path == "manifest.json" =>
+                    ("wal_manifest", async () => (await WalManifest.ReadAsync(fs, path)).EnsureSchemaVersion()),
+                (_, Snapshot.ManifestFile) => ("snapshot_manifest", async () => (await SnapshotManifest.ReadAsync(fs, path)).EnsureSchemaVersion()),
+                _ when path.StartsWith("journal/", StringComparison.Ordinal) =>
+                    ("journal", async () => await new TickJournal(fs).ReadAfterAsync(long.Parse(leaf[..leaf.IndexOf('-', StringComparison.Ordinal)], System.Globalization.CultureInfo.InvariantCulture) - 1)),
+                _ when path.Contains("runs/", StringComparison.Ordinal) && leaf.EndsWith(".manifest", StringComparison.Ordinal) =>
+                    ("block_set", async () => BlockedTraceCheckpoint.ParseBlockSet(path, await fs.ReadAllBytesAsync(path))),
+                _ when path.Contains("runs/", StringComparison.Ordinal) => ("run_file", async () => await (await RunReader.OpenForVerifyAsync(fs, path, default)).DisposeAsync()),
+                _ => null,
+            };
+
+            if (probe is { } p)
+            {
+                yield return (path, p.Format, p.Read);
+            }
         }
     }
 
@@ -279,7 +393,7 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
                 var oracle = recipe.Oracle();
                 var store = new SnapshotCheckpointStore(new LocalTableFileSystem(dir));
                 var p = recipe.Compile();
-                var restored = await RestoreOrRefuseAsync(p.Circuit, () => store.TryRestoreAsync(p.Circuit, default));
+                var restored = Restored(await store.TryRestoreAsync(p.Circuit, default));
                 Assert.Equal(recipe.Before, restored);
                 Assert.Equal(oracle[recipe.Before - 1], recipe.Digest(v => p.Outputs[v].CurrentView));
                 for (var t = recipe.Before; t < recipe.Total; t++)
@@ -303,7 +417,7 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
                     Assert.Equal(entry.Workers, await store.ReshardAsync(p, default));
                 }
 
-                var restored = await RestoreOrRefuseAsync(p.Circuit.TickCount, () => store.TryRestoreAsync(p.Circuit, default), () => p.Circuit.TickCount);
+                var restored = Restored(await store.TryRestoreAsync(p.Circuit, default));
                 Assert.Equal(recipe.Before, restored);
                 Assert.Equal(oracle[recipe.Before - 1], recipe.Digest(v => p.Outputs[v].CurrentView));
                 for (var t = recipe.Before; t < recipe.Total; t++)
@@ -323,7 +437,7 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
                 var p = CheckpointCorpus.CompileJournal();
                 var store = new SnapshotCheckpointStore(new LocalTableFileSystem(dir));
                 var r = await ProgramRunner.CreateAsync(p, feed.Connectors(), CheckpointCorpus.JournalOutputs(), store, CheckpointCorpus.JournalPolicy);
-                var tick = await RestoreOrRefuseAsync(p.Circuit, async () => await r.RestoreAsync());
+                var tick = await r.RestoreAsync();
                 Assert.Equal(oracle[CheckpointCorpus.JournalBefore - 1].Tick, tick);
                 Assert.Equal(oracle[CheckpointCorpus.JournalBefore - 1].Digest, CheckpointCorpus.JournalDigest(p));
                 for (var i = CheckpointCorpus.JournalBefore; i < CheckpointCorpus.JournalTotal; i++)
@@ -342,8 +456,8 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
                 var recipe = CheckpointCorpus.ProgramNamed(entry.Program);
                 var oracle = recipe.Oracle();
                 var p = recipe.Compile();
-                var wal = await RestoreOrRefuseAsync(p.Circuit, async () => await WalRecorder.CreateAsync(
-                    p, new LocalTableFileSystem(Path.Combine(dir, CheckpointCorpus.WalDir)), new LocalTableFileSystem(Path.Combine(dir, CheckpointCorpus.WalSnapshotDir))));
+                var wal = await WalRecorder.CreateAsync(
+                    p, new LocalTableFileSystem(Path.Combine(dir, CheckpointCorpus.WalDir)), new LocalTableFileSystem(Path.Combine(dir, CheckpointCorpus.WalSnapshotDir)));
                 await using (wal)
                 {
                     Assert.Equal(recipe.Before, p.Circuit.TickCount);
@@ -364,26 +478,6 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
         }
     }
 
-    // Run a restore; if it throws, no tick may have been restored first (a refusal comes before state).
-    private static Task<T> RestoreOrRefuseAsync<T>(Core.Circuit.RootCircuit circuit, Func<Task<T>> restore) =>
-        RestoreOrRefuseAsync(circuit.TickCount, restore, () => circuit.TickCount);
-
-    private static Task<long> RestoreOrRefuseAsync(Core.Circuit.RootCircuit circuit, Func<ValueTask<CheckpointState?>> restore) =>
-        RestoreOrRefuseAsync(circuit.TickCount, async () => (await restore())?.Tick ?? throw new InvalidOperationException("nothing restored"), () => circuit.TickCount);
-
-    private static Task<long> RestoreOrRefuseAsync(long before, Func<ValueTask<CheckpointState?>> restore, Func<long> tick) =>
-        RestoreOrRefuseAsync(before, async () => (await restore())?.Tick ?? throw new InvalidOperationException("nothing restored"), tick);
-
-    private static async Task<T> RestoreOrRefuseAsync<T>(long before, Func<Task<T>> restore, Func<long> tick)
-    {
-        try
-        {
-            return await restore();
-        }
-        catch (Exception e) when (Refusal(e) is not null)
-        {
-            Assert.True(before == tick(), string.Create(CultureInfo.InvariantCulture, $"the restore was refused after restoring tick {tick()}: {e.Message}"));
-            throw;
-        }
-    }
+    private static long Restored(CheckpointState? state) =>
+        state?.Tick ?? throw new InvalidOperationException("nothing restored");
 }

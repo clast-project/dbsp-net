@@ -8,7 +8,5 @@
     "run_file": 6,
     "snapshot_manifest": 7,
     "wal_manifest": 3
-  },
-  "read": true,
-  "refusal": null
+  }
 }

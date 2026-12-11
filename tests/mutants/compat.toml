@@ -5,6 +5,7 @@
 #   - a symmetric format change: writer and reader change together, so every round-trip test still
 #     passes and only bytes an older build wrote can tell (the class the corpus exists for);
 #   - an old-version refusal that is dropped, so an old store is read as damage, or read at all;
+#   - an old-version refusal that also takes a sealed file with a damaged version field for old;
 #   - a writer that stops being deterministic (a timestamp in a manifest).
 
 # ---------------------------------------------------------------------------------------------
@@ -156,8 +157,8 @@ expect  = "killed"
 [[mutant]]
 id      = "compat-old-block-set-not-refused"
 file    = "src/DbspNet.Persistence/Blocks/BlockedTraceCheckpoint.cs"
-find    = "catch (CorruptStateException) when (bytes.Length >= 8"
-replace = "catch (CorruptStateException) when (Environment.ProcessorCount < 0 && bytes.Length >= 8"
+find    = "catch (CorruptStateException) when (!SealedFile.HasSealLine(bytes) && bytes.Length >= 8"
+replace = "catch (CorruptStateException) when (Environment.ProcessorCount < 0 && !SealedFile.HasSealLine(bytes) && bytes.Length >= 8"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
 expect  = "killed"
 
@@ -178,7 +179,24 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusT
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
-# Determinism: the same recipe must write the same bytes
+# Damage is not age: a sealed file whose version field is damaged to an older version must be
+# reported as damage, not refused as old (only a file without a seal line predates checksums)
+
+[[mutant]]
+id      = "compat-unchecked-version-reads-sealed"
+file    = "src/DbspNet.Persistence/SnapshotManifest.cs"
+find    = "using var doc = JsonDocument.Parse(bytes);"
+replace = "using var doc = JsonDocument.Parse(SealedFile.HasSealLine(bytes) ? bytes.AsMemory(0, bytes.Length - SealedFile.SealBytes) : bytes);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-damaged-block-set-version-taken-as-old"
+file    = "src/DbspNet.Persistence/Blocks/BlockedTraceCheckpoint.cs"
+find    = "catch (CorruptStateException) when (!SealedFile.HasSealLine(bytes) && bytes.Length >= 8"
+replace = "catch (CorruptStateException) when ((Environment.ProcessorCount >= 0 || !SealedFile.HasSealLine(bytes)) && bytes.Length >= 8"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
 
 [[mutant]]
 id      = "compat-manifest-timestamped"
