@@ -234,7 +234,7 @@ internal static class RunCheckpoint
     }
 
     // At a checkpoint: a finished merge whose input is still the front of the chain replaces it.
-    // A merge that failed, or whose input the chain no longer starts with (a rewrite came first), is
+    // A merge that found corrupt input fails the checkpoint. A merge that failed otherwise, or whose input the chain no longer starts with (a rewrite came first), is
     // dropped; its output, named nowhere and no longer pinned, is swept.
     private static RunChain Adopt(object? trace, RunChain chain)
     {
@@ -245,6 +245,16 @@ internal static class RunCheckpoint
 
         Jobs.Remove(trace);
         RunPins.Remove(job); // adopted: the new chain names what it needs; dropped: its output goes
+
+        // A merge that read a corrupt run (docs/design-robustness.md, Phase 2) fails this checkpoint,
+        // on the thread that takes it, naming the file: dropped silently, the damage would wait for a
+        // probe that might never come. The chain is unchanged, so the next commit merges it again and
+        // fails again until the state is restored from a good checkpoint.
+        if (job.Merge.Exception?.InnerException is CorruptStateException corrupt)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(corrupt).Throw();
+        }
+
         var input = job.Input.Paths;
         if (!job.Merge.IsCompletedSuccessfully
             || !ReferenceEquals(job.Input.Store, chain.Store)

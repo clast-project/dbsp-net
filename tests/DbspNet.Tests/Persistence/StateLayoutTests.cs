@@ -66,7 +66,7 @@ public class StateLayoutTests
         {
             if (f.Path.EndsWith("/" + RunIndex.FileName, StringComparison.Ordinal))
             {
-                runs += System.Text.Encoding.UTF8.GetString(await fs.ReadAllBytesAsync(f.Path)).Split('\n', StringSplitOptions.RemoveEmptyEntries).Length;
+                runs += System.Text.Encoding.UTF8.GetString(DbspNet.Core.IO.SealedFile.Open(f.Path, await fs.ReadAllBytesAsync(f.Path)).Span).Split('\n', StringSplitOptions.RemoveEmptyEntries).Length;
                 continue;
             }
 

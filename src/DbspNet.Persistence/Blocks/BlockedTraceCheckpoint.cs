@@ -227,7 +227,9 @@ internal static class BlockedTraceCheckpoint
 
     /// <summary>A block set's manifest: magic, version.</summary>
     private const uint BlockSetMagic = 0x53424244; // "DBBS"
-    private const int BlockSetVersion = 2; // 2: each block's message length and codec (§5.26)
+    // 3: each block's content checksum, and the manifest sealed (docs/design-robustness.md, Phase 2);
+    // 2: each block's message length and codec (§5.26). Older sets carry no checksums and are refused.
+    private const int BlockSetVersion = 3;
 
     /// <summary>A block set naming more files than this is written whole (raw) to one new file:
     /// a file stays alive while any block in it does, so without this a set would pin every file
@@ -339,10 +341,11 @@ internal static class BlockedTraceCheckpoint
                 w.Write(ix.Groups);
                 w.Write(ix.RawLength);
                 w.Write((int)ix.Codec);
+                w.Write(ix.Checksum);
             }
         }
 
-        var manifest = buffer.ToArray();
+        var manifest = SealedFile.Seal(buffer.ToArray());
         RunChain chain;
         if (fresh.Count == 0 && LastBlockSet.TryGetValue(owner, out var last)
             && ReferenceEquals(last.Item1, fs) && manifest.AsSpan().SequenceEqual(last.Item3))
@@ -398,8 +401,9 @@ internal static class BlockedTraceCheckpoint
 
         var fs = chain.Store;
         var bytes = await fs.ReadAllBytesAsync(chain.Paths[0], cancellationToken).ConfigureAwait(false);
-        using var r = new System.IO.BinaryReader(new System.IO.MemoryStream(bytes), System.Text.Encoding.UTF8);
-        if (r.ReadUInt32() != BlockSetMagic || r.ReadInt32() is var version && version is < 1 or > BlockSetVersion)
+        var payload = SealedFile.Open(chain.Paths[0], bytes).ToArray();
+        using var r = new System.IO.BinaryReader(new System.IO.MemoryStream(payload), System.Text.Encoding.UTF8);
+        if (r.ReadUInt32() != BlockSetMagic || r.ReadInt32() != BlockSetVersion)
         {
             throw new InvalidDataException($"'{chain.Paths[0]}' is not a block set this version reads");
         }
@@ -416,10 +420,9 @@ internal static class BlockedTraceCheckpoint
         for (var i = 0; i < blocks.Length; i++)
         {
             var f = r.ReadInt32();
-            var index = new RunBlock(r.ReadUInt32(), r.ReadUInt32(), r.ReadInt64(), r.ReadInt32(), r.ReadInt32(), r.ReadInt32());
-            index = version >= 2
-                ? index with { RawLength = r.ReadInt32(), Codec = (BlockCodec)r.ReadInt32() }
-                : index with { RawLength = index.Length };
+            var index = new RunBlock(
+                r.ReadUInt32(), r.ReadUInt32(), r.ReadInt64(), r.ReadInt32(), r.ReadInt32(), r.ReadInt32(), r.ReadInt32(),
+                (BlockCodec)r.ReadInt32(), r.ReadUInt64());
             var lazy = new LazyTraceBlock(schema, fs, paths[f], index) { Durable = true };
             RunPins.Add(lazy, fs, [paths[f]]);
             blocks[i] = lazy;
@@ -1030,7 +1033,7 @@ internal sealed class LazyTraceBlock : ITraceBlock
             var adopted = _schema.Adopt(_index.MessageLength, m =>
             {
                 var r0 = prof ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                BlockCompression.ReadInto(_index, m.Span, into => local.ReadExactly(_index.Offset, into));
+                BlockCompression.ReadInto(_path, _index, m.Span, into => local.ReadExactly(_index.Offset, into));
                 if (prof)
                 {
                     r = System.Diagnostics.Stopwatch.GetTimestamp() - r0;
@@ -1059,7 +1062,7 @@ internal sealed class LazyTraceBlock : ITraceBlock
                 block = _schema.Adopt(_index.MessageLength, m =>
                 {
                     var r0 = prof ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                    BlockCompression.ReadInto(_index, m.Span, into => local.ReadExactly(_index.Offset, into));
+                    BlockCompression.ReadInto(_path, _index, m.Span, into => local.ReadExactly(_index.Offset, into));
                     if (prof)
                     {
                         readTicks = System.Diagnostics.Stopwatch.GetTimestamp() - r0;
@@ -1070,6 +1073,7 @@ internal sealed class LazyTraceBlock : ITraceBlock
             {
                 using var bytes = file.ReadAsync(new FileRange(_index.Offset, _index.Length)).AsTask().GetAwaiter().GetResult();
                 var stored = bytes.Memory[.._index.Length];
+                _index.Verify(_path, stored.Span); // before it is adopted or decompressed
                 block = _index.Codec == BlockCodec.None
                     ? _schema.Adopt(stored.Span)
                     : _schema.Adopt(_index.MessageLength, m => BlockCompression.Decompress(_index.Codec, stored.Span, m.Span));

@@ -106,21 +106,39 @@ internal sealed class RunIndex
             text.Append('\n');
         }
 
-        return Encoding.UTF8.GetBytes(text.ToString());
+        return SealedFile.Seal(Encoding.UTF8.GetBytes(text.ToString()));
     }
 
-    /// <summary>The index of snapshot directory <paramref name="dir"/>, or null if it has none.</summary>
-    internal static async ValueTask<RunIndex?> ReadAsync(ITableFileSystem fs, string dir, CancellationToken cancellationToken)
+    /// <summary>The index of snapshot directory <paramref name="dir"/>, or null if it has none. With
+    /// <paramref name="files"/> (a snapshot being read), the manifest decides: an index it lists must
+    /// be there and match its digest, and one it does not list is not read.</summary>
+    internal static async ValueTask<RunIndex?> ReadAsync(ITableFileSystem fs, string dir, SnapshotFiles? files, CancellationToken cancellationToken)
     {
         var path = dir.TrimEnd('/') + "/" + FileName;
-        if (!await fs.ExistsAsync(path, cancellationToken).ConfigureAwait(false))
+        byte[] bytes;
+        if (files is { Reading: true } && files.Dir == dir.TrimEnd('/'))
         {
-            return null;
+            if (files.Listed(path) is null)
+            {
+                return null;
+            }
+
+            bytes = await fs.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+            files.Verify(path, bytes);
+        }
+        else
+        {
+            if (!await fs.ExistsAsync(path, cancellationToken).ConfigureAwait(false))
+            {
+                return null;
+            }
+
+            bytes = await fs.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
         }
 
-        var bytes = await fs.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+        var text = SealedFile.Open(path, bytes);
         var entries = new Dictionary<string, (long, long, long, bool, string[])>(StringComparer.Ordinal);
-        foreach (var line in Encoding.UTF8.GetString(bytes).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        foreach (var line in Encoding.UTF8.GetString(text.Span).Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
             var f = line.Split('\t');
             if (f.Length < 6

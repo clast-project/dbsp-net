@@ -113,7 +113,7 @@ public class IncrementalCheckpointTests
             }
 
             var dir = f.Path[..^RunIndex.FileName.Length];
-            foreach (var line in Encoding.UTF8.GetString(await fs.ReadAllBytesAsync(f.Path)).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            foreach (var line in Encoding.UTF8.GetString(SealedFile.Open(f.Path, await fs.ReadAllBytesAsync(f.Path)).Span).Split('\n', StringSplitOptions.RemoveEmptyEntries))
             {
                 var parts = line.Split('\t');
                 lines.Add((dir + parts[0], long.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture),
@@ -125,7 +125,7 @@ public class IncrementalCheckpointTests
     }
 
     private static async Task<string> CurrentAsync(ITableFileSystem fs) =>
-        Encoding.UTF8.GetString(await fs.ReadAllBytesAsync("current.txt"));
+        (await DbspNet.Persistence.Snapshot.TryReadCurrentPointerAsync(fs, default))!;
 
     // Every chain the current snapshot records, keyed by trace file path within the snapshot.
     private static async Task<Dictionary<string, string[]>> ChainsAsync(ITableFileSystem fs)

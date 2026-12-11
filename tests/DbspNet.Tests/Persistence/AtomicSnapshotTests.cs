@@ -165,7 +165,8 @@ public class AtomicSnapshotTests : IDisposable
         // surface a clear "missing manifest" error rather than silently
         // proceeding.
         Directory.CreateDirectory(_snapshotDir);
-        File.WriteAllText(Path.Combine(_snapshotDir, "current.txt"), "snap-999");
+        await Snapshot.WriteCurrentPointerAsync(
+            new DbspNet.Persistence.IO.Local.LocalTableFileSystem(_snapshotDir), null, "snap-999", 0, default);
 
         var consumer = Build(new FaultableCounterOp());
         await Assert.ThrowsAsync<FileNotFoundException>(async () => await Snapshot.ReadAsync(consumer, _snapshotDir));

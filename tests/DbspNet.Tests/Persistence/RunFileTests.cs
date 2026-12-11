@@ -5,6 +5,7 @@
 // absent keys as absent — whatever the size, the block size, and however many keys collide.
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
+using DbspNet.Core.IO;
 using DbspNet.Persistence;
 using DbspNet.Persistence.IO;
 using DbspNet.Persistence.Runs;
@@ -182,10 +183,10 @@ public class RunFileTests
         await RunFile.WriteZSetAsync(fs, "run", RandomZSet(100, 1), codec, Hash("stable", RowSchema), 16);
         var bytes = await fs.ReadAllBytesAsync("run");
         await fs.WriteAllBytesAsync("cut", bytes.AsMemory(0, bytes.Length - 3));
-        await Assert.ThrowsAsync<InvalidDataException>(async () => await RunReader.OpenAsync(fs, "cut", Hash("stable", RowSchema)));
+        await Assert.ThrowsAsync<CorruptStateException>(async () => await RunReader.OpenAsync(fs, "cut", Hash("stable", RowSchema)));
         bytes[^1] ^= 0xFF;
         await fs.WriteAllBytesAsync("magic", bytes);
-        await Assert.ThrowsAsync<InvalidDataException>(async () => await RunReader.OpenAsync(fs, "magic", Hash("stable", RowSchema)));
+        await Assert.ThrowsAsync<CorruptStateException>(async () => await RunReader.OpenAsync(fs, "magic", Hash("stable", RowSchema)));
     }
 
     [Fact]

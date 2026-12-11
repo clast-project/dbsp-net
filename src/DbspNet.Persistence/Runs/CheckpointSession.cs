@@ -34,8 +34,9 @@ internal sealed class CheckpointSession
         }
     }
 
-    /// <summary>Write <c>{dir}/runs.txt</c>: the chain of every trace file under <paramref name="dir"/>.</summary>
-    internal async ValueTask WriteIndexAsync(ITableFileSystem fs, string dir, CancellationToken cancellationToken)
+    /// <summary>Write <c>{dir}/runs.txt</c>: the chain of every trace file under <paramref name="dir"/>,
+    /// sealed, and recorded in <paramref name="files"/> so the directory's manifest lists it.</summary>
+    internal async ValueTask WriteIndexAsync(ITableFileSystem fs, string dir, SnapshotFiles files, CancellationToken cancellationToken)
     {
         var under = dir.EndsWith('/') ? dir : dir + "/";
         List<(string, RunChain)> mine;
@@ -46,9 +47,11 @@ internal sealed class CheckpointSession
         }
 
         var bytes = RunIndex.Encode(mine);
-        await using var file = await fs.CreateAsync(under + RunIndex.FileName, overwrite: true, cancellationToken).ConfigureAwait(false);
+        var path = under + RunIndex.FileName;
+        await using var file = await fs.CreateAsync(path, overwrite: true, cancellationToken).ConfigureAwait(false);
         await file.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
         await file.FlushAsync(cancellationToken).ConfigureAwait(false);
+        files.Record(path, bytes.Length, ContentChecksum.Of(bytes));
     }
 
     /// <summary>The checkpoint committed: restart tracking on the chains just written.</summary>

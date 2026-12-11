@@ -34,7 +34,9 @@ public sealed record JournalTick(
 public sealed class TickJournal
 {
     internal const string Prefix = "journal/";
-    private const int FormatVersion = 1;
+    // 2: each file sealed with its content checksum (docs/design-robustness.md, Phase 2). Version 1
+    // files carry none and are refused.
+    private const int FormatVersion = 2;
 
     private static readonly JsonSerializerOptions Json = new()
     {
@@ -63,7 +65,7 @@ public sealed class TickJournal
         }
 
         var key = Key(ticks[0].Tick, ticks[^1].Tick);
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(new JournalFile(FormatVersion, ticks), Json);
+        var bytes = SealedFile.Seal(JsonSerializer.SerializeToUtf8Bytes(new JournalFile(FormatVersion, ticks), Json));
         var durable = Snapshot.DurableStore(_fs);
         if (durable is not null)
         {
@@ -91,7 +93,19 @@ public sealed class TickJournal
             }
 
             var bytes = await _fs.ReadAllBytesAsync(key, cancellationToken).ConfigureAwait(false);
-            var file = JsonSerializer.Deserialize<JournalFile>(bytes, Json)
+            ReadOnlyMemory<byte> json;
+            try
+            {
+                json = SealedFile.Open(key, bytes);
+            }
+            catch (CorruptStateException) when (SnapshotManifest.UncheckedVersion(bytes, "version") is { } old && old < FormatVersion)
+            {
+                throw new InvalidDataException(
+                    $"journal file {key} has format version {old}, expected {FormatVersion}; it predates content checksums " +
+                    "(docs/design-robustness.md, Phase 2), so start the program from empty state");
+            }
+
+            var file = JsonSerializer.Deserialize<JournalFile>(json.Span, Json)
                 ?? throw new InvalidDataException($"journal file {key} is empty");
             if (file.Version != FormatVersion)
             {

@@ -25,8 +25,14 @@ namespace DbspNet.Persistence.Runs;
 /// Arrow IPC stream in the operator's schema: the schema message once, then one record batch per
 /// block, then the end-of-stream marker — so any Arrow reader sees the whole trace. After it comes
 /// a footer: counts, the schema message's length, the block index (hash range, offset, length,
-/// counts per block) and a Bloom filter over the key hashes; then a 16-byte trailer (footer length,
-/// magic).</para>
+/// counts, codec and content checksum per block) and a Bloom filter over the key hashes; then a
+/// 24-byte trailer (footer length, footer checksum, magic).</para>
+/// <para><b>Content checksums</b> (format 6, docs/design-robustness.md Phase 2) cover every byte: the
+/// header (the schema message), each block as stored (after compression), the tail (the end-of-stream
+/// marker) and the footer. Blocks lie end to end from the header to the tail, so nothing between them
+/// goes unchecked. A reader checks the trailer's footer checksum before parsing the footer, the header
+/// and tail when it opens the run, and each block before it decompresses or decodes it
+/// (<see cref="ContentChecksum"/>); a mismatch is a <see cref="CorruptStateException"/>.</para>
 /// <para><b>Reading one key</b> costs a Bloom check, a binary search of the index and one block
 /// decode (the cached schema message plus that block's record batch). The hash must be stable
 /// across processes; the trace codecs use the row's own cached hash (<c>StructuralRowHash</c>,
@@ -38,15 +44,21 @@ namespace DbspNet.Persistence.Runs;
 /// </remarks>
 internal static class RunFile
 {
-    internal static ReadOnlySpan<byte> Magic => "DBSPRUN1"u8;
+    /// <summary>The magic of a format 6 run (trailer and footer).</summary>
+    internal static ReadOnlySpan<byte> Magic => "DBSPRUN2"u8;
 
-    /// <summary>Version 5 adds each block's codec and message length to the index (whole-block
-    /// compression, docs/design-bounded-memory.md §5.26).</summary>
-    internal const int FormatVersion = 5;
+    /// <summary>The magic of formats 3–5, which carry no content checksums and are refused.</summary>
+    internal static ReadOnlySpan<byte> UncheckedMagic => "DBSPRUN1"u8;
 
-    /// <summary>The oldest format a reader still opens: version 3 never lets a hash span blocks, which
-    /// version 4 allows (docs/design-bounded-memory.md §5.18), so a v3 run reads the same either way.</summary>
-    internal const int OldestReadableVersion = 3;
+    /// <summary>Version 6 adds content checksums (docs/design-robustness.md, Phase 2): per block in the
+    /// index, the header and tail in the footer, the footer in the trailer. Version 5 added each block's
+    /// codec and message length (whole-block compression, docs/design-bounded-memory.md §5.26).</summary>
+    internal const int FormatVersion = 6;
+
+    /// <summary>The oldest format a reader opens. Runs before version 6 have no checksums and are
+    /// refused, as is the snapshot naming them: a reader that accepted them could be talked out of
+    /// checking by one flipped version byte.</summary>
+    internal const int OldestReadableVersion = 6;
 
     /// <summary>The most bytes a giant group's file block holds before the group continues in the next
     /// block (§5.18): a block is one record-batch message read into one array. 80,000 keeps that array
@@ -66,11 +78,14 @@ internal static class RunFile
     /// next block (§5.18; compaction cuts by entries). A test seam; <c>DBSPNET_RUN_SPAN_BLOCK_ENTRIES</c>.</summary>
     internal static int MaxSpanBlockEntries =
         Core.Configuration.DbspNetSettings.Current.RunSpanBlockEntries;
-    internal const int TrailerBytes = 16;
-    internal const int BlockIndexEntryBytes = 4 + 4 + 8 + 4 + 4 + 4 + 4 + 4;
+    /// <summary>Footer length (8), footer checksum (8), magic (8).</summary>
+    internal const int TrailerBytes = 24;
 
-    /// <summary>A version 3 or 4 index entry: no codec, no message length (every block raw).</summary>
-    internal const int BlockIndexEntryBytesV4 = 4 + 4 + 8 + 4 + 4 + 4;
+    /// <summary>Hash range, offset, length, entries, groups, message length, codec, checksum.</summary>
+    internal const int BlockIndexEntryBytes = 4 + 4 + 8 + 4 + 4 + 4 + 4 + 4 + 8;
+
+    /// <summary>Where a footer's fixed fields end and its block index begins.</summary>
+    internal const int FooterHeaderBytes = 8 + 4 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 4;
     internal const int DefaultBlockEntries = 1024;
 
     /// <summary>A row with one cell of every engine type (and a null): its hash pins the hash
@@ -305,15 +320,18 @@ internal static class RunFile
         CancellationToken cancellationToken)
     {
         var index = new List<RunBlock>(cuts.Count);
-        await using var file = await create(cancellationToken).ConfigureAwait(false);
+        await using var raw = await create(cancellationToken).ConfigureAwait(false);
+        var file = new HashingSequentialFile(raw);
 
         // Not disposed: disposing the adapter disposes the file, which the using above owns.
         var stream = file.AsStream();
         long schemaLength;
+        ulong header;
         using (var ipc = new ArrowStreamWriter(stream, schema, leaveOpen: true))
         {
             await ipc.WriteStartAsync(cancellationToken).ConfigureAwait(false);
             schemaLength = file.Position;
+            header = file.Cut();
             foreach (var (from, to) in cuts)
             {
                 var (batch, entries) = encode(from, to);
@@ -322,7 +340,7 @@ internal static class RunFile
                     var offset = file.Position;
                     await ipc.WriteRecordBatchAsync(batch, cancellationToken).ConfigureAwait(false);
                     var length = checked((int)(file.Position - offset));
-                    index.Add(new RunBlock(sortedHashes[from], sortedHashes[to - 1], offset, length, entries, to - from, length));
+                    index.Add(new RunBlock(sortedHashes[from], sortedHashes[to - 1], offset, length, entries, to - from, length, BlockCodec.None, CutBlock(file, offset)));
                 }
 
             }
@@ -331,19 +349,45 @@ internal static class RunFile
         }
 
         var bloom = RunBloom.Build(sortedHashes);
-        var footer = EncodeFooter(kind, fingerprint, totalEntries, totalGroups, schemaLength, index, bloom);
-        await file.WriteAsync(footer, cancellationToken).ConfigureAwait(false);
-        var trailer = new byte[TrailerBytes];
-        BinaryPrimitives.WriteInt64LittleEndian(trailer, footer.Length);
-        Magic.CopyTo(trailer.AsSpan(8));
-        await file.WriteAsync(trailer, cancellationToken).ConfigureAwait(false);
-        await file.FlushAsync(cancellationToken).ConfigureAwait(false);
+        await FinishAsync(file, kind, fingerprint, totalEntries, totalGroups, schemaLength, header, index, bloom, cancellationToken).ConfigureAwait(false);
         return new RunInfo(kind, totalEntries, totalGroups, index.Count, file.Position);
     }
 
-    internal static byte[] EncodeFooter(Kind kind, int fingerprint, long entries, long groups, long schemaLength, List<RunBlock> index, RunBloom bloom)
+    /// <summary>The checksum of the block just written at <paramref name="offset"/>: the bytes since
+    /// the previous cut, which must begin at the block (blocks lie end to end, nothing between them).</summary>
+    internal static ulong CutBlock(HashingSequentialFile file, long offset)
     {
-        var size = 8 + 4 + 4 + 4 + 8 + 8 + 8 + 4 + (index.Count * BlockIndexEntryBytes) + 4 + 4 + (bloom.Bits.Length * 8);
+        if (file.CutStart != offset)
+        {
+            throw new InvalidOperationException(string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"run block at {offset} does not follow the previous range (ends at {file.CutStart}): bytes between them would go unchecked"));
+        }
+
+        return file.Cut();
+    }
+
+    /// <summary>The tail (the end-of-stream marker written since the last block), the footer and the
+    /// trailer, each covered by a checksum.</summary>
+    internal static async ValueTask FinishAsync(
+        HashingSequentialFile file, Kind kind, int fingerprint, long entries, long groups, long schemaLength, ulong header,
+        List<RunBlock> index, RunBloom bloom, CancellationToken cancellationToken)
+    {
+        var tail = file.Cut();
+        var footer = EncodeFooter(kind, fingerprint, entries, groups, schemaLength, header, tail, index, bloom);
+        await file.WriteAsync(footer, cancellationToken).ConfigureAwait(false);
+        var trailer = new byte[TrailerBytes];
+        BinaryPrimitives.WriteInt64LittleEndian(trailer, footer.Length);
+        BinaryPrimitives.WriteUInt64LittleEndian(trailer.AsSpan(8), ContentChecksum.Of(footer));
+        Magic.CopyTo(trailer.AsSpan(16));
+        await file.WriteAsync(trailer, cancellationToken).ConfigureAwait(false);
+        await file.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static byte[] EncodeFooter(
+        Kind kind, int fingerprint, long entries, long groups, long schemaLength, ulong header, ulong tail, List<RunBlock> index, RunBloom bloom)
+    {
+        var size = FooterHeaderBytes + (index.Count * BlockIndexEntryBytes) + 4 + 4 + (bloom.Bits.Length * 8);
         var buf = new byte[size];
         var s = buf.AsSpan();
         Magic.CopyTo(s);
@@ -360,6 +404,10 @@ internal static class RunFile
         at += 8;
         BinaryPrimitives.WriteInt64LittleEndian(s[at..], schemaLength);
         at += 8;
+        BinaryPrimitives.WriteUInt64LittleEndian(s[at..], header);
+        at += 8;
+        BinaryPrimitives.WriteUInt64LittleEndian(s[at..], tail);
+        at += 8;
         BinaryPrimitives.WriteInt32LittleEndian(s[at..], index.Count);
         at += 4;
         foreach (var b in index)
@@ -372,6 +420,7 @@ internal static class RunFile
             BinaryPrimitives.WriteInt32LittleEndian(s[(at + 24)..], b.Groups);
             BinaryPrimitives.WriteInt32LittleEndian(s[(at + 28)..], b.MessageLength);
             BinaryPrimitives.WriteInt32LittleEndian(s[(at + 32)..], (int)b.Codec);
+            BinaryPrimitives.WriteUInt64LittleEndian(s[(at + 36)..], b.Checksum);
             at += BlockIndexEntryBytes;
         }
 
@@ -394,10 +443,17 @@ internal readonly record struct RunInfo(RunFile.Kind Kind, long Entries, long Gr
 
 /// <summary>One block of a run: the hash range it covers, where it is (<paramref name="Length"/> stored
 /// bytes), how much it holds, and how it is stored — a <paramref name="Codec"/> other than none decodes
-/// to a record-batch message of <paramref name="RawLength"/> bytes.</summary>
+/// to a record-batch message of <paramref name="RawLength"/> bytes. <paramref name="Checksum"/> is the
+/// content checksum of the <paramref name="Length"/> stored bytes (<see cref="ContentChecksum"/>).</summary>
 internal readonly record struct RunBlock(
-    uint FirstHash, uint LastHash, long Offset, int Length, int Entries, int Groups, int RawLength = 0, BlockCodec Codec = BlockCodec.None)
+    uint FirstHash, uint LastHash, long Offset, int Length, int Entries, int Groups, int RawLength = 0, BlockCodec Codec = BlockCodec.None,
+    ulong Checksum = 0)
 {
+    /// <summary>Throws <see cref="CorruptStateException"/> unless <paramref name="stored"/>, this block's
+    /// bytes read from <paramref name="path"/>, match its checksum. Called before any decode.</summary>
+    public void Verify(string path, ReadOnlySpan<byte> stored) =>
+        ContentChecksum.Verify(path, Offset, stored[..Length], Checksum, "run block");
+
     /// <summary>The block's record-batch message length, decoded.</summary>
     public int MessageLength => Codec == BlockCodec.None ? Length : RawLength;
 }

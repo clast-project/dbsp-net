@@ -202,7 +202,7 @@ public class ParallelLatenessCheckpointTests
             await ParallelSnapshot.WriteAsync(producer.Circuit, fs);
         }
 
-        var dir = System.Text.Encoding.UTF8.GetString(await fs.ReadAllBytesAsync("current.txt"));
+        var dir = (await DbspNet.Persistence.Snapshot.TryReadCurrentPointerAsync(fs, default))!;
         string? victim = null;
         await foreach (var e in fs.ListAsync(dir + "/worker-1/"))
         {
@@ -216,11 +216,11 @@ public class ParallelLatenessCheckpointTests
         Assert.NotNull(victim);
         var bytes = await fs.ReadAllBytesAsync(victim!);
         bytes[1] ^= 1;
-        await fs.WriteAllBytesAsync(victim!, bytes);
+        await CheckpointForgery.ReplaceFileAsync(fs, victim!, bytes); // a consistent checkpoint whose workers disagree
 
         using var restored = Compile(3);
         var ex = await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelReshard.RewriteAsync(fs, restored));
         Assert.Contains("identical on every worker", ex.Message, StringComparison.Ordinal);
-        Assert.Equal(dir, System.Text.Encoding.UTF8.GetString(await fs.ReadAllBytesAsync("current.txt")));
+        Assert.Equal(dir, (await DbspNet.Persistence.Snapshot.TryReadCurrentPointerAsync(fs, default))!);
     }
 }

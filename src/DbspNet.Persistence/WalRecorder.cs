@@ -69,8 +69,11 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
 
     // Open writers for the current recording segment, paired with the
     // ISequentialFile each one drains into so we can close both cleanly.
-    private readonly Dictionary<string, (ArrowDeltaWriter Writer, ISequentialFile File)> _writers
+    private readonly Dictionary<string, (ArrowDeltaWriter Writer, HashingSequentialFile File)> _writers
         = new(StringComparer.Ordinal);
+
+    // The current segment's table files, once closed: their lengths and checksums (manifest v3).
+    private Dictionary<string, FileDigest>? _closedDigests;
 
     private List<WalSegment> _segments = new();
     private int _currentSegmentTicks;
@@ -219,21 +222,17 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
 
         // Close current segment writers — IPC streams need the trailer
         // before they can be replayed by another reader.
-        foreach (var (writer, file) in _writers.Values)
-        {
-            writer.Dispose();
-            await file.DisposeAsync().ConfigureAwait(false);
-        }
-
-        _writers.Clear();
+        await CloseWritersAsync().ConfigureAwait(false);
 
         // Move the just-closed pending segment into _segments so the
         // prune step can drop it (its end-tick equals snapshotTick).
         if (_currentSegmentTicks > 0)
         {
             _segments.Add(new WalSegment(
-                _currentSegmentId, _currentSegmentTicks, _currentSegmentStartTick));
+                _currentSegmentId, _currentSegmentTicks, _currentSegmentStartTick, _closedDigests));
         }
+
+        _closedDigests = null;
 
         using (CheckpointCleanup.Inline())
         {
@@ -289,14 +288,24 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
             input.OnPushed -= handler;
         }
 
-        foreach (var (writer, file) in _writers.Values)
+        await CloseWritersAsync().ConfigureAwait(false);
+        await WriteManifestAsync(default).ConfigureAwait(false);
+        _disposed = true;
+    }
+
+    // Close the current segment's files and record each one's length and checksum.
+    private async ValueTask CloseWritersAsync()
+    {
+        var digests = new Dictionary<string, FileDigest>(StringComparer.Ordinal);
+        foreach (var (table, (writer, file)) in _writers)
         {
             writer.Dispose();
             await file.DisposeAsync().ConfigureAwait(false);
+            digests[table] = FileDigest.Of(file.BytesWritten, file.Cut());
         }
 
-        await WriteManifestAsync(default).ConfigureAwait(false);
-        _disposed = true;
+        _writers.Clear();
+        _closedDigests = digests;
     }
 
     /// <summary>
@@ -364,7 +373,8 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         {
             var dataSchema = ArrowSchemaBridge.ToArrow(input.Schema);
             var schemaWithWeight = ArrowIpcExtensions.AppendWeightField(dataSchema);
-            var file = await _fs.CreateAsync(SegmentKey(table, _currentSegmentId), overwrite: true, cancellationToken).ConfigureAwait(false);
+            var file = new HashingSequentialFile(
+                await _fs.CreateAsync(SegmentKey(table, _currentSegmentId), overwrite: true, cancellationToken).ConfigureAwait(false));
             var stream = file.AsStream();
             var writer = new ArrowDeltaWriter(stream, schemaWithWeight, leaveOpen: false);
             _writers[table] = (writer, file);
@@ -401,6 +411,23 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
                 }
 
                 var file = await _fs.OpenReadAsync(key, cancellationToken).ConfigureAwait(false);
+                if (segment.Ticks > 0)
+                {
+                    // Checked whole before a batch of it is decoded.
+                    try
+                    {
+                        var digest = segment.Files is { } files && files.TryGetValue(table, out var d)
+                            ? d
+                            : throw new CorruptStateException(key, 0, -1, $"WAL segment file '{key}' has no checksum in the manifest; not decoded");
+                        await ContentChecksum.VerifyFileAsync(file, key, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        await file.DisposeAsync().ConfigureAwait(false);
+                        throw;
+                    }
+                }
+
                 var stream = file.AsStream();
                 readers[table] = (new ArrowStreamReader(stream, leaveOpen: false), file, stream);
             }
@@ -502,7 +529,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         // older than the snapshot. An empty segment file is fine: replay
         // opens it, reads 0 batches, closes.
         var snapshot = _segments.ToList();
-        snapshot.Add(new WalSegment(_currentSegmentId, _currentSegmentTicks, _currentSegmentStartTick));
+        snapshot.Add(new WalSegment(_currentSegmentId, _currentSegmentTicks, _currentSegmentStartTick, _writers.Count == 0 ? _closedDigests : null));
 
         var manifest = new WalManifest(
             WalManifest.CurrentSchemaVersion,

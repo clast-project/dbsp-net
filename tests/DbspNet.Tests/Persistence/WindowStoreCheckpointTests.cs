@@ -97,7 +97,7 @@ public class WindowStoreCheckpointTests
     private static async Task<Dictionary<string, string[]>> ChunkChainsAsync(InMemoryTableFileSystem fs)
     {
         await CheckpointCleanup.WaitAsync(fs);
-        var current = Encoding.UTF8.GetString(await fs.ReadAllBytesAsync("current.txt"));
+        var current = (await DbspNet.Persistence.Snapshot.TryReadCurrentPointerAsync(fs, default))!;
         var chains = new Dictionary<string, string[]>(StringComparer.Ordinal);
         await foreach (var f in fs.ListAsync(current + "/"))
         {

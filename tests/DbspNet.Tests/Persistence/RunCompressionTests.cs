@@ -272,14 +272,14 @@ public sealed class RunCompressionTests
     }
 
     [Fact]
-    public async Task A_version_4_run_still_reads()
+    public async Task A_run_from_before_content_checksums_is_refused()
     {
         var fs = new InMemoryTableFileSystem();
         var format = Format();
         var blocks = Blocks(format, blocks: 3, perBlock: 50);
         using (BlockCompression.Use(BlockCodec.None))
         {
-            await using var w = await CreateAsync(fs, "v5.run", format);
+            await using var w = await CreateAsync(fs, "v6.run", format);
             foreach (var b in blocks)
             {
                 await w.AppendRawAsync(b.Message, Distinct(b.Hashes), b.Count, Distinct(b.Hashes).Count, CancellationToken.None);
@@ -288,32 +288,18 @@ public sealed class RunCompressionTests
             await w.FinishAsync(CancellationToken.None);
         }
 
-        // Rewrite the footer as version 4 wrote it: 28-byte index entries, no codec or message length.
-        var bytes = await fs.ReadAllBytesAsync("v5.run");
-        var footerLength = (int)BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(bytes.Length - 16));
-        var footerAt = bytes.Length - 16 - footerLength;
-        var f = bytes.AsSpan(footerAt, footerLength);
-        var count = BinaryPrimitives.ReadInt32LittleEndian(f[44..]);
-        var v4 = new List<byte>();
-        v4.AddRange(f[..48].ToArray());
-        BinaryPrimitives.WriteInt32LittleEndian(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(v4)[8..], 4);
-        for (var i = 0; i < count; i++)
-        {
-            v4.AddRange(f.Slice(48 + (i * RunFile.BlockIndexEntryBytes), RunFile.BlockIndexEntryBytesV4).ToArray());
-        }
-
-        v4.AddRange(f[(48 + (count * RunFile.BlockIndexEntryBytes))..].ToArray());
+        // Formats 3–5 end in a 16-byte trailer (footer length, "DBSPRUN1"): no checksums anywhere.
+        var bytes = await fs.ReadAllBytesAsync("v6.run");
+        var footerLength = (int)BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(bytes.Length - RunFile.TrailerBytes));
+        var body = bytes.AsSpan(0, bytes.Length - RunFile.TrailerBytes).ToArray();
         var trailer = new byte[16];
-        BinaryPrimitives.WriteInt64LittleEndian(trailer, v4.Count);
-        RunFile.Magic.CopyTo(trailer.AsSpan(8));
-        await fs.WriteAllBytesAsync("v4.run", (byte[])[.. bytes.AsSpan(0, footerAt).ToArray(), .. v4, .. trailer]);
+        BinaryPrimitives.WriteInt64LittleEndian(trailer, footerLength);
+        RunFile.UncheckedMagic.CopyTo(trailer.AsSpan(8));
+        await fs.WriteAllBytesAsync("v5.run", (byte[])[.. body, .. trailer]);
 
-        await using var run = await RunReader.OpenDetachedAsync(fs, "v4.run", r => r.GetHashCode());
-        Assert.Equal(blocks.Count, run.Blocks.Count);
-        for (var b = 0; b < blocks.Count; b++)
-        {
-            Assert.Equal((BlockCodec.None, blocks[b].Message.Length), (run.Blocks[b].Codec, run.Blocks[b].MessageLength));
-            Assert.Equal(Keys(blocks[b]), Keys(new LazyTraceBlock(format, fs, "v4.run", run.Blocks[b])));
-        }
+        var e = await Assert.ThrowsAsync<InvalidDataException>(async () =>
+            await RunReader.OpenDetachedAsync(fs, "v5.run", r => r.GetHashCode()));
+        Assert.Contains("before content checksums", e.Message);
+        Assert.Contains("v5.run", e.Message);
     }
 }

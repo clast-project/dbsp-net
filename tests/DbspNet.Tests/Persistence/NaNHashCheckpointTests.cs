@@ -84,15 +84,15 @@ public class NaNHashCheckpointTests
 
         // A build from before the fingerprint reads only schema version 2, so it refuses this
         // snapshot rather than ignore the field and route NaN keys by its old hash.
-        Assert.Equal(3, manifest.SchemaVersion);
+        Assert.Equal(ParallelSnapshotManifest.CurrentSchemaVersion, manifest.SchemaVersion);
 
         using var old = Compile(plan);
-        await (manifest with { PartitionHash = null }).WriteAsync(fs, key);
+        await CheckpointForgery.RepointAsync(fs, await (manifest with { PartitionHash = null }).WriteAsync(fs, key));
         var e = await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelSnapshot.ReadAsync(old.Circuit, fs));
         Assert.Contains("partitioned by a different hash", e.Message);
 
         // What a build from before the fingerprint wrote: version 2, no fingerprint.
-        await (manifest with { SchemaVersion = 2, PartitionHash = null }).WriteAsync(fs, key);
+        await CheckpointForgery.RepointAsync(fs, await (manifest with { SchemaVersion = 2, PartitionHash = null }).WriteAsync(fs, key));
         e = await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelSnapshot.ReadAsync(old.Circuit, fs));
         Assert.Contains("predates the partition-hash fingerprint", e.Message);
     }
@@ -158,7 +158,7 @@ public class NaNHashCheckpointTests
 
         var key = await Snapshot.TryReadCurrentPointerAsync(fs, CancellationToken.None) + "/" + ParallelSnapshot.ParallelManifestFile;
         var manifest = await ParallelSnapshotManifest.ReadAsync(fs, key);
-        await (manifest with { SchemaVersion = 2, PartitionHash = null }).WriteAsync(fs, key);
+        await CheckpointForgery.RepointAsync(fs, await (manifest with { SchemaVersion = 2, PartitionHash = null }).WriteAsync(fs, key));
 
         // Even a circuit whose fingerprint is unset, which an absent one would otherwise match.
         Assert.True(SqlProgram.TryCompileParallel(sql, views, 3, out var restored, ArrowSqlSnapshotCodecs.Instance));
@@ -193,7 +193,7 @@ public class NaNHashCheckpointTests
         var key = await Snapshot.TryReadCurrentPointerAsync(fs, CancellationToken.None) + "/" + Snapshot.ManifestFile;
         var manifest = await SnapshotManifest.ReadAsync(fs, key);
         Assert.Equal(SnapshotManifest.CurrentSchemaVersion, manifest.SchemaVersion);
-        await (manifest with { SchemaVersion = 4 }).WriteAsync(fs, key);
+        await CheckpointForgery.RepointAsync(fs, await (manifest with { SchemaVersion = 4 }).WriteAsync(fs, key));
         var e = await Assert.ThrowsAsync<InvalidDataException>(
             async () => await Snapshot.ReadAsync(PlanToCircuit.Compile(plan, ArrowSqlSnapshotCodecs.Instance).Circuit, fs));
         Assert.Contains("predates NaN-equal hashing", e.Message);
@@ -220,8 +220,8 @@ public class NaNHashCheckpointTests
 
         var key = await Snapshot.TryReadCurrentPointerAsync(fs, CancellationToken.None) + "/" + Snapshot.ManifestFile;
         var manifest = await SnapshotManifest.ReadAsync(fs, key);
-        Assert.Equal(6, manifest.SchemaVersion);
-        await (manifest with { SchemaVersion = 5 }).WriteAsync(fs, key);
+        Assert.Equal(SnapshotManifest.CurrentSchemaVersion, manifest.SchemaVersion);
+        await CheckpointForgery.RepointAsync(fs, await (manifest with { SchemaVersion = 5 }).WriteAsync(fs, key));
         var e = await Assert.ThrowsAsync<InvalidDataException>(
             async () => await Snapshot.ReadAsync(PlanToCircuit.Compile(plan, ArrowSqlSnapshotCodecs.Instance).Circuit, fs));
         Assert.Contains("predates the SQL result changes", e.Message);
@@ -238,7 +238,7 @@ public class NaNHashCheckpointTests
 
         var workerKey = await Snapshot.TryReadCurrentPointerAsync(pfs, CancellationToken.None) + "/worker-1/" + Snapshot.ManifestFile;
         var workerManifest = await SnapshotManifest.ReadAsync(pfs, workerKey);
-        Assert.Equal(6, workerManifest.SchemaVersion);
+        Assert.Equal(SnapshotManifest.CurrentSchemaVersion, workerManifest.SchemaVersion);
         await (workerManifest with { SchemaVersion = 5 }).WriteAsync(pfs, workerKey);
         using var consumerW = Compile(nanPlan);
         e = await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelSnapshot.ReadAsync(consumerW.Circuit, pfs));

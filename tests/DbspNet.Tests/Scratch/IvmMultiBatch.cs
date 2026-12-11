@@ -736,7 +736,7 @@ public class IvmMultiBatch
                 var pointer = Path.Combine(snapshotDir!, "current.txt");
                 if (File.Exists(pointer))
                 {
-                    var current = File.ReadAllText(pointer).Trim();
+                    var current = File.ReadAllText(pointer).Split('\t')[0];
                     var dirBytes = Directory.EnumerateFiles(Path.Combine(snapshotDir!, current), "*", SearchOption.AllDirectories)
                         .Sum(f => new FileInfo(f).Length);
 

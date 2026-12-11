@@ -304,7 +304,7 @@ public class ProgramRunnerCheckpointTests
         var r1 = await RunnerOver(CompilePersistent(), Versions().Take(2).ToList(), store);
         await r1.RunBatchAsync();
 
-        var current = System.Text.Encoding.UTF8.GetString(await fs.ReadAllBytesAsync("current.txt"));
+        var current = (await DbspNet.Persistence.Snapshot.TryReadCurrentPointerAsync(fs, default))!;
         await fs.DeleteAsync(current + "/manifest.json");
 
         var r2 = await RunnerOver(CompilePersistent(), Versions(), store);
