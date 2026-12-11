@@ -1,0 +1,17 @@
+{
+  "schema_version": 6,
+  "plan_fingerprint": "4617f18697052b8a",
+  "schema_fingerprint": "bd6de4d939d7d12d",
+  "tick": 4,
+  "operator_count": 9,
+  "snapshotted_indices": [
+    1,
+    3,
+    6,
+    8
+  ],
+  "logical_time": -9223372036854775808,
+  "metadata": {
+    "connector.offsets": "[{\u0022SourceName\u0022:\u0022t\u0022,\u0022Offset\u0022:\u00222\u0022},{\u0022SourceName\u0022:\u0022u\u0022,\u0022Offset\u0022:\u00220\u0022}]"
+  }
+}

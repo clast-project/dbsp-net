@@ -1,0 +1,4 @@
+# The golden checkpoint corpus is bytes, not text: its sealed files' checksums cover every byte, so
+# no line-ending or whitespace conversion may touch them (docs/persistence.md, "Format compatibility").
+tests/checkpoint-corpus/** -text -diff
+tests/checkpoint-corpus/*/generation.json diff

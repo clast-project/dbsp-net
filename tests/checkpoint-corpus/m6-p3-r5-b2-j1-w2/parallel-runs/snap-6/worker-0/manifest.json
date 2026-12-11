@@ -1,0 +1,19 @@
+{
+  "schema_version": 6,
+  "plan_fingerprint": "28f9dc1403554391",
+  "schema_fingerprint": "4a3023e10e768bd1",
+  "tick": 6,
+  "operator_count": 16,
+  "snapshotted_indices": [
+    2,
+    4,
+    6,
+    8,
+    10,
+    11,
+    14,
+    15
+  ],
+  "logical_time": -9223372036854775808,
+  "metadata": null
+}

@@ -1,0 +1,189 @@
+# Mutants over format compatibility (scripts/ci/run_mutants.py; docs/persistence.md, "Format
+# compatibility"; docs/design-robustness.md, Phase 2). The golden checkpoint corpus
+# (tests/checkpoint-corpus/, CheckpointCorpusTests) must kill each:
+#   - a format version that moves with no corpus generation for it (the guard);
+#   - a symmetric format change: writer and reader change together, so every round-trip test still
+#     passes and only bytes an older build wrote can tell (the class the corpus exists for);
+#   - an old-version refusal that is dropped, so an old store is read as damage, or read at all;
+#   - a writer that stops being deterministic (a timestamp in a manifest).
+
+# ---------------------------------------------------------------------------------------------
+# The guard: a version moves, no generation is added
+
+[[mutant]]
+id      = "compat-snapshot-manifest-version-bumped"
+file    = "src/DbspNet.Persistence/SnapshotManifest.cs"
+find    = "public const int CurrentSchemaVersion = 7;"
+replace = "public const int CurrentSchemaVersion = 8;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-parallel-manifest-version-bumped"
+file    = "src/DbspNet.Persistence/ParallelSnapshot.cs"
+find    = "public const int CurrentSchemaVersion = 4;"
+replace = "public const int CurrentSchemaVersion = 5;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-run-format-version-bumped"
+file    = "src/DbspNet.Persistence/Runs/RunFile.cs"
+find    = "internal const int FormatVersion = 6;"
+replace = "internal const int FormatVersion = 7;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-block-set-version-bumped"
+file    = "src/DbspNet.Persistence/Blocks/BlockedTraceCheckpoint.cs"
+find    = "internal const int BlockSetVersion = 3;"
+replace = "internal const int BlockSetVersion = 4;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-journal-version-bumped"
+file    = "src/DbspNet.Persistence/TickJournal.cs"
+find    = "internal const int FormatVersion = 2;"
+replace = "internal const int FormatVersion = 3;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-wal-manifest-version-bumped"
+file    = "src/DbspNet.Persistence/WalManifest.cs"
+find    = "public const int CurrentSchemaVersion = 3;"
+replace = "public const int CurrentSchemaVersion = 4;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Symmetric format changes with no version bump: only the corpus's old bytes can tell
+
+[[mutant]]
+id      = "compat-seal-tag-changed"
+file    = "src/DbspNet.Core/IO/ContentChecksum.cs"
+find    = 'private static ReadOnlySpan<byte> Tag => "\nxxh3:"u8;'
+replace = 'private static ReadOnlySpan<byte> Tag => "\nxxh4:"u8;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-checksum-seed-changed"
+file    = "src/DbspNet.Core/IO/ContentChecksum.cs"
+find    = "internal const long Seed = 0x31_4B_48_43_50_53_42_44;"
+replace = "internal const long Seed = 0x32_4B_48_43_50_53_42_44;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-run-magic-changed"
+file    = "src/DbspNet.Persistence/Runs/RunFile.cs"
+find    = 'internal static ReadOnlySpan<byte> Magic => "DBSPRUN2"u8;'
+replace = 'internal static ReadOnlySpan<byte> Magic => "DBSPRUN3"u8;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-block-set-magic-changed"
+file    = "src/DbspNet.Persistence/Blocks/BlockedTraceCheckpoint.cs"
+find    = 'private const uint BlockSetMagic = 0x53424244; // "DBBS"'
+replace = 'private const uint BlockSetMagic = 0x53424245;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-manifest-tick-renamed"
+file    = "src/DbspNet.Persistence/SnapshotManifest.cs"
+find    = '[property: JsonPropertyName("tick")] long Tick,'
+replace = '[property: JsonPropertyName("end_tick")] long Tick,'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-journal-ticks-renamed"
+file    = "src/DbspNet.Persistence/TickJournal.cs"
+find    = '[property: JsonPropertyName("ticks")] IReadOnlyList<JournalTick> Ticks);'
+replace = '[property: JsonPropertyName("entries")] IReadOnlyList<JournalTick> Ticks);'
+# (Not the naming policy: every journal field is one word, the same in snake_case and camelCase.)
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-wal-segment-name-changed"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = '$"{tableName}.{segmentId}.arrows";'
+replace = '$"{tableName}-{segmentId}.arrows";'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Old-version refusals: each format's, reached with bytes the build before checksums wrote
+
+[[mutant]]
+id      = "compat-old-pointer-not-refused"
+file    = "src/DbspNet.Persistence/Snapshot.cs"
+find    = "catch (CorruptStateException) when (TryParseSnapDir(System.Text.Encoding.UTF8.GetString(bytes).Trim(), out _, out _))"
+replace = "catch (CorruptStateException) when (Environment.ProcessorCount < 0 && TryParseSnapDir(System.Text.Encoding.UTF8.GetString(bytes).Trim(), out _, out _))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-old-snapshot-manifest-not-refused"
+file    = "src/DbspNet.Persistence/SnapshotManifest.cs"
+find    = "catch (CorruptStateException) when (UncheckedVersion(bytes) is { } version && version < CurrentSchemaVersion)"
+replace = "catch (CorruptStateException) when (Environment.ProcessorCount < 0 && UncheckedVersion(bytes) is { } version && version < CurrentSchemaVersion)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-old-parallel-manifest-not-refused"
+file    = "src/DbspNet.Persistence/ParallelSnapshot.cs"
+find    = "catch (CorruptStateException) when (SnapshotManifest.UncheckedVersion(bytes) is { } version && version < CurrentSchemaVersion)"
+replace = "catch (CorruptStateException) when (Environment.ProcessorCount < 0 && SnapshotManifest.UncheckedVersion(bytes) is { } version && version < CurrentSchemaVersion)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-old-run-not-refused"
+file    = "src/DbspNet.Persistence/Runs/RunReader.cs"
+find    = "if (old.Memory.Span[..8].SequenceEqual(RunFile.UncheckedMagic))"
+replace = "if (Environment.ProcessorCount < 0 && old.Memory.Span[..8].SequenceEqual(RunFile.UncheckedMagic))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-old-block-set-not-refused"
+file    = "src/DbspNet.Persistence/Blocks/BlockedTraceCheckpoint.cs"
+find    = "catch (CorruptStateException) when (bytes.Length >= 8"
+replace = "catch (CorruptStateException) when (Environment.ProcessorCount < 0 && bytes.Length >= 8"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-old-journal-not-refused"
+file    = "src/DbspNet.Persistence/TickJournal.cs"
+find    = 'catch (CorruptStateException) when (SnapshotManifest.UncheckedVersion(bytes, "version") is { } old && old < FormatVersion)'
+replace = 'catch (CorruptStateException) when (Environment.ProcessorCount < 0 && SnapshotManifest.UncheckedVersion(bytes, "version") is { } old && old < FormatVersion)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-old-wal-manifest-not-refused"
+file    = "src/DbspNet.Persistence/WalManifest.cs"
+find    = "catch (CorruptStateException) when (SnapshotManifest.UncheckedVersion(bytes) is { } old && old < CurrentSchemaVersion)"
+replace = "catch (CorruptStateException) when (Environment.ProcessorCount < 0 && SnapshotManifest.UncheckedVersion(bytes) is { } old && old < CurrentSchemaVersion)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Determinism: the same recipe must write the same bytes
+
+[[mutant]]
+id      = "compat-manifest-timestamped"
+file    = "src/DbspNet.Connectors.Abstractions/ICheckpointStore.cs"
+find    = "[OffsetsMetadataKey] = JsonSerializer.Serialize(offsets),"
+replace = "[OffsetsMetadataKey] = JsonSerializer.Serialize(offsets), [\"written_at\"] = System.Diagnostics.Stopwatch.GetTimestamp().ToString(System.Globalization.CultureInfo.InvariantCulture),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"

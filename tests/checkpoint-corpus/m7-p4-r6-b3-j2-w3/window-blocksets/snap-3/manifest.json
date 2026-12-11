@@ -1,0 +1,26 @@
+{
+  "schema_version": 7,
+  "plan_fingerprint": "c9c1e9cd18dd19f7",
+  "schema_fingerprint": "a74c605b65b13d3b",
+  "tick": 3,
+  "operator_count": 6,
+  "snapshotted_indices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "logical_time": -9223372036854775808,
+  "metadata": {
+    "connector.offsets": "[]"
+  },
+  "files": {
+    "runs.txt": {
+      "length": 757,
+      "xxh3": "493ef6a39bd6beff"
+    }
+  }
+}
+xxh3:77d7cbfec3871b47

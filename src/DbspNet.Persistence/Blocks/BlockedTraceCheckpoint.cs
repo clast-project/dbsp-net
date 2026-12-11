@@ -229,7 +229,7 @@ internal static class BlockedTraceCheckpoint
     private const uint BlockSetMagic = 0x53424244; // "DBBS"
     // 3: each block's content checksum, and the manifest sealed (docs/design-robustness.md, Phase 2);
     // 2: each block's message length and codec (§5.26). Older sets carry no checksums and are refused.
-    private const int BlockSetVersion = 3;
+    internal const int BlockSetVersion = 3;
 
     /// <summary>A block set naming more files than this is written whole (raw) to one new file:
     /// a file stays alive while any block in it does, so without this a set would pin every file
@@ -420,7 +420,21 @@ internal static class BlockedTraceCheckpoint
     /// block's file and index entry (with the block's checksum).</summary>
     internal static (byte[] Meta, string[] Paths, (int File, RunBlock Index)[] Blocks) ParseBlockSet(string path, byte[] bytes)
     {
-        var payload = SealedFile.Open(path, bytes).ToArray();
+        byte[] payload;
+        try
+        {
+            payload = SealedFile.Open(path, bytes).ToArray();
+        }
+        catch (CorruptStateException) when (bytes.Length >= 8
+            && System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes) == BlockSetMagic
+            && System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(4)) is > 0 and < BlockSetVersion)
+        {
+            // An unsealed set of an older version is refused for its age, not reported as damage.
+            throw new InvalidDataException(
+                $"block set '{path}' is version {System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(4))}, " +
+                "written before content checksums (docs/design-robustness.md, Phase 2); this build does not read it, so start the program from empty state");
+        }
+
         using var r = new System.IO.BinaryReader(new System.IO.MemoryStream(payload), System.Text.Encoding.UTF8);
         if (r.ReadUInt32() != BlockSetMagic || r.ReadInt32() != BlockSetVersion)
         {

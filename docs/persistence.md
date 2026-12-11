@@ -171,6 +171,7 @@ out of (A) + (B) naturally.
 | Block-held traces checkpoint as run chains from their blocks, restore lazily | `BlockedTraceCheckpoint`, under the run layout, wherever `DBSPNET_TRACE_BLOCKS` holds a trace as blocks (default: all); under `stream` they are decoded and written whole |
 | Connector-driven checkpoints (state + source offsets) | `SnapshotCheckpointStore` (keeps 2 snapshots) |
 | Content checksums on every persisted byte; offline check | `ContentChecksum`, `SealedFile` (`DbspNet.Core.IO`); `CheckpointVerifier.VerifyAsync`; `DbspNet.Server verify <dir> [--quick]` |
+| Format compatibility: golden checkpoint corpus and policy | `tests/checkpoint-corpus/`, `CheckpointCorpusTests`; `scripts/regen-checkpoint-corpus.sh`; see "Format compatibility" |
 
 **Operating the run layout** (default since 2026-11-27; see
 [`design-durable-state.md`](design-durable-state.md), "Decision: runs are the default"):
@@ -230,7 +231,9 @@ old snapshot before it commits the new one.
 
 **Old checkpoints.** Snapshot manifest 6, parallel manifest 3, run format 5 (`DBSPRUN1`, 16-byte
 trailer), block set 2, journal 1 and WAL manifest 2 are refused with a message that they predate
-content checksums; the program starts from empty state (as for the earlier version bumps above).
+content checksums and that the program must start from empty state (as for the earlier version
+bumps above). The restore fails, and so does the deploy; nothing is discarded automatically. Each
+refusal is tested with bytes the last build before checksums wrote (see "Format compatibility").
 
 **Checking a store offline.** `DbspNet.Server verify <dir>` (or `CheckpointVerifier.VerifyAsync`)
 checks every committed snapshot directory, serial or parallel, and every checksum and
@@ -257,6 +260,97 @@ and parallel, run and stream layouts, uncompressed runs, restore and reshard: se
 and of spill files. Each flip must be flagged by verify, and the restore and later steps must either
 fail with a `CorruptStateException` naming the flipped file or (a block no later tick read) match
 the uncorrupted run. Must-kill mutants for each check are in `tests/mutants/checksums.toml`.
+
+### Format compatibility
+
+What a build reads, what it migrates, and when it stops reading a format. The six persisted formats
+are versioned independently: snapshot manifest (`manifest.json`), parallel manifest
+(`parallel.json`), run file, block set, tick journal and WAL manifest. A **generation** is one
+combination of their versions, named after them: `m7-p4-r6-b3-j2-w3` is snapshot manifest 7,
+parallel 4, run 6, block set 3, journal 2, WAL 3. Files without a version of their own (`runs.txt`,
+stream-layout op files, WAL segments) are covered by the manifest that lists them.
+
+**Policy (decided 2026-12-11).**
+
+- *Until the first tagged release:* a build reads the generation it writes and no other. That keeps
+  the freedom to change formats before anything is released; every break must be deliberate:
+  - a change to what a format means bumps that format's version (as every bump so far did), and
+    adds a corpus generation for the new versions;
+  - the replaced generation stays in the corpus, marked as no longer read, and its entries become
+    refusal tests;
+  - a refusal is an `InvalidDataException` raised before any state is restored, saying why and that
+    the program must start from empty state. The restore and the deploy fail; the operator removes
+    the store. The engine never discards state on its own, since re-ingesting from the sources
+    could duplicate output into a sink that does not truncate.
+- *From the first tagged release:*
+  - release N reads its own generation and release N−1's;
+  - it migrates by reading the old format and writing the current one at its next checkpoint (as a
+    stream-layout snapshot becomes runs today); old files are never rewritten in place;
+  - once N has written a checkpoint there is no rollback to N−1, which cannot read it; release
+    notes say so;
+  - support for a generation is dropped no earlier than the release after the last one that wrote
+    it, and dropping it turns its corpus entries into refusal tests.
+- *Never:* an older build reading a newer generation. Every reader checks for its exact version.
+  A field may be added without a bump only where an older reader that ignores it stays correct (the
+  manifest's `metadata` is the precedent).
+- *Plan drift counts as a break.* A checkpoint also pins the plan fingerprint (operator types in
+  order), the schema fingerprint and the partition and row hashes. If a compiler change makes the
+  same SQL compile to different operators or state, an old checkpoint is refused just as for a
+  format change. The corpus catches this: such a change either makes the new operator restore the
+  old one's state (`IFingerprintAlias` / `IFingerprintIdentity`) or is a deliberate break, with a
+  bump. This may be revisited if checkpoints come to store their plans as well as their state.
+
+**The corpus.** `tests/checkpoint-corpus/<generation>/` holds one directory per entry, each a store
+as the engine leaves it, and a `generation.json` (its versions, the recipe that wrote it, whether
+this build reads it, and for one it no longer reads, the text its refusal must contain). The
+entries, written by recipe 1 (`tests/DbspNet.Tests/Persistence/Corpus/CheckpointCorpus.cs`):
+
+| Entry | Program | Shape |
+|---|---|---|
+| `serial-runs`, `-lz4`, `-none` | mixed | run layout; zstd (the default), LZ4, uncompressed blocks |
+| `serial-runs-incremental` | mixed | two checkpoints; the second's chains extend the first's (a base run in `snap-5`, a delta in `snap-6`) |
+| `serial-stream` | mixed | stream layout |
+| `parallel-runs`, `parallel-stream` | mixed | 3 workers, one commit |
+| `window-blocksets` | window | window stores: large partitions as block sets, small ones in the record |
+| `journal` | journal | connector runner: a snapshot after batch 2, batch 3 only in the journal |
+| `wal` | mixed | WAL recorder: a snapshot at tick 3, then WAL segments to tick 6 |
+
+The mixed program has a block-held join, GROUP BY with exact and DOUBLE aggregates (whose per-group
+state is persisted), DISTINCT and TOP-K; the window program LAG, RANK and a framed SUM. A generation
+is about 360 KiB. Two generations are checked in: `m7-p4-r6-b3-j2-w3`, the current one, and
+`m6-p3-r5-b2-j1-w2`, written by the same recipe on `b287f16` (the last build before content
+checksums), which is no longer read.
+
+**What the tests require** (`CheckpointCorpusTests`, in every PR run, about a second):
+
+- each entry of a generation this build reads passes `DbspNet.Server verify` (full and `--quick`),
+  restores, and the ticks after it match an uninterrupted run of the same recipe; a parallel entry
+  is also re-sharded to 2 workers and does the same;
+- each entry of a generation no longer read is refused with its generation's refusal text, before
+  any tick is restored, and `verify` flags it; and every file of it with a version of its own is
+  refused by its own format's reader (a journal-only or WAL-only store has no pointer, so each
+  version check is reached), across all six formats and the pointer;
+- a generation exists for exactly the versions this build writes, and it is the only one read;
+- writing an entry twice gives the same bytes.
+
+Must-kill mutants for each check are in `tests/mutants/compat.toml` (21, all killed): each version
+bumped with no generation; symmetric format changes that every round-trip test passes (the seal tag,
+the checksum seed, the run and block-set magic, a manifest property name, the journal's `ticks`
+property name, the WAL segment name); each old-version refusal dropped; a timestamp in a manifest.
+
+**Changing a format.** Bump its version; run `scripts/regen-checkpoint-corpus.sh` (it refuses with
+any `DBSPNET_*` variable set, and refuses to overwrite a generation unless given `--force`, which
+is only for one not yet merged); set the replaced generation's `read` to false and its `refusal` to
+the text the new refusal message contains; commit both. Never edit recipe 1: the old generations'
+bytes and the oracle that judges them both come from it. A new shape is a new entry; a different
+program or input is a recipe 2 beside it.
+
+**Determinism.** The corpus is byte-identical when rewritten: inputs come from integer arithmetic,
+the writer runs with background compaction off and waits for post-commit cleanup, nothing
+persisted holds a time or a random value, and directory names come from ticks. One dependency is
+outside our control: a zstd or LZ4 library upgrade may compress differently. That changes only
+what a regeneration would write, not what is read, and a committed generation is not rewritten.
+`.gitattributes` marks the corpus as bytes, so no line-ending conversion can break a seal.
 
 ### Storage abstraction
 
@@ -547,3 +641,5 @@ checkpoints, and multi-stateful-op compositions
 (JOIN+GROUP BY, three-way JOIN, UNION+GROUP BY, LEFT JOIN+GROUP BY,
 recursive CTE+GROUP BY, plus a manifest assertion that
 `SnapshottedIndices` records every stateful op in plan order).
+Format compatibility is tested against the checked-in corpus (`CheckpointCorpusTests`; see
+"Format compatibility").

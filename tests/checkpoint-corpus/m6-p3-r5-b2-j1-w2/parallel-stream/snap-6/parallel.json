@@ -1,0 +1,9 @@
+{
+  "schema_version": 3,
+  "workers": 3,
+  "tick": 6,
+  "metadata": {
+    "connector.offsets": "[]"
+  },
+  "partition_hash": 1117521462
+}
