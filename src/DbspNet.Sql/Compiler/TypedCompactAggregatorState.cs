@@ -560,7 +560,12 @@ internal sealed class SortedValueCounts<T>
             return;
         }
 
-        idx = ~idx;
+        InsertAt(ci, c, ~idx, v, 1);
+    }
+
+    // Insert v, not present, at idx of chunk ci with the given count.
+    private void InsertAt(int ci, Chunk c, int idx, T v, long count)
+    {
         if (c.Size == c.Entries.Length)
         {
             if (c.Entries.Length < ChunkMax)
@@ -573,7 +578,7 @@ internal sealed class SortedValueCounts<T>
                 // only lands past a chunk's end on the last chunk: start a new
                 // chunk instead of splitting, so the full one stays full.
                 var top = new Chunk(MinCapacity);
-                top.Entries[0] = new Entry { Value = v, Count = 1 };
+                top.Entries[0] = new Entry { Value = v, Count = count };
                 top.Size = 1;
                 InsertChunk(_chunkCount, top);
                 DistinctCount++;
@@ -583,7 +588,7 @@ internal sealed class SortedValueCounts<T>
             {
                 // Prepending below the bottom: likewise.
                 var bottom = new Chunk(MinCapacity);
-                bottom.Entries[0] = new Entry { Value = v, Count = 1 };
+                bottom.Entries[0] = new Entry { Value = v, Count = count };
                 bottom.Size = 1;
                 InsertChunk(0, bottom);
                 DistinctCount++;
@@ -612,7 +617,7 @@ internal sealed class SortedValueCounts<T>
             Array.Copy(c.Entries, idx, c.Entries, idx + 1, c.Size - idx);
         }
 
-        c.Entries[idx] = new Entry { Value = v, Count = 1 };
+        c.Entries[idx] = new Entry { Value = v, Count = count };
         c.Size++;
         DistinctCount++;
     }
@@ -641,6 +646,13 @@ internal sealed class SortedValueCounts<T>
             return true;
         }
 
+        RemoveAt(ci, c, idx);
+        return true;
+    }
+
+    // Remove the entry at idx of chunk ci.
+    private void RemoveAt(int ci, Chunk c, int idx)
+    {
         c.Size--;
         if (idx < c.Size)
         {
@@ -660,8 +672,41 @@ internal sealed class SortedValueCounts<T>
                 MergeSmall(ci);
             }
         }
+    }
 
-        return true;
+    /// <summary>
+    /// Positive-net mode, for MIN/MAX under DBSPNET_SIGNED_INPUTS (#25): add <paramref name="weight"/>
+    /// to <paramref name="v"/>'s summed weight (zero when absent) and return the sum. Only a positive
+    /// sum is kept, so <see cref="Min"/> and <see cref="Max"/> are the present extremes; the caller
+    /// keeps a negative one elsewhere. Not to be mixed with <see cref="Add"/> / <see cref="Remove"/>,
+    /// which count rows.
+    /// </summary>
+    public long AddPositive(T v, long weight)
+    {
+        var ci = _chunkCount == 1 ? 0 : ChunkFor(v);
+        var c = _chunks[ci];
+        var idx = c.Size == 0 ? ~0 : Search(c, v);
+        if (idx < 0)
+        {
+            if (weight > 0)
+            {
+                InsertAt(ci, c, ~idx, v, weight);
+            }
+
+            return weight;
+        }
+
+        var after = checked(c.Entries[idx].Count + weight);
+        if (after <= 0)
+        {
+            RemoveAt(ci, c, idx);
+        }
+        else
+        {
+            c.Entries[idx].Count = after;
+        }
+
+        return after;
     }
 
     // Merge chunk ci into its smaller neighbour when the two fit in half a chunk,

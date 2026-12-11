@@ -80,8 +80,8 @@ expect  = "killed"
 [[mutant]]
 id      = "sql-sum-all-null-is-zero-compute"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
-find    = "return any ? sum : null;"
-replace = "return any || sum == 0 ? sum : null;"
+find    = "return SumPresence.Present(_summedWeight, any, n) ? sum : null;"
+replace = "return SumPresence.Present(_summedWeight, any, n) || sum == 0 ? sum : null;"
 count   = 2
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomQueryPbtTests|FullyQualifiedName~DbspNet.Tests.Sql.WindowAggregateTests"
 expect  = "killed"
@@ -89,7 +89,7 @@ expect  = "killed"
 [[mutant]]
 id      = "sql-sum-all-null-is-zero-update"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
-find    = "return s.DistinctNonNullRows > 0 ? (object)s.Sum : null;"
+find    = "return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)s.Sum : null;"
 replace = "return (object)s.Sum;"
 count   = 2
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
@@ -221,7 +221,7 @@ expect  = "killed"
 [[mutant]]
 id      = "typed-sum-nullable-all-null-is-zero-update"
 file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
-find    = "return s.DistinctNonNullRows > 0 ? (object)s.Sum : null;"
+find    = "return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)s.Sum : null;"
 replace = "return (object)s.Sum;"
 count   = 2
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
@@ -817,22 +817,6 @@ expect  = "killed"
 
 # Random-program fix 4, undone: a presence aggregate's join input pruned under signed inputs.
 [[mutant]]
-id      = "opt-signed-join-pruning-ignores-presence"
-file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
-find    = "&& HasPresenceAggregate(agg) && !NonLinearNarrowingAllowed(join))"
-replace = "&& HasPresenceAggregate(agg) && !NonLinearNarrowingAllowed(join) && Environment.ProcessorCount < 0)"
-tests   = "FullyQualifiedName~RandomProgramFindingsTests.SignedInputs_AggregateOverAJoin"
-expect  = "killed"
-
-[[mutant]]
-id      = "opt-signed-nullable-sum-not-presence"
-file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
-find    = "if (call.Kind == AggregateKind.Sum && call.Argument is { Type.Nullable: true })"
-replace = "if (call.Kind == AggregateKind.Sum && call.Argument is { Type.Nullable: true } && Environment.ProcessorCount < 0)"
-tests   = "FullyQualifiedName~RandomProgramFindingsTests.SignedInputs_AggregateOverAJoin|FullyQualifiedName~DbspNet.Tests.Sql.InputContractTests"
-expect  = "killed"
-
-[[mutant]]
 id      = "opt-signed-outer-join-pruned"
 file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
 find    = "|| (join.JoinType != JoinType.Inner && (join.Residual is not null || SignedInputsMode.Enabled)))"
@@ -849,10 +833,8 @@ find    = '''
 replace = '''
             if (call.Kind is AggregateKind.Max
                 or AggregateKind.ApproxCountDistinct or AggregateKind.CountDistinct)'''
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NonLinearNarrowingTests|FullyQualifiedName~DbspNet.Tests.Sql.PlanOptimizerTests"
-expect  = "open"
-issue   = 25
-reason  = "Narrowing MIN's input only changes a result when two rows that differ in a dropped column cancel (+1, -1), which needs DBSPNET_SIGNED_INPUTS; the written plan's MIN then sees the +1 row's value (per-row presence) and the narrowed one does not (per-value presence). Which rule is right is #25; a test pinning the per-row answer for MIN would decide it."
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NonLinearNarrowingTests|FullyQualifiedName~DbspNet.Tests.Sql.PlanOptimizerTests|FullyQualifiedName~SignedPresenceTests.Narrowing"
+expect  = "killed"
 
 [[mutant]]
 id      = "positivity-scan-ignores-append-only"
@@ -876,6 +858,222 @@ file    = "src/DbspNet.Sql/Optimizer/PlanWeightPositivity.cs"
 find    = "SemiJoinPlan sj => IsNonNegative(sj.Input, activeCtes),"
 replace = "SemiJoinPlan => true,"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SemiJoinWeightPositivityTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Per-value presence under DBSPNET_SIGNED_INPUTS (#25, decided 2026-12-10;
+# Compiler/SignedPresenceAggregators.cs and the compilers' switches). Each reverts one path to
+# the per-row rule, or bends the per-value rule; SignedPresenceTests compares the plain and the
+# projected view on every engine against the batch oracle.
+
+# The structural compilers build the per-row MIN/MAX under the setting.
+[[mutant]]
+id      = "signed-minmax-structural-per-row"
+file    = "src/DbspNet.Sql/Compiler/StructuralCompactAggregatorState.cs"
+find    = "=> SignedInputsMode.Enabled ? new SqlMinMaxPerValueAggregator(argExtract, wantMin)"
+replace = "=> Environment.ProcessorCount < 0 ? new SqlMinMaxPerValueAggregator(argExtract, wantMin)"
+tests   = "FullyQualifiedName~SignedPresenceTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "signed-countdistinct-structural-per-row"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''
+                return SignedInputsMode.Enabled
+                    ? new SqlCountDistinctPerValueAggregator('''
+replace = '''
+                return Environment.ProcessorCount < 0
+                    ? new SqlCountDistinctPerValueAggregator('''
+tests   = "FullyQualifiedName~SignedPresenceTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "signed-approx-distinct-structural-per-row"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''
+                return SignedInputsMode.Enabled
+                    ? new SqlApproxCountDistinctPerValueAggregator('''
+replace = '''
+                return Environment.ProcessorCount < 0
+                    ? new SqlApproxCountDistinctPerValueAggregator('''
+tests   = "FullyQualifiedName~SignedPresenceTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "signed-sum-structural-per-row"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable);"
+replace = "summedWeightPresence: false);"
+tests   = "FullyQualifiedName~SignedPresenceTests"
+expect  = "killed"
+
+# The typed compiler builds the per-row forms under the setting.
+[[mutant]]
+id      = "signed-minmax-typed-per-row"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = '''
+        if (SignedInputsMode.Enabled)
+        {
+            return BuildNullableExtractor(call.Argument, inputRowType, underlyingClr) is { } unboxed'''
+replace = '''
+        if (Environment.ProcessorCount < 0)
+        {
+            return BuildNullableExtractor(call.Argument, inputRowType, underlyingClr) is { } unboxed'''
+tests   = "FullyQualifiedName~SignedPresenceTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "signed-countdistinct-typed-per-row"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = '''
+        if (SignedInputsMode.Enabled)
+        {
+            var underlying = TypedExpressionCompiler.UnderlyingType(built.Type);'''
+replace = '''
+        if (Environment.ProcessorCount < 0)
+        {
+            var underlying = TypedExpressionCompiler.UnderlyingType(built.Type);'''
+tests   = "FullyQualifiedName~SignedPresenceTests"
+expect  = "killed"
+
+# The shared (per-row) COUNT(DISTINCT) tables kept under the setting.
+[[mutant]]
+id      = "signed-shared-distinct-per-row"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "if (CompactAggregatorStateMode.CompactDistinct && !SignedInputsMode.Enabled)"
+replace = "if (CompactAggregatorStateMode.CompactDistinct)"
+tests   = "FullyQualifiedName~SignedPresenceTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "signed-approx-distinct-typed-per-row"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = '''
+        var open = SignedInputsMode.Enabled
+            ? typeof(TypedApproxCountDistinctPerValueAggregator<>)'''
+replace = '''
+        var open = Environment.ProcessorCount < 0
+            ? typeof(TypedApproxCountDistinctPerValueAggregator<>)'''
+tests   = "FullyQualifiedName~SignedPresenceTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "signed-sum-typed-per-row"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "? Activator.CreateInstance(closed, widened, SignedInputsMode.Enabled)"
+replace = "? Activator.CreateInstance(closed, widened, false)"
+count   = 2
+tests   = "FullyQualifiedName~SignedPresenceTests"
+expect  = "killed"
+
+# Feldera's MIN/MAX rule (non-zero) in place of the decided one (positive): a value held only at
+# -1 becomes present.
+[[mutant]]
+id      = "value-weights-nonzero-is-present"
+file    = "src/DbspNet.Sql/Compiler/SignedPresenceAggregators.cs"
+find    = '''
+        if (before > 0 == after > 0)
+        {
+            return;
+        }
+
+        if (after > 0)'''
+replace = '''
+        if ((before != 0) == (after != 0))
+        {
+            return;
+        }
+
+        if (after != 0)'''
+tests   = "FullyQualifiedName~SignedPresenceTests"
+expect  = "killed"
+
+# The typed sorted run keeps a value whose summed weight went below zero, so MIN/MAX can take it.
+[[mutant]]
+id      = "sorted-run-keeps-negative"
+file    = "src/DbspNet.Sql/Compiler/TypedCompactAggregatorState.cs"
+find    = "        if (after <= 0)"
+replace = "        if (after == 0)"
+tests   = "FullyQualifiedName~SignedPresenceTests|FullyQualifiedName~CompactAggregatorStateTests.SignedPositiveRun"
+expect  = "killed"
+
+# A value's negative summed weight forgotten, so a later +1 makes it present.
+[[mutant]]
+id      = "negative-weights-forgotten"
+file    = "src/DbspNet.Sql/Compiler/SignedPresenceAggregators.cs"
+find    = "            (negative ??= new Dictionary<T, long>())[v] = after;"
+replace = "            negative ??= new Dictionary<T, long>();"
+tests   = "FullyQualifiedName~SignedPresenceTests|FullyQualifiedName~CompactAggregatorStateTests.SignedPositiveRun"
+expect  = "killed"
+
+# A value whose summed weight drops to zero stays the MIN/MAX.
+[[mutant]]
+id      = "value-weights-keeps-absent-extreme"
+file    = "src/DbspNet.Sql/Compiler/SignedPresenceAggregators.cs"
+find    = "            _present?.Remove(value);"
+replace = "            _ = value;"
+tests   = "FullyQualifiedName~SignedPresenceTests"
+expect  = "killed"
+
+# The rescan takes the per-row fold even when a weight is not positive.
+[[mutant]]
+id      = "value-weights-rescan-per-row"
+file    = "src/DbspNet.Sql/Compiler/SignedPresenceAggregators.cs"
+find    = '''
+            if (!Z64.IsPositive(w))
+            {
+                return false;
+            }'''
+replace = '''
+            if (Environment.ProcessorCount < 0)
+            {
+                return false;
+            }'''
+tests   = "FullyQualifiedName~SignedPresenceTests"
+expect  = "killed"
+
+# SUM's summed-weight NULL rule (SumPresence, shared by the structural and typed SUMs) dropped
+# from the rescan, and from each incremental fold.
+[[mutant]]
+id      = "sum-summed-presence-compute"
+file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
+find    = "public static bool Present(bool summedWeight, bool any, long summed) => summedWeight ? summed != 0 : any;"
+replace = "public static bool Present(bool summedWeight, bool any, long summed) => any;"
+tests   = "FullyQualifiedName~SignedPresenceTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sum-summed-presence-update"
+file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
+find    = '''
+        if (summedWeight)
+        {
+            presence = checked(presence + w);'''
+replace = '''
+        if (Environment.ProcessorCount < 0)
+        {
+            presence = checked(presence + w);'''
+tests   = "FullyQualifiedName~SignedPresenceTests"
+expect  = "killed"
+
+# The typed linear aggregates switched on under the setting: their DOUBLE state is dropped when the
+# non-NULL count passes through zero with rows left.
+[[mutant]]
+id      = "signed-linear-aggregates-on"
+file    = "src/DbspNet.Sql/Compiler/TypedLinearAggregators.cs"
+find    = "get => !_disabled && !SignedInputsMode.Enabled;"
+replace = "get => !_disabled;"
+tests   = "FullyQualifiedName~SignedPresenceTests.DoubleSumThroughAZeroCount"
+expect  = "killed"
+
+# PR #22's guard restored: under the setting, a presence aggregate over a signed input is not
+# narrowed.
+[[mutant]]
+id      = "opt-signed-presence-blocks-narrowing"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "return NonLinearNarrowingMode.Mode == NonLinearNarrowing.Never;"
+replace = "return !NonLinearNarrowingAllowed(input);"
+tests   = "FullyQualifiedName~SignedPresenceTests.Narrowing"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------

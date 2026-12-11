@@ -1,5 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Tests.EndToEnd.RandomPrograms;
 
@@ -60,6 +61,41 @@ public sealed class WindowFrameAggregateTests
                 (new object?[] { 1, 4, 1L, 0 }, 1L), (new object?[] { 2, 5, 1L, 0 }, 1L), (new object?[] { 2, 3, 2L, 0 }, -1L)])]);
         Assert.Equal("(n1, n1, n4, n1)x1 (n2, n1, ∅, n0)x1 (n2, n2, ∅, n0)x-1", Final(program));
         AllEnginesAgree(program);
+    }
+
+    /// <summary>
+    /// The chunked fold's zero-frame gate, under signed inputs with only aggregates that keep exact
+    /// partials (COUNT; signed MIN/MAX have none since #25, and SUM none at all): the frame of y = 2
+    /// holds x = 5 at +1 and a NULL x at -1, so its weights sum to zero and it takes the empty values,
+    /// though COUNT(x)'s own rule alone would give 1.
+    /// </summary>
+    [Fact]
+    public void SignedInputs_ChunkedCounts_OfAZeroFrame_TakeTheEmptyValues()
+    {
+        using var blocks = TraceBlocksMode.Use(join: false, window: true);
+        using var chunks = TraceBlocksMode.UseChunks(promoteRows: 2, chunkRows: 2);
+        const string Sql = "SELECT k, y, COUNT(x) OVER (PARTITION BY k ORDER BY y) AS c, COUNT(*) OVER (PARTITION BY k ORDER BY y) AS n FROM a";
+        var program = Program(Sql, signed: true,
+            [new Push("a", [
+                (new object?[] { 1, 5, 1L, 0 }, 1L), (new object?[] { 1, null, 2L, 0 }, -1L), (new object?[] { 1, 7, 3L, 0 }, 1L),
+                (new object?[] { 1, 9, 4L, 0 }, 1L), (new object?[] { 1, 8, 5L, 0 }, 1L), (new object?[] { 1, 6, 6L, 0 }, 1L)])],
+            [A([1, 4, 7L])]);
+        Assert.Equal("(n1, n1, n1, n1)x1 (n1, n2, n0, n0)x-1 (n1, n3, n2, n1)x1 (n1, n4, n3, n2)x1 (n1, n5, n4, n3)x1 (n1, n6, n5, n4)x1 (n1, n7, n6, n5)x1", Final(program));
+        AllEnginesAgree(program);
+    }
+
+    /// <summary>The per-row MIN partial reads only rows of positive weight. Under signed inputs MIN
+    /// compiles per value without partials since #25, so no program reaches a negative weight here;
+    /// the default build's frames hold none.</summary>
+    [Fact]
+    public void MinPartial_SkipsARowOfNonPositiveWeight()
+    {
+        var min = new DbspNet.Sql.Compiler.SqlMinMaxAggregator(r => r[0], wantMin: true);
+        var acc = min.PartialNew();
+        min.PartialAdd(acc, new StructuralRow([3L]), -1);
+        min.PartialAdd(acc, new StructuralRow([4L]), 0);
+        min.PartialAdd(acc, new StructuralRow([5L]), 1);
+        Assert.Equal(5L, min.PartialResult(acc));
     }
 
     /// <summary>AVG over a frame whose x are all NULL is NULL, not 0 / 0.</summary>

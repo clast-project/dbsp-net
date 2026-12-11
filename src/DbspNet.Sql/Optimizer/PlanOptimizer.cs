@@ -464,7 +464,12 @@ public static class PlanOptimizer
         // `append_only` tables, or a sign-laundering DISTINCT / aggregate below.
         // The mode overrides that verdict in both directions for the A/B benchmarks
         // and for callers whose schemas predate the property.
-        if (HasPresenceAggregate(agg) && !NonLinearNarrowingAllowed(agg.Input))
+        //
+        // DBSPNET_SIGNED_INPUTS compiles per-value forms of these aggregates (#25,
+        // SignedPresenceAggregators.cs): each result is a function of the weights summed per
+        // (group, argument value), which a narrowing that keeps the keys and arguments does not
+        // change. So under the setting they never block it.
+        if (PresenceBlocksNarrowing(agg, agg.Input))
         {
             return agg;
         }
@@ -565,33 +570,26 @@ public static class PlanOptimizer
     }
 
     /// <summary>
-    /// <see cref="HasNonLinearAggregate"/>, plus, under <c>DBSPNET_SIGNED_INPUTS</c>, a SUM over a
-    /// NULLable argument: the exact SUM is NULL unless some row with a non-NULL argument has
-    /// non-zero weight (docs/design-state-representation.md §4G.1), a presence test that a
-    /// narrowing projection changes once rows of cancelling weight collapse. Without the setting
-    /// no integrated weight is negative (docs/input-contract.md row A) and SUM is linear.
+    /// Whether the aggregate's presence aggregates (MIN, MAX, COUNT(DISTINCT),
+    /// APPROX_COUNT_DISTINCT) forbid narrowing <paramref name="input"/>. The default build's forms
+    /// test presence per row, so <see cref="NonLinearNarrowingMode"/> decides (by default: only a
+    /// provably non-negative input narrows). Under <c>DBSPNET_SIGNED_INPUTS</c> they test it per
+    /// value (#25), and narrowing is exact for any signed input; only an explicit
+    /// <see cref="NonLinearNarrowing.Never"/> still holds it back.
     /// </summary>
-    private static bool HasPresenceAggregate(AggregatePlan agg)
+    private static bool PresenceBlocksNarrowing(AggregatePlan agg, LogicalPlan input)
     {
-        if (HasNonLinearAggregate(agg))
-        {
-            return true;
-        }
-
-        if (!SignedInputsMode.Enabled)
+        if (!HasNonLinearAggregate(agg))
         {
             return false;
         }
 
-        foreach (var call in agg.Aggregates)
+        if (SignedInputsMode.Enabled)
         {
-            if (call.Kind == AggregateKind.Sum && call.Argument is { Type.Nullable: true })
-            {
-                return true;
-            }
+            return NonLinearNarrowingMode.Mode == NonLinearNarrowing.Never;
         }
 
-        return false;
+        return !NonLinearNarrowingAllowed(input);
     }
 
     private static bool NonLinearNarrowingAllowed(LogicalPlan aggregateInput) =>
@@ -654,20 +652,13 @@ public static class PlanOptimizer
             return parent;
         }
 
-        // DBSPNET_SIGNED_INPUTS: pruning an aggregate's join input narrows the aggregate's input,
-        // so it is held to NarrowAggregateInput's rule. The exact MIN, MAX, COUNT(DISTINCT) and
-        // NULLable SUM test whether some row carrying a value has positive (non-zero) weight; two
-        // join rows that differ only in a pruned column, at +1 and -1, cancel once narrowed and
-        // the value drops out (found by the random-program oracles, docs/design-robustness.md
-        // Phase 1). Without the setting no integrated weight is negative and pruning is exact. A
-        // Project parent stays prunable: its output is the same whether or not its input was.
-        if (SignedInputsMode.Enabled && parent is AggregatePlan agg
-            && HasPresenceAggregate(agg) && !NonLinearNarrowingAllowed(join))
-        {
-            return parent;
-        }
+        // An aggregate parent's presence aggregates (MIN, MAX, COUNT(DISTINCT)) don't hold the
+        // pruning back. Without DBSPNET_SIGNED_INPUTS no integrated weight is negative, so it is
+        // exact; under the setting they decide presence per value (#25), which depends only on
+        // the weights summed per (group, argument value) that pruning preserves. (PR #22 stopped
+        // this pruning under the setting while they still tested presence per row.)
 
-        // DBSPNET_SIGNED_INPUTS, likewise for errors: two rows that differ only in a pruned column,
+        // DBSPNET_SIGNED_INPUTS, for errors: two rows that differ only in a pruned column,
         // at +1 and -1, cancel once narrowed, so an expression over them that would raise a data
         // error (a checked INTEGER overflow, a bad cast) in the plan as written is never evaluated.
         // So a join whose residual, or whose parent's expressions, may raise keeps its whole rows

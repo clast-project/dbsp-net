@@ -9,8 +9,9 @@ namespace DbspNet.Tests.EndToEnd.RandomPrograms;
 /// <para>
 /// Well-formed mode (the default build): a delete removes a live row, so no integrated weight
 /// goes negative (docs/input-contract.md row A). Signed mode (<c>DBSPNET_SIGNED_INPUTS=on</c>)
-/// also deletes rows that were never inserted. In both modes, a push that puts a NULL in table
-/// <c>c</c> (NOT NULL, row C) or a negative weight on <c>d</c> (append_only, row B) is marked
+/// also deletes rows that were never inserted, half of them a live row with one column changed.
+/// In both modes, a push that puts a NULL in table <c>c</c> (NOT NULL, row C) or a negative weight
+/// on <c>d</c> (append_only, row B) is marked
 /// <see cref="Push.Violates"/>: the engines must reject it, which is correct behaviour.
 /// </para>
 /// </summary>
@@ -117,8 +118,11 @@ internal sealed class StreamGenerator(Random r, TypeFamily f, bool signed)
 
                 case 8 when signed:
                     {
-                        // A retraction of a row that was (most likely) never inserted.
-                        var row = Fresh(table);
+                        // A retraction of a row that was (most likely) never inserted. Half the time
+                        // it is a live row with one column changed: rows at +1 and -1 that differ in
+                        // one column are what tells per-row from per-value presence (#25), and what
+                        // an optimizer narrowing that drops the column collapses.
+                        var row = live.Count > 0 && r.Next(2) == 0 ? Mutate(table, live[r.Next(live.Count)]) : Fresh(table);
                         var w = r.Next(3) == 0 ? 2 : 1;
                         changes.Add((row, -w));
                         RemoveCopies(live, row, w);

@@ -31,8 +31,10 @@ internal static class LinearAggregateMode
 
     internal static bool Enabled
     {
-        // DBSPNET_SIGNED_INPUTS keeps the trace-backed aggregates, which stay exact when an
-        // integrated row weight is negative (docs/input-contract.md row A).
+        // DBSPNET_SIGNED_INPUTS keeps the trace-backed aggregates (docs/input-contract.md row A).
+        // Its COUNT(DISTINCT) and NULLable SUM rules are the setting's since #25, but a DOUBLE
+        // accumulator drops its group when the non-NULL count reaches zero (IsZero), which loses
+        // the sum once a negative weight lets the count pass through zero with rows left.
         get => !_disabled && !SignedInputsMode.Enabled;
         set => _disabled = !value;
     }

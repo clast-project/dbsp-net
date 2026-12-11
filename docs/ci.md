@@ -176,8 +176,9 @@ keeps no cached state for groups of 8 rows or fewer, so a checkpoint mutant surv
 with small groups; that is a missing test, not an equivalent mutant):
 
 - `expect = "equivalent"` with a `reason`: no observable result can change.
-- `expect = "open"` with the `issue` it waits on: the mutant touches an undecided semantic question
-  (#25 signed presence, today).
+- `expect = "open"` with the `issue` it waits on: the mutant touches an undecided semantic question.
+  None is open today; the last, `opt-min-not-presence`, became must-kill when #25 (signed
+  presence) was decided.
 
 Both still run every week without failing the job; if one is ever killed, the summary says the
 exemption can go.

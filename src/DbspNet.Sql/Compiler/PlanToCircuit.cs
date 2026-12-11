@@ -5944,18 +5944,27 @@ public static partial class PlanToCircuit
                 return new SqlCountStarAggregator();
             case AggregateKind.Count:
                 return new SqlCountAggregator(ExpressionCompiler.CompileScalar(call.Argument!));
+            // DBSPNET_SIGNED_INPUTS: the presence aggregates sum each value's weights (#25,
+            // SignedPresenceAggregators.cs); the default build keeps the per-row forms.
             case AggregateKind.CountDistinct:
-                return new SqlCountDistinctAggregator(
-                    ExpressionCompiler.CompileScalar(call.Argument!));
+                return SignedInputsMode.Enabled
+                    ? new SqlCountDistinctPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!))
+                    : new SqlCountDistinctAggregator(ExpressionCompiler.CompileScalar(call.Argument!));
             case AggregateKind.ApproxCountDistinct:
-                return new SqlApproxCountDistinctAggregator(
-                    ExpressionCompiler.CompileScalar(call.Argument!));
+                return SignedInputsMode.Enabled
+                    ? new SqlApproxCountDistinctPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!))
+                    : new SqlApproxCountDistinctAggregator(ExpressionCompiler.CompileScalar(call.Argument!));
             case AggregateKind.ApproxPercentile:
                 return DdSketchSupport.BuildStructuralPercentile(call);
             case AggregateKind.Sum:
+                // A NULLable argument's SUM takes DBSPNET_SIGNED_INPUTS's summed-weight NULL rule
+                // (#25), as in the typed compiler. A NOT NULL argument's summed weight is the
+                // group's total, whose zero drops the group (or, in a frame or global aggregate,
+                // takes the empty values) before SUM's rule is read.
                 return new SqlSumAggregator(
                     ExpressionCompiler.CompileScalar(call.Argument!),
-                    call.ResultType);
+                    call.ResultType,
+                    summedWeightPresence: SignedInputsMode.Enabled && call.Argument!.Type.Nullable);
             case AggregateKind.Min:
                 return StructuralCompactAggregatorStateMode.BuildMinMax(
                     ExpressionCompiler.CompileScalar(call.Argument!),

@@ -436,10 +436,14 @@ internal sealed class TypedSumLongNullableAggregator<TIn> : TypedSqlAggregator<T
     where TIn : notnull
 {
     private readonly Func<TIn, long?> _argExtract;
+    private readonly bool _summedWeight;
 
-    public TypedSumLongNullableAggregator(Func<TIn, long?> argExtract)
+    /// <param name="summedWeightPresence">DBSPNET_SIGNED_INPUTS: NULL iff the non-NULL rows' summed
+    /// weight is zero (see <see cref="SqlSumAggregator"/>).</param>
+    public TypedSumLongNullableAggregator(Func<TIn, long?> argExtract, bool summedWeightPresence)
     {
         _argExtract = argExtract;
+        _summedWeight = summedWeightPresence;
     }
 
     private sealed class SumState
@@ -454,15 +458,17 @@ internal sealed class TypedSumLongNullableAggregator<TIn> : TypedSqlAggregator<T
     {
         long sum = 0;
         var any = false;
+        long n = 0;
         foreach (var (row, w) in rows)
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             sum = checked(sum + v.GetValueOrDefault() * w.Value);
             any = true;
+            n = checked(n + w.Value);
         }
 
-        return any ? (object)sum : null;
+        return SumPresence.Present(_summedWeight, any, n) ? (object)sum : null;
     }
 
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
@@ -472,15 +478,12 @@ internal sealed class TypedSumLongNullableAggregator<TIn> : TypedSqlAggregator<T
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
-            var afterW = after.WeightOf(row).Value;
-            var beforeW = afterW - w.Value;
             s.Sum = checked(s.Sum + v.GetValueOrDefault() * w.Value);
-            if (beforeW == 0 && afterW != 0) s.DistinctNonNullRows++;
-            else if (beforeW != 0 && afterW == 0) s.DistinctNonNullRows--;
+            SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, row, w.Value, after);
         }
 
         state = s;
-        return s.DistinctNonNullRows > 0 ? (object)s.Sum : null;
+        return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)s.Sum : null;
     }
 }
 
@@ -489,10 +492,14 @@ internal sealed class TypedSumDoubleNullableAggregator<TIn> : TypedSqlAggregator
     where TIn : notnull
 {
     private readonly Func<TIn, double?> _argExtract;
+    private readonly bool _summedWeight;
 
-    public TypedSumDoubleNullableAggregator(Func<TIn, double?> argExtract)
+    /// <param name="summedWeightPresence">DBSPNET_SIGNED_INPUTS: NULL iff the non-NULL rows' summed
+    /// weight is zero (see <see cref="SqlSumAggregator"/>).</param>
+    public TypedSumDoubleNullableAggregator(Func<TIn, double?> argExtract, bool summedWeightPresence)
     {
         _argExtract = argExtract;
+        _summedWeight = summedWeightPresence;
     }
 
     private sealed class SumState
@@ -507,15 +514,17 @@ internal sealed class TypedSumDoubleNullableAggregator<TIn> : TypedSqlAggregator
     {
         double sum = 0;
         var any = false;
+        long n = 0;
         foreach (var (row, w) in rows)
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             sum += v.GetValueOrDefault() * w.Value;
             any = true;
+            n = checked(n + w.Value);
         }
 
-        return any ? (object)sum : null;
+        return SumPresence.Present(_summedWeight, any, n) ? (object)sum : null;
     }
 
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
@@ -525,15 +534,12 @@ internal sealed class TypedSumDoubleNullableAggregator<TIn> : TypedSqlAggregator
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
-            var afterW = after.WeightOf(row).Value;
-            var beforeW = afterW - w.Value;
             s.Sum += v.GetValueOrDefault() * w.Value;
-            if (beforeW == 0 && afterW != 0) s.DistinctNonNullRows++;
-            else if (beforeW != 0 && afterW == 0) s.DistinctNonNullRows--;
+            SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, row, w.Value, after);
         }
 
         state = s;
-        return s.DistinctNonNullRows > 0 ? (object)s.Sum : null;
+        return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)s.Sum : null;
     }
 
     public override bool CanPersistState => true;
@@ -557,10 +563,14 @@ internal sealed class TypedSumDecimalNullableAggregator<TIn> : TypedSqlAggregato
     where TIn : notnull
 {
     private readonly Func<TIn, Decimal128?> _argExtract;
+    private readonly bool _summedWeight;
 
-    public TypedSumDecimalNullableAggregator(Func<TIn, Decimal128?> argExtract)
+    /// <param name="summedWeightPresence">DBSPNET_SIGNED_INPUTS: NULL iff the non-NULL rows' summed
+    /// weight is zero (see <see cref="SqlSumAggregator"/>).</param>
+    public TypedSumDecimalNullableAggregator(Func<TIn, Decimal128?> argExtract, bool summedWeightPresence)
     {
         _argExtract = argExtract;
+        _summedWeight = summedWeightPresence;
     }
 
     private sealed class SumState
@@ -575,15 +585,17 @@ internal sealed class TypedSumDecimalNullableAggregator<TIn> : TypedSqlAggregato
     {
         Int256 sum = Int256.Zero;
         var any = false;
+        long n = 0;
         foreach (var (row, w) in rows)
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             sum += (Int256)v.GetValueOrDefault().Mantissa * w.Value;
             any = true;
+            n = checked(n + w.Value);
         }
 
-        return any ? (object)DecimalRuntime.NarrowToDecimal128(sum) : null;
+        return SumPresence.Present(_summedWeight, any, n) ? (object)DecimalRuntime.NarrowToDecimal128(sum) : null;
     }
 
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
@@ -593,15 +605,12 @@ internal sealed class TypedSumDecimalNullableAggregator<TIn> : TypedSqlAggregato
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
-            var afterW = after.WeightOf(row).Value;
-            var beforeW = afterW - w.Value;
             s.Sum += (Int256)v.GetValueOrDefault().Mantissa * w.Value;
-            if (beforeW == 0 && afterW != 0) s.DistinctNonNullRows++;
-            else if (beforeW != 0 && afterW == 0) s.DistinctNonNullRows--;
+            SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, row, w.Value, after);
         }
 
         state = s;
-        return s.DistinctNonNullRows > 0
+        return SumPresence.Present(_summedWeight, s.DistinctNonNullRows)
             ? (object)DecimalRuntime.NarrowToDecimal128(s.Sum)
             : null;
     }
@@ -1340,5 +1349,30 @@ internal sealed class TypedCompositeAggregator<TIn, TAgg> : IAggregator<TIn, TAg
         }
 
         state = slots;
+    }
+}
+
+/// <summary>The NULL rule of the trace-backed nullable SUMs. By default: NULL iff no non-NULL row
+/// has non-zero weight (a per-row count kept from the trace). Under DBSPNET_SIGNED_INPUTS (#25):
+/// NULL iff the non-NULL rows' summed weight is zero, which needs no trace lookup.</summary>
+internal static class SumPresence
+{
+    public static bool Present(bool summedWeight, bool any, long summed) => summedWeight ? summed != 0 : any;
+
+    public static bool Present(bool summedWeight, long presence) => summedWeight ? presence != 0 : presence > 0;
+
+    public static void Track<TRow>(bool summedWeight, ref long presence, TRow row, long w, IMultiset<TRow, Z64> after)
+        where TRow : notnull
+    {
+        if (summedWeight)
+        {
+            presence = checked(presence + w);
+            return;
+        }
+
+        var afterW = after.WeightOf(row).Value;
+        var beforeW = afterW - w;
+        if (beforeW == 0 && afterW != 0) presence++;
+        else if (beforeW != 0 && afterW == 0) presence--;
     }
 }
