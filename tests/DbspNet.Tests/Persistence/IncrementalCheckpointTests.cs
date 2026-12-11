@@ -351,6 +351,10 @@ public class IncrementalCheckpointTests
 
             var e = await Assert.ThrowsAsync<DbspNet.Core.IO.CorruptStateException>(async () => await Snapshot.WriteAsync(p.Circuit, fs, retainCount: 1));
             Assert.Contains(e.Path, inputs);
+
+            // A retry with nothing changed fails the same way: it must not commit the damaged chain.
+            var again = await Assert.ThrowsAsync<DbspNet.Core.IO.CorruptStateException>(async () => await Snapshot.WriteAsync(p.Circuit, fs, retainCount: 1));
+            Assert.Equal(e.Path, again.Path);
         }
         finally
         {

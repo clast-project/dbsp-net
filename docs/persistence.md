@@ -224,7 +224,8 @@ eager state, and for lazy state (the run layout) on the cold read that first nee
 inside the step, which fails with the `CorruptStateException` (under parallel, as the worker's
 error); the process and its other state are untouched. A spill reload is checked the same way. A
 background compaction that reads a damaged run fails the next checkpoint, on the checkpointing
-thread, rather than being dropped with the merge. Re-sharding reads and checks every byte of the
+thread, rather than being dropped with the merge; so does every retry while the chain still starts
+with the damaged run (restoring from a good checkpoint clears it). Re-sharding reads and checks every byte of the
 old snapshot before it commits the new one.
 
 **Old checkpoints.** Snapshot manifest 6, parallel manifest 3, run format 5 (`DBSPRUN1`, 16-byte
@@ -234,10 +235,13 @@ content checksums; the program starts from empty state (as for the earlier versi
 **Checking a store offline.** `DbspNet.Server verify <dir>` (or `CheckpointVerifier.VerifyAsync`)
 checks every committed snapshot directory, serial or parallel, and every checksum and
 cross-reference, without compiling a program; it also checks the journal (sealed, contiguous past
-the current snapshot), and a WAL store if the directory is one. It reports files a manifest lists
-that are missing, files in a snapshot directory no manifest lists, incomplete snapshot directories
-(an interrupted write; a note), and run files no snapshot names (a note). `--quick` reads manifests,
-run footers and cross-references only: no op file or block. Exit code 0 intact, 1 damage found (each
+the current snapshot, or from tick zero when nothing is committed, as recovery replays it; an
+interrupted write's temporary is a note), and a WAL store if the directory is one (every closed
+segment, with ticks or without; WAL segment files with no WAL manifest are a problem, not an empty
+store). It reports files a manifest lists that are missing, files in a snapshot directory no
+manifest lists, incomplete snapshot directories (an interrupted write; a note), and run files no
+snapshot names (a note). `--quick` reads manifests, run footers and cross-references only, and
+checks listed files' and WAL segments' lengths: no op file or block is read. Exit code 0 intact, 1 damage found (each
 problem printed with its file), 2 usage. Run it on a stopped process's directory or a copy: a live
 checkpoint may be mid-write.
 

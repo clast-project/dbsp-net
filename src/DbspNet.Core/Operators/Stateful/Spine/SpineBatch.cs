@@ -382,8 +382,11 @@ internal sealed class SpilledSpineBatch<TKey, TWeight> : SpineBatch<TKey, TWeigh
     protected internal override ResidentSpineBatch<TKey, TWeight> Materialise(IComparer<TKey> comparer) => LoadResident();
 
     /// <summary>Deletes the on-disk file backing this batch.</summary>
-    public ValueTask DeleteAsync(CancellationToken cancellationToken = default) =>
-        _fileSystem.DeleteAsync(_filePath, cancellationToken);
+    public ValueTask DeleteAsync(CancellationToken cancellationToken = default)
+    {
+        SpillContext.Forget(_fileSystem, _filePath);
+        return _fileSystem.DeleteAsync(_filePath, cancellationToken);
+    }
 
     private ResidentSpineBatch<TKey, TWeight> LoadResident()
     {
@@ -871,8 +874,11 @@ internal sealed class SpilledSpineIndexedBatch<TKey, TValue, TWeight> : SpineInd
     protected internal override ResidentSpineIndexedBatch<TKey, TValue, TWeight> MaterialiseIndexed(
         IComparer<TKey> keyComparer, IComparer<TValue> valueComparer) => LoadResident();
 
-    public ValueTask DeleteAsync(CancellationToken cancellationToken = default) =>
-        _fileSystem.DeleteAsync(_filePath, cancellationToken);
+    public ValueTask DeleteAsync(CancellationToken cancellationToken = default)
+    {
+        SpillContext.Forget(_fileSystem, _filePath);
+        return _fileSystem.DeleteAsync(_filePath, cancellationToken);
+    }
 
     private ResidentSpineIndexedBatch<TKey, TValue, TWeight> LoadResident()
     {
@@ -902,6 +908,19 @@ internal sealed class SpillContext : Circuit.ISnapshotWriter, Circuit.ISnapshotR
     private readonly ITableFileSystem _fs;
 
     public SpillContext(ITableFileSystem fs) { _fs = fs; }
+
+    /// <summary>Drop <paramref name="filename"/>'s recorded digest as its file is deleted: spill paths
+    /// are never reused, so a digest left behind would only grow the table for the store's lifetime.</summary>
+    internal static void Forget(ITableFileSystem fs, string filename)
+    {
+        if (Digests.TryGetValue(fs, out var digests))
+        {
+            digests.TryRemove(filename, out _);
+        }
+    }
+
+    /// <summary>Digests recorded for <paramref name="fs"/> (tests).</summary>
+    internal static int RecordedCount(ITableFileSystem fs) => Digests.TryGetValue(fs, out var d) ? d.Count : 0;
 
     private System.Collections.Concurrent.ConcurrentDictionary<string, (long Length, ulong Checksum)> Mine =>
         Digests.GetValue(_fs, _ => new(StringComparer.Ordinal));

@@ -73,6 +73,13 @@ public static class CheckpointVerifier
             return report;
         }
 
+        // WAL segments with no manifest: a WAL store that lost it, not an empty store.
+        if (!all.Contains(Pointer) && all.FirstOrDefault(IsWalSegment) is { } segment)
+        {
+            report.Problems.Add(new VerifyProblem("manifest.json", $"missing: WAL segment files exist ('{segment}', ...) but no WAL manifest"));
+            return report;
+        }
+
         // The pointer.
         string? current = null;
         ulong marker = 0;
@@ -137,10 +144,17 @@ public static class CheckpointVerifier
             report.Notes.Add(string.Create(CultureInfo.InvariantCulture, $"{orphanRuns} run file(s) under runs/ are named by no snapshot (not checked)"));
         }
 
-        // The journal: every file sealed, and contiguous past the current snapshot.
+        // The journal: every committed file sealed, and contiguous past the current snapshot (from
+        // tick zero when nothing is committed: that is where recovery replays from).
         if (all.Any(p => p.StartsWith(TickJournal.Prefix, StringComparison.Ordinal)))
         {
-            foreach (var path in all.Where(p => p.StartsWith(TickJournal.Prefix, StringComparison.Ordinal)))
+            var temporaries = all.Count(p => p.StartsWith(TickJournal.Prefix, StringComparison.Ordinal) && TickJournal.TryParseKey(p) is null);
+            if (temporaries > 0)
+            {
+                report.Notes.Add(string.Create(CultureInfo.InvariantCulture, $"{temporaries} file(s) under {TickJournal.Prefix} are not journal files (an interrupted write's temporary; the journal ignores them)"));
+            }
+
+            foreach (var path in all.Where(p => p.StartsWith(TickJournal.Prefix, StringComparison.Ordinal) && TickJournal.TryParseKey(p) is not null))
             {
                 await Check(report, path, async () =>
                 {
@@ -151,7 +165,7 @@ public static class CheckpointVerifier
                 }).ConfigureAwait(false);
             }
 
-            if (currentTick is { } t)
+            if ((all.Contains(Pointer) ? currentTick : 0) is { } t)
             {
                 await Check(report, TickJournal.Prefix, async () =>
                     await new TickJournal(fs).ReadAfterAsync(t, cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
@@ -374,16 +388,25 @@ public static class CheckpointVerifier
                 var key = string.Create(CultureInfo.InvariantCulture, $"{table}.{segment.Id}.arrows");
                 await Check(report, key, async () =>
                 {
-                    if (segment.Ticks == 0)
+                    if (segment.Files is null && segment.Ticks == 0)
                     {
-                        return; // open or empty: nothing a replay would decode
+                        return; // the open segment, nothing recorded yet: nothing a replay would decode
                     }
 
+                    // A closed segment records its files' digests, with ticks or without.
                     var digest = segment.Files is { } d && d.TryGetValue(table, out var x)
                         ? x
-                        : throw new InvalidDataException("a segment with ticks has no checksum in the manifest");
+                        : throw new InvalidDataException("a closed segment has no checksum in the manifest");
                     await using var file = await fs.OpenReadAsync(key, cancellationToken).ConfigureAwait(false);
-                    if (!quick)
+                    if (quick)
+                    {
+                        var length = await file.GetLengthAsync(cancellationToken).ConfigureAwait(false);
+                        if (length != digest.Length)
+                        {
+                            throw CorruptStateException.LengthMismatch(key, digest.Length, length);
+                        }
+                    }
+                    else
                     {
                         await ContentChecksum.VerifyFileAsync(file, key, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);
                         report.Bytes += digest.Length;
@@ -393,6 +416,19 @@ public static class CheckpointVerifier
                 }).ConfigureAwait(false);
             }
         }
+    }
+
+    // A WAL segment's name: <table>.<segment id>.arrows, at the top level.
+    private static bool IsWalSegment(string path)
+    {
+        if (path.Contains('/', StringComparison.Ordinal) || !path.EndsWith(".arrows", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var stem = path[..^".arrows".Length];
+        var dot = stem.LastIndexOf('.');
+        return dot > 0 && int.TryParse(stem.AsSpan(dot + 1), NumberStyles.None, CultureInfo.InvariantCulture, out _);
     }
 
     // Run one check; anything it throws about the data is a problem with that path, not a crash.

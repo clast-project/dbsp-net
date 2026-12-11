@@ -790,15 +790,19 @@ about finding those failures before users do.
     - *`verify`.* `DbspNet.Server verify <dir> [--quick]` (`CheckpointVerifier`), in the server binary:
       every committed snapshot (serial or parallel), journal and WAL, checksums and cross-references,
       no compile. Exit 0 / 1 / 2.
-    - *Gate.* `ChecksumCorruptionTests` flips bits in real checkpoints (six configurations: serial and
-      parallel, run and stream layouts, restore and re-shard), journals, WALs and spill files. Every
+    - *Gate.* `ChecksumCorruptionTests` flips bits in real checkpoints (seven configurations: serial and
+      parallel, run and stream layouts, uncompressed runs, restore and re-shard), journals, WALs and spill files. Every
       flip is flagged by verify, and is either refused with an error naming the file or provably
       harmless (a block no later tick read, which verify flagged). 150 flips per configuration in PR
       CI; the nightly `corruption` job runs 5,000 (30,000 in all, about a minute). One finding: a
       seal's hex digits were parsed case-insensitively, so a flip of the case bit went unseen; the
-      parser now takes only the lowercase form it writes. 23 must-kill mutants in
+      parser now takes only the lowercase form it writes. 30 must-kill mutants in
       `tests/mutants/checksums.toml` (skipped checks, wrong ranges, a wrong offset in the error, a
-      merge error swallowed, verify skipping a check); two are `equivalent` with their reasons.
+      merge error swallowed or forgotten on retry, verify skipping a check), all killed: none is
+      `equivalent` (a byte appended past the recorded length, and a re-sealed `parallel.json` the
+      pointer did not record, each have a test). The spill sweep picks only files a state trace
+      holds: under the forced bounded-memory env most spill files on disk are a delta's, or
+      released and awaiting a sweep, and a flip there is never read.
     - *Cost.* TPC-DI SF=3 batch 1 (`IvmRestoreProfile`, M4, ServerGC,
       `CallCountingDelayMs=0`, 5 interleaved runs per arm, every restore digest-verified; medians,
       main `b287f16` → this branch):

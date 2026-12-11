@@ -379,7 +379,8 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
                 // Odd trials spill uncompressed blocks: a local file's block is read in place, by another path.
                 using var codec = trial % 2 == 1 ? BlockCompression.Use(BlockCodec.None) : null;
                 var dir = Path.Combine(Path.GetTempPath(), "dbspnet-spill-corrupt-" + Guid.NewGuid().ToString("N"));
-                BlockAccess.Spiller = new RunSpiller(dir, 0);
+                var spiller = new RunSpiller(dir, 0);
+                BlockAccess.Spiller = spiller;
                 BlockCache.Budget = 1; // every admitted body is evicted at once: every read goes to the file
                 try
                 {
@@ -390,7 +391,9 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
                         p.Step();
                     }
 
-                    var spilled = Directory.GetFiles(dir, "*.run").Order(StringComparer.Ordinal).ToArray();
+                    // Only files a state trace holds: under forced step spilling (small blocks, spilled
+                    // deltas) most files on disk are a delta's, or released and waiting for a sweep.
+                    var spilled = spiller.StateFiles();
                     Assert.NotEmpty(spilled);
                     var r = new Random(trial);
                     var victim = spilled[r.Next(spilled.Length)];
@@ -470,6 +473,12 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         var report = await CheckpointVerifier.VerifyAsync(await StoreOfAsync(missing));
         Assert.Contains(report.Problems, p => p.Path == op && p.Message.Contains("missing", StringComparison.Ordinal));
 
+        // A byte appended: the recorded length's prefix still hashes right, so only the length can tell.
+        var appended = new Dictionary<string, byte[]>(files, StringComparer.Ordinal) { [op] = [.. files[op], 0] };
+        report = await CheckpointVerifier.VerifyAsync(await StoreOfAsync(appended));
+        Assert.Contains(report.Problems, p => p.Path == op);
+        Assert.False((await CheckpointVerifier.VerifyAsync(await StoreOfAsync(appended), quick: true)).Ok);
+
         var dir = op[..op.IndexOf('/', StringComparison.Ordinal)];
         var extra = new Dictionary<string, byte[]>(files, StringComparer.Ordinal) { [dir + "/stray.bin"] = [1, 2, 3] };
         report = await CheckpointVerifier.VerifyAsync(await StoreOfAsync(extra));
@@ -496,18 +505,21 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData("serial-stream")]
-    [InlineData("parallel-stream")]
-    public async Task AManifestItsParentDidNotRecord_IsRefused(string config)
+    [InlineData("serial-stream", false)]
+    [InlineData("parallel-stream", false)]
+    [InlineData("parallel-stream", true)]
+    public async Task AManifestItsParentDidNotRecord_IsRefused(string config, bool topLevel)
     {
         // Each manifest is sealed, so a damaged one is caught by itself; one that is whole but not the
-        // one its parent recorded (a stale copy, another snapshot's) is caught by the cross-reference.
+        // one its parent recorded (a stale copy, another snapshot's) is caught by the cross-reference:
+        // a worker's manifest by parallel.json, parallel.json or a serial manifest by the pointer.
         var c = Named(config);
         var (files, _) = await CheckpointAsync(c);
         var fs = await StoreOfAsync(files);
         var snap = (await Snapshot.TryReadCurrentPointerAsync(fs, default))!;
-        var dir = c.Workers == 1 ? snap : snap + "/worker-1";
-        var key = dir + "/" + Snapshot.ManifestFile;
+        var key = topLevel
+            ? snap + "/" + ParallelSnapshot.ParallelManifestFile
+            : (c.Workers == 1 ? snap : snap + "/worker-1") + "/" + Snapshot.ManifestFile;
         await CheckpointForgery.EditSealedJsonAsync(fs, key, json => json["forged"] = 1);
 
         var report = await CheckpointVerifier.VerifyAsync(fs);
@@ -613,6 +625,33 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Verify_AJournalOnlyStore_FromTickZero_IgnoringTemporaries()
+    {
+        // No snapshot committed: recovery replays the journal from tick zero, so verify checks it from
+        // there. An interrupted atomic write's temporary is ignored, as the journal ignores it.
+        var fs = new InMemoryTableFileSystem();
+        var journal = new TickJournal(fs);
+        await journal.AppendAsync([new JournalTick(1, "t", "0"), new JournalTick(2, "t", "1")]);
+        await journal.AppendAsync([new JournalTick(3, "u", "7")]);
+        var files = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        await foreach (var e in fs.ListAsync(string.Empty))
+        {
+            files[e.Path] = await fs.ReadAllBytesAsync(e.Path);
+        }
+
+        var first = files.Keys.Order(StringComparer.Ordinal).First();
+        var withTemp = new Dictionary<string, byte[]>(files, StringComparer.Ordinal) { [first + ".tmp-0123456789abcdef"] = files[first][..10] };
+        var report = await CheckpointVerifier.VerifyAsync(await StoreOfAsync(withTemp));
+        Assert.True(report.Ok, string.Join("; ", report.Problems));
+        Assert.Contains(report.Notes, n => n.Contains("not journal files", StringComparison.Ordinal));
+
+        var gap = new Dictionary<string, byte[]>(files, StringComparer.Ordinal);
+        gap.Remove(first);
+        report = await CheckpointVerifier.VerifyAsync(await StoreOfAsync(gap));
+        Assert.Contains(report.Problems, p => p.Message.Contains("missing tick 1", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task EveryFlippedByte_InAWal_IsRefused()
     {
         string[] ddl = ["CREATE TABLE t (id INT NOT NULL, name VARCHAR)"];
@@ -634,6 +673,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
             }
 
             Assert.True((await CheckpointVerifier.VerifyAsync(source)).Ok);
+            await AWalStoresFilesAreAllChecked(source, copy);
             var files = Directory.GetFiles(source).Where(f => !f.EndsWith(".tmp", StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToArray();
             var flips = 0;
             foreach (var file in files)
@@ -678,6 +718,68 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
                 {
                     Directory.Delete(d, recursive: true);
                 }
+            }
+        }
+    }
+
+    // The WAL checks that are not about a flipped byte: a lost manifest, a truncated segment under
+    // --quick, and a closed segment with no ticks (a session that never stepped).
+    private static async Task AWalStoresFilesAreAllChecked(string source, string copy)
+    {
+        async Task<VerifyReport> VerifyCopyAsync(Action<string> damage, bool quick = false)
+        {
+            if (Directory.Exists(copy))
+            {
+                Directory.Delete(copy, recursive: true);
+            }
+
+            Directory.CreateDirectory(copy);
+            foreach (var f in Directory.GetFiles(source))
+            {
+                File.Copy(f, Path.Combine(copy, Path.GetFileName(f)));
+            }
+
+            damage(copy);
+            return await CheckpointVerifier.VerifyAsync(copy, quick);
+        }
+
+        var segments = Directory.GetFiles(source, "*.arrows").Select(Path.GetFileName).Order(StringComparer.Ordinal).ToArray();
+        Assert.NotEmpty(segments);
+
+        var report = await VerifyCopyAsync(d => File.Delete(Path.Combine(d, "manifest.json")));
+        Assert.Contains(report.Problems, p => p.Path == "manifest.json" && p.Message.Contains("no WAL manifest", StringComparison.Ordinal));
+
+        var victim = segments[0]!;
+        report = await VerifyCopyAsync(d => File.WriteAllBytes(Path.Combine(d, victim), []), quick: true);
+        Assert.Contains(report.Problems, p => Path.GetFileName(p.Path) == victim);
+    }
+
+    [Fact]
+    public async Task Verify_AWalSegmentClosedWithNoTicks_IsChecked()
+    {
+        string[] ddl = ["CREATE TABLE t (id INT NOT NULL, name VARCHAR)"];
+        const string Query = "SELECT name, COUNT(*) FROM t GROUP BY name";
+        var dir = Path.Combine(Path.GetTempPath(), "dbspnet-wal-empty-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            await using (var wal = await WalRecorder.CreateAsync(Compile(ddl, Query), dir))
+            {
+            }
+
+            var manifest = await WalManifest.ReadAsync(new DbspNet.Persistence.IO.Local.LocalTableFileSystem(dir), "manifest.json");
+            var closed = Assert.Single(manifest.Segments, s => s.Ticks == 0 && s.Files is { Count: > 0 });
+            Assert.True((await CheckpointVerifier.VerifyAsync(dir)).Ok);
+
+            var key = string.Create(CultureInfo.InvariantCulture, $"{manifest.Tables[0]}.{closed.Id}.arrows");
+            File.Delete(Path.Combine(dir, key));
+            var report = await CheckpointVerifier.VerifyAsync(dir);
+            Assert.Contains(report.Problems, p => Path.GetFileName(p.Path) == key);
+        }
+        finally
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
             }
         }
     }

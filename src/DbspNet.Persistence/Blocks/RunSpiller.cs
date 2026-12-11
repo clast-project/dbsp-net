@@ -20,6 +20,7 @@ internal sealed class RunSpiller : IRunSpiller
     private readonly LocalTableFileSystem _fs;
     private readonly long _minBytes;
     private readonly List<RunFileLease> _files = [];
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<RunFileLease, string> _paths = [];
     private int _sinceSweep;
 
     /// <summary>Runs spilled, and their block bytes, since start (diagnostics).</summary>
@@ -80,6 +81,19 @@ internal sealed class RunSpiller : IRunSpiller
         }
 
         return (state, delta, reader, dead, files);
+    }
+
+    /// <summary>The files on disk a state trace holds (tests): the ones a later step or a checkpoint
+    /// can still read, unlike a delta's file or one waiting for a sweep.</summary>
+    internal string[] StateFiles()
+    {
+        lock (_files)
+        {
+            return [.. _files
+                .Where(l => !l.Deleted && l.AliveHolders().Any(static h => h is BlockedIndexedTrace { Compacts: true }))
+                .Select(l => _fs.FullPath(_paths.TryGetValue(l, out var p) ? p : throw new InvalidOperationException("an unregistered lease")))
+                .Order(StringComparer.Ordinal)];
+        }
     }
 
     /// <summary>Files on disk (tests).</summary>
@@ -164,6 +178,7 @@ internal sealed class RunSpiller : IRunSpiller
         lock (_files)
         {
             _files.Add(lease);
+            _paths.Add(lease, path);
         }
 
         Interlocked.Increment(ref Runs);

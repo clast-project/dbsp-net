@@ -115,8 +115,7 @@ file    = "src/DbspNet.Core/IO/ContentChecksum.cs"
 find    = "        if (actualLength != length)"
 replace = "        if (Environment.ProcessorCount < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
-expect  = "equivalent"
-reason  = "A flip never changes a length, and a hash over the shorter or longer file mismatches anyway (VerifyFileAsync then reads past the end and throws): the length check names the damage sooner, it does not catch more."
+expect  = "killed"
 
 [[mutant]]
 id      = "seal-unchecked"
@@ -175,8 +174,7 @@ file    = "src/DbspNet.Persistence/ParallelSnapshot.cs"
 find    = "if (expected is { } e && e != checksum && manifest.SchemaVersion == CurrentSchemaVersion)"
 replace = "if (Environment.ProcessorCount < 0 && expected is { } e && e != checksum && manifest.SchemaVersion == CurrentSchemaVersion)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
-expect  = "equivalent"
-reason  = "parallel.json is sealed: a flip in it fails its seal first. Only a whole parallel.json the pointer did not record reaches this check, which no flip makes; the worker-manifest cross-reference has its own killed mutant."
+expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
 # Background merges and the offline verifier
@@ -184,8 +182,8 @@ reason  = "parallel.json is sealed: a flip in it fails its seal first. Only a wh
 [[mutant]]
 id      = "merge-corruption-swallowed"
 file    = "src/DbspNet.Persistence/Runs/RunCheckpoint.cs"
-find    = "if (job.Merge.Exception?.InnerException is CorruptStateException corrupt)"
-replace = "if (Environment.ProcessorCount < 0 && job.Merge.Exception?.InnerException is CorruptStateException corrupt)"
+find    = "if (front && job.Merge.Exception?.InnerException is CorruptStateException corrupt)"
+replace = "if (Environment.ProcessorCount < 0 && front && job.Merge.Exception?.InnerException is CorruptStateException corrupt)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.IncrementalCheckpointTests.ABackgroundMerge"
 expect  = "killed"
 
@@ -211,4 +209,60 @@ file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
 find    = "var expected = dir == current ? marker : (ulong?)null;"
 replace = "var expected = (ulong?)null;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.AManifestItsParentDidNotRecord"
+expect  = "killed"
+
+[[mutant]]
+id      = "merge-corruption-forgotten-on-retry"
+file    = "src/DbspNet.Persistence/Runs/RunCheckpoint.cs"
+find    = "            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(corrupt).Throw();"
+replace = "            Jobs.Remove(trace); RunPins.Remove(job); System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(corrupt).Throw();"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.IncrementalCheckpointTests.ABackgroundMerge"
+expect  = "killed"
+
+[[mutant]]
+id      = "spill-digest-kept-on-delete"
+file    = "src/DbspNet.Core/Operators/Stateful/Spine/SpineBatch.cs"
+find    = "            digests.TryRemove(filename, out _);"
+replace = "            if (Environment.ProcessorCount < 0) digests.TryRemove(filename, out _);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.Spine.SpineBatchIdentityTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "verify-journal-unchecked-without-pointer"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "if ((all.Contains(Pointer) ? currentTick : 0) is { } t)"
+replace = "if (currentTick is { } t)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.Verify_"
+expect  = "killed"
+
+[[mutant]]
+id      = "verify-journal-temporaries-checked"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "StringComparison.Ordinal) && TickJournal.TryParseKey(p) is not null))"
+replace = "StringComparison.Ordinal)))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.Verify_"
+expect  = "killed"
+
+[[mutant]]
+id      = "verify-wal-without-manifest-ok"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "if (!all.Contains(Pointer) && all.FirstOrDefault(IsWalSegment) is { } segment)"
+replace = "if (Environment.ProcessorCount < 0 && all.FirstOrDefault(IsWalSegment) is { } segment)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.EveryFlippedByte_InAWal"
+expect  = "killed"
+
+[[mutant]]
+id      = "verify-wal-skips-closed-empty-segment"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "if (segment.Files is null && segment.Ticks == 0)"
+replace = "if (segment.Ticks == 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.Verify_"
+expect  = "killed"
+
+[[mutant]]
+id      = "verify-wal-quick-length-unchecked"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "                        if (length != digest.Length)"
+replace = "                        if (Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.EveryFlippedByte_InAWal"
 expect  = "killed"

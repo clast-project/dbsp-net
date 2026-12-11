@@ -155,6 +155,18 @@ public sealed class TickJournal
     private static string Key(long first, long last) =>
         string.Create(CultureInfo.InvariantCulture, $"{Prefix}{first:D20}-{last:D20}.json");
 
+    /// <summary>The tick range a committed journal file's key names, or null for anything else under
+    /// the prefix (an interrupted atomic write's temporary, say), which the journal ignores.</summary>
+    internal static (long First, long Last)? TryParseKey(string path)
+    {
+        var name = path.StartsWith(Prefix, StringComparison.Ordinal) ? path[Prefix.Length..] : path;
+        return name.Length == 46 && name.EndsWith(".json", StringComparison.Ordinal) && name[20] == '-'
+            && long.TryParse(name.AsSpan(0, 20), NumberStyles.None, CultureInfo.InvariantCulture, out var first)
+            && long.TryParse(name.AsSpan(21, 20), NumberStyles.None, CultureInfo.InvariantCulture, out var last)
+            ? (first, last)
+            : null;
+    }
+
     // Journal files in tick order. Anything else under the prefix (an interrupted atomic write's
     // temporary) is ignored.
     private async ValueTask<List<(long First, long Last, string Key)>> ListAsync(CancellationToken cancellationToken)
@@ -162,15 +174,12 @@ public sealed class TickJournal
         var files = new List<(long, long, string)>();
         await foreach (var f in _fs.ListAsync(Prefix, cancellationToken).ConfigureAwait(false))
         {
-            var name = f.Path.StartsWith(Prefix, StringComparison.Ordinal) ? f.Path[Prefix.Length..] : f.Path;
-            if (name.Length != 46 || !name.EndsWith(".json", StringComparison.Ordinal) || name[20] != '-'
-                || !long.TryParse(name.AsSpan(0, 20), NumberStyles.None, CultureInfo.InvariantCulture, out var first)
-                || !long.TryParse(name.AsSpan(21, 20), NumberStyles.None, CultureInfo.InvariantCulture, out var last))
+            if (TryParseKey(f.Path) is not var (first, last))
             {
                 continue;
             }
 
-            files.Add((first, last, Prefix + name));
+            files.Add((first, last, f.Path.StartsWith(Prefix, StringComparison.Ordinal) ? f.Path : Prefix + f.Path));
         }
 
         files.Sort((a, b) => a.Item1.CompareTo(b.Item1));
