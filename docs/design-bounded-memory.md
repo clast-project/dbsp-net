@@ -2063,7 +2063,9 @@ on a 14-core machine and blocks are independent.
 
 - **Run format 5.** Each index entry gains the block's message length and codec (36 bytes, from 28), so a block
   is stored raw or compressed block by block. A reader still opens versions 3 and 4 (every block raw). Block-set
-  manifests (§3g) are version 2 for the same two fields, and still read version 1.
+  manifests (§3g) are version 2 for the same two fields, and still read version 1. (Superseded 2026-12-10:
+  run format 6 and block sets 3 add content checksums, and older versions are refused; persistence.md,
+  "Content checksums".)
 - **`BlockCompression`.** zstd at `DBSPNET_RUN_ZSTD_LEVEL` (default 1) with per-thread contexts;
   `DBSPNET_RUN_COMPRESSION=none` turns it off. A block under 256 bytes, or one that does not shrink, is stored raw.
 - **`RunStreamWriter` compresses in parallel and writes in order.** A block appended as its message is

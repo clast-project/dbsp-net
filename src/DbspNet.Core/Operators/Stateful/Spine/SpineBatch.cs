@@ -382,8 +382,11 @@ internal sealed class SpilledSpineBatch<TKey, TWeight> : SpineBatch<TKey, TWeigh
     protected internal override ResidentSpineBatch<TKey, TWeight> Materialise(IComparer<TKey> comparer) => LoadResident();
 
     /// <summary>Deletes the on-disk file backing this batch.</summary>
-    public ValueTask DeleteAsync(CancellationToken cancellationToken = default) =>
-        _fileSystem.DeleteAsync(_filePath, cancellationToken);
+    public ValueTask DeleteAsync(CancellationToken cancellationToken = default)
+    {
+        SpillContext.Forget(_fileSystem, _filePath);
+        return _fileSystem.DeleteAsync(_filePath, cancellationToken);
+    }
 
     private ResidentSpineBatch<TKey, TWeight> LoadResident()
     {
@@ -871,8 +874,11 @@ internal sealed class SpilledSpineIndexedBatch<TKey, TValue, TWeight> : SpineInd
     protected internal override ResidentSpineIndexedBatch<TKey, TValue, TWeight> MaterialiseIndexed(
         IComparer<TKey> keyComparer, IComparer<TValue> valueComparer) => LoadResident();
 
-    public ValueTask DeleteAsync(CancellationToken cancellationToken = default) =>
-        _fileSystem.DeleteAsync(_filePath, cancellationToken);
+    public ValueTask DeleteAsync(CancellationToken cancellationToken = default)
+    {
+        SpillContext.Forget(_fileSystem, _filePath);
+        return _fileSystem.DeleteAsync(_filePath, cancellationToken);
+    }
 
     private ResidentSpineIndexedBatch<TKey, TValue, TWeight> LoadResident()
     {
@@ -895,16 +901,91 @@ internal sealed class SpilledSpineIndexedBatch<TKey, TValue, TWeight> : SpineInd
 /// </summary>
 internal sealed class SpillContext : Circuit.ISnapshotWriter, Circuit.ISnapshotReader
 {
+    // Each spill file's length and content checksum, per store (docs/design-robustness.md, Phase 2):
+    // recorded as the file is written, checked whole each time a spilled batch reloads it.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ITableFileSystem, System.Collections.Concurrent.ConcurrentDictionary<string, (long Length, ulong Checksum)>> Digests = new();
+
     private readonly ITableFileSystem _fs;
 
     public SpillContext(ITableFileSystem fs) { _fs = fs; }
 
-    public ValueTask<ISequentialFile> CreateAsync(string filename, CancellationToken cancellationToken = default)
-        => _fs.CreateAsync(filename, overwrite: true, cancellationToken);
+    /// <summary>Drop <paramref name="filename"/>'s recorded digest as its file is deleted: spill paths
+    /// are never reused, so a digest left behind would only grow the table for the store's lifetime.</summary>
+    internal static void Forget(ITableFileSystem fs, string filename)
+    {
+        if (Digests.TryGetValue(fs, out var digests))
+        {
+            digests.TryRemove(filename, out _);
+        }
+    }
 
-    public ValueTask<IRandomAccessFile> OpenReadAsync(string filename, CancellationToken cancellationToken = default)
-        => _fs.OpenReadAsync(filename, cancellationToken);
+    /// <summary>Digests recorded for <paramref name="fs"/> (tests).</summary>
+    internal static int RecordedCount(ITableFileSystem fs) => Digests.TryGetValue(fs, out var d) ? d.Count : 0;
+
+    private System.Collections.Concurrent.ConcurrentDictionary<string, (long Length, ulong Checksum)> Mine =>
+        Digests.GetValue(_fs, _ => new(StringComparer.Ordinal));
+
+    public async ValueTask<ISequentialFile> CreateAsync(string filename, CancellationToken cancellationToken = default)
+    {
+        var file = await _fs.CreateAsync(filename, overwrite: true, cancellationToken).ConfigureAwait(false);
+        return new Recording(new HashingSequentialFile(file), filename, Mine);
+    }
+
+    public async ValueTask<IRandomAccessFile> OpenReadAsync(string filename, CancellationToken cancellationToken = default)
+    {
+        if (!Mine.TryGetValue(filename, out var digest))
+        {
+            throw new CorruptStateException(filename, 0, -1, $"spill file '{filename}' has no recorded checksum; not decoded");
+        }
+
+        var file = await _fs.OpenReadAsync(filename, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await ContentChecksum.VerifyFileAsync(file, filename, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);
+            return file;
+        }
+        catch
+        {
+            await file.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
 
     public ValueTask<bool> ExistsAsync(string filename, CancellationToken cancellationToken = default)
         => _fs.ExistsAsync(filename, cancellationToken);
+
+    private sealed class Recording(
+        HashingSequentialFile inner, string path,
+        System.Collections.Concurrent.ConcurrentDictionary<string, (long Length, ulong Checksum)> digests) : ISequentialFile
+    {
+        public long Position => inner.Position;
+
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default) =>
+            inner.WriteAsync(data, cancellationToken);
+
+        public ValueTask FlushAsync(CancellationToken cancellationToken = default) => inner.FlushAsync(cancellationToken);
+
+        private bool _recorded;
+
+        public async ValueTask DisposeAsync()
+        {
+            await inner.DisposeAsync().ConfigureAwait(false);
+            Record();
+        }
+
+        public void Dispose()
+        {
+            inner.Dispose();
+            Record();
+        }
+
+        private void Record()
+        {
+            if (!_recorded)
+            {
+                _recorded = true;
+                digests[path] = (inner.BytesWritten, inner.Cut());
+            }
+        }
+    }
 }

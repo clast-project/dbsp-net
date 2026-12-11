@@ -26,7 +26,8 @@ namespace DbspNet.Persistence;
 public sealed record WalSegment(
     [property: JsonPropertyName("id")] int Id,
     [property: JsonPropertyName("ticks")] int Ticks,
-    [property: JsonPropertyName("start_tick")] long StartTick);
+    [property: JsonPropertyName("start_tick")] long StartTick,
+    [property: JsonPropertyName("files")] IReadOnlyDictionary<string, FileDigest>? Files = null);
 
 /// <summary>
 /// Top-level WAL manifest. Pinned to a schema-version + plan-fingerprint;
@@ -44,8 +45,11 @@ public sealed record WalManifest(
     /// read by older builds as v1 (with default 0 StartTick), which would
     /// silently break hybrid replay — so the recorder rejects unknown
     /// schema versions on reopen.
+    /// v2 → v3: content checksums (docs/design-robustness.md, Phase 2). The manifest is sealed, and a
+    /// closed segment lists each table file's length and checksum (<see cref="WalSegment.Files"/>),
+    /// checked before replay decodes it. A v1 or v2 WAL has none and is refused.
     /// </summary>
-    public const int CurrentSchemaVersion = 2;
+    public const int CurrentSchemaVersion = 3;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -58,35 +62,27 @@ public sealed record WalManifest(
         ArgumentNullException.ThrowIfNull(fs);
         ArgumentNullException.ThrowIfNull(key);
         var bytes = await fs.ReadAllBytesAsync(key, cancellationToken).ConfigureAwait(false);
-        var raw = JsonSerializer.Deserialize<WalManifest>(bytes, JsonOptions)
-            ?? throw new InvalidDataException($"WAL manifest at '{key}' is empty");
-
-        // v1 manifests pre-date the StartTick field; reconstruct it
-        // cumulatively from segment Ticks and promote to v2 in memory. This
-        // keeps existing on-disk WALs openable after the schema bump; the
-        // next WriteAsync persists the promotion.
-        if (raw.SchemaVersion == 1)
+        ReadOnlyMemory<byte> json;
+        try
         {
-            var rewritten = new WalSegment[raw.Segments.Count];
-            long running = 0;
-            for (var i = 0; i < raw.Segments.Count; i++)
-            {
-                var s = raw.Segments[i];
-                rewritten[i] = new WalSegment(s.Id, s.Ticks, running);
-                running += s.Ticks;
-            }
-
-            return raw with { SchemaVersion = CurrentSchemaVersion, Segments = rewritten };
+            json = SealedFile.Open(key, bytes);
+        }
+        catch (CorruptStateException) when (SnapshotManifest.UncheckedVersion(bytes) is { } old && old < CurrentSchemaVersion)
+        {
+            throw new InvalidDataException(
+                $"WAL schema version {old} not supported (this build expects {CurrentSchemaVersion}); it predates content " +
+                "checksums (docs/design-robustness.md, Phase 2), so start the program from empty state");
         }
 
-        return raw;
+        return JsonSerializer.Deserialize<WalManifest>(json.Span, JsonOptions)
+            ?? throw new InvalidDataException($"WAL manifest at '{key}' is empty");
     }
 
     public ValueTask WriteAsync(ITableFileSystem fs, string key, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(fs);
         ArgumentNullException.ThrowIfNull(key);
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(this, JsonOptions);
+        var bytes = SealedFile.Seal(JsonSerializer.SerializeToUtf8Bytes(this, JsonOptions));
         return fs.WriteAllBytesAsync(key, bytes, cancellationToken);
     }
 

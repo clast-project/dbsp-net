@@ -84,7 +84,7 @@ public static class ParallelSnapshot
         // device flush instead of two per worker. Each worker goes on the pool so the writes run
         // concurrently whether or not the file system's calls yield (see ReadAsync: they often don't).
         var session = Runs.StateLayout.Runs ? new Runs.CheckpointSession() : null;
-        var tasks = new Task<int>[replicas.Count];
+        var tasks = new Task<(int Count, ulong ManifestChecksum)>[replicas.Count];
         for (var w = 0; w < replicas.Count; w++)
         {
             var replica = replicas[w];
@@ -109,15 +109,15 @@ public static class ParallelSnapshot
         var manifestKey = snapName + "/" + ParallelManifestFile;
         var manifest = new ParallelSnapshotManifest(
             ParallelSnapshotManifest.CurrentSchemaVersion, replicas.Count, tick, metadata,
-            circuit.PartitionFingerprint);
-        await manifest.WriteAsync(fs, manifestKey, cancellationToken).ConfigureAwait(false);
+            circuit.PartitionFingerprint, [.. counts.Select(c => ContentChecksum.Format(c.ManifestChecksum))]);
+        var manifestChecksum = await manifest.WriteAsync(fs, manifestKey, cancellationToken).ConfigureAwait(false);
         if (durable is not null)
         {
             await durable.SyncAsync([manifestKey], cancellationToken).ConfigureAwait(false);
         }
 
         // Commit: one pointer for all W workers.
-        await Snapshot.WriteCurrentPointerAsync(fs, durable, snapName, cancellationToken).ConfigureAwait(false);
+        await Snapshot.WriteCurrentPointerAsync(fs, durable, snapName, manifestChecksum, cancellationToken).ConfigureAwait(false);
         session?.Commit();
 
         await CheckpointCleanup.RunAsync(
@@ -127,7 +127,7 @@ public static class ParallelSnapshot
         var total = 0;
         foreach (var c in counts)
         {
-            total += c;
+            total += c.Count;
         }
 
         return total;
@@ -173,8 +173,7 @@ public static class ParallelSnapshot
         ITableFileSystem fs, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(fs);
-        var current = await Snapshot.TryReadCurrentPointerAsync(fs, cancellationToken).ConfigureAwait(false);
-        if (current is null)
+        if (await Snapshot.TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false) is not var (current, marker))
         {
             return null;
         }
@@ -185,7 +184,8 @@ public static class ParallelSnapshot
             return 1;
         }
 
-        var manifest = await ParallelSnapshotManifest.ReadAsync(fs, key, cancellationToken).ConfigureAwait(false);
+        // The parallel.json the pointer committed, not a re-sealed replacement.
+        var manifest = await ParallelSnapshotManifest.ReadCheckedAsync(fs, key, marker, cancellationToken).ConfigureAwait(false);
         return manifest.Workers;
     }
 
@@ -209,8 +209,8 @@ public static class ParallelSnapshot
         ArgumentNullException.ThrowIfNull(fs);
         await CheckpointCleanup.WaitAsync(fs).ConfigureAwait(false);
 
-        var current = await Snapshot.TryReadCurrentPointerAsync(fs, cancellationToken).ConfigureAwait(false);
-        if (current is null)
+        var pointer = await Snapshot.TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false);
+        if (pointer is not var (current, markerChecksum))
         {
             if (await fs.ExistsAsync(ParallelManifestFile, cancellationToken).ConfigureAwait(false))
             {
@@ -238,7 +238,7 @@ public static class ParallelSnapshot
                 manifestKey);
         }
 
-        var manifest = await ParallelSnapshotManifest.ReadAsync(fs, manifestKey, cancellationToken)
+        var manifest = await ParallelSnapshotManifest.ReadCheckedAsync(fs, manifestKey, markerChecksum, cancellationToken)
             .ConfigureAwait(false);
         manifest.EnsureSchemaVersion(current);
         manifest.EnsurePartitionHash(current, circuit.PartitionFingerprint);
@@ -255,7 +255,7 @@ public static class ParallelSnapshot
         var workerManifests = new SnapshotManifest[replicas.Count];
         for (var w = 0; w < replicas.Count; w++)
         {
-            var m = await Snapshot.ReadManifestAsync(replicas[w], fs, WorkerDir(current, w), cancellationToken)
+            var m = await Snapshot.ReadManifestAsync(replicas[w], fs, WorkerDir(current, w), cancellationToken, manifest.WorkerChecksum(current, w))
                 .ConfigureAwait(false);
             if (m.Tick != manifest.Tick)
             {
@@ -321,8 +321,7 @@ public static class ParallelSnapshot
         ITableFileSystem fs, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(fs);
-        var current = await Snapshot.TryReadCurrentPointerAsync(fs, cancellationToken).ConfigureAwait(false);
-        if (current is null)
+        if (await Snapshot.TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false) is not var (current, marker))
         {
             return null;
         }
@@ -333,7 +332,8 @@ public static class ParallelSnapshot
             return null;
         }
 
-        var manifest = await ParallelSnapshotManifest.ReadAsync(fs, key, cancellationToken).ConfigureAwait(false);
+        // The parallel.json the pointer committed, not a re-sealed replacement.
+        var manifest = await ParallelSnapshotManifest.ReadCheckedAsync(fs, key, marker, cancellationToken).ConfigureAwait(false);
         return manifest.Metadata ?? new Dictionary<string, string>();
     }
 
@@ -351,8 +351,16 @@ public sealed record ParallelSnapshotManifest(
     [property: JsonPropertyName("workers")] int Workers,
     [property: JsonPropertyName("tick")] long Tick,
     [property: JsonPropertyName("metadata")] IReadOnlyDictionary<string, string>? Metadata = null,
-    [property: JsonPropertyName("partition_hash")] int? PartitionHash = null)
+    [property: JsonPropertyName("partition_hash")] int? PartitionHash = null,
+    [property: JsonPropertyName("worker_manifests")] IReadOnlyList<string>? WorkerManifests = null)
 {
+    /// <summary>The checksum worker <paramref name="w"/>'s manifest must have (format 4: every
+    /// worker's is recorded, so a worker manifest from another write is caught).</summary>
+    internal ulong WorkerChecksum(string snapshot, int w) =>
+        WorkerManifests is { } list && w < list.Count && ContentChecksum.TryParse(list[w], out var c)
+            ? c
+            : throw new InvalidDataException($"parallel snapshot '{snapshot}' records no manifest checksum for worker {w}");
+
     /// <summary>Throws unless the manifest is this build's schema version. Version 2 predates the
     /// partition-hash fingerprint, so its placement can't be checked.</summary>
     internal void EnsureSchemaVersion(string snapshot)
@@ -362,10 +370,14 @@ public sealed record ParallelSnapshotManifest(
             throw new InvalidDataException(
                 $"parallel snapshot '{snapshot}' has schema version {SchemaVersion}, not supported " +
                 $"(this build expects {CurrentSchemaVersion})" +
-                (SchemaVersion == 2
-                    ? "; version 2 predates the partition-hash fingerprint (every NaN now hashes alike, " +
-                      "docs/input-contract.md row K), so start the program from empty state"
-                    : string.Empty));
+                SchemaVersion switch
+                {
+                    2 => "; version 2 predates the partition-hash fingerprint (every NaN now hashes alike, " +
+                         "docs/input-contract.md row K), so start the program from empty state",
+                    3 => "; version 3 predates content checksums (docs/design-robustness.md, Phase 2), so start the " +
+                         "program from empty state",
+                    _ => string.Empty,
+                });
         }
     }
 
@@ -388,10 +400,11 @@ public sealed record ParallelSnapshotManifest(
         }
     }
 
-    /// <summary>3: records <see cref="PartitionHash"/>, so a build that predates the fingerprint
+    /// <summary>4: content checksums — sealed, and each worker manifest's checksum recorded
+    /// (<see cref="WorkerManifests"/>). 3: records <see cref="PartitionHash"/>, so a build that predates the fingerprint
     /// (and would place NaN keys by the old hash) refuses the snapshot instead of ignoring the field.
     /// 2: one directory per snapshot under a single pointer (1 had a pointer per worker).</summary>
-    public const int CurrentSchemaVersion = 3;
+    public const int CurrentSchemaVersion = 4;
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
@@ -400,16 +413,48 @@ public sealed record ParallelSnapshotManifest(
     {
         ArgumentNullException.ThrowIfNull(fs);
         ArgumentNullException.ThrowIfNull(key);
-        var bytes = await fs.ReadAllBytesAsync(key, cancellationToken).ConfigureAwait(false);
-        return JsonSerializer.Deserialize<ParallelSnapshotManifest>(bytes, JsonOptions)
-            ?? throw new InvalidDataException($"parallel snapshot manifest at '{key}' is empty");
+        return await ReadCheckedAsync(fs, key, null, cancellationToken).ConfigureAwait(false);
     }
 
-    public ValueTask WriteAsync(ITableFileSystem fs, string key, CancellationToken cancellationToken = default)
+    /// <summary>Read <c>parallel.json</c>, checking its seal and, when given, that its checksum is
+    /// <paramref name="expected"/> (what the pointer recorded). One written before checksums is
+    /// read unchecked only far enough to refuse it by version.</summary>
+    internal static async ValueTask<ParallelSnapshotManifest> ReadCheckedAsync(
+        ITableFileSystem fs, string key, ulong? expected, CancellationToken cancellationToken)
+    {
+        var bytes = await fs.ReadAllBytesAsync(key, cancellationToken).ConfigureAwait(false);
+        ReadOnlyMemory<byte> json;
+        ulong checksum;
+        try
+        {
+            json = SealedFile.Open(key, bytes, out checksum);
+        }
+        catch (CorruptStateException) when (SnapshotManifest.UncheckedVersion(bytes) is { } version && version < CurrentSchemaVersion)
+        {
+            var old = new ParallelSnapshotManifest(version, 0, 0);
+            old.EnsureSchemaVersion(key);
+            throw;
+        }
+
+        var manifest = JsonSerializer.Deserialize<ParallelSnapshotManifest>(json.Span, JsonOptions)
+            ?? throw new InvalidDataException($"parallel snapshot manifest at '{key}' is empty");
+
+        // Another version is left to EnsureSchemaVersion, whose message says why it is refused.
+        if (expected is { } e && e != checksum && manifest.SchemaVersion == CurrentSchemaVersion)
+        {
+            throw CorruptStateException.Mismatch(key, 0, bytes.Length, e, checksum, "manifest named by its pointer");
+        }
+
+        return manifest;
+    }
+
+    /// <summary>Write <c>parallel.json</c>, sealed; returns its checksum (which the pointer records).</summary>
+    public async ValueTask<ulong> WriteAsync(ITableFileSystem fs, string key, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(fs);
         ArgumentNullException.ThrowIfNull(key);
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(this, JsonOptions);
-        return fs.WriteAllBytesAsync(key, bytes, cancellationToken);
+        var bytes = SealedFile.Seal(JsonSerializer.SerializeToUtf8Bytes(this, JsonOptions), out var checksum);
+        await fs.WriteAllBytesAsync(key, bytes, cancellationToken).ConfigureAwait(false);
+        return checksum;
     }
 }

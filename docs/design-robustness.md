@@ -45,7 +45,7 @@ The gaps, in order of how much they would worry me in production:
 3. **No content integrity on disk.** The XxHash3 values in persistence fingerprint
    *schemas*, not *bytes*. Nothing checksums blocks, run files, journals or manifests.
    A torn write that slips past the atomic-rename protocol, bit rot or a truncated file
-   is read back as data.
+   is read back as data. (Fixed in Phase 2, 2026-12-10: content checksums.)
 4. **No recovery after a failed step.** Exceptions from `_program.Step()` propagate out of
    `ProgramRunner` (calls at lines 292, 318, 484 and 529). Nothing defines or tests the
    state of the circuit after a partial step, so the only safe action today is to
@@ -762,6 +762,65 @@ about finding those failures before users do.
   - Add a `verify` command that scans a checkpoint directory offline.
   - A/B the cost on restore with the existing restore harness; checksums should be
     close to free next to decode.
+  - **Decided and done (2026-12-10).** The details are in persistence.md, "Content checksums".
+    - *Inventory.* Every byte range a checkpoint, a WAL or a spill writes, found by grepping every
+      write and ranged-read site rather than from a list: run files (trace runs, step-spill runs,
+      compaction output), block-set manifests, stream-layout op files, `runs.txt`, serial and
+      worker `manifest.json`, `parallel.json`, `current.txt`, tick-journal files, WAL manifest and
+      segment files, spine spill files. Blocks are read in three places (two in `RunReader`, one in
+      `LazyTraceBlock`), and all three check before they copy or decompress.
+    - *Algorithm.* XxHash3-64, seeded so a checksum never equals a schema or plan fingerprint.
+      Feldera uses a 32-bit CRC32C per block; we keep its per-block granularity. XxHash3 is
+      already a dependency (System.IO.Hashing), vectorizes, and gives 64 bits. Checksums cover the
+      stored bytes (after compression), so a check never decompresses damaged input.
+    - *Format.* Run format 6 (`DBSPRUN2`): a checksum per block in the footer index, header and tail
+      checksums in the footer, the footer's own in a 24-byte trailer; blocks must tile the file.
+      Small files are *sealed* with a last `xxh3:` line. Each parent records its children's
+      checksums: the pointer its marker's, `parallel.json` each worker manifest's, a manifest every
+      file of its directory.
+    - *Old checkpoints are refused*, not read unchecked (decided with Curt): every format bumped
+      (manifest 7, parallel 4, run 6, block set 3, journal 2, WAL manifest 3), and a pre-checksum
+      store starts from empty state with a message saying why.
+    - *Deviation from the first proposal.* `runs.txt` does not record each run's footer checksum:
+      run paths are written once and never reused, and every byte of a run checks itself, so the
+      cross-reference would only repeat the run's own check.
+    - *Lazy reads fail the step.* Under lazy restore a cold block is checked when a step first reads
+      it, and the step fails with `CorruptStateException` (a worker's error, under parallel), not a
+      background-thread crash. A background compaction that finds damage fails the next checkpoint.
+    - *`verify`.* `DbspNet.Server verify <dir> [--quick]` (`CheckpointVerifier`), in the server binary:
+      every committed snapshot (serial or parallel), journal and WAL, checksums and cross-references,
+      no compile. Exit 0 / 1 / 2.
+    - *Gate.* `ChecksumCorruptionTests` flips bits in real checkpoints (seven configurations: serial and
+      parallel, run and stream layouts, uncompressed runs, restore and re-shard), journals, WALs and spill files. Every
+      flip is flagged by verify, and is either refused with an error naming the file or provably
+      harmless (a block no later tick read, which verify flagged). 150 flips per configuration in PR
+      CI; the nightly `corruption` job runs 5,000 (35,000 in all, about 4 minutes on the runners; on
+      its first run every flip was flagged, 33,553 refused and 1,447 in blocks no later tick read). One finding: a
+      seal's hex digits were parsed case-insensitively, so a flip of the case bit went unseen; the
+      parser now takes only the lowercase form it writes. 37 must-kill mutants in
+      `tests/mutants/checksums.toml` (skipped checks, wrong ranges, a wrong offset in the error, a
+      merge error swallowed or forgotten on retry, verify skipping a check), all killed: none is
+      `equivalent` (a byte appended past the recorded length, and a re-sealed `parallel.json` the
+      pointer did not record, each have a test). The spill sweep picks only files a state trace
+      holds: under the forced bounded-memory env most spill files on disk are a delta's, or
+      released and awaiting a sweep, and a flip there is never read.
+    - *Cost.* TPC-DI SF=3 batch 1 (`IvmRestoreProfile`, M4, ServerGC,
+      `CallCountingDelayMs=0`, 5 interleaved runs per arm, every restore digest-verified; medians,
+      main `b287f16` → this branch):
+
+      | | main | checksums |
+      |---|--:|--:|
+      | run layout: checkpoint | 5,756 ms | 5,812 ms (+1.0%) |
+      | run layout: restore (lazy open) | 49 ms, 88 MiB | 52 ms, 92 MiB |
+      | run layout: snapshot size | 1,458.5 MiB | 1,459.2 MiB |
+      | stream layout: checkpoint | 20,016 ms | 19,781 ms |
+      | stream layout: restore | 8,708 ms, 36,762 MiB | 5,827 ms, 36,857 MiB |
+      | batch-1 ingest + step | ~30.0 s | ~30.0 s |
+
+      The stream-layout restore is bimodal on both arms (about 5 s or about 9 s), so that row shows
+      only that the extra pass is lost in the noise. Hashing 4.5 GiB is about 0.3 s of one core
+      against a restore that allocates 36 GiB. The Nexmark B/ev gate is byte-identical. No knob: there
+      is no cost to switch off.
 - **Real-process crash loops.** In addition to the simulated file system, `kill -9` the
   process at random points during a step, a checkpoint, a spill and a compaction, then
   restart and compare with an oracle run. Also cover:

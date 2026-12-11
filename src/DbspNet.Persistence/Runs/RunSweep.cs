@@ -43,7 +43,7 @@ internal static class RunSweep
             await foreach (var entry in fs.ListAsync(dir + "/", cancellationToken).ConfigureAwait(false))
             {
                 if (entry.Path.EndsWith("/" + RunIndex.FileName, StringComparison.Ordinal)
-                    && await RunIndex.ReadAsync(fs, entry.Path[..^(RunIndex.FileName.Length + 1)], cancellationToken).ConfigureAwait(false) is { } index)
+                    && await RunIndex.ReadAsync(fs, entry.Path[..^(RunIndex.FileName.Length + 1)], null, cancellationToken).ConfigureAwait(false) is { } index)
                 {
                     live.UnionWith(index.AllPaths);
                 }

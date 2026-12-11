@@ -25,7 +25,8 @@ public sealed record SnapshotManifest(
     [property: JsonPropertyName("operator_count")] int OperatorCount,
     [property: JsonPropertyName("snapshotted_indices")] IReadOnlyList<int> SnapshottedIndices,
     [property: JsonPropertyName("logical_time")] long LogicalTime = long.MinValue,
-    [property: JsonPropertyName("metadata")] IReadOnlyDictionary<string, string>? Metadata = null)
+    [property: JsonPropertyName("metadata")] IReadOnlyDictionary<string, string>? Metadata = null,
+    [property: JsonPropertyName("files")] IReadOnlyDictionary<string, FileDigest>? Files = null)
 {
     /// <summary>
     /// v1 → v2: added <see cref="SchemaFingerprint"/>. v1 caught operator-
@@ -70,8 +71,15 @@ public sealed record SnapshotManifest(
     /// retract or place differently, without any change to the operator graph, so it is refused in
     /// either layout, serial or parallel (each worker's manifest is a serial one).
     /// </para>
+    /// <para>
+    /// v6 → v7: content checksums (docs/design-robustness.md, Phase 2). The manifest lists every file
+    /// of its directory with its length and checksum (<see cref="Files"/>) and ends in its own checksum
+    /// line; run files carry per-block checksums (run format 6). A v6 snapshot has none of them, and a
+    /// reader that accepted it could be talked out of checking by one flipped version byte, so it is
+    /// refused in either layout, serial or parallel.
+    /// </para>
     /// </summary>
-    public const int CurrentSchemaVersion = 6;
+    public const int CurrentSchemaVersion = 7;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -83,9 +91,57 @@ public sealed record SnapshotManifest(
     {
         ArgumentNullException.ThrowIfNull(fs);
         ArgumentNullException.ThrowIfNull(key);
+        return (await ReadCheckedAsync(fs, key, null, cancellationToken).ConfigureAwait(false)).Manifest;
+    }
+
+    /// <summary>Read the manifest at <paramref name="key"/>, checking its seal and, when given, that its
+    /// checksum is <paramref name="expected"/> (what the pointer or <c>parallel.json</c> recorded).</summary>
+    internal static async ValueTask<(SnapshotManifest Manifest, ulong Checksum)> ReadCheckedAsync(
+        ITableFileSystem fs, string key, ulong? expected, CancellationToken cancellationToken)
+    {
         var bytes = await fs.ReadAllBytesAsync(key, cancellationToken).ConfigureAwait(false);
-        return JsonSerializer.Deserialize<SnapshotManifest>(bytes, JsonOptions)
+        ReadOnlyMemory<byte> json;
+        ulong checksum;
+        try
+        {
+            json = SealedFile.Open(key, bytes, out checksum);
+        }
+        catch (CorruptStateException) when (UncheckedVersion(bytes) is { } version && version < CurrentSchemaVersion)
+        {
+            throw new InvalidDataException(
+                $"snapshot schema version {version} not supported (this build expects {CurrentSchemaVersion}); it predates " +
+                "content checksums (docs/design-robustness.md, Phase 2), so start the program from empty state");
+        }
+
+        var manifest = JsonSerializer.Deserialize<SnapshotManifest>(json.Span, JsonOptions)
             ?? throw new InvalidDataException($"snapshot manifest at '{key}' is empty");
+
+        // A sealed manifest of another version is left to the caller's version check, whose message
+        // says why it is refused; one of this version must be the one its parent named.
+        if (expected is { } e && e != checksum && manifest.SchemaVersion == CurrentSchemaVersion)
+        {
+            throw CorruptStateException.Mismatch(key, 0, bytes.Length, e, checksum, "manifest named by its parent");
+        }
+
+        return (manifest, checksum);
+    }
+
+    // The schema version of a manifest written before manifests were sealed, or null if the bytes are
+    // not one (then the seal failure stands: damage, not age).
+    internal static int? UncheckedVersion(byte[] bytes, string property = "schema_version")
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(bytes);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty(property, out var v) && v.TryGetInt32(out var n)
+                ? n
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
@@ -101,12 +157,15 @@ public sealed record SnapshotManifest(
         return ReadAsync(new LocalTableFileSystem(dir), name);
     }
 
-    public ValueTask WriteAsync(ITableFileSystem fs, string key, CancellationToken cancellationToken = default)
+    /// <summary>Write the manifest, sealed; returns its checksum (which the pointer or
+    /// <c>parallel.json</c> records).</summary>
+    public async ValueTask<ulong> WriteAsync(ITableFileSystem fs, string key, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(fs);
         ArgumentNullException.ThrowIfNull(key);
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(this, JsonOptions);
-        return fs.WriteAllBytesAsync(key, bytes, cancellationToken);
+        var bytes = SealedFile.Seal(JsonSerializer.SerializeToUtf8Bytes(this, JsonOptions), out var checksum);
+        await fs.WriteAllBytesAsync(key, bytes, cancellationToken).ConfigureAwait(false);
+        return checksum;
     }
 
     /// <summary>

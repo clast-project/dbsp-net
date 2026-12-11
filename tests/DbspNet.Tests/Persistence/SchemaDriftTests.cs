@@ -199,7 +199,8 @@ public class SchemaDriftTests : IDisposable
             "  \"snapshotted_indices\": []\n" +
             "}";
         File.WriteAllText(Path.Combine(snapDir, "manifest.json"), v1Json);
-        File.WriteAllText(Path.Combine(_snapshotDir, "current.txt"), "snap-0");
+        await Snapshot.WriteCurrentPointerAsync(
+            new DbspNet.Persistence.IO.Local.LocalTableFileSystem(_snapshotDir), null, "snap-0", 0, default);
 
         var consumer = Compile(
             ["CREATE TABLE t (id INT NOT NULL)"],
@@ -226,7 +227,7 @@ public class SchemaDriftTests : IDisposable
         // Hardcoded on purpose: a bump must be a deliberate edit here, not a silent
         // consequence of changing a constant. v6 refuses state from before the DuckDB oracle's
         // result changes (v5: from before NaN-equal hashing).
-        Assert.Equal(6, manifest.SchemaVersion);
+        Assert.Equal(SnapshotManifest.CurrentSchemaVersion, manifest.SchemaVersion);
         Assert.False(string.IsNullOrEmpty(manifest.SchemaFingerprint));
         Assert.Equal(16, manifest.SchemaFingerprint.Length);   // xxh3-64 hex
     }

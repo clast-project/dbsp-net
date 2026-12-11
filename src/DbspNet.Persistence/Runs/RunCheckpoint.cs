@@ -164,6 +164,13 @@ internal static class RunCheckpoint
     // Merges share the machine with the steps: at most two at a time.
     private static readonly SemaphoreSlim CompactionSlots = new(2);
 
+    /// <summary>Tests: the merge slots (hold them all and no merge reads its input until released).</summary>
+    internal static SemaphoreSlim CompactionSlotsForTest => CompactionSlots;
+
+    /// <summary>Tests: the input runs of the merges of <paramref name="store"/>'s chains not yet adopted.</summary>
+    internal static List<string> MergeInputsForTest(ITableFileSystem store) =>
+        [.. Jobs.Where(j => ReferenceEquals(j.Value.Input.Store, store)).SelectMany(j => j.Value.Input.Paths)];
+
     /// <summary>On unless a test turns it off with <see cref="UseCompaction"/> (then chains are only
     /// ever rewritten inline, at <see cref="RunChain.MaxRuns"/>).</summary>
     internal static bool CompactionEnabled => CompactionOverride.Value ?? true;
@@ -234,8 +241,10 @@ internal static class RunCheckpoint
     }
 
     // At a checkpoint: a finished merge whose input is still the front of the chain replaces it.
-    // A merge that failed, or whose input the chain no longer starts with (a rewrite came first), is
-    // dropped; its output, named nowhere and no longer pinned, is swept.
+    // A merge that found corrupt input fails the checkpoint, and every retry while the chain still
+    // starts with that input. A merge that failed otherwise, or whose input the chain no longer
+    // starts with (a rewrite came first), is dropped; its output, named nowhere and no longer
+    // pinned, is swept.
     private static RunChain Adopt(object? trace, RunChain chain)
     {
         if (trace is null || !Jobs.TryGetValue(trace, out var job) || !job.Merge.IsCompleted)
@@ -243,13 +252,25 @@ internal static class RunCheckpoint
             return chain;
         }
 
+        var input = job.Input.Paths;
+        var front = ReferenceEquals(job.Input.Store, chain.Store)
+            && chain.Paths.Count >= input.Count
+            && chain.Paths.Take(input.Count).SequenceEqual(input, StringComparer.Ordinal);
+
+        // A merge that read a corrupt run (docs/design-robustness.md, Phase 2) fails this checkpoint,
+        // on the thread that takes it, naming the file: dropped silently, the damage would wait for a
+        // probe that might never come. While the chain still starts with the damaged input, the job
+        // stays attached to the trace, pins and all, so a retry fails the same way instead of
+        // committing the damaged chain (with RunCheckpoint.Verify off, nothing else reads it again).
+        // A chain that no longer names that input (restored from a good checkpoint, or rewritten) drops it.
+        if (front && job.Merge.Exception?.InnerException is CorruptStateException corrupt)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(corrupt).Throw();
+        }
+
         Jobs.Remove(trace);
         RunPins.Remove(job); // adopted: the new chain names what it needs; dropped: its output goes
-        var input = job.Input.Paths;
-        if (!job.Merge.IsCompletedSuccessfully
-            || !ReferenceEquals(job.Input.Store, chain.Store)
-            || chain.Paths.Count < input.Count
-            || !chain.Paths.Take(input.Count).SequenceEqual(input, StringComparer.Ordinal))
+        if (!job.Merge.IsCompletedSuccessfully || !front)
         {
             return chain;
         }

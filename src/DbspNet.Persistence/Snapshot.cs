@@ -94,11 +94,11 @@ public static class Snapshot
         var durable = DurableStore(fs);
 
         var session = Runs.StateLayout.Runs ? new Runs.CheckpointSession() : null;
-        var count = await WriteDirAsync(circuit, fs, snapName, metadata, durable, cancellationToken, session).ConfigureAwait(false);
+        var (count, manifestChecksum) = await WriteDirAsync(circuit, fs, snapName, metadata, durable, cancellationToken, session).ConfigureAwait(false);
 
         // Commit. After this, the new snapshot is the latest; before, the
         // pointer still names the prior snapshot (or doesn't exist).
-        await WriteCurrentPointerAsync(fs, durable, snapName, cancellationToken).ConfigureAwait(false);
+        await WriteCurrentPointerAsync(fs, durable, snapName, manifestChecksum, cancellationToken).ConfigureAwait(false);
         session?.Commit();
 
         await CheckpointCleanup.RunAsync(
@@ -139,9 +139,11 @@ public static class Snapshot
     /// <paramref name="durable"/>, the op files are durable before the manifest is written and the
     /// manifest is durable on return, so manifest presence implies complete op files. Without it,
     /// nothing is synced (a caller that commits several circuits at once syncs them together).
-    /// Returns the number of operators written.
+    /// Returns the number of operators written and the manifest's checksum (docs/design-robustness.md,
+    /// Phase 2: the manifest lists every file of the directory with its checksum, and its parent — the
+    /// pointer, or <c>parallel.json</c> — records the manifest's).
     /// </summary>
-    internal static async ValueTask<int> WriteDirAsync(
+    internal static async ValueTask<(int Count, ulong ManifestChecksum)> WriteDirAsync(
         RootCircuit circuit,
         ITableFileSystem fs,
         string dir,
@@ -154,6 +156,7 @@ public static class Snapshot
         // throws partway through, the partial files are orphans, invisible to readers because
         // current.txt hasn't moved, and the next successful write's prune removes them.
         var snapshotted = new List<int>();
+        var files = SnapshotFiles.ForWrite(dir);
         for (var i = 0; i < circuit.Operators.Count; i++)
         {
             if (circuit.Operators[i] is not ISnapshotable s)
@@ -161,7 +164,7 @@ public static class Snapshot
                 continue;
             }
 
-            var ctx = new TableFileSystemSnapshotContext(fs, dir + "/op-" + i, session);
+            var ctx = new TableFileSystemSnapshotContext(fs, dir + "/op-" + i, session, files);
             var t0 = ProfileSave ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             var a0 = ProfileSave ? GC.GetTotalAllocatedBytes(precise: false) : 0;
             await s.SaveAsync(ctx, cancellationToken).ConfigureAwait(false);
@@ -179,7 +182,7 @@ public static class Snapshot
             // Incremental runs (docs/design-durable-state.md §1f, increment 3): one run index per
             // directory records every trace file's chain; the runs themselves are durable before
             // the manifest like any op file.
-            await session.WriteIndexAsync(fs, dir, cancellationToken).ConfigureAwait(false);
+            await session.WriteIndexAsync(fs, dir, files, cancellationToken).ConfigureAwait(false);
             if (durable is not null)
             {
                 await SyncTreeAsync(fs, durable, Runs.RunSweep.RunsPrefix + dir + "/", cancellationToken).ConfigureAwait(false);
@@ -199,15 +202,16 @@ public static class Snapshot
             circuit.Operators.Count,
             snapshotted,
             circuit.LogicalTime,
-            metadata);
+            metadata,
+            files.Written);
         var manifestKey = dir + "/" + ManifestFile;
-        await manifest.WriteAsync(fs, manifestKey, cancellationToken).ConfigureAwait(false);
+        var checksum = await manifest.WriteAsync(fs, manifestKey, cancellationToken).ConfigureAwait(false);
         if (durable is not null)
         {
             await durable.SyncAsync([manifestKey], cancellationToken).ConfigureAwait(false);
         }
 
-        return snapshotted.Count;
+        return (snapshotted.Count, checksum);
     }
 
     /// <summary>Make every file under <paramref name="prefix"/> durable, in one sync.</summary>
@@ -242,7 +246,10 @@ public static class Snapshot
         ITableFileSystem fs, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(fs);
-        return await TryReadCurrentPointerAsync(fs, cancellationToken).ConfigureAwait(false) is not null;
+
+        // Present at all, whatever it holds: a damaged or old pointer is a checkpoint that fails to
+        // restore loudly, never a fresh start.
+        return await fs.ExistsAsync(CurrentKey, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -458,8 +465,8 @@ public static class Snapshot
                 nameof(parallelism), parallelism, "parallelism must be at least 1");
         }
 
-        var current = await TryReadCurrentPointerAsync(fs, cancellationToken).ConfigureAwait(false);
-        if (current is null)
+        var pointer = await TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false);
+        if (pointer is not var (current, markerChecksum))
         {
             throw new FileNotFoundException(
                 "no snapshot: current.txt missing or empty", CurrentKey);
@@ -477,7 +484,7 @@ public static class Snapshot
                 "restore it with ParallelSnapshot into a circuit with that worker count.");
         }
 
-        var manifest = await ReadManifestAsync(circuit, fs, current, cancellationToken).ConfigureAwait(false);
+        var manifest = await ReadManifestAsync(circuit, fs, current, cancellationToken, markerChecksum).ConfigureAwait(false);
         var loaded = await LoadDirAsync(circuit, fs, current, manifest, parallelism, cancellationToken).ConfigureAwait(false);
         CheckpointGcMode.AfterLazyRestore();
         return loaded;
@@ -488,7 +495,7 @@ public static class Snapshot
     /// (schema version, plan and schema fingerprints, operator count), restoring nothing.
     /// </summary>
     internal static async ValueTask<SnapshotManifest> ReadManifestAsync(
-        RootCircuit circuit, ITableFileSystem fs, string dir, CancellationToken cancellationToken)
+        RootCircuit circuit, ITableFileSystem fs, string dir, CancellationToken cancellationToken, ulong? expectedChecksum = null)
     {
         var manifestKey = dir + "/" + ManifestFile;
         if (!await fs.ExistsAsync(manifestKey, cancellationToken).ConfigureAwait(false))
@@ -499,7 +506,7 @@ public static class Snapshot
                 manifestKey);
         }
 
-        var manifest = await SnapshotManifest.ReadAsync(fs, manifestKey, cancellationToken).ConfigureAwait(false);
+        var (manifest, _) = await SnapshotManifest.ReadCheckedAsync(fs, manifestKey, expectedChecksum, cancellationToken).ConfigureAwait(false);
         if (manifest.SchemaVersion != SnapshotManifest.CurrentSchemaVersion)
         {
             throw new InvalidDataException(
@@ -510,6 +517,7 @@ public static class Snapshot
                     4 => "; it predates NaN-equal hashing (docs/input-contract.md row K), so start the program from empty state",
                     5 => "; it predates the SQL result changes of the DuckDB reference oracle (BOOLEAN and float text, " +
                          "NaN order, RANGE NULL keys; docs/persistence.md), so start the program from empty state",
+                    6 => "; it predates content checksums (docs/design-robustness.md, Phase 2), so start the program from empty state",
                     _ => string.Empty,
                 });
         }
@@ -567,10 +575,11 @@ public static class Snapshot
 
         var restored = 0;
         var profile = ProfileLoad ? new List<(int, string, double)>(manifest.SnapshottedIndices.Count) : null;
+        var files = SnapshotFiles.ForRead(dir, manifest.Files);
 
         if (parallelism > 1 && !ProfileLoad && manifest.SnapshottedIndices.Count > 1)
         {
-            await RestoreConcurrentlyAsync(circuit, fs, dir, manifest, parallelism, cancellationToken)
+            await RestoreConcurrentlyAsync(circuit, fs, dir, manifest, files, parallelism, cancellationToken)
                 .ConfigureAwait(false);
             return manifest.SnapshottedIndices.Count;
         }
@@ -584,7 +593,7 @@ public static class Snapshot
             foreach (var i in manifest.SnapshottedIndices)
             {
                 var s = Snapshottable(circuit, i);
-                var ctx = new TableFileSystemSnapshotContext(fs, dir + "/op-" + i);
+                var ctx = new TableFileSystemSnapshotContext(fs, dir + "/op-" + i, files: files);
                 if (profile is null)
                 {
                     var t0 = ProfileSave ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
@@ -633,6 +642,7 @@ public static class Snapshot
         ITableFileSystem fs,
         string current,
         SnapshotManifest manifest,
+        SnapshotFiles files,
         int parallelism,
         CancellationToken cancellationToken)
     {
@@ -648,7 +658,7 @@ public static class Snapshot
                 async (i, ct) =>
                 {
                     var s = Snapshottable(circuit, i);
-                    var ctx = new TableFileSystemSnapshotContext(fs, current + "/op-" + i);
+                    var ctx = new TableFileSystemSnapshotContext(fs, current + "/op-" + i, files: files);
                     var t0 = ProfileSave ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     await s.LoadAsync(ctx, ct).ConfigureAwait(false);
                     if (ProfileSave)
@@ -705,8 +715,7 @@ public static class Snapshot
         ITableFileSystem fs, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(fs);
-        var current = await TryReadCurrentPointerAsync(fs, cancellationToken).ConfigureAwait(false);
-        if (current is null)
+        if (await TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false) is not var (current, marker))
         {
             return null;
         }
@@ -717,7 +726,8 @@ public static class Snapshot
             return null;
         }
 
-        var manifest = await SnapshotManifest.ReadAsync(fs, manifestKey, cancellationToken).ConfigureAwait(false);
+        // The manifest the pointer committed, not a re-sealed replacement (docs/design-robustness.md, Phase 2).
+        var (manifest, _) = await SnapshotManifest.ReadCheckedAsync(fs, manifestKey, marker, cancellationToken).ConfigureAwait(false);
         return manifest.Metadata ?? new Dictionary<string, string>();
     }
 
@@ -757,6 +767,16 @@ public static class Snapshot
     }
 
     internal static async ValueTask<string?> TryReadCurrentPointerAsync(
+        ITableFileSystem fs, CancellationToken cancellationToken) =>
+        (await TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false))?.Name;
+
+    /// <summary>
+    /// The committed snapshot's directory and the checksum of its commit marker (<c>manifest.json</c>,
+    /// or a parallel snapshot's <c>parallel.json</c>), or null if there is no pointer. The pointer is
+    /// sealed (docs/design-robustness.md, Phase 2); a damaged one throws
+    /// <see cref="CorruptStateException"/>, and one written before checksums is refused by name.
+    /// </summary>
+    internal static async ValueTask<(string Name, ulong MarkerChecksum)?> TryReadPointerAsync(
         ITableFileSystem fs, CancellationToken cancellationToken)
     {
         if (!await fs.ExistsAsync(CurrentKey, cancellationToken).ConfigureAwait(false))
@@ -765,16 +785,35 @@ public static class Snapshot
         }
 
         var bytes = await fs.ReadAllBytesAsync(CurrentKey, cancellationToken).ConfigureAwait(false);
-        var contents = System.Text.Encoding.UTF8.GetString(bytes).Trim();
-        return string.IsNullOrEmpty(contents) ? null : contents;
+        ReadOnlyMemory<byte> payload;
+        try
+        {
+            payload = SealedFile.Open(CurrentKey, bytes);
+        }
+        catch (CorruptStateException) when (TryParseSnapDir(System.Text.Encoding.UTF8.GetString(bytes).Trim(), out _, out _))
+        {
+            throw new InvalidDataException(
+                $"the snapshot pointer names '{System.Text.Encoding.UTF8.GetString(bytes).Trim()}' without a checksum: it was " +
+                "written before content checksums (docs/design-robustness.md, Phase 2), and this build does not read such " +
+                "checkpoints, so start the program from empty state");
+        }
+
+        var text = System.Text.Encoding.UTF8.GetString(payload.Span);
+        var tab = text.IndexOf('\t', StringComparison.Ordinal);
+        if (tab < 0 || !TryParseSnapDir(text[..tab], out _, out _) || !ContentChecksum.TryParse(text.AsSpan(tab + 1), out var marker))
+        {
+            throw CorruptStateException.Framing(CurrentKey, 0, "the pointer is not '<snapshot>\\t<checksum>'");
+        }
+
+        return (text[..tab], marker);
     }
 
     internal static ValueTask WriteCurrentPointerAsync(
-        ITableFileSystem fs, IDurableTableFileSystem? durable, string snapName, CancellationToken cancellationToken)
+        ITableFileSystem fs, IDurableTableFileSystem? durable, string snapName, ulong markerChecksum, CancellationToken cancellationToken)
     {
         // A single atomic replace: there is never a moment with no pointer (the earlier
         // delete-then-rename left one, and a crash inside it made restore silently start fresh).
-        var bytes = System.Text.Encoding.UTF8.GetBytes(snapName);
+        var bytes = SealedFile.Seal(System.Text.Encoding.UTF8.GetBytes(snapName + "\t" + ContentChecksum.Format(markerChecksum)));
         return durable is not null
             ? durable.WriteAllBytesDurableAsync(CurrentKey, bytes, cancellationToken)
             : fs.WriteAllBytesAsync(CurrentKey, bytes, cancellationToken);

@@ -243,7 +243,7 @@ public class LazyPartitionTests
         {
             if (f.Path.EndsWith("/" + RunIndex.FileName, StringComparison.Ordinal))
             {
-                foreach (var line in System.Text.Encoding.UTF8.GetString(await other.ReadAllBytesAsync(f.Path)).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+                foreach (var line in System.Text.Encoding.UTF8.GetString(DbspNet.Core.IO.SealedFile.Open(f.Path, await other.ReadAllBytesAsync(f.Path)).Span).Split('\n', StringSplitOptions.RemoveEmptyEntries))
                 {
                     var parts = line.Split('\t');
                     if (parts[4] == "p")

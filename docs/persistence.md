@@ -170,11 +170,13 @@ out of (A) + (B) naturally.
 | Run-file layout: incremental checkpoints, lazy restore, background compaction | default since 2026-11-27; `DBSPNET_STATE_LAYOUT=stream` opts out; `DbspNet.Persistence/Runs/` |
 | Block-held traces checkpoint as run chains from their blocks, restore lazily | `BlockedTraceCheckpoint`, under the run layout, wherever `DBSPNET_TRACE_BLOCKS` holds a trace as blocks (default: all); under `stream` they are decoded and written whole |
 | Connector-driven checkpoints (state + source offsets) | `SnapshotCheckpointStore` (keeps 2 snapshots) |
+| Content checksums on every persisted byte; offline check | `ContentChecksum`, `SealedFile` (`DbspNet.Core.IO`); `CheckpointVerifier.VerifyAsync`; `DbspNet.Server verify <dir> [--quick]` |
 
 **Operating the run layout** (default since 2026-11-27; see
 [`design-durable-state.md`](design-durable-state.md), "Decision: runs are the default"):
-- **Old snapshots still load.** Restore reads either format, whatever `DBSPNET_STATE_LAYOUT` says. A
+- **Either layout loads.** Restore reads either format, whatever `DBSPNET_STATE_LAYOUT` says. A
   single-stream snapshot restores eagerly, and its next checkpoint rewrites the state as runs.
+  Snapshots written before content checksums (below) are refused in both layouts.
 - **No rollback to a build without run files** once a run-layout checkpoint exists: it cannot read
   them.
 - **Keep the snapshot directory in place while the process runs.** Lazy restore reads cold state
@@ -183,6 +185,78 @@ out of (A) + (B) naturally.
 - **A snapshot is not self-contained.** Consecutive snapshots share files under `runs/`; each
   snapshot's `runs.txt` lists the ones it needs. Copy both to back one up.
 - `DBSPNET_STATE_LAYOUT=stream` restores the old behaviour. Any other value fails the deploy.
+
+### Content checksums
+
+Every byte a checkpoint, a WAL or a spill writes is covered by an XxHash3-64 checksum (seed
+`DBSPCHK1`, so a value never collides with the unseeded schema and plan fingerprints), computed over
+the bytes as stored (after compression) and checked before anything is decompressed or decoded
+(docs/design-robustness.md, Phase 2). A mismatch throws `CorruptStateException` (an `IOException`)
+naming the file, the offset and length of the range, and the expected and found values:
+
+    checksum mismatch in 'runs/snap-6/op-2/left.arrows' at offset 4120 (run block, 3811 bytes):
+    expected xxh3 9c0e…, found 51a7…; not decoded
+
+Feldera checksums each block too (a 32-bit CRC32C in its block header); we keep its granularity and
+use XxHash3, which is already a dependency, vectorizes, and gives 64 bits.
+
+| What | How it is covered |
+|---|---|
+| Run file (format 6, magic `DBSPRUN2`) | a checksum per block in the footer's block index (44-byte entries); header (Arrow schema) and tail (end-of-stream marker) checksums in the footer; the footer's own in a 24-byte trailer `[footer length 8][footer checksum 8][magic 8]`. Blocks must lie end to end from the header to the tail, so every byte is in exactly one checked range. |
+| Block set (`.manifest`, version 3) | sealed; each block's index entry carries its checksum |
+| Op files of a stream-layout snapshot, `runs.txt` | listed in the snapshot's manifest (`files`: path → length and `xxh3`), checked whole before decode; a file not listed is refused |
+| `manifest.json` (v7), `parallel.json` (v4), `runs.txt`, `current.txt`, journal files (v2), WAL `manifest.json` (v3) | **sealed**: a last line `xxh3:<16 lowercase hex>` over everything before it |
+| WAL segment files | length and checksum recorded in the WAL manifest when the segment closes (with ticks or without); checked whole before replay |
+| Spine spill files | length and checksum recorded as written (in process), checked whole on every reload |
+| Step-spill runs (`DBSPNET_BLOCK_SPILL_DIR`) | run files, so per block as above |
+
+**The chain from the root.** `current.txt` names the committed snapshot and records its marker's
+checksum (`manifest.json`, or `parallel.json`); `parallel.json` records each worker manifest's
+checksum; a manifest lists every file of its directory with length and checksum (the run index
+`runs.txt` among them); each run checks itself. A manifest that is whole but not the one its parent
+recorded (a stale copy, another snapshot's) is refused as a mismatch "named by its parent". The run
+index does not record each run's footer checksum: run paths are written once and never reused, and
+every byte of a run checks itself.
+
+**When it is checked.** On restore: the pointer, the manifests and every listed file, and each
+run's footer, header and tail as it is opened. A block is checked when it is read: at restore for
+eager state, and for lazy state (the run layout) on the cold read that first needs it — that is,
+inside the step, which fails with the `CorruptStateException` (under parallel, as the worker's
+error); the process and its other state are untouched. A spill reload is checked the same way. A
+background compaction that reads a damaged run fails the next checkpoint, on the checkpointing
+thread, rather than being dropped with the merge; so does every retry while the chain still starts
+with the damaged run (restoring from a good checkpoint clears it). Re-sharding reads and checks every byte of the
+old snapshot before it commits the new one.
+
+**Old checkpoints.** Snapshot manifest 6, parallel manifest 3, run format 5 (`DBSPRUN1`, 16-byte
+trailer), block set 2, journal 1 and WAL manifest 2 are refused with a message that they predate
+content checksums; the program starts from empty state (as for the earlier version bumps above).
+
+**Checking a store offline.** `DbspNet.Server verify <dir>` (or `CheckpointVerifier.VerifyAsync`)
+checks every committed snapshot directory, serial or parallel, and every checksum and
+cross-reference, without compiling a program; it also checks the journal (sealed, contiguous past
+the current snapshot, or from tick zero when nothing is committed, as recovery replays it; an
+interrupted write's temporary is a note), and a WAL store if the directory is one (every closed
+segment, with ticks or without; WAL segment files with no WAL manifest are a problem, not an empty
+store; a segment file for a table the manifest does not list is a problem, one with an id it does
+not name is a note, since a pruned segment's delete is best effort and replay ignores it). It reports files a manifest lists that are missing, files in a snapshot directory no
+manifest lists, incomplete snapshot directories (an interrupted write; a note), and run files no
+snapshot names (a note). `--quick` reads manifests, run footers and cross-references only, and
+checks listed files' and WAL segments' lengths, and that every block a block set names lies within
+its file: no op file or block is read. Exit code 0 intact, 1 damage found (each
+problem printed with its file), 2 usage. Run it on a stopped process's directory or a copy: a live
+checkpoint may be mid-write.
+
+**Cost.** None measurable at TPC-DI SF=3 batch 1: run-layout checkpoint +1.0% (5.76 → 5.81 s),
+lazy restore 49 → 52 ms, stream-layout checkpoint and restore within their noise, snapshot +0.7 MiB
+of 1.46 GiB (docs/design-robustness.md, Phase 2). There is no setting to turn checks off.
+
+**Tests.** `ChecksumCorruptionTests` flips one bit per trial anywhere in real checkpoints (serial
+and parallel, run and stream layouts, uncompressed runs, restore and reshard: seven configurations; 150 flips per configuration in PR CI,
+5,000 nightly via `DBSPNET_CORRUPTION_FLIPS`), every byte of a journal, and sampled bytes of a WAL
+and of spill files. Each flip must be flagged by verify, and the restore and later steps must either
+fail with a `CorruptStateException` naming the flipped file or (a block no later tick read) match
+the uncorrupted run. Must-kill mutants for each check are in `tests/mutants/checksums.toml`.
 
 ### Storage abstraction
 

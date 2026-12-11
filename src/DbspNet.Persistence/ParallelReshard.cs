@@ -48,8 +48,8 @@ public static class ParallelReshard
         using var gcMode = CheckpointGcMode.Enter();
         await CheckpointCleanup.WaitAsync(fs).ConfigureAwait(false);
 
-        var current = await Snapshot.TryReadCurrentPointerAsync(fs, cancellationToken).ConfigureAwait(false);
-        if (current is null)
+        var pointer = await Snapshot.TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false);
+        if (pointer is not var (current, markerChecksum))
         {
             return null;
         }
@@ -60,7 +60,7 @@ public static class ParallelReshard
             return null; // a serial snapshot: not ours to move (serial <-> parallel is out of scope)
         }
 
-        var manifest = await ParallelSnapshotManifest.ReadAsync(fs, parallelKey, cancellationToken).ConfigureAwait(false);
+        var manifest = await ParallelSnapshotManifest.ReadCheckedAsync(fs, parallelKey, markerChecksum, cancellationToken).ConfigureAwait(false);
         // A snapshot from before the partition-hash fingerprint (schema 2) is refused here as on
         // restore: its fingerprint is absent, which an unset circuit fingerprint would match.
         manifest.EnsureSchemaVersion(current);
@@ -78,7 +78,7 @@ public static class ParallelReshard
         var workerManifests = new SnapshotManifest[oldW];
         for (var w = 0; w < oldW; w++)
         {
-            workerManifests[w] = await Snapshot.ReadManifestAsync(replica0, fs, WorkerDir(current, w), cancellationToken)
+            workerManifests[w] = await Snapshot.ReadManifestAsync(replica0, fs, WorkerDir(current, w), cancellationToken, manifest.WorkerChecksum(current, w))
                 .ConfigureAwait(false);
             if (workerManifests[w].Tick != manifest.Tick)
             {
@@ -120,6 +120,21 @@ public static class ParallelReshard
         // checkpoint, so the restore after it is lazy and the next checkpoint extends the chains
         // (docs/design-durable-state.md §1f, increment 7). Otherwise, files as before.
         var session = Runs.StateLayout.Runs ? new Runs.CheckpointSession() : null;
+
+        // Old files are read checked against their worker's manifest; new ones are recorded for the
+        // new workers' manifests (docs/design-robustness.md, Phase 2).
+        var oldFiles = new SnapshotFiles[oldW];
+        for (var w = 0; w < oldW; w++)
+        {
+            oldFiles[w] = SnapshotFiles.ForRead(WorkerDir(current, w), workerManifests[w].Files);
+        }
+
+        var newFiles = new SnapshotFiles[newW];
+        for (var w = 0; w < newW; w++)
+        {
+            newFiles[w] = SnapshotFiles.ForWrite(WorkerDir(snapName, w));
+        }
+
         await Parallel.ForEachAsync(
             specs,
             new ParallelOptions { MaxDegreeOfParallelism = Snapshot.DefaultRestoreParallelism, CancellationToken = cancellationToken },
@@ -128,24 +143,26 @@ public static class ParallelReshard
                 foreach (var file in entry.Spec.Files)
                 {
                     await RewriteFileAsync(
-                        fs, current, snapName, oldW, newW, entry.Index, file, session,
+                        fs, current, snapName, oldW, newW, entry.Index, file, session, oldFiles, newFiles,
                         (replica0.Operators[entry.Index] as ISnapshotOrder)?.OrderFor(file.Name) as Func<StructuralRow, int>,
                         replica0.Operators[entry.Index] as IStoreSnapshot, ct)
                         .ConfigureAwait(false);
                 }
             }).ConfigureAwait(false);
 
-        // The worker manifests are identical across workers (same plan, tick, operators).
-        var manifestBytes = await fs.ReadAllBytesAsync(WorkerDir(current, 0) + "/" + Snapshot.ManifestFile, cancellationToken)
-            .ConfigureAwait(false);
+        // The worker manifests are worker 0's (same plan, tick, operators), each listing its own files;
+        // the run index first, so the manifest lists it.
+        var workerChecksums = new string[newW];
         for (var w = 0; w < newW; w++)
         {
-            await fs.WriteAllBytesAsync(WorkerDir(snapName, w) + "/" + Snapshot.ManifestFile, manifestBytes, cancellationToken)
-                .ConfigureAwait(false);
             if (session is not null)
             {
-                await session.WriteIndexAsync(fs, WorkerDir(snapName, w), cancellationToken).ConfigureAwait(false);
+                await session.WriteIndexAsync(fs, WorkerDir(snapName, w), newFiles[w], cancellationToken).ConfigureAwait(false);
             }
+
+            var workerManifest = workerManifests[0] with { Files = newFiles[w].Written };
+            workerChecksums[w] = ContentChecksum.Format(
+                await workerManifest.WriteAsync(fs, WorkerDir(snapName, w) + "/" + Snapshot.ManifestFile, cancellationToken).ConfigureAwait(false));
         }
 
         var durable = Snapshot.DurableStore(fs);
@@ -161,14 +178,14 @@ public static class ParallelReshard
         var newKey = snapName + "/" + ParallelSnapshot.ParallelManifestFile;
         var rewritten = new ParallelSnapshotManifest(
             ParallelSnapshotManifest.CurrentSchemaVersion, newW, manifest.Tick, manifest.Metadata,
-            program.Circuit.PartitionFingerprint);
-        await rewritten.WriteAsync(fs, newKey, cancellationToken).ConfigureAwait(false);
+            program.Circuit.PartitionFingerprint, workerChecksums);
+        var rewrittenChecksum = await rewritten.WriteAsync(fs, newKey, cancellationToken).ConfigureAwait(false);
         if (durable is not null)
         {
             await durable.SyncAsync([newKey], cancellationToken).ConfigureAwait(false);
         }
 
-        await Snapshot.WriteCurrentPointerAsync(fs, durable, snapName, cancellationToken).ConfigureAwait(false);
+        await Snapshot.WriteCurrentPointerAsync(fs, durable, snapName, rewrittenChecksum, cancellationToken).ConfigureAwait(false);
         await CheckpointCleanup.RunAsync(
             fs, ct => Snapshot.PruneAsync(fs, (tick, generation), retainCount, ParallelSnapshot.ParallelManifestFile, ct), cancellationToken)
             .ConfigureAwait(false);
@@ -240,6 +257,7 @@ public static class ParallelReshard
 
     private static async ValueTask RewriteFileAsync(
         ITableFileSystem fs, string current, string snapName, int oldW, int newW, int op, ReshardFile file, Runs.CheckpointSession? session,
+        SnapshotFiles[] oldFiles, SnapshotFiles[] newFiles,
         Func<StructuralRow, int>? order,
         IStoreSnapshot? store,
         CancellationToken cancellationToken)
@@ -253,7 +271,7 @@ public static class ParallelReshard
                     long? replicatedCount = null;
                     for (var w = 0; w < oldW; w++)
                     {
-                        var reader = new TableFileSystemSnapshotContext(fs, OpDir(current, w, op));
+                        var reader = new TableFileSystemSnapshotContext(fs, OpDir(current, w, op), files: oldFiles[w]);
 
                         // A window store saved as its own files (§3g): its rows stand for the trace
                         // file, which the re-shard writes at the new W (restore reads either form).
@@ -291,7 +309,7 @@ public static class ParallelReshard
 
                     for (var w = 0; w < newW; w++)
                     {
-                        var writer = new TableFileSystemSnapshotContext(fs, OpDir(snapName, w, op), session);
+                        var writer = new TableFileSystemSnapshotContext(fs, OpDir(snapName, w, op), session, newFiles[w]);
                         var set = buckets[w].Build();
                         if (order is not null)
                         {
@@ -318,7 +336,7 @@ public static class ParallelReshard
                     long? replicatedCount = null;
                     for (var w = 0; w < oldW; w++)
                     {
-                        var reader = new TableFileSystemSnapshotContext(fs, OpDir(current, w, op));
+                        var reader = new TableFileSystemSnapshotContext(fs, OpDir(current, w, op), files: oldFiles[w]);
                         if (!await reader.ExistsAsync(ix.Name, cancellationToken).ConfigureAwait(false))
                         {
                             continue;
@@ -350,7 +368,7 @@ public static class ParallelReshard
 
                     for (var w = 0; w < newW; w++)
                     {
-                        var writer = new TableFileSystemSnapshotContext(fs, OpDir(snapName, w, op), session);
+                        var writer = new TableFileSystemSnapshotContext(fs, OpDir(snapName, w, op), session, newFiles[w]);
                         await ix.Codec.SaveAsync(writer, ix.Name, buckets[w].Build(), cancellationToken).ConfigureAwait(false);
                     }
 
@@ -369,9 +387,13 @@ public static class ParallelReshard
                     for (var w = 0; w < oldW; w++)
                     {
                         var path = OpDir(current, w, op) + "/" + blob.Name;
-                        var mine = await fs.ExistsAsync(path, cancellationToken).ConfigureAwait(false)
+                        var mine = oldFiles[w].Listed(path) is not null
                             ? await fs.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false)
                             : null;
+                        if (mine is not null)
+                        {
+                            oldFiles[w].Verify(path, mine);
+                        }
                         if (w == 0)
                         {
                             bytes = mine;
@@ -387,8 +409,9 @@ public static class ParallelReshard
                     {
                         for (var w = 0; w < newW; w++)
                         {
-                            await fs.WriteAllBytesAsync(OpDir(snapName, w, op) + "/" + blob.Name, bytes, cancellationToken)
-                                .ConfigureAwait(false);
+                            var path = OpDir(snapName, w, op) + "/" + blob.Name;
+                            await fs.WriteAllBytesAsync(path, bytes, cancellationToken).ConfigureAwait(false);
+                            newFiles[w].Record(path, bytes.Length, ContentChecksum.Of(bytes));
                         }
                     }
 
@@ -402,7 +425,7 @@ public static class ParallelReshard
                     long? replicatedCount = null;
                     for (var w = 0; w < oldW; w++)
                     {
-                        var reader = new TableFileSystemSnapshotContext(fs, OpDir(current, w, op));
+                        var reader = new TableFileSystemSnapshotContext(fs, OpDir(current, w, op), files: oldFiles[w]);
                         if (!await reader.ExistsAsync(kb.Name, cancellationToken).ConfigureAwait(false))
                         {
                             continue;
@@ -431,7 +454,7 @@ public static class ParallelReshard
 
                     for (var w = 0; w < newW; w++)
                     {
-                        var writer = new TableFileSystemSnapshotContext(fs, OpDir(snapName, w, op), session);
+                        var writer = new TableFileSystemSnapshotContext(fs, OpDir(snapName, w, op), session, newFiles[w]);
                         await kb.Codec.SaveKeyedBlobsAsync(writer, kb.Name, buckets[w], cancellationToken).ConfigureAwait(false);
                     }
 

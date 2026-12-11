@@ -12,6 +12,7 @@ Three GitHub Actions workflows gate the repository (docs/design-robustness.md, P
 | | `nexmark-bev (x64, arm64)` | the B/ev gate on the newest 10.0.x runtime |
 | | `tpcdi-gold` | TPC-DI SF=3 gold output ([benchmarks-tpcdi-gate.md](benchmarks-tpcdi-gate.md)) |
 | | `random-programs (x64, arm64)` | the random-program oracles at nightly size (below) |
+| | `corruption (x64, arm64)` | the checkpoint corruption sweep at nightly size (below) |
 | | `sqllogictest (x64, arm64)` | select4, select5 and the day's rotation of the sqllogictest corpus (below) |
 | | `record-flakes` | nightly on main only: files the failed tests as issues (below) |
 | `mutation.yml` (Sundays 05:23 UTC, manual, PRs that change it or the lists) | `mutants` | the hand-written mutants of the core operators must each be killed (below) |
@@ -65,6 +66,25 @@ The tests carry `[Trait("Category", "RandomPrograms")]`.
   `DuckDbReference.Differences` (or, for a spelling, `Rewrites`) with a program in
   `RandomProgramOracleTests` that needs it. Never widen the comparison to make one pass. The comparison is
   exact under the engine's own row equality: a double's -0.0 is 0.0 and every NaN is one value.
+
+## Corruption sweep
+
+`ChecksumCorruptionTests` (`tests/DbspNet.Tests/Persistence`, `[Trait("Category", "Corruption")]`;
+Phase 2 of [design-robustness.md](design-robustness.md), content checksums in
+[persistence.md](persistence.md)) writes real checkpoints in seven configurations (serial and
+parallel, run and stream layouts, uncompressed runs, restore and re-shard) and flips one bit per trial anywhere in any
+file. Offline verify must flag every flip; the restore and the ticks after it must either fail with a
+`CorruptStateException` naming the flipped file or (a block no later tick read) match the
+uncorrupted run. Any other exception or a different answer fails the test. The same class flips
+every byte of a tick journal, sampled bytes of a WAL, and spill files under forced spilling.
+
+- **PR CI** runs 150 flips per configuration in `build-test`, as part of the full suite (about
+  5 seconds).
+- **The nightly `corruption` job** sets `DBSPNET_CORRUPTION_FLIPS=5000`: 35,000 checkpoint flips
+  per architecture (about 4 minutes on the runners). Flip i of a configuration is seeded by i, so the nightly is a superset of PR CI, and a
+  failure, which names its configuration and flip, replays with `DBSPNET_CORRUPTION_FLIPS=<i + 1>`
+  and `--filter "FullyQualifiedName~ChecksumCorruptionTests"`. A failure is red, and `record-flakes`
+  files it like any failed test.
 
 ## sqllogictest
 

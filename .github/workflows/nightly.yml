@@ -271,6 +271,64 @@ jobs:
           path: TestResults
           if-no-files-found: warn
 
+  # The corruption sweep (docs/design-robustness.md, Phase 2, content checksums; tests/DbspNet.Tests/
+  # Persistence/ChecksumCorruptionTests.cs): real checkpoints (serial, parallel, runs and stream,
+  # restore and reshard) with one bit flipped per trial; every flip must be refused, or never read
+  # and flagged by verify. PR CI runs 150 flips per configuration; this runs 5000. Flip i is seeded
+  # by i, so a failure names the flip, and DBSPNET_CORRUPTION_FLIPS=<i + 1> replays it.
+  corruption:
+    name: corruption (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    env:
+      DBSPNET_CORRUPTION_FLIPS: "5000"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-${{ matrix.arch }}-
+
+      - name: Build (Release)
+        run: dotnet build tests/DbspNet.Tests -c Release
+
+      - name: Test (corruption sweep)
+        run: |
+          echo "### corruption sweep (${{ matrix.arch }}): $DBSPNET_CORRUPTION_FLIPS flips per configuration" >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p TestResults
+          status=0
+          timeout --kill-after=1m 20m \
+            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Category=Corruption&Flaky!~#" \
+            --logger "trx;LogFileName=results.trx" --logger "console;verbosity=detailed" \
+            --results-directory TestResults || status=$?
+          echo "$status" > TestResults/test-exit-code.txt
+          if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+            echo "::error::The test run hit its 20-minute limit (exit $status)."
+          fi
+          exit $status
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-corruption-${{ matrix.arch }}
+          path: TestResults
+          if-no-files-found: warn
+
   # The sqllogictest gate (docs/design-robustness.md, Phase 1 item 3; tests/DbspNet.Tests/EndToEnd/
   # SqlLogicTest): SQLite's sqllogictest corpus, as Feldera runs it (hydromatic's sql-logic-test jar,
   # pinned by version and SHA-1, cached). PR CI runs the vendored slice against its baseline; this
@@ -484,7 +542,7 @@ jobs:
   # never write issues. It only reports: the failed jobs stay red, so the run stays red. The B/ev
   # and TPC-DI gates are deterministic checks, not tests: their failures show as red jobs.
   record-flakes:
-    needs: [bounded-memory, quarantined, random-programs, sqllogictest]
+    needs: [bounded-memory, quarantined, random-programs, corruption, sqllogictest]
     if: ${{ failure() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -509,6 +567,6 @@ jobs:
             [ -d "$d" ] || continue
             d=${d%/}
             label=${d#results/}
-            dirs+=("${label#nightly-}=$d")  # forced, forced-critical, random-programs-<arch>, sqllogictest-<arch>, quarantined-<arch>
+            dirs+=("${label#nightly-}=$d")  # forced, forced-critical, random-programs-<arch>, corruption-<arch>, sqllogictest-<arch>, quarantined-<arch>
           done
           python3 scripts/ci/report_test_failures.py --file-issues "${dirs[@]}"

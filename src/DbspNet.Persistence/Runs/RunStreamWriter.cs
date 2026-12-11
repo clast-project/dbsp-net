@@ -17,7 +17,7 @@ namespace DbspNet.Persistence.Runs;
 /// </summary>
 internal sealed class RunStreamWriter : IAsyncDisposable
 {
-    private readonly ISequentialFile _file;
+    private readonly HashingSequentialFile _file;
     private readonly Stream _stream;
     private readonly ArrowStreamWriter _ipc;
     private readonly RunFile.Kind _kind;
@@ -28,6 +28,7 @@ internal sealed class RunStreamWriter : IAsyncDisposable
     private readonly BlockCodec _codec;
     private long _pendingBytes;
     private long _schemaLength;
+    private ulong _header;
     private long _entries;
     private long _groups;
     private uint? _lastHash;
@@ -41,8 +42,9 @@ internal sealed class RunStreamWriter : IAsyncDisposable
 
     private RunStreamWriter(ISequentialFile file, Schema schema, RunFile.Kind kind, int fingerprint)
     {
-        _file = file;
-        _stream = file.AsStream(); // not disposed: disposing the adapter disposes the file
+        // Every byte goes through the hasher, which cuts a checksum at each block's end (format 6).
+        _file = new HashingSequentialFile(file);
+        _stream = _file.AsStream(); // not disposed: disposing the adapter disposes the file
         _ipc = new ArrowStreamWriter(_stream, schema, leaveOpen: true);
         _kind = kind;
         _fingerprint = fingerprint;
@@ -56,6 +58,7 @@ internal sealed class RunStreamWriter : IAsyncDisposable
         var writer = new RunStreamWriter(file, schema, kind, fingerprint);
         await writer._ipc.WriteStartAsync(cancellationToken).ConfigureAwait(false);
         writer._schemaLength = file.Position;
+        writer._header = writer._file.Cut();
         return writer;
     }
 
@@ -72,7 +75,7 @@ internal sealed class RunStreamWriter : IAsyncDisposable
         var offset = _file.Position;
         await _ipc.WriteRecordBatchAsync(batch, cancellationToken).ConfigureAwait(false);
         var length = checked((int)(_file.Position - offset));
-        _index.Add(new RunBlock(first, last, offset, length, entries, groups, length));
+        _index.Add(new RunBlock(first, last, offset, length, entries, groups, length, BlockCodec.None, RunFile.CutBlock(_file, offset)));
         _keyHashes.AddRange(keyHashes);
         _entries += entries;
         _groups += runGroups;
@@ -161,7 +164,8 @@ internal sealed class RunStreamWriter : IAsyncDisposable
             var offset = _file.Position;
             await _file.WriteAsync(stored.Data, cancellationToken).ConfigureAwait(false);
             index = new RunBlock(
-                p.First, p.Last, offset, checked((int)(_file.Position - offset)), p.Entries, p.Groups, p.MessageLength, stored.Codec);
+                p.First, p.Last, offset, checked((int)(_file.Position - offset)), p.Entries, p.Groups, p.MessageLength, stored.Codec,
+                RunFile.CutBlock(_file, offset));
         }
         finally
         {
@@ -201,7 +205,7 @@ internal sealed class RunStreamWriter : IAsyncDisposable
         }
 
         var index = new RunBlock(
-            first, last, offset, checked((int)(_file.Position - offset)), entries, groups, messageLength, codec);
+            first, last, offset, checked((int)(_file.Position - offset)), entries, groups, messageLength, codec, RunFile.CutBlock(_file, offset));
         _index.Add(index);
         _keyHashes.AddRange(keyHashes);
         _entries += entries;
@@ -237,13 +241,8 @@ internal sealed class RunStreamWriter : IAsyncDisposable
         await _ipc.WriteEndAsync(cancellationToken).ConfigureAwait(false);
         _ipc.Dispose();
         var bloom = RunBloom.Build(_keyHashes);
-        var footer = RunFile.EncodeFooter(_kind, _fingerprint, _entries, _groups, _schemaLength, _index, bloom);
-        await _file.WriteAsync(footer, cancellationToken).ConfigureAwait(false);
-        var trailer = new byte[RunFile.TrailerBytes];
-        BinaryPrimitives.WriteInt64LittleEndian(trailer, footer.Length);
-        RunFile.Magic.CopyTo(trailer.AsSpan(8));
-        await _file.WriteAsync(trailer, cancellationToken).ConfigureAwait(false);
-        await _file.FlushAsync(cancellationToken).ConfigureAwait(false);
+        await RunFile.FinishAsync(_file, _kind, _fingerprint, _entries, _groups, _schemaLength, _header, _index, bloom, cancellationToken)
+            .ConfigureAwait(false);
         return new RunInfo(_kind, _entries, _groups, _index.Count, _file.Position);
     }
 

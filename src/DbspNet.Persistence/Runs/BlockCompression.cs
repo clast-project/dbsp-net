@@ -197,12 +197,15 @@ internal static class BlockCompression
     }
 
     /// <summary>Read a block stored as <paramref name="index"/> describes into <paramref name="destination"/>
-    /// (its message length): <paramref name="read"/> fills a span with the stored bytes.</summary>
-    internal static void ReadInto(RunBlock index, Span<byte> destination, ReadStored read)
+    /// (its message length): <paramref name="read"/> fills a span with the stored bytes, which are checked
+    /// against the block's checksum (<paramref name="path"/> names the file in the error) before they are
+    /// decompressed or the caller parses them.</summary>
+    internal static void ReadInto(string path, RunBlock index, Span<byte> destination, ReadStored read)
     {
         if (index.Codec == BlockCodec.None)
         {
             read(destination);
+            index.Verify(path, destination);
             return;
         }
 
@@ -211,6 +214,7 @@ internal static class BlockCompression
         {
             var stored = rented.AsSpan(0, index.Length);
             read(stored);
+            index.Verify(path, stored);
             Decompress(index.Codec, stored, destination);
         }
         finally

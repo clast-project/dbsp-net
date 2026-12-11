@@ -113,7 +113,7 @@ public class IncrementalCheckpointTests
             }
 
             var dir = f.Path[..^RunIndex.FileName.Length];
-            foreach (var line in Encoding.UTF8.GetString(await fs.ReadAllBytesAsync(f.Path)).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            foreach (var line in Encoding.UTF8.GetString(SealedFile.Open(f.Path, await fs.ReadAllBytesAsync(f.Path)).Span).Split('\n', StringSplitOptions.RemoveEmptyEntries))
             {
                 var parts = line.Split('\t');
                 lines.Add((dir + parts[0], long.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture),
@@ -125,7 +125,7 @@ public class IncrementalCheckpointTests
     }
 
     private static async Task<string> CurrentAsync(ITableFileSystem fs) =>
-        Encoding.UTF8.GetString(await fs.ReadAllBytesAsync("current.txt"));
+        (await DbspNet.Persistence.Snapshot.TryReadCurrentPointerAsync(fs, default))!;
 
     // Every chain the current snapshot records, keyed by trace file path within the snapshot.
     private static async Task<Dictionary<string, string[]>> ChainsAsync(ITableFileSystem fs)
@@ -295,6 +295,76 @@ public class IncrementalCheckpointTests
         }
 
         Assert.True(compacted, "no chain was ever compacted");
+    }
+
+    [Fact]
+    public async Task ABackgroundMergeThatReadsADamagedRun_FailsTheNextCheckpoint()
+    {
+        // Content checksums (docs/design-robustness.md, Phase 2): a compaction runs off the step thread,
+        // and the damage it finds must not be dropped with the merge; the chain would keep the damaged
+        // run and the error would wait for a probe that may never come. Verify is off here: its read-back
+        // of each chain would find the damage itself, and this is about the merge.
+        using var windows = ManagedWindows();
+        using var layout = StateLayout.Use(true);
+        RunCheckpoint.Verify = false;
+        var fs = new InMemoryTableFileSystem();
+        var p = Compile();
+        var slots = RunCheckpoint.CompactionSlotsForTest;
+        var held = 0;
+        try
+        {
+            // Hold every merge slot: a merge, once started, waits before it reads anything.
+            while (slots.Wait(0))
+            {
+                held++;
+            }
+
+            List<string> inputs = [];
+            for (var t = 0; t < 40 && inputs.Count == 0; t++)
+            {
+                Tick(p, t);
+                await Snapshot.WriteAsync(p.Circuit, fs, retainCount: 1);
+                inputs = RunCheckpoint.MergeInputsForTest(fs);
+            }
+
+            Assert.NotEmpty(inputs);
+
+            // Damage the first block of every run the merges will read, then let them run.
+            foreach (var run in inputs)
+            {
+                await using (var reader = await RunReader.OpenForVerifyAsync(fs, run, default))
+                {
+                    if (reader.Blocks.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    var bytes = await fs.ReadAllBytesAsync(run);
+                    bytes[reader.Blocks[0].Offset] ^= 0x01;
+                    await fs.WriteAllBytesAsync(run, bytes);
+                }
+            }
+
+            slots.Release(held);
+            held = 0;
+            await RunCheckpoint.WhenAllCompactedAsync();
+
+            var e = await Assert.ThrowsAsync<DbspNet.Core.IO.CorruptStateException>(async () => await Snapshot.WriteAsync(p.Circuit, fs, retainCount: 1));
+            Assert.Contains(e.Path, inputs);
+
+            // A retry with nothing changed fails the same way: it must not commit the damaged chain.
+            var again = await Assert.ThrowsAsync<DbspNet.Core.IO.CorruptStateException>(async () => await Snapshot.WriteAsync(p.Circuit, fs, retainCount: 1));
+            Assert.Equal(e.Path, again.Path);
+        }
+        finally
+        {
+            if (held > 0)
+            {
+                slots.Release(held);
+            }
+
+            RunCheckpoint.Verify = true;
+        }
     }
 
     [Fact]
@@ -745,7 +815,7 @@ public class IncrementalCheckpointTests
 
     /// <summary>An in-memory store whose mutations start failing (IOException) after a count, and
     /// which keeps a durable image (only what was synced) for a power-loss restart.</summary>
-    private sealed class FailingFileSystem(InMemoryTableFileSystem inner) : IDurableTableFileSystem
+    internal sealed class FailingFileSystem(InMemoryTableFileSystem inner) : IDurableTableFileSystem
     {
         private readonly Dictionary<string, byte[]> _durable = new(StringComparer.Ordinal);
         private int _mutations;

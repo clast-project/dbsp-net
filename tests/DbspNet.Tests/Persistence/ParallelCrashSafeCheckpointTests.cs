@@ -363,7 +363,7 @@ public class ParallelCrashSafeCheckpointTests
             Assert.Equal(bytes, await fs.ReadAllBytesAsync(path));
         }
 
-        var pointer = System.Text.Encoding.UTF8.GetString(await fs.ReadAllBytesAsync("current.txt"));
+        var pointer = (await DbspNet.Persistence.Snapshot.TryReadCurrentPointerAsync(fs, default))!;
         Assert.Equal($"snap-{p.Circuit.TickCount}.1", pointer);
     }
 
@@ -379,11 +379,8 @@ public class ParallelCrashSafeCheckpointTests
             await ParallelSnapshot.WriteAsync(p.Circuit, fs);
         }
 
-        var dir = System.Text.Encoding.UTF8.GetString(await fs.ReadAllBytesAsync("current.txt"));
-        var key = dir + "/worker-1/manifest.json";
-        var json = JsonNode.Parse(await fs.ReadAllBytesAsync(key))!;
-        json["tick"] = json["tick"]!.GetValue<long>() + 1;
-        await fs.WriteAllBytesAsync(key, System.Text.Encoding.UTF8.GetBytes(json.ToJsonString()));
+        var dir = (await DbspNet.Persistence.Snapshot.TryReadCurrentPointerAsync(fs, default))!;
+        await CheckpointForgery.EditManifestAsync(fs, dir + "/worker-1", json => json["tick"] = json["tick"]!.GetValue<long>() + 1);
 
         using var recovered = Compile("flat");
         var ex = await Assert.ThrowsAsync<InvalidDataException>(

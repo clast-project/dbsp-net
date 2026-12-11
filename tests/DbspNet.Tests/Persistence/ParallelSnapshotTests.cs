@@ -166,7 +166,7 @@ public class ParallelSnapshotTests
 
         // One pointer, naming one directory: the commit marker plus a manifest per worker, and no
         // per-worker pointer (one per worker is what let workers commit at different ticks).
-        var dir = System.Text.Encoding.UTF8.GetString(await fs.ReadAllBytesAsync("current.txt"));
+        var dir = (await DbspNet.Persistence.Snapshot.TryReadCurrentPointerAsync(fs, default))!;
         Assert.Equal($"snap-{producer.Circuit.TickCount}", dir);
         Assert.True(await fs.ExistsAsync(dir + "/parallel.json"));
         for (var w = 0; w < workers; w++)

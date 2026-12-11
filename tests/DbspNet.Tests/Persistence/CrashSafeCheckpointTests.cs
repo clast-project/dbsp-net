@@ -213,7 +213,7 @@ public class CrashSafeCheckpointTests
             Assert.Equal(bytes, await fs.ReadAllBytesAsync(path));
         }
 
-        var pointer = System.Text.Encoding.UTF8.GetString(await fs.ReadAllBytesAsync("current.txt"));
+        var pointer = (await DbspNet.Persistence.Snapshot.TryReadCurrentPointerAsync(fs, default))!;
         Assert.Equal($"snap-{p.Circuit.TickCount}.1", pointer);
     }
 

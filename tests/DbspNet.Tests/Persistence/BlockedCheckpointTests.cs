@@ -76,8 +76,8 @@ public class BlockedCheckpointTests
     private static async Task<string[]> ChainOfAsync(InMemoryTableFileSystem fs, string traceFile)
     {
         await CheckpointCleanup.WaitAsync(fs);
-        var current = Encoding.UTF8.GetString(await fs.ReadAllBytesAsync("current.txt"));
-        var index = Encoding.UTF8.GetString(await fs.ReadAllBytesAsync(current + "/" + RunIndex.FileName));
+        var current = (await DbspNet.Persistence.Snapshot.TryReadCurrentPointerAsync(fs, default))!;
+        var index = Encoding.UTF8.GetString(DbspNet.Core.IO.SealedFile.Open(RunIndex.FileName, await fs.ReadAllBytesAsync(current + "/" + RunIndex.FileName)).Span);
         return index.Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Select(l => l.Split('\t'))
             .Single(f => f[0].EndsWith(traceFile, StringComparison.Ordinal))[5..];

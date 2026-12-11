@@ -28,6 +28,9 @@ internal sealed class RunReader : IAsyncDisposable, IDisposable
     private readonly RunBloom _bloom;
     private readonly byte[] _schemaMessage;
 
+    // The run's path, for errors (set whether or not the reader is detached).
+    private string _name = "?";
+
     private RunReader(
         IRandomAccessFile file, Func<StructuralRow, int> hash, Footer footer, byte[] schemaMessage)
     {
@@ -77,76 +80,156 @@ internal sealed class RunReader : IAsyncDisposable, IDisposable
         return run;
     }
 
-    /// <summary>True if <paramref name="file"/> ends in a run trailer.</summary>
+    /// <summary>True if <paramref name="file"/> ends in a run trailer (of any format: an old run is
+    /// then refused by name, not mistaken for another kind of file).</summary>
     internal static async ValueTask<bool> IsRunAsync(IRandomAccessFile file, CancellationToken cancellationToken)
     {
         var length = await file.GetLengthAsync(cancellationToken).ConfigureAwait(false);
-        if (length < RunFile.TrailerBytes)
+        if (length < 8)
         {
             return false;
         }
 
-        using var trailer = await file.ReadAsync(new FileRange(length - RunFile.TrailerBytes, RunFile.TrailerBytes), cancellationToken)
-            .ConfigureAwait(false);
-        return trailer.Memory.Span[8..16].SequenceEqual(RunFile.Magic);
+        using var magic = await file.ReadAsync(new FileRange(length - 8, 8), cancellationToken).ConfigureAwait(false);
+        var m = magic.Memory.Span[..8];
+        return m.SequenceEqual(RunFile.Magic) || m.SequenceEqual(RunFile.UncheckedMagic);
     }
 
-    /// <summary>Open a run over an already-open file, which the reader then owns.</summary>
-    internal static async ValueTask<RunReader> OpenAsync(
+    /// <summary>Open a run over an already-open file, which the reader then owns. Checks the footer,
+    /// header and tail checksums (format 6) before it parses or keeps any of them.</summary>
+    internal static ValueTask<RunReader> OpenAsync(
         IRandomAccessFile file, Func<StructuralRow, int> hash, string path, Func<StructuralRow, int>? fingerprint,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) =>
+        OpenAsync(file, hash, path, fingerprint, checkFingerprint: true, cancellationToken);
+
+    /// <summary>Open the run at <paramref name="path"/> to check it offline (<see cref="CheckpointVerifier"/>):
+    /// every checksum, but not the row-hash fingerprint, which only a reader that probes needs.</summary>
+    internal static async ValueTask<RunReader> OpenForVerifyAsync(ITableFileSystem fs, string path, CancellationToken cancellationToken)
+    {
+        var file = await fs.OpenReadAsync(path, cancellationToken).ConfigureAwait(false);
+        var run = await OpenAsync(file, static r => r.GetHashCode(), path, null, checkFingerprint: false, cancellationToken).ConfigureAwait(false);
+        run._store = fs;
+        run._path = path;
+        return run;
+    }
+
+    /// <summary>Read every block as stored and check it against its checksum; decodes nothing.
+    /// Returns the stored bytes checked.</summary>
+    internal async ValueTask<long> VerifyBlocksAsync(CancellationToken cancellationToken)
+    {
+        var file = _file ?? await _store!.OpenReadAsync(_path!, cancellationToken).ConfigureAwait(false);
+        long bytes = 0;
+        try
+        {
+            foreach (var block in _blocks)
+            {
+                using var stored = await file.ReadAsync(new FileRange(block.Offset, block.Length), cancellationToken).ConfigureAwait(false);
+                block.Verify(_name, stored.Memory.Span);
+                bytes += block.Length;
+            }
+        }
+        finally
+        {
+            if (_file is null)
+            {
+                await file.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+
+        return bytes;
+    }
+
+    private static async ValueTask<RunReader> OpenAsync(
+        IRandomAccessFile file, Func<StructuralRow, int> hash, string path, Func<StructuralRow, int>? fingerprint,
+        bool checkFingerprint, CancellationToken cancellationToken)
     {
         try
         {
             var length = await file.GetLengthAsync(cancellationToken).ConfigureAwait(false);
+            if (length >= 16)
+            {
+                // A format 3–5 run (16-byte trailer, magic DBSPRUN1) has no checksums: refused.
+                using var old = await file.ReadAsync(new FileRange(length - 8, 8), cancellationToken).ConfigureAwait(false);
+                if (old.Memory.Span[..8].SequenceEqual(RunFile.UncheckedMagic))
+                {
+                    throw new InvalidDataException(
+                        $"run '{path}' is format 5 or older, written before content checksums (docs/design-robustness.md, " +
+                        "Phase 2); this build does not read it, so start the program from empty state");
+                }
+            }
+
             if (length < RunFile.TrailerBytes)
             {
-                throw new InvalidDataException($"run '{path}' is too short to be a run file");
+                throw CorruptStateException.Framing(path, 0, $"{length} bytes is too short to be a run file");
             }
 
             long footerLength;
-            using (var trailer = await file.ReadAsync(new FileRange(length - RunFile.TrailerBytes, RunFile.TrailerBytes), cancellationToken)
+            ulong footerChecksum;
+            var trailerAt = length - RunFile.TrailerBytes;
+            using (var trailer = await file.ReadAsync(new FileRange(trailerAt, RunFile.TrailerBytes), cancellationToken)
                 .ConfigureAwait(false))
             {
                 var t = trailer.Memory.Span;
-                if (!t[8..16].SequenceEqual(RunFile.Magic))
+                if (!t[16..24].SequenceEqual(RunFile.Magic))
                 {
-                    throw new InvalidDataException($"run '{path}' has no run trailer");
+                    throw CorruptStateException.Framing(path, trailerAt + 16, "no run trailer magic");
                 }
 
                 footerLength = BinaryPrimitives.ReadInt64LittleEndian(t);
+                footerChecksum = BinaryPrimitives.ReadUInt64LittleEndian(t[8..]);
             }
 
-            if (footerLength <= 0 || footerLength > length - RunFile.TrailerBytes)
+            if (footerLength < RunFile.FooterHeaderBytes || footerLength > trailerAt)
             {
-                throw new InvalidDataException($"run '{path}' has a footer length of {footerLength}");
+                throw CorruptStateException.Framing(path, trailerAt, $"a footer length of {footerLength}");
             }
 
+            var footerAt = trailerAt - footerLength;
             Footer footer;
-            using (var bytes = await file.ReadAsync(
-                new FileRange(length - RunFile.TrailerBytes - footerLength, footerLength), cancellationToken).ConfigureAwait(false))
+            using (var bytes = await file.ReadAsync(new FileRange(footerAt, footerLength), cancellationToken).ConfigureAwait(false))
             {
-                footer = Parse(path, bytes.Memory.Span[..(int)footerLength]);
+                var f = bytes.Memory.Span[..(int)footerLength];
+                ContentChecksum.Verify(path, footerAt, f, footerChecksum, "run footer");
+                footer = Parse(path, f, footerAt);
             }
 
-            if (footer.Fingerprint != (fingerprint ?? hash)(RunFile.FingerprintRow))
+            if (checkFingerprint && footer.Fingerprint != (fingerprint ?? hash)(RunFile.FingerprintRow))
             {
                 throw new InvalidDataException(
                     $"run '{path}' was ordered by a different hash function than this process has; it cannot be read in place");
             }
 
-            if (footer.SchemaLength <= 0 || footer.SchemaLength > length - RunFile.TrailerBytes - footerLength)
+            // Header, blocks end to end, tail, footer: every byte belongs to exactly one checked range.
+            var tailAt = (long)footer.SchemaLength;
+            foreach (var b in footer.Blocks)
             {
-                throw new InvalidDataException($"run '{path}' has a schema message length of {footer.SchemaLength}");
+                if (b.Offset != tailAt || b.Length < 0)
+                {
+                    throw CorruptStateException.Framing(path, footerAt, $"block at {b.Offset} does not follow the range ending at {tailAt}");
+                }
+
+                tailAt += b.Length;
+            }
+
+            if (tailAt > footerAt)
+            {
+                throw CorruptStateException.Framing(path, footerAt, $"blocks end at {tailAt}, past the footer");
             }
 
             var schema = new byte[footer.SchemaLength];
             using (var bytes = await file.ReadAsync(new FileRange(0, footer.SchemaLength), cancellationToken).ConfigureAwait(false))
             {
-                bytes.Memory.Span[..schema.Length].CopyTo(schema);
+                var header = bytes.Memory.Span[..schema.Length];
+                ContentChecksum.Verify(path, 0, header, footer.HeaderChecksum, "run header");
+                header.CopyTo(schema);
             }
 
-            return new RunReader(file, hash, footer, schema);
+            using (var bytes = await file.ReadAsync(new FileRange(tailAt, footerAt - tailAt), cancellationToken).ConfigureAwait(false))
+            {
+                ContentChecksum.Verify(path, tailAt, bytes.Memory.Span[..(int)(footerAt - tailAt)], footer.TailChecksum, "run tail");
+            }
+
+            return new RunReader(file, hash, footer, schema) { _name = path };
         }
         catch
         {
@@ -156,13 +239,15 @@ internal sealed class RunReader : IAsyncDisposable, IDisposable
     }
 
     private readonly record struct Footer(
-        RunFile.Kind Kind, int Fingerprint, long Entries, long Groups, int SchemaLength, RunBlock[] Blocks, RunBloom Bloom);
+        RunFile.Kind Kind, int Fingerprint, long Entries, long Groups, int SchemaLength, ulong HeaderChecksum, ulong TailChecksum,
+        RunBlock[] Blocks, RunBloom Bloom);
 
-    private static Footer Parse(string path, ReadOnlySpan<byte> f)
+    // A footer whose checksum matched: anything malformed in it was written so, and still fails loudly.
+    private static Footer Parse(string path, ReadOnlySpan<byte> f, long footerAt)
     {
         if (!f[..8].SequenceEqual(RunFile.Magic))
         {
-            throw new InvalidDataException($"run '{path}' footer has no magic");
+            throw CorruptStateException.Framing(path, footerAt, "the footer has no magic");
         }
 
         var at = 8;
@@ -184,20 +269,28 @@ internal sealed class RunReader : IAsyncDisposable, IDisposable
         at += 8;
         var schemaLength = BinaryPrimitives.ReadInt64LittleEndian(f[at..]);
         at += 8;
-        if (schemaLength is <= 0 or > int.MaxValue)
+        if (schemaLength is <= 0 or > int.MaxValue || schemaLength > footerAt)
         {
-            throw new InvalidDataException($"run '{path}' has a schema message length of {schemaLength}");
+            throw CorruptStateException.Framing(path, footerAt, $"a schema message length of {schemaLength}");
         }
 
+        var headerChecksum = BinaryPrimitives.ReadUInt64LittleEndian(f[at..]);
+        at += 8;
+        var tailChecksum = BinaryPrimitives.ReadUInt64LittleEndian(f[at..]);
+        at += 8;
         var count = BinaryPrimitives.ReadInt32LittleEndian(f[at..]);
         at += 4;
+        if (count < 0 || (long)count * RunFile.BlockIndexEntryBytes > f.Length - at - 8)
+        {
+            throw CorruptStateException.Framing(path, footerAt, $"a block count of {count}");
+        }
+
         var blocks = new RunBlock[count];
-        var coded = version >= 5;
         for (var i = 0; i < count; i++)
         {
             var length = BinaryPrimitives.ReadInt32LittleEndian(f[(at + 16)..]);
-            var rawLength = coded ? BinaryPrimitives.ReadInt32LittleEndian(f[(at + 28)..]) : length;
-            var codec = coded ? (BlockCodec)BinaryPrimitives.ReadInt32LittleEndian(f[(at + 32)..]) : BlockCodec.None;
+            var rawLength = BinaryPrimitives.ReadInt32LittleEndian(f[(at + 28)..]);
+            var codec = (BlockCodec)BinaryPrimitives.ReadInt32LittleEndian(f[(at + 32)..]);
             if (codec is not (BlockCodec.None or BlockCodec.Zstd or BlockCodec.Lz4 or BlockCodec.Lz4Frame) || rawLength < 0)
             {
                 throw new InvalidDataException($"run '{path}' block {i} has codec {(int)codec}, message length {rawLength}");
@@ -211,14 +304,20 @@ internal sealed class RunReader : IAsyncDisposable, IDisposable
                 BinaryPrimitives.ReadInt32LittleEndian(f[(at + 20)..]),
                 BinaryPrimitives.ReadInt32LittleEndian(f[(at + 24)..]),
                 rawLength,
-                codec);
-            at += coded ? RunFile.BlockIndexEntryBytes : RunFile.BlockIndexEntryBytesV4;
+                codec,
+                BinaryPrimitives.ReadUInt64LittleEndian(f[(at + 36)..]));
+            at += RunFile.BlockIndexEntryBytes;
         }
 
         var words = BinaryPrimitives.ReadInt32LittleEndian(f[at..]);
         at += 4;
         var hashCount = BinaryPrimitives.ReadInt32LittleEndian(f[at..]);
         at += 4;
+        if (words < 0 || (long)words * 8 != f.Length - at)
+        {
+            throw CorruptStateException.Framing(path, footerAt, $"a Bloom filter of {words} words");
+        }
+
         var bits = new ulong[words];
         for (var i = 0; i < words; i++)
         {
@@ -226,7 +325,7 @@ internal sealed class RunReader : IAsyncDisposable, IDisposable
             at += 8;
         }
 
-        return new Footer(kind, fingerprint, entries, groups, (int)schemaLength, blocks, new RunBloom(bits, hashCount));
+        return new Footer(kind, fingerprint, entries, groups, (int)schemaLength, headerChecksum, tailChecksum, blocks, new RunBloom(bits, hashCount));
     }
 
     /// <summary>False when the run certainly does not hold <paramref name="key"/>.</summary>
@@ -392,6 +491,7 @@ internal sealed class RunReader : IAsyncDisposable, IDisposable
         try
         {
             using var bytes = await file.ReadAsync(new FileRange(block.Offset, block.Length), cancellationToken).ConfigureAwait(false);
+            block.Verify(_name, bytes.Memory.Span); // before it is copied anywhere or decoded
             stored = bytes.Memory.Span[..block.Length].ToArray();
         }
         finally
@@ -587,6 +687,7 @@ internal sealed class RunReader : IAsyncDisposable, IDisposable
         try
         {
             using var bytes = await file.ReadAsync(new FileRange(block.Offset, block.Length), cancellationToken).ConfigureAwait(false);
+            block.Verify(_name, bytes.Memory.Span);
             BlockCompression.Decompress(block.Codec, bytes.Memory.Span[..block.Length], buffer.AsSpan(_schemaMessage.Length));
         }
         finally

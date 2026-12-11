@@ -405,7 +405,7 @@ public class IvmCheckpointReuse
 
     private static SnapView ReadLatestSnapshot(string snapshotDir, Dictionary<int, string> opKind)
     {
-        var current = File.ReadAllText(Path.Combine(snapshotDir, "current.txt")).Trim();
+        var current = File.ReadAllText(Path.Combine(snapshotDir, "current.txt")).Split('\t')[0];
         var dir = Path.Combine(snapshotDir, current);
         var tick = long.Parse(current.AsSpan("snap-".Length), CultureInfo.InvariantCulture);
 
