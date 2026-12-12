@@ -199,7 +199,9 @@ Truncate outputs only, since it keeps no journal and its changelog could only be
 at-least-once.)*
 
 `OutputMode.Truncate` reads `CompiledQuery.CurrentView` (needs `StoredOutput`) via the
-new `ToArrowView()` (G2); `Changelog` reads `ToArrowDelta()`.
+new `ToArrowView()` (G2); `Changelog` reads `ToArrowDelta()`. *(As built: a changelog batch is
+the net change of the ticks since the last write, accumulated by `ProgramRunner` and written by
+`ToArrowChangelog`, one ±1 row per changed copy; see "Exactly-once".)*
 
 ### Schema mapper
 
@@ -238,7 +240,8 @@ Loop, per poll round:
    and `Step()` (one tick per version). Multiple sources with new versions ⇒ multiple
    ticks this round, deterministically ordered by (source name, version).
 3. For each output connector, write the tick's result (`WriteViewAsync(view, tick)` or
-   `WriteDeltaAsync`).
+   `WriteDeltaAsync`). *(As built: outputs are written once per batch by `WriteOutputsAsync`,
+   not per tick; a changelog batch is journaled before it is written. See "Exactly-once".)*
 4. On the checkpoint cadence (every N ticks / T seconds), **atomically commit**: engine
    `Snapshot.WriteAsync` carrying the per-source offsets as manifest metadata (G3).
 
@@ -368,7 +371,9 @@ offset were written in one atomic commit.** DBSP makes the rest fall out:
 - **Deterministic engine**: given the same input deltas in the same tick order, the
   circuit reproduces the same output — so re-processing after recovery is safe.
 - **Idempotent sink**: truncate/Overwrite is inherently idempotent (same view → same
-  contents). Changelog needs (appId, tick) dedup.
+  contents). Changelog needs (appId, tick) dedup. *(As built: (appId, tick) alone is not enough,
+  since the tick a version lands on after a restart can differ; the batch id is the tick a
+  journaled batch ends at, and a restore replays the journal. See the note below.)*
 
 Ordering within a checkpoint (Spark's offset-log-before, commit-log-after, adapted):
 `Snapshot.WriteAsync` is the single commit; the offsets in its manifest (G3) are the
