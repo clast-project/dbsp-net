@@ -53,6 +53,10 @@ public sealed class DbspNetEngine
     private Task<long>? _batch;
     private Task<long>? _recovery;
     private long _resumedAtEpochS;
+
+    /// <summary>Test hook: awaited by a recovery before it rebuilds the program, and by a deploy
+    /// before it publishes its runner, so a test can hold either one in flight. Null in production.</summary>
+    internal Func<string, Task>? PauseForTest { get; set; }
     private readonly Stopwatch _batchTimer = new();
     private BatchGcStats.Start _batchGcStart;
 
@@ -118,6 +122,7 @@ public sealed class DbspNetEngine
     public async Task<DeployResult> DeployAsync(ProgramSpec spec, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(spec);
+        ThrowIfBusy();
         var sw = Stopwatch.StartNew();
 
         var snapshotDir = spec.SnapshotDir is { Length: > 0 } d
@@ -266,11 +271,33 @@ public sealed class DbspNetEngine
                 $"in {rs.Elapsed.TotalSeconds:F1} s");
         }
 
-        var restoredTick = await runner.RestoreAsync(cancellationToken).ConfigureAwait(false);
+        long restoredTick;
+        try
+        {
+            ThrowIfBusy();
+            restoredTick = await runner.RestoreAsync(cancellationToken).ConfigureAwait(false);
+            if (PauseForTest is { } pause)
+            {
+                await pause("deploy").ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            parallel?.Dispose();
+            throw;
+        }
 
         ProgramRunner? previous;
         lock (_gate)
         {
+            // A batch or a recovery that started while this deploy compiled still owns the current
+            // runner: replacing it now would dispose the program under it.
+            if (IsBusy() is { } busy)
+            {
+                parallel?.Dispose();
+                throw new InvalidOperationException(busy);
+            }
+
             previous = _runner;
             _runner = runner;
             DeployedParallel = parallel;
@@ -338,6 +365,12 @@ public sealed class DbspNetEngine
 
         lock (_gate)
         {
+            // A recovery started after the batch finished is rebuilding the runner the stats come from.
+            if (_recovery is { IsCompleted: false })
+            {
+                throw new InvalidOperationException("a recovery is running; wait for POST /recover to return");
+            }
+
             _batchTimer.Stop();
             var gc = BatchGcStats.Since(_batchGcStart);
             Console.Error.WriteLine($"dbspnet: batch drained in {_batchTimer.Elapsed.TotalSeconds:F2} s; GC {gc}");
@@ -380,10 +413,15 @@ public sealed class DbspNetEngine
 
     private async Task<long> RecoverTask(ProgramRunner runner, CancellationToken cancellationToken)
     {
+        if (PauseForTest is { } pause)
+        {
+            await pause("recover").ConfigureAwait(false);
+        }
+
         var tick = await runner.RecoverAsync(cancellationToken).ConfigureAwait(false);
 
         // Published before the task completes: the gate treats a recovery as running until then, so
-        // a second recovery (or a batch) cannot start between the rebuild and its publication.
+        // a second recovery, a batch or a deploy cannot start between the rebuild and its publication.
         lock (_gate)
         {
             DeployedParallel = runner.ParallelProgram;
@@ -392,6 +430,23 @@ public sealed class DbspNetEngine
         Console.Error.WriteLine($"dbspnet: recovered to tick {tick}");
         return tick;
     }
+
+    private void ThrowIfBusy()
+    {
+        lock (_gate)
+        {
+            if (IsBusy() is { } busy)
+            {
+                throw new InvalidOperationException(busy);
+            }
+        }
+    }
+
+    // Call under _gate. Why a deploy cannot replace the runner now, or null when it can.
+    private string? IsBusy() =>
+        _batch is { IsCompleted: false } ? "a batch is running; wait for it before deploying"
+        : _recovery is { IsCompleted: false } ? "a recovery is running; wait for POST /recover to return before deploying"
+        : null;
 
     public static CompileResult Compile(CompileSpec spec)
     {

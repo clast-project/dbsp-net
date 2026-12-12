@@ -406,7 +406,9 @@ Phase 2; `tests/DbspNet.Tests/Persistence/CrashLoops`):
   the failed tick's input (it was recorded before the step), so reopening it replays that tick: the
   host must not push it again. The server answers a poisoned batch with 409 until `POST /recover`
   (no automatic recovery, as in Feldera, which stops the pipeline on a worker error and restores on
-  restart).
+  restart). While a recovery runs, `/resume`, `/wait`, `/deploy` and a second `/recover` are refused,
+  and a deploy that was compiling when the recovery started is refused when it would publish its
+  program; a deploy is refused while a batch runs too.
 - **A failed output write is retried in place.** The engine's state is intact, so the runner does
   not poison; until a `WriteOutputsAsync` succeeds, a commit or checkpoint is refused (the sinks are
   behind, and outputs are written before the batch's commit): an Incremental sink whose write threw is sent the whole view by the next write, and

@@ -802,6 +802,85 @@ public sealed class FailStopTests : IDisposable
         engine.DeployedParallel?.Dispose();
     }
 
+    /// DbspNetEngine: while a recovery rebuilds the runner, /wait and /deploy are refused (a wait
+    /// would read the half-built runner, a deploy would replace the runner under it); both work again
+    /// once the recovery returns.
+    [Fact]
+    public async Task DbspNetEngine_RecoveryInFlight_RefusesWaitAndDeploy()
+    {
+        var (engine, spec) = await EngineWithOneBatch("engine-recovery-in-flight");
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ticks = engine.GetStats().TickCount;
+        engine.PauseForTest = step => step == "recover" ? hold.Task : Task.CompletedTask;
+
+        var recovery = engine.RecoverAsync();
+        Assert.False(recovery.IsCompleted);
+        var wait = await Assert.ThrowsAsync<InvalidOperationException>(() => engine.WaitAsync());
+        Assert.Contains("recovery is running", wait.Message, StringComparison.Ordinal);
+        var deploy = await Assert.ThrowsAsync<InvalidOperationException>(() => engine.DeployAsync(spec));
+        Assert.Contains("recovery is running", deploy.Message, StringComparison.Ordinal);
+
+        hold.SetResult();
+        Assert.Equal(ticks, (await recovery).RestoredTick);
+        await engine.WaitAsync();
+        await engine.DeployAsync(spec);
+    }
+
+    /// DbspNetEngine: a recovery that starts while a deploy is compiling keeps the runner; the deploy
+    /// is refused when it would publish its own, and the engine stays on the recovered program.
+    [Fact]
+    public async Task DbspNetEngine_RecoveryDuringDeploy_RefusesThePublish()
+    {
+        var (engine, spec) = await EngineWithOneBatch("engine-recovery-during-deploy");
+        var ticks = engine.GetStats().TickCount;
+        var deployHeld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDeploy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRecovery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.PauseForTest = step =>
+        {
+            if (step == "recover")
+            {
+                return releaseRecovery.Task;
+            }
+
+            deployHeld.SetResult();
+            return releaseDeploy.Task;
+        };
+
+        var deploy = engine.DeployAsync(spec);
+        await deployHeld.Task;
+        var recovery = engine.RecoverAsync();
+        releaseDeploy.SetResult();
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => deploy);
+        Assert.Contains("recovery is running", refused.Message, StringComparison.Ordinal);
+
+        releaseRecovery.SetResult();
+        Assert.Equal(ticks, (await recovery).RestoredTick);
+        Assert.Equal(ticks, engine.GetStats().TickCount);
+    }
+
+    private async Task<(DbspNet.Server.DbspNetEngine Engine, DbspNet.Server.ProgramSpec Spec)> EngineWithOneBatch(string name)
+    {
+        var dir = Path.Combine(_root, name);
+        var inDir = Path.Combine(dir, "t");
+        Directory.CreateDirectory(inDir);
+        using (var table = await EngineeredWood.DeltaLake.Table.DeltaTable.CreateAsync(
+            new EngineeredWood.IO.Local.LocalTableFileSystem(inDir), DbspNet.Arrow.ArrowSchemaBridge.ToArrow(TwoInts()),
+            cancellationToken: CancellationToken.None))
+        {
+            var rows = Versions()[0].Where(r => r.Weight > 0).Select(r => r.Row).ToList();
+            await table.WriteAsync(new[] { ArrowTestData.Batch(TwoInts(), rows) }, EngineeredWood.DeltaLake.Table.DeltaWriteMode.Append, CancellationToken.None);
+        }
+
+        var engine = new DbspNet.Server.DbspNetEngine(1, CheckpointPolicy.EveryBatch);
+        var spec = new DbspNet.Server.ProgramSpec(
+            ProgramSql, new[] { new DbspNet.Server.InputSpec("t", inDir) }, [], SnapshotDir: Path.Combine(dir, "snap"));
+        await engine.DeployAsync(spec);
+        engine.Resume();
+        await engine.WaitAsync();
+        return (engine, spec);
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static WeakReference WeakDeployed(DbspNet.Server.DbspNetEngine engine) => new(engine.DeployedParallel!);
 

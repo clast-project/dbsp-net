@@ -483,3 +483,45 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "failstop-engine-wait-during-recovery"
+file    = "src/DbspNet.Server/DbspNetEngine.cs"
+find    = """
+            // A recovery started after the batch finished is rebuilding the runner the stats come from.
+            if (_recovery is { IsCompleted: false })
+"""
+replace = """
+            // A recovery started after the batch finished is rebuilding the runner the stats come from.
+            if (_recovery is { IsCompleted: false } && Environment.ProcessorCount < 0)
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-engine-deploy-during-recovery"
+file    = "src/DbspNet.Server/DbspNetEngine.cs"
+find    = """
+        : _recovery is { IsCompleted: false } ? "a recovery is running; wait for POST /recover to return before deploying"
+"""
+replace = """
+        : _recovery is { IsCompleted: false } && Environment.ProcessorCount < 0 ? "a recovery is running; wait for POST /recover to return before deploying"
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-engine-deploy-publishes-over-recovery"
+file    = "src/DbspNet.Server/DbspNetEngine.cs"
+find    = """
+            if (IsBusy() is { } busy)
+            {
+                parallel?.Dispose();
+"""
+replace = """
+            if (IsBusy() is { } busy && Environment.ProcessorCount < 0)
+            {
+                parallel?.Dispose();
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
