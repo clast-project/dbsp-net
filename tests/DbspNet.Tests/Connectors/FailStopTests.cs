@@ -510,6 +510,34 @@ public sealed class FailStopTests : IDisposable
         Assert.True(Oracle()["totals"].Equals(r2.Query.CurrentView), Show(r2.Query.CurrentView));
     }
 
+    /// <summary>After an output write fails, the sinks are behind the engine: a commit or checkpoint
+    /// is refused (it would record cursors past what they hold, and a restart would skip the batch)
+    /// until a WriteOutputsAsync succeeds; then the commit goes through and a restart lands on it.</summary>
+    [Theory]
+    [InlineData("batch")]
+    [InlineData("journal")]
+    public async Task FailedOutputWrite_RefusesCommit_UntilAWriteSucceeds(string policy)
+    {
+        var store = new SnapshotCheckpointStore(new InMemoryTableFileSystem());
+        var checkpointPolicy = policy == "batch" ? CheckpointPolicy.EveryBatch : new CheckpointPolicy { Journal = true, SnapshotEveryBatches = 1 };
+        var sink = new FakeOutputConnector("totals", OutputMode.Truncate) { FailAt = 1 };
+        var p = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r = await ProgramRunner.CreateAsync(p, [new FakeInputConnector("t", TwoInts(), Versions())], [sink], store, checkpointPolicy);
+        await r.DrainAsync();
+        await Assert.ThrowsAsync<IOException>(async () => await r.WriteOutputsAsync());
+        Assert.False(r.Poisoned);
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await r.CommitBatchAsync());
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await r.CheckpointAsync());
+
+        await r.WriteOutputsAsync();
+        Assert.Equal(r.TickCount, sink.Writes[^1].Tick);
+        await r.CommitBatchAsync();
+
+        var p2 = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r2 = await ProgramRunner.CreateAsync(p2, [new FakeInputConnector("t", TwoInts(), Versions())], [], store, checkpointPolicy);
+        Assert.Equal(r.TickCount, await r2.RestoreAsync());
+    }
+
     /// <summary>PipelineRunner: a failed output write does not poison (the engine's state is intact),
     /// and leaves the sink behind the engine. The next drain, even with no new input, or checkpoint
     /// writes the current view first, so the sink catches up and no checkpoint records cursors past

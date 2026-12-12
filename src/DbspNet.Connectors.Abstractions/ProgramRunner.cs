@@ -427,6 +427,7 @@ public sealed class ProgramRunner
             _pendingTicks.Clear();
             _checkpointedTick = -1;
             _batchesSinceSnapshot = 0;
+            _outputWriteFailed = false;
             _fault = null;
             return await RestoreCoreAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -568,6 +569,8 @@ public sealed class ProgramRunner
             return;
         }
 
+        ThrowIfOutputsBehind();
+
         // A snapshot past a changelog change not yet written would drop it from the journal, and a
         // crash before the write would lose it: the sink does not hold it, and no replay brings it back.
         // That includes the batches a restore replayed and queued for the next write.
@@ -611,6 +614,7 @@ public sealed class ProgramRunner
             return;
         }
 
+        ThrowIfOutputsBehind();
         if (!_policy.Journal)
         {
             await CheckpointAsync(cancellationToken).ConfigureAwait(false);
@@ -891,6 +895,8 @@ public sealed class ProgramRunner
         // first, and would otherwise merge a batch still pending into the next one, under its id.)
         QueuePendingChangelogs(tick);
 
+        // Behind until every output has been written: a commit in between is refused.
+        _outputWriteFailed = true;
         foreach (var (connector, output) in _outputs)
         {
             if (_changelog.TryGetValue(connector, out var changelog))
@@ -954,6 +960,8 @@ public sealed class ProgramRunner
                 _profile.Output(connector.ViewName).Add(matTicks, Stopwatch.GetTimestamp() - w0, rows);
             }
         }
+
+        _outputWriteFailed = false;
     }
 
     private void AccumulateIncrementalChanges()
@@ -967,6 +975,20 @@ public sealed class ProgramRunner
                     incremental.Pending.Add(row, weight);
                 }
             }
+        }
+    }
+
+    // An output write failed and no WriteOutputsAsync has succeeded since: the sinks are behind the
+    // engine. Outputs are written before the batch's commit (docs/persistence.md, "Crash recovery"), so
+    // no commit or checkpoint may record cursors past what they hold until a write succeeds.
+    private bool _outputWriteFailed;
+
+    private void ThrowIfOutputsBehind()
+    {
+        if (_outputWriteFailed)
+        {
+            throw new InvalidOperationException(
+                "an output write failed and the sinks are behind the engine: call WriteOutputsAsync until it succeeds before committing");
         }
     }
 

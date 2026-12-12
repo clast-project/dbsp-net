@@ -454,3 +454,32 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
 expect  = "killed"
+
+# From the fourth #40 review: after a failed output write no commit or checkpoint may run until a
+# write succeeds (outputs are written before the batch's commit).
+
+[[mutant]]
+id      = "failstop-commit-after-failed-output-write"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+        // Behind until every output has been written: a commit in between is refused.
+        _outputWriteFailed = true;
+"""
+replace = """
+        // Behind until every output has been written: a commit in between is refused.
+        _outputWriteFailed = Environment.ProcessorCount < 0;
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-outputs-behind-not-checked"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+        if (_outputWriteFailed)
+"""
+replace = """
+        if (_outputWriteFailed && Environment.ProcessorCount < 0)
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"

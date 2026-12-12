@@ -408,7 +408,8 @@ Phase 2; `tests/DbspNet.Tests/Persistence/CrashLoops`):
   (no automatic recovery, as in Feldera, which stops the pipeline on a worker error and restores on
   restart).
 - **A failed output write is retried in place.** The engine's state is intact, so the runner does
-  not poison: an Incremental sink whose write threw is sent the whole view by the next write, and
+  not poison; until a `WriteOutputsAsync` succeeds, a commit or checkpoint is refused (the sinks are
+  behind, and outputs are written before the batch's commit): an Incremental sink whose write threw is sent the whole view by the next write, and
   takes it as a first write (truncate, and a new position index; the Delta sink forgets its index
   when a write fails, since the index changes before the Delta commit). Each changelog batch is
   queued under its id before any output is written, and leaves the queue only once written, so
