@@ -45,6 +45,12 @@ internal enum MutationCategory
     Journal,
     Wal,
     Spill,
+
+    /// <summary>A Delta sink's data file (or a file the Delta writer deletes).</summary>
+    DeltaData,
+
+    /// <summary>A Delta sink's log: a commit, or a log checkpoint.</summary>
+    DeltaLog,
     Other,
 }
 
@@ -105,6 +111,12 @@ internal sealed record CrashSpec
 
     /// <summary>Oracle self-test: restore, then push one row the stream does not have.</summary>
     public bool StrayRow { get; init; }
+
+    /// <summary>Delta sources and sinks (<see cref="CrashDelta"/>) under <see cref="DeltaDir"/>, in place
+    /// of the scripted sources and no sinks.</summary>
+    public bool Delta { get; init; }
+
+    public string DeltaDir { get; init; } = string.Empty;
 
     /// <summary>Where the final views go (<see cref="CrashWorkload.Dump"/>).</summary>
     public string Dump { get; init; } = string.Empty;
@@ -168,6 +180,11 @@ internal static class CrashChild
         // reads versions past the snapshot. After the restore, the stream is revealed batch by
         // batch, so each batch drains just its own versions, as the oracle's did.
         var versions = tables.Select((_, i) => new VisiblePrefix<IReadOnlyList<(object?[] Row, long Weight)>>([.. data.Select(b => b[i])])).ToList();
+
+        // The Delta configurations read the same stream from Delta tables, revealed the same way, and
+        // write three Delta sinks whose every file mutation passes the fault hook.
+        var deltaInputs = spec.Delta ? CrashDelta.Inputs(spec.DeltaDir) : null;
+        var outputs = spec.Delta ? CrashDelta.Outputs(spec.DeltaDir, faults.OnMutation) : [];
         var store = new SnapshotCheckpointStore(new LocalTableFileSystem(spec.Store));
         var policy = spec.Journal ? new CheckpointPolicy { Journal = true, SnapshotEveryBatches = spec.SnapshotEvery } : CheckpointPolicy.EveryBatch;
 
@@ -185,13 +202,13 @@ internal static class CrashChild
                     return ExitUnexpected;
                 }
 
-                runner = await ProgramRunner.CreateAsync(parallel!, Inputs(t => parallel!.Inputs[t].Schema), [], store, policy);
+                runner = await ProgramRunner.CreateAsync(parallel!, Inputs(t => parallel!.Inputs[t].Schema), outputs, store, policy);
                 await store.ReshardAsync(parallel!);
             }
             else
             {
                 serial = SqlProgram.Compile(CrashWorkload.Statements, CrashWorkload.Views, ArrowSqlSnapshotCodecs.Instance);
-                runner = await ProgramRunner.CreateAsync(serial, Inputs(t => serial.Inputs[t].Schema), [], store, policy);
+                runner = await ProgramRunner.CreateAsync(serial, Inputs(t => serial.Inputs[t].Schema), outputs, store, policy);
             }
 
             tick = spec.SkipRestore ? 0 : await runner.RestoreAsync();
@@ -242,10 +259,48 @@ internal static class CrashChild
             }
 
             Reveal(b + 1);
+
+            // A configuration with a changelog sink journals each batch before writing it, so its
+            // commit starts in WriteOutputsAsync: the store goes read-only before the write there.
+            var readOnly = spec.Fault == CrashFault.ReadOnly && b == spec.ReadOnlyBatch;
+            var readOnlyAtWrite = readOnly && spec.Delta;
             try
             {
                 await runner.DrainAsync();
+
+                // Before the write: with a changelog sink the batch is journaled first, so a kill in
+                // the write restores to this tick.
+                Out($"drained {runner.TickCount}");
+                if (readOnlyAtWrite)
+                {
+                    SetWritable(spec.Store, false);
+                }
+
                 await runner.WriteOutputsAsync();
+                if (readOnlyAtWrite)
+                {
+                    Out("error commit-not-refused a write journaled to a read-only store succeeded");
+                    SetWritable(spec.Store, true);
+                    return ExitUnexpected;
+                }
+            }
+            catch (Exception ex) when (readOnlyAtWrite)
+            {
+                // The journal append failed, before any sink was written: once write access is back
+                // the same runner writes and commits the batch.
+                Out($"error commit {Describe(ex)}");
+                SetWritable(spec.Store, true);
+                await VerifyAsync(spec.Store);
+                await runner.WriteOutputsAsync();
+                await runner.CommitBatchAsync();
+                Out($"committed {runner.TickCount}");
+                if (spec.StopAfterRetry)
+                {
+                    Out("stopped after retry");
+                    return ExitDone;
+                }
+
+                continue;
             }
             catch (Exception ex) when (faults.Full(ex))
             {
@@ -255,9 +310,8 @@ internal static class CrashChild
                 return ExitFaultedBatch;
             }
 
-            Out($"drained {runner.TickCount}");
-            var readOnly = spec.Fault == CrashFault.ReadOnly && b == spec.ReadOnlyBatch;
-            if (readOnly)
+            var readOnlyAtCommit = readOnly && !spec.Delta;
+            if (readOnlyAtCommit)
             {
                 SetWritable(spec.Store, false);
             }
@@ -265,19 +319,19 @@ internal static class CrashChild
             try
             {
                 await runner.CommitBatchAsync();
-                if (readOnly)
+                if (readOnlyAtCommit)
                 {
                     Out("error commit-not-refused a commit to a read-only store succeeded");
                     SetWritable(spec.Store, true);
                     return ExitUnexpected;
                 }
             }
-            catch (Exception ex) when (faults.Full(ex) || readOnly)
+            catch (Exception ex) when (faults.Full(ex) || readOnlyAtCommit)
             {
                 // The commit failed as the fault made it: the last commit must still be intact, and
                 // once there is room (or write access) again, the same runner commits the batch.
                 Out($"error commit {Describe(ex)}");
-                if (readOnly)
+                if (readOnlyAtCommit)
                 {
                     SetWritable(spec.Store, true);
                 }
@@ -296,18 +350,44 @@ internal static class CrashChild
             Out($"committed {runner.TickCount}");
         }
 
+        // The sinks catch up at the next batch, as a pipeline's next RunBatchAsync makes them: a restore
+        // may replay journaled batches past what a sink holds (a changelog batch is journaled before it
+        // is written). Here the stream has ended, so the next batch drains nothing.
+        if (spec.Delta)
+        {
+            try
+            {
+                await runner.WriteOutputsAsync();
+                await runner.CommitBatchAsync();
+            }
+            catch (Exception ex) when (faults.Full(ex))
+            {
+                Out($"error drain {Describe(ex)}");
+                await VerifyAsync(spec.Store);
+                faults.Free();
+                return ExitFaultedBatch;
+            }
+        }
+
         await WriteDumpAsync(spec, CrashWorkload.Dump(v => Cells.Canonical(parallel is { } p ? p.Outputs[v].CurrentView : serial!.Outputs[v].CurrentView)));
         parallel?.Dispose();
         return ExitDone;
 
         List<IInputConnector> Inputs(Func<string, DbspNet.Sql.Plan.Schema> schema) =>
-            [.. tables.Select((t, i) => (IInputConnector)new RunnerOracle.ScriptedInput(t, schema(t), versions[i]))];
+            deltaInputs is not null
+                ? [.. deltaInputs]
+                : [.. tables.Select((t, i) => (IInputConnector)new RunnerOracle.ScriptedInput(t, schema(t), versions[i]))];
 
         void Reveal(int batches)
         {
             foreach (var v in versions)
             {
                 v.Count = batches;
+            }
+
+            foreach (var d in deltaInputs ?? [])
+            {
+                d.Cap = batches;
             }
         }
     }
@@ -586,6 +666,13 @@ internal static class CrashChild
             if (Under(spec.WalDir))
             {
                 return MutationCategory.Wal;
+            }
+
+            if (Under(spec.DeltaDir))
+            {
+                return fullPath.Contains($"{Path.DirectorySeparatorChar}_delta_log{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
+                    ? MutationCategory.DeltaLog
+                    : MutationCategory.DeltaData;
             }
 
             if (!Under(spec.Store))

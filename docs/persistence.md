@@ -170,6 +170,7 @@ out of (A) + (B) naturally.
 | Run-file layout: incremental checkpoints, lazy restore, background compaction | default since 2026-11-27; `DBSPNET_STATE_LAYOUT=stream` opts out; `DbspNet.Persistence/Runs/` |
 | Block-held traces checkpoint as run chains from their blocks, restore lazily | `BlockedTraceCheckpoint`, under the run layout, wherever `DBSPNET_TRACE_BLOCKS` holds a trace as blocks (default: all); under `stream` they are decoded and written whole |
 | Connector-driven checkpoints (state + source offsets) | `SnapshotCheckpointStore` (keeps 2 snapshots) |
+| Exactly-once output: changelog batches journaled before they are written, deduped by batch id at the sink | `ProgramRunner` with an `OutputMode.Changelog` output; `DeltaOutputConnector` (Delta `txn` action); see "Crash recovery" |
 | Content checksums on every persisted byte; offline check | `ContentChecksum`, `SealedFile` (`DbspNet.Core.IO`); `CheckpointVerifier.VerifyAsync`; `DbspNet.Server verify <dir> [--quick]` |
 | Format compatibility: golden checkpoint corpus and policy | `tests/checkpoint-corpus/`, `CheckpointCorpusTests`; `scripts/regen-checkpoint-corpus.sh`; see "Format compatibility" |
 
@@ -390,8 +391,21 @@ Phase 2; `tests/DbspNet.Tests/Persistence/CrashLoops`):
   the next checkpoint.
 - **A read-only store.** A restore only reads, so it succeeds; the first commit then fails with
   `UnauthorizedAccessException` naming the path, and once write access is back the same runner
-  commits. Opening a WAL writes its manifest, so a WAL store must be writable to open.
+  commits. With a changelog output the commit starts in `WriteOutputsAsync` (the journal append,
+  before any sink is written), so that is where it fails, and the same runner writes and commits. Opening a WAL writes its manifest, so a WAL store must be writable to open.
 - **Slow storage** changes nothing but time: a kill inside a slow fsync recovers like any other.
+- **Output is neither lost nor duplicated** (docs/design-connectors.md, "Exactly-once"). Outputs
+  are written before the batch's commit, so a sink is never behind the last commit. Truncate and
+  Incremental sinks hold the view and are rewritten whole by the next write after a restart. A
+  Changelog sink appends: the runner journals each batch (with a changelog output, whatever the
+  policy) before writing it, the Delta sink commits each batch's rows with its id (the tick the
+  batch ends at) in a `txn` action, and a restore replays the journal and writes again, under its
+  first id, each batch the sink does not hold. A store without a journal is refused with a
+  changelog output. The sinks catch up at the next write after a restore (`RunBatchAsync` always
+  writes): a restore that replays journaled batches can leave the engine ahead of a sink until
+  then. The crash loops' Delta configurations kill the child in sink data files and Delta log
+  commits too, and check the final sinks against an uninterrupted run's, the changelog row for
+  row with batch ids.
 
 The crash loops run the child processes `dotnet DbspNet.Tests.dll crash-child <spec>`, with a test
 hook (`LocalFileFaults`, internal, null in production) that every local file mutation calls first:

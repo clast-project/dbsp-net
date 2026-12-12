@@ -72,6 +72,34 @@ public static class ArrowExtensions
     }
 
     /// <summary>
+    /// A net change shaped for a changelog sink: one Arrow row per changed copy, so a row whose
+    /// weight is <c>w</c> appears <c>|w|</c> times, each with weight <c>+1</c> (an insert) or
+    /// <c>-1</c> (a delete). A changelog that wrote one row per distinct row would lose the
+    /// multiplicity of a bag view.
+    /// </summary>
+    public static ArrowDelta ToArrowChangelog(
+        SqlSchema schema,
+        DbspNet.Core.Collections.ZSet<DbspNet.Core.Collections.StructuralRow, DbspNet.Core.Algebra.Z64> changes)
+    {
+        ArgumentNullException.ThrowIfNull(schema);
+        ArgumentNullException.ThrowIfNull(changes);
+        var rows = new List<object>(changes.Count);
+        var signs = new List<long>(changes.Count);
+        foreach (var (row, weight) in changes)
+        {
+            var w = weight.Value;
+            var sign = Math.Sign(w);
+            for (var k = Math.Abs(w); k > 0; k--)
+            {
+                rows.Add(row);
+                signs.Add(sign);
+            }
+        }
+
+        return AssembleRows(schema, rows, [.. signs]);
+    }
+
+    /// <summary>
     /// A net change to an integrated view, shaped for an incremental (Delta-style) sink:
     /// <c>Inserts</c> carries one row per added copy (a row with weight <c>w &gt; 0</c> is
     /// emitted <c>w</c> times), <c>InsertKeys</c>[i] is that row's equality key (the

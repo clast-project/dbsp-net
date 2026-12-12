@@ -941,6 +941,45 @@ about finding those failures before users do.
   - Connector offsets (Delta versions) must commit atomically with the checkpoint.
   - A crash between output write and checkpoint must neither lose nor duplicate output.
   - Test it with the Delta connector against an oracle.
+  - **Done (2026-12-12).** Design and as-built notes in design-connectors.md,
+    ["Exactly-once"](design-connectors.md#exactly-once--the-crux-of-framework-first); the contract in
+    persistence.md, ["Crash recovery"](persistence.md#crash-recovery).
+    - *Survey.* Offsets already committed with the state: in the snapshot manifest (serial) or
+      `parallel.json`, and per tick in the journal, which replay checks. Outputs are written before
+      the checkpoint in every runner, so nothing could be lost. Truncate and Incremental sinks were
+      already idempotent (tested now: a crash at the snapshot, then a batch, equals the view). The
+      changelog was at-least-once: it lived only in `PipelineRunner`, a re-run tick was appended
+      again, a change of weight ±2 was written as one row, and the tick a version lands on after a
+      restart depends on what each source has then, so "(appId, tick)" dedup would have lost
+      changes. Failing tests showed each before the fix.
+    - *engineered-wood* 0.4.0 already has Delta's `txn` action (`RequireAppTransaction` with
+      `Absent`/`NotApplied`/`Exactly` preconditions, `IsAppTransactionApplied`); no upstream change.
+      Feldera's own Delta output is not fault tolerant; its fault-tolerant Kafka output keys dedup on
+      the journaled transaction id, the shape used here.
+    - *Decided with Curt.* (1) `PipelineRunner` refuses non-Truncate outputs; changelog is
+      `ProgramRunner`'s. (2) A changelog output makes the runner journal every batch, before the
+      write, whatever the policy; no new setting. (3) The server keeps Truncate/Incremental only.
+      (4) The multiplicity bug is fixed here (one row per changed copy).
+    - *Built.* Each changelog batch is one Delta commit with `txn(appId, batch id)`, guarded by
+      `Exactly(last id seen)`; a restore asks each sink for its last id and writes again, under the
+      first id, each journaled batch it lacks (cut where the journal's batches end: merging two would
+      cancel an insert against a delete). A fresh start truncates the changelog, before the first
+      journal append. A checkpoint over unwritten changelog changes (replayed batches included) is
+      refused.
+    - *Tests.* `ExactlyOnceWindowTests`: in-process crashes before and after the write and at the
+      snapshot, both policies, uneven source availability, a replayed batch followed by new data,
+      two crashes in a row, copies of a row, a fresh start, the sink's dedup and its commit guard
+      against a second writer. Crash loops: two Delta configurations (serial, snapshot every batch;
+      W=2, journal + snapshot every 2) with Delta sources and Truncate, Incremental and Changelog
+      Delta sinks, killed in sink data files and log commits too, in every crash-loop test (kills,
+      full disk, slow and read-only storage); the final sinks must equal an uninterrupted run's,
+      whose changelog is first checked to add up to its truncate sink. The loops found that the
+      merged replay batch was wrong before any test did.
+    - *Mutants.* 15 in `tests/mutants/exactlyonce.toml`.
+    - *Left out.* Power loss (engineered-wood does not fsync a commit), object stores, two writers
+      under one app id beyond the commit guard, a source vacuumed past the checkpoint (replay fails
+      with an error), and a failed write the process survives (Phase 3, fail-stop: an Incremental
+      sink's position index is not rolled back).
 - **Done when:** a crash anywhere recovers to an oracle-equal state, a corrupted file
   is detected rather than read, and golden checkpoints from a previous version restore.
 

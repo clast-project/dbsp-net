@@ -45,11 +45,11 @@ id      = "crash-restart-skips-journal"
 file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
 find    = """
         // offsets when there is no snapshot: the empty circuit is a valid base.
-        if (_journal is not null)
+        var journaled = _journal is null
 """
 replace = """
         // offsets when there is no snapshot: the empty circuit is a valid base.
-        if (_journal is not null && Environment.ProcessorCount < 0)
+        var journaled = _journal is null || Environment.ProcessorCount > 0
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops"
 expect  = "killed"

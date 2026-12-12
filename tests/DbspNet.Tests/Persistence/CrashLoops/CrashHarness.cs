@@ -16,6 +16,8 @@ namespace DbspNet.Tests.Persistence.CrashLoops;
 /// <param name="Managed">Managed traces (<c>DBSPNET_TRACE_BLOCKS=off</c>): in the run layout their
 /// checkpoint chains grow delta by delta and a background compaction merges them; blocked traces
 /// (the default) write their own in-memory runs instead and never compact.</param>
+/// <param name="Delta">Delta sources and Delta sinks (<see cref="CrashDelta"/>): the final sinks must
+/// equal the uninterrupted run's, the changelog row for row with its batch ids.</param>
 internal sealed record CrashConfig(
     string Name,
     bool Wal = false,
@@ -25,7 +27,8 @@ internal sealed record CrashConfig(
     int? SnapshotEvery = null,
     bool Forced = false,
     int[]? RestartWorkers = null,
-    bool Managed = false)
+    bool Managed = false,
+    bool Delta = false)
 {
     public override string ToString() => Name;
 
@@ -131,6 +134,10 @@ internal sealed class CrashHarness : IDisposable
 
     private string DumpPath => Path.Combine(Root, "views.txt");
 
+    public string DeltaDir => Path.Combine(Root, "delta");
+
+    private bool _sourcesWritten;
+
     /// <summary>Every launch's spec and output so far: a failure message's replay recipe.</summary>
     /// <remarks>The seed prints as its unsigned bit pattern: <c>DBSPNET_RANDOM_SEED</c> takes no
     /// negative value, and casts that one back to the same seed.</remarks>
@@ -156,6 +163,8 @@ internal sealed class CrashHarness : IDisposable
             Store = Store,
             WalDir = Config.Wal ? WalDir : string.Empty,
             Spill = Spill,
+            Delta = Config.Delta,
+            DeltaDir = Config.Delta ? DeltaDir : string.Empty,
             Dump = DumpPath,
         };
         return with is null ? spec : with(spec);
@@ -165,6 +174,12 @@ internal sealed class CrashHarness : IDisposable
     /// SIGKILL), then hold it to the recovery contract.</summary>
     public async Task<Launch> RunAsync(CrashSpec spec, TimeSpan? killAfter = null)
     {
+        if (Config.Delta && !_sourcesWritten)
+        {
+            await CrashDelta.WriteSourcesAsync(DeltaDir, Seed, Batches);
+            _sourcesWritten = true;
+        }
+
         var n = ++_launches;
         var specPath = Path.Combine(Root, $"spec-{n}.json");
         await File.WriteAllTextAsync(specPath, JsonSerializer.Serialize(spec));
@@ -326,6 +341,18 @@ internal sealed class CrashHarness : IDisposable
             Fail("the finished views differ from the uninterrupted run\n" + LineDiff(expected, actual));
         }
 
+        // Exactly-once at the sinks: each Delta sink as the uninterrupted run left it; the changelog
+        // row for row, batch ids included, so a change written twice or never shows.
+        if (Config.Delta)
+        {
+            var sinks = await CrashDelta.DumpSinksAsync(DeltaDir);
+            var oracle = await CrashDelta.OracleAsync(DeltaDir, Seed, Batches);
+            if (oracle != sinks)
+            {
+                Fail("the finished Delta sinks differ from the uninterrupted run's\n" + LineDiff(oracle, sinks));
+            }
+        }
+
         // A WAL configuration keeps two stores, the snapshots and the WAL; both must verify.
         foreach (var store in Config.Wal ? [Store, WalDir] : new[] { Store })
         {
@@ -350,7 +377,7 @@ internal sealed class CrashHarness : IDisposable
     /// <summary>A fresh store (and spill directory), as before the first launch.</summary>
     public void Reset()
     {
-        foreach (var dir in new[] { Store, WalDir, Spill })
+        foreach (var dir in new[] { Store, WalDir, Spill, CrashDelta.SinkRoot(DeltaDir) })
         {
             if (Directory.Exists(dir))
             {
