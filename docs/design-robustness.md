@@ -570,7 +570,7 @@ about finding those failures before users do.
     uninterrupted serial runner after every batch it has caught up on.
   - *Not covered.* Serial ↔ parallel restores, which the product does not do
     (`ParallelReshard` leaves a serial snapshot alone). Crashes inside a step, a checkpoint or a
-    drain belong to Phase 2's crash loops; the existing simulated-file-system tests cover crashes
+    drain belong to Phase 2's crash loops (since done); the existing simulated-file-system tests cover crashes
     inside a checkpoint and a re-shard. The single-query compiles take no snapshot codecs, so only
     programs are checkpointed, which is also all the server checkpoints.
     The chaos oracle compares outputs, not operator state, so a restored state that is wrong but
@@ -827,6 +827,75 @@ about finding those failures before users do.
   - a full disk during a checkpoint and during a spill;
   - a read-only volume;
   - slow storage (fsync latency).
+  - **Decided and done (2026-12-11).** The contract is in persistence.md, ["Crash
+    recovery"](persistence.md#crash-recovery); how the loops run and replay is in ci.md, "Crash loops".
+    - *Harness.* The test assembly's own entry point runs a child process (`crash-child <spec.json>`)
+      over a store on disk; the parent launches one child after another over the same store and
+      holds each to the contract. The child runs `CrashWorkload` (a join, a left join, a grouped
+      aggregate, DISTINCT, TOP-K and three window views over three tables; a well-formed stream that
+      is a function of the seed, one version of each table per batch so a restored tick names its
+      batch) through a `ProgramRunner` with a `SnapshotCheckpointStore`, or a serial program under a
+      `WalRecorder`. The oracle is the same stream run uninterrupted in the parent, with no store.
+    - *Kill points.* One engine change: `LocalFileFaults`, an internal callback every local file
+      mutation calls first (create, write, flush, close, rename, delete, small-file write, sync), null
+      in production and not a setting (decided with Curt). The child classifies each mutation by
+      path (checkpoint, journal, WAL, spill, compaction) and SIGKILLs itself just before the k-th of a
+      category; a loop picks the category evenly among those its configuration writes, and k from a
+      clean run's count scaled to the work left, so every kill point replays from (seed, category,
+      k). A kill "during a step" is a kill in its spill: without spilling a step writes nothing a
+      restart reads. The nightly also kills on a timer from the parent (in compute, in an fsync, in a
+      restore), which replays only approximately.
+    - *Checks, per launch.* The restore lands on a commit: no earlier than the last commit any launch
+      reported, no later than the furthest tick any launch drained, at a batch boundary. A launch
+      ends done, killed as planned, or (a full disk in a step's spill) failed as a full disk; any
+      other error fails the loop. Every `verify` after a failure is clean. At the end the views equal
+      the oracle's, the store verifies, and no dead child's spill directory is left. Each rule fails
+      when undone (`CrashOracleTests`: a restart that skips the restore, a stray row after a correct
+      restore, a restore ahead of every drained tick).
+    - *Configurations (10).* Serial and parallel (W=2; two restart at W=2 or 3, one of them over
+      snapshots, so a restart re-shards them); run and stream layouts; a snapshot every batch, the journal with a snapshot every 2
+      or 3 batches, the journal alone; the WAL with a snapshot every 2 or 3; managed traces
+      (`DBSPNET_TRACE_BLOCKS=off`); the forced bounded-memory settings (every run and every in-step
+      delta spills). Background compaction only runs for managed traces: a blocked trace (the
+      default) writes its own in-memory runs as its chain, folding a small delta run into the next,
+      so `RunCompactor` never fires there. Not a bug, but it means the default configuration's
+      compaction path is the managed one only.
+    - *Faults.* Full disk: from the k-th mutation of a category every write fails with ENOSPC until
+      the child frees space, in every category the configuration writes; a failed commit is retried
+      in the same process, a failed step restarts. Read-only: a real chmod of the store before a
+      commit, and a restart over a read-only store (the restore only reads and succeeds; the first
+      commit fails; decided with Curt from what restore did). Slow storage: 25 ms per fsync with timer
+      kills. A real full disk: the store and spill directory on a small volume filled but for 256
+      KiB (`hdiutil` on macOS, a tmpfs under `sudo -n` on the Linux runners, skipped elsewhere).
+    - *Found and fixed.* (1) The WAL's snapshot committed before its manifest recorded the segment
+      just closed; a kill between the two left a snapshot ahead of every tick the WAL recorded, and
+      the next open refused the store as another session's. The manifest is now rewritten first.
+      (2) `RunStreamWriter.CreateAsync` left its file open when the run's first write (the Arrow
+      header) failed; a local file holds an exclusive lock, so after a full disk during a parallel
+      checkpoint the retry could not recreate the same run. It now closes the file.
+      (`FailedWriteReleasesFileTests` pins it without a child process.) (3) Found by the PR's
+      first nightly: the local store's listing walked the tree, then read each file's length, so a
+      file a background prune deleted in between (an old snapshot's run, while `verify` or a restore
+      listed the store) failed the whole listing with `FileNotFoundException`. A file gone by then
+      is left out of the listing.
+    - *Noted, not changed.* `verify` on a store whose first checkpoint failed reports "snapshot
+      directories exist but nothing is committed" as a problem; a restart there correctly starts
+      empty, and the loops treat it as nothing to check.
+    - *Mutants.* `tests/mutants/crashloops.toml`, seven, all killed: the two fixes undone, a
+      restart that skips the tick journal, a dead process's spill directory never swept, a
+      snapshot's tick recorded before it is written, journal ticks dropped before they are appended,
+      and a WAL retry that records a segment twice (killed by the corruption suite's WAL retry test,
+      in its filter). The first run left the "tick recorded before written" mutant alive: a retried
+      commit returned early with nothing written, and the next batch's commit covered it up. The
+      disk-full test now stops every other child right after a retried commit, so the next restore
+      must find what it reported.
+    - *Cost.* PR CI: one seed per configuration, about 70 s of child processes in four test classes
+      that run in parallel (a launch is 0.2–1 s). Nightly `crash-loops` (x64, arm64): 10 loops per
+      configuration from a new seed, plus timer kills.
+    - *Left out* (agreed): power loss with real processes (needs a VM; the simulated tests cover it),
+      exactly-once sink output (the next item), the HTTP server, real slow devices (dm-delay needs
+      root), Windows, and a per-operator state digest (a wrong restored state the views never show
+      stays unseen, as in the chaos oracle).
 - **Format compatibility.**
   - Keep a checked-in corpus of golden checkpoints, one per release, and test that each
     restores and continues in every later version.

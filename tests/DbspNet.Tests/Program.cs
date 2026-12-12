@@ -25,6 +25,12 @@ internal static class Program
             }
         }
 
+        // One process of a real-process crash loop (Persistence/CrashLoops/CrashHarness.cs).
+        if (args is ["crash-child", var spec])
+        {
+            return await DbspNet.Tests.Persistence.CrashLoops.CrashChild.MainAsync(spec);
+        }
+
         await Console.Error.WriteLineAsync("usage: write-checkpoint-corpus <corpus root> [--force]");
         return 2;
     }

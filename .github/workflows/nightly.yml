@@ -329,6 +329,68 @@ jobs:
           path: TestResults
           if-no-files-found: warn
 
+  # Real-process crash loops (docs/design-robustness.md, Phase 2; docs/persistence.md, "Crash
+  # recovery"; tests/DbspNet.Tests/Persistence/CrashLoops): a child process killed with SIGKILL at
+  # seeded file mutations (checkpoint, journal, WAL, spill, compaction) and on a timer, a full disk
+  # and a read-only store, each restart compared with an uninterrupted run. PR CI runs one fixed seed
+  # per configuration; this runs DBSPNET_RANDOM_PROGRAMS / 200 = 10 loops per configuration from a
+  # new seed, plus timer kills. Loop i has seed base + i; a failure prints its seed and every launch,
+  # and DBSPNET_RANDOM_SEED=<seed> DBSPNET_RANDOM_PROGRAMS=1 replays it. The real full-disk test uses
+  # a tmpfs mounted with the runners' passwordless sudo.
+  crash-loops:
+    name: crash-loops (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    env:
+      DBSPNET_RANDOM_PROGRAMS: "2000"
+      DBSPNET_RANDOM_SEED: ${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-${{ matrix.arch }}-
+
+      - name: Build (Release)
+        run: dotnet build tests/DbspNet.Tests -c Release
+
+      - name: Test (crash loops)
+        run: |
+          echo "### crash loops (${{ matrix.arch }}): seed $DBSPNET_RANDOM_SEED, $((DBSPNET_RANDOM_PROGRAMS / 200)) loops per configuration" >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p TestResults
+          status=0
+          timeout --kill-after=1m 45m \
+            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Category=CrashLoops&Flaky!~#" \
+            --logger "trx;LogFileName=results.trx" --logger "console;verbosity=detailed" \
+            --results-directory TestResults || status=$?
+          echo "$status" > TestResults/test-exit-code.txt
+          if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+            echo "::error::The test run hit its 45-minute limit (exit $status)."
+          fi
+          exit $status
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-crash-loops-${{ matrix.arch }}
+          path: TestResults
+          if-no-files-found: warn
+
   # The sqllogictest gate (docs/design-robustness.md, Phase 1 item 3; tests/DbspNet.Tests/EndToEnd/
   # SqlLogicTest): SQLite's sqllogictest corpus, as Feldera runs it (hydromatic's sql-logic-test jar,
   # pinned by version and SHA-1, cached). PR CI runs the vendored slice against its baseline; this
@@ -542,7 +604,7 @@ jobs:
   # never write issues. It only reports: the failed jobs stay red, so the run stays red. The B/ev
   # and TPC-DI gates are deterministic checks, not tests: their failures show as red jobs.
   record-flakes:
-    needs: [bounded-memory, quarantined, random-programs, corruption, sqllogictest]
+    needs: [bounded-memory, quarantined, random-programs, corruption, crash-loops, sqllogictest]
     if: ${{ failure() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10

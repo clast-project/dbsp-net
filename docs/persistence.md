@@ -368,6 +368,37 @@ outside our control: a zstd or LZ4 library upgrade may compress differently. Tha
 what a regeneration would write, not what is read, and a committed generation is not rewritten.
 `.gitattributes` marks the corpus as bytes, so no line-ending conversion can break a seal.
 
+### Crash recovery
+
+The recovery contract, as the real-process crash loops test it (docs/design-robustness.md,
+Phase 2; `tests/DbspNet.Tests/Persistence/CrashLoops`):
+
+- **A process killed anywhere restarts on its last commit.** A commit that returned is durable
+  against a process crash (a power loss is the simulated tests' concern: `CrashSafeCheckpointTests`
+  and `ParallelCrashSafeCheckpointTests`). The restart lands on that commit, or on the next one when
+  the kill came after a commit finished and before anyone heard of it, and never between commits.
+  This holds for a snapshot, a tick-journal append, a WAL snapshot and a re-shard, in both layouts,
+  serial and parallel, and for kills inside a step's spill and a background compaction, whose files
+  a restart never reads. A killed process's spill directory is deleted by the next process that
+  spills (`dbspnet-spill-<pid>`, once that pid is gone).
+- **A full disk fails loudly, as a full disk.** The `IOException` reaches the caller of the commit
+  or the step; nothing reports it as damage, and the last commit still passes `verify`. A failed
+  commit can be retried in the same process once there is room: the runner keeps the batch's
+  journal ticks and its traces' pending changes until a commit succeeds, and the WAL keeps the
+  segment it closed. A step that failed in a spill is not retried in place: restart, and the
+  pipeline redoes the batch from its last commit. A background compaction that fails is dropped at
+  the next checkpoint.
+- **A read-only store.** A restore only reads, so it succeeds; the first commit then fails with
+  `UnauthorizedAccessException` naming the path, and once write access is back the same runner
+  commits. Opening a WAL writes its manifest, so a WAL store must be writable to open.
+- **Slow storage** changes nothing but time: a kill inside a slow fsync recovers like any other.
+
+The crash loops run the child processes `dotnet DbspNet.Tests.dll crash-child <spec>`, with a test
+hook (`LocalFileFaults`, internal, null in production) that every local file mutation calls first:
+it kills the child at the k-th mutation of a category, fails writes with ENOSPC, or delays fsyncs.
+The real full-disk test fills a small real volume instead (an `hdiutil` image on macOS, a tmpfs
+under `sudo -n` on Linux). docs/ci.md, "Crash loops", has how the loops run and replay.
+
 ### Storage abstraction
 
 Persistence is written against `ITableFileSystem`
@@ -579,16 +610,19 @@ The WAL is always pruned against the *latest* snapshot tick — older
 retained snapshots are point-in-time-only and can't be rolled forward
 with the current WAL. Operations are ordered for crash safety:
 
-1. `Snapshot.WriteAsync` (atomic via the `current.txt` commit).
-2. WAL manifest is rewritten with the pruned segments removed
+1. The current segment is closed, and the WAL manifest is rewritten to record it.
+2. `Snapshot.WriteAsync` (atomic via the `current.txt` commit).
+3. A fresh segment is opened, and the WAL manifest is rewritten with the pruned segments removed
    (tmp+rename atomic at the manifest level).
-3. Best-effort delete of the now-orphaned `.arrows` files.
+4. Best-effort delete of the now-orphaned `.arrows` files.
 
-A crash during step 1 leaves the old snapshot intact; during step 2,
-the snapshot is committed but the WAL manifest still references all
-segments, and replay just skips already-applied ticks; during step 3,
-the manifest no longer references the orphan files so replay never
-opens them, and the next `WriteSnapshot` cleans the leftovers.
+A crash during step 1 or 2 leaves the old snapshot, and a WAL that covers every tick past it;
+during step 3, the snapshot is committed and the WAL manifest still references the segments it
+covers, and replay just skips already-applied ticks; during step 4, the manifest no longer
+references the orphan files so replay never opens them, and the next `WriteSnapshot` cleans the
+leftovers. Step 1 came first only after the crash loops (below, "Crash recovery"): with the
+manifest rewritten only in step 3, a kill between the snapshot's commit and that rewrite left a
+snapshot ahead of every tick the WAL recorded, which the next open refused as another session's.
 
 `Snapshot.ReadAsync` also restores `RootCircuit.TickCount` to the snapshot's
 tick so absolute tick numbers stay consistent across the
@@ -651,7 +685,9 @@ version), the WAL recorder's input-replay path, the snapshot+WAL
 hybrid (snapshot-only, WAL-only, both, mid-session checkpoints, prune
 behavior, error paths), crash safety (`CrashSafeCheckpointTests` and
 `ParallelCrashSafeCheckpointTests` crash before every mutation of a
-commit, as process crash and as power loss), re-sharding, the run-file
+commit, as process crash and as power loss; the real-process crash loops
+kill a child process at file mutations and on a timer, fill its disk and
+make its store read-only: "Crash recovery" above), re-sharding, the run-file
 layout and incremental checkpoints, lazy restore, block-held trace
 checkpoints, and multi-stateful-op compositions
 (JOIN+GROUP BY, three-way JOIN, UNION+GROUP BY, LEFT JOIN+GROUP BY,
