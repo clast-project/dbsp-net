@@ -44,8 +44,8 @@ public sealed class PipelineRunner
     /// it in <paramref name="catalog"/>, <paramref name="compile"/> the query against the
     /// now-complete catalog, bind the outputs to the view schema, and return a runner.
     /// The <paramref name="compile"/> callback owns compile options — it must enable
-    /// <see cref="CompileOptions.StoredOutput"/> if any output is
-    /// <see cref="OutputMode.Truncate"/>, and pass snapshot codecs if
+    /// <see cref="CompileOptions.StoredOutput"/> when there are outputs (all of them
+    /// <see cref="OutputMode.Truncate"/>), and pass snapshot codecs if
     /// <paramref name="checkpoint"/> is set.
     /// </summary>
     public static async ValueTask<PipelineRunner> CreateAsync(
@@ -75,13 +75,15 @@ public sealed class PipelineRunner
 
         var query = compile(catalog);
 
-        if (outputs.Any(o => o.Mode == OutputMode.Incremental))
+        // A changelog here would be at-least-once: this runner keeps no journal, so after a crash it
+        // cannot tell which changes a sink already holds (docs/design-connectors.md, "Exactly-once").
+        if (outputs.Any(o => o.Mode != OutputMode.Truncate))
         {
             throw new NotSupportedException(
-                "OutputMode.Incremental is supported by ProgramRunner only; use Truncate or Changelog here.");
+                "PipelineRunner writes Truncate outputs only; OutputMode.Incremental and OutputMode.Changelog are supported by ProgramRunner.");
         }
 
-        if (outputs.Any(o => o.Mode == OutputMode.Truncate) && !query.HasStoredOutput)
+        if (outputs.Count > 0 && !query.HasStoredOutput)
         {
             throw new InvalidOperationException(
                 "a Truncate output requires the query to be compiled with CompileOptions.StoredOutput " +
@@ -279,16 +281,8 @@ public sealed class PipelineRunner
         var writes = new List<OutputWrite>(_outputs.Count);
         foreach (var o in _outputs)
         {
-            if (o.Mode == OutputMode.Truncate)
-            {
-                var view = _query.ToArrowView();
-                writes.Add(new OutputWrite(o, view.Rows, view.Weights, tick, IsView: true));
-            }
-            else
-            {
-                var delta = _query.ToArrowDelta();
-                writes.Add(new OutputWrite(o, delta.Rows, delta.Weights, tick, IsView: false));
-            }
+            var view = _query.ToArrowView();
+            writes.Add(new OutputWrite(o, view.Rows, view.Weights, tick));
         }
 
         return writes;
@@ -298,14 +292,7 @@ public sealed class PipelineRunner
     {
         foreach (var w in writes)
         {
-            if (w.IsView)
-            {
-                await w.Connector.WriteViewAsync(w.Batch, w.Weights, w.Tick, cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                await w.Connector.WriteDeltaAsync(w.Batch, w.Weights, w.Tick, cancellationToken).ConfigureAwait(false);
-            }
+            await w.Connector.WriteViewAsync(w.Batch, w.Weights, w.Tick, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -313,8 +300,7 @@ public sealed class PipelineRunner
         IOutputConnector Connector,
         Apache.Arrow.RecordBatch Batch,
         long[] Weights,
-        long Tick,
-        bool IsView);
+        long Tick);
 
     // Reader loop: same round-robin as DrainAsync, but only reads + decodes (no push/Step),
     // enqueuing each version's decoded deltas for the engine thread. Bounded-channel writes
@@ -393,16 +379,8 @@ public sealed class PipelineRunner
         var tick = _query.Circuit.TickCount;
         foreach (var o in _outputs)
         {
-            if (o.Mode == OutputMode.Truncate)
-            {
-                var view = _query.ToArrowView();
-                await o.WriteViewAsync(view.Rows, view.Weights, tick, cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                var delta = _query.ToArrowDelta();
-                await o.WriteDeltaAsync(delta.Rows, delta.Weights, tick, cancellationToken).ConfigureAwait(false);
-            }
+            var view = _query.ToArrowView();
+            await o.WriteViewAsync(view.Rows, view.Weights, tick, cancellationToken).ConfigureAwait(false);
         }
     }
 

@@ -1,0 +1,166 @@
+# Mutants over exactly-once output (scripts/ci/run_mutants.py; docs/design-robustness.md, Phase 2
+# "Exactly-once end to end"; docs/design-connectors.md, "Exactly-once"). Each undoes one piece of
+# the changelog path and must fail a test: the in-process crash windows (ExactlyOnceWindowTests,
+# a crash before or after the Delta write or at the snapshot) or the real-process crash loops'
+# Delta configurations, whose sinks must equal the uninterrupted run's row for row.
+
+# ---------------------------------------------------------------------------------------------
+# The runner: journal first, batches cut where they were, and the guards
+
+[[mutant]]
+id      = "eo-journal-after-the-write"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = '''
+            if (Journaling)
+            {
+                await AppendJournalAsync(cancellationToken).ConfigureAwait(false);
+            }'''
+replace = '''
+            if (Journaling && Environment.ProcessorCount < 0)
+            {
+                await AppendJournalAsync(cancellationToken).ConfigureAwait(false);
+            }'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.ExactlyOnceWindowTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "eo-changelog-not-journaled-under-every-batch"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "private bool Journaling => _checkpoint is not null && (_policy.Journal || _changelog.Count > 0);"
+replace = "private bool Journaling => _checkpoint is not null && (_policy.Journal || (_changelog.Count > 0 && Environment.ProcessorCount < 0));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.ExactlyOnceWindowTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "eo-replayed-batches-merged"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = '''
+        if (!batchEnds.Contains(tick))
+        {
+            return;
+        }'''
+replace = '''
+        if (!batchEnds.Contains(tick) || Environment.ProcessorCount > 0)
+        {
+            return;
+        }'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.ExactlyOnceWindowTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "eo-checkpoint-over-unwritten-changes"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = '''
+            if (changelog.HasPending)
+            {
+                throw new InvalidOperationException('''
+replace = '''
+            if (changelog.HasPending && Environment.ProcessorCount < 0)
+            {
+                throw new InvalidOperationException('''
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.ExactlyOnceWindowTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "eo-changelog-without-a-journal-accepted"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "if (checkpoint is not null && _changelog.Count > 0 && _journal is null)"
+replace = "if (checkpoint is not null && _changelog.Count > 0 && _journal is null && Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.ExactlyOnceWindowTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "eo-restore-never-fresh"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "await ResumeChangelogsAsync(fresh: state is null && journaled.Count == 0, cancellationToken).ConfigureAwait(false);"
+replace = "await ResumeChangelogsAsync(fresh: state is null && journaled.Count == 0 && Environment.ProcessorCount < 0, cancellationToken).ConfigureAwait(false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.ExactlyOnceWindowTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "eo-pipeline-runner-takes-a-changelog"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = "if (outputs.Any(o => o.Mode != OutputMode.Truncate))"
+replace = "if (outputs.Any(o => o.Mode == OutputMode.Incremental))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# The change rows: one per changed copy
+
+[[mutant]]
+id      = "eo-changelog-drops-multiplicity"
+file    = "src/DbspNet.Arrow/ArrowExtensions.cs"
+find    = "for (var k = Math.Abs(w); k > 0; k--)"
+replace = "for (var k = Math.Min(Math.Abs(w), 1); k > 0; k--)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.ExactlyOnceWindowTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# The Delta sink: the batch id recorded with the rows, checked before and at the commit
+
+[[mutant]]
+id      = "eo-delta-batch-it-holds-written-again"
+file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
+find    = "if (txn.IsAppTransactionApplied(AppId, tick))"
+replace = "if (txn.IsAppTransactionApplied(AppId, tick) && Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.ExactlyOnceWindowTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "eo-delta-commit-unguarded"
+file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
+find    = "_recordedBatch is { } recorded ? AppTransactionPrecondition.Exactly(recorded) : AppTransactionPrecondition.Absent);"
+replace = "AppTransactionPrecondition.None);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.ExactlyOnceWindowTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "eo-delta-resume-reads-no-batch-id"
+file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
+find    = '''
+            _recordedBatch = table.CurrentSnapshot.AppTransactions.TryGetValue(AppId, out var recorded)
+                ? recorded.Version
+                : null;'''
+replace = '''
+            _recordedBatch = table.CurrentSnapshot.AppTransactions.TryGetValue(AppId, out var recorded) && Environment.ProcessorCount < 0
+                ? recorded.Version
+                : null;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.ExactlyOnceWindowTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "eo-delta-fresh-start-keeps-old-rows"
+file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
+find    = '''
+            await txn.DeleteAsync(global::EngineeredWood.Expressions.Expressions.True, cancellationToken).ConfigureAwait(false);
+            txn.RequireAppTransaction(AppId, 0);'''
+replace = '''
+            if (Environment.ProcessorCount < 0)
+            {
+                await txn.DeleteAsync(global::EngineeredWood.Expressions.Expressions.True, cancellationToken).ConfigureAwait(false);
+            }
+
+            txn.RequireAppTransaction(AppId, 0);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.ExactlyOnceWindowTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Under real kills: the crash loops' Delta configurations. (Journal-after-the-write is the in-process
+# tests' alone: the loops reveal every source evenly, so a restart cuts its ticks as the first run did.)
+
+[[mutant]]
+id      = "eo-crashloops-replayed-batches-merged"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = '''
+        if (!batchEnds.Contains(tick))
+        {
+            return;
+        }'''
+replace = '''
+        if (!batchEnds.Contains(tick) || Environment.ProcessorCount > 0)
+        {
+            return;
+        }'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops.CrashLoopTests.KillAtFileMutations&DisplayName~Delta"
+expect  = "killed"

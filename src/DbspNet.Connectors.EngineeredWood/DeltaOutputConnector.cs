@@ -21,21 +21,27 @@ namespace DbspNet.Connectors.EngineeredWood;
 /// <see cref="OutputMode.Truncate"/> replaces the whole table with the current view each
 /// tick (<c>DeltaWriteMode.Overwrite</c> — an atomic remove-all + add, naturally
 /// idempotent). <see cref="OutputMode.Changelog"/> appends each tick's delta rows tagged
-/// with <c>__op</c> (i/d) and <c>__ts</c> (the tick). <see cref="OutputMode.Incremental"/>
+/// with <c>__op</c> (i/d) and <c>__ts</c> (the batch id), one row per changed copy, each batch in
+/// one commit with a Delta <c>txn</c> action recording its id, so a batch replayed after a crash is
+/// recognised and skipped. <see cref="OutputMode.Incremental"/>
 /// keeps the table equal to the view but writes only each batch's net change, in one
 /// commit: deletion vectors over the retracted rows plus a file of the inserted ones.
 /// </summary>
 /// <remarks>
 /// Truncate honours multiplicity: a view row with weight <c>w</c> is written <c>w</c>
 /// times (<see cref="ArrowExtensions.ToArrowView"/> expands it), so a bag view (e.g.
-/// under <c>UNION ALL</c>) round-trips correctly. Changelog exactly-once via Delta's
-/// <c>txn</c> app-id is a follow-on.
+/// under <c>UNION ALL</c>) round-trips correctly.
 /// </remarks>
 public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnector
 {
     private readonly ITableFileSystem _fs;
     private DeltaTable? _table;
     private ArrowSchema? _changelogArrow;
+
+    // Changelog mode: the batch id the table records for AppId (null: none), as of the resume and
+    // this sink's own commits since.
+    private long? _recordedBatch;
+    private bool _changelogResumed;
 
     // Incremental mode: where every live copy of every row sits (file id, position), so a
     // retraction can be deleted by position with a deletion vector. Held as blocks when the view is
@@ -70,17 +76,26 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
         return ((long)id << PositionBits) | position;
     }
 
-    public DeltaOutputConnector(string viewName, ITableFileSystem fs, OutputMode mode = OutputMode.Truncate)
+    /// <param name="viewName">The view this sink writes.</param>
+    /// <param name="fs">The table's directory.</param>
+    /// <param name="mode">How it writes.</param>
+    /// <param name="appId">Changelog mode: the Delta <c>txn</c> app id under which each batch id is
+    /// recorded. Default <c>dbspnet:</c> and the view name; one writer per app id.</param>
+    public DeltaOutputConnector(string viewName, ITableFileSystem fs, OutputMode mode = OutputMode.Truncate, string? appId = null)
     {
         ViewName = viewName ?? throw new ArgumentNullException(nameof(viewName));
         _fs = fs ?? throw new ArgumentNullException(nameof(fs));
         Mode = mode;
+        AppId = appId ?? "dbspnet:" + viewName;
     }
 
-    public DeltaOutputConnector(string viewName, string tableDirectory, OutputMode mode = OutputMode.Truncate)
-        : this(viewName, new LocalTableFileSystem(tableDirectory), mode)
+    public DeltaOutputConnector(string viewName, string tableDirectory, OutputMode mode = OutputMode.Truncate, string? appId = null)
+        : this(viewName, new LocalTableFileSystem(tableDirectory), mode, appId)
     {
     }
+
+    /// <summary>Changelog mode: the Delta <c>txn</c> app id the batch ids are recorded under.</summary>
+    public string AppId { get; }
 
     public string ViewName { get; }
 
@@ -378,6 +393,36 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
         await table.WriteAsync(new[] { view }, DeltaWriteMode.Overwrite, cancellationToken).ConfigureAwait(false);
     }
 
+    public async ValueTask<long> ResumeChangelogAsync(bool fresh, CancellationToken cancellationToken)
+    {
+        if (Mode != OutputMode.Changelog)
+        {
+            throw new InvalidOperationException("ResumeChangelogAsync is for Changelog mode.");
+        }
+
+        var table = Table();
+        await table.RefreshAsync(cancellationToken).ConfigureAwait(false);
+        if (fresh)
+        {
+            // A run from nothing: what an earlier run appended describes another history, so it
+            // goes, in one commit with the batch-id record reset (Feldera's truncate-on-start).
+            await using var txn = table.StartTransaction();
+            await txn.DeleteAsync(global::EngineeredWood.Expressions.Expressions.True, cancellationToken).ConfigureAwait(false);
+            txn.RequireAppTransaction(AppId, 0);
+            await txn.CommitAsync(cancellationToken).ConfigureAwait(false);
+            _recordedBatch = 0;
+        }
+        else
+        {
+            _recordedBatch = table.CurrentSnapshot.AppTransactions.TryGetValue(AppId, out var recorded)
+                ? recorded.Version
+                : null;
+        }
+
+        _changelogResumed = true;
+        return _recordedBatch ?? 0;
+    }
+
     public async ValueTask WriteDeltaAsync(RecordBatch delta, long[] weights, long tick, CancellationToken cancellationToken)
     {
         if (Mode != OutputMode.Changelog)
@@ -385,9 +430,17 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
             throw new InvalidOperationException("WriteDeltaAsync is for Changelog mode.");
         }
 
+        ArgumentNullException.ThrowIfNull(delta);
+        ArgumentNullException.ThrowIfNull(weights);
+        if (!_changelogResumed)
+        {
+            throw new InvalidOperationException(
+                $"DeltaOutputConnector '{ViewName}': call ResumeChangelogAsync before the first changelog write (the runner does this).");
+        }
+
         if (delta.Length == 0)
         {
-            return; // nothing to append this tick
+            return; // nothing to append this batch
         }
 
         var table = Table();
@@ -402,15 +455,40 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
         var ts = new Int64Array.Builder();
         for (var i = 0; i < delta.Length; i++)
         {
-            op.Append(weights[i] >= 0 ? "i" : "d");
+            op.Append(weights[i] switch
+            {
+                1 => "i",
+                -1 => "d",
+                var w => throw new ArgumentException(
+                    $"a changelog row is one changed copy (weight +1 or -1), not {w}", nameof(weights)),
+            });
             ts.Append(tick);
         }
 
         arrays[n] = op.Build();
         arrays[n + 1] = ts.Build();
-
         var augmented = new RecordBatch(_changelogArrow!, arrays, delta.Length);
-        await table.WriteAsync(new[] { augmented }, DeltaWriteMode.Append, cancellationToken).ConfigureAwait(false);
+
+        await table.RefreshAsync(cancellationToken).ConfigureAwait(false);
+        await using var txn = table.StartTransaction();
+
+        // A batch the table already holds (written before a crash, replayed after it) is skipped
+        // before any file is written.
+        if (txn.IsAppTransactionApplied(AppId, tick))
+        {
+            return;
+        }
+
+        await txn.WriteAsync(new[] { augmented }, cancellationToken).ConfigureAwait(false);
+
+        // The rows and the batch id land in one commit. The precondition is what this sink last
+        // saw recorded: a concurrent writer under the same app id makes the commit fail, not repeat.
+        txn.RequireAppTransaction(
+            AppId,
+            tick,
+            _recordedBatch is { } recorded ? AppTransactionPrecondition.Exactly(recorded) : AppTransactionPrecondition.Absent);
+        await txn.CommitAsync(cancellationToken).ConfigureAwait(false);
+        _recordedBatch = tick;
     }
 
     private DeltaTable Table() =>

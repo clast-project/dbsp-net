@@ -218,25 +218,18 @@ public class PipelineRunnerTests
         Assert.Equal(versions.Count, output.Writes.Count);
     }
 
-    [Fact]
-    public async Task Changelog_Sink_ReceivesPerTickDeltas()
+    [Theory]
+    [InlineData(OutputMode.Changelog)]
+    [InlineData(OutputMode.Incremental)]
+    public async Task NonTruncateOutput_IsRefused(OutputMode mode)
     {
-        var versions = RandomVersions(3);
-        var catalog = new Catalog();
-        var input = new FakeInputConnector("t", TwoInts(), versions);
-        var output = new FakeOutputConnector("v", OutputMode.Changelog);
-
-        // Changelog output does not require StoredOutput.
-        var runner = await PipelineRunner.CreateAsync(
-            catalog,
-            new (IInputConnector, SqlSchema?)[] { (input, null) },
-            cat => CompileFor(cat, "SELECT a, b FROM t", out _, stored: false, codecs: false),
-            new IOutputConnector[] { output });
-
-        var ticks = await runner.DrainAsync();
-        Assert.Equal(versions.Count, ticks);
-        Assert.Equal(versions.Count, output.Writes.Count);
-        Assert.Equal(Enumerable.Range(1, versions.Count).Select(i => (long)i), output.Writes.Select(w => w.Tick));
+        // No journal here, so a changelog could not be exactly-once: ProgramRunner owns those modes.
+        await Assert.ThrowsAsync<NotSupportedException>(async () =>
+            await PipelineRunner.CreateAsync(
+                new Catalog(),
+                new (IInputConnector, SqlSchema?)[] { (new FakeInputConnector("t", TwoInts(), RandomVersions(3)), null) },
+                cat => CompileFor(cat, "SELECT a, b FROM t", out _, stored: true, codecs: false),
+                new IOutputConnector[] { new FakeOutputConnector("v", mode) }));
     }
 
     [Fact]

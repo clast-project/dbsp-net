@@ -39,6 +39,8 @@ public sealed class CrashLoopTests(ITestOutputHelper output)
         new("parallel runs, forced spill, journal + snapshot every 3, restart at W=2|3", Workers: 2, Journal: true, SnapshotEvery: 3, Forced: true, RestartWorkers: [2, 3]),
         new("WAL runs, snapshot every 2", Wal: true, SnapshotEvery: 2),
         new("WAL stream, forced spill, snapshot every 3", Wal: true, Runs: false, SnapshotEvery: 3, Forced: true),
+        new("serial runs, Delta in and out, snapshot every batch", Delta: true),
+        new("parallel runs, Delta in and out, journal + snapshot every 2", Workers: 2, Journal: true, SnapshotEvery: 2, Delta: true),
     ];
 
     public static TheoryData<string> ConfigNames() => new(Configs.Select(c => c.Name));

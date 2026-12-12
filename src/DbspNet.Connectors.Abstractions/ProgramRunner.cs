@@ -20,9 +20,12 @@ namespace DbspNet.Connectors.Abstractions;
 /// <see cref="IInputConnector.Name"/>) to M output connectors (one per output view,
 /// matched by <see cref="IOutputConnector.ViewName"/>). Table schemas are <b>declared</b>
 /// by the program (from <c>CREATE TABLE</c>), so each input connector validates its Delta
-/// source against the declared schema. Output is per-batch (truncate): drain all currently
-/// available source versions, then write every output view's full contents once — the
-/// natural model for an ivm-bench batch. See <c>docs/design-connectors.md</c>.
+/// source against the declared schema. Output is per-batch: drain all currently available
+/// source versions, then write each output once — its full contents
+/// (<see cref="OutputMode.Truncate"/>), its net change (<see cref="OutputMode.Incremental"/>), or
+/// its change rows (<see cref="OutputMode.Changelog"/>, exactly-once across a crash: each batch is
+/// journaled before it is written, and a restore writes again only the batches a sink does not
+/// hold). See <c>docs/design-connectors.md</c>, "Exactly-once".
 /// <para>
 /// The two program kinds differ only behind <see cref="RunnerProgram"/> (ingest, step,
 /// output reads); the batch loop, incremental-output bookkeeping and profile are shared.
@@ -59,6 +62,28 @@ public sealed class ProgramRunner
 
         public bool Written { get; set; }
     }
+
+    // Changelog-mode outputs (docs/design-connectors.md, "Exactly-once"): each one's change since its
+    // last write, summed over the ticks in between, and the last batch id its sink holds. A tick at
+    // or before that id is already in the sink, so its change is not collected again.
+    private readonly Dictionary<IOutputConnector, ChangelogOutput> _changelog = new(ReferenceEqualityComparer.Instance);
+
+    private sealed class ChangelogOutput
+    {
+        public ZSetBuilder<StructuralRow, Z64> Pending { get; set; } = new();
+
+        /// <summary>Whether <see cref="Pending"/> has taken any change since the last write.</summary>
+        public bool HasPending { get; set; }
+
+        /// <summary>The last batch id the sink holds (0: none), once resumed.</summary>
+        public long Committed { get; set; }
+
+        /// <summary>Batches a restore replayed that the sink does not hold, each with the id it was
+        /// first written under, to write in order before anything newer.</summary>
+        public Queue<(long BatchId, ZSet<StructuralRow, Z64> Changes)> Replayed { get; } = new();
+
+        public bool Resumed { get; set; }
+    }
     // An ICheckpointStore (serial) or IParallelCheckpointStore (parallel); RunnerProgram dispatches.
     private readonly object? _checkpoint;
 
@@ -73,6 +98,10 @@ public sealed class ProgramRunner
     private readonly TickJournal? _journal;
     private readonly List<JournalTick> _pendingTicks = [];
     private int _batchesSinceSnapshot;
+
+    // Whether each batch's ticks go to the journal: when the policy says so, and always with a
+    // Changelog output, whose exactly-once rests on the journal being written before the output.
+    private bool Journaling => _checkpoint is not null && (_policy.Journal || _changelog.Count > 0);
     private readonly Stopwatch _sinceSnapshot = new();
     private readonly BatchProfile? _profile = ProfileEnabled ? new BatchProfile() : null;
 
@@ -101,6 +130,10 @@ public sealed class ProgramRunner
             {
                 _incremental[connector] = new IncrementalOutput();
             }
+            else if (connector.Mode == OutputMode.Changelog)
+            {
+                _changelog[connector] = new ChangelogOutput();
+            }
         }
         _checkpoint = checkpoint;
         _policy = policy ?? CheckpointPolicy.EveryBatch;
@@ -108,6 +141,13 @@ public sealed class ProgramRunner
         if (checkpoint is not null && _policy.Journal && _journal is null)
         {
             throw new ArgumentException("the checkpoint policy journals every batch, but the checkpoint store keeps no journal", nameof(policy));
+        }
+
+        if (checkpoint is not null && _changelog.Count > 0 && _journal is null)
+        {
+            throw new ArgumentException(
+                "a Changelog output needs the checkpoint store's tick journal: each batch is journaled before it is written, so a restart knows which changes the sink holds",
+                nameof(checkpoint));
         }
 
         _sinceSnapshot.Start();
@@ -265,11 +305,18 @@ public sealed class ProgramRunner
 
         // Replay the journal after the snapshot — or after tick 0 and the sources' initial
         // offsets when there is no snapshot: the empty circuit is a valid base.
-        if (_journal is not null)
-        {
-            var ticks = await _journal.ReadAfterAsync(state?.Tick ?? 0, cancellationToken).ConfigureAwait(false);
-            await ReplayAsync(ticks, cancellationToken).ConfigureAwait(false);
-        }
+        var journaled = _journal is null
+            ? []
+            : await _journal.ReadAfterAsync(state?.Tick ?? 0, cancellationToken).ConfigureAwait(false);
+
+        // Before the replay: a changelog sink says which batches it holds, and the replay collects
+        // the change of every later tick for it. With neither a snapshot nor a journal the run
+        // starts from nothing, and the sink drops what an earlier run wrote.
+        await ResumeChangelogsAsync(fresh: state is null && journaled.Count == 0, cancellationToken).ConfigureAwait(false);
+        var batchEnds = _journal is null || _changelog.Count == 0
+            ? []
+            : await _journal.BatchEndsAfterAsync(state?.Tick ?? 0, cancellationToken).ConfigureAwait(false);
+        await ReplayAsync(journaled, [.. batchEnds], cancellationToken).ConfigureAwait(false);
 
         _batchesSinceSnapshot = 0;
         _sinceSnapshot.Restart();
@@ -282,8 +329,11 @@ public sealed class ProgramRunner
 
     // Re-run the journaled ticks exactly: each one reads the next version of the source it read
     // the first time, which must end at the journaled offset, and must land on the same tick.
-    // Replayed ticks feed no output: after a restart each output's first write is its whole view.
-    private async ValueTask ReplayAsync(IReadOnlyList<JournalTick> ticks, CancellationToken cancellationToken)
+    // Replayed ticks feed no view output (after a restart each such output's first write is its
+    // whole view); a changelog output collects the change of each tick its sink does not hold.
+    // A changelog's replayed change is cut where the journal's batches end, so each batch is written
+    // again under the id it first had: the same rows, not a merge of two batches.
+    private async ValueTask ReplayAsync(IReadOnlyList<JournalTick> ticks, HashSet<long> batchEnds, CancellationToken cancellationToken)
     {
         foreach (var t in ticks)
         {
@@ -303,6 +353,8 @@ public sealed class ProgramRunner
                         $"replay reached tick {_program.TickCount} where the journal recorded tick {t.Tick}");
                 }
 
+                AccumulateChangelogs();
+                CutReplayedBatch(batchEnds);
                 continue;
             }
 
@@ -330,6 +382,57 @@ public sealed class ProgramRunner
             }
 
             b.Cursor = batch.Offset;
+            AccumulateChangelogs();
+            CutReplayedBatch(batchEnds);
+        }
+    }
+
+    private void CutReplayedBatch(HashSet<long> batchEnds)
+    {
+        var tick = _program.TickCount;
+        if (!batchEnds.Contains(tick))
+        {
+            return;
+        }
+
+        foreach (var changelog in _changelog.Values)
+        {
+            if (changelog.HasPending)
+            {
+                changelog.Replayed.Enqueue((tick, changelog.Pending.Build()));
+                changelog.Pending = new ZSetBuilder<StructuralRow, Z64>();
+                changelog.HasPending = false;
+            }
+        }
+    }
+
+    // Once per process, before a changelog output's first write: ask its sink which batches it holds.
+    private async ValueTask ResumeChangelogsAsync(bool fresh, CancellationToken cancellationToken)
+    {
+        foreach (var (connector, changelog) in _changelog)
+        {
+            if (!changelog.Resumed)
+            {
+                changelog.Committed = await connector.ResumeChangelogAsync(fresh, cancellationToken).ConfigureAwait(false);
+                changelog.Resumed = true;
+            }
+        }
+    }
+
+    // After a step: each changelog output takes the tick's change, unless its sink already holds it.
+    private void AccumulateChangelogs()
+    {
+        var tick = _program.TickCount;
+        foreach (var (connector, output) in _outputs)
+        {
+            if (_changelog.TryGetValue(connector, out var changelog) && tick > changelog.Committed)
+            {
+                foreach (var (row, weight) in output.LastDelta)
+                {
+                    changelog.Pending.Add(row, weight);
+                    changelog.HasPending = true;
+                }
+            }
         }
     }
 
@@ -348,6 +451,17 @@ public sealed class ProgramRunner
         if (_checkpoint is null || _program.TickCount == _checkpointedTick)
         {
             return;
+        }
+
+        // A snapshot past a changelog change not yet written would drop it from the journal, and a
+        // crash before the write would lose it: the sink does not hold it, and no replay brings it back.
+        foreach (var (connector, changelog) in _changelog)
+        {
+            if (changelog.HasPending)
+            {
+                throw new InvalidOperationException(
+                    $"changelog output '{connector.ViewName}' has changes not yet written: call WriteOutputsAsync before checkpointing");
+            }
         }
 
         var offsets = _inputs
@@ -386,18 +500,24 @@ public sealed class ProgramRunner
             return;
         }
 
-        if (_pendingTicks.Count > 0)
-        {
-            await _journal!.AppendAsync(_pendingTicks, cancellationToken).ConfigureAwait(false);
-            _pendingTicks.Clear();
-            _batchesSinceSnapshot++;
-        }
+        await AppendJournalAsync(cancellationToken).ConfigureAwait(false);
 
         var due = (_policy.SnapshotEveryBatches is { } n && _batchesSinceSnapshot >= n)
                   || (_policy.SnapshotInterval is { } t && _sinceSnapshot.Elapsed >= t);
         if (due)
         {
             await CheckpointAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    // Make the batch's drained ticks durable in the journal (a no-op when there are none).
+    private async ValueTask AppendJournalAsync(CancellationToken cancellationToken)
+    {
+        if (_pendingTicks.Count > 0)
+        {
+            await _journal!.AppendAsync(_pendingTicks, cancellationToken).ConfigureAwait(false);
+            _pendingTicks.Clear();
+            _batchesSinceSnapshot++;
         }
     }
 
@@ -508,8 +628,9 @@ public sealed class ProgramRunner
                 }
 
                 AccumulateIncrementalChanges();
+                AccumulateChangelogs();
                 b.Cursor = batch.Offset;
-                if (_policy.Journal && _checkpoint is not null)
+                if (Journaling)
                 {
                     _pendingTicks.Add(new JournalTick(_program.TickCount, b.Connector.Name, batch.Offset.Serialize(), clock));
                 }
@@ -531,7 +652,8 @@ public sealed class ProgramRunner
         {
             _program.Step();
             AccumulateIncrementalChanges();
-            if (_policy.Journal && _checkpoint is not null)
+            AccumulateChangelogs();
+            if (Journaling)
             {
                 _pendingTicks.Add(new JournalTick(_program.TickCount, null, null, null));
             }
@@ -552,7 +674,8 @@ public sealed class ProgramRunner
                 _program.AdvanceClock(sample);
                 _program.Step();
                 AccumulateIncrementalChanges();
-                if (_policy.Journal && _checkpoint is not null)
+                AccumulateChangelogs();
+                if (Journaling)
                 {
                     _pendingTicks.Add(new JournalTick(_program.TickCount, null, null, sample));
                 }
@@ -585,8 +708,6 @@ public sealed class ProgramRunner
         return current;
     }
 
-    /// <summary>Write every output view's full current contents to its sink (truncate).
-    /// Call after <see cref="DrainAsync"/> to materialise a batch's results.</summary>
     // Diagnostic: DBSPNET_OUTPUT_TRACE=<file> also gets each incremental write's runner-side times.
     private static readonly string? OutputTrace = DbspNet.Core.Configuration.DbspNetSettings.Current.OutputTrace;
 
@@ -597,11 +718,50 @@ public sealed class ProgramRunner
     /// <summary>Full writes made from a view's blocks so far (tests).</summary>
     internal int ViewBlockWrites { get; private set; }
 
+    /// <summary>Write each output for the batch drained so far: the full view (Truncate), its net
+    /// change (Incremental), or its change rows (Changelog: the batch is journaled first, and any
+    /// batches a restore replayed that the sink lacks go out first, under their own ids). Call after
+    /// <see cref="DrainAsync"/>, and before <see cref="CommitBatchAsync"/>.</summary>
     public async ValueTask WriteOutputsAsync(CancellationToken cancellationToken = default)
     {
         var tick = _program.TickCount;
+        if (_changelog.Count > 0)
+        {
+            // Journal first: a crash after a changelog write and before the snapshot must find the
+            // batch's ticks in the journal, or the restart would read the sources afresh and could
+            // cut the batch at another tick than the id the sink recorded.
+            if (Journaling)
+            {
+                await AppendJournalAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            // No restore in this process: the engine started from nothing.
+            await ResumeChangelogsAsync(fresh: true, cancellationToken).ConfigureAwait(false);
+        }
+
         foreach (var (connector, output) in _outputs)
         {
+            if (_changelog.TryGetValue(connector, out var changelog))
+            {
+                while (changelog.Replayed.TryDequeue(out var replayed))
+                {
+                    var again = ArrowExtensions.ToArrowChangelog(output.Schema, replayed.Changes);
+                    await connector.WriteDeltaAsync(again.Rows, again.Weights, replayed.BatchId, cancellationToken).ConfigureAwait(false);
+                    changelog.Committed = replayed.BatchId;
+                }
+
+                if (changelog.HasPending)
+                {
+                    var changes = ArrowExtensions.ToArrowChangelog(output.Schema, changelog.Pending.Build());
+                    await connector.WriteDeltaAsync(changes.Rows, changes.Weights, tick, cancellationToken).ConfigureAwait(false);
+                    changelog.Pending = new ZSetBuilder<StructuralRow, Z64>();
+                    changelog.HasPending = false;
+                    changelog.Committed = tick;
+                }
+
+                continue;
+            }
+
             if (DbspNet.Core.Circuit.AllocCensus.Enabled)
             {
                 DbspNet.Core.Circuit.AllocCensus.Phase("output:" + connector.ViewName);

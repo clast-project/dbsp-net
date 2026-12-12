@@ -95,11 +95,13 @@ The real-process crash loops (`tests/DbspNet.Tests/Persistence/CrashLoops`,
 (`dotnet DbspNet.Tests.dll crash-child <spec.json>`) over a store on disk, one launch after another:
 killed with SIGKILL at the k-th file mutation of a category (checkpoint, journal, WAL, spill,
 compaction), on a full disk, on a read-only store, on slow fsync, and finally let finish. Every
-restart must land on a commit, and the last launch's views must equal an uninterrupted run. Ten
+restart must land on a commit, and the last launch's views must equal an uninterrupted run. Twelve
 configurations: serial and parallel (with restarts at another W), run and stream layouts, a snapshot
 every batch, the journal with or without snapshots, the WAL, managed traces (the only ones that
-compact in the background), and the forced bounded-memory settings (every run and every in-step
-delta spills).
+compact in the background), the forced bounded-memory settings (every run and every in-step
+delta spills), and two with Delta sources and Truncate, Incremental and Changelog Delta sinks, whose
+kills also land in sink data files and Delta log commits and whose final sinks must equal an
+uninterrupted run's (exactly-once output; the changelog row for row with batch ids).
 
 - **PR CI** runs one fixed seed per configuration in `build-test`, as part of the full suite
   (about 70 seconds of child processes, in four test classes that run in parallel).

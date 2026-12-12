@@ -180,13 +180,23 @@ public interface IOutputConnector : IAsyncDisposable
     // marquee ivm-bench path.
     ValueTask WriteViewAsync(RecordBatch view, long tick, CancellationToken ct);
 
-    // Changelog: append the tick's delta as insert/delete rows (+ op/ts metadata),
-    // Feldera-style. Idempotent via `tick` as the dedup key (see Delta txn below).
+    // Changelog: append a batch's change rows (+ op/ts metadata), Feldera-style, one row
+    // per changed copy (weights are +1/-1). `tick` is the batch id: the engine tick the
+    // batch ends at. A sink that records ids commits rows and id together and skips an id
+    // it already holds (see "Exactly-once" below).
     ValueTask WriteDeltaAsync(RecordBatch delta, long[] weights, long tick, CancellationToken ct);
 
-    OutputMode Mode { get; }   // Truncate | Changelog
+    // Changelog: once per process before the first write. fresh = the engine starts from
+    // nothing, so drop an earlier run's rows; else return the last batch id held.
+    ValueTask<long> ResumeChangelogAsync(bool fresh, CancellationToken ct);
+
+    OutputMode Mode { get; }   // Truncate | Incremental | Changelog
 }
 ```
+
+*(As built: `Incremental` and `Changelog` are `ProgramRunner`'s; `PipelineRunner` takes
+Truncate outputs only, since it keeps no journal and its changelog could only be
+at-least-once.)*
 
 `OutputMode.Truncate` reads `CompiledQuery.CurrentView` (needs `StoredOutput`) via the
 new `ToArrowView()` (G2); `Changelog` reads `ToArrowDelta()`.
@@ -286,11 +296,16 @@ sources; the existing `WalRecorder` remains available for non-replayable ones.
   — atomic truncate/replace; returns the new Delta version. Idempotent by construction.
   This is the ivm-bench path (`+stored: true`, `mode: truncate`). The
   `O(view)` full rewrite per tick is the cost the benchmark measures.
-- `WriteDeltaAsync(delta, weights, tick)`: append rows tagged `__op` (i/d/u) +
-  `__ts`, Feldera-style, via `WriteAsync(…, Append)`. For **idempotent** changelog,
-  use Delta's `txn` action `(appId = pipeline id, version = tick)` so a replayed tick is
-  deduped — *verify engineered-wood exposes this*; if not, changelog exactly-once is a
-  follow-on and truncate (idempotent already) is the default.
+- `WriteDeltaAsync(delta, weights, tick)`: append rows tagged `__op` (i/d) + `__ts` (the
+  batch id), one row per changed copy, in one commit with Delta's `txn` action
+  `(appId, version = batch id)`. engineered-wood 0.4.0 has it:
+  `DeltaTransaction.RequireAppTransaction(appId, version, precondition)`,
+  `IsAppTransactionApplied` and `Snapshot.AppTransactions`. The sink skips a batch the table
+  already records (checked before any file is written), and guards the commit with
+  `Exactly(last id it saw)` (`Absent` before any), so a second writer under the same app id
+  fails the commit rather than repeating it. The app id defaults to `dbspnet:<view>`; one
+  writer per app id. `ResumeChangelogAsync(fresh: true)` truncates the table and resets the
+  id in one commit (Feldera's truncate-on-start).
 
 ### `ParquetInputConnector`
 
@@ -306,6 +321,41 @@ ambiguity is resolved.
 ---
 
 ## Exactly-once — the crux of "framework first"
+
+> **As built (2026-12-12, robustness Phase 2).** The claims below were checked, and two were
+> wrong. Offsets do ride in the snapshot manifest (serial) and in `parallel.json` (parallel),
+> committed by the same pointer write as the state, and every journaled tick carries its
+> source's offset, which replay checks. Truncate and Incremental sinks are idempotent (a
+> Truncate write replaces the table; an Incremental sink's first write in a process truncates
+> and writes the whole view). But **(appId, tick) is not enough for a changelog**: without a
+> journal, the tick a version lands on after a restart depends on what each source has then
+> (round-robin restarts at the first source with something new), so a sink that dedups on the
+> tick loses one change and keeps another twice. And the changelog wrote one row per distinct
+> row, dropping multiplicity. What ships:
+>
+> - Changelog lives in `ProgramRunner`. Each batch's net change goes out in one Delta commit
+>   with `txn(appId, batch id)`, one row per changed copy; the batch id is the tick it ends at.
+> - **Journal first.** With a changelog output the runner journals every batch (whatever the
+>   policy) and appends the batch to the journal *before* writing outputs. A restart restores
+>   the snapshot and replays the journal tick for tick, so batches end where they first ended.
+> - On restore each changelog sink reports the last batch id it holds. The replay collects the
+>   change of every later tick, cut where the journal's batches end, and the next
+>   `WriteOutputsAsync` writes each such batch under its first id, in order, before anything
+>   new. With neither a snapshot nor a journal the run is fresh, and the sink truncates.
+> - A store without a journal is refused with a changelog output, and `CheckpointAsync` refuses
+>   while a changelog has changes not yet written (the snapshot would drop their ticks from the
+>   journal).
+>
+> Feldera's own Delta output is not fault tolerant (`is_fault_tolerant()` is false, and its
+> docs say so); its fault-tolerant Kafka output keys dedup on the journaled transaction id and
+> reads the last written key back at startup, which is the shape used here (the journal's
+> batch, recorded in Delta's `txn`). Not covered: power loss (engineered-wood does not fsync a
+> commit; the kill loops are process kills), object stores, two writers under one app id
+> (refused, not tested at scale), and a source vacuumed past the checkpoint's offset (replay
+> fails with an error). After a restore the sinks catch up at the next `WriteOutputsAsync`
+> (`RunBatchAsync` always writes): a restore that replays journaled batches can leave the
+> engine ahead of a sink until then. A failed write that the process survives is Phase 3's
+> fail-stop: an Incremental sink's position index is not rolled back.
 
 The invariant: **for every durable checkpoint, engine-tick T and each source's committed
 offset were written in one atomic commit.** DBSP makes the rest fall out:
@@ -338,9 +388,14 @@ the chosen one-tick-per-version default.
 - **Abstractions in isolation**: an in-memory `FakeInputConnector` (scripted versions of
   ±1 Arrow batches) + `FakeOutputConnector` (captures writes). Drive `PipelineRunner`;
   assert the sink equals a batch re-computation; assert one tick per version.
-- **Recovery / exactly-once**: run N ticks, checkpoint at tick k, kill, recover, finish;
-  assert the final sink equals an uninterrupted run and that ticks k+1…N were reprocessed
-  without duplication (truncate) — a crash-injection test per checkpoint boundary.
+- **Recovery / exactly-once** (as built): `ExactlyOnceWindowTests` crash in process before
+  the Delta write, after it, and at the snapshot, under both checkpoint policies, plus uneven
+  source availability, a replayed batch followed by new data, copies of a row, a fresh start,
+  and the sink's own dedup and commit guard. The real-process crash loops
+  (`Persistence/CrashLoops`) have two Delta configurations: the workload's tables as Delta
+  sources, and Truncate, Incremental and Changelog Delta sinks; kills land in sink data files
+  and Delta log commits as well as the checkpoint and journal, and the final sinks must equal
+  an uninterrupted run's, the changelog row for row with batch ids.
 - **Schema mapper (G1)**: round-trip `SqlType`→Arrow→`SqlType` for every type; binding
   tests for reorder/ignore-unused/coercion/incompatible-error; the ambiguous Arrow cases
   (timestamp tz, dictionary, nested).
@@ -571,7 +626,7 @@ that risk, but at ~1% of ivm-bench allocation it is not worth building for this 
   typed contributor, so the offset store is a first-class, testable seam.)
 - **Nested/unsupported Arrow types on infer**: reject vs flatten (reuse the ROW-flatten
   precedent). (Lean: reject with a clear error in v1; flatten later.)
-- **Changelog exactly-once** depends on whether engineered-wood exposes Delta's `txn`
-  idempotent-write action; truncate needs nothing. (Verify during phase 3.)
+- **Changelog exactly-once**: RESOLVED 2026-12-12. engineered-wood 0.4.0 exposes the `txn`
+  action; dedup is keyed on the journal's batch, not the bare tick (see "Exactly-once").
 - **Poll cadence / backpressure** for the runner (fixed interval vs event-driven);
   irrelevant to correctness, tune later.

@@ -14,8 +14,11 @@ public enum OutputMode
     /// <c>StoredOutput</c>.</summary>
     Truncate,
 
-    /// <summary>Append the tick's delta as insert/delete rows (a changelog). Idempotent
-    /// only via a per-tick dedup key at the sink.</summary>
+    /// <summary>Append each batch's net change as insert/delete rows (a changelog), one row
+    /// per changed copy. Exactly-once across a crash when the sink records the batch ids it
+    /// has committed (<see cref="IOutputConnector.ResumeChangelogAsync"/>); the runner journals
+    /// every batch before writing it so a restart can tell which changes a sink already holds.
+    /// Supported by <c>ProgramRunner</c>.</summary>
     Changelog,
 
     /// <summary>Keep the sink equal to the current view, like <see cref="Truncate"/>, but
@@ -28,9 +31,10 @@ public enum OutputMode
 
 /// <summary>
 /// A result sink. The runner binds it to the view's schema once, then hands it each
-/// tick's output — the full view (<see cref="OutputMode.Truncate"/>) or the delta
-/// (<see cref="OutputMode.Changelog"/>). The engine <c>tick</c> is passed as the batch
-/// id so a sink can dedup a replayed tick after recovery.
+/// batch's output — the full view (<see cref="OutputMode.Truncate"/>), the net change
+/// (<see cref="OutputMode.Incremental"/>), or the change rows
+/// (<see cref="OutputMode.Changelog"/>). The engine tick the batch ends at is passed as the
+/// batch id: ids increase, and a changelog sink records them to dedup a batch it already holds.
 /// </summary>
 public interface IOutputConnector : IAsyncDisposable
 {
@@ -48,9 +52,24 @@ public interface IOutputConnector : IAsyncDisposable
     /// (Truncate mode). <paramref name="weights"/>[i] is row i's multiplicity.</summary>
     ValueTask WriteViewAsync(RecordBatch view, long[] weights, long tick, CancellationToken cancellationToken);
 
-    /// <summary>Append the tick's <paramref name="delta"/> with signed
-    /// <paramref name="weights"/> (Changelog mode).</summary>
+    /// <summary>
+    /// Append a batch's change rows (Changelog mode): row i of <paramref name="delta"/> is one
+    /// changed copy, <paramref name="weights"/>[i] is <c>+1</c> (insert) or <c>-1</c> (delete).
+    /// <paramref name="tick"/> is the batch id, the engine tick the batch ends at. A sink that
+    /// records batch ids commits the rows and the id together, and ignores a batch whose id it
+    /// already holds.
+    /// </summary>
     ValueTask WriteDeltaAsync(RecordBatch delta, long[] weights, long tick, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Changelog mode: called once per process, before the first <see cref="WriteDeltaAsync"/>.
+    /// With <paramref name="fresh"/> the engine starts from nothing (no checkpoint, no journal),
+    /// so the sink drops whatever an earlier run wrote and returns 0. Otherwise it keeps its
+    /// contents and returns the id of the last batch it holds: the runner then writes only the
+    /// changes of later ticks. The default returns 0, "holds nothing": a sink that records no
+    /// batch ids gets every replayed change again (at-least-once).
+    /// </summary>
+    ValueTask<long> ResumeChangelogAsync(bool fresh, CancellationToken cancellationToken) => ValueTask.FromResult(0L);
 
     /// <summary>
     /// Apply a batch's net change to a sink holding the view (Incremental mode).

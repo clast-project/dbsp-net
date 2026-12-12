@@ -139,6 +139,11 @@ public sealed class TickJournal
         return result;
     }
 
+    /// <summary>The last tick of each journaled batch after <paramref name="tick"/>, in order: one
+    /// file is one batch, so these are where the batches were cut. Lists the files, reads none.</summary>
+    public async ValueTask<IReadOnlyList<long>> BatchEndsAfterAsync(long tick, CancellationToken cancellationToken = default) =>
+        [.. (await ListAsync(cancellationToken).ConfigureAwait(false)).Where(f => f.Last > tick).Select(f => f.Last)];
+
     /// <summary>Delete every journal file whose ticks are all at or below <paramref name="tick"/>
     /// — call only once a snapshot at <paramref name="tick"/> is durably committed. Best effort: a
     /// file left behind is ignored by <see cref="ReadAfterAsync"/> and removed next time.</summary>
