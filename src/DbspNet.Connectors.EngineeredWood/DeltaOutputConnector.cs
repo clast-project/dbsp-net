@@ -180,6 +180,43 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
         long tick,
         CancellationToken cancellationToken)
     {
+        try
+        {
+            await ApplyChangesCoreAsync(inserts, insertKeys, deletes, tick, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            ForgetWrites();
+            throw;
+        }
+    }
+
+    /// <inheritdoc/>
+    public ValueTask ResetAsync(CancellationToken cancellationToken)
+    {
+        ForgetWrites();
+        return ValueTask.CompletedTask;
+    }
+
+    // A failed write may have taken rows out of the index, or added rows whose files no commit names
+    // (the index changes before the Delta commit, which may fail): the index no longer says where the
+    // table's rows are. Start over: the next write truncates and carries the whole view
+    // (IOutputConnector.ApplyChangesAsync; docs/design-robustness.md, Phase 3).
+    private void ForgetWrites()
+    {
+        _incrementalStarted = false;
+        _index?.Clear();
+        _files.Clear();
+        _fileIds.Clear();
+    }
+
+    private async ValueTask ApplyChangesCoreAsync(
+        RecordBatch inserts,
+        IReadOnlyList<object> insertKeys,
+        IReadOnlyList<(object Key, long Count)> deletes,
+        long tick,
+        CancellationToken cancellationToken)
+    {
         if (Mode != OutputMode.Incremental)
         {
             throw new InvalidOperationException("ApplyChangesAsync is for Incremental mode.");
@@ -301,6 +338,20 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
 
     /// <inheritdoc/>
     async ValueTask IBlockOutputConnector.ApplyViewAsync(
+        IReadOnlyList<RecordBatch> inserts, DbspNet.Persistence.Blocks.ViewEntries keys, long tick, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await ApplyViewCoreAsync(inserts, keys, tick, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            ForgetWrites();
+            throw;
+        }
+    }
+
+    private async ValueTask ApplyViewCoreAsync(
         IReadOnlyList<RecordBatch> inserts, DbspNet.Persistence.Blocks.ViewEntries keys, long tick, CancellationToken cancellationToken)
     {
         if (Mode != OutputMode.Incremental || _incrementalStarted)

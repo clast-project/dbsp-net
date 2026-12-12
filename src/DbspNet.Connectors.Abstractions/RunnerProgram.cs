@@ -62,12 +62,32 @@ internal abstract class RunnerProgram
     /// <summary>The state-attribution section (DBSPNET_STATE_ATTRIBUTION, serial programs only), or null.</summary>
     public virtual string? StateAttributionReport() => null;
 
+    /// <summary>Compiles the program again into fresh state (<c>ProgramRunner.RecoverAsync</c>), or
+    /// null when it was not compiled from SQL. The function holds no reference to this program.</summary>
+    public abstract Func<RunnerProgram>? Rebuilder { get; }
+
+    /// <summary>The serial program, or null.</summary>
+    public virtual CompiledProgram? SerialProgram => null;
+
+    /// <summary>The data-parallel program, or null.</summary>
+    public virtual ParallelCompiledProgram? ParallelProgram => null;
+
+    /// <summary>Release the program's threads (a parallel program's workers); a no-op when serial.</summary>
+    public virtual void Dispose()
+    {
+    }
+
     public static RunnerProgram Of(CompiledProgram program) => new Serial(program);
 
     public static RunnerProgram Of(ParallelCompiledProgram program) => new Parallel(program);
 
     private sealed class Serial(CompiledProgram program) : RunnerProgram
     {
+        public override Func<RunnerProgram>? Rebuilder =>
+            program.Rebuild is { } rebuild ? () => new Serial(rebuild()) : null;
+
+        public override CompiledProgram SerialProgram => program;
+
         public override long TickCount => program.Circuit.TickCount;
 
         public override ValueTask SaveCheckpointAsync(
@@ -116,6 +136,13 @@ internal abstract class RunnerProgram
 
     private sealed class Parallel(ParallelCompiledProgram program) : RunnerProgram
     {
+        public override Func<RunnerProgram>? Rebuilder =>
+            program.Rebuild is { } rebuild ? () => new Parallel(rebuild()) : null;
+
+        public override ParallelCompiledProgram ParallelProgram => program;
+
+        public override void Dispose() => program.Dispose();
+
         public override long TickCount => program.Circuit.TickCount;
 
         public override ValueTask SaveCheckpointAsync(

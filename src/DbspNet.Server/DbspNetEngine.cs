@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using DbspNet.Connectors.Abstractions;
 using DbspNet.Connectors.EngineeredWood;
+using DbspNet.Core.Circuit;
 using DbspNet.Core.Configuration;
 using DbspNet.Persistence;
 using DbspNet.Persistence.IO.Local;
@@ -50,7 +51,12 @@ public sealed class DbspNetEngine
     private readonly List<IOutputConnector> _outputs = new();
     private ProgramRunner? _runner;
     private Task<long>? _batch;
+    private Task<long>? _recovery;
     private long _resumedAtEpochS;
+
+    /// <summary>Test hook: awaited by a recovery before it rebuilds the program, and by a deploy
+    /// before it publishes its runner, so a test can hold either one in flight. Null in production.</summary>
+    internal Func<string, Task>? PauseForTest { get; set; }
     private readonly Stopwatch _batchTimer = new();
     private BatchGcStats.Start _batchGcStart;
 
@@ -116,6 +122,7 @@ public sealed class DbspNetEngine
     public async Task<DeployResult> DeployAsync(ProgramSpec spec, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(spec);
+        ThrowIfBusy();
         var sw = Stopwatch.StartNew();
 
         var snapshotDir = spec.SnapshotDir is { Length: > 0 } d
@@ -264,11 +271,33 @@ public sealed class DbspNetEngine
                 $"in {rs.Elapsed.TotalSeconds:F1} s");
         }
 
-        var restoredTick = await runner.RestoreAsync(cancellationToken).ConfigureAwait(false);
+        long restoredTick;
+        try
+        {
+            ThrowIfBusy();
+            restoredTick = await runner.RestoreAsync(cancellationToken).ConfigureAwait(false);
+            if (PauseForTest is { } pause)
+            {
+                await pause("deploy").ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            parallel?.Dispose();
+            throw;
+        }
 
         ProgramRunner? previous;
         lock (_gate)
         {
+            // A batch or a recovery that started while this deploy compiled still owns the current
+            // runner: replacing it now would dispose the program under it.
+            if (IsBusy() is { } busy)
+            {
+                parallel?.Dispose();
+                throw new InvalidOperationException(busy);
+            }
+
             previous = _runner;
             _runner = runner;
             DeployedParallel = parallel;
@@ -302,6 +331,18 @@ public sealed class DbspNetEngine
                 throw new InvalidOperationException("a batch is already running; wait for it first");
             }
 
+            if (_recovery is { IsCompleted: false })
+            {
+                throw new InvalidOperationException("a recovery is running; wait for POST /recover to return");
+            }
+
+            // Fail-stop (docs/design-robustness.md, Phase 3): after a failed step no batch runs until
+            // POST /recover restores the last checkpoint.
+            if (runner.Fault is { } fault)
+            {
+                throw DbspPoisonedException.After("The deployed program", fault);
+            }
+
             _resumedAtEpochS = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             _batchGcStart = BatchGcStats.Now();
             _batchTimer.Restart();
@@ -324,6 +365,12 @@ public sealed class DbspNetEngine
 
         lock (_gate)
         {
+            // A recovery started after the batch finished is rebuilding the runner the stats come from.
+            if (_recovery is { IsCompleted: false })
+            {
+                throw new InvalidOperationException("a recovery is running; wait for POST /recover to return");
+            }
+
             _batchTimer.Stop();
             var gc = BatchGcStats.Since(_batchGcStart);
             Console.Error.WriteLine($"dbspnet: batch drained in {_batchTimer.Elapsed.TotalSeconds:F2} s; GC {gc}");
@@ -334,6 +381,73 @@ public sealed class DbspNetEngine
     /// <summary>Dry-run: compile the whole program into one circuit (no connectors, no
     /// Delta) and report success or the first error. Lets the harness validate that the
     /// model DAG compiles before deploying — the analogue of Feldera's compile step.</summary>
+    /// <summary>
+    /// Recover after a failed batch: compile the deployed program again and restore it from the last
+    /// checkpoint, replaying the journal (<see cref="ProgramRunner.RecoverAsync"/>), so the next
+    /// <see cref="Resume"/> runs. Without a snapshot directory the program starts again from the
+    /// sources' beginning. Not automatic: the host decides when to call it.
+    /// </summary>
+    public async Task<RecoverResult> RecoverAsync(CancellationToken cancellationToken = default)
+    {
+        ProgramRunner runner;
+        lock (_gate)
+        {
+            runner = _runner ?? throw new InvalidOperationException("deploy a program before recovering");
+            if (_batch is { IsCompleted: false } || _recovery is { IsCompleted: false })
+            {
+                throw new InvalidOperationException("a batch or a recovery is running; wait for it first");
+            }
+
+            // The old program goes now: the recovery releases it before building the new one, and a
+            // recovery that fails must not keep it reachable either.
+            DeployedParallel = null;
+
+            // Held while recovering, so no batch starts on the half-built program.
+            _recovery = RecoverTask(runner, cancellationToken);
+        }
+
+        var sw = Stopwatch.StartNew();
+        var tick = await _recovery.ConfigureAwait(false);
+        return new RecoverResult(tick, sw.Elapsed.TotalSeconds);
+    }
+
+    private async Task<long> RecoverTask(ProgramRunner runner, CancellationToken cancellationToken)
+    {
+        if (PauseForTest is { } pause)
+        {
+            await pause("recover").ConfigureAwait(false);
+        }
+
+        var tick = await runner.RecoverAsync(cancellationToken).ConfigureAwait(false);
+
+        // Published before the task completes: the gate treats a recovery as running until then, so
+        // a second recovery, a batch or a deploy cannot start between the rebuild and its publication.
+        lock (_gate)
+        {
+            DeployedParallel = runner.ParallelProgram;
+        }
+
+        Console.Error.WriteLine($"dbspnet: recovered to tick {tick}");
+        return tick;
+    }
+
+    private void ThrowIfBusy()
+    {
+        lock (_gate)
+        {
+            if (IsBusy() is { } busy)
+            {
+                throw new InvalidOperationException(busy);
+            }
+        }
+    }
+
+    // Call under _gate. Why a deploy cannot replace the runner now, or null when it can.
+    private string? IsBusy() =>
+        _batch is { IsCompleted: false } ? "a batch is running; wait for it before deploying"
+        : _recovery is { IsCompleted: false } ? "a recovery is running; wait for POST /recover to return before deploying"
+        : null;
+
     public static CompileResult Compile(CompileSpec spec)
     {
         ArgumentNullException.ThrowIfNull(spec);
@@ -355,11 +469,17 @@ public sealed class DbspNetEngine
     {
         lock (_gate)
         {
+            var fault = _runner?.Fault;
+
+            // Nothing is read from a poisoned program, or one a recovery is still building.
+            var readable = fault is null && _recovery is not { IsCompleted: false };
             return new EngineStats(
                 Deployed: _runner is not null,
                 BatchRunning: _batch is { IsCompleted: false },
-                TickCount: _runner?.TickCount ?? 0,
-                Outputs: OutputStats());
+                TickCount: readable ? _runner?.TickCount ?? 0 : 0,
+                Outputs: readable ? OutputStats() : [],
+                Poisoned: fault is not null,
+                Fault: fault?.Message);
         }
     }
 

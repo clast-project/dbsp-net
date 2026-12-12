@@ -290,23 +290,57 @@ public sealed class RootCircuit
     {
         lock (SyncRoot)
         {
-            foreach (var input in _inputs)
+            ThrowIfPoisoned();
+            try
             {
-                input.Commit();
-            }
+                foreach (var input in _inputs)
+                {
+                    input.Commit();
+                }
 
-            var start = System.Diagnostics.Stopwatch.GetTimestamp();
-            if (ProfileOperators)
-            {
-                StepProfiled();
-            }
-            else
-            {
-                StepOperators();
-            }
+                var start = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (ProfileOperators)
+                {
+                    StepProfiled();
+                }
+                else
+                {
+                    StepOperators();
+                }
 
-            Interlocked.Exchange(ref _lastStepTicks, System.Diagnostics.Stopwatch.GetTimestamp() - start);
-            Interlocked.Increment(ref _tickCount);
+                Interlocked.Exchange(ref _lastStepTicks, System.Diagnostics.Stopwatch.GetTimestamp() - start);
+                Interlocked.Increment(ref _tickCount);
+            }
+            catch (Exception e)
+            {
+                // Fail-stop (docs/design-robustness.md, Phase 3): the operators before the fault have
+                // stepped and the rest have not, and the tick's input is consumed. No later step or
+                // checkpoint may run on that state.
+                _fault = e;
+                throw;
+            }
+            finally
+            {
+                if (StepFaults.Hook is not null)
+                {
+                    StepFaults.EndStep();
+                }
+            }
+        }
+    }
+
+    private Exception? _fault;
+
+    /// <summary>The exception a step threw, which poisoned this circuit; null while it is healthy.
+    /// A poisoned circuit refuses to step or be checkpointed; restore a new one instead.</summary>
+    public Exception? Fault => _fault;
+
+    /// <summary>Throw <see cref="DbspPoisonedException"/> if a step of this circuit has failed.</summary>
+    public void ThrowIfPoisoned()
+    {
+        if (_fault is { } fault)
+        {
+            throw DbspPoisonedException.After("The circuit", fault);
         }
     }
 
@@ -356,6 +390,7 @@ public sealed class RootCircuit
                     StepSpillProfile.CurrentOp = i;
                 }
 
+                StepFaults.BeforeOperator(this, i);
                 _operators[i].Step();
                 _relief.AtBoundary();
                 AfterOperatorStep?.Invoke(this, i);
@@ -381,6 +416,7 @@ public sealed class RootCircuit
                     StepSpillProfile.CurrentOp = i;
                 }
 
+                StepFaults.BeforeOperator(this, i);
                 _operators[i].Step();
                 if (plan is not null)
                 {
@@ -443,6 +479,7 @@ public sealed class RootCircuit
 
             try
             {
+                StepFaults.BeforeOperator(this, i);
                 _operators[i].Step();
             }
             finally

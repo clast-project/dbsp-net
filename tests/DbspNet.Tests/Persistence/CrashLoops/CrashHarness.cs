@@ -70,6 +70,9 @@ internal sealed record Launch(int ExitCode, IReadOnlyList<string> Lines, string 
 
     public long? Restored => Ticks("restored ").Cast<long?>().FirstOrDefault();
 
+    /// <summary>In-process recoveries from a step fault (<see cref="CrashSpec.StepFaultTick"/>).</summary>
+    public IEnumerable<long> Recovered => Ticks("recovered ");
+
     public IEnumerable<long> Committed => Ticks("committed ");
 
     public IEnumerable<long> Drained => Ticks("drained ");
@@ -261,6 +264,8 @@ internal sealed class CrashHarness : IDisposable
     /// <item>It restored to a commit: no earlier than the last commit any launch reported (a commit
     /// that returned is durable against a process crash), no later than the furthest tick any launch
     /// drained, and at a batch boundary (the child checks that).</item>
+    /// <item>Every in-process recovery from a step fault held to the same bounds as a restore, at
+    /// the moment it ran (commits after it are counted after it).</item>
     /// <item>It ended as its fault allows: done; a SIGKILL only with a planned kill; a failed batch
     /// only under an injected full disk; never an error no fault explains.</item>
     /// <item>Every verify it ran after a failure found the store intact.</item>
@@ -283,14 +288,36 @@ internal sealed class CrashHarness : IDisposable
             _reached = Math.Max(_reached, restored);
         }
 
-        foreach (var t in launch.Committed)
+        // In protocol order: a recovery is checked against the commits and drains before it.
+        foreach (var line in launch.Lines)
         {
-            _committed = Math.Max(_committed, t);
-        }
+            var space = line.IndexOf(' ', StringComparison.Ordinal);
+            if (space < 0 || !long.TryParse(line.AsSpan(space + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var t))
+            {
+                continue;
+            }
 
-        foreach (var t in launch.Drained)
-        {
-            _reached = Math.Max(_reached, t);
+            switch (line[..space])
+            {
+                case "committed":
+                    _committed = Math.Max(_committed, t);
+                    break;
+                case "drained":
+                    _reached = Math.Max(_reached, t);
+                    break;
+                case "recovered":
+                    if (t < _committed)
+                    {
+                        Fail($"recovered in process to tick {t}, but tick {_committed} had been committed");
+                    }
+
+                    if (t > Math.Max(_reached, _committed))
+                    {
+                        Fail($"recovered in process to tick {t}, but no launch drained past tick {_reached}");
+                    }
+
+                    break;
+            }
         }
 
         foreach (var v in launch.Verifies.Where(v => !v.StartsWith("verify ok", StringComparison.Ordinal)))
@@ -429,6 +456,7 @@ internal sealed class CrashHarness : IDisposable
             CrashFault.RealFull => " (a small volume, filled)",
             _ => string.Empty,
         }) +
+        (s.StepFaultTick >= 0 ? string.Create(CultureInfo.InvariantCulture, $", step fault at tick {s.StepFaultTick} op {s.StepFaultOp}") : string.Empty) +
         (s.StopAfter >= 0 ? string.Create(CultureInfo.InvariantCulture, $", stop after batch {s.StopAfter}") : string.Empty) +
         (s.SkipRestore ? ", skip restore" : string.Empty);
 

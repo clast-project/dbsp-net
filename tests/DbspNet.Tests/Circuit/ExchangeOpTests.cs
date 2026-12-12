@@ -241,6 +241,6 @@ public class ExchangeOpTests
         Assert.DoesNotContain(agg.InnerExceptions, e => e is OperationCanceledException);
 
         // A mid-tick fault poisons the run: further steps are refused.
-        Assert.Throws<InvalidOperationException>(pc.Step);
+        Assert.IsType<AggregateException>(Assert.Throws<DbspPoisonedException>(pc.Step).InnerException);
     }
 }

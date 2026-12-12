@@ -281,7 +281,19 @@ public class ParallelCircuitTests
         Assert.IsType<InvalidOperationException>(agg.InnerExceptions[0]);
 
         // A faulted circuit can no longer be driven.
-        Assert.Throws<InvalidOperationException>(() => pc.Step());
+        Assert.IsType<AggregateException>(Assert.Throws<DbspPoisonedException>(() => pc.Step()).InnerException);
+    }
+
+    [Fact]
+    public void RunDataParallel_SingleWorker_FaultPoisons()
+    {
+        // W == 1 runs the job inline; a throw poisons as at W > 1 (an ingest job may have pushed part
+        // of its input), so the circuit can no longer be stepped or run another job.
+        using var pc = ParallelCircuit.Build(1, _ => { });
+        Assert.Throws<InvalidOperationException>(() => pc.RunDataParallel((_, _) => throw new InvalidOperationException("boom")));
+        Assert.IsType<InvalidOperationException>(pc.Fault);
+        Assert.Throws<DbspPoisonedException>(() => pc.Step());
+        Assert.Throws<DbspPoisonedException>(() => pc.RunDataParallel((_, _) => { }));
     }
 
     [Fact]
