@@ -244,6 +244,13 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
             }
         }
 
+        // Record the closed segment before the snapshot commits. The two stores commit separately,
+        // so a crash between them leaves one ahead: a WAL that covers ticks the old snapshot does not
+        // is replayed; a snapshot ahead of every tick the WAL records is refused as a stranger's
+        // (ValidateSnapshotPairing), so it must never exist. Every attempt writes it: a retry after
+        // this write failed must not skip it.
+        await WriteManifestAsync(cancellationToken).ConfigureAwait(false);
+
         using (CheckpointCleanup.Inline())
         {
             await Snapshot.WriteAsync(_compiled.Circuit, _snapshotFs, snapshotRetainCount, cancellationToken).ConfigureAwait(false);

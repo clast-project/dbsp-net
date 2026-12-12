@@ -1,0 +1,403 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+using DbspNet.Core.Configuration;
+using Xunit.Abstractions;
+
+namespace DbspNet.Tests.Persistence.CrashLoops;
+
+/// <summary>
+/// Real-process crash loops (docs/design-robustness.md, Phase 2; docs/persistence.md, "Crash
+/// recovery"): a child process runs <see cref="CrashWorkload"/> against a store on disk and is
+/// killed with SIGKILL at a chosen file mutation (during a step's spill, a checkpoint, a journal
+/// append, a WAL write or a background compaction), or has its disk fill, its store turn read-only,
+/// or its fsyncs slow down; the next child restores, and the last one's views must equal an
+/// uninterrupted run. Every kill point is (category, k), so a failure replays from the log it prints.
+/// </summary>
+/// <remarks>
+/// PR CI runs one fixed seed per configuration. The nightly <c>crash-loops</c> job sets
+/// <c>DBSPNET_RANDOM_PROGRAMS</c> and <c>DBSPNET_RANDOM_SEED</c>: each configuration then runs
+/// <c>max(1, n / 200)</c> loops from that seed (loop i has seed base + i), and also kills on a timer
+/// from the parent; a failure prints its seed, and that seed with <c>DBSPNET_RANDOM_PROGRAMS=1</c>
+/// replays it.
+/// </remarks>
+[Trait("Category", "CrashLoops")]
+public sealed class CrashLoopTests(ITestOutputHelper output)
+{
+    internal const int PrSeed = 20261211;
+
+    internal const int KillsPerLoop = 6;
+
+    internal static readonly CrashConfig[] Configs =
+    [
+        new("serial runs, snapshot every batch"),
+        new("serial runs, managed traces (compaction), snapshot every batch", Managed: true),
+        new("parallel runs, managed traces (compaction), journal + snapshot every 2", Workers: 2, Journal: true, SnapshotEvery: 2, Managed: true),
+        new("serial stream, journal + snapshot every 2", Runs: false, Journal: true, SnapshotEvery: 2),
+        new("parallel runs, journal only, restart at W=2|3", Workers: 2, Journal: true, RestartWorkers: [2, 3]),
+        new("parallel stream, snapshot every batch", Workers: 2, Runs: false),
+        new("serial runs, forced spill, snapshot every batch", Forced: true),
+        new("parallel runs, forced spill, journal + snapshot every 3", Workers: 2, Journal: true, SnapshotEvery: 3, Forced: true),
+        new("WAL runs, snapshot every 2", Wal: true, SnapshotEvery: 2),
+        new("WAL stream, forced spill, snapshot every 3", Wal: true, Runs: false, SnapshotEvery: 3, Forced: true),
+    ];
+
+    public static TheoryData<string> ConfigNames() => new(Configs.Select(c => c.Name));
+
+    internal static CrashConfig Config(string name) => Configs.Single(c => c.Name == name);
+
+    /// <summary>The loops a configuration runs, and their seeds.</summary>
+    internal static IEnumerable<int> Seeds()
+    {
+        var settings = DbspNetSettings.Current;
+        var loops = settings.RandomPrograms is { } n ? Math.Max(1, n / 200) : 1;
+        var seed = settings.RandomSeed is { } s ? unchecked((int)s) : PrSeed;
+        return Enumerable.Range(0, loops).Select(i => unchecked(seed + i));
+    }
+
+    internal static bool Nightly => DbspNetSettings.Current.RandomPrograms is not null;
+
+    /// <summary>
+    /// Kill the child at <see cref="KillsPerLoop"/> seeded mutation points, one per launch, each in
+    /// a category chosen evenly among those the configuration writes (so a spill or a compaction is
+    /// hit as often as a checkpoint), then finish; every restart must land on a commit, and the views
+    /// must equal the uninterrupted run.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(ConfigNames))]
+    public async Task KillAtFileMutations_RecoversToTheOracle(string config)
+    {
+        var landed = 0;
+        var planned = 0;
+        foreach (var seed in Seeds())
+        {
+            using var h = new CrashHarness(Config(config), seed);
+            var counts = await CountAsync(h);
+            var r = new Random(seed);
+            var categories = Categories(counts);
+            var kills = 0;
+            for (var attempt = 0; kills < KillsPerLoop && attempt < 3 * KillsPerLoop; attempt++)
+            {
+                var category = categories[r.Next(categories.Count)];
+
+                // A fresh run's count, scaled to the batches not yet committed: after a restart
+                // there is only that much work left to kill in.
+                var left = (double)(h.Batches - (h.Progress.Committed / CrashWorkload.TicksPerBatch)) / h.Batches;
+                var at = r.Next(1, (int)Math.Max(1, counts[Key(category)] * left) + 1);
+                planned++;
+                var launch = await h.RunAsync(h.Spec(s => s with { Fault = CrashFault.Kill, Category = category, At = at }, Workers(h.Config, r)));
+                if (launch.Killed)
+                {
+                    landed++;
+                    kills++;
+                }
+                else if (launch.Done)
+                {
+                    // The kill point lay past the work left: the stream is finished. Check it, and
+                    // start over on a fresh store for the kills still to come.
+                    await h.CheckFinishedAsync();
+                    h.Reset();
+                }
+            }
+
+            if (Nightly)
+            {
+                // Kills on a timer, anywhere: in pure compute, in an fsync, in a restore.
+                var full = counts["elapsed-ms"];
+                for (var i = 0; i < KillsPerLoop; i++)
+                {
+                    await h.RunAsync(h.Spec(workers: Workers(h.Config, r)), TimeSpan.FromMilliseconds(r.Next(50, (int)Math.Max(100, full))));
+                }
+            }
+
+            await h.FinishAsync(Workers(h.Config, r));
+            output.WriteLine(h.Log);
+        }
+
+        output.WriteLine($"{landed} of {planned} planned kills landed");
+
+        // A kill point past the work left after earlier restarts lets the child finish instead; most
+        // must land, or the loop tests nothing.
+        Assert.True(landed * 2 >= planned, $"only {landed} of {planned} planned kills landed");
+    }
+
+    /// <summary>A clean run over a fresh store: it must match the oracle too, and it counts each
+    /// category's mutations (and how long a run takes) for the kill plan. The store is reset after.</summary>
+    internal static async Task<Dictionary<string, long>> CountAsync(CrashHarness h)
+    {
+        var launch = await h.RunAsync(h.Spec());
+        var expected = await CrashHarness.OracleAsync(h.Seed, h.Batches);
+        if (!launch.Done || expected != await File.ReadAllTextAsync(Path.Combine(h.Root, "views.txt")))
+        {
+            h.Fail("an uninterrupted run with a store does not match the oracle");
+        }
+
+        var counts = launch.Counts;
+        h.Note("mutations: " + string.Join(", ", counts.Select(c => $"{c.Key} {c.Value}")));
+        counts["elapsed-ms"] = (long)launch.Elapsed.TotalMilliseconds;
+        h.Reset();
+        return counts;
+    }
+
+    internal static List<MutationCategory> Categories(Dictionary<string, long> counts) =>
+        [.. Enum.GetValues<MutationCategory>().Where(c => c != MutationCategory.Other && counts.GetValueOrDefault(Key(c)) > 0)];
+
+    internal static string Key(MutationCategory c) => c.ToString().ToLowerInvariant();
+
+    internal static int? Workers(CrashConfig config, Random r) =>
+        config.RestartWorkers is { Length: > 0 } ws ? ws[r.Next(ws.Length)] : null;
+}
+
+/// <summary>Real-process crash loops: a full disk in each category (see <see cref="CrashLoopTests"/>).</summary>
+[Trait("Category", "CrashLoops")]
+public sealed class CrashDiskFullTests(ITestOutputHelper output)
+{
+    /// <summary>
+    /// A full disk (ENOSPC on every write from a seeded mutation on, until the child frees space)
+    /// in each category the configuration writes: a checkpoint, a journal append, a WAL segment, a
+    /// spill, a compaction. The failure must surface as the full disk it is (not as damage, or
+    /// another error), the last commit must still verify, and the run must finish oracle-equal: in
+    /// the same process when the commit failed (it retries once there is room), after a restart
+    /// when a step's spill failed, and untouched when only a background compaction failed (the next
+    /// checkpoint drops the merge). Every other attempt stops the child right after a retried commit
+    /// reports success, so the next restore proves the retry wrote what it reported (a retry that
+    /// returned early with nothing written is otherwise covered up by the next batch's commit).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(CrashLoopTests.ConfigNames), MemberType = typeof(CrashLoopTests))]
+    public async Task DiskFull_FailsLoudly_AndRecovers(string config)
+    {
+        foreach (var seed in CrashLoopTests.Seeds())
+        {
+            using var h = new CrashHarness(CrashLoopTests.Config(config), seed);
+            var counts = await CrashLoopTests.CountAsync(h);
+            var r = new Random(seed ^ 0x5eed);
+            foreach (var category in CrashLoopTests.Categories(counts))
+            {
+                var tripped = 0;
+                for (var attempt = 0; attempt < (CrashLoopTests.Nightly ? 3 : 1) || (tripped == 0 && attempt < 6); attempt++)
+                {
+                    var at = r.Next(1, (int)Math.Min(int.MaxValue, counts[CrashLoopTests.Key(category)]) + 1);
+                    var stop = (attempt + (int)category) % 2 == 0;
+                    var launch = await h.RunAsync(h.Spec(s => s with { Fault = CrashFault.Full, Category = category, At = at, StopAfterRetry = stop }));
+                    if (launch.Fault is not null)
+                    {
+                        tripped++;
+                        foreach (var e in launch.Errors.Where(e => !e.Contains("No space left on device", StringComparison.Ordinal)))
+                        {
+                            h.Fail($"a full disk surfaced as another error: {e}");
+                        }
+                    }
+
+                    if (launch.ExitCode == CrashChild.ExitFaultedBatch || !launch.Done)
+                    {
+                        await h.FinishAsync();
+                    }
+                    else
+                    {
+                        await h.CheckFinishedAsync();
+                    }
+
+                    h.Reset();
+                }
+
+                Assert.True(tripped > 0, $"no full-disk fault tripped in {category}\n{h.Log}");
+            }
+
+            output.WriteLine(h.Log);
+        }
+    }
+}
+
+/// <summary>Real-process crash loops: a read-only store, slow storage, the WAL's two-store commit (see <see cref="CrashLoopTests"/>).</summary>
+[Trait("Category", "CrashLoops")]
+public sealed class CrashStorageTests(ITestOutputHelper output)
+{
+    /// <summary>
+    /// A store that turns read-only (a real chmod) before a commit: the commit fails loudly, the
+    /// last commit verifies, and once write access is back the same runner commits and finishes
+    /// oracle-equal. And a restart over a read-only store: the restore only reads, so it succeeds,
+    /// and the first commit is what fails. The WAL is left out: opening a WAL writes its manifest.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(CrashLoopTests.ConfigNames), MemberType = typeof(CrashLoopTests))]
+    public async Task ReadOnlyStore_FailsTheCommit_AndRecovers(string config)
+    {
+        var c = CrashLoopTests.Config(config);
+        if (c.Wal || Environment.IsPrivilegedProcess)
+        {
+            return; // root ignores the mode bits
+        }
+
+        foreach (var seed in CrashLoopTests.Seeds())
+        {
+            using var h = new CrashHarness(c, seed);
+            var r = new Random(seed ^ 0x0d0);
+
+            // Mid-run.
+            var batch = r.Next(1, h.Batches);
+            var launch = await h.RunAsync(h.Spec(s => s with { Fault = CrashFault.ReadOnly, ReadOnlyBatch = batch }));
+            ExpectRefusedCommit(h, launch);
+            await h.CheckFinishedAsync();
+            h.Reset();
+
+            // From a restart.
+            var stop = r.Next(1, h.Batches);
+            await h.RunAsync(h.Spec(s => s with { StopAfter = stop }));
+            CrashChild.SetWritable(h.Store, false);
+            launch = await h.RunAsync(h.Spec(s => s with { Fault = CrashFault.ReadOnly, ReadOnlyBatch = stop }));
+            if (launch.Restored is null)
+            {
+                h.Fail("the restore from a read-only store failed");
+            }
+
+            ExpectRefusedCommit(h, launch);
+            await h.CheckFinishedAsync();
+            output.WriteLine(h.Log);
+        }
+
+        static void ExpectRefusedCommit(CrashHarness h, Launch launch)
+        {
+            if (!launch.Done || !launch.Errors.Any(e => e.StartsWith("error commit ", StringComparison.Ordinal)
+                && (e.Contains("UnauthorizedAccessException", StringComparison.Ordinal) || e.Contains("denied", StringComparison.Ordinal))))
+            {
+                h.Fail("a commit to a read-only store was not refused as a permission error");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Slow storage: every fsync takes 25 ms longer, and the parent kills the child on a seeded timer,
+    /// so most kills land inside a sync, a checkpoint or a restore rather than at a mutation
+    /// boundary. A timer kill does not replay exactly; the log names each delay.
+    /// </summary>
+    [Theory]
+    [InlineData("serial runs, snapshot every batch")]
+    [InlineData("parallel runs, managed traces (compaction), journal + snapshot every 2")]
+    [InlineData("WAL runs, snapshot every 2")]
+    public async Task SlowStorage_TimerKills_RecoverToTheOracle(string config)
+    {
+        foreach (var seed in CrashLoopTests.Seeds())
+        {
+            using var h = new CrashHarness(CrashLoopTests.Config(config), seed);
+            var slow = h.Spec(s => s with { Fault = CrashFault.Slow, SlowMs = 25 });
+            var clean = await h.RunAsync(slow);
+            await h.CheckFinishedAsync();
+            h.Reset();
+            var r = new Random(seed ^ 0x510);
+            var killed = 0;
+            for (var i = 0; i < CrashLoopTests.KillsPerLoop; i++)
+            {
+                var launch = await h.RunAsync(slow, TimeSpan.FromMilliseconds(r.Next(150, Math.Max(200, (int)clean.Elapsed.TotalMilliseconds))));
+                if (launch.KilledByParent)
+                {
+                    killed++;
+                }
+                else if (launch.Done)
+                {
+                    await h.CheckFinishedAsync();
+                    h.Reset();
+                }
+            }
+
+            await h.FinishAsync();
+            output.WriteLine(h.Log);
+            Assert.True(killed > 0, "no timer kill landed");
+        }
+    }
+
+    /// <summary>
+    /// A real full disk: the store (and the spill directory) on a small volume filled but for
+    /// 256 KiB, so a real write fails with ENOSPC. The child frees space (deletes the ballast) and
+    /// goes on, in-process for a commit, after a restart for a step's spill; the views must equal the
+    /// uninterrupted run. Skipped (and says so) where no small volume can be made without root.
+    /// </summary>
+    [Theory]
+    [InlineData("serial runs, snapshot every batch")]
+    [InlineData("serial runs, forced spill, snapshot every batch")]
+    [InlineData("parallel stream, snapshot every batch")]
+    [InlineData("WAL runs, snapshot every 2")]
+    public async Task RealFullDisk_FailsLoudly_AndRecovers(string config)
+    {
+        using var volume = SmallVolume.TryCreate(64, out var why);
+        if (volume is null)
+        {
+            output.WriteLine($"skipped: no small volume ({why})");
+            return;
+        }
+
+        using var h = new CrashHarness(CrashLoopTests.Config(config), CrashLoopTests.PrSeed, under: volume.Mount);
+        var ballast = volume.Fill(256 << 10);
+        var launch = await h.RunAsync(h.Spec(s => s with { Fault = CrashFault.RealFull, Ballast = ballast }));
+        if (launch.Fault is null)
+        {
+            h.Fail("the volume never filled");
+        }
+
+        if (launch.ExitCode == CrashChild.ExitFaultedBatch)
+        {
+            await h.FinishAsync();
+        }
+        else
+        {
+            await h.CheckFinishedAsync();
+        }
+
+        output.WriteLine(h.Log);
+    }
+
+    /// <summary>
+    /// The WAL's two stores commit separately: the snapshot, then the WAL manifest. A kill after the
+    /// snapshot's pointer moved (here, at its first prune delete) and before the manifest records the
+    /// segment it closed left a snapshot ahead of every tick the WAL records, which the next open
+    /// refused as a stranger's store. The manifest is now written first.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task Wal_KillAfterTheSnapshotCommits_Reopens(int delete)
+    {
+        using var h = new CrashHarness(CrashLoopTests.Config("WAL runs, snapshot every 2"), CrashLoopTests.PrSeed);
+        var launch = await h.RunAsync(h.Spec(s => s with { Fault = CrashFault.Kill, Category = MutationCategory.Checkpoint, Op = DbspNet.Persistence.IO.Local.LocalFileOp.Delete, At = delete }));
+        Assert.True(launch.Killed, h.Log);
+        await h.FinishAsync();
+    }
+}
+
+/// <summary>The crash loops' own rules: each must fail when the recovery it checks is broken (see <see cref="CrashLoopTests"/>).</summary>
+[Trait("Category", "CrashLoops")]
+public sealed class CrashOracleTests
+{
+    /// <summary>A restart that does not restore lands before the last commit.</summary>
+    [Fact]
+    public async Task Oracle_ARestartThatSkipsTheRestore_IsCaught()
+    {
+        using var h = new CrashHarness(CrashLoopTests.Config("serial stream, journal + snapshot every 2"), CrashLoopTests.PrSeed);
+        await h.RunAsync(h.Spec(s => s with { StopAfter = 4 }));
+        var e = await Assert.ThrowsAsync<CrashLoopException>(() => h.RunAsync(h.Spec(s => s with { SkipRestore = true })));
+        Assert.Contains("had been committed", e.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A restart that restores and then takes one stray row lands on the right tick; only the
+    /// view comparison can see it.</summary>
+    [Fact]
+    public async Task Oracle_AStrayRowAfterRestore_IsCaught()
+    {
+        using var h = new CrashHarness(CrashLoopTests.Config("serial runs, snapshot every batch"), CrashLoopTests.PrSeed);
+        await h.RunAsync(h.Spec(s => s with { StopAfter = 4 }));
+        await h.RunAsync(h.Spec(s => s with { StrayRow = true }));
+        var e = await Assert.ThrowsAsync<CrashLoopException>(h.CheckFinishedAsync);
+        Assert.Contains("finished views differ", e.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A restore later than any tick drained cannot be a commit of this session.</summary>
+    [Fact]
+    public async Task Oracle_ARestoreAheadOfEveryDrainedTick_IsCaught()
+    {
+        using var h = new CrashHarness(CrashLoopTests.Config("serial runs, snapshot every batch"), CrashLoopTests.PrSeed);
+        await h.RunAsync(h.Spec(s => s with { StopAfter = 6 }));
+        h.ForgetProgressForTest();
+        var e = await Assert.ThrowsAsync<CrashLoopException>(() => h.RunAsync(h.Spec()));
+        Assert.Contains("no launch drained past", e.Message, StringComparison.Ordinal);
+    }
+}

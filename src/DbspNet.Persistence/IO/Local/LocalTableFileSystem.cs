@@ -90,6 +90,8 @@ public sealed class LocalTableFileSystem : IDurableTableFileSystem
         if (!overwrite && File.Exists(fullPath))
             throw new IOException($"File already exists: {path}");
 
+        LocalFileFaults.Before(LocalFileOp.Create, fullPath);
+
         string? directory = Path.GetDirectoryName(fullPath);
         if (directory is not null)
             Directory.CreateDirectory(directory);
@@ -111,6 +113,8 @@ public sealed class LocalTableFileSystem : IDurableTableFileSystem
         if (File.Exists(fullTarget))
             return new ValueTask<bool>(false);
 
+        LocalFileFaults.Before(LocalFileOp.Rename, fullTarget);
+
         string? directory = Path.GetDirectoryName(fullTarget);
         if (directory is not null)
             Directory.CreateDirectory(directory);
@@ -128,7 +132,10 @@ public sealed class LocalTableFileSystem : IDurableTableFileSystem
         LocalReadHandles.Invalidate(fullPath);
 
         if (File.Exists(fullPath))
+        {
+            LocalFileFaults.Before(LocalFileOp.Delete, fullPath);
             File.Delete(fullPath);
+        }
 
         return default;
     }
@@ -157,6 +164,7 @@ public sealed class LocalTableFileSystem : IDurableTableFileSystem
         cancellationToken.ThrowIfCancellationRequested();
         string fullPath = ResolvePath(path);
         LocalReadHandles.Invalidate(fullPath);
+        LocalFileFaults.Before(LocalFileOp.WriteFile, fullPath);
 
         string? directory = Path.GetDirectoryName(fullPath);
         if (directory is not null)
@@ -183,6 +191,11 @@ public sealed class LocalTableFileSystem : IDurableTableFileSystem
     public ValueTask SyncAsync(IReadOnlyCollection<string> paths, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(paths);
+        if (LocalFileFaults.Mutating is not null && paths.Count > 0)
+        {
+            LocalFileFaults.Before(LocalFileOp.Sync, ResolvePath(paths.First()));
+        }
+
         var directories = new HashSet<string>(StringComparer.Ordinal);
         foreach (var path in paths)
         {
@@ -229,6 +242,7 @@ public sealed class LocalTableFileSystem : IDurableTableFileSystem
         cancellationToken.ThrowIfCancellationRequested();
         string fullPath = ResolvePath(path);
         LocalReadHandles.Invalidate(fullPath);
+        LocalFileFaults.Before(LocalFileOp.WriteFileDurable, fullPath);
         string directory = Path.GetDirectoryName(fullPath) ?? _rootPath;
         Directory.CreateDirectory(directory);
 

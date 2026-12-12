@@ -541,7 +541,7 @@ internal static class RunnerOracle
 
     /// <summary>A replayable source that serves one scripted version per call, encoded to Arrow by the
     /// engine's own column builder, so the runner's ingest decodes what the engine itself would write.</summary>
-    private sealed class ScriptedInput(string name, SqlSchema schema, IReadOnlyList<IReadOnlyList<(object?[] Row, long Weight)>> versions)
+    internal sealed class ScriptedInput(string name, SqlSchema schema, IReadOnlyList<IReadOnlyList<(object?[] Row, long Weight)>> versions)
         : IInputConnector
     {
         public string Name => name;

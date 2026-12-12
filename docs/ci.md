@@ -13,6 +13,7 @@ Three GitHub Actions workflows gate the repository (docs/design-robustness.md, P
 | | `tpcdi-gold` | TPC-DI SF=3 gold output ([benchmarks-tpcdi-gate.md](benchmarks-tpcdi-gate.md)) |
 | | `random-programs (x64, arm64)` | the random-program oracles at nightly size (below) |
 | | `corruption (x64, arm64)` | the checkpoint corruption sweep at nightly size (below) |
+| | `crash-loops (x64, arm64)` | the real-process crash loops at nightly size (below) |
 | | `sqllogictest (x64, arm64)` | select4, select5 and the day's rotation of the sqllogictest corpus (below) |
 | | `record-flakes` | nightly on main only: files the failed tests as issues (below) |
 | `mutation.yml` (Sundays 05:23 UTC, manual, PRs that change it or the lists) | `mutants` | the hand-written mutants of the core operators must each be killed (below) |
@@ -85,6 +86,29 @@ every byte of a tick journal, sampled bytes of a WAL, and spill files under forc
   failure, which names its configuration and flip, replays with `DBSPNET_CORRUPTION_FLIPS=<i + 1>`
   and `--filter "FullyQualifiedName~ChecksumCorruptionTests"`. A failure is red, and `record-flakes`
   files it like any failed test.
+
+## Crash loops
+
+The real-process crash loops (`tests/DbspNet.Tests/Persistence/CrashLoops`,
+`[Trait("Category", "CrashLoops")]`; Phase 2 of [design-robustness.md](design-robustness.md),
+"Crash recovery" in [persistence.md](persistence.md)) run a child process
+(`dotnet DbspNet.Tests.dll crash-child <spec.json>`) over a store on disk, one launch after another:
+killed with SIGKILL at the k-th file mutation of a category (checkpoint, journal, WAL, spill,
+compaction), on a full disk, on a read-only store, on slow fsync, and finally let finish. Every
+restart must land on a commit, and the last launch's views must equal an uninterrupted run. Ten
+configurations: serial and parallel (with restarts at another W), run and stream layouts, a snapshot
+every batch, the journal with or without snapshots, the WAL, managed traces (the only ones that
+compact in the background), and the forced bounded-memory settings (every run and every in-step
+delta spills).
+
+- **PR CI** runs one fixed seed per configuration in `build-test`, as part of the full suite
+  (about 70 seconds of child processes, in four test classes that run in parallel).
+- **The nightly `crash-loops` job** sets `DBSPNET_RANDOM_PROGRAMS=2000` and `DBSPNET_RANDOM_SEED` to
+  the run id: 10 loops per configuration (`n / 200`), from seed base + i, three full-disk points per
+  category, and kills on a timer from the parent as well. A failure prints the configuration, the
+  seed and every launch's spec and output; `DBSPNET_RANDOM_SEED=<seed> DBSPNET_RANDOM_PROGRAMS=1`
+  replays its loop (a timer kill only approximately). The real full-disk test mounts a tmpfs with
+  the runners' passwordless sudo, and on macOS makes an `hdiutil` image; elsewhere it says it skipped.
 
 ## sqllogictest
 

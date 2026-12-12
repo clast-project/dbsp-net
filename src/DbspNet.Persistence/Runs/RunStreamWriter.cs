@@ -55,11 +55,22 @@ internal sealed class RunStreamWriter : IAsyncDisposable
         ITableFileSystem fs, string path, Schema schema, RunFile.Kind kind, int fingerprint, CancellationToken cancellationToken)
     {
         var file = await fs.CreateAsync(path, overwrite: true, cancellationToken).ConfigureAwait(false);
-        var writer = new RunStreamWriter(file, schema, kind, fingerprint);
-        await writer._ipc.WriteStartAsync(cancellationToken).ConfigureAwait(false);
-        writer._schemaLength = file.Position;
-        writer._header = writer._file.Cut();
-        return writer;
+        try
+        {
+            var writer = new RunStreamWriter(file, schema, kind, fingerprint);
+            await writer._ipc.WriteStartAsync(cancellationToken).ConfigureAwait(false);
+            writer._schemaLength = file.Position;
+            writer._header = writer._file.Cut();
+            return writer;
+        }
+        catch
+        {
+            // No caller holds the writer yet, so nothing else closes the file. Left open, a local
+            // file keeps its exclusive lock, and a retried checkpoint cannot recreate the same run
+            // (docs/design-robustness.md, Phase 2: a full disk during a parallel checkpoint).
+            await file.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
     }
 
     /// <summary>Append one block, raw. <paramref name="keyHashes"/> are its distinct keys' hashes (for

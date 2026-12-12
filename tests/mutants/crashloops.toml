@@ -1,0 +1,102 @@
+# Mutants over crash recovery (scripts/ci/run_mutants.py; docs/persistence.md, "Crash recovery";
+# docs/design-robustness.md, Phase 2, real-process crash loops). The crash loops
+# (tests/DbspNet.Tests/Persistence/CrashLoops/) must kill each:
+#   - the two bugs the loops found, undone (the WAL's manifest written after its snapshot commits; a
+#     run file left open when its first write fails);
+#   - a restart that skips the tick journal, or a dead process's spill directory never swept;
+#   - a failed commit that is taken for done, or that loses what it had to write (a snapshot's tick
+#     recorded before it is written, journal ticks dropped before they are appended, a WAL segment
+#     recorded twice on a retry).
+# The harness's own rules (restore tick bounds, the view comparison) are the oracle self-tests'
+# (CrashOracleTests): the runner mutates engine assemblies only.
+
+[[mutant]]
+id      = "crash-wal-manifest-after-snapshot"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = """
+        // this write failed must not skip it.
+        await WriteManifestAsync(cancellationToken).ConfigureAwait(false);
+"""
+replace = """
+        // this write failed must not skip it.
+        if (Environment.ProcessorCount < 0)
+        {
+            await WriteManifestAsync(cancellationToken).ConfigureAwait(false);
+        }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops"
+expect  = "killed"
+
+[[mutant]]
+id      = "crash-run-writer-leaks-file-on-failed-start"
+file    = "src/DbspNet.Persistence/Runs/RunStreamWriter.cs"
+find    = """
+            await file.DisposeAsync().ConfigureAwait(false);
+            throw;
+"""
+replace = """
+            throw;
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops"
+expect  = "killed"
+
+[[mutant]]
+id      = "crash-restart-skips-journal"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+        // offsets when there is no snapshot: the empty circuit is a valid base.
+        if (_journal is not null)
+"""
+replace = """
+        // offsets when there is no snapshot: the empty circuit is a valid base.
+        if (_journal is not null && Environment.ProcessorCount < 0)
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops"
+expect  = "killed"
+
+[[mutant]]
+id      = "crash-dead-spill-dirs-never-swept"
+file    = "src/DbspNet.Persistence/Blocks/BlockSpill.cs"
+find    = "|| pid == Environment.ProcessId || Running(pid))"
+replace = "|| pid == Environment.ProcessId || Running(pid) || Environment.ProcessorCount > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops"
+expect  = "killed"
+
+[[mutant]]
+id      = "crash-checkpoint-tick-recorded-before-write"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+        await _program.SaveCheckpointAsync(_checkpoint, offsets, cancellationToken).ConfigureAwait(false);
+        _checkpointedTick = _program.TickCount;
+"""
+replace = """
+        _checkpointedTick = _program.TickCount;
+        await _program.SaveCheckpointAsync(_checkpoint, offsets, cancellationToken).ConfigureAwait(false);
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops"
+expect  = "killed"
+
+[[mutant]]
+id      = "crash-journal-ticks-dropped-before-append"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+            await _journal!.AppendAsync(_pendingTicks, cancellationToken).ConfigureAwait(false);
+            _pendingTicks.Clear();
+"""
+replace = """
+            var appending = _pendingTicks.ToList();
+            _pendingTicks.Clear();
+            await _journal!.AppendAsync(appending, cancellationToken).ConfigureAwait(false);
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops"
+expect  = "killed"
+
+[[mutant]]
+id      = "crash-wal-retry-records-segment-twice"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "if (!_currentClosed)"
+replace = "if (!_currentClosed || Environment.ProcessorCount > 0)"
+# The loops retry a WAL snapshot after a full disk, but the doubled segment only shows as a checksum
+# mismatch the corruption suite's WAL retry test pins.
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops|FullyQualifiedName~AWalSnapshotThatFails_KeepsTheClosedSegmentsChecksums"
+expect  = "killed"
