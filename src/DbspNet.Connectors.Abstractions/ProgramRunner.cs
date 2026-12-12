@@ -455,9 +455,10 @@ public sealed class ProgramRunner
 
         // A snapshot past a changelog change not yet written would drop it from the journal, and a
         // crash before the write would lose it: the sink does not hold it, and no replay brings it back.
+        // That includes the batches a restore replayed and queued for the next write.
         foreach (var (connector, changelog) in _changelog)
         {
-            if (changelog.HasPending)
+            if (changelog.HasPending || changelog.Replayed.Count > 0)
             {
                 throw new InvalidOperationException(
                     $"changelog output '{connector.ViewName}' has changes not yet written: call WriteOutputsAsync before checkpointing");
@@ -727,6 +728,11 @@ public sealed class ProgramRunner
         var tick = _program.TickCount;
         if (_changelog.Count > 0)
         {
+            // No restore in this process: the engine started from nothing, so the sinks drop what an
+            // earlier run wrote. Before the journal append: a restart that finds the batch journaled
+            // resumes the sinks as they are, and would keep those rows.
+            await ResumeChangelogsAsync(fresh: true, cancellationToken).ConfigureAwait(false);
+
             // Journal first: a crash after a changelog write and before the snapshot must find the
             // batch's ticks in the journal, or the restart would read the sources afresh and could
             // cut the batch at another tick than the id the sink recorded.
@@ -734,9 +740,6 @@ public sealed class ProgramRunner
             {
                 await AppendJournalAsync(cancellationToken).ConfigureAwait(false);
             }
-
-            // No restore in this process: the engine started from nothing.
-            await ResumeChangelogsAsync(fresh: true, cancellationToken).ConfigureAwait(false);
         }
 
         foreach (var (connector, output) in _outputs)

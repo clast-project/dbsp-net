@@ -51,11 +51,11 @@ expect  = "killed"
 id      = "eo-checkpoint-over-unwritten-changes"
 file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
 find    = '''
-            if (changelog.HasPending)
+            if (changelog.HasPending || changelog.Replayed.Count > 0)
             {
                 throw new InvalidOperationException('''
 replace = '''
-            if (changelog.HasPending && Environment.ProcessorCount < 0)
+            if ((changelog.HasPending || changelog.Replayed.Count > 0) && Environment.ProcessorCount < 0)
             {
                 throw new InvalidOperationException('''
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.ExactlyOnceWindowTests"
@@ -163,4 +163,39 @@ replace = '''
             return;
         }'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops.CrashLoopTests.KillAtFileMutations&DisplayName~Delta"
+expect  = "killed"
+
+[[mutant]]
+id      = "eo-checkpoint-over-replayed-batches"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "if (changelog.HasPending || changelog.Replayed.Count > 0)"
+replace = "if (changelog.HasPending || (changelog.Replayed.Count > 0 && Environment.ProcessorCount < 0))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.ExactlyOnceWindowTests"
+expect  = "killed"
+
+# The fresh resume after the journal append, as first built: a crash between the two keeps an
+# earlier run's rows.
+[[mutant]]
+id      = "eo-fresh-resume-after-the-journal"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = '''
+            await ResumeChangelogsAsync(fresh: true, cancellationToken).ConfigureAwait(false);
+
+            // Journal first: a crash after a changelog write and before the snapshot must find the
+            // batch's ticks in the journal, or the restart would read the sources afresh and could
+            // cut the batch at another tick than the id the sink recorded.
+            if (Journaling)
+            {
+                await AppendJournalAsync(cancellationToken).ConfigureAwait(false);
+            }
+'''
+replace = '''
+            if (Journaling)
+            {
+                await AppendJournalAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await ResumeChangelogsAsync(fresh: true, cancellationToken).ConfigureAwait(false);
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.ExactlyOnceWindowTests"
 expect  = "killed"

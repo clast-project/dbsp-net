@@ -341,10 +341,12 @@ ambiguity is resolved.
 > - On restore each changelog sink reports the last batch id it holds. The replay collects the
 >   change of every later tick, cut where the journal's batches end, and the next
 >   `WriteOutputsAsync` writes each such batch under its first id, in order, before anything
->   new. With neither a snapshot nor a journal the run is fresh, and the sink truncates.
+>   new. With neither a snapshot nor a journal the run is fresh, and the sink truncates. A
+>   runner that never restored truncates its sinks at its first write, *before* that batch's
+>   journal append: a crash in between must restart fresh, not over an earlier run's rows.
 > - A store without a journal is refused with a changelog output, and `CheckpointAsync` refuses
->   while a changelog has changes not yet written (the snapshot would drop their ticks from the
->   journal).
+>   while a changelog has changes not yet written, a restore's replayed batches included (the
+>   snapshot would drop their ticks from the journal).
 >
 > Feldera's own Delta output is not fault tolerant (`is_fault_tolerant()` is false, and its
 > docs say so); its fault-tolerant Kafka output keys dedup on the journaled transaction id and

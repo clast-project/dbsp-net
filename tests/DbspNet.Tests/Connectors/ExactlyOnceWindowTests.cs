@@ -76,8 +76,9 @@ public sealed class ExactlyOnceWindowTests : IDisposable
             inner.TryRestoreAsync(circuit, cancellationToken);
     }
 
-    /// <summary>A sink that crashes at its N-th changelog write, before or after the inner write.</summary>
-    private sealed class CrashOnWrite(IOutputConnector inner, int failOn, bool after) : IOutputConnector
+    /// <summary>A sink that crashes at its N-th changelog write, before or after the inner write, or
+    /// (<paramref name="atResume"/>) when the runner resumes it.</summary>
+    private sealed class CrashOnWrite(IOutputConnector inner, int failOn, bool after, bool atResume = false) : IOutputConnector
     {
         private int _writes;
 
@@ -105,7 +106,8 @@ public sealed class ExactlyOnceWindowTests : IDisposable
             }
         }
 
-        public ValueTask<long> ResumeChangelogAsync(bool fresh, CancellationToken cancellationToken) => inner.ResumeChangelogAsync(fresh, cancellationToken);
+        public ValueTask<long> ResumeChangelogAsync(bool fresh, CancellationToken cancellationToken) =>
+            atResume ? throw new IOException("simulated crash at the resume") : inner.ResumeChangelogAsync(fresh, cancellationToken);
 
         public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
@@ -464,6 +466,70 @@ public sealed class ExactlyOnceWindowTests : IDisposable
         {
             await c.DisposeAsync();
         }
+    }
+
+    // A restore queues the batches the sink lacks for the next write. A snapshot before that write
+    // would drop them from the journal, and a crash after it would lose them for good.
+    [Fact]
+    public async Task Changelog_CheckpointBeforeReplayedBatchesAreWritten_IsRefused()
+    {
+        using var sources = await Sources.CreateAsync(Path.Combine(_root, "src"));
+        var sinkDir = Path.Combine(_root, "sink");
+        var store = new SnapshotCheckpointStore(new InMemoryTableFileSystem());
+        var policy = new CheckpointPolicy { Journal = true, SnapshotEveryBatches = 10 };
+
+        // Batch 1 is written; batch 2 is journaled, and the crash comes before its write.
+        Assert.Equal(-1, await DriveAsync(sources, sinkDir, store, policy, s => new CrashOnWrite(s, 2, after: false)));
+
+        var program = SqlProgram.Compile(Sql, new HashSet<string>(["u"], StringComparer.Ordinal), ArrowSqlSnapshotCodecs.Instance);
+        var inputs = sources.Connectors();
+        await using (var sink = new DeltaOutputConnector("u", sinkDir, OutputMode.Changelog))
+        {
+            var runner = await ProgramRunner.CreateAsync(program, inputs, [sink], store, policy);
+            await runner.RestoreAsync();
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await runner.CheckpointAsync());
+            await runner.WriteOutputsAsync();
+            await runner.CheckpointAsync();
+        }
+
+        foreach (var c in inputs)
+        {
+            await c.DisposeAsync();
+        }
+
+        Assert.Equal(Script.Length, await DriveAsync(sources, sinkDir, store, policy));
+        Assert.Equal(await OracleAsync("u"), await ChangeRows(sinkDir, withBatch: true));
+    }
+
+    // A runner started without a restore drops the sink's earlier rows at its first write. It must
+    // do so before it journals that batch: a crash in between, then a restore that finds the batch
+    // journaled, would resume the sink as it is and keep an earlier run's rows.
+    [Fact]
+    public async Task Changelog_UnrestoredRunner_CrashAtTheResume_StillStartsFresh()
+    {
+        using var sources = await Sources.CreateAsync(Path.Combine(_root, "src"));
+        var sinkDir = Path.Combine(_root, "sink");
+        Assert.Equal(Script.Length, await DriveAsync(sources, sinkDir, store: null, policy: null));
+        var first = await ChangeRows(sinkDir);
+
+        var store = new SnapshotCheckpointStore(new InMemoryTableFileSystem());
+        var program = SqlProgram.Compile(Sql, new HashSet<string>(["u"], StringComparer.Ordinal), ArrowSqlSnapshotCodecs.Instance);
+        var inputs = sources.Connectors();
+        await using (var sink = new CrashOnWrite(new DeltaOutputConnector("u", sinkDir, OutputMode.Changelog), 0, after: false, atResume: true))
+        {
+            var runner = await ProgramRunner.CreateAsync(program, inputs, [sink], store, CheckpointPolicy.EveryBatch);
+            await runner.DrainAsync();
+            await Assert.ThrowsAsync<IOException>(async () => await runner.WriteOutputsAsync());
+        }
+
+        foreach (var c in inputs)
+        {
+            await c.DisposeAsync();
+        }
+
+        Assert.Equal(Script.Length, await DriveAsync(sources, sinkDir, store, CheckpointPolicy.EveryBatch));
+        Assert.Equal(first, await ChangeRows(sinkDir));
+        Assert.Single((await ChangeRows(sinkDir, withBatch: true)).Select(r => r[(r.LastIndexOf(',') + 1)..]).Distinct());
     }
 
     [Fact]

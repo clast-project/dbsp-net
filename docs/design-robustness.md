@@ -963,8 +963,9 @@ about finding those failures before users do.
     - *Built.* Each changelog batch is one Delta commit with `txn(appId, batch id)`, guarded by
       `Exactly(last id seen)`; a restore asks each sink for its last id and writes again, under the
       first id, each journaled batch it lacks (cut where the journal's batches end: merging two would
-      cancel an insert against a delete). A fresh start truncates the changelog. A checkpoint over
-      unwritten changelog changes is refused.
+      cancel an insert against a delete). A fresh start truncates the changelog, before the first
+      journal append. A checkpoint over unwritten changelog changes (replayed batches included) is
+      refused.
     - *Tests.* `ExactlyOnceWindowTests`: in-process crashes before and after the write and at the
       snapshot, both policies, uneven source availability, a replayed batch followed by new data,
       two crashes in a row, copies of a row, a fresh start, the sink's dedup and its commit guard
@@ -974,7 +975,7 @@ about finding those failures before users do.
       full disk, slow and read-only storage); the final sinks must equal an uninterrupted run's,
       whose changelog is first checked to add up to its truncate sink. The loops found that the
       merged replay batch was wrong before any test did.
-    - *Mutants.* 13 in `tests/mutants/exactlyonce.toml`.
+    - *Mutants.* 15 in `tests/mutants/exactlyonce.toml`.
     - *Left out.* Power loss (engineered-wood does not fsync a commit), object stores, two writers
       under one app id beyond the commit guard, a source vacuumed past the checkpoint (replay fails
       with an error), and a failed write the process survives (Phase 3, fail-stop: an Incremental

@@ -248,10 +248,11 @@ internal static class CrashDelta
         public ValueTask<IRandomAccessFile> OpenReadAsync(string path, CancellationToken cancellationToken = default) =>
             inner.OpenReadAsync(path, cancellationToken);
 
-        public ValueTask<ISequentialFile> CreateAsync(string path, bool overwrite = false, CancellationToken cancellationToken = default)
+        public async ValueTask<ISequentialFile> CreateAsync(string path, bool overwrite = false, CancellationToken cancellationToken = default)
         {
-            mutating(LocalFileOp.Create, Full(path));
-            return inner.CreateAsync(path, overwrite, cancellationToken);
+            var full = Full(path);
+            mutating(LocalFileOp.Create, full);
+            return new FaultingFile(await inner.CreateAsync(path, overwrite, cancellationToken).ConfigureAwait(false), full, mutating);
         }
 
         public ValueTask DeleteAsync(string path, CancellationToken cancellationToken = default)
@@ -277,5 +278,35 @@ internal static class CrashDelta
             mutating(LocalFileOp.WriteFile, Full(path));
             return inner.WriteAllBytesAsync(path, data, cancellationToken);
         }
+    }
+
+    /// <summary>A file <see cref="FaultingFileSystem"/> created: each write and flush, and its
+    /// completion (which publishes it), call <c>mutating</c> first, as <see cref="LocalSequentialFile"/>
+    /// does. A dispose without completion only discards what was staged, so it is not a mutation.</summary>
+    private sealed class FaultingFile(ISequentialFile inner, string path, Action<LocalFileOp, string> mutating) : ISequentialFile
+    {
+        public long Position => inner.Position;
+
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default)
+        {
+            mutating(LocalFileOp.Write, path);
+            return inner.WriteAsync(data, cancellationToken);
+        }
+
+        public ValueTask FlushAsync(CancellationToken cancellationToken = default)
+        {
+            mutating(LocalFileOp.Flush, path);
+            return inner.FlushAsync(cancellationToken);
+        }
+
+        public ValueTask CompleteAsync(CancellationToken cancellationToken = default)
+        {
+            mutating(LocalFileOp.Close, path);
+            return inner.CompleteAsync(cancellationToken);
+        }
+
+        public void Dispose() => inner.Dispose();
+
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 }
