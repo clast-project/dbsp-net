@@ -33,6 +33,12 @@ public sealed class CompiledProgram : ICompiledCircuit
 
     public RootCircuit Circuit { get; }
 
+    /// <summary>Compiles this program again, from the same SQL and options, into a new circuit with
+    /// fresh state: what <c>ProgramRunner.RecoverAsync</c> restores into after a step failed
+    /// (docs/design-robustness.md, Phase 3). Set by <see cref="SqlProgram.Compile"/>; null for a
+    /// program compiled from plans directly.</summary>
+    internal Func<CompiledProgram>? Rebuild { get; set; }
+
     /// <summary>Input handle per source (<c>CREATE TABLE</c>) — push INSERT/DELETE deltas.</summary>
     public IReadOnlyDictionary<string, TableInput> Inputs { get; }
 

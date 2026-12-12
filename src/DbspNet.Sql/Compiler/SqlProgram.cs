@@ -32,8 +32,19 @@ public static class SqlProgram
         SqlDialect dialect = SqlDialect.Default)
     {
         var resolved = Resolve(statements, outputViews, numericStringCoercion, nullCollation, dialect);
-        return PlanToCircuit.CompileProgram(resolved.Tables, resolved.Views, snapshotCodecs, options);
+        var program = PlanToCircuit.CompileProgram(resolved.Tables, resolved.Views, snapshotCodecs, options);
+
+        // The inputs, copied: a recovery compiles again from exactly these (docs/design-robustness.md, Phase 3).
+        var sql = statements.ToArray();
+        var views = OutputNames(resolved);
+        program.Rebuild = () => Compile(sql, views, snapshotCodecs, options, numericStringCoercion, nullCollation, dialect);
+        return program;
     }
+
+    // The output views as the program names them, matched as the caller's set matched them (its
+    // comparer may ignore case): a rebuild must select exactly the same views.
+    private static HashSet<string> OutputNames(ResolvedProgram resolved) =>
+        new(resolved.Views.Where(v => v.IsOutput).Select(v => v.ViewName), StringComparer.Ordinal);
 
     /// <summary>
     /// Data-parallel compile of a program onto <paramref name="workers"/> replicas
@@ -58,8 +69,19 @@ public static class SqlProgram
         SqlDialect dialect = SqlDialect.Default)
     {
         var resolved = Resolve(statements, outputViews, numericStringCoercion, nullCollation, dialect);
-        return PlanToCircuit.TryCompileProgramParallel(
-            resolved.Tables, resolved.Views, workers, out compiled, snapshotCodecs, options);
+        if (!PlanToCircuit.TryCompileProgramParallel(
+                resolved.Tables, resolved.Views, workers, out compiled, snapshotCodecs, options))
+        {
+            return false;
+        }
+
+        var sql = statements.ToArray();
+        var views = OutputNames(resolved);
+        compiled!.Rebuild = () =>
+            TryCompileParallel(sql, views, workers, out var again, snapshotCodecs, options, numericStringCoercion, nullCollation, dialect)
+                ? again!
+                : throw new InvalidOperationException("the program no longer compiles in parallel");
+        return true;
     }
 
     /// <summary>

@@ -24,7 +24,12 @@ var app = builder.Build();
 app.UseExceptionHandler(errApp => errApp.Run(async ctx =>
 {
     var ex = ctx.Features.Get<Microsoft.AspNetCore.Diagnostics.IExceptionHandlerFeature>()?.Error;
-    ctx.Response.StatusCode = StatusCodes.Status500InternalServerError;
+
+    // A poisoned engine (a failed step, docs/design-robustness.md Phase 3) is a state, not a server
+    // error: 409 until POST /recover.
+    ctx.Response.StatusCode = ex is DbspNet.Core.Circuit.DbspPoisonedException
+        ? StatusCodes.Status409Conflict
+        : StatusCodes.Status500InternalServerError;
     await ctx.Response.WriteAsJsonAsync(new { error = ex?.Message, detail = ex?.ToString() });
 }));
 
@@ -44,6 +49,11 @@ app.MapPost("/resume", (DbspNetEngine engine) => Results.Ok(engine.Resume()));
 // Block until the batch has drained and its outputs are written (timer stop).
 app.MapPost("/wait", async (DbspNetEngine engine, CancellationToken ct) =>
     Results.Ok(await engine.WaitAsync(ct)));
+
+// After a failed batch: compile the program again and restore it from the last checkpoint (journal
+// replayed), so the next /resume runs. Until then /resume answers 409.
+app.MapPost("/recover", async (DbspNetEngine engine, CancellationToken ct) =>
+    Results.Ok(await engine.RecoverAsync(ct)));
 
 // Pause is a no-op: a DbspNet batch drains to completion, so there is nothing to stop.
 app.MapPost("/pause", () => Results.Ok(new { status = "ok" }));

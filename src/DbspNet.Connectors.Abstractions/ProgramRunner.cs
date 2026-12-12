@@ -47,7 +47,7 @@ public sealed class ProgramRunner
     private static readonly bool ProfileEnabled =
         DbspNet.Core.Configuration.DbspNetSettings.Current.Profile;
 
-    private readonly RunnerProgram _program;
+    private RunnerProgram _program;
     private readonly List<InputBinding> _inputs;
     private readonly List<(IOutputConnector Connector, RunnerOutput Output)> _outputs;
 
@@ -159,11 +159,11 @@ public sealed class ProgramRunner
 
     /// <summary>The serial program this runner drives, or <c>null</c> when it drives a
     /// <see cref="ParallelProgram"/>.</summary>
-    public CompiledProgram? Program { get; }
+    public CompiledProgram? Program { get; private set; }
 
     /// <summary>The data-parallel program this runner drives, or <c>null</c> when it
     /// drives a serial <see cref="Program"/>.</summary>
-    public ParallelCompiledProgram? ParallelProgram { get; }
+    public ParallelCompiledProgram? ParallelProgram { get; private set; }
 
     /// <summary>Where the runner takes <c>NOW()</c> from; see <see cref="ProgramClock"/>.</summary>
     public ProgramClock Clock => _clock;
@@ -181,6 +181,29 @@ public sealed class ProgramRunner
     /// <summary>True when this runner was wired with a checkpoint store, so each
     /// <see cref="RunBatchAsync"/> ends with a durable state snapshot.</summary>
     public bool HasCheckpoint => _checkpoint is not null;
+
+    // Fail-stop (docs/design-robustness.md, Phase 3): the exception that left the program partly
+    // stepped (a step, a push of a version, a restore or its replay); null while healthy.
+    private Exception? _fault;
+
+    /// <summary>The failure that poisoned this runner, or null. A poisoned runner refuses every
+    /// batch, write, commit and checkpoint with <see cref="DbspPoisonedException"/> until
+    /// <see cref="RecoverAsync"/> succeeds.</summary>
+    public Exception? Fault => _fault;
+
+    /// <summary>True when a step (or a restore) failed and <see cref="RecoverAsync"/> has not yet
+    /// succeeded since.</summary>
+    public bool Poisoned => _fault is not null;
+
+    private void ThrowIfPoisoned()
+    {
+        if (_fault is { } fault)
+        {
+            throw DbspPoisonedException.After("The runner", fault);
+        }
+    }
+
+    private void Poison(Exception e) => _fault ??= e;
 
     /// <summary>
     /// Wire connectors to a compiled program: validate each input source against the
@@ -286,9 +309,24 @@ public sealed class ProgramRunner
     /// </summary>
     public async ValueTask<long> RestoreAsync(CancellationToken cancellationToken = default)
     {
+        ThrowIfPoisoned();
+        try
+        {
+            return await RestoreCoreAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            // A restore that failed part-way has loaded some operators and replayed some ticks.
+            Poison(e);
+            throw;
+        }
+    }
+
+    private async ValueTask<long> RestoreCoreAsync(CancellationToken cancellationToken)
+    {
         if (_checkpoint is null)
         {
-            return 0;
+            return _program.TickCount;
         }
 
         var state = await _program.TryRestoreCheckpointAsync(_checkpoint, cancellationToken).ConfigureAwait(false);
@@ -321,6 +359,83 @@ public sealed class ProgramRunner
         _batchesSinceSnapshot = 0;
         _sinceSnapshot.Restart();
         return _program.TickCount;
+    }
+
+    /// <summary>
+    /// Fail-stop recovery (docs/design-robustness.md, Phase 3): throw the program away and start
+    /// again from the last checkpoint, as a restarted process would. The program is compiled again
+    /// from its SQL into fresh state (a parallel program's old workers are stopped first), its
+    /// inputs and outputs are bound to the new one, the runner forgets the batch in progress
+    /// (cursors, journal ticks not yet appended, pending output changes), each output connector is
+    /// reset (<see cref="IOutputConnector.ResetAsync"/>: an Incremental sink is rewritten whole by
+    /// its next write), and then <see cref="RestoreAsync"/>'s path runs: the snapshot, the journal's
+    /// ticks after it, and each changelog sink asked which batches it holds. Without a checkpoint
+    /// store the runner starts from the sources' initial offsets.
+    /// <para>
+    /// Call it after a step threw (<see cref="Poisoned"/>), or at any time to start over. If it
+    /// throws, the runner is poisoned and it may be called again. <see cref="Program"/> and
+    /// <see cref="ParallelProgram"/> name the new program afterwards. Returns the tick restored to.
+    /// </para>
+    /// </summary>
+    /// <exception cref="NotSupportedException">The program was compiled from plans rather than
+    /// with <c>SqlProgram</c>, so it cannot be compiled again: create a new runner.</exception>
+    public async ValueTask<long> RecoverAsync(CancellationToken cancellationToken = default)
+    {
+        var rebuild = _program.Rebuilder ?? throw new NotSupportedException(
+            "this program was not compiled with SqlProgram, so RecoverAsync cannot compile it again: create a new runner over a new program");
+        try
+        {
+            // The old program first: its state (and a parallel program's workers) is released
+            // before the new one is built, so a recovery does not hold two copies.
+            _program.Dispose();
+            _program = rebuild();
+            Program = _program.SerialProgram;
+            ParallelProgram = _program.ParallelProgram;
+            foreach (var b in _inputs)
+            {
+                if (!_program.TryGetInput(b.Connector.Name, out var input))
+                {
+                    throw new InvalidOperationException($"the recompiled program has no source table '{b.Connector.Name}'");
+                }
+
+                b.TableInput = input;
+                b.Cursor = b.Connector.InitialOffset;
+            }
+
+            for (var i = 0; i < _outputs.Count; i++)
+            {
+                var connector = _outputs[i].Connector;
+                if (!_program.TryGetOutput(connector.ViewName, out var output))
+                {
+                    throw new InvalidOperationException($"the recompiled program has no output view '{connector.ViewName}'");
+                }
+
+                _outputs[i] = (connector, output);
+                await connector.ResetAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            foreach (var connector in _incremental.Keys.ToList())
+            {
+                _incremental[connector] = new IncrementalOutput();
+            }
+
+            foreach (var connector in _changelog.Keys.ToList())
+            {
+                _changelog[connector] = new ChangelogOutput();
+            }
+
+            _pendingTicks.Clear();
+            _checkpointedTick = -1;
+            _batchesSinceSnapshot = 0;
+            _outputWriteFailed = false;
+            _fault = null;
+            return await RestoreCoreAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            _fault = e;
+            throw;
+        }
     }
 
     private InputBinding Binding(string source, string what) =>
@@ -448,10 +563,13 @@ public sealed class ProgramRunner
     /// </summary>
     public async ValueTask CheckpointAsync(CancellationToken cancellationToken = default)
     {
+        ThrowIfPoisoned();
         if (_checkpoint is null || _program.TickCount == _checkpointedTick)
         {
             return;
         }
+
+        ThrowIfOutputsBehind();
 
         // A snapshot past a changelog change not yet written would drop it from the journal, and a
         // crash before the write would lose it: the sink does not hold it, and no replay brings it back.
@@ -490,11 +608,13 @@ public sealed class ProgramRunner
     /// </summary>
     public async ValueTask CommitBatchAsync(CancellationToken cancellationToken = default)
     {
+        ThrowIfPoisoned();
         if (_checkpoint is null)
         {
             return;
         }
 
+        ThrowIfOutputsBehind();
         if (!_policy.Journal)
         {
             await CheckpointAsync(cancellationToken).ConfigureAwait(false);
@@ -537,6 +657,7 @@ public sealed class ProgramRunner
 
     public async ValueTask<long> DrainAsync(CancellationToken cancellationToken = default)
     {
+        ThrowIfPoisoned();
         long ticks = 0;
         bool progressed;
         do
@@ -569,67 +690,81 @@ public sealed class ProgramRunner
                     continue;
                 }
 
-                long pushTicks = 0;
-                long rows = 0;
-                await foreach (var vb in batch.Content.WithCancellation(cancellationToken).ConfigureAwait(false))
+                // From the version's first push to the end of its step, a throw leaves input queued or the program
+                // partly stepped: poison (docs/design-robustness.md, Phase 3). A failed read before it is retriable.
+                long? clock;
+                var touched = false;
+                try
                 {
-                    if (_profile is null)
+                    long pushTicks = 0;
+                    long rows = 0;
+                    await foreach (var vb in batch.Content.WithCancellation(cancellationToken).ConfigureAwait(false))
                     {
-                        b.TableInput.PushArrow(vb.Batch, vb.Weights);
+                        touched = true;
+                        if (_profile is null)
+                        {
+                            b.TableInput.PushArrow(vb.Batch, vb.Weights);
+                        }
+                        else
+                        {
+                            if (DbspNet.Core.Circuit.AllocCensus.Enabled)
+                            {
+                                DbspNet.Core.Circuit.AllocCensus.Phase("push:" + b.Connector.Name);
+                            }
+
+                            var p0 = Stopwatch.GetTimestamp();
+                            b.TableInput.PushArrow(vb.Batch, vb.Weights);
+                            pushTicks += Stopwatch.GetTimestamp() - p0;
+                            if (DbspNet.Core.Circuit.AllocCensus.Enabled)
+                            {
+                                DbspNet.Core.Circuit.AllocCensus.Phase("ingest:" + b.Connector.Name);
+                            }
+                            rows += vb.Batch.Length;
+                        }
                     }
-                    else
+
+                    if (_profile is not null)
                     {
-                        if (DbspNet.Core.Circuit.AllocCensus.Enabled)
-                        {
-                            DbspNet.Core.Circuit.AllocCensus.Phase("push:" + b.Connector.Name);
-                        }
-
-                        var p0 = Stopwatch.GetTimestamp();
-                        b.TableInput.PushArrow(vb.Batch, vb.Weights);
-                        pushTicks += Stopwatch.GetTimestamp() - p0;
-                        if (DbspNet.Core.Circuit.AllocCensus.Enabled)
-                        {
-                            DbspNet.Core.Circuit.AllocCensus.Phase("ingest:" + b.Connector.Name);
-                        }
-                        rows += vb.Batch.Length;
+                        // read+decode wall = whole ingest span for this version minus the push time.
+                        var ingestTicks = Stopwatch.GetTimestamp() - readStart;
+                        _profile.Source(b.Connector.Name).Add(ingestTicks - pushTicks, pushTicks, rows);
                     }
-                }
 
-                if (_profile is not null)
+                    touched = true;
+                    clock = AdvanceClockForStep();
+                    var stepStart = _profile is null && !TickTimes ? 0 : Stopwatch.GetTimestamp();
+                    if (DbspNet.Core.Circuit.AllocCensus.Enabled)
+                    {
+                        DbspNet.Core.Circuit.AllocCensus.Phase("step:" + b.Connector.Name);
+                    }
+
+                    _program.Step();
+                    if (DbspNet.Core.Circuit.AllocCensus.Enabled)
+                    {
+                        DbspNet.Core.Circuit.AllocCensus.Phase("accumulate");
+                    }
+
+                    if (_profile is not null)
+                    {
+                        _profile.StepTicks += Stopwatch.GetTimestamp() - stepStart;
+                    }
+
+                    if (TickTimes)
+                    {
+                        var end = Stopwatch.GetTimestamp();
+                        Console.Error.WriteLine(string.Create(
+                            System.Globalization.CultureInfo.InvariantCulture,
+                            $"TICK {ticks} source={b.Connector.Name} ingest_ms={(stepStart - readStart) * 1000.0 / Stopwatch.Frequency:F0} step_ms={(end - stepStart) * 1000.0 / Stopwatch.Frequency:F0} gc_pause_ms={(GC.GetTotalPauseDuration() - pause0).TotalMilliseconds:F0} gc={GC.CollectionCount(0) - g0}/{GC.CollectionCount(1) - g1}/{GC.CollectionCount(2) - g2}"));
+                    }
+
+                    AccumulateIncrementalChanges();
+                    AccumulateChangelogs();
+                }
+                catch (Exception e) when (touched)
                 {
-                    // read+decode wall = whole ingest span for this version minus the push time.
-                    var ingestTicks = Stopwatch.GetTimestamp() - readStart;
-                    _profile.Source(b.Connector.Name).Add(ingestTicks - pushTicks, pushTicks, rows);
+                    Poison(e);
+                    throw;
                 }
-
-                var clock = AdvanceClockForStep();
-                var stepStart = _profile is null && !TickTimes ? 0 : Stopwatch.GetTimestamp();
-                if (DbspNet.Core.Circuit.AllocCensus.Enabled)
-                {
-                    DbspNet.Core.Circuit.AllocCensus.Phase("step:" + b.Connector.Name);
-                }
-
-                _program.Step();
-                if (DbspNet.Core.Circuit.AllocCensus.Enabled)
-                {
-                    DbspNet.Core.Circuit.AllocCensus.Phase("accumulate");
-                }
-
-                if (_profile is not null)
-                {
-                    _profile.StepTicks += Stopwatch.GetTimestamp() - stepStart;
-                }
-
-                if (TickTimes)
-                {
-                    var end = Stopwatch.GetTimestamp();
-                    Console.Error.WriteLine(string.Create(
-                        System.Globalization.CultureInfo.InvariantCulture,
-                        $"TICK {ticks} source={b.Connector.Name} ingest_ms={(stepStart - readStart) * 1000.0 / Stopwatch.Frequency:F0} step_ms={(end - stepStart) * 1000.0 / Stopwatch.Frequency:F0} gc_pause_ms={(GC.GetTotalPauseDuration() - pause0).TotalMilliseconds:F0} gc={GC.CollectionCount(0) - g0}/{GC.CollectionCount(1) - g1}/{GC.CollectionCount(2) - g2}"));
-                }
-
-                AccumulateIncrementalChanges();
-                AccumulateChangelogs();
                 b.Cursor = batch.Offset;
                 if (Journaling)
                 {
@@ -651,9 +786,7 @@ public sealed class ProgramRunner
         // the same. Journaled as a tick that read no source, which replay steps over.
         if (_program.TickCount == 0 && !_program.UsesClock)
         {
-            _program.Step();
-            AccumulateIncrementalChanges();
-            AccumulateChangelogs();
+            StepPoisoning();
             if (Journaling)
             {
                 _pendingTicks.Add(new JournalTick(_program.TickCount, null, null, null));
@@ -673,9 +806,7 @@ public sealed class ProgramRunner
             if (current == long.MinValue || sample > current)
             {
                 _program.AdvanceClock(sample);
-                _program.Step();
-                AccumulateIncrementalChanges();
-                AccumulateChangelogs();
+                StepPoisoning();
                 if (Journaling)
                 {
                     _pendingTicks.Add(new JournalTick(_program.TickCount, null, null, sample));
@@ -687,6 +818,22 @@ public sealed class ProgramRunner
         }
 
         return ticks;
+    }
+
+    // An input-less step and its accumulation; a throw poisons the runner.
+    private void StepPoisoning()
+    {
+        try
+        {
+            _program.Step();
+            AccumulateIncrementalChanges();
+            AccumulateChangelogs();
+        }
+        catch (Exception e)
+        {
+            Poison(e);
+            throw;
+        }
     }
 
     /// <summary>Before a step of a program that reads <c>NOW()</c>: advance the clock to the larger
@@ -725,6 +872,7 @@ public sealed class ProgramRunner
     /// <see cref="DrainAsync"/>, and before <see cref="CommitBatchAsync"/>.</summary>
     public async ValueTask WriteOutputsAsync(CancellationToken cancellationToken = default)
     {
+        ThrowIfPoisoned();
         var tick = _program.TickCount;
         if (_changelog.Count > 0)
         {
@@ -742,24 +890,25 @@ public sealed class ProgramRunner
             }
         }
 
+        // This batch's changes join each changelog output's queue under this tick before anything is
+        // written: whichever write fails, every batch keeps its id. (A retry through RunBatchAsync drains
+        // first, and would otherwise merge a batch still pending into the next one, under its id.)
+        QueuePendingChangelogs(tick);
+
+        // Behind until every output has been written: a commit in between is refused.
+        _outputWriteFailed = true;
         foreach (var (connector, output) in _outputs)
         {
             if (_changelog.TryGetValue(connector, out var changelog))
             {
-                while (changelog.Replayed.TryDequeue(out var replayed))
+                // Each batch in order, under its own id, dequeued only once written: a failed write is
+                // retried with the same batch, before any later one.
+                while (changelog.Replayed.TryPeek(out var replayed))
                 {
                     var again = ArrowExtensions.ToArrowChangelog(output.Schema, replayed.Changes);
                     await connector.WriteDeltaAsync(again.Rows, again.Weights, replayed.BatchId, cancellationToken).ConfigureAwait(false);
                     changelog.Committed = replayed.BatchId;
-                }
-
-                if (changelog.HasPending)
-                {
-                    var changes = ArrowExtensions.ToArrowChangelog(output.Schema, changelog.Pending.Build());
-                    await connector.WriteDeltaAsync(changes.Rows, changes.Weights, tick, cancellationToken).ConfigureAwait(false);
-                    changelog.Pending = new ZSetBuilder<StructuralRow, Z64>();
-                    changelog.HasPending = false;
-                    changelog.Committed = tick;
+                    changelog.Replayed.Dequeue();
                 }
 
                 continue;
@@ -773,7 +922,20 @@ public sealed class ProgramRunner
             if (_incremental.TryGetValue(connector, out var incremental))
             {
                 var t0 = Stopwatch.GetTimestamp();
-                await WriteIncrementalAsync(connector, output, incremental, tick, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await WriteIncrementalAsync(connector, output, incremental, tick, cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // The change handed to the sink is gone from Pending, and the sink may hold part of
+                    // it: the next write carries the whole view, which the sink takes as a first write
+                    // (IOutputConnector.ApplyChangesAsync). The engine's state is intact; no poison.
+                    incremental.Written = false;
+                    incremental.Pending = new ZSetBuilder<StructuralRow, Z64>();
+                    throw;
+                }
+
                 if (OutputTrace is { } trace)
                 {
                     DbspNet.Core.Configuration.DiagnosticFile.Append(trace, $"RUNNER {connector.ViewName} total={Stopwatch.GetElapsedTime(t0).TotalMilliseconds:F0}\n");
@@ -798,6 +960,8 @@ public sealed class ProgramRunner
                 _profile.Output(connector.ViewName).Add(matTicks, Stopwatch.GetTimestamp() - w0, rows);
             }
         }
+
+        _outputWriteFailed = false;
     }
 
     private void AccumulateIncrementalChanges()
@@ -810,6 +974,33 @@ public sealed class ProgramRunner
                 {
                     incremental.Pending.Add(row, weight);
                 }
+            }
+        }
+    }
+
+    // An output write failed and no WriteOutputsAsync has succeeded since: the sinks are behind the
+    // engine. Outputs are written before the batch's commit (docs/persistence.md, "Crash recovery"), so
+    // no commit or checkpoint may record cursors past what they hold until a write succeeds.
+    private bool _outputWriteFailed;
+
+    private void ThrowIfOutputsBehind()
+    {
+        if (_outputWriteFailed)
+        {
+            throw new InvalidOperationException(
+                "an output write failed and the sinks are behind the engine: call WriteOutputsAsync until it succeeds before committing");
+        }
+    }
+
+    private void QueuePendingChangelogs(long tick)
+    {
+        foreach (var changelog in _changelog.Values)
+        {
+            if (changelog.HasPending)
+            {
+                changelog.Replayed.Enqueue((tick, changelog.Pending.Build()));
+                changelog.Pending = new ZSetBuilder<StructuralRow, Z64>();
+                changelog.HasPending = false;
             }
         }
     }
@@ -881,6 +1072,7 @@ public sealed class ProgramRunner
     /// </summary>
     public async ValueTask<long> RunBatchAsync(CancellationToken cancellationToken = default)
     {
+        ThrowIfPoisoned();
         if (_profile is not null)
         {
             // Per-batch report: clear the prior batch's accumulators so each
@@ -948,7 +1140,7 @@ public sealed class ProgramRunner
     {
         public IInputConnector Connector { get; } = connector;
 
-        public RunnerInput TableInput { get; } = tableInput;
+        public RunnerInput TableInput { get; set; } = tableInput;
 
         public IConnectorOffset Cursor { get; set; } = cursor;
     }

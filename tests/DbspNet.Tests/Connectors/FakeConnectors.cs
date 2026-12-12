@@ -59,6 +59,17 @@ internal static class ArrowTestData
                     return b.Build();
                 }
 
+            case DoubleType:
+                {
+                    var b = new DoubleArray.Builder();
+                    foreach (var r in rows)
+                    {
+                        if (r[c] is null) b.AppendNull(); else b.Append(Convert.ToDouble(r[c], System.Globalization.CultureInfo.InvariantCulture));
+                    }
+
+                    return b.Build();
+                }
+
             case StringType:
                 {
                     var b = new StringArray.Builder();
@@ -210,6 +221,11 @@ internal sealed class FakeOutputConnector : IOutputConnector
 
     public IReadOnlyList<(long Tick, int RowCount, long WeightSum)> Writes => _writes;
 
+    /// <summary>The write call (1-based, counting failed ones) that throws an <see cref="IOException"/>.</summary>
+    public int FailAt { get; set; }
+
+    private int _calls;
+
     public ValueTask BindSchemaAsync(SqlSchema viewSchema, CancellationToken cancellationToken)
     {
         BoundSchema = viewSchema;
@@ -221,6 +237,11 @@ internal sealed class FakeOutputConnector : IOutputConnector
         if (WriteGate is not null)
         {
             await WriteGate.WaitAsync(cancellationToken);
+        }
+
+        if (++_calls == FailAt)
+        {
+            throw new IOException("injected: sink write failed");
         }
 
         _writes.Add((tick, view.Length, Sum(weights)));

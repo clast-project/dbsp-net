@@ -978,8 +978,8 @@ about finding those failures before users do.
     - *Mutants.* 15 in `tests/mutants/exactlyonce.toml`.
     - *Left out.* Power loss (engineered-wood does not fsync a commit), object stores, two writers
       under one app id beyond the commit guard, a source vacuumed past the checkpoint (replay fails
-      with an error), and a failed write the process survives (Phase 3, fail-stop: an Incremental
-      sink's position index is not rolled back).
+      with an error), and a failed write the process survives (an Incremental sink's position index
+      was not rolled back; fixed in Phase 3, fail-stop: the sink forgets it and is rewritten whole).
 - **Done when:** a crash anywhere recovers to an oracle-equal state, a corrupted file
   is detected rather than read, and golden checkpoints from a previous version restore.
 
@@ -994,6 +994,47 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
   - Make that one runner operation (`Recover()`) with one tested code path.
   - Test it by injecting exceptions into every operator kind, both serial and parallel
     (worker k throws at tick t).
+  - **Done (2026-12-12).**
+    - *Survey (before).* After a step threw: a serial `ProgramRunner` (and a W=1 parallel one)
+      took the next batch and its checkpoint on the half-stepped state, and served wrong views;
+      W>1 already refused (the parallel circuit marked itself faulted), but the runner did not know.
+      `PipelineRunner` and `WalRecorder` stepped on (the WAL also recorded the next tick, and
+      snapshotted). The server resumed. An Incremental write that threw lost its pending change, and
+      the Delta sink's position index (left unrolled-back by #39) kept rows no commit names. Spill
+      files of the abandoned step are swept by the run leases like a dead process's.
+    - *Feldera* (`../feldera`, the adopt-Feldera policy): any worker error or panic kills the
+      runtime; later commands get `Terminated`; the pipeline goes to `Failed` and stops. No
+      in-process recovery and no automatic restart: a restart restores the checkpoint and replays
+      the journal, which holds the failed step's input. Checkpoint failures are not fatal.
+    - *Decisions.* (1) Poison in both places: `RootCircuit`/`ParallelCircuit` (refuse step and
+      snapshot, `DbspPoisonedException` with the fault inside) and each runner. (2) `RecoverAsync`
+      rebuilds the program from its remembered compile inputs (`SqlProgram` keeps them; a
+      plan-compiled program is not recoverable in place). (3) A failed output write does not poison:
+      Incremental writes are retried as first writes (`IOutputConnector` contract, `ResetAsync`).
+      (4) `RecoverAsync` on `ProgramRunner` and `DbspNetEngine` only; `PipelineRunner` and
+      `WalRecorder` are fail-stop only. (5) The WAL keeps the failed tick and replays it on reopen,
+      as Feldera's journal does. (6) `POST /recover`, explicit; a poisoned engine answers 409.
+      No new setting.
+    - *Built.* As decided; the contract is in docs/persistence.md, "Crash recovery". A test hook
+      (`StepFaults`, internal, null in production) throws before any operator, or inside an
+      exchange wait, of any worker's circuit at any tick.
+    - *Tests.* `FailStopTests`: each runner's refusal of every call after a fault, then recovery to
+      the oracle, serial and W=1/2/3 under each checkpoint policy (a fault inside an exchange
+      included), the old program released, a failed restore or recovery retried, a failed read vs a
+      failed push, the WAL's replay of the failed tick, the server's 409 then `/recover`, Incremental
+      and Delta write failures, a replayed changelog batch. `StepFaultInjectionTests`: a fault before
+      the first operator of each kind the compiler builds (and in each exchange wait at W=2), at
+      W=1 and 2, in flat, spine, blocks and forced-spill families, each recovered and run to the
+      end against a serial oracle; a coverage guard fails when a new operator kind has no case and
+      no written exemption. Data errors (division by zero, a failed cast, a two-row scalar subquery)
+      fail identically after each recovery and never advance. Crash loops
+      (`CrashStepFaultTests`): a seeded step fault recovered in process, with a seeded kill on every
+      other launch, in every runner configuration; each recovery is held to the restore bounds.
+    - *Mutants.* 30 in `tests/mutants/failstop.toml`.
+    - *Left out.* Hang detection, memory limits and the data-error policy (their own items below);
+      automatic recovery; in-place recovery for `PipelineRunner`, `WalRecorder` and plan-compiled
+      programs; ambient compile modes set per call (an `AsyncLocal` trace-blocks scope) are not
+      captured by the rebuild, which uses the process's settings.
 - **Per-error data policy.** For each data error, choose between a SQL error, NULL (only
   where SQL or Feldera semantics say so), or an **error/dead-letter output** that carries
   the offending row and the reason. Test each one at the ingest boundary and inside

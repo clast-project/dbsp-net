@@ -106,12 +106,27 @@ public sealed class PipelineRunner
     /// any. Call once before <see cref="DrainAsync"/> to resume a prior run.</summary>
     public async ValueTask RestoreAsync(CancellationToken cancellationToken = default)
     {
+        ThrowIfPoisoned();
         if (_checkpoint is null)
         {
             return;
         }
 
-        var state = await _checkpoint.TryRestoreAsync(_query.Circuit, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await RestoreCoreAsync(_checkpoint, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            // A restore that failed part-way has loaded some operators (or set some cursors).
+            Poison(e);
+            throw;
+        }
+    }
+
+    private async ValueTask RestoreCoreAsync(ICheckpointStore checkpoint, CancellationToken cancellationToken)
+    {
+        var state = await checkpoint.TryRestoreAsync(_query.Circuit, cancellationToken).ConfigureAwait(false);
         if (state is null)
         {
             return;
@@ -133,6 +148,8 @@ public sealed class PipelineRunner
     /// </summary>
     public async ValueTask<long> DrainAsync(CancellationToken cancellationToken = default)
     {
+        ThrowIfPoisoned();
+        await CatchUpOutputsAsync(cancellationToken).ConfigureAwait(false);
         long ticks = 0;
         bool progressed;
         do
@@ -154,17 +171,32 @@ public sealed class PipelineRunner
 
                 // A version may stream several batches; push each (PushArrow copies the
                 // values out, so only one Arrow batch is live at a time), then Step once
-                // — one engine tick per source version.
-                await foreach (var vb in batch.Content.WithCancellation(cancellationToken).ConfigureAwait(false))
+                // — one engine tick per source version. A read that fails before the first push
+                // leaves nothing behind, and is retriable; from the first push on, a throw poisons.
+                var touched = false;
+                try
                 {
-                    b.TableInput.PushArrow(vb.Batch, vb.Weights);
+                    await foreach (var vb in batch.Content.WithCancellation(cancellationToken).ConfigureAwait(false))
+                    {
+                        touched = true;
+                        b.TableInput.PushArrow(vb.Batch, vb.Weights);
+                    }
+
+                    touched = true;
+                    _query.Step();
+                }
+                catch (Exception e) when (touched)
+                {
+                    Poison(e);
+                    throw;
                 }
 
-                _query.Step();
                 ticks++;
                 b.Cursor = batch.Offset;
+                _outputsBehind = true;
 
                 await WriteOutputsAsync(cancellationToken).ConfigureAwait(false);
+                _outputsBehind = false;
 
                 if (_checkpoint is not null && ++_ticksSinceCheckpoint >= _checkpointEveryTicks)
                 {
@@ -199,6 +231,9 @@ public sealed class PipelineRunner
             throw new ArgumentOutOfRangeException(nameof(prefetch), prefetch, "must be >= 1");
         }
 
+        ThrowIfPoisoned();
+        await CatchUpOutputsAsync(cancellationToken).ConfigureAwait(false);
+
         var channel = Channel.CreateBounded<DecodedVersion>(
             new BoundedChannelOptions(prefetch) { SingleReader = true, SingleWriter = true });
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -219,10 +254,20 @@ public sealed class PipelineRunner
             await foreach (var dv in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
                 var b = _inputs[dv.SourceIndex];
-                b.TableInput.Push(dv.Deltas);
-                _query.Step();
+                try
+                {
+                    b.TableInput.Push(dv.Deltas);
+                    _query.Step();
+                }
+                catch (Exception e)
+                {
+                    Poison(e);
+                    throw;
+                }
+
                 ticks++;
                 b.Cursor = dv.Offset;
+                _outputsBehind = true;
 
                 // Materialise on the engine thread (CurrentView is live and mutates on the
                 // next Step); the actual writes run on a background task.
@@ -236,11 +281,13 @@ public sealed class PipelineRunner
                 {
                     await pendingWrite.ConfigureAwait(false); // flush output before checkpointing
                     pendingWrite = Task.CompletedTask;
+                    _outputsBehind = false;
                     await CheckpointAsync(cancellationToken).ConfigureAwait(false);
                 }
             }
 
             await pendingWrite.ConfigureAwait(false); // flush the last write
+            _outputsBehind = false;
             await reader.ConfigureAwait(false);       // surface any reader fault after a clean drain
         }
         catch
@@ -355,18 +402,55 @@ public sealed class PipelineRunner
         int SourceIndex, IConnectorOffset Offset, List<(object?[] Values, long Weight)> Deltas);
 
     /// <summary>Force a checkpoint now (e.g. before a clean shutdown).</summary>
-    public ValueTask CheckpointAsync(CancellationToken cancellationToken = default)
+    public async ValueTask CheckpointAsync(CancellationToken cancellationToken = default)
     {
+        ThrowIfPoisoned();
         if (_checkpoint is null)
         {
-            return ValueTask.CompletedTask;
+            return;
         }
 
+        // The sinks first: a checkpoint must not record cursors past what they hold.
+        await CatchUpOutputsAsync(cancellationToken).ConfigureAwait(false);
         _ticksSinceCheckpoint = 0;
         var offsets = _inputs
             .Select(b => new SourceCheckpoint(b.Connector.Name, b.Cursor.Serialize()))
             .ToList();
-        return _checkpoint.SaveAsync(_query.Circuit, offsets, cancellationToken);
+        await _checkpoint.SaveAsync(_query.Circuit, offsets, cancellationToken).ConfigureAwait(false);
+    }
+
+    // Fail-stop (docs/design-robustness.md, Phase 3): a throw from a version's first push to the end of
+    // its step leaves input queued or the query partly stepped. This runner does not recover in place:
+    // create a new one and restore it from the checkpoint.
+    private Exception? _fault;
+
+    /// <summary>The failure that poisoned this runner (a push or step that threw), or null. A
+    /// poisoned runner refuses to drain or checkpoint; create a new runner and restore it.</summary>
+    public Exception? Fault => _fault;
+
+    private void Poison(Exception e) => _fault ??= e;
+
+    private void ThrowIfPoisoned()
+    {
+        if (_fault is { } fault)
+        {
+            throw DbspNet.Core.Circuit.DbspPoisonedException.After("The runner", fault);
+        }
+    }
+
+    // A failed output write (docs/design-robustness.md, Phase 3) leaves the sinks behind the engine,
+    // whose state is intact: the next drain or checkpoint writes the current view first, so a retry
+    // with no new input still catches the sinks up, and no checkpoint records cursors past what the
+    // sinks hold. (With write-behind, a failed write of one tick surfaces after the next is stepped.)
+    private bool _outputsBehind;
+
+    private async ValueTask CatchUpOutputsAsync(CancellationToken cancellationToken)
+    {
+        if (_outputsBehind)
+        {
+            await WriteOutputsAsync(cancellationToken).ConfigureAwait(false);
+            _outputsBehind = false;
+        }
     }
 
     private async ValueTask WriteOutputsAsync(CancellationToken cancellationToken)

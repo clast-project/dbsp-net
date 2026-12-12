@@ -53,7 +53,7 @@ public sealed class ParallelCircuit : IDisposable
     private readonly Exception?[] _stepErrors;
     private volatile Action<int>? _job;
     private volatile bool _stopping;
-    private bool _faulted;
+    private Exception? _fault;
     private bool _disposed;
 
     private ParallelCircuit(
@@ -161,12 +161,7 @@ public sealed class ParallelCircuit : IDisposable
         get
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_faulted)
-            {
-                throw new InvalidOperationException(
-                    "The parallel circuit faulted on a previous step; its replicas have diverged " +
-                    "and cannot be snapshotted.");
-            }
+            ThrowIfPoisoned();
 
             return _replicas;
         }
@@ -282,6 +277,19 @@ public sealed class ParallelCircuit : IDisposable
         }
     }
 
+    /// <summary>The failure that poisoned this circuit (a step or data-parallel job that threw);
+    /// null while it is healthy. A poisoned circuit refuses to step, run a job or be checkpointed.</summary>
+    public Exception? Fault => _fault;
+
+    /// <summary>Throw <see cref="DbspPoisonedException"/> if a step or job of this circuit has failed.</summary>
+    public void ThrowIfPoisoned()
+    {
+        if (_fault is { } fault)
+        {
+            throw DbspPoisonedException.After("The parallel circuit", fault);
+        }
+    }
+
     /// <summary>
     /// Advance every replica by one logical tick, running their <see cref="RootCircuit.Step"/>
     /// loops concurrently. Returns once all workers have finished the tick. If
@@ -291,18 +299,21 @@ public sealed class ParallelCircuit : IDisposable
     public void Step()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_faulted)
-        {
-            throw new InvalidOperationException(
-                "The parallel circuit faulted on a previous step and can no longer be stepped.");
-        }
+        ThrowIfPoisoned();
 
         if (_barrier is null)
         {
-            // W == 1: run inline, no handoff. A throw propagates directly — the
-            // single replica's state is no more inconsistent than a plain
-            // RootCircuit's would be, so there is nothing extra to poison.
-            _replicas[0].Step();
+            // W == 1: run inline, no handoff. A throw poisons the run as at W > 1: the replica is
+            // partly stepped (docs/design-robustness.md, Phase 3).
+            try
+            {
+                _replicas[0].Step();
+            }
+            catch (Exception e)
+            {
+                _fault = e;
+                throw;
+            }
             if (StepProfiler.Enabled)
             {
                 StepProfiler.RecordStep(0, _replicas[0].LastStepRawTicks);
@@ -351,17 +362,23 @@ public sealed class ParallelCircuit : IDisposable
     {
         ArgumentNullException.ThrowIfNull(job);
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_faulted)
-        {
-            throw new InvalidOperationException(
-                "The parallel circuit faulted on a previous step and can no longer be stepped.");
-        }
+        ThrowIfPoisoned();
 
         if (_barrier is null)
         {
             // W == 1: inline, no handoff, no barrier — the single-threaded path
-            // is preserved and Sync() is a no-op.
-            job(0, NoopPhaseSync.Instance);
+            // is preserved and Sync() is a no-op. A throw poisons, as at W > 1 (an ingest job may
+            // have pushed part of its input).
+            try
+            {
+                job(0, NoopPhaseSync.Instance);
+            }
+            catch (Exception e)
+            {
+                _fault = e;
+                throw;
+            }
+
             return;
         }
 
@@ -401,8 +418,9 @@ public sealed class ParallelCircuit : IDisposable
         var failures = CollectFailures();
         if (failures is not null)
         {
-            _faulted = true;
-            throw new AggregateException(message, failures);
+            var fault = new AggregateException(message, failures);
+            _fault = fault;
+            throw fault;
         }
     }
 

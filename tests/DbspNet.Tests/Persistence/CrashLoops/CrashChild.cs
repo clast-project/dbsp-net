@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using DbspNet.Connectors.Abstractions;
+using DbspNet.Core.Circuit;
 using DbspNet.Persistence;
 using DbspNet.Persistence.IO.Local;
 using DbspNet.Sql.Compiler;
@@ -99,6 +100,14 @@ internal sealed record CrashSpec
     /// <summary><see cref="CrashFault.RealFull"/>: the file that fills the volume.</summary>
     public string Ballast { get; init; } = string.Empty;
 
+    /// <summary>Runner: throw from inside the step (<see cref="StepFaults"/>) at this engine tick, before
+    /// operator <see cref="StepFaultOp"/> (modulo the circuit's operators), once; the child recovers in
+    /// process (<see cref="ProgramRunner.RecoverAsync"/>) and goes on. -1: none. Combines with
+    /// <see cref="Fault"/>, so a kill can land in, or after, the recovery.</summary>
+    public long StepFaultTick { get; init; } = -1;
+
+    public int StepFaultOp { get; init; }
+
     /// <summary>Exit cleanly after committing this many batches in all (-1: run every batch).</summary>
     public int StopAfter { get; init; } = -1;
 
@@ -131,6 +140,7 @@ internal sealed record CrashSpec
 /// </summary>
 /// <remarks>
 /// <para>Protocol, one line each on stdout, flushed: <c>restored T</c>, <c>drained T</c>, <c>committed T</c>,
+/// <c>step-fault …</c> and <c>recovered T</c> (an in-process recovery from a step fault),
 /// <c>fault …</c>, <c>error PHASE TYPE: MESSAGE</c>, <c>verify ok</c> or <c>verify PROBLEM…</c>,
 /// <c>count CATEGORY N</c>, <c>done</c>.</para>
 /// <para>Exit codes: 0 done (or stopped as asked); 3 a batch failed under an injected fault (the next
@@ -250,6 +260,7 @@ internal static class CrashChild
 
         var start = (int)(tick / CrashWorkload.TicksPerBatch);
         Reveal(start);
+        StepFault(spec);
 
         for (var b = start; b < spec.Batches; b++)
         {
@@ -308,6 +319,28 @@ internal static class CrashChild
                 await VerifyAsync(spec.Store);
                 faults.Free(); // the operator makes room, then restarts the pipeline
                 return ExitFaultedBatch;
+            }
+            catch (Exception ex) when (ProgramOracle.Root(ex) is InjectedStepFault)
+            {
+                // Fail-stop: the runner is poisoned. Recover in process, from the last commit, and
+                // go on from there; the parent holds the recovered tick to the restore contract.
+                Out($"step-fault {Describe(ex)}");
+                if (!runner.Poisoned)
+                {
+                    Out("error step a failed step did not poison the runner");
+                    return ExitUnexpected;
+                }
+
+                var recovered = await runner.RecoverAsync();
+                Out($"recovered {recovered}");
+                if (recovered % CrashWorkload.TicksPerBatch != 0)
+                {
+                    Out($"error recover tick {recovered} is not at a batch boundary");
+                    return ExitUnexpected;
+                }
+
+                b = (int)(recovered / CrashWorkload.TicksPerBatch) - 1;
+                continue;
             }
 
             var readOnlyAtCommit = readOnly && !spec.Delta;
@@ -369,8 +402,9 @@ internal static class CrashChild
             }
         }
 
-        await WriteDumpAsync(spec, CrashWorkload.Dump(v => Cells.Canonical(parallel is { } p ? p.Outputs[v].CurrentView : serial!.Outputs[v].CurrentView)));
-        parallel?.Dispose();
+        // A recovery replaces the runner's program, so the views are read from the runner.
+        await WriteDumpAsync(spec, CrashWorkload.Dump(v => Cells.Canonical(runner.ParallelProgram is { } p ? p.Outputs[v].CurrentView : runner.Program!.Outputs[v].CurrentView)));
+        runner.ParallelProgram?.Dispose();
         return ExitDone;
 
         List<IInputConnector> Inputs(Func<string, DbspNet.Sql.Plan.Schema> schema) =>
@@ -530,6 +564,28 @@ internal static class CrashChild
             }
         }
     }
+
+    /// <summary>Arm <see cref="CrashSpec.StepFaultTick"/>: one throw, on whichever worker's circuit
+    /// reaches the point first.</summary>
+    private static void StepFault(CrashSpec spec)
+    {
+        if (spec.StepFaultTick < 0)
+        {
+            return;
+        }
+
+        var fired = 0;
+        StepFaults.Hook = (c, i, at) =>
+        {
+            if (at == StepFaultPoint.BeforeOperator && c.TickCount == spec.StepFaultTick
+                && i == spec.StepFaultOp % c.Operators.Count && Interlocked.Exchange(ref fired, 1) == 0)
+            {
+                throw new InjectedStepFault($"injected at tick {spec.StepFaultTick}, operator {i} ({c.Operators[i].GetType().Name})");
+            }
+        };
+    }
+
+    private sealed class InjectedStepFault(string message) : Exception(message);
 
     internal static string Describe(Exception ex)
     {

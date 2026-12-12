@@ -422,3 +422,72 @@ public sealed class CrashOracleTests
         Assert.Contains("no launch drained past", e.Message, StringComparison.Ordinal);
     }
 }
+
+/// <summary>Real-process crash loops: a step that throws, recovered in process (docs/design-robustness.md, Phase 3).</summary>
+[Trait("Category", "CrashLoops")]
+public sealed class CrashStepFaultTests(ITestOutputHelper output)
+{
+    /// <summary>The runner configurations: the WAL recorder is fail-stop only (a failed step is
+    /// recovered by reopening it, covered in process by FailStopTests).</summary>
+    public static TheoryData<string> RunnerConfigNames() => new(CrashLoopTests.Configs.Where(c => !c.Wal).Select(c => c.Name));
+
+    /// <summary>
+    /// A step throws inside a seeded operator at a seeded tick (on whichever worker gets there
+    /// first): the child's runner refuses to go on, recovers in process from the last commit, and
+    /// finishes. Every other attempt also kills the child at a seeded file mutation, so the kill lands
+    /// before the step fault, in the recovery's own restore, or in a commit after it, and the next
+    /// launch restores over a store an in-process recovery wrote to. Every recovery is held to the
+    /// restore contract, and the views must equal the uninterrupted run.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(RunnerConfigNames))]
+    public async Task StepFault_RecoversInProcess_AndSurvivesKills(string config)
+    {
+        var recoveries = 0;
+        var attempts = 0;
+        foreach (var seed in CrashLoopTests.Seeds())
+        {
+            using var h = new CrashHarness(CrashLoopTests.Config(config), seed);
+            var counts = await CrashLoopTests.CountAsync(h);
+            var categories = CrashLoopTests.Categories(counts);
+            var r = new Random(seed ^ 0x57e9);
+            for (var i = 0; i < (CrashLoopTests.Nightly ? 6 : 4); i++)
+            {
+                attempts++;
+                var ticks = (long)h.Batches * CrashWorkload.TicksPerBatch;
+                var tick = h.Progress.Committed + r.NextInt64(Math.Max(1, ticks - h.Progress.Committed));
+                var op = r.Next(1000);
+                var kill = i % 2 == 1;
+                var category = categories[r.Next(categories.Count)];
+                var left = (double)(h.Batches - (h.Progress.Committed / CrashWorkload.TicksPerBatch)) / h.Batches;
+                var at = r.Next(1, (int)Math.Max(1, counts[CrashLoopTests.Key(category)] * left) + 1);
+                var launch = await h.RunAsync(h.Spec(
+                    s => s with
+                    {
+                        StepFaultTick = tick,
+                        StepFaultOp = op,
+                        Fault = kill ? CrashFault.Kill : CrashFault.None,
+                        Category = kill ? category : null,
+                        At = kill ? at : 0,
+                    },
+                    CrashLoopTests.Workers(h.Config, r)));
+                if (launch.Recovered.Any())
+                {
+                    recoveries++;
+                }
+
+                if (launch.Done)
+                {
+                    await h.CheckFinishedAsync();
+                    h.Reset();
+                }
+            }
+
+            await h.FinishAsync(CrashLoopTests.Workers(h.Config, r));
+            output.WriteLine(h.Log);
+        }
+
+        output.WriteLine($"{recoveries} of {attempts} launches recovered in process");
+        Assert.True(recoveries * 2 >= attempts, $"only {recoveries} of {attempts} launches recovered in process");
+    }
+}

@@ -76,9 +76,16 @@ public sealed record WaitResult(double DurationS, long Ticks, IReadOnlyList<Outp
 /// <summary>One output view's materialised row count after a batch.</summary>
 public sealed record OutputStat(string View, long Rows, string Status = "success");
 
-/// <summary>Point-in-time engine stats (for polling / drain observation).</summary>
+/// <summary>Point-in-time engine stats (for polling / drain observation). <paramref name="Poisoned"/>:
+/// a step failed and the engine refuses batches until <c>POST /recover</c>; <paramref name="Fault"/>
+/// is that failure's message (docs/design-robustness.md, Phase 3). Output row counts are not read
+/// from a poisoned program.</summary>
 public sealed record EngineStats(
-    bool Deployed, bool BatchRunning, long TickCount, IReadOnlyList<OutputStat> Outputs);
+    bool Deployed, bool BatchRunning, long TickCount, IReadOnlyList<OutputStat> Outputs,
+    bool Poisoned = false, string? Fault = null);
+
+/// <summary>Result of recover: the tick the program was restored to, and how long it took.</summary>
+public sealed record RecoverResult(long RestoredTick, double DurationS);
 
 /// <summary>Dry-run compile check: the SQL program (CREATE TABLE + CREATE VIEW, in
 /// dependency order) and the output view names. No connectors / no Delta needed.</summary>
