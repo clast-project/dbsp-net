@@ -223,9 +223,9 @@ public sealed class CrashStorageTests(ITestOutputHelper output)
     public async Task ReadOnlyStore_FailsTheCommit_AndRecovers(string config)
     {
         var c = CrashLoopTests.Config(config);
-        if (c.Wal || Environment.IsPrivilegedProcess)
+        if (c.Wal || Environment.IsPrivilegedProcess || OperatingSystem.IsWindows())
         {
-            return; // root ignores the mode bits
+            return; // root ignores the mode bits; the read-only store is a chmod, Unix only
         }
 
         foreach (var seed in CrashLoopTests.Seeds())

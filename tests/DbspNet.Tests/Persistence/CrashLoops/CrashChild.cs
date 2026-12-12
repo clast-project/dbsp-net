@@ -327,7 +327,7 @@ internal static class CrashChild
             // Opening writes too (a re-shard's rewrite, the WAL's manifest): a full disk there fails
             // like a commit, and the next start, with room again, opens the store.
             Out($"error restore {Describe(ex)}");
-            await VerifyAsync(spec.Store);
+            await VerifyAsync(spec.Store, spec.WalDir);
             faults.Free();
             return ExitFaultedBatch;
         }
@@ -359,7 +359,7 @@ internal static class CrashChild
             catch (Exception ex) when (faults.Full(ex))
             {
                 Out($"error drain {Describe(ex)}");
-                await VerifyAsync(spec.Store);
+                await VerifyAsync(spec.Store, spec.WalDir);
                 faults.Free(); // the operator makes room, then restarts the pipeline
                 return ExitFaultedBatch;
             }
@@ -377,7 +377,7 @@ internal static class CrashChild
             catch (Exception ex) when (faults.Full(ex))
             {
                 Out($"error commit {Describe(ex)}");
-                await VerifyAsync(spec.Store);
+                await VerifyAsync(spec.Store, spec.WalDir);
                 faults.Free();
                 await recorder.WriteSnapshotAsync();
                 if (spec.StopAfterRetry)
@@ -405,20 +405,26 @@ internal static class CrashChild
         Out("done");
     }
 
-    private static async Task VerifyAsync(string store)
+    /// <param name="wal">A WAL configuration's WAL directory, verified as well; null otherwise.</param>
+    private static async Task VerifyAsync(string store, string? wal = null)
     {
-        // Before the first commit there is nothing to check: a restart starts from empty state, and
-        // verify reports the failed first checkpoint's directory as uncommitted.
-        if (!File.Exists(Path.Combine(store, "current.txt")))
+        var problems = new List<VerifyProblem>();
+        if (wal is not null && Directory.Exists(wal))
         {
-            Out("verify ok (nothing committed yet)");
-            return;
+            problems.AddRange((await CheckpointVerifier.VerifyAsync(wal)).Problems);
         }
 
-        var report = await CheckpointVerifier.VerifyAsync(store);
-        Out(report.Problems.Count == 0
-            ? "verify ok"
-            : "verify " + string.Join("; ", report.Problems.Select(p => p.ToString())));
+        // Before the first commit there is nothing to check: a restart starts from empty state, and
+        // verify reports the failed first checkpoint's directory as uncommitted.
+        var committed = File.Exists(Path.Combine(store, "current.txt"));
+        if (committed)
+        {
+            problems.AddRange((await CheckpointVerifier.VerifyAsync(store)).Problems);
+        }
+
+        Out(problems.Count > 0
+            ? "verify " + string.Join("; ", problems.Select(p => p.ToString()))
+            : committed ? "verify ok" : "verify ok (nothing committed yet)");
     }
 
     /// <summary>A real read-only store: every directory and file under it loses its write bits.</summary>

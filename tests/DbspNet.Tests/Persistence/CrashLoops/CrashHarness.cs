@@ -201,8 +201,15 @@ internal sealed class CrashHarness : IDisposable
                 var exited = process.WaitForExitAsync(timeout.Token);
                 if (await Task.WhenAny(exited, Task.Delay(delay)) != exited)
                 {
-                    process.Kill(); // SIGKILL
-                    killedByParent = true;
+                    try
+                    {
+                        process.Kill(); // SIGKILL
+                        killedByParent = true;
+                    }
+                    catch (InvalidOperationException) when (process.HasExited)
+                    {
+                        // It finished on its own as the timer fired: an ordinary exit, checked as one.
+                    }
                 }
             }
 
@@ -319,12 +326,16 @@ internal sealed class CrashHarness : IDisposable
             Fail("the finished views differ from the uninterrupted run\n" + LineDiff(expected, actual));
         }
 
-        if (Directory.Exists(Store))
+        // A WAL configuration keeps two stores, the snapshots and the WAL; both must verify.
+        foreach (var store in Config.Wal ? [Store, WalDir] : new[] { Store })
         {
-            var report = await CheckpointVerifier.VerifyAsync(Store);
-            if (report.Problems.Count > 0)
+            if (Directory.Exists(store))
             {
-                Fail("the finished store does not verify: " + string.Join("; ", report.Problems));
+                var report = await CheckpointVerifier.VerifyAsync(store);
+                if (report.Problems.Count > 0)
+                {
+                    Fail($"the finished store {Path.GetFileName(store)} does not verify: " + string.Join("; ", report.Problems));
+                }
             }
         }
 
