@@ -1,0 +1,295 @@
+# Mutants over fail-stop and recovery (scripts/ci/run_mutants.py; docs/design-robustness.md, Phase 3
+# "Fail-stop plus restore"; docs/persistence.md, "Crash recovery"). The in-process fail-stop tests
+# (tests/DbspNet.Tests/Connectors/FailStopTests.cs) and the step-fault injection harness
+# (StepFaultInjectionTests.cs) must kill each:
+#   - a failed step that does not poison (the circuit, a W=1 or W>1 parallel circuit, the runner's
+#     push-and-step region, an input-less step, a failed restore, the pipeline runner);
+#   - a poisoned circuit, snapshot, WAL recorder or deployed engine that still accepts work;
+#   - a failed output write that loses what it had to write (an Incremental sink's pending change, a
+#     replayed changelog batch, a Delta sink's position index);
+#   - a recovery that keeps something of the abandoned batch (the old program, source cursors,
+#     journal ticks held for the next commit, a sink's incremental state).
+# Not listed: ParallelSnapshot's own ThrowIfPoisoned, a second guard behind ParallelCircuit.Replicas
+# (which refuses first), so removing it alone changes nothing observable.
+
+[[mutant]]
+id      = "failstop-circuit-step-not-poisoned"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = """
+                _fault = e;
+"""
+replace = """
+                if (Environment.ProcessorCount < 0)
+                {
+                    _fault = e;
+                }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-circuit-steps-when-poisoned"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = """
+            ThrowIfPoisoned();
+"""
+replace = """
+            if (Environment.ProcessorCount < 0)
+            {
+                ThrowIfPoisoned();
+            }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-parallel-w1-not-poisoned"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = """
+                _fault = e;
+"""
+replace = """
+                if (Environment.ProcessorCount < 0)
+                {
+                    _fault = e;
+                }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-parallel-worker-fault-not-poisoned"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = """
+            _fault = fault;
+"""
+replace = """
+            if (Environment.ProcessorCount < 0)
+            {
+                _fault = fault;
+            }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-snapshot-of-poisoned-circuit"
+file    = "src/DbspNet.Persistence/Snapshot.cs"
+find    = """
+        circuit.ThrowIfPoisoned();
+"""
+replace = """
+        if (Environment.ProcessorCount < 0)
+        {
+            circuit.ThrowIfPoisoned();
+        }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-wal-records-after-poison"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = """
+        // before the step), so reopening the WAL replays it; the host must not push it again.
+        _compiled.Circuit.ThrowIfPoisoned();
+"""
+replace = """
+        // before the step), so reopening the WAL replays it; the host must not push it again.
+        if (Environment.ProcessorCount < 0)
+        {
+            _compiled.Circuit.ThrowIfPoisoned();
+        }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-runner-push-step-not-poisoned"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+                    Poison(e);
+"""
+replace = """
+                    if (Environment.ProcessorCount < 0)
+                    {
+                        Poison(e);
+                    }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests|FullyQualifiedName~DbspNet.Tests.Connectors.StepFaultInjectionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-runner-inputless-step-not-poisoned"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+            AccumulateChangelogs();
+        }
+        catch (Exception e)
+        {
+            Poison(e);
+"""
+replace = """
+            AccumulateChangelogs();
+        }
+        catch (Exception e) when (Environment.ProcessorCount < 0)
+        {
+            Poison(e);
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests|FullyQualifiedName~DbspNet.Tests.Connectors.StepFaultInjectionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-runner-failed-restore-not-poisoned"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+            // A restore that failed part-way has loaded some operators and replayed some ticks.
+            Poison(e);
+"""
+replace = """
+            // A restore that failed part-way has loaded some operators and replayed some ticks.
+            if (Environment.ProcessorCount < 0)
+            {
+                Poison(e);
+            }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-incremental-failed-write-loses-change"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+                    incremental.Written = false;
+"""
+replace = """
+                    incremental.Written = Environment.ProcessorCount > 0;
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-replayed-changelog-dequeued-before-write"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+                while (changelog.Replayed.TryPeek(out var replayed))
+                {
+                    var again = ArrowExtensions.ToArrowChangelog(output.Schema, replayed.Changes);
+                    await connector.WriteDeltaAsync(again.Rows, again.Weights, replayed.BatchId, cancellationToken).ConfigureAwait(false);
+                    changelog.Committed = replayed.BatchId;
+                    changelog.Replayed.Dequeue();
+                }
+"""
+replace = """
+                while (changelog.Replayed.TryDequeue(out var replayed))
+                {
+                    var again = ArrowExtensions.ToArrowChangelog(output.Schema, replayed.Changes);
+                    await connector.WriteDeltaAsync(again.Rows, again.Weights, replayed.BatchId, cancellationToken).ConfigureAwait(false);
+                    changelog.Committed = replayed.BatchId;
+                }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-recover-keeps-old-program"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+            _program.Dispose();
+"""
+replace = """
+            if (Environment.ProcessorCount < 0)
+            {
+                _program.Dispose();
+            }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-recover-keeps-cursors"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+                b.Cursor = b.Connector.InitialOffset;
+"""
+replace = """
+                if (Environment.ProcessorCount < 0)
+                {
+                    b.Cursor = b.Connector.InitialOffset;
+                }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests|FullyQualifiedName~DbspNet.Tests.Connectors.StepFaultInjectionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-recover-keeps-pending-journal-ticks"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+            _pendingTicks.Clear();
+            _checkpointedTick = -1;
+"""
+replace = """
+            if (Environment.ProcessorCount < 0)
+            {
+                _pendingTicks.Clear();
+            }
+
+            _checkpointedTick = -1;
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests|FullyQualifiedName~DbspNet.Tests.Connectors.StepFaultInjectionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-recover-does-not-reset-sinks"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+                await connector.ResetAsync(cancellationToken).ConfigureAwait(false);
+"""
+replace = """
+                if (Environment.ProcessorCount < 0)
+                {
+                    await connector.ResetAsync(cancellationToken).ConfigureAwait(false);
+                }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-delta-failed-write-keeps-index"
+file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
+find    = """
+        _incrementalStarted = false;
+"""
+replace = """
+        _incrementalStarted = Environment.ProcessorCount > 0;
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-pipeline-runner-not-poisoned"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = """
+                    Poison(e);
+"""
+replace = """
+                    if (Environment.ProcessorCount < 0)
+                    {
+                        Poison(e);
+                    }
+"""
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-engine-resumes-when-poisoned"
+file    = "src/DbspNet.Server/DbspNetEngine.cs"
+find    = """
+            if (runner.Fault is { } fault)
+"""
+replace = """
+            if (runner.Fault is { } fault && Environment.ProcessorCount < 0)
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"

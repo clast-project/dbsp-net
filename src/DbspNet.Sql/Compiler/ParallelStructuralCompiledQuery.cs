@@ -40,6 +40,11 @@ public sealed class ParallelStructuralCompiledQuery : IDisposable
 
     public ParallelCircuit Circuit { get; }
 
+    /// <summary>Compiles this program again, from the same SQL, options and worker count, into new
+    /// replicas with fresh state; see <see cref="CompiledProgram.Rebuild"/>. Set by
+    /// <see cref="SqlProgram.TryCompileParallel"/>.</summary>
+    internal Func<ParallelCompiledProgram>? Rebuild { get; set; }
+
     /// <summary>The replica count W the query runs across.</summary>
     public int Workers => Circuit.Workers;
 
@@ -103,6 +108,11 @@ public sealed class ParallelCompiledProgram : IDisposable
     public IReadOnlyDictionary<int, ReshardSpec> ReshardSpecs { get; }
 
     public ParallelCircuit Circuit { get; }
+
+    /// <summary>Compiles this program again, from the same SQL, options and worker count, into new
+    /// replicas with fresh state; see <see cref="CompiledProgram.Rebuild"/>. Set by
+    /// <see cref="SqlProgram.TryCompileParallel"/>.</summary>
+    internal Func<ParallelCompiledProgram>? Rebuild { get; set; }
 
     /// <summary>The replica count W the program runs across.</summary>
     public int Workers => Circuit.Workers;

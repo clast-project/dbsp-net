@@ -77,8 +77,18 @@ public interface IOutputConnector : IAsyncDisposable
     /// <paramref name="insertKeys"/>[i] is row i's equality key (equal rows have equal keys).
     /// <paramref name="deletes"/> names rows to remove by key and copy count. On the
     /// connector's first call in a process the sink is truncated first, and
-    /// <paramref name="inserts"/> is the whole current view.
+    /// <paramref name="inserts"/> is the whole current view. A call that throws leaves the sink
+    /// unknown: the connector treats its next call as a first one again (truncate, then the whole
+    /// view), and the runner makes that call with the whole view (docs/design-robustness.md, Phase 3).
     /// </summary>
+    /// <summary>
+    /// Forget what this process has written, because the engine is starting over from its last
+    /// checkpoint (<c>ProgramRunner.RecoverAsync</c>): an Incremental sink's next write is a first
+    /// one again (truncate, then the whole view). Truncate sinks are rewritten whole anyway, and a
+    /// Changelog sink is asked again with <see cref="ResumeChangelogAsync"/>. The default does nothing.
+    /// </summary>
+    ValueTask ResetAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
+
     ValueTask ApplyChangesAsync(
         RecordBatch inserts,
         IReadOnlyList<object> insertKeys,

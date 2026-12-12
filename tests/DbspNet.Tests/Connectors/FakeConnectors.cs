@@ -59,6 +59,17 @@ internal static class ArrowTestData
                     return b.Build();
                 }
 
+            case DoubleType:
+                {
+                    var b = new DoubleArray.Builder();
+                    foreach (var r in rows)
+                    {
+                        if (r[c] is null) b.AppendNull(); else b.Append(Convert.ToDouble(r[c], System.Globalization.CultureInfo.InvariantCulture));
+                    }
+
+                    return b.Build();
+                }
+
             case StringType:
                 {
                     var b = new StringArray.Builder();

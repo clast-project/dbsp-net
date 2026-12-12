@@ -281,7 +281,7 @@ public class ParallelCircuitTests
         Assert.IsType<InvalidOperationException>(agg.InnerExceptions[0]);
 
         // A faulted circuit can no longer be driven.
-        Assert.Throws<InvalidOperationException>(() => pc.Step());
+        Assert.IsType<AggregateException>(Assert.Throws<DbspPoisonedException>(() => pc.Step()).InnerException);
     }
 
     [Fact]

@@ -66,6 +66,10 @@ public static class ParallelSnapshot
         using var gcMode = CheckpointGcMode.Enter();
         ArgumentNullException.ThrowIfNull(circuit);
         ArgumentNullException.ThrowIfNull(fs);
+
+        // A circuit whose step failed is partly stepped: persisting it would make that durable
+        // (docs/design-robustness.md, Phase 3).
+        circuit.ThrowIfPoisoned();
         await CheckpointCleanup.WaitAsync(fs).ConfigureAwait(false);
         if (retainCount < 1)
         {

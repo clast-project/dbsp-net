@@ -133,6 +133,7 @@ public sealed class PipelineRunner
     /// </summary>
     public async ValueTask<long> DrainAsync(CancellationToken cancellationToken = default)
     {
+        ThrowIfPoisoned();
         long ticks = 0;
         bool progressed;
         do
@@ -155,12 +156,21 @@ public sealed class PipelineRunner
                 // A version may stream several batches; push each (PushArrow copies the
                 // values out, so only one Arrow batch is live at a time), then Step once
                 // — one engine tick per source version.
-                await foreach (var vb in batch.Content.WithCancellation(cancellationToken).ConfigureAwait(false))
+                try
                 {
-                    b.TableInput.PushArrow(vb.Batch, vb.Weights);
+                    await foreach (var vb in batch.Content.WithCancellation(cancellationToken).ConfigureAwait(false))
+                    {
+                        b.TableInput.PushArrow(vb.Batch, vb.Weights);
+                    }
+
+                    _query.Step();
+                }
+                catch (Exception e)
+                {
+                    Poison(e);
+                    throw;
                 }
 
-                _query.Step();
                 ticks++;
                 b.Cursor = batch.Offset;
 
@@ -199,6 +209,8 @@ public sealed class PipelineRunner
             throw new ArgumentOutOfRangeException(nameof(prefetch), prefetch, "must be >= 1");
         }
 
+        ThrowIfPoisoned();
+
         var channel = Channel.CreateBounded<DecodedVersion>(
             new BoundedChannelOptions(prefetch) { SingleReader = true, SingleWriter = true });
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -219,8 +231,17 @@ public sealed class PipelineRunner
             await foreach (var dv in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
                 var b = _inputs[dv.SourceIndex];
-                b.TableInput.Push(dv.Deltas);
-                _query.Step();
+                try
+                {
+                    b.TableInput.Push(dv.Deltas);
+                    _query.Step();
+                }
+                catch (Exception e)
+                {
+                    Poison(e);
+                    throw;
+                }
+
                 ticks++;
                 b.Cursor = dv.Offset;
 
@@ -357,6 +378,7 @@ public sealed class PipelineRunner
     /// <summary>Force a checkpoint now (e.g. before a clean shutdown).</summary>
     public ValueTask CheckpointAsync(CancellationToken cancellationToken = default)
     {
+        ThrowIfPoisoned();
         if (_checkpoint is null)
         {
             return ValueTask.CompletedTask;
@@ -367,6 +389,25 @@ public sealed class PipelineRunner
             .Select(b => new SourceCheckpoint(b.Connector.Name, b.Cursor.Serialize()))
             .ToList();
         return _checkpoint.SaveAsync(_query.Circuit, offsets, cancellationToken);
+    }
+
+    // Fail-stop (docs/design-robustness.md, Phase 3): a throw from a version's first push to the end of
+    // its step leaves input queued or the query partly stepped. This runner does not recover in place:
+    // create a new one and restore it from the checkpoint.
+    private Exception? _fault;
+
+    /// <summary>The failure that poisoned this runner (a push or step that threw), or null. A
+    /// poisoned runner refuses to drain or checkpoint; create a new runner and restore it.</summary>
+    public Exception? Fault => _fault;
+
+    private void Poison(Exception e) => _fault ??= e;
+
+    private void ThrowIfPoisoned()
+    {
+        if (_fault is { } fault)
+        {
+            throw DbspNet.Core.Circuit.DbspPoisonedException.After("The runner", fault);
+        }
     }
 
     private async ValueTask WriteOutputsAsync(CancellationToken cancellationToken)

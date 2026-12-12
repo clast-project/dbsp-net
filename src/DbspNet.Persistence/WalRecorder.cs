@@ -186,6 +186,11 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
     public ValueTask StepAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+
+        // Fail-stop (docs/design-robustness.md, Phase 3): after a failed step, refuse before this
+        // tick's input reaches the WAL. The failed tick itself stays recorded (its input was written
+        // before the step), so reopening the WAL replays it; the host must not push it again.
+        _compiled.Circuit.ThrowIfPoisoned();
         if (_currentClosed)
         {
             throw new InvalidOperationException(
@@ -218,6 +223,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         int snapshotRetainCount = 1, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        _compiled.Circuit.ThrowIfPoisoned();
         if (_snapshotFs is null)
         {
             throw new InvalidOperationException(

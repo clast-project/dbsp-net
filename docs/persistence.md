@@ -386,9 +386,32 @@ Phase 2; `tests/DbspNet.Tests/Persistence/CrashLoops`):
   or the step; nothing reports it as damage, and the last commit still passes `verify`. A failed
   commit can be retried in the same process once there is room: the runner keeps the batch's
   journal ticks and its traces' pending changes until a commit succeeds, and the WAL keeps the
-  segment it closed. A step that failed in a spill is not retried in place: restart, and the
-  pipeline redoes the batch from its last commit. A background compaction that fails is dropped at
-  the next checkpoint.
+  segment it closed. A step that failed in a spill fails like any other step (below). A background
+  compaction that fails is dropped at the next checkpoint.
+- **A failed step is fail-stop** (docs/design-robustness.md, Phase 3). The operators before the
+  fault have stepped and the rest have not, and the tick's input is consumed, so the circuit (serial,
+  or every worker of a parallel one, at any W) is *poisoned*: every later step, snapshot and
+  checkpoint throws `DbspPoisonedException`, whose inner exception is the original fault. The
+  runners poison too, from a version's first push to the end of its step (a failed read before the
+  push is retriable), and in a restore that fails part-way. `ProgramRunner.RecoverAsync` is the one
+  recovery path: it compiles the program again from its SQL into fresh state (releasing the old one
+  and its workers first), rebinds the inputs and outputs, forgets the batch in progress (cursors,
+  journal ticks held for the commit, pending output changes), resets each output connector
+  (`IOutputConnector.ResetAsync`), and restores as `RestoreAsync` does: snapshot, journal replay,
+  changelog catch-up. Without a store it starts from the sources' initial offsets. A deterministic
+  fault (a data error) fails again the same way after every recovery; nothing advances past it
+  (what to do with the row instead is the data-error policy). A program compiled from plans rather
+  than with `SqlProgram` cannot be rebuilt (`NotSupportedException`): create a new runner.
+  `PipelineRunner` and `WalRecorder` are fail-stop only: create a new one and restore. A WAL keeps
+  the failed tick's input (it was recorded before the step), so reopening it replays that tick: the
+  host must not push it again. The server answers a poisoned batch with 409 until `POST /recover`
+  (no automatic recovery, as in Feldera, which stops the pipeline on a worker error and restores on
+  restart).
+- **A failed output write is retried in place.** The engine's state is intact, so the runner does
+  not poison: an Incremental sink whose write threw is sent the whole view by the next write, and
+  takes it as a first write (truncate, and a new position index; the Delta sink forgets its index
+  when a write fails, since the index changes before the Delta commit). A replayed changelog batch
+  leaves the replay queue only once it is written.
 - **A read-only store.** A restore only reads, so it succeeds; the first commit then fails with
   `UnauthorizedAccessException` naming the path, and once write access is back the same runner
   commits. With a changelog output the commit starts in `WriteOutputsAsync` (the journal append,

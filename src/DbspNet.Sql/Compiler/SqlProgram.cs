@@ -32,7 +32,13 @@ public static class SqlProgram
         SqlDialect dialect = SqlDialect.Default)
     {
         var resolved = Resolve(statements, outputViews, numericStringCoercion, nullCollation, dialect);
-        return PlanToCircuit.CompileProgram(resolved.Tables, resolved.Views, snapshotCodecs, options);
+        var program = PlanToCircuit.CompileProgram(resolved.Tables, resolved.Views, snapshotCodecs, options);
+
+        // The inputs, copied: a recovery compiles again from exactly these (docs/design-robustness.md, Phase 3).
+        var sql = statements.ToArray();
+        var views = new HashSet<string>(outputViews, StringComparer.Ordinal);
+        program.Rebuild = () => Compile(sql, views, snapshotCodecs, options, numericStringCoercion, nullCollation, dialect);
+        return program;
     }
 
     /// <summary>
@@ -58,8 +64,19 @@ public static class SqlProgram
         SqlDialect dialect = SqlDialect.Default)
     {
         var resolved = Resolve(statements, outputViews, numericStringCoercion, nullCollation, dialect);
-        return PlanToCircuit.TryCompileProgramParallel(
-            resolved.Tables, resolved.Views, workers, out compiled, snapshotCodecs, options);
+        if (!PlanToCircuit.TryCompileProgramParallel(
+                resolved.Tables, resolved.Views, workers, out compiled, snapshotCodecs, options))
+        {
+            return false;
+        }
+
+        var sql = statements.ToArray();
+        var views = new HashSet<string>(outputViews, StringComparer.Ordinal);
+        compiled!.Rebuild = () =>
+            TryCompileParallel(sql, views, workers, out var again, snapshotCodecs, options, numericStringCoercion, nullCollation, dialect)
+                ? again!
+                : throw new InvalidOperationException("the program no longer compiles in parallel");
+        return true;
     }
 
     /// <summary>
