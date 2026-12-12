@@ -1,0 +1,31 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+// The test assembly's own entry point (GenerateProgramFile is off): the test host does not call it, so
+// it serves only the test-only tools run with `dotnet run --project tests/DbspNet.Tests -- <tool>`.
+using DbspNet.Tests.Persistence.Corpus;
+
+namespace DbspNet.Tests;
+
+internal static class Program
+{
+    public static async Task<int> Main(string[] args)
+    {
+        // Rewrites the golden checkpoint corpus's current generation (scripts/regen-checkpoint-corpus.sh).
+        if (args is ["write-checkpoint-corpus", var root, .. var rest] && rest.All(a => a == "--force"))
+        {
+            try
+            {
+                await CheckpointCorpus.WriteGenerationAsync(root, force: rest.Length > 0, Console.Out);
+                return 0;
+            }
+            catch (InvalidOperationException e)
+            {
+                await Console.Error.WriteLineAsync(e.Message);
+                return 1;
+            }
+        }
+
+        await Console.Error.WriteLineAsync("usage: write-checkpoint-corpus <corpus root> [--force]");
+        return 2;
+    }
+}

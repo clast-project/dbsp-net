@@ -507,20 +507,7 @@ public static class Snapshot
         }
 
         var (manifest, _) = await SnapshotManifest.ReadCheckedAsync(fs, manifestKey, expectedChecksum, cancellationToken).ConfigureAwait(false);
-        if (manifest.SchemaVersion != SnapshotManifest.CurrentSchemaVersion)
-        {
-            throw new InvalidDataException(
-                $"snapshot schema version {manifest.SchemaVersion} not supported " +
-                $"(this build expects {SnapshotManifest.CurrentSchemaVersion})" +
-                manifest.SchemaVersion switch
-                {
-                    4 => "; it predates NaN-equal hashing (docs/input-contract.md row K), so start the program from empty state",
-                    5 => "; it predates the SQL result changes of the DuckDB reference oracle (BOOLEAN and float text, " +
-                         "NaN order, RANGE NULL keys; docs/persistence.md), so start the program from empty state",
-                    6 => "; it predates content checksums (docs/design-robustness.md, Phase 2), so start the program from empty state",
-                    _ => string.Empty,
-                });
-        }
+        manifest.EnsureSchemaVersion();
 
         var actual = SnapshotManifest.ComputeCircuitFingerprint(circuit);
         if (manifest.PlanFingerprint != actual

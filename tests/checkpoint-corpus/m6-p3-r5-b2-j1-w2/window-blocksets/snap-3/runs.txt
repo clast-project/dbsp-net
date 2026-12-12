@@ -1,0 +1,9 @@
+op-0/store.chunks	96	0	-1	r	runs/snap-3/op-0/store.chunks.manifest	runs/snap-3/op-0/store.chunks
+op-0/store.record	50	0	-1	r	runs/snap-3/op-0/store.record
+op-1/view.arrows	144	16	-1	r	runs/snap-3/op-1/view.arrows	runs/snap-3/op-1/view.arrows.1
+op-2/store.chunks	0	0	-1	r	runs/snap-3/op-2/store.chunks.manifest
+op-2/store.record	144	6	-1	r	runs/snap-3/op-2/store.record	runs/snap-3/op-2/store.record.1
+op-3/view.arrows	144	26	-1	r	runs/snap-3/op-3/view.arrows	runs/snap-3/op-3/view.arrows.1
+op-4/store.chunks	96	0	-1	r	runs/snap-3/op-4/store.chunks.manifest	runs/snap-3/op-4/store.chunks
+op-4/store.record	50	0	-1	r	runs/snap-3/op-4/store.record
+op-5/view.arrows	144	14	-1	r	runs/snap-3/op-5/view.arrows	runs/snap-3/op-5/view.arrows.1

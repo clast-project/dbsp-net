@@ -832,6 +832,42 @@ about finding those failures before users do.
     restores and continues in every later version.
   - Write down the policy: which versions we read, what we migrate, and when we drop
     support. The format versions are already there; this pins the promise.
+  - **Decided and done (2026-12-11).** The policy and the corpus are in persistence.md,
+    ["Format compatibility"](persistence.md#format-compatibility).
+    - *Keyed by generation, not release.* There are no tagged releases yet, so an entry is keyed by
+      the six format versions it was written at (`m7-p4-r6-b3-j2-w3`).
+    - *Policy (decided with Curt).* Until the first tagged release a build reads each format only at
+      the version it writes; each break is a version bump plus a new generation, and the older
+      generations' entries that use the bumped format become refusal tests (the rest keep
+      restoring). From the first tagged release, release N reads N−1's generation too and migrates
+      it at its next checkpoint. A refusal still fails the deploy; nothing is
+      discarded automatically. The same SQL compiling to a different plan is a break too, and the
+      corpus catches it (to be revisited if checkpoints come to store their plans).
+    - *Corpus.* Ten entries per generation (serial and parallel; run and stream layouts; zstd, LZ4 and
+      uncompressed runs; an incremental chain across two snapshots; window block sets; a tick
+      journal; a WAL), about 360 KiB, byte-identical when rewritten. Each restores and continues to
+      an oracle run of the same recipe and passes `verify`; parallel entries also re-shard.
+    - *A real old generation.* `m6-p3-r5-b2-j1-w2` was written by the same recipe on `b287f16`, the
+      build before content checksums (and restores and continues there). The current build refuses
+      every entry, and every versioned file of it by its own format's reader. That found one gap:
+      an old block set was reported as damage ("no checksum line") instead of being refused for its
+      version, contrary to persistence.md; it is now refused like the others.
+    - *Damage is not age* (from review). The block-set reader refused a file "for its age" when its
+      seal failed and its version field read as older, so one flipped bit in a sealed block set's
+      version was reported as an old checkpoint to discard, not as damage. Only a block set with no
+      checksum line is now taken for old. The JSON formats were already safe (a sealed file is not
+      JSON, so its version is never sniffed); a test flips each sealed format's version bit.
+    - *Per format, not per generation* (from review). Expectations follow each file's format version,
+      not a whole-generation flag, so a journal-only bump does not demand that unchanged snapshots be
+      refused; the per-file probes call each reader's version check as production does. Retiring each
+      format's version was tried against the corpus, one at a time.
+    - *Guard.* A test fails unless a generation exists for exactly the versions this build writes,
+      so a version cannot move without a generation (`scripts/regen-checkpoint-corpus.sh`).
+    - *Mutants.* 23 in `tests/mutants/compat.toml`: each version bumped with no generation; symmetric
+      format changes that every round-trip test passes (the seal tag, the checksum seed, the run and
+      block-set magic, a manifest property name, the journal's `ticks` property name, the WAL segment name);
+      each old-version refusal dropped; the block set's refusal also taking a sealed file whose version
+      field is damaged for old; the JSON formats' version sniff reading a sealed file; a timestamp in the manifest. All 23 killed.
 - **Exactly-once end to end.**
   - Connector offsets (Delta versions) must commit atomically with the checkpoint.
   - A crash between output write and checkpoint must neither lose nor duplicate output.

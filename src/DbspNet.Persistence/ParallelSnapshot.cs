@@ -376,7 +376,7 @@ public sealed record ParallelSnapshotManifest(
                          "docs/input-contract.md row K), so start the program from empty state",
                     3 => "; version 3 predates content checksums (docs/design-robustness.md, Phase 2), so start the " +
                          "program from empty state",
-                    _ => string.Empty,
+                    _ => FormatAge.Advice(SchemaVersion, CurrentSchemaVersion),
                 });
         }
     }

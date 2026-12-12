@@ -144,12 +144,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         if (await _fs.ExistsAsync(ManifestKey, cancellationToken).ConfigureAwait(false))
         {
             var manifest = await WalManifest.ReadAsync(_fs, ManifestKey, cancellationToken).ConfigureAwait(false);
-            if (manifest.SchemaVersion != WalManifest.CurrentSchemaVersion)
-            {
-                throw new InvalidDataException(
-                    $"WAL schema version {manifest.SchemaVersion} not supported " +
-                    $"(this build expects {WalManifest.CurrentSchemaVersion})");
-            }
+            manifest.EnsureSchemaVersion();
 
             if (manifest.PlanFingerprint != _planFingerprint)
             {

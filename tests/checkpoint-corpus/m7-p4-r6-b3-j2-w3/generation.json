@@ -1,0 +1,12 @@
+{
+  "generation": "m7-p4-r6-b3-j2-w3",
+  "recipe": 1,
+  "formats": {
+    "block_set": 3,
+    "journal": 2,
+    "parallel_manifest": 4,
+    "run_file": 6,
+    "snapshot_manifest": 7,
+    "wal_manifest": 3
+  }
+}

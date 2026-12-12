@@ -1,0 +1,62 @@
+{
+  "schema_version": 7,
+  "plan_fingerprint": "28f9dc1403554391",
+  "schema_fingerprint": "4a3023e10e768bd1",
+  "tick": 6,
+  "operator_count": 16,
+  "snapshotted_indices": [
+    2,
+    4,
+    6,
+    8,
+    10,
+    11,
+    14,
+    15
+  ],
+  "logical_time": -9223372036854775808,
+  "metadata": null,
+  "files": {
+    "op-10/trace.arrows": {
+      "length": 584,
+      "xxh3": "975b5453522afc7e"
+    },
+    "op-11/view.arrows": {
+      "length": 584,
+      "xxh3": "7f3c8903abd8818c"
+    },
+    "op-14/trace.arrows": {
+      "length": 3344,
+      "xxh3": "1324acf1fe2bec4f"
+    },
+    "op-15/view.arrows": {
+      "length": 656,
+      "xxh3": "04cdb8ad807d3f14"
+    },
+    "op-2/left.arrows": {
+      "length": 7904,
+      "xxh3": "3429c305010ef620"
+    },
+    "op-2/right.arrows": {
+      "length": 896,
+      "xxh3": "6f861afb65730b4d"
+    },
+    "op-4/view.arrows": {
+      "length": 15256,
+      "xxh3": "002dc9fa3b06d9d9"
+    },
+    "op-6/aggstate.arrows": {
+      "length": 576,
+      "xxh3": "ee1656900357bbb8"
+    },
+    "op-6/trace.arrows": {
+      "length": 9552,
+      "xxh3": "4c1cd54b51100c7a"
+    },
+    "op-8/view.arrows": {
+      "length": 1352,
+      "xxh3": "501681f2ce12e712"
+    }
+  }
+}
+xxh3:67307c6f20912c68

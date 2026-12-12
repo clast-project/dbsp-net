@@ -1,0 +1,15 @@
+{
+  "schema_version": 2,
+  "plan_fingerprint": "6eb56d80d1c4061e",
+  "tables": [
+    "a",
+    "b"
+  ],
+  "segments": [
+    {
+      "id": 1,
+      "ticks": 3,
+      "start_tick": 3
+    }
+  ]
+}
