@@ -94,6 +94,7 @@ public sealed class CrashLoopTests(ITestOutputHelper output)
                 {
                     // The kill point lay past the work left: the stream is finished. Check it, and
                     // start over on a fresh store for the kills still to come.
+                    Reached(counts, launch, category);
                     await h.CheckFinishedAsync();
                     h.Reset();
                 }
@@ -143,6 +144,20 @@ public sealed class CrashLoopTests(ITestOutputHelper output)
 
     internal static string Key(MutationCategory c) => c.ToString().ToLowerInvariant();
 
+    /// <summary>
+    /// A launch whose fault point never came: lower the category's count to what that launch
+    /// reached, so the next point is drawn within it. A background compaction's mutations depend on
+    /// timing: the count run can see hundreds and a later run on a slower machine far fewer, and
+    /// points drawn from the first count can all miss.
+    /// </summary>
+    internal static void Reached(Dictionary<string, long> counts, Launch launch, MutationCategory category)
+    {
+        if (launch.Counts.TryGetValue(Key(category), out var reached) && reached > 0 && reached < counts[Key(category)])
+        {
+            counts[Key(category)] = reached;
+        }
+    }
+
     internal static int? Workers(CrashConfig config, Random r) =>
         config.RestartWorkers is { Length: > 0 } ws ? ws[r.Next(ws.Length)] : null;
 }
@@ -179,7 +194,11 @@ public sealed class CrashDiskFullTests(ITestOutputHelper output)
                     var at = r.Next(1, (int)Math.Min(int.MaxValue, counts[CrashLoopTests.Key(category)]) + 1);
                     var stop = (attempt + (int)category) % 2 == 0;
                     var launch = await h.RunAsync(h.Spec(s => s with { Fault = CrashFault.Full, Category = category, At = at, StopAfterRetry = stop }));
-                    if (launch.Fault is not null)
+                    if (launch.Fault is null)
+                    {
+                        CrashLoopTests.Reached(counts, launch, category);
+                    }
+                    else
                     {
                         tripped++;
                         foreach (var e in launch.Errors.Where(e => !e.Contains("No space left on device", StringComparison.Ordinal)))
