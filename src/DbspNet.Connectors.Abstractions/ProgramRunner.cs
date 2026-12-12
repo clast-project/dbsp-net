@@ -901,10 +901,22 @@ public sealed class ProgramRunner
 
                 if (changelog.HasPending)
                 {
-                    var changes = ArrowExtensions.ToArrowChangelog(output.Schema, changelog.Pending.Build());
-                    await connector.WriteDeltaAsync(changes.Rows, changes.Weights, tick, cancellationToken).ConfigureAwait(false);
+                    var batch = changelog.Pending.Build();
                     changelog.Pending = new ZSetBuilder<StructuralRow, Z64>();
                     changelog.HasPending = false;
+                    var changes = ArrowExtensions.ToArrowChangelog(output.Schema, batch);
+                    try
+                    {
+                        await connector.WriteDeltaAsync(changes.Rows, changes.Weights, tick, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // The batch keeps its id: the next write sends it, under this tick, before any later
+                        // batch (a retry through RunBatchAsync drains first, and would merge it into the next).
+                        changelog.Replayed.Enqueue((tick, batch));
+                        throw;
+                    }
+
                     changelog.Committed = tick;
                 }
 

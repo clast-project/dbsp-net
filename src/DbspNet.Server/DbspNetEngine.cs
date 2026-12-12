@@ -375,17 +375,20 @@ public sealed class DbspNetEngine
 
         var sw = Stopwatch.StartNew();
         var tick = await _recovery.ConfigureAwait(false);
+        return new RecoverResult(tick, sw.Elapsed.TotalSeconds);
+    }
+
+    private async Task<long> RecoverTask(ProgramRunner runner, CancellationToken cancellationToken)
+    {
+        var tick = await runner.RecoverAsync(cancellationToken).ConfigureAwait(false);
+
+        // Published before the task completes: the gate treats a recovery as running until then, so
+        // a second recovery (or a batch) cannot start between the rebuild and its publication.
         lock (_gate)
         {
             DeployedParallel = runner.ParallelProgram;
         }
 
-        return new RecoverResult(tick, sw.Elapsed.TotalSeconds);
-    }
-
-    private static async Task<long> RecoverTask(ProgramRunner runner, CancellationToken cancellationToken)
-    {
-        var tick = await runner.RecoverAsync(cancellationToken).ConfigureAwait(false);
         Console.Error.WriteLine($"dbspnet: recovered to tick {tick}");
         return tick;
     }

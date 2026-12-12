@@ -285,6 +285,18 @@ public class ParallelCircuitTests
     }
 
     [Fact]
+    public void RunDataParallel_SingleWorker_FaultPoisons()
+    {
+        // W == 1 runs the job inline; a throw poisons as at W > 1 (an ingest job may have pushed part
+        // of its input), so the circuit can no longer be stepped or run another job.
+        using var pc = ParallelCircuit.Build(1, _ => { });
+        Assert.Throws<InvalidOperationException>(() => pc.RunDataParallel((_, _) => throw new InvalidOperationException("boom")));
+        Assert.IsType<InvalidOperationException>(pc.Fault);
+        Assert.Throws<DbspPoisonedException>(() => pc.Step());
+        Assert.Throws<DbspPoisonedException>(() => pc.RunDataParallel((_, _) => { }));
+    }
+
+    [Fact]
     public void RunDataParallel_SingleWorker_RunsInlineWithNoopSync()
     {
         using var pc = ParallelCircuit.Build(1, _ => { });

@@ -46,13 +46,18 @@ expect  = "killed"
 id      = "failstop-parallel-w1-not-poisoned"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
 find    = """
+                _replicas[0].Step();
+            }
+            catch (Exception e)
+            {
                 _fault = e;
 """
 replace = """
-                if (Environment.ProcessorCount < 0)
-                {
-                    _fault = e;
-                }
+                _replicas[0].Step();
+            }
+            catch (Exception e) when (Environment.ProcessorCount < 0)
+            {
+                _fault = e;
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
 expect  = "killed"
@@ -365,4 +370,52 @@ replace = """
             }
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+# From the second #40 review: an Incremental connector without ResetAsync must fail a recovery, a
+# failed changelog write must keep its batch and id, and a W=1 data-parallel job must poison.
+
+[[mutant]]
+id      = "failstop-incremental-reset-default-silent"
+file    = "src/DbspNet.Connectors.Abstractions/IOutputConnector.cs"
+find    = """
+    ValueTask ResetAsync(CancellationToken cancellationToken) => Mode == OutputMode.Incremental
+"""
+replace = """
+    ValueTask ResetAsync(CancellationToken cancellationToken) => Mode == OutputMode.Incremental && Environment.ProcessorCount < 0
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-changelog-failed-write-loses-its-batch"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+                        changelog.Replayed.Enqueue((tick, batch));
+"""
+replace = """
+                        changelog.Pending.AddRange(batch);
+                        changelog.HasPending = true;
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-parallel-w1-job-not-poisoned"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = """
+                job(0, NoopPhaseSync.Instance);
+            }
+            catch (Exception e)
+            {
+                _fault = e;
+"""
+replace = """
+                job(0, NoopPhaseSync.Instance);
+            }
+            catch (Exception e) when (Environment.ProcessorCount < 0)
+            {
+                _fault = e;
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ParallelCircuitTests|FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
 expect  = "killed"

@@ -81,14 +81,6 @@ public interface IOutputConnector : IAsyncDisposable
     /// unknown: the connector treats its next call as a first one again (truncate, then the whole
     /// view), and the runner makes that call with the whole view (docs/design-robustness.md, Phase 3).
     /// </summary>
-    /// <summary>
-    /// Forget what this process has written, because the engine is starting over from its last
-    /// checkpoint (<c>ProgramRunner.RecoverAsync</c>): an Incremental sink's next write is a first
-    /// one again (truncate, then the whole view). Truncate sinks are rewritten whole anyway, and a
-    /// Changelog sink is asked again with <see cref="ResumeChangelogAsync"/>. The default does nothing.
-    /// </summary>
-    ValueTask ResetAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
-
     ValueTask ApplyChangesAsync(
         RecordBatch inserts,
         IReadOnlyList<object> insertKeys,
@@ -96,6 +88,20 @@ public interface IOutputConnector : IAsyncDisposable
         long tick,
         CancellationToken cancellationToken) =>
         throw new NotSupportedException($"{GetType().Name} does not support OutputMode.Incremental.");
+
+    /// <summary>
+    /// Forget what this process has written, because the engine is starting over from its last
+    /// checkpoint (<c>ProgramRunner.RecoverAsync</c>): an Incremental sink's next write is a first
+    /// one again (truncate, then the whole view). Truncate sinks are rewritten whole anyway, and a
+    /// Changelog sink is asked again with <see cref="ResumeChangelogAsync"/>, so for those the default
+    /// does nothing. An Incremental connector must implement it: the default throws for one, so a
+    /// recovery fails loudly rather than send the whole view to a sink that applies it as a change.
+    /// </summary>
+    ValueTask ResetAsync(CancellationToken cancellationToken) => Mode == OutputMode.Incremental
+        ? throw new NotSupportedException(
+            $"{GetType().Name} is an Incremental connector without ResetAsync, so a recovery cannot make its next write a " +
+            "first one: implement ResetAsync, or create a new runner (a new process's first write truncates the sink)")
+        : ValueTask.CompletedTask;
 }
 
 /// <summary>

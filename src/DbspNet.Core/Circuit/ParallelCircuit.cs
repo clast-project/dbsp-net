@@ -367,8 +367,18 @@ public sealed class ParallelCircuit : IDisposable
         if (_barrier is null)
         {
             // W == 1: inline, no handoff, no barrier — the single-threaded path
-            // is preserved and Sync() is a no-op.
-            job(0, NoopPhaseSync.Instance);
+            // is preserved and Sync() is a no-op. A throw poisons, as at W > 1 (an ingest job may
+            // have pushed part of its input).
+            try
+            {
+                job(0, NoopPhaseSync.Instance);
+            }
+            catch (Exception e)
+            {
+                _fault = e;
+                throw;
+            }
+
             return;
         }
 

@@ -865,9 +865,85 @@ public sealed class FailStopTests : IDisposable
         Assert.Equal(Render(p2.Outputs["totals"].CurrentView), Render(sink.Sum));
     }
 
+    /// <summary>A changelog write that fails keeps its batch and its id: a retry through RunBatchAsync
+    /// (which drains the next version first) writes it under its own id before the next batch, so the
+    /// sink's batches are those of a run with no failure. Before, the two were merged under the later id.</summary>
+    [Fact]
+    public async Task ChangelogWrite_Fails_RetryKeepsTheBatchAndItsId()
+    {
+        async Task<List<string>> Run(bool fail)
+        {
+            var store = new SnapshotCheckpointStore(new InMemoryTableFileSystem());
+            var policy = new CheckpointPolicy { Journal = true, SnapshotEveryBatches = 100 };
+            var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
+            var all = Versions();
+            var sink = new ChangelogSink("totals");
+            var p = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+            var r = await ProgramRunner.CreateAsync(p, [new FakeInputConnector("t", TwoInts(), versions)], [sink], store, policy);
+            versions.Add(all[0]);
+            await r.RunBatchAsync();
+            versions.Add(all[1]);
+            if (fail)
+            {
+                sink.Fail = 1;
+                await Assert.ThrowsAsync<IOException>(async () => await r.RunBatchAsync());
+                Assert.False(r.Poisoned);
+            }
+            else
+            {
+                await r.RunBatchAsync();
+            }
+
+            versions.Add(all[2]);
+            await r.RunBatchAsync();
+            Assert.Equal(Render(p.Outputs["totals"].CurrentView), Render(sink.Sum));
+            return sink.Batches;
+        }
+
+        Assert.Equal(await Run(fail: false), await Run(fail: true));
+    }
+
+    /// <summary>An Incremental connector that does not implement ResetAsync cannot be told to start
+    /// over: a recovery fails loudly (and the runner stays poisoned) rather than send it the whole view
+    /// as a change.</summary>
+    [Fact]
+    public async Task Recover_IncrementalConnectorWithoutReset_FailsLoudly()
+    {
+        var p = SqlProgram.Compile(ProgramSql, Views);
+        var r = await ProgramRunner.CreateAsync(p, [new FakeInputConnector("t", TwoInts(), Versions())], [new NoResetIncrementalSink("totals")]);
+        await r.RunBatchAsync();
+        var e = await Assert.ThrowsAsync<NotSupportedException>(async () => await r.RecoverAsync());
+        Assert.Contains("ResetAsync", e.Message, StringComparison.Ordinal);
+        Assert.True(r.Poisoned);
+    }
+
+    private sealed class NoResetIncrementalSink(string view) : IOutputConnector
+    {
+        public string ViewName { get; } = view;
+
+        public OutputMode Mode => OutputMode.Incremental;
+
+        public ValueTask BindSchemaAsync(SqlSchema viewSchema, CancellationToken cancellationToken) => ValueTask.CompletedTask;
+
+        public ValueTask WriteViewAsync(RecordBatch view, long[] weights, long tick, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public ValueTask WriteDeltaAsync(RecordBatch delta, long[] weights, long tick, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public ValueTask ApplyChangesAsync(
+            RecordBatch inserts, IReadOnlyList<object> insertKeys, IReadOnlyList<(object Key, long Count)> deletes, long tick, CancellationToken cancellationToken) =>
+            ValueTask.CompletedTask;
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
     private sealed class ChangelogSink(string view) : IOutputConnector
     {
         private readonly List<(long Id, ZSet<StructuralRow, Z64> Rows)> _batches = [];
+
+        /// <summary>Each batch written, as its id and its rows.</summary>
+        public List<string> Batches => [.. _batches.Select(b => b.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) + ": " + Show(b.Rows))];
 
         public int Fail { get; set; }
 

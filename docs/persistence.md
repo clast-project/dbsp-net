@@ -410,8 +410,11 @@ Phase 2; `tests/DbspNet.Tests/Persistence/CrashLoops`):
 - **A failed output write is retried in place.** The engine's state is intact, so the runner does
   not poison: an Incremental sink whose write threw is sent the whole view by the next write, and
   takes it as a first write (truncate, and a new position index; the Delta sink forgets its index
-  when a write fails, since the index changes before the Delta commit). A replayed changelog batch
-  leaves the replay queue only once it is written.
+  when a write fails, since the index changes before the Delta commit). A changelog batch whose
+  write fails keeps its id: it is queued and written, under that id, before any later batch (as a
+  replayed batch is, which leaves the queue only once written). A recovery resets every output
+  connector; an Incremental connector must implement `ResetAsync`, or the recovery fails with
+  `NotSupportedException` rather than send the whole view to a sink that would apply it as a change.
 - **A read-only store.** A restore only reads, so it succeeds; the first commit then fails with
   `UnauthorizedAccessException` naming the path, and once write access is back the same runner
   commits. With a changelog output the commit starts in `WriteOutputsAsync` (the journal append,
