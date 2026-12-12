@@ -886,38 +886,23 @@ public sealed class ProgramRunner
             }
         }
 
+        // This batch's changes join each changelog output's queue under this tick before anything is
+        // written: whichever write fails, every batch keeps its id. (A retry through RunBatchAsync drains
+        // first, and would otherwise merge a batch still pending into the next one, under its id.)
+        QueuePendingChangelogs(tick);
+
         foreach (var (connector, output) in _outputs)
         {
             if (_changelog.TryGetValue(connector, out var changelog))
             {
-                // Dequeued only once written: a failed write is retried with the same batch.
+                // Each batch in order, under its own id, dequeued only once written: a failed write is
+                // retried with the same batch, before any later one.
                 while (changelog.Replayed.TryPeek(out var replayed))
                 {
                     var again = ArrowExtensions.ToArrowChangelog(output.Schema, replayed.Changes);
                     await connector.WriteDeltaAsync(again.Rows, again.Weights, replayed.BatchId, cancellationToken).ConfigureAwait(false);
                     changelog.Committed = replayed.BatchId;
                     changelog.Replayed.Dequeue();
-                }
-
-                if (changelog.HasPending)
-                {
-                    var batch = changelog.Pending.Build();
-                    changelog.Pending = new ZSetBuilder<StructuralRow, Z64>();
-                    changelog.HasPending = false;
-                    var changes = ArrowExtensions.ToArrowChangelog(output.Schema, batch);
-                    try
-                    {
-                        await connector.WriteDeltaAsync(changes.Rows, changes.Weights, tick, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        // The batch keeps its id: the next write sends it, under this tick, before any later
-                        // batch (a retry through RunBatchAsync drains first, and would merge it into the next).
-                        changelog.Replayed.Enqueue((tick, batch));
-                        throw;
-                    }
-
-                    changelog.Committed = tick;
                 }
 
                 continue;
@@ -981,6 +966,19 @@ public sealed class ProgramRunner
                 {
                     incremental.Pending.Add(row, weight);
                 }
+            }
+        }
+    }
+
+    private void QueuePendingChangelogs(long tick)
+    {
+        foreach (var changelog in _changelog.Values)
+        {
+            if (changelog.HasPending)
+            {
+                changelog.Replayed.Enqueue((tick, changelog.Pending.Build()));
+                changelog.Pending = new ZSetBuilder<StructuralRow, Z64>();
+                changelog.HasPending = false;
             }
         }
     }

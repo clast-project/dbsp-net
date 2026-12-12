@@ -149,6 +149,7 @@ public sealed class PipelineRunner
     public async ValueTask<long> DrainAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfPoisoned();
+        await CatchUpOutputsAsync(cancellationToken).ConfigureAwait(false);
         long ticks = 0;
         bool progressed;
         do
@@ -192,8 +193,10 @@ public sealed class PipelineRunner
 
                 ticks++;
                 b.Cursor = batch.Offset;
+                _outputsBehind = true;
 
                 await WriteOutputsAsync(cancellationToken).ConfigureAwait(false);
+                _outputsBehind = false;
 
                 if (_checkpoint is not null && ++_ticksSinceCheckpoint >= _checkpointEveryTicks)
                 {
@@ -229,6 +232,7 @@ public sealed class PipelineRunner
         }
 
         ThrowIfPoisoned();
+        await CatchUpOutputsAsync(cancellationToken).ConfigureAwait(false);
 
         var channel = Channel.CreateBounded<DecodedVersion>(
             new BoundedChannelOptions(prefetch) { SingleReader = true, SingleWriter = true });
@@ -263,6 +267,7 @@ public sealed class PipelineRunner
 
                 ticks++;
                 b.Cursor = dv.Offset;
+                _outputsBehind = true;
 
                 // Materialise on the engine thread (CurrentView is live and mutates on the
                 // next Step); the actual writes run on a background task.
@@ -276,11 +281,13 @@ public sealed class PipelineRunner
                 {
                     await pendingWrite.ConfigureAwait(false); // flush output before checkpointing
                     pendingWrite = Task.CompletedTask;
+                    _outputsBehind = false;
                     await CheckpointAsync(cancellationToken).ConfigureAwait(false);
                 }
             }
 
             await pendingWrite.ConfigureAwait(false); // flush the last write
+            _outputsBehind = false;
             await reader.ConfigureAwait(false);       // surface any reader fault after a clean drain
         }
         catch
@@ -395,19 +402,21 @@ public sealed class PipelineRunner
         int SourceIndex, IConnectorOffset Offset, List<(object?[] Values, long Weight)> Deltas);
 
     /// <summary>Force a checkpoint now (e.g. before a clean shutdown).</summary>
-    public ValueTask CheckpointAsync(CancellationToken cancellationToken = default)
+    public async ValueTask CheckpointAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfPoisoned();
         if (_checkpoint is null)
         {
-            return ValueTask.CompletedTask;
+            return;
         }
 
+        // The sinks first: a checkpoint must not record cursors past what they hold.
+        await CatchUpOutputsAsync(cancellationToken).ConfigureAwait(false);
         _ticksSinceCheckpoint = 0;
         var offsets = _inputs
             .Select(b => new SourceCheckpoint(b.Connector.Name, b.Cursor.Serialize()))
             .ToList();
-        return _checkpoint.SaveAsync(_query.Circuit, offsets, cancellationToken);
+        await _checkpoint.SaveAsync(_query.Circuit, offsets, cancellationToken).ConfigureAwait(false);
     }
 
     // Fail-stop (docs/design-robustness.md, Phase 3): a throw from a version's first push to the end of
@@ -426,6 +435,21 @@ public sealed class PipelineRunner
         if (_fault is { } fault)
         {
             throw DbspNet.Core.Circuit.DbspPoisonedException.After("The runner", fault);
+        }
+    }
+
+    // A failed output write (docs/design-robustness.md, Phase 3) leaves the sinks behind the engine,
+    // whose state is intact: the next drain or checkpoint writes the current view first, so a retry
+    // with no new input still catches the sinks up, and no checkpoint records cursors past what the
+    // sinks hold. (With write-behind, a failed write of one tick surfaces after the next is stepped.)
+    private bool _outputsBehind;
+
+    private async ValueTask CatchUpOutputsAsync(CancellationToken cancellationToken)
+    {
+        if (_outputsBehind)
+        {
+            await WriteOutputsAsync(cancellationToken).ConfigureAwait(false);
+            _outputsBehind = false;
         }
     }
 

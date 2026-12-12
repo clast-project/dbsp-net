@@ -1030,7 +1030,7 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
       fail identically after each recovery and never advance. Crash loops
       (`CrashStepFaultTests`): a seeded step fault recovered in process, with a seeded kill on every
       other launch, in every runner configuration; each recovery is held to the restore bounds.
-    - *Mutants.* 26 in `tests/mutants/failstop.toml`.
+    - *Mutants.* 28 in `tests/mutants/failstop.toml`.
     - *Left out.* Hang detection, memory limits and the data-error policy (their own items below);
       automatic recovery; in-place recovery for `PipelineRunner`, `WalRecorder` and plan-compiled
       programs; ambient compile modes set per call (an `AsyncLocal` trace-blocks scope) are not

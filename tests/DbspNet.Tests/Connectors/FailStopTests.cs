@@ -510,6 +510,58 @@ public sealed class FailStopTests : IDisposable
         Assert.True(Oracle()["totals"].Equals(r2.Query.CurrentView), Show(r2.Query.CurrentView));
     }
 
+    /// <summary>PipelineRunner: a failed output write does not poison (the engine's state is intact),
+    /// and leaves the sink behind the engine. The next drain, even with no new input, or checkpoint
+    /// writes the current view first, so the sink catches up and no checkpoint records cursors past
+    /// what it holds. With write-behind the failure surfaces at the final flush.</summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task PipelineRunner_FailedWrite_CatchesUpOnRetry(bool pipelined, bool viaCheckpoint)
+    {
+        const string sql = "SELECT a, SUM(b) AS s, COUNT(*) AS c FROM t GROUP BY a";
+        var sink = new FakeOutputConnector("q", OutputMode.Truncate) { FailAt = Versions().Count };
+        var r = await PipelineRunner.CreateAsync(
+            new Catalog(),
+            new (IInputConnector, SqlSchema?)[] { (new FakeInputConnector("t", TwoInts(), Versions()), TwoInts()) },
+            cat => PlanToCircuit.Compile(
+                ((SelectPlan)new Resolver(cat).Resolve(DbspNet.Sql.Parser.Parser.ParseStatement(sql))).Query,
+                ArrowSqlSnapshotCodecs.Instance,
+                new CompileOptions { StoredOutput = true }),
+            new IOutputConnector[] { sink },
+            new SnapshotCheckpointStore(new InMemoryTableFileSystem()),
+            checkpointEveryTicks: 100);
+
+        await Assert.ThrowsAsync<IOException>(async () =>
+        {
+            if (pipelined)
+            {
+                await r.DrainPipelinedAsync();
+            }
+            else
+            {
+                await r.DrainAsync();
+            }
+        });
+        Assert.Null(r.Fault);
+        var tick = r.Query.Circuit.TickCount;
+        Assert.NotEqual(tick, sink.Writes[^1].Tick);
+
+        if (viaCheckpoint)
+        {
+            await r.CheckpointAsync();
+        }
+        else
+        {
+            Assert.Equal(0, await r.DrainAsync());
+        }
+
+        Assert.Equal(tick, sink.Writes[^1].Tick);
+        Assert.Equal(Oracle()["totals"].Count, sink.Writes[^1].RowCount);
+    }
+
     /// <summary>PipelineRunner: a restore that fails part-way poisons (a new runner restores); a
     /// version whose content fails before its first batch pushed nothing, so the same runner retries.</summary>
     [Fact]
@@ -865,11 +917,14 @@ public sealed class FailStopTests : IDisposable
         Assert.Equal(Render(p2.Outputs["totals"].CurrentView), Render(sink.Sum));
     }
 
-    /// <summary>A changelog write that fails keeps its batch and its id: a retry through RunBatchAsync
-    /// (which drains the next version first) writes it under its own id before the next batch, so the
-    /// sink's batches are those of a run with no failure. Before, the two were merged under the later id.</summary>
-    [Fact]
-    public async Task ChangelogWrite_Fails_RetryKeepsTheBatchAndItsId()
+    /// <summary>A changelog write that fails keeps its batch and its id, in every changelog output (the
+    /// one that failed, and those after it, not yet written): a retry through RunBatchAsync (which drains
+    /// the next version first) writes each under its own id before the next batch, so the sinks' batches
+    /// are those of a run with no failure. Before, they were merged into the next batch under its id.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task ChangelogWrite_Fails_RetryKeepsTheBatchAndItsId(int failing)
     {
         async Task<List<string>> Run(bool fail)
         {
@@ -877,15 +932,15 @@ public sealed class FailStopTests : IDisposable
             var policy = new CheckpointPolicy { Journal = true, SnapshotEveryBatches = 100 };
             var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
             var all = Versions();
-            var sink = new ChangelogSink("totals");
+            ChangelogSink[] sinks = [new ChangelogSink("totals"), new ChangelogSink("distinct_a")];
             var p = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
-            var r = await ProgramRunner.CreateAsync(p, [new FakeInputConnector("t", TwoInts(), versions)], [sink], store, policy);
+            var r = await ProgramRunner.CreateAsync(p, [new FakeInputConnector("t", TwoInts(), versions)], sinks, store, policy);
             versions.Add(all[0]);
             await r.RunBatchAsync();
             versions.Add(all[1]);
             if (fail)
             {
-                sink.Fail = 1;
+                sinks[failing].Fail = 1;
                 await Assert.ThrowsAsync<IOException>(async () => await r.RunBatchAsync());
                 Assert.False(r.Poisoned);
             }
@@ -896,8 +951,12 @@ public sealed class FailStopTests : IDisposable
 
             versions.Add(all[2]);
             await r.RunBatchAsync();
-            Assert.Equal(Render(p.Outputs["totals"].CurrentView), Render(sink.Sum));
-            return sink.Batches;
+            foreach (var sink in sinks)
+            {
+                Assert.Equal(Render(p.Outputs[sink.ViewName].CurrentView), Render(sink.Sum));
+            }
+
+            return [.. sinks.SelectMany(s => s.Batches.Select(b => s.ViewName + " " + b))];
         }
 
         Assert.Equal(await Run(fail: false), await Run(fail: true));
