@@ -208,6 +208,15 @@ internal static class CrashChild
                 }
             }
         }
+        catch (Exception ex) when (faults.Full(ex))
+        {
+            // Opening writes too (a re-shard's rewrite, the WAL's manifest): a full disk there fails
+            // like a commit, and the next start, with room again, opens the store.
+            Out($"error restore {Describe(ex)}");
+            await VerifyAsync(spec.Store);
+            faults.Free();
+            return ExitFaultedBatch;
+        }
         catch (Exception ex)
         {
             Out($"error restore {Describe(ex)}");
@@ -312,6 +321,15 @@ internal static class CrashChild
         try
         {
             recorder = await WalRecorder.CreateAsync(program, new LocalTableFileSystem(spec.WalDir), new LocalTableFileSystem(spec.Store));
+        }
+        catch (Exception ex) when (faults.Full(ex))
+        {
+            // Opening writes too (a re-shard's rewrite, the WAL's manifest): a full disk there fails
+            // like a commit, and the next start, with room again, opens the store.
+            Out($"error restore {Describe(ex)}");
+            await VerifyAsync(spec.Store);
+            faults.Free();
+            return ExitFaultedBatch;
         }
         catch (Exception ex)
         {
@@ -467,12 +485,19 @@ internal static class CrashChild
         /// <summary>The error is the disk filling: injected, or on a real full volume.</summary>
         public bool Full(Exception ex)
         {
+            // The error itself must be the full disk, even once the fault has tripped: another error
+            // after it (with room again, or a different failure) is not excused by it.
+            if (!NoSpace(ex))
+            {
+                return false;
+            }
+
             if (_tripped)
             {
                 return true;
             }
 
-            if (spec.Fault != CrashFault.RealFull || !NoSpace(ex))
+            if (spec.Fault != CrashFault.RealFull)
             {
                 return false;
             }

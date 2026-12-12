@@ -852,8 +852,8 @@ about finding those failures before users do.
       the oracle's, the store verifies, and no dead child's spill directory is left. Each rule fails
       when undone (`CrashOracleTests`: a restart that skips the restore, a stray row after a correct
       restore, a restore ahead of every drained tick).
-    - *Configurations (10).* Serial and parallel (W=2, one restarting at W=2 or 3 through a
-      re-shard); run and stream layouts; a snapshot every batch, the journal with a snapshot every 2
+    - *Configurations (10).* Serial and parallel (W=2; two restart at W=2 or 3, one of them over
+      snapshots, so a restart re-shards them); run and stream layouts; a snapshot every batch, the journal with a snapshot every 2
       or 3 batches, the journal alone; the WAL with a snapshot every 2 or 3; managed traces
       (`DBSPNET_TRACE_BLOCKS=off`); the forced bounded-memory settings (every run and every in-step
       delta spills). Background compaction only runs for managed traces: a blocked trace (the
@@ -873,7 +873,11 @@ about finding those failures before users do.
       (2) `RunStreamWriter.CreateAsync` left its file open when the run's first write (the Arrow
       header) failed; a local file holds an exclusive lock, so after a full disk during a parallel
       checkpoint the retry could not recreate the same run. It now closes the file.
-      (`FailedWriteReleasesFileTests` pins it without a child process.)
+      (`FailedWriteReleasesFileTests` pins it without a child process.) (3) Found by the PR's
+      first nightly: the local store's listing walked the tree, then read each file's length, so a
+      file a background prune deleted in between (an old snapshot's run, while `verify` or a restore
+      listed the store) failed the whole listing with `FileNotFoundException`. A file gone by then
+      is left out of the listing.
     - *Noted, not changed.* `verify` on a store whose first checkpoint failed reports "snapshot
       directories exist but nothing is committed" as a problem; a restart there correctly starts
       empty, and the loops treat it as nothing to check.

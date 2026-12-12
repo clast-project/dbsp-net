@@ -132,7 +132,9 @@ internal sealed class CrashHarness : IDisposable
     private string DumpPath => Path.Combine(Root, "views.txt");
 
     /// <summary>Every launch's spec and output so far: a failure message's replay recipe.</summary>
-    public string Log => $"config {Config.Name}, seed {Seed}, {Batches} batches\n{_log}";
+    /// <remarks>The seed prints as its unsigned bit pattern: <c>DBSPNET_RANDOM_SEED</c> takes no
+    /// negative value, and casts that one back to the same seed.</remarks>
+    public string Log => $"config {Config.Name}, seed {unchecked((uint)Seed)}, {Batches} batches\n{_log}";
 
     /// <summary>The last committed tick seen, and the furthest tick any launch reached.</summary>
     public (long Committed, long Reached) Progress => (_committed, _reached);

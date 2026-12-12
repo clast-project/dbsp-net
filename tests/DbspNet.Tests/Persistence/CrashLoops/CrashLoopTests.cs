@@ -36,7 +36,7 @@ public sealed class CrashLoopTests(ITestOutputHelper output)
         new("parallel runs, journal only, restart at W=2|3", Workers: 2, Journal: true, RestartWorkers: [2, 3]),
         new("parallel stream, snapshot every batch", Workers: 2, Runs: false),
         new("serial runs, forced spill, snapshot every batch", Forced: true),
-        new("parallel runs, forced spill, journal + snapshot every 3", Workers: 2, Journal: true, SnapshotEvery: 3, Forced: true),
+        new("parallel runs, forced spill, journal + snapshot every 3, restart at W=2|3", Workers: 2, Journal: true, SnapshotEvery: 3, Forced: true, RestartWorkers: [2, 3]),
         new("WAL runs, snapshot every 2", Wal: true, SnapshotEvery: 2),
         new("WAL stream, forced spill, snapshot every 3", Wal: true, Runs: false, SnapshotEvery: 3, Forced: true),
     ];

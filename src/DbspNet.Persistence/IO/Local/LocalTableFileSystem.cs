@@ -58,7 +58,13 @@ public sealed class LocalTableFileSystem : IDurableTableFileSystem
             if (!relativePath.StartsWith(prefix, StringComparison.Ordinal))
                 continue;
 
+            // A file deleted between the walk and here (a background prune of an old snapshot, while
+            // verify or a restore lists the store) is not in the store any more: leave it out.
+            // Exists fills the FileInfo's cache, so the length and time below come from that stat.
             var info = new FileInfo(fullPath);
+            if (!info.Exists)
+                continue;
+
             yield return new TableFileInfo(
                 relativePath,
                 info.Length,
