@@ -293,3 +293,76 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
 expect  = "killed"
+
+# From the #40 review: a source read that fails before the first push must stay retriable, a
+# PipelineRunner restore that fails part-way must poison, a recovery must select the same output
+# views (the caller's set may ignore case), and the server must not keep the old program reachable.
+
+[[mutant]]
+id      = "failstop-runner-read-before-push-poisons"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+                catch (Exception e) when (touched)
+"""
+replace = """
+                catch (Exception e) when (touched || Environment.ProcessorCount > 0)
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-pipeline-read-before-push-poisons"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = """
+                catch (Exception e) when (touched)
+"""
+replace = """
+                catch (Exception e) when (touched || Environment.ProcessorCount > 0)
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-pipeline-failed-restore-not-poisoned"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = """
+            // A restore that failed part-way has loaded some operators (or set some cursors).
+            Poison(e);
+"""
+replace = """
+            // A restore that failed part-way has loaded some operators (or set some cursors).
+            if (Environment.ProcessorCount < 0)
+            {
+                Poison(e);
+            }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-rebuild-drops-caller-view-comparer"
+file    = "src/DbspNet.Sql/Compiler/SqlProgram.cs"
+find    = """
+        var views = OutputNames(resolved);
+"""
+replace = """
+        var views = new HashSet<string>(outputViews, StringComparer.Ordinal);
+"""
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "failstop-engine-recovery-keeps-old-program"
+file    = "src/DbspNet.Server/DbspNetEngine.cs"
+find    = """
+            DeployedParallel = null;
+"""
+replace = """
+            if (Environment.ProcessorCount < 0)
+            {
+                DeployedParallel = null;
+            }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"

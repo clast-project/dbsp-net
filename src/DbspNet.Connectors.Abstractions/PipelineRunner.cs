@@ -106,12 +106,27 @@ public sealed class PipelineRunner
     /// any. Call once before <see cref="DrainAsync"/> to resume a prior run.</summary>
     public async ValueTask RestoreAsync(CancellationToken cancellationToken = default)
     {
+        ThrowIfPoisoned();
         if (_checkpoint is null)
         {
             return;
         }
 
-        var state = await _checkpoint.TryRestoreAsync(_query.Circuit, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await RestoreCoreAsync(_checkpoint, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            // A restore that failed part-way has loaded some operators (or set some cursors).
+            Poison(e);
+            throw;
+        }
+    }
+
+    private async ValueTask RestoreCoreAsync(ICheckpointStore checkpoint, CancellationToken cancellationToken)
+    {
+        var state = await checkpoint.TryRestoreAsync(_query.Circuit, cancellationToken).ConfigureAwait(false);
         if (state is null)
         {
             return;
@@ -155,17 +170,21 @@ public sealed class PipelineRunner
 
                 // A version may stream several batches; push each (PushArrow copies the
                 // values out, so only one Arrow batch is live at a time), then Step once
-                // — one engine tick per source version.
+                // — one engine tick per source version. A read that fails before the first push
+                // leaves nothing behind, and is retriable; from the first push on, a throw poisons.
+                var touched = false;
                 try
                 {
                     await foreach (var vb in batch.Content.WithCancellation(cancellationToken).ConfigureAwait(false))
                     {
+                        touched = true;
                         b.TableInput.PushArrow(vb.Batch, vb.Weights);
                     }
 
+                    touched = true;
                     _query.Step();
                 }
-                catch (Exception e)
+                catch (Exception e) when (touched)
                 {
                     Poison(e);
                     throw;

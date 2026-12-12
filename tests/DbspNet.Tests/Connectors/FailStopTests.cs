@@ -387,6 +387,11 @@ public sealed class FailStopTests : IDisposable
         await Assert.ThrowsAsync<IOException>(async () => await r.RunBatchAsync());
         Assert.False(r.Poisoned);
 
+        // Content that fails before its first batch has pushed nothing either.
+        source.FailContentFirst = 1;
+        await Assert.ThrowsAsync<IOException>(async () => await r.RunBatchAsync());
+        Assert.False(r.Poisoned);
+
         source.FailContent = 3;
         await Assert.ThrowsAsync<IOException>(async () => await r.RunBatchAsync());
         Assert.True(r.Poisoned);
@@ -405,6 +410,9 @@ public sealed class FailStopTests : IDisposable
 
         /// <summary>The NextAsync call whose content throws after its first batch.</summary>
         public int FailContent { get; set; }
+
+        /// <summary>The NextAsync call whose content throws before its first batch.</summary>
+        public int FailContentFirst { get; set; }
 
         public string Name => inner.Name;
 
@@ -429,6 +437,13 @@ public sealed class FailStopTests : IDisposable
             }
 
             var batch = await inner.NextAsync(from, cancellationToken);
+            if (batch is not null && _calls == FailContentFirst)
+            {
+                FailContentFirst = 0;
+                _calls = 0;
+                return batch with { Content = FailFirst() };
+            }
+
             if (batch is not null && _calls == FailContent)
             {
                 FailContent = 0;
@@ -436,6 +451,18 @@ public sealed class FailStopTests : IDisposable
             }
 
             return batch;
+        }
+
+        // Fails before it yields anything, as a source whose first read fails.
+        private static async IAsyncEnumerable<VersionBatch> FailFirst()
+        {
+            await Task.Yield();
+            if (Environment.ProcessorCount > 0)
+            {
+                throw new IOException("injected: source read failed before the first batch");
+            }
+
+            yield break;
         }
 
         private static async IAsyncEnumerable<VersionBatch> ThenFail(IAsyncEnumerable<VersionBatch> content)
@@ -481,6 +508,74 @@ public sealed class FailStopTests : IDisposable
         await r2.RestoreAsync();
         await r2.DrainAsync();
         Assert.True(Oracle()["totals"].Equals(r2.Query.CurrentView), Show(r2.Query.CurrentView));
+    }
+
+    /// <summary>PipelineRunner: a restore that fails part-way poisons (a new runner restores); a
+    /// version whose content fails before its first batch pushed nothing, so the same runner retries.</summary>
+    [Fact]
+    public async Task PipelineRunner_FailedRestorePoisons_ReadFailureBeforePushIsRetriable()
+    {
+        const string sql = "SELECT a, SUM(b) AS s, COUNT(*) AS c FROM t GROUP BY a";
+        async Task<PipelineRunner> Create(IInputConnector source, ICheckpointStore? store) => await PipelineRunner.CreateAsync(
+            new Catalog(),
+            new (IInputConnector, SqlSchema?)[] { (source, TwoInts()) },
+            cat => PlanToCircuit.Compile(
+                ((SelectPlan)new Resolver(cat).Resolve(DbspNet.Sql.Parser.Parser.ParseStatement(sql))).Query,
+                ArrowSqlSnapshotCodecs.Instance,
+                new CompileOptions { StoredOutput = true }),
+            System.Array.Empty<IOutputConnector>(),
+            store);
+
+        var store = new SnapshotCheckpointStore(new InMemoryTableFileSystem());
+        var first = await Create(new FakeInputConnector("t", TwoInts(), Versions()), store);
+        await first.DrainAsync();
+        await first.CheckpointAsync();
+
+        var r = await Create(new FakeInputConnector("t", TwoInts(), Versions()), new FlakyRestoreStore(store) { Failures = 1 });
+        await Assert.ThrowsAsync<IOException>(async () => await r.RestoreAsync());
+        Assert.IsType<IOException>(r.Fault);
+        await Assert.ThrowsAsync<DbspPoisonedException>(async () => await r.RestoreAsync());
+        await Assert.ThrowsAsync<DbspPoisonedException>(async () => await r.DrainAsync());
+
+        var source = new FlakySource(new FakeInputConnector("t", TwoInts(), Versions())) { FailContentFirst = 2 };
+        var r2 = await Create(source, null);
+        await Assert.ThrowsAsync<IOException>(async () => await r2.DrainAsync());
+        Assert.Null(r2.Fault);
+        await r2.DrainAsync();
+        Assert.True(Oracle()["totals"].Equals(r2.Query.CurrentView), Show(r2.Query.CurrentView));
+    }
+
+    /// <summary>A recovery selects the same output views as the first compile, even when the caller's
+    /// set matched them under another comparer (here, ignoring case).</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task Recover_KeepsOutputViewsNamedInAnotherCase(int workers)
+    {
+        var views = new HashSet<string>(["TOTALS", "Distinct_A"], StringComparer.OrdinalIgnoreCase);
+        var input = new FakeInputConnector("t", TwoInts(), Versions());
+        ProgramRunner r;
+        if (workers == 1)
+        {
+            r = await ProgramRunner.CreateAsync(SqlProgram.Compile(ProgramSql, views), [input], []);
+        }
+        else
+        {
+            Assert.True(SqlProgram.TryCompileParallel(ProgramSql, views, workers, out var pp));
+            r = await ProgramRunner.CreateAsync(pp!, [input], []);
+        }
+
+        try
+        {
+            await r.RunBatchAsync();
+            Assert.Equal(0, await r.RecoverAsync());
+            await r.RunBatchAsync();
+            AssertOracle(v => r.Program is { } p ? p.Outputs[v].CurrentView : r.ParallelProgram!.Outputs[v].CurrentView);
+        }
+        finally
+        {
+            r.ParallelProgram?.Dispose();
+        }
     }
 
     /// <summary>WalRecorder fails stop. The failed tick's input was recorded before its step and stays
@@ -580,6 +675,55 @@ public sealed class FailStopTests : IDisposable
         Assert.Equal(expected, sink);
         engine.DeployedParallel?.Dispose();
     }
+
+    /// <summary>The server releases the old parallel program when a recovery starts: a recovery that
+    /// fails (here, on a damaged snapshot) leaves it unreachable, and a later one succeeds.</summary>
+    [Fact]
+    public async Task DbspNetEngine_FailedRecovery_ReleasesTheOldProgram()
+    {
+        var dir = Path.Combine(_root, "engine-failed-recovery");
+        var inDir = Path.Combine(dir, "t");
+        var snap = Path.Combine(dir, "snap");
+        Directory.CreateDirectory(inDir);
+        using (var table = await EngineeredWood.DeltaLake.Table.DeltaTable.CreateAsync(
+            new EngineeredWood.IO.Local.LocalTableFileSystem(inDir), DbspNet.Arrow.ArrowSchemaBridge.ToArrow(TwoInts()),
+            cancellationToken: CancellationToken.None))
+        {
+            var rows = Versions()[0].Where(r => r.Weight > 0).Select(r => r.Row).ToList();
+            await table.WriteAsync(new[] { ArrowTestData.Batch(TwoInts(), rows) }, EngineeredWood.DeltaLake.Table.DeltaWriteMode.Append, CancellationToken.None);
+        }
+
+        var engine = new DbspNet.Server.DbspNetEngine(2, CheckpointPolicy.EveryBatch);
+        await engine.DeployAsync(new DbspNet.Server.ProgramSpec(
+            ProgramSql, new[] { new DbspNet.Server.InputSpec("t", inDir) }, [], SnapshotDir: snap));
+        engine.Resume();
+        await engine.WaitAsync();
+        var old = WeakDeployed(engine);
+
+        // Damage every file of the snapshot: its restore fails its checksums.
+        foreach (var f in Directory.EnumerateFiles(snap, "*", SearchOption.AllDirectories))
+        {
+            await File.WriteAllBytesAsync(f, [1, 2, 3]);
+        }
+
+        await Assert.ThrowsAnyAsync<Exception>(() => engine.RecoverAsync());
+        Assert.True(engine.GetStats().Poisoned);
+        for (var i = 0; i < 3 && old.IsAlive; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+
+        Assert.False(old.IsAlive, "a failed recovery keeps the old parallel program reachable");
+
+        Directory.Delete(snap, recursive: true);
+        Assert.Equal(0, (await engine.RecoverAsync()).RestoredTick);
+        Assert.False(engine.GetStats().Poisoned);
+        engine.DeployedParallel?.Dispose();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference WeakDeployed(DbspNet.Server.DbspNetEngine engine) => new(engine.DeployedParallel!);
 
     private static List<string> Render(ZSet<StructuralRow, Z64> view) =>
         view.SelectMany(kv => Enumerable.Repeat(string.Join("|", Enumerable.Range(0, kv.Key.Count).Select(i => Convert.ToString(kv.Key[i], System.Globalization.CultureInfo.InvariantCulture))), (int)kv.Value.Value))

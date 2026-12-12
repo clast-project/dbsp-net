@@ -689,12 +689,14 @@ public sealed class ProgramRunner
                 // From the version's first push to the end of its step, a throw leaves input queued or the program
                 // partly stepped: poison (docs/design-robustness.md, Phase 3). A failed read before it is retriable.
                 long? clock;
+                var touched = false;
                 try
                 {
                     long pushTicks = 0;
                     long rows = 0;
                     await foreach (var vb in batch.Content.WithCancellation(cancellationToken).ConfigureAwait(false))
                     {
+                        touched = true;
                         if (_profile is null)
                         {
                             b.TableInput.PushArrow(vb.Batch, vb.Weights);
@@ -724,6 +726,7 @@ public sealed class ProgramRunner
                         _profile.Source(b.Connector.Name).Add(ingestTicks - pushTicks, pushTicks, rows);
                     }
 
+                    touched = true;
                     clock = AdvanceClockForStep();
                     var stepStart = _profile is null && !TickTimes ? 0 : Stopwatch.GetTimestamp();
                     if (DbspNet.Core.Circuit.AllocCensus.Enabled)
@@ -753,7 +756,7 @@ public sealed class ProgramRunner
                     AccumulateIncrementalChanges();
                     AccumulateChangelogs();
                 }
-                catch (Exception e)
+                catch (Exception e) when (touched)
                 {
                     Poison(e);
                     throw;

@@ -365,6 +365,10 @@ public sealed class DbspNetEngine
                 throw new InvalidOperationException("a batch or a recovery is running; wait for it first");
             }
 
+            // The old program goes now: the recovery releases it before building the new one, and a
+            // recovery that fails must not keep it reachable either.
+            DeployedParallel = null;
+
             // Held while recovering, so no batch starts on the half-built program.
             _recovery = RecoverTask(runner, cancellationToken);
         }

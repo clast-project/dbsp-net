@@ -36,10 +36,15 @@ public static class SqlProgram
 
         // The inputs, copied: a recovery compiles again from exactly these (docs/design-robustness.md, Phase 3).
         var sql = statements.ToArray();
-        var views = new HashSet<string>(outputViews, StringComparer.Ordinal);
+        var views = OutputNames(resolved);
         program.Rebuild = () => Compile(sql, views, snapshotCodecs, options, numericStringCoercion, nullCollation, dialect);
         return program;
     }
+
+    // The output views as the program names them, matched as the caller's set matched them (its
+    // comparer may ignore case): a rebuild must select exactly the same views.
+    private static HashSet<string> OutputNames(ResolvedProgram resolved) =>
+        new(resolved.Views.Where(v => v.IsOutput).Select(v => v.ViewName), StringComparer.Ordinal);
 
     /// <summary>
     /// Data-parallel compile of a program onto <paramref name="workers"/> replicas
@@ -71,7 +76,7 @@ public static class SqlProgram
         }
 
         var sql = statements.ToArray();
-        var views = new HashSet<string>(outputViews, StringComparer.Ordinal);
+        var views = OutputNames(resolved);
         compiled!.Rebuild = () =>
             TryCompileParallel(sql, views, workers, out var again, snapshotCodecs, options, numericStringCoercion, nullCollation, dialect)
                 ? again!
