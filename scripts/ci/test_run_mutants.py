@@ -380,14 +380,17 @@ class RunnerTests(unittest.TestCase):
         good = self.shard_results(self.survivors(2), "1/2")
         bad = []
         for k, data in enumerate([[], {"shard": [0, 2]}, {"shard": [5, 2], "results": []},
-                                  {"shard": [0, 2], "invalid": None, "results": [{"verdict": "fail"}]}]):
+                                  {"shard": [0, 2], "invalid": None, "results": [{"verdict": "fail"}]},
+                                  {"shard": [0, 2], "invalid": None, "results": [  # a null where an object belongs
+                                      {"verdict": "fail", "canary": False, "outcome": "survived", "reach": None,
+                                       "expect": "killed", "id": "x", "file": "f", "list": "l", "tests": "t"}]}]):
             bad.append(os.path.join(self.root, f"bad{k}.json"))
             with open(bad[-1], "w") as f:
                 json.dump(data, f)
         titles, warnings = self.file_from(*bad, good)
         self.assertEqual(titles, ["Surviving mutant: s1"])
         self.assertEqual(sum("no readable results" in w for w in warnings), 3, warnings)
-        self.assertEqual(sum("a malformed result" in w for w in warnings), 1, warnings)
+        self.assertEqual(sum("a malformed result" in w for w in warnings), 2, warnings)
         self.assertFalse(any("shard 1 of 2 has no results.json" in w for w in warnings), warnings)
 
     def test_findings_file_one_issue_each_and_a_repeat_comments(self):

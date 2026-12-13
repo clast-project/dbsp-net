@@ -117,7 +117,9 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           pattern: mutation-results-*
-          path: results # results/mutation-results-<shard>/
+          # results/mutation-results-<shard>/, but straight into results/ when only one artifact
+          # matches (download-artifact v8: artifacts.length === 1); the step takes either layout.
+          path: results
 
       - name: Open or update mutation-survivor issues
         env:
@@ -126,6 +128,7 @@ jobs:
         run: |
           shopt -s nullglob
           args=()
+          if [ -f results/results.json ]; then args+=(--file-issues-from results/results.json); fi
           for f in results/*/results.json; do args+=(--file-issues-from "$f"); done
           if [ ${#args[@]} -eq 0 ]; then
             echo "::error::No results.json: no shard of the mutation run got far enough to score anything."

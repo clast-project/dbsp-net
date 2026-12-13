@@ -674,13 +674,17 @@ def issue_title(res):
     return ("Mutant list entry broken: " if res["outcome"] in LIST_ERRORS else "Surviving mutant: ") + res["id"]
 
 
-def file_issues(results, ctx, github):
-    findings = [r for r in results if r["verdict"] == "fail" and not r["canary"]]
-    if not findings:
+def issue_drafts(results, ctx):
+    """(title, body) for each finding. Pure: a malformed result raises here, before anything is filed."""
+    return [(issue_title(r), issue_body(r, ctx)) for r in results if r["verdict"] == "fail" and not r["canary"]]
+
+
+def file_issues(results, ctx, github, drafts=None):
+    drafts = issue_drafts(results, ctx) if drafts is None else drafts
+    if not drafts:
         return
     github.ensure_label()
-    for res in findings:
-        title, text = issue_title(res), issue_body(res, ctx)
+    for title, text in drafts:
         issue = github.find(title)
         if issue is None:
             github.gh("issue", "create", "--title", title, "--label", LABEL, "--body-file", "-",
@@ -721,10 +725,15 @@ def file_issues_from(paths, ctx, github, warn=None):
         if data.get("invalid"):
             problems.append(f"{name} was invalid ({data['invalid']}); none of its results were filed")
             continue
+        # Every issue is drafted before any is filed, so a malformed result (a missing key, a null where
+        # an object belongs) files nothing from its shard, and an error from GitHub is never mistaken
+        # for one.
         try:
-            file_issues(results, ctx, github)
-        except (KeyError, TypeError) as e:
-            problems.append(f"{path}: a malformed result ({e!r}); the rest of {name} was not filed")
+            drafts = issue_drafts(results, ctx)
+        except (KeyError, TypeError, AttributeError, ValueError) as e:
+            problems.append(f"{path}: a malformed result ({e!r}); nothing from {name} was filed")
+            continue
+        file_issues(results, ctx, github, drafts)
     if len(seen) > 1:
         problems.append(f"the results disagree on the shard count ({', '.join(map(str, sorted(seen)))})")
     for n, have in sorted(seen.items()):
