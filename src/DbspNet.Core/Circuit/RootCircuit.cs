@@ -276,6 +276,7 @@ public sealed class RootCircuit
     {
         ArgumentNullException.ThrowIfNull(configure);
         var circuit = new RootCircuit();
+        circuit.Progress = new WorkerProgress(circuit, parallel?.WorkerId ?? 0);
         configure(new CircuitBuilder(circuit, parallel));
         return circuit;
     }
@@ -291,6 +292,7 @@ public sealed class RootCircuit
         lock (SyncRoot)
         {
             ThrowIfPoisoned();
+            Progress.Begin();
             try
             {
                 foreach (var input in _inputs)
@@ -325,11 +327,24 @@ public sealed class RootCircuit
                 {
                     StepFaults.EndStep();
                 }
+
+                // A failed step stays where it failed, for the dump; a healthy one is idle.
+                if (_fault is null)
+                {
+                    Progress.End();
+                }
             }
         }
     }
 
     private Exception? _fault;
+
+    /// <summary>Where this circuit is in its step (docs/design-robustness.md, Phase 3, "Hang
+    /// detection"): written at each operator boundary, read by the hang watch and <c>/stats</c>.</summary>
+    internal WorkerProgress Progress { get; private set; } = null!;
+
+    /// <summary>Where this circuit is now: the operator it steps, or idle (read from any thread).</summary>
+    public WorkerPosition Position => Progress.Position();
 
     /// <summary>The exception a step threw, which poisoned this circuit; null while it is healthy.
     /// A poisoned circuit refuses to step or be checkpointed; restore a new one instead.</summary>
@@ -390,6 +405,7 @@ public sealed class RootCircuit
                     StepSpillProfile.CurrentOp = i;
                 }
 
+                Progress.Operator(i);
                 StepFaults.BeforeOperator(this, i);
                 _operators[i].Step();
                 _relief.AtBoundary();
@@ -416,6 +432,7 @@ public sealed class RootCircuit
                     StepSpillProfile.CurrentOp = i;
                 }
 
+                Progress.Operator(i);
                 StepFaults.BeforeOperator(this, i);
                 _operators[i].Step();
                 if (plan is not null)
@@ -479,6 +496,7 @@ public sealed class RootCircuit
 
             try
             {
+                Progress.Operator(i);
                 StepFaults.BeforeOperator(this, i);
                 _operators[i].Step();
             }

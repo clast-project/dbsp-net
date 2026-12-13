@@ -174,6 +174,14 @@ public sealed class ProgramRunner
     /// <summary>Engine ticks completed so far.</summary>
     public long TickCount => _program.TickCount;
 
+    /// <summary>Where the program's step is now, worker by worker (one entry for a serial program): the
+    /// operator each worker steps, the rendezvous it waits at, and for how long (docs/design-robustness.md,
+    /// Phase 3, "Hang detection"). Safe to read from any thread, during a step too.</summary>
+    public IReadOnlyList<DbspNet.Core.Circuit.WorkerPosition> Progress =>
+        ParallelProgram is { } parallel ? parallel.Circuit.Progress
+        : Program is { } serial ? [serial.Circuit.Position]
+        : [];
+
     /// <summary>Every output view the program materialises — including views computed but
     /// bound to no connector — with its current distinct-row count.</summary>
     public IEnumerable<KeyValuePair<string, long>> ViewRowCounts() => _program.ViewRowCounts();

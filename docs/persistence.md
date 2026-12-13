@@ -409,6 +409,19 @@ Phase 2; `tests/DbspNet.Tests/Persistence/CrashLoops`):
   restart). While a recovery runs, `/resume`, `/wait`, `/deploy` and a second `/recover` are refused,
   and a deploy that was compiling when the recovery started is refused when it would publish its
   program; a deploy is refused while a batch runs too.
+- **A hung parallel step is a failed step** (docs/design-robustness.md, Phase 3, "Hang detection").
+  When every worker waits at a rendezvous and they are not all the same one (a deadlock), the step
+  fails at once with `DbspHangException`, whose message is the dump: each worker's tick, operator and
+  the rendezvous it waits at. With `DBSPNET_STALL_TIMEOUT_SECS` set, a worker that makes no progress
+  (stays in one operator) for that long fails the step the same way, and its thread is abandoned:
+  nothing waits for it, `Dispose` does not join it, and if it ever returns it exits without touching
+  the circuit; until then it keeps its own replica's state alive (`ParallelCircuit.AbandonedWorkers`,
+  `/stats` `abandonedWorkers`). Unset (the default, as in Feldera, which has no hang detection) a slow
+  worker is waited for. Either way the circuit is poisoned and `RecoverAsync` (or `POST /recover`)
+  recovers it like any failed step. A serial or W=1 step is never failed for a hang, since the
+  caller's own thread is the one stuck; `ProgramRunner.Progress` and `/stats` `progress` show where
+  every worker (or the serial circuit) is, during a step too, and a process restart recovers to the
+  last commit.
 - **A failed output write is retried in place.** The engine's state is intact, so the runner does
   not poison; until a `WriteOutputsAsync` succeeds, a commit or checkpoint is refused (the sinks are
   behind, and outputs are written before the batch's commit): an Incremental sink whose write threw is sent the whole view by the next write, and

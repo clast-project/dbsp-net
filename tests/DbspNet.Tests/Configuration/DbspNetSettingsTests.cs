@@ -76,6 +76,14 @@ public partial class DbspNetSettingsTests
         Assert.Contains(name, Assert.Single(Problems((name, value))), StringComparison.Ordinal);
 
     [Fact]
+    public void TheStallTimeout_ParsesAndDefaultsToOff()
+    {
+        // docs/design-robustness.md, Phase 3, "Hang detection": off unless set, as in Feldera.
+        Assert.Null(new DbspNetSettings().StallTimeoutSecs);
+        Assert.Equal(600, Parse(("DBSPNET_STALL_TIMEOUT_SECS", "600")).StallTimeoutSecs);
+    }
+
+    [Fact]
     public void TheIvmBenchServerEnvironment_Parses()
     {
         // ivm-bench docker/docker-compose.benchmark.dbspnet.yml: the server container's environment.
@@ -167,6 +175,8 @@ public partial class DbspNetSettingsTests
     [InlineData("DBSPNET_RUN_COMPRESSION", "zstd1")]
     [InlineData("DBSPNET_READ_HANDLES", "0")]
     [InlineData("DBSPNET_MEMORY_LIMIT_MIB", "0")]
+    [InlineData("DBSPNET_STALL_TIMEOUT_SECS", "0")]
+    [InlineData("DBSPNET_STALL_TIMEOUT_SECS", "ten minutes")]
     public void AnOutOfRangeValue_Fails(string name, string value)
     {
         var problem = Assert.Single(Problems((name, value)));

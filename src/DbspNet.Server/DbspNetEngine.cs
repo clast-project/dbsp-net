@@ -479,7 +479,12 @@ public sealed class DbspNetEngine
                 TickCount: readable ? _runner?.TickCount ?? 0 : 0,
                 Outputs: readable ? OutputStats() : [],
                 Poisoned: fault is not null,
-                Fault: fault?.Message);
+                Fault: fault?.Message,
+
+                // Read during a batch too: a step that hangs shows where (a serial one is never failed
+                // for it; docs/design-robustness.md, Phase 3, "Hang detection").
+                Progress: _recovery is not { IsCompleted: false } ? _runner?.Progress : null,
+                AbandonedWorkers: ParallelCircuit.AbandonedWorkers);
         }
     }
 

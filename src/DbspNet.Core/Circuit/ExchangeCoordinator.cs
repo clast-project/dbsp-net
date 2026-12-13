@@ -60,7 +60,18 @@ internal sealed class ExchangeCoordinator<T> : IExchangeCoordinator
     internal void Wait(CancellationToken abort)
     {
         StepFaults.InExchange();
-        PressureRelief.WaitRelieving(_barrier, PressureRelief.Current, abort);
+
+        // The hang watch reads where each worker waits (docs/design-robustness.md, Phase 3).
+        var progress = WorkerProgress.Current;
+        progress?.EnterWait(WorkerState.AtExchange, _barrier);
+        try
+        {
+            PressureRelief.WaitRelieving(_barrier, PressureRelief.Current, abort);
+        }
+        finally
+        {
+            progress?.ExitWait();
+        }
     }
 
     /// <summary>Read the bucket worker <paramref name="from"/> sent to worker <paramref name="to"/>.</summary>
@@ -76,5 +87,10 @@ internal sealed class ExchangeCoordinator<T> : IExchangeCoordinator
         return payload;
     }
 
-    public void Dispose() => _barrier.Dispose();
+    public void Dispose()
+    {
+        // A worker abandoned by the hang watch may still hold this coordinator: drop the buckets.
+        Array.Clear(_mailbox);
+        _barrier.Dispose();
+    }
 }

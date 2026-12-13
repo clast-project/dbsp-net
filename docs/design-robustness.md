@@ -1059,6 +1059,75 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
 - **Hang detection.** Add a watchdog on parallel steps: if an exchange barrier or a
   worker makes no progress for N seconds, dump each worker's current operator and fail
   the step. That routes it into fail-stop.
+  - **Done (2026-12-12).**
+    - *Survey (before).* A serial step (and W=1, which runs inline) has no rendezvous, so it can only
+      hang in an operator that does not return: a synchronous wait on storage (cold-tail and spine
+      reads, block reads, spill writes, a run writer waiting on its compression, a background decode)
+      or a bug. Recursion is bounded (the fixpoint throws) and never parallel. The WAL writes each
+      tick's input on the caller's thread. At W>1 every rendezvous waited without a timeout: the
+      exchanges (six operators, and a global rank's three) and a data-parallel job's phase sync were
+      released only when a peer *threw*, so a peer that never arrived, or arrived at a different
+      rendezvous, stranded the rest; the controller's go/done waits had no token. `Dispose` joined
+      every worker with no timeout, and `RecoverAsync` disposes first, so even a detected hang could
+      not have been recovered. In the server a hung batch kept `/resume`, `/deploy` and `/recover`
+      refused for ever, and `/stats` said only that a batch was running. A process-wide lock held
+      across I/O on the step path, which would stop a fresh program too: none (the block cache's and
+      read handles' gates are short; the compaction slots are background only).
+    - *Feldera* (`../feldera`): no hang detection. The controller waits for every worker's reply
+      with crossbeam `select()` and no timeout (`dbsp_handle.rs`), which handles a panicking worker
+      (its channel disconnects) but blocks for ever on one that does not return; in-process exchange
+      waits on `Notify` with no timeout; `/dump_profile` queues behind the step; `kill` joins with no
+      timeout. There is no step-timeout setting; the only way out of a hang is killing the process.
+    - *Decisions.* (1) A deadlock detector, always on, no setting: every worker waits, at rendezvous
+      that are not all the same one. A stall detector behind `DBSPNET_STALL_TIMEOUT_SECS`, unset (off)
+      by default as in Feldera: at operator granularity a long operator (the bulk tick, skew, a large
+      heap's gen-2 GC, slow spill) looks exactly like a stall, so any default is a guess. (2) Serial and
+      W=1: progress and dump only, never failed (the caller's own thread is the stuck one; stepping on
+      a separate thread would cost every tick a handoff). (3) The server gets no "abandon" recovery: an
+      undetected hang is a process restart, which lands on the last commit. (4) A stalled worker's
+      thread is abandoned and leaks its replica (about 1/W of the state) until it returns; counted, no
+      cap.
+    - *Built.* Each circuit (each replica, at W>1) keeps its place in the step (`WorkerProgress`):
+      the operator it steps, written at every operator boundary, and the rendezvous it waits at
+      (exchange, phase sync, or "done"), written around every wait. No allocation: w1profile's B/ev is
+      byte-identical on all ten queries. The controlling thread waits for "done" in slices of 100 ms
+      and, between slices, looks at every worker (`HangWatch`):
+      - a *deadlock* is every worker in a live wait (its barrier has not moved on since it arrived)
+        and not all at one barrier; it fails at once, with no timeout. The abort releases the waiters,
+        and the step fails.
+      - a *stall* (with the timeout set) is a worker, not waiting, whose progress has not moved for the
+        timeout. It is abandoned: the hang watch and the worker race to claim its status, so an
+        abandoned worker never touches the circuit again, and it leaves the "done" barrier. The abort
+        releases its peers, and the step fails without it.
+
+      Either throws `DbspHangException` (in the `AggregateException` a parallel step throws), whose
+      message is the dump: the verdict, then each worker's tick, operator (kind and view) and where it
+      waits, with how long it has been there; also written to stderr. The circuit is poisoned, so the
+      runners and the server route it through fail-stop unchanged: 409 until `POST /recover`.
+      `Dispose` does not wake or join an abandoned worker; it drops the other replicas, so the thread
+      keeps only its own. A worker that returns after being abandoned exits at once (a disposed barrier
+      or the cancelled abort is all it can meet), and stops counting. `ProgramRunner.Progress` and the
+      server's `/stats` (`progress`, `abandonedWorkers`) show every worker's place at any time, during a
+      step too, serial included: that is what makes a serial hang visible.
+    - *Tests.* `HangDetectionTests`: a deadlock (a worker leaves its step inside an exchange) fails at
+      once with the dump and recovers to the oracle at W=2 and 3 under each checkpoint policy; a stall
+      (blocked before an operator, or inside an exchange) is abandoned and recovered, released before or
+      after the dispose; without a timeout a stalled worker is waited for; an abandoned worker keeps
+      only its own replica alive (the others are collected while it runs); a phase-sync deadlock fails
+      a data-parallel job; a blocked serial step shows its operator and tick in `Progress`; the server's
+      409, `/stats` and `/recover`. `StepFaultInjectionTests`: a deadlock and a stall at every exchange
+      kind each case builds (a global rank included), at W=2 (and 3 for two cases), in the flat, spine,
+      blocks and forced-spill families, each recovered and run to the end against a serial oracle. No
+      test waits for wall time to pass: a deadlock needs no clock, and a stall's clock (`HangWatch.Now`)
+      is the test's, moved only once the stuck worker's peers are all waiting. Every await that a broken
+      detector would leave hanging is bounded, so a mutant fails rather than hangs. The injection hook
+      (`StepFaults`) gained a phase-sync point and `SkipRest` (a worker leaves its step or job as if it
+      had finished); a hook that blocks is a stuck worker.
+    - *Mutants.* In `tests/mutants/hang.toml`.
+    - *Left out.* A stall in a serial or W=1 step is shown, never failed (decision 2); cancelling a
+      user's long step; recovering the server from an undetected hang without a restart. A worker
+      that never returns keeps its replica's state, and any spill files it goes on writing (swept by
+      the pid lease when the process exits), for the life of the process.
 - **Compiler limits.** Fuzz the parser and compiler with deep nesting, huge IN-lists,
   wide rows and many views. Put bounds on recursion depth, compile time and memory. The
   flat-AST rule for variadic syntax is the precedent.

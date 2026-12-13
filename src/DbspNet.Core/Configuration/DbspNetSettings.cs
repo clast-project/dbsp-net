@@ -112,6 +112,10 @@ public sealed record DbspNetSettings
     /// assume it never does (docs/input-contract.md row A).</summary>
     public bool SignedInputs { get; init; }
 
+    /// <summary><c>DBSPNET_STALL_TIMEOUT_SECS</c>: fail a parallel step when a worker stays in one operator
+    /// this long (docs/design-robustness.md, Phase 3, "Hang detection"); null (the default) never does.</summary>
+    public long? StallTimeoutSecs { get; init; }
+
     // ---- Memory, spilling and residency ---------------------------------------------------
 
     /// <summary><c>DBSPNET_MEMORY_LIMIT_MIB</c>: the limit memory pressure is measured against;
@@ -504,6 +508,8 @@ public sealed record DbspNetSettings
             (s, v) => s with { IngestValidate = Bool(v) }),
         S("SIGNED_INPUTS", "off", "on compiles operators that stay exact when a delete removes a row never inserted (slower); off assumes it never happens, as Feldera does.",
             (s, v) => s with { SignedInputs = Bool(v) }),
+        S("STALL_TIMEOUT_SECS", "unset", "Fail a parallel step (W>1) when a worker makes no progress (stays in one operator) for this many seconds, and abandon its thread; unset never does, as Feldera. A deadlock between workers fails at once either way.",
+            (s, v) => s with { StallTimeoutSecs = Long(v, min: 1) }),
 
         // Memory, spilling and residency.
         S("MEMORY_LIMIT_MIB", "unset", "The limit memory-pressure levels are measured against; unset is the GC's available memory.",
