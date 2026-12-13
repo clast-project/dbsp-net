@@ -826,6 +826,43 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Verify_AFirstStartStoppedBeforeItsManifest_IsANote_NotALostManifest()
+    {
+        // Nightly crash-loops, seed 1907354308: the disk filled while the first start created the
+        // second table's segment-0 file, before the first manifest. The first table's file stays,
+        // empty; nothing was recorded, and the next start begins fresh over it.
+        string[] ddl = ["CREATE TABLE a (id INT NOT NULL)", "CREATE TABLE b (id INT NOT NULL)"];
+        const string Query = "SELECT a.id FROM a JOIN b ON a.id = b.id";
+        var fs = new IncrementalCheckpointTests.FailingFileSystem(new InMemoryTableFileSystem()) { FailAfter = 1 };
+        await Assert.ThrowsAsync<IOException>(async () => await WalRecorder.CreateAsync(Compile(ddl, Query), fs));
+        var left = await fs.ListAsync(string.Empty).ToListAsync();
+        Assert.Equal(["a.0.arrows"], left.Select(f => f.Path));
+        Assert.Equal(0, left[0].Size);
+
+        var report = await CheckpointVerifier.VerifyAsync(fs);
+        Assert.True(report.Ok, string.Join("; ", report.Problems));
+        Assert.Contains(report.Notes, n => n.Contains("first start", StringComparison.Ordinal));
+
+        // The next start begins fresh over it.
+        fs.FailAfter = int.MaxValue;
+        await using (await WalRecorder.CreateAsync(Compile(ddl, Query), fs))
+        {
+        }
+
+        Assert.True((await CheckpointVerifier.VerifyAsync(fs)).Ok);
+
+        // Anything else with no manifest is still a lost one: a segment past 0, or one with bytes.
+        foreach (var (path, bytes) in new[] { ("a.1.arrows", Array.Empty<byte>()), ("a.0.arrows", new byte[] { 1 }) })
+        {
+            var lost = new InMemoryTableFileSystem();
+            await lost.WriteAllBytesAsync("b.0.arrows", Array.Empty<byte>());
+            await lost.WriteAllBytesAsync(path, bytes);
+            report = await CheckpointVerifier.VerifyAsync(lost);
+            Assert.Contains(report.Problems, p => p.Path == "manifest.json" && p.Message.Contains("no WAL manifest", StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
     public async Task Verify_AWalSegmentClosedWithNoTicks_IsChecked()
     {
         string[] ddl = ["CREATE TABLE t (id INT NOT NULL, name VARCHAR)"];

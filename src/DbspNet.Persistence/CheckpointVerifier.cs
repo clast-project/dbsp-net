@@ -62,9 +62,11 @@ public static class CheckpointVerifier
         ArgumentNullException.ThrowIfNull(fs);
         var report = new VerifyReport();
         var all = new List<string>();
+        var sizes = new Dictionary<string, long>(StringComparer.Ordinal);
         await foreach (var e in fs.ListAsync(string.Empty, cancellationToken).ConfigureAwait(false))
         {
             all.Add(e.Path);
+            sizes[e.Path] = e.Size;
         }
 
         if (all.Contains("manifest.json") && !all.Contains(Pointer))
@@ -73,9 +75,21 @@ public static class CheckpointVerifier
             return report;
         }
 
-        // WAL segments with no manifest: a WAL store that lost it, not an empty store.
-        if (!all.Contains(Pointer) && all.FirstOrDefault(IsWalSegment) is { } segment)
+        // WAL segments with no manifest: a WAL store that lost it, not an empty store. Except a
+        // first start's: WalRecorder creates segment 0's files before its first manifest, so a start
+        // that fails in between (a full disk) or is killed there leaves them, empty (the writer
+        // writes nothing before the first tick, and no tick runs before the manifest). Nothing was
+        // recorded, and the next start begins fresh over them.
+        if (!all.Contains(Pointer) && all.Where(IsWalSegment).ToList() is { Count: > 0 } segments)
         {
+            if (segments.All(p => SegmentId(p) == 0 && sizes[p] == 0))
+            {
+                report.Notes.Add(string.Create(CultureInfo.InvariantCulture,
+                    $"{segments.Count} empty WAL segment-0 file(s) and no WAL manifest: a first start that stopped before its first manifest; nothing was recorded"));
+                return report;
+            }
+
+            var segment = segments[0];
             report.Problems.Add(new VerifyProblem("manifest.json", $"missing: WAL segment files exist ('{segment}', ...) but no WAL manifest"));
             return report;
         }
@@ -472,16 +486,15 @@ public static class CheckpointVerifier
     }
 
     // A WAL segment's name: <table>.<segment id>.arrows, at the top level.
-    private static bool IsWalSegment(string path)
-    {
-        if (path.Contains('/', StringComparison.Ordinal) || !path.EndsWith(".arrows", StringComparison.Ordinal))
-        {
-            return false;
-        }
+    private static bool IsWalSegment(string path) =>
+        !path.Contains('/', StringComparison.Ordinal) && path.EndsWith(".arrows", StringComparison.Ordinal) && SegmentId(path) is not null;
 
+    // The id of a <table>.<segment id>.arrows name, or null.
+    private static int? SegmentId(string path)
+    {
         var stem = path[..^".arrows".Length];
         var dot = stem.LastIndexOf('.');
-        return dot > 0 && int.TryParse(stem.AsSpan(dot + 1), NumberStyles.None, CultureInfo.InvariantCulture, out _);
+        return dot > 0 && int.TryParse(stem.AsSpan(dot + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var id) ? id : null;
     }
 
     // Run one check; anything it throws about the data is a problem with that path, not a crash.
