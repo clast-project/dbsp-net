@@ -233,12 +233,21 @@ exemption can go.
 expected number of times, so an engine change that moves a mutant's text fails there and the entry
 is updated in the same PR. A bug fix adds its reverted form as a mutant.
 
+**On a PR.** A PR runs only the lists it changes, plus the canaries (`run_mutants.py --changed`, fed
+the PR's diff against its base). A PR that changes the runner or `mutation.yml` runs the canaries,
+which show the runner still tells a kill from a survivor; its unit tests (`test_run_mutants.py`) run
+in `ci-scripts`. Every list together took 77–130 minutes by December 2026, against the step's
+130-minute limit, so the full run is the weekly one on main; dispatch the workflow by hand for a full
+run on a branch.
+
 **Running it locally.**
 
 ```sh
 python3 scripts/ci/run_mutants.py --check                       # validate the lists, no dotnet
 python3 scripts/ci/run_mutants.py --only join-weight-not-multiplied --only sql-sum-bigint-unchecked  # chosen mutants (plus the canaries)
 python3 scripts/ci/run_mutants.py --confirm-limit 0             # skip whole-suite reruns while iterating
+git diff --name-only origin/main...HEAD > /tmp/changed.txt
+python3 scripts/ci/run_mutants.py --changed /tmp/changed.txt     # what a PR would run
 ```
 
 Results go to `TestResults/mutants` (give two concurrent runs different `--out` directories, and

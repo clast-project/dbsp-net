@@ -616,6 +616,46 @@ class CheckTests(unittest.TestCase):
         self.assertEqual({m["expect"] for m in mutants if m.get("canary")}, {"killed", "survives"})
 
 
+class ChangedListsTests(unittest.TestCase):
+    """A PR runs the lists it changed, plus the canaries."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.root, "tests", "mutants"))
+        for name in ("canary", "hang", "joins"):
+            with open(os.path.join(self.root, "tests", "mutants", name + ".toml"), "w", encoding="utf-8") as f:
+                f.write("")
+
+    def path(self, name):
+        return os.path.join(self.root, "tests", "mutants", name + ".toml")
+
+    def test_a_changed_list_runs_with_the_canaries(self):
+        self.assertEqual(rm.lists_for_changes(["src/X.cs", "tests/mutants/hang.toml\n"], self.root),
+                         [self.path("canary"), self.path("hang")])
+
+    def test_no_changed_list_runs_only_the_canaries(self):
+        self.assertEqual(rm.lists_for_changes(["docs/ci.md", ""], self.root), [self.path("canary")])
+        self.assertEqual(rm.lists_for_changes(["tests/mutants/canary.toml"], self.root), [self.path("canary")])
+
+    def test_a_deleted_list_is_not_run(self):
+        self.assertEqual(rm.lists_for_changes(["tests/mutants/gone.toml", "tests/mutants/joins.toml"], self.root),
+                         [self.path("canary"), self.path("joins")])
+
+    def test_a_runner_or_workflow_change_runs_only_the_canaries(self):
+        self.assertEqual(rm.lists_for_changes(["scripts/ci/run_mutants.py", ".github/workflows/mutation.yml"], self.root),
+                         [self.path("canary")])
+
+    def test_changed_picks_the_lists_unless_some_are_named(self):
+        changed = os.path.join(self.root, "changed.txt")
+        with open(changed, "w", encoding="utf-8") as f:
+            f.write("tests/mutants/hang.toml\n")
+        picked = rm.parse_args(["--changed", changed])["lists"]
+        self.assertEqual([os.path.relpath(p, rm.ROOT) for p in picked],
+                         [os.path.join("tests", "mutants", "canary.toml"), os.path.join("tests", "mutants", "hang.toml")])
+        self.assertEqual(rm.parse_args(["--changed", changed, "a.toml"])["lists"], ["a.toml"])
+        self.assertEqual(rm.parse_args([])["lists"], sorted(glob.glob(os.path.join(rm.ROOT, "tests", "mutants", "*.toml"))))
+
+
 class ParsingTests(unittest.TestCase):
     def test_tests_run_sums_assemblies_and_reads_no_match(self):
         out = ("Passed!  - Failed:     0, Passed:     4, Skipped:     0, Total:     4, Duration: 1 s - A.dll\n"
