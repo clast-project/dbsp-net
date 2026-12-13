@@ -204,6 +204,20 @@ public class ZSetTests
         Gen.Select(Gen.OneOfConst("a", "b", "c", "d"), GenWeight);
 
     [Fact]
+    public void InlineGroup_MergedWithItsOwnKey_AddsTheWeights()
+    {
+        // The inline fast path for a one-entry delta on the same key. The property test below
+        // reaches it in only ~4% of its samples (missing it in ~2% of runs), so pin it here.
+        var group = ZSet.Singleton("a", new Z64(2));
+        group.MergeInPlace(ZSet.Singleton("a", new Z64(3)));
+        Assert.Equal(ZSet.Singleton("a", new Z64(5)), group);
+
+        group.MergeInPlace(ZSet.Singleton("a", new Z64(-5)));
+        Assert.True(group.IsEmpty);
+        Assert.Equal(0, group.Count);
+    }
+
+    [Fact]
     public void InlineGroups_MergeAndReadLikeADictionary()
     {
         // A group born inline (Singleton, or Clone of a one-entry set — how an indexed
