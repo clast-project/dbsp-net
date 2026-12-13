@@ -246,14 +246,14 @@ file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
 find    = """
                 if (Interlocked.CompareExchange(ref _status[worker], Failed, Running) != Running)
                 {
-                    AbandonedReturned();
+                    AbandonedReturned(replica);
                     return;
                 }
 """
 replace = """
                 if (Interlocked.CompareExchange(ref _status[worker], Failed, Running) != Running && Environment.ProcessorCount < 0)
                 {
-                    AbandonedReturned();
+                    AbandonedReturned(replica);
                     return;
                 }
 """
@@ -540,6 +540,38 @@ replace = """
                 port.Detach();
             }
         }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "hang-stats-read-outputs-during-batch"
+file    = "src/DbspNet.Server/DbspNetEngine.cs"
+find    = """
+                Outputs: readable && !batchRunning ? OutputStats() : [],
+"""
+replace = """
+                Outputs: readable ? OutputStats() : [],
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "hang-returned-worker-keeps-state"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = """
+        replica.DropState();
+        WorkerProgress.Current = null;
+"""
+replace = """
+        if (Environment.ProcessorCount < 0)
+        {
+            replica.DropState();
+        }
+
+        WorkerProgress.Current = null;
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"

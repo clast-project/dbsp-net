@@ -549,6 +549,74 @@ public sealed class HangDetectionTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Two workers abandoned in one data-parallel job (W=3), its closure holding every replica's handles:
+    /// when one returns while the other stays stuck, the returned one drops its own replica's state, so the
+    /// stuck closure keeps only the stuck worker's.
+    /// </summary>
+    [Fact]
+    public void Stall_TwoAbandoned_TheOneThatReturns_DropsItsState()
+    {
+        var abandonedBefore = ParallelCircuit.AbandonedWorkers;
+        var first = new HangHarness.Block();
+        var second = new HangHarness.Block();
+        try
+        {
+            var ops = StallAJobOnTwo(first, second);
+            Assert.Equal(abandonedBefore + 2, ParallelCircuit.AbandonedWorkers);
+
+            first.Release();
+            HangHarness.WaitUntil(() => ParallelCircuit.AbandonedWorkers == abandonedBefore + 1, "worker 1 to exit");
+            HangHarness.Collect(() => ops[0].All(o => !o.IsAlive) && ops[1].All(o => !o.IsAlive));
+            Assert.All(ops[0], o => Assert.False(o.IsAlive, "the healthy replica's operator is still reachable"));
+            Assert.All(ops[1], o => Assert.False(o.IsAlive, "the returned worker's operator is still reachable"));
+            Assert.Contains(ops[2], o => o.IsAlive);
+
+            second.Release();
+            HangHarness.WaitUntil(() => ParallelCircuit.AbandonedWorkers == abandonedBefore, "worker 2 to exit");
+            StepFaults.Hook = null;
+            HangHarness.Collect(() => ops[2].All(o => !o.IsAlive));
+            Assert.All(ops[2], o => Assert.False(o.IsAlive, "the last abandoned replica is still reachable after its thread exited"));
+        }
+        finally
+        {
+            first.Dispose();
+            second.Dispose();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private WeakReference[][] StallAJobOnTwo(HangHarness.Block first, HangHarness.Block second)
+    {
+        var views = new List<IntegratedViewHandle<long>>();
+        var circuit = ParallelCircuit.Build(3, b =>
+        {
+            var (_, s) = b.ZSetInput<long, Z64>("in");
+            var (o, view) = b.Integrate(b.Filter(s, x => x >= 0));
+            views.Add(view);
+            b.Output(o, "out");
+        });
+        object[] handles = [.. views];
+        views.Clear();
+        var ops = circuit.Replicas.Select(c => c.Operators.Select(o => new WeakReference(o)).ToArray()).ToArray();
+        first.Arm(tick: 0, op: -1, worker: 1, StepFaultPoint.InPhaseSync);
+        second.Arm(tick: 0, op: -1, worker: 2, StepFaultPoint.InPhaseSync);
+        HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(5);
+        var job = Task.Run(() => circuit.RunDataParallel((w, sync) =>
+        {
+            sync.Sync();
+            GC.KeepAlive(handles[w]);
+        }));
+        first.WaitEntered();
+        second.WaitEntered();
+        HangHarness.WaitUntil(() => circuit.Progress[0].State == WorkerState.AtPhaseSync, "worker 0 to wait");
+        _harness.MoveClock();
+        var e = Assert.Throws<AggregateException>(() => HangHarness.Bounded(job).GetAwaiter().GetResult());
+        Assert.Equal([1, 2], Assert.IsType<DbspHangException>(e.InnerExceptions[0]).Abandoned);
+        circuit.Dispose();
+        return ops;
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private WeakReference[][] StallAJob(HangHarness.Block block, string held)
     {
@@ -634,6 +702,59 @@ public sealed class HangDetectionTests : IDisposable
 
     /// <summary>The server: a hung batch answers like a failed one, 409 with the dump until POST /recover;
     /// /stats shows each worker's progress.</summary>
+    /// <summary>
+    /// <c>/stats</c> during a batch does not touch the workers: a parallel output's first row count runs a
+    /// data-parallel job, which would overwrite the stepping workers' job. A batch blocked in its first
+    /// step (no stall timeout: it is waited for) is inspected while it waits; the outputs are left out,
+    /// the progress shows the blocked worker, and once released the batch completes normally.
+    /// </summary>
+    [Fact]
+    public async Task DbspNetEngine_StatsDuringABatch_LeaveTheWorkersAlone()
+    {
+        var inDir = Path.Combine(_root, "t");
+        var outDir = Path.Combine(_root, "by_b");
+        Directory.CreateDirectory(inDir);
+        Directory.CreateDirectory(outDir);
+        using var table = await EngineeredWood.DeltaLake.Table.DeltaTable.CreateAsync(
+            new EngineeredWood.IO.Local.LocalTableFileSystem(inDir), DbspNet.Arrow.ArrowSchemaBridge.ToArrow(FailStopTests.TwoInts()),
+            cancellationToken: CancellationToken.None);
+        var rows = FailStopTests.Versions()[0].Where(x => x.Weight > 0).Select(x => x.Row).ToList();
+        await table.WriteAsync(
+            new[] { ArrowTestData.Batch(FailStopTests.TwoInts(), rows) }, EngineeredWood.DeltaLake.Table.DeltaWriteMode.Append, CancellationToken.None);
+
+        var engine = new DbspNet.Server.DbspNetEngine(2, CheckpointPolicy.EveryBatch);
+        string[] sql = [.. FailStopTests.ProgramSql, "CREATE VIEW by_b AS SELECT b, COUNT(*) AS c FROM t GROUP BY b"];
+        await engine.DeployAsync(new DbspNet.Server.ProgramSpec(
+            sql, new[] { new DbspNet.Server.InputSpec("t", inDir) }, new[] { new DbspNet.Server.OutputSpec("by_b", outDir) },
+            SnapshotDir: Path.Combine(_root, "snap")));
+        using var block = new HangHarness.Block();
+        try
+        {
+            var replica = engine.DeployedParallel!.Circuit.Replicas[0];
+            block.Arm(tick: 0, replica.Operators.Count - 1, worker: 1, StepFaultPoint.BeforeOperator);
+            engine.Resume();
+            block.WaitEntered();
+
+            var stats = await HangHarness.Bounded(Task.Run(engine.GetStats));
+            Assert.True(stats.BatchRunning);
+            Assert.Empty(stats.Outputs);
+            Assert.Equal(WorkerState.Running, stats.Progress![1].State);
+            Assert.Equal(replica.Operators.Count - 1, stats.Progress[1].Operator);
+
+            block.Release();
+            await HangHarness.Bounded(engine.WaitAsync());
+            stats = engine.GetStats();
+            Assert.False(stats.Poisoned);
+            Assert.False(stats.BatchRunning);
+            Assert.Contains(stats.Outputs, o => o.View == "by_b" && o.Rows > 0);
+        }
+        finally
+        {
+            block.Release();
+            engine.DeployedParallel?.Dispose();
+        }
+    }
+
     [Fact]
     public async Task DbspNetEngine_Hang_RefusesResume_UntilRecover()
     {
@@ -749,6 +870,8 @@ internal sealed class HangHarness : IDisposable
 
     /// <summary>Fail rather than hang when detection is broken: a passing run is done long before.</summary>
     public static async Task Bounded(Task task) => await task.WaitAsync(TimeSpan.FromMinutes(2));
+
+    public static async Task<T> Bounded<T>(Task<T> task) => await task.WaitAsync(TimeSpan.FromMinutes(2));
 
     /// <summary>The worker waits at a rendezvous (an exchange, or "done"): it will not move again until
     /// its peers do. Move the test clock only when every peer of a stuck worker is here, or a peer still

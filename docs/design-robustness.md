@@ -1119,10 +1119,14 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
       and every handle built for them (inputs, outputs, integrated views, which hollow out), so the
       thread keeps only its own replica's state. A data-parallel job's closure on the stuck thread's
       stack can hold every replica's handles: an ingest's holds the input handles, each holding its
-      circuit; an output's row count holds the integrated views, each holding its operator. A worker that returns after being abandoned exits at once (a disposed barrier
+      circuit; an output's row count holds the integrated views, each holding its operator. An
+      abandoned worker that returns drops its own replica's state the same way before it exits, so a
+      second abandoned worker still stuck holding every replica's handles keeps only its own. A worker that returns after being abandoned exits at once (a disposed barrier
       or the cancelled abort is all it can meet), and stops counting. `ProgramRunner.Progress` and the
       server's `/stats` (`progress`, `abandonedWorkers`) show every worker's place at any time, during a
-      step too, serial included: that is what makes a serial hang visible.
+      step too, serial included: that is what makes a serial hang visible. `/stats` leaves the output
+      row counts out while a batch runs: a parallel output's first count runs a job on the workers,
+      which would overwrite the job of a step in flight (or hung).
     - *Tests.* `HangDetectionTests`: a deadlock (a worker leaves its step inside an exchange) fails at
       once with the dump and recovers to the oracle at W=2 and 3 under each checkpoint policy; a stall
       (blocked before an operator, or inside an exchange) is abandoned and recovered, released before or

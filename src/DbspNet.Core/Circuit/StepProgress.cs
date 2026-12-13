@@ -230,10 +230,17 @@ internal sealed class WorkerProgress
         var seconds = Stopwatch.GetElapsedTime(Volatile.Read(ref _since)).TotalSeconds;
         string? name = null;
         string? view = null;
-        if (op >= 0 && op < _circuit.Operators.Count)
+        try
         {
-            name = OperatorKind(_circuit.Operators[op]);
-            view = _circuit.OperatorLabel(op);
+            if (op >= 0 && op < _circuit.Operators.Count)
+            {
+                name = OperatorKind(_circuit.Operators[op]);
+                view = _circuit.OperatorLabel(op);
+            }
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            // An abandoned worker that returned dropped its replica's operators while this read them.
         }
 
         // A step in progress is on its next tick; finished (or idle, or in a job before the step) it

@@ -422,7 +422,8 @@ Phase 2; `tests/DbspNet.Tests/Persistence/CrashLoops`):
   worker is waited for. Either way the circuit is poisoned and `RecoverAsync` (or `POST /recover`)
   recovers it like any failed step. A serial or W=1 step is never failed for a hang, since the
   caller's own thread is the one stuck; `ProgramRunner.Progress` and `/stats` `progress` show where
-  every worker (or the serial circuit) is, during a step too, and a process restart recovers to the
+  every worker (or the serial circuit) is, during a step too (`/stats` leaves the output row counts
+  out while a batch runs, so reading it never touches the workers), and a process restart recovers to the
   last commit.
 - **A failed output write is retried in place.** The engine's state is intact, so the runner does
   not poison; until a `WriteOutputsAsync` succeeds, a commit or checkpoint is refused (the sinks are

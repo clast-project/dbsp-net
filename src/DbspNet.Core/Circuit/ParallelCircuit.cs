@@ -696,8 +696,9 @@ public sealed class ParallelCircuit : IDisposable
     private void WorkerLoop(int worker)
     {
         var barrier = _barrier!;
-        var progress = _replicas[worker].Progress;
-        var relief = _replicas[worker].Relief;
+        var replica = _replicas[worker];
+        var progress = replica.Progress;
+        var relief = replica.Relief;
         WorkerProgress.Current = progress;
         while (true)
         {
@@ -722,7 +723,7 @@ public sealed class ParallelCircuit : IDisposable
                 // circuit's again (it may be disposed by now).
                 if (Interlocked.CompareExchange(ref _status[worker], Failed, Running) != Running)
                 {
-                    AbandonedReturned();
+                    AbandonedReturned(replica);
                     return;
                 }
 
@@ -737,7 +738,7 @@ public sealed class ParallelCircuit : IDisposable
 
             if (Interlocked.CompareExchange(ref _status[worker], Finished, Running) == Abandoned)
             {
-                AbandonedReturned();
+                AbandonedReturned(replica);
                 return;
             }
 
@@ -750,7 +751,7 @@ public sealed class ParallelCircuit : IDisposable
             catch (OperationCanceledException)
             {
                 // Abandoned while it relieved the pressure (a stuck spill): it left the barrier.
-                AbandonedReturned();
+                AbandonedReturned(replica);
                 return;
             }
             finally
@@ -762,9 +763,12 @@ public sealed class ParallelCircuit : IDisposable
         }
     }
 
-    // An abandoned worker's thread came back: it exits, and stops counting.
-    private static void AbandonedReturned()
+    // An abandoned worker's thread came back: it drops its own replica's state (another abandoned worker,
+    // still stuck, may hold this replica's handles in a job's closure; Dispose skips abandoned replicas,
+    // and nothing reads a poisoned one), exits, and stops counting.
+    private static void AbandonedReturned(RootCircuit replica)
     {
+        replica.DropState();
         WorkerProgress.Current = null;
         Interlocked.Decrement(ref s_abandonedAlive);
     }
