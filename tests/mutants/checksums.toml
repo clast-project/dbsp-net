@@ -246,9 +246,35 @@ expect  = "killed"
 [[mutant]]
 id      = "verify-wal-without-manifest-ok"
 file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
-find    = "if (!all.Contains(Pointer) && all.FirstOrDefault(IsWalSegment) is { } segment)"
-replace = "if (Environment.ProcessorCount < 0 && all.FirstOrDefault(IsWalSegment) is { } segment)"
+find    = "if (!all.Contains(Pointer) && segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0)) is { } segment)"
+replace = "if (Environment.ProcessorCount < 0 && segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0)) is { } segment)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.EveryFlippedByte_InAWal"
+expect  = "killed"
+
+# A first start's leftovers (empty segment-0 files, no manifest) are a note; any other segment
+# file without a manifest is still a lost one, and the note does not end the check.
+[[mutant]]
+id      = "verify-wal-leftover-with-bytes-ok"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0))"
+replace = "segments.FirstOrDefault(p => !(SegmentId(p) == 0))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.Verify_AFirstStartStoppedBeforeItsManifest"
+expect  = "killed"
+
+[[mutant]]
+id      = "verify-wal-leftover-past-segment-0-ok"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0))"
+replace = "segments.FirstOrDefault(p => !(sizes[p] == 0))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.Verify_AFirstStartStoppedBeforeItsManifest"
+expect  = "killed"
+
+[[mutant]]
+id      = "verify-wal-leftover-note-ends-the-check"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "a first start that stopped before its first manifest; nothing was recorded\"));"
+replace = "a first start that stopped before its first manifest; nothing was recorded\")); return report;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.Verify_AFirstStartStoppedBeforeItsManifest"
 expect  = "killed"
 
 [[mutant]]

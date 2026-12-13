@@ -242,7 +242,8 @@ cross-reference, without compiling a program; it also checks the journal (sealed
 the current snapshot, or from tick zero when nothing is committed, as recovery replays it; an
 interrupted write's temporary is a note), and a WAL store if the directory is one (every closed
 segment, with ticks or without; WAL segment files with no WAL manifest are a problem, not an empty
-store; a segment file for a table the manifest does not list is a problem, one with an id it does
+store, except empty segment-0 files alone, which a first start leaves when it fails or is killed
+before its first manifest (a note: nothing was recorded, and the next start begins fresh over them; the rest of the store is still checked); a segment file for a table the manifest does not list is a problem, one with an id it does
 not name is a note, since a pruned segment's delete is best effort and replay ignores it). It reports files a manifest lists that are missing, files in a snapshot directory no
 manifest lists, incomplete snapshot directories (an interrupted write; a note), and run files no
 snapshot names (a note). `--quick` reads manifests, run footers and cross-references only, and
