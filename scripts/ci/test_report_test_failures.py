@@ -85,6 +85,33 @@ class ReportTests(unittest.TestCase):
         [cases] = by_key.values()
         self.assertIn("hit its time limit", cases[0][2])
 
+    def test_aborted_shards_of_one_job_share_the_job_issue_and_name_the_shard(self):
+        # nightly crash-loops: five shards per arch; each aborted shard files under crash-loops-<arch>.
+        s2 = write_run(self.tmp.name, "nightly-crash-loops-x64-shard2", None, 124)
+        s5 = write_run(self.tmp.name, "nightly-crash-loops-x64-shard5", None, 124)
+        arm = write_run(self.tmp.name, "nightly-crash-loops-arm64-shard1", None, 124)
+        os.environ["REPORT_JOB"] = "nightly"
+        os.environ["GITHUB_WORKFLOW"] = "Nightly"
+        try:
+            by_key, summary = r.collect([f"crash-loops-x64-shard2={s2}", f"crash-loops-x64-shard5={s5}",
+                                         f"crash-loops-arm64-shard1={arm}"])
+        finally:
+            del os.environ["REPORT_JOB"], os.environ["GITHUB_WORKFLOW"]
+        # The titles #41 and #42 were filed under before the job was split.
+        self.assertEqual(sorted(by_key), ["Nightly / nightly (crash-loops-arm64) aborted",
+                                          "Nightly / nightly (crash-loops-x64) aborted"])
+        x64 = by_key["Nightly / nightly (crash-loops-x64) aborted"]
+        self.assertEqual([c[0] for c in x64], ["crash-loops-x64-shard2", "crash-loops-x64-shard5"])
+        self.assertIn("**Where:** crash-loops-x64-shard2, crash-loops-x64-shard5",
+                      r.failure_text(r.run_context(), x64))
+        self.assertTrue(any(s.startswith("- **crash-loops-x64-shard5**: test step exited 124") for s in summary), summary)
+
+    def test_a_failed_test_in_a_shard_files_under_the_test_not_the_shard(self):
+        d = write_run(self.tmp.name, "nightly-crash-loops-x64-shard3", TRX, 1)
+        by_key, _ = r.collect([f"crash-loops-x64-shard3={d}"])
+        self.assertEqual(sorted(by_key), ["N.C.Flaky", "N.C.Theory", "N.Q.Quarantined"])
+        self.assertEqual(by_key["N.C.Flaky"][0][0], "crash-loops-x64-shard3")
+
     def test_a_truncated_trx_is_skipped_and_the_exit_code_still_records_the_run(self):
         d = write_run(self.tmp.name, "test-results-x64", TRX[:400], 124)
         with open(os.path.join(d, "other.trx"), "w") as f:

@@ -76,6 +76,25 @@ public partial class DbspNetSettingsTests
         Assert.Contains(name, Assert.Single(Problems((name, value))), StringComparison.Ordinal);
 
     [Fact]
+    public void TheNightlyCrashShard_Parses()
+    {
+        // .github/workflows/nightly.yml, crash-loops: shard k of n, 1-based.
+        Assert.Equal((3, 5), Parse(("DBSPNET_CRASH_SHARD", "3/5")).CrashShard);
+        Assert.Equal((1, 1), Parse(("DBSPNET_CRASH_SHARD", "1/1")).CrashShard);
+        Assert.Null(new DbspNetSettings().CrashShard); // unset: every loop
+    }
+
+    [Theory]
+    [InlineData("0/5")]
+    [InlineData("6/5")]
+    [InlineData("5")]
+    [InlineData("1/2/3")]
+    [InlineData("-1/5")]
+    [InlineData("a/b")]
+    public void ACrashShardOutOfRange_Fails(string value) =>
+        Assert.Contains("DBSPNET_CRASH_SHARD", Assert.Single(Problems(("DBSPNET_CRASH_SHARD", value))), StringComparison.Ordinal);
+
+    [Fact]
     public void TheStallTimeout_ParsesAndDefaultsToOff()
     {
         // docs/design-robustness.md, Phase 3, "Hang detection": off unless set, as in Feldera.

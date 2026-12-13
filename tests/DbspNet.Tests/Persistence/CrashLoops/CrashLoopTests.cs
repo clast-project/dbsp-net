@@ -18,7 +18,8 @@ namespace DbspNet.Tests.Persistence.CrashLoops;
 /// <c>DBSPNET_RANDOM_PROGRAMS</c> and <c>DBSPNET_RANDOM_SEED</c>: each configuration then runs
 /// <c>max(1, n / 200)</c> loops from that seed (loop i has seed base + i), and also kills on a timer
 /// from the parent; a failure prints its seed, and that seed with <c>DBSPNET_RANDOM_PROGRAMS=1</c>
-/// replays it.
+/// replays it. <c>DBSPNET_CRASH_SHARD=k/n</c> runs only loops i with <c>i mod n = k - 1</c>, so n jobs
+/// split the loops evenly and each still runs every configuration and test.
 /// </remarks>
 [Trait("Category", "CrashLoops")]
 public sealed class CrashLoopTests(ITestOutputHelper output)
@@ -48,12 +49,16 @@ public sealed class CrashLoopTests(ITestOutputHelper output)
     internal static CrashConfig Config(string name) => Configs.Single(c => c.Name == name);
 
     /// <summary>The loops a configuration runs, and their seeds.</summary>
-    internal static IEnumerable<int> Seeds()
+    internal static IEnumerable<int> Seeds() => Seeds(DbspNetSettings.Current);
+
+    /// <summary>The loops <paramref name="settings"/> run: loop i has seed base + i, and a shard
+    /// k/n keeps the loops with i mod n = k - 1 (none, when there are fewer than k loops).</summary>
+    internal static IEnumerable<int> Seeds(DbspNetSettings settings)
     {
-        var settings = DbspNetSettings.Current;
         var loops = settings.RandomPrograms is { } n ? Math.Max(1, n / 200) : 1;
         var seed = settings.RandomSeed is { } s ? unchecked((int)s) : PrSeed;
-        return Enumerable.Range(0, loops).Select(i => unchecked(seed + i));
+        var (k, count) = settings.CrashShard ?? (1, 1);
+        return Enumerable.Range(0, loops).Where(i => i % count == k - 1).Select(i => unchecked(seed + i));
     }
 
     internal static bool Nightly => DbspNetSettings.Current.RandomPrograms is not null;
@@ -489,5 +494,32 @@ public sealed class CrashStepFaultTests(ITestOutputHelper output)
 
         output.WriteLine($"{recoveries} of {attempts} launches recovered in process");
         Assert.True(recoveries * 2 >= attempts, $"only {recoveries} of {attempts} launches recovered in process");
+    }
+}
+
+/// <summary>The nightly's split of the crash loops across jobs (<c>DBSPNET_CRASH_SHARD</c>).</summary>
+public sealed class CrashShardTests
+{
+    [Fact]
+    public void TheShards_SplitTheLoopsEvenly_AndCoverEachOnce()
+    {
+        // .github/workflows/nightly.yml, crash-loops: 2000 programs (10 loops) over 5 shards.
+        var all = CrashLoopTests.Seeds(new DbspNetSettings { RandomPrograms = 2000, RandomSeed = 49038439898 }).ToList();
+        Assert.Equal(10, all.Count);
+        var shards = Enumerable.Range(1, 5)
+            .Select(k => CrashLoopTests.Seeds(new DbspNetSettings { RandomPrograms = 2000, RandomSeed = 49038439898, CrashShard = (k, 5) }).ToList())
+            .ToList();
+        Assert.All(shards, s => Assert.Equal(2, s.Count));
+        Assert.Equal(all, shards.SelectMany(s => s).Order());
+    }
+
+    [Fact]
+    public void AShardPastTheLastLoop_RunsNone()
+    {
+        var s = new DbspNetSettings { RandomPrograms = 600, RandomSeed = 7 }; // 3 loops
+        Assert.Equal([7], CrashLoopTests.Seeds(s with { CrashShard = (1, 5) }));
+        Assert.Equal([9], CrashLoopTests.Seeds(s with { CrashShard = (3, 5) }));
+        Assert.Empty(CrashLoopTests.Seeds(s with { CrashShard = (4, 5) }));
+        Assert.Equal([CrashLoopTests.PrSeed], CrashLoopTests.Seeds(new DbspNetSettings())); // PR CI: one fixed loop
     }
 }

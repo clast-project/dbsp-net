@@ -14,7 +14,9 @@ else stdout). With --file-issues it also opens one issue per failed test (label 
 "Flaky test: Namespace.Class.Method"), or comments on the open one, or reopens and comments on a
 closed one. A quarantined test's comment goes to the issue its trait names (quarantine.py --json).
 A test step that failed with no failed test in its TRX (a crash, a hang killed by the timeout) is
-recorded the same way, under "Flaky test: <workflow> / <job> aborted".
+recorded the same way, under "Flaky test: <workflow> / <job> (<label>) aborted"; a label ending in
+-shard<k> (one shard of a job split across several) files under the label without it, so every
+shard of the job shares one issue, and the shard is named in its "Where" line.
 --dry-run prints the gh commands instead of running them.
 
 The script reports; it never decides the run's result. The job that runs it fails or passes on its own
@@ -99,6 +101,9 @@ def git_head():
         return "unknown"
 
 
+SHARD = re.compile(r"-shard\d+$")
+
+
 def collect(dirs):
     """{key: [(label, test name, message, stack)]}, plus the markdown summary lines."""
     by_key, summary = {}, []
@@ -119,7 +124,7 @@ def collect(dirs):
             summary.extend(f"  - `{name}`" for name, _, _ in failures)
         elif code not in (None, 0):
             ctx = run_context()
-            key = f"{ctx['workflow']} / {os.environ.get('REPORT_JOB', 'test')} ({label}) aborted"
+            key = f"{ctx['workflow']} / {os.environ.get('REPORT_JOB', 'test')} ({SHARD.sub('', label)}) aborted"
             by_key.setdefault(key, []).append(
                 (label, key, (f"The test run hit its time limit (exit {code}): a hang, or a run far slower than usual."
                  if code in (124, 137) else

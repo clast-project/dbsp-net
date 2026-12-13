@@ -337,21 +337,24 @@ jobs:
   # new seed, plus timer kills. Loop i has seed base + i; a failure prints its seed and every launch,
   # and DBSPNET_RANDOM_SEED=<seed> DBSPNET_RANDOM_PROGRAMS=1 replays it. The real full-disk test uses
   # a tmpfs mounted with the runners' passwordless sudo.
+  # The loops are split across five shards per arch (DBSPNET_CRASH_SHARD=k/5: loop i runs in shard
+  # i mod 5 + 1, two each), so every shard runs every configuration and test class and the shards
+  # take about the same time. One job held 45 minutes until #39 (Delta configurations) and #40
+  # (step faults) roughly doubled the suite. A shard takes about 10 minutes; its 30-minute step
+  # limit is for a hang. A shard's abort files under its arch's issue (crash-loops-<arch>).
   crash-loops:
-    name: crash-loops (${{ matrix.arch }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    name: crash-loops (${{ matrix.arch }}, ${{ matrix.shard }}/5)
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            arch: x64
-          - os: ubuntu-24.04-arm
-            arch: arm64
+        arch: [x64, arm64]
+        shard: [1, 2, 3, 4, 5]
     env:
       DBSPNET_RANDOM_PROGRAMS: "2000"
       DBSPNET_RANDOM_SEED: ${{ github.run_id }}
+      DBSPNET_CRASH_SHARD: ${{ matrix.shard }}/5
     steps:
       - uses: actions/checkout@v7
 
@@ -370,16 +373,16 @@ jobs:
 
       - name: Test (crash loops)
         run: |
-          echo "### crash loops (${{ matrix.arch }}): seed $DBSPNET_RANDOM_SEED, $((DBSPNET_RANDOM_PROGRAMS / 200)) loops per configuration" >> "$GITHUB_STEP_SUMMARY"
+          echo "### crash loops (${{ matrix.arch }}, shard $DBSPNET_CRASH_SHARD): seed $DBSPNET_RANDOM_SEED, the loops i with i mod 5 = $(( ${{ matrix.shard }} - 1 )) of $((DBSPNET_RANDOM_PROGRAMS / 200)) per configuration" >> "$GITHUB_STEP_SUMMARY"
           mkdir -p TestResults
           status=0
-          timeout --kill-after=1m 45m \
+          timeout --kill-after=1m 30m \
             dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Category=CrashLoops&Flaky!~#" \
             --logger "trx;LogFileName=results.trx" --logger "console;verbosity=detailed" \
             --results-directory TestResults || status=$?
           echo "$status" > TestResults/test-exit-code.txt
           if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
-            echo "::error::The test run hit its 45-minute limit (exit $status)."
+            echo "::error::The test run hit its 30-minute limit (exit $status)."
           fi
           exit $status
 
@@ -387,7 +390,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: nightly-crash-loops-${{ matrix.arch }}
+          name: nightly-crash-loops-${{ matrix.arch }}-shard${{ matrix.shard }}
           path: TestResults
           if-no-files-found: warn
 
@@ -629,6 +632,6 @@ jobs:
             [ -d "$d" ] || continue
             d=${d%/}
             label=${d#results/}
-            dirs+=("${label#nightly-}=$d")  # forced, forced-critical, random-programs-<arch>, corruption-<arch>, sqllogictest-<arch>, quarantined-<arch>
+            dirs+=("${label#nightly-}=$d")  # forced, forced-critical, random-programs-<arch>, corruption-<arch>, crash-loops-<arch>-shard<k>, sqllogictest-<arch>, quarantined-<arch>
           done
           python3 scripts/ci/report_test_failures.py --file-issues "${dirs[@]}"

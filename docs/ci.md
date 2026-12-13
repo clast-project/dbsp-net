@@ -13,7 +13,7 @@ Three GitHub Actions workflows gate the repository (docs/design-robustness.md, P
 | | `tpcdi-gold` | TPC-DI SF=3 gold output ([benchmarks-tpcdi-gate.md](benchmarks-tpcdi-gate.md)) |
 | | `random-programs (x64, arm64)` | the random-program oracles at nightly size (below) |
 | | `corruption (x64, arm64)` | the checkpoint corruption sweep at nightly size (below) |
-| | `crash-loops (x64, arm64)` | the real-process crash loops at nightly size (below) |
+| | `crash-loops (x64, arm64) × 5 shards` | the real-process crash loops at nightly size, split across five jobs per arch (below) |
 | | `sqllogictest (x64, arm64)` | select4, select5 and the day's rotation of the sqllogictest corpus (below) |
 | | `record-flakes` | nightly on main only: files the failed tests as issues (below) |
 | `mutation.yml` (Sundays 05:23 UTC, manual, PRs that change it or the lists) | `mutants` | the hand-written mutants of the core operators must each be killed (below) |
@@ -109,7 +109,19 @@ uninterrupted run's (exactly-once output; the changelog row for row with batch i
   the run id: 10 loops per configuration (`n / 200`), from seed base + i, three full-disk points per
   category, and kills on a timer from the parent as well. A failure prints the configuration, the
   seed and every launch's spec and output; `DBSPNET_RANDOM_SEED=<seed> DBSPNET_RANDOM_PROGRAMS=1`
-  replays its loop (a timer kill only approximately). The real full-disk test mounts a tmpfs with
+  replays its loop (a timer kill only approximately), whichever shard it ran in.
+- **Shards.** The job runs as five shards per arch, `crash-loops (<arch>, k/5)`, each with
+  `DBSPNET_CRASH_SHARD=k/5`: loop i of every configuration runs in shard i mod 5 + 1, so each shard
+  runs two loops of every configuration in every test class, and the shards take about the same
+  time (about 10 minutes of tests on the runners). The step limit is 30 minutes per shard, so a
+  hang still turns its job red. One job of 45 minutes held the suite until the Delta
+  configurations (#39) and step faults (#40) roughly doubled it; the slowest classes run their
+  cases one after another, so the job's time was the disk-full class's alone (issues #41, #42).
+  Each shard uploads `nightly-crash-loops-<arch>-shard<k>`. A failed test files under its own
+  name, as anywhere; a shard that times out or crashes files under `Nightly / nightly
+  (crash-loops-<arch>) aborted`, one issue per arch whichever shard it was, with the shard in the
+  issue's "Where" line. If the suite grows again, add shards (the matrix and the `/5`) rather than
+  minutes. The real full-disk test mounts a tmpfs with
   the runners' passwordless sudo, and on macOS makes an `hdiutil` image; elsewhere it says it skipped.
 
 ## sqllogictest
@@ -320,8 +332,10 @@ flake as an issue (see "Recording" below), so the rerun isn't quiet.
   failed (x64 or arm64, or the nightly suite), and the failure message with the top of the stack.
 - **A test step that fails with no failed test in its TRX** is recorded as
   `Flaky test: <workflow> / <job> (<where>) aborted`. That covers a testhost crash or a hang.
-  Each test run has its own `timeout` inside its job's limit: 20 minutes in `build-test` and
-  `quarantined`, and 90 minutes in the forced suites. So a hung run is killed with exit 124 while
+  A `<where>` ending in `-shard<k>` drops that suffix, so all the shards of one job share an
+  issue (the crash loops, above). Each test run has its own `timeout` inside its job's limit:
+  20 minutes in `build-test` and `quarantined`, 30 minutes in a crash-loop shard, and 90 minutes
+  in the forced suites. So a hung run is killed with exit 124 while
   there's still time to save its exit code and upload its results.
   The step writes its exit code to `TestResults/test-exit-code.txt` so the reporter can tell
   these apart from failures elsewhere, such as the B/ev gate or the forced suites' wall-time floor.
