@@ -8,12 +8,24 @@ internal interface IInputCommit
 }
 
 /// <summary>
+/// A caller's handle into a circuit (an input, an output, an integrated view): when a disposed parallel
+/// program drops a healthy replica's state because a worker was abandoned (docs/design-robustness.md,
+/// Phase 3, "Hang detection"), the circuit detaches every handle it made, so one still held elsewhere (a
+/// stuck job's closure) no longer reaches the replica's operators or values. A detached handle is not
+/// used again: its program is disposed.
+/// </summary>
+internal interface IDetachablePort
+{
+    void Detach();
+}
+
+/// <summary>
 /// Handle used by callers to feed values into a circuit input stream. Values
 /// pushed between ticks are merged using the <c>merge</c> function supplied
 /// at creation; if no push happens before <see cref="RootCircuit.Step"/>,
 /// the stream carries its <c>zero</c> for that tick.
 /// </summary>
-public sealed class InputHandle<T> : IInputCommit
+public sealed class InputHandle<T> : IInputCommit, IDetachablePort
 {
     private readonly RootCircuit _root;
     private readonly Stream<T> _stream;
@@ -57,6 +69,17 @@ public sealed class InputHandle<T> : IInputCommit
 
             _pending = _hasPending ? _merge(_pending, value) : value;
             _hasPending = true;
+        }
+    }
+
+    void IDetachablePort.Detach()
+    {
+        lock (_root.SyncRoot)
+        {
+            _queued = null;
+            _pending = _zero;
+            _hasPending = false;
+            _stream.Current = _zero;
         }
     }
 

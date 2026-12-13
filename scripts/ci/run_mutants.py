@@ -4,7 +4,7 @@
 """Scheduled mutation testing (docs/ci.md, "Mutation testing"; docs/design-robustness.md, Phase 1).
 
   run_mutants.py [--check] [--only ID]... [--shard I/N] [--out DIR] [--config C]
-                 [--confirm-limit N] [--file-issues] [--dry-run] [LIST ...]
+                 [--confirm-limit N] [--file-issues] [--dry-run] [--changed PATHS] [LIST ...]
   run_mutants.py --file-issues-from RESULTS_JSON [--dry-run]
 
 Each LIST is a TOML file of [[mutant]] entries (default: every tests/mutants/*.toml). A mutant is one
@@ -25,6 +25,8 @@ exact text replacement in one source file:
 
 --only takes one id and repeats (--only a --only b); the canaries always run.
 --check only validates the lists (fields, unique ids, every `find` present `count` times): no dotnet.
+--changed PATHS (a file of repo-relative paths, one per line: a PR's changes) picks the lists when none
+is named: the lists among them, plus the canaries.
 
 A run:
   1. Rebuilds clean (--no-incremental) and records each engine assembly's hash. Builds are
@@ -708,7 +710,7 @@ def make_github(dry_run):
 def parse_args(argv):
     opts = {"check": False, "only": [], "shard": None, "out": os.path.join(ROOT, "TestResults", "mutants"),
             "config": "Release", "confirm_limit": 10, "file_issues": False, "dry_run": False, "lists": [],
-            "issues_from": None}
+            "issues_from": None, "changed": None}
     it = iter(argv)
     for a in it:
         if a == "--check":
@@ -732,13 +734,33 @@ def parse_args(argv):
             opts["issues_from"] = next(it)
         elif a == "--dry-run":
             opts["dry_run"] = True
+        elif a == "--changed":
+            with open(next(it), encoding="utf-8") as f:
+                opts["changed"] = f.read().splitlines()
         elif a.startswith("--"):
             raise ValueError(f"unknown option {a}")
         else:
             opts["lists"].append(a)
+    if not opts["lists"] and opts["changed"] is not None:
+        opts["lists"] = lists_for_changes(opts["changed"])
     if not opts["lists"]:
         opts["lists"] = sorted(glob.glob(os.path.join(ROOT, "tests", "mutants", "*.toml")))
     return opts
+
+
+# A PR's run (docs/ci.md, "Mutation testing"): the lists it changed, plus the canaries, which show the
+# runner still tells a kill from a survivor. Every list is the weekly run's: together they no longer fit a
+# PR's time limit. A runner change is covered by its unit tests (test_run_mutants.py) and the canaries.
+
+
+def lists_for_changes(changed, root=ROOT):
+    """The lists a PR that changed `changed` (repo-relative paths) runs, canaries first. A deleted list
+    is not run."""
+    changed = {p.strip() for p in changed if p.strip()}
+    canary = os.path.join(root, "tests", "mutants", "canary.toml")
+    lists = sorted(os.path.join(root, p) for p in changed
+                   if p.startswith("tests/mutants/") and p.endswith(".toml") and os.path.isfile(os.path.join(root, p)))
+    return [canary] + [p for p in lists if p != canary]
 
 
 def select(mutants, only, shard):

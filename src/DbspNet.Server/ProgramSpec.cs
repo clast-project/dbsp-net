@@ -80,9 +80,13 @@ public sealed record OutputStat(string View, long Rows, string Status = "success
 /// a step failed and the engine refuses batches until <c>POST /recover</c>; <paramref name="Fault"/>
 /// is that failure's message (docs/design-robustness.md, Phase 3). Output row counts are not read
 /// from a poisoned program.</summary>
+/// <param name="Progress">Where each worker of the deployed program is now: its tick, operator and the
+/// rendezvous it waits at (docs/design-robustness.md, Phase 3, "Hang detection").</param>
+/// <param name="AbandonedWorkers">Worker threads a detected stall left running in this process.</param>
 public sealed record EngineStats(
     bool Deployed, bool BatchRunning, long TickCount, IReadOnlyList<OutputStat> Outputs,
-    bool Poisoned = false, string? Fault = null);
+    bool Poisoned = false, string? Fault = null,
+    IReadOnlyList<DbspNet.Core.Circuit.WorkerPosition>? Progress = null, long AbandonedWorkers = 0);
 
 /// <summary>Result of recover: the tick the program was restored to, and how long it took.</summary>
 public sealed record RecoverResult(long RestoredTick, double DurationS);

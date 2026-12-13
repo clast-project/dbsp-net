@@ -42,6 +42,8 @@ namespace DbspNet.Core.Circuit;
 public sealed class ParallelCircuit : IDisposable
 {
     private readonly RootCircuit[] _replicas;
+    private readonly WorkerProgress[] _progress;
+    private readonly int[] _status;
     private readonly IReadOnlyList<IExchangeCoordinator> _coordinators;
     private readonly IStepBoundaryReduction[] _reductions;
     private readonly CancellationTokenSource _abort;
@@ -54,7 +56,21 @@ public sealed class ParallelCircuit : IDisposable
     private volatile Action<int>? _job;
     private volatile bool _stopping;
     private Exception? _fault;
+    private DbspHangException? _hang;
+    private int _abandoned;
+    private long _finalTick;
+    private long _finalTime;
     private bool _disposed;
+
+    // A worker's status in the current dispatch (docs/design-robustness.md, Phase 3, "Hang detection"):
+    // the worker moves it from Running when its job ends, the hang watch to Abandoned when it gives up on
+    // the worker. Whichever moves it first wins, so an abandoned worker never touches the driver again.
+    private const int Running = WorkerProgress.Running;
+    private const int Finished = WorkerProgress.Finished;
+    private const int Failed = WorkerProgress.Failed;
+    private const int Abandoned = WorkerProgress.Abandoned;
+
+    private static long s_abandonedAlive;
 
     private ParallelCircuit(
         RootCircuit[] replicas,
@@ -67,6 +83,12 @@ public sealed class ParallelCircuit : IDisposable
         _reductions = reductions;
         _abort = abort;
         _stepErrors = new Exception?[replicas.Length];
+        _progress = replicas.Select(r => r.Progress).ToArray();
+        _status = new int[replicas.Length];
+        foreach (var progress in _progress)
+        {
+            progress.Status = _status; // a worker in pressure relief at "done" can be abandoned
+        }
         _stepJob = StepJob;
 
         if (replicas.Length == 1)
@@ -89,7 +111,7 @@ public sealed class ParallelCircuit : IDisposable
         // same CancellationToken the exchange uses) so a worker that throws in an
         // early phase releases its peers instead of stranding them.
         _workerBarrier = new Barrier(replicas.Length);
-        _phaseSync = new WorkerPhaseSync(_workerBarrier, _abort.Token);
+        _phaseSync = new WorkerPhaseSync(_workerBarrier, replicas, _abort.Token);
         _threads = new Thread[replicas.Length];
         for (var w = 0; w < replicas.Length; w++)
         {
@@ -171,14 +193,27 @@ public sealed class ParallelCircuit : IDisposable
     /// Number of completed ticks. Every replica advances identically, so this
     /// reads replica 0.
     /// </summary>
-    public long TickCount => _replicas[0].TickCount;
+    public long TickCount => _replicas[0] is { } r ? r.TickCount : _finalTick;
 
     /// <summary>
     /// The current logical clock (microseconds since the Unix epoch). All
     /// replicas hold the same value — set via <see cref="AdvanceTime"/> — so
     /// this reads replica 0. See <see cref="RootCircuit.LogicalTime"/>.
     /// </summary>
-    public long LogicalTime => _replicas[0].LogicalTime;
+    public long LogicalTime => _replicas[0] is { } r ? r.LogicalTime : _finalTime;
+
+    /// <summary>
+    /// Where each worker is now (docs/design-robustness.md, Phase 3, "Hang detection"): its tick, the
+    /// operator it steps, the rendezvous it waits at. Read from any thread, loosely (for <c>/stats</c>).
+    /// </summary>
+    public IReadOnlyList<WorkerPosition> Progress =>
+        _replicas[0] is null ? [] : _progress.Select(p => p.Position()).ToArray();
+
+    /// <summary>
+    /// Worker threads the hang watch gave up on, in this process, that have not returned yet. Each keeps
+    /// its replica's state alive until it does.
+    /// </summary>
+    public static long AbandonedWorkers => Interlocked.Read(ref s_abandonedAlive);
 
     /// <summary>
     /// Turn per-operator profiling on or off on every replica (see
@@ -396,9 +431,131 @@ public sealed class ParallelCircuit : IDisposable
     {
         _job = job;
         Array.Clear(_stepErrors);
+        Array.Clear(_status); // Running
         _barrier!.SignalAndWait();   // "go": release the parked workers
-        _barrier.SignalAndWait();    // "done": rendezvous after every worker's job
+        WaitDone();                  // "done": rendezvous after every worker's job
         _job = null;
+    }
+
+    /// <summary>
+    /// The "done" rendezvous, watched (docs/design-robustness.md, Phase 3, "Hang detection"): wait in
+    /// slices, and between slices look for a deadlock (every worker waiting, not all at one rendezvous)
+    /// and, with a stall timeout, a worker that made no progress for that long. A timed-out
+    /// <see cref="Barrier.SignalAndWait(int)"/> withdraws its signal, so the next slice is the same
+    /// rendezvous.
+    /// </summary>
+    private void WaitDone()
+    {
+        var barrier = _barrier!;
+        if (barrier.SignalAndWait(HangWatch.SliceMs))
+        {
+            return;
+        }
+
+        var workers = _replicas.Length;
+        var seen = new int[workers];
+        var since = new long[workers];
+        var now = HangWatch.Now();
+        for (var w = 0; w < workers; w++)
+        {
+            seen[w] = _progress[w].Version;
+            since[w] = now;
+        }
+
+        while (!barrier.SignalAndWait(HangWatch.SliceMs))
+        {
+            Interlocked.Increment(ref HangWatch.Looks);
+
+            // Once a hang is detected the released workers are on their way to "done", but one still
+            // running may yet block in an operator, which the abort cannot release: keep looking for stalls.
+            if (_hang is null && HangWatch.Deadlock(_progress) is { } deadlock)
+            {
+                Hang(deadlock, []);
+                continue;
+            }
+
+            if (HangWatch.StallTimeout is not { } limit)
+            {
+                continue;
+            }
+
+            now = HangWatch.Now();
+            // Saturating: the setting is at most a year, but the test override is any TimeSpan.
+            var limitTicks = (long)Math.Min(limit.TotalSeconds * System.Diagnostics.Stopwatch.Frequency, long.MaxValue / 2.0);
+            List<int>? stalled = null;
+            for (var w = 0; w < workers; w++)
+            {
+                var version = _progress[w].Version;
+                if (version != seen[w])
+                {
+                    seen[w] = version;
+                    since[w] = now;
+                }
+                else if (Volatile.Read(ref _status[w]) == Running
+                         && _progress[w].LiveWait() is null
+                         && now - since[w] >= limitTicks)
+                {
+                    (stalled ??= []).Add(w);
+                }
+            }
+
+            if (stalled is null)
+            {
+                continue;
+            }
+
+            // Give up on each stalled worker that has not finished in the meantime. The scan above is not
+            // atomic with this claim, and need not be: the status CAS is the claim. A worker that moved
+            // just after the scan (it had made no progress for the whole timeout) is abandoned all the
+            // same, and cannot signal "done", which it reaches only by moving its status off Running
+            // first; it meets the cancelled abort at its next exchange or phase sync (barriers it never
+            // left), or a failed CAS at the end of its job, and exits. A worker relieving at "done" is
+            // Running only while it relieves, and claims Finished back before it waits again.
+            var abandoned = stalled.Where(w => Interlocked.CompareExchange(ref _status[w], Abandoned, Running) == Running).ToList();
+            if (abandoned.Count > 0)
+            {
+                Hang(
+                    string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                        $"worker(s) {string.Join(", ", abandoned)} made no progress for {limit.TotalSeconds:F0} s (DBSPNET_STALL_TIMEOUT_SECS) and were abandoned"),
+                    abandoned);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Fail the dispatch with a hang: record the dump, release every worker waiting at a rendezvous (the
+    /// abort), and stop waiting for the abandoned ones (they leave the "done" barrier's participants).
+    /// </summary>
+    private void Hang(string verdict, List<int> abandoned)
+    {
+        if (_hang is { } first)
+        {
+            // A later stall in the same dispatch: the step has failed already; stop waiting for these too.
+            var more = HangWatch.Dump(verdict, _progress);
+            Console.Error.WriteLine("dbspnet: " + more);
+            first.AlsoAbandoned(abandoned);
+            Abandon(abandoned);
+            return;
+        }
+
+        var dump = HangWatch.Dump(verdict, _progress);
+        var hang = new DbspHangException(dump, _progress.Select(p => p.Position()).ToArray(), abandoned);
+        _hang = hang;
+        Console.Error.WriteLine("dbspnet: " + dump);
+        HangWatch.Detected?.Invoke(hang);
+        Abandon(abandoned);
+        _abort.Cancel();
+    }
+
+    // Stop waiting at "done" for workers the watch gave up on (their status is Abandoned already).
+    private void Abandon(List<int> abandoned)
+    {
+        if (abandoned.Count > 0)
+        {
+            _abandoned += abandoned.Count;
+            Interlocked.Add(ref s_abandonedAlive, abandoned.Count);
+            _barrier!.RemoveParticipants(abandoned.Count);
+        }
     }
 
     private void StepJob(int worker)
@@ -416,6 +573,12 @@ public sealed class ParallelCircuit : IDisposable
     private void ThrowOnFailures(string message)
     {
         var failures = CollectFailures();
+        if (_hang is { } hang)
+        {
+            // The hang is the root; the cancellations it caused are not.
+            failures = [hang, .. failures?.Where(e => e is not OperationCanceledException) ?? []];
+        }
+
         if (failures is not null)
         {
             var fault = new AggregateException(message, failures);
@@ -533,6 +696,10 @@ public sealed class ParallelCircuit : IDisposable
     private void WorkerLoop(int worker)
     {
         var barrier = _barrier!;
+        var replica = _replicas[worker];
+        var progress = replica.Progress;
+        var relief = replica.Relief;
+        WorkerProgress.Current = progress;
         while (true)
         {
             barrier.SignalAndWait();   // "go"
@@ -541,12 +708,25 @@ public sealed class ParallelCircuit : IDisposable
                 return;
             }
 
+            progress.Begin();
             try
             {
                 _job!(worker);
             }
+            catch (StepFaults.SkipRest)
+            {
+                // Test: this worker leaves its job as if finished, its peers still waiting (a deadlock).
+            }
             catch (Exception ex)
             {
+                // Claim the failure first: a worker the hang watch abandoned touches nothing of the
+                // circuit's again (it may be disposed by now).
+                if (Interlocked.CompareExchange(ref _status[worker], Failed, Running) != Running)
+                {
+                    AbandonedReturned(replica);
+                    return;
+                }
+
                 // Record, then trip the abort so any peers parked on an exchange
                 // (or this job's inter-phase) barrier are released — they would
                 // otherwise wait for a worker that has bailed out. Keep going to
@@ -556,9 +736,41 @@ public sealed class ParallelCircuit : IDisposable
                 _abort.Cancel();
             }
 
+            if (Interlocked.CompareExchange(ref _status[worker], Finished, Running) == Abandoned)
+            {
+                AbandonedReturned(replica);
+                return;
+            }
+
             // "done". A worker that finished first waits relieving its traces under pressure (§5.28).
-            PressureRelief.WaitRelieving(barrier, _replicas[worker].Relief, CancellationToken.None);
+            progress.EnterWait(WorkerState.AtDone, barrier);
+            try
+            {
+                PressureRelief.WaitRelieving(barrier, relief, CancellationToken.None, progress);
+            }
+            catch (OperationCanceledException)
+            {
+                // Abandoned while it relieved the pressure (a stuck spill): it left the barrier.
+                AbandonedReturned(replica);
+                return;
+            }
+            finally
+            {
+                progress.ExitWait();
+            }
+
+            progress.End();
         }
+    }
+
+    // An abandoned worker's thread came back: it drops its own replica's state (another abandoned worker,
+    // still stuck, may hold this replica's handles in a job's closure; Dispose skips abandoned replicas,
+    // and nothing reads a poisoned one), exits, and stops counting.
+    private static void AbandonedReturned(RootCircuit replica)
+    {
+        replica.DropState();
+        WorkerProgress.Current = null;
+        Interlocked.Decrement(ref s_abandonedAlive);
     }
 
     /// <summary>
@@ -578,23 +790,53 @@ public sealed class ParallelCircuit : IDisposable
         {
             _stopping = true;
             _barrier.SignalAndWait();   // "go": workers wake, observe _stopping, return
-            foreach (var thread in _threads!)
+            for (var w = 0; w < _threads!.Length; w++)
             {
-                thread.Join();
+                // A worker the hang watch abandoned left the barrier: it is not woken, and not waited for
+                // (it may never return). If it does, it exits without touching anything here.
+                if (Volatile.Read(ref _status[w]) != Abandoned)
+                {
+                    _threads[w].Join();
+                }
             }
 
             _barrier.Dispose();
             _workerBarrier!.Dispose();
         }
 
-        // Threads are joined (or never started, for W == 1), so no worker can be
-        // inside an exchange; safe to release the coordinators and abort signal.
+        // Threads are joined (or never started, for W == 1), so no worker but an abandoned one can be
+        // inside an exchange; safe to release the coordinators and abort signal (an abandoned worker's
+        // next wait throws, and it exits).
         foreach (var coordinator in _coordinators)
         {
             coordinator.Dispose();
         }
 
         _abort.Dispose();
+
+        if (_abandoned > 0)
+        {
+            // An abandoned thread's stack holds this circuit: drop the other replicas, so it keeps only its
+            // own replica's state alive (docs/design-robustness.md, Phase 3, "Hang detection").
+            _finalTick = _replicas[0].TickCount;
+            _finalTime = _replicas[0].LogicalTime;
+
+            // A job's closure on the stuck thread's stack may hold every replica's ports (an ingest's
+            // input handles hold their circuits): drop the healthy replicas' operators, whose threads are
+            // joined, so those ports keep only empty shells.
+            for (var w = 0; w < _replicas.Length; w++)
+            {
+                if (Volatile.Read(ref _status[w]) != Abandoned)
+                {
+                    _replicas[w].DropState();
+                }
+            }
+
+            Array.Clear(_replicas);
+            Array.Clear(_progress); // each holds its replica
+            Array.Clear(_reductions);
+            _job = null;
+        }
     }
 }
 
@@ -635,12 +877,32 @@ internal sealed class WorkerPhaseSync : IPhaseSync
 {
     private readonly Barrier _barrier;
     private readonly CancellationToken _abort;
+    private readonly RootCircuit[] _replicas;
 
-    internal WorkerPhaseSync(Barrier barrier, CancellationToken abort)
+    internal WorkerPhaseSync(Barrier barrier, RootCircuit[] replicas, CancellationToken abort)
     {
         _barrier = barrier;
         _abort = abort;
+        _replicas = replicas;
     }
 
-    public void Sync() => _barrier.SignalAndWait(_abort);
+    public void Sync()
+    {
+        // The hang watch reads where each worker waits (docs/design-robustness.md, Phase 3).
+        var progress = WorkerProgress.Current;
+        if (progress is not null)
+        {
+            StepFaults.InPhaseSync(_replicas[progress.Worker]);
+        }
+
+        progress?.EnterWait(WorkerState.AtPhaseSync, _barrier);
+        try
+        {
+            _barrier.SignalAndWait(_abort);
+        }
+        finally
+        {
+            progress?.ExitWait();
+        }
+    }
 }

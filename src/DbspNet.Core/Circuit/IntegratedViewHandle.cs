@@ -16,10 +16,15 @@ namespace DbspNet.Core.Circuit;
 /// </summary>
 /// <remarks><see cref="Current"/> is a live reference whose contents change on the
 /// next <see cref="RootCircuit.Step"/> — read it before stepping again.</remarks>
-public sealed class IntegratedViewHandle<TRow>
+public sealed class IntegratedViewHandle<TRow> : IDetachablePort
     where TRow : notnull
 {
-    private readonly IntegrateOp<TRow> _op;
+    private IntegrateOp<TRow>? _op;
+
+    private IntegrateOp<TRow> Op =>
+        _op ?? throw new ObjectDisposedException(nameof(IntegratedViewHandle<TRow>), "its parallel program was disposed with an abandoned worker");
+
+    void IDetachablePort.Detach() => _op = null;
 
     internal IntegratedViewHandle(IntegrateOp<TRow> op)
     {
@@ -28,34 +33,34 @@ public sealed class IntegratedViewHandle<TRow>
     }
 
     /// <summary>The full view contents after the most recent step.</summary>
-    public ZSet<TRow, Z64> Current => _op.View;
+    public ZSet<TRow, Z64> Current => Op.View;
 
     /// <summary>Every row of the view, without reading a lazily restored view into memory
     /// (docs/design-durable-state.md §1f, increment 6).</summary>
-    public IEnumerable<KeyValuePair<TRow, Z64>> EnumerateCurrent() => _op.EnumerateView();
+    public IEnumerable<KeyValuePair<TRow, Z64>> EnumerateCurrent() => Op.EnumerateView();
 
     /// <summary>True while the view holds rows not yet read from a lazy restore.</summary>
-    internal bool IsCold => _op.IsCold;
+    internal bool IsCold => Op.IsCold;
 
     /// <summary>Whether enumerating the view decodes rows (cold, or held as blocks).</summary>
-    internal bool EnumerationDecodes => _op.EnumerationDecodes;
+    internal bool EnumerationDecodes => Op.EnumerationDecodes;
 
     /// <summary>The view held as blocks, if it is (docs/design-bounded-memory.md §3h).</summary>
-    internal DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace? ViewTrace => _op.ViewTrace;
+    internal DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace? ViewTrace => Op.ViewTrace;
 
     /// <summary>The number of rows in <see cref="Current"/>, without forming it.</summary>
-    public int Count => _op.ViewCount;
+    public int Count => Op.ViewCount;
 
     /// <summary>The sum of the view's weights (SQL <c>COUNT(*)</c>, duplicates counted), kept current
     /// once first read: the first read sums the view, later ones are O(1).</summary>
-    public long TotalWeight => _op.TotalWeight;
+    public long TotalWeight => Op.TotalWeight;
 
     /// <summary>Whether <see cref="TotalWeight"/> is kept current, so reading it is O(1).</summary>
-    internal bool TotalWeightTracked => _op.TotalWeightTracked;
+    internal bool TotalWeightTracked => Op.TotalWeightTracked;
 
     /// <summary>A row's weight in <see cref="Current"/>, without forming it.</summary>
-    public Z64 WeightOf(TRow row) => _op.WeightOf(row);
+    public Z64 WeightOf(TRow row) => Op.WeightOf(row);
 
     /// <summary>The change the most recent step applied to the view (its input delta).</summary>
-    public ZSet<TRow, Z64> LastDelta => _op.LastDelta;
+    public ZSet<TRow, Z64> LastDelta => Op.LastDelta;
 }

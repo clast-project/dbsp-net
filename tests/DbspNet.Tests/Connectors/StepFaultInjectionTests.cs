@@ -391,6 +391,113 @@ public sealed class StepFaultInjectionTests : IDisposable
         }
     }
 
+    public static TheoryData<string, int> HangRuns()
+    {
+        var data = new TheoryData<string, int>();
+        foreach (var c in AllCases())
+        {
+            data.Add(c.Name, 2);
+            if (c.Name is "relational" or "windows")
+            {
+                data.Add(c.Name, 3);
+            }
+        }
+
+        return data;
+    }
+
+    /// <summary>
+    /// Hang detection (docs/design-robustness.md, Phase 3) at every exchange kind the case builds (its
+    /// first instance; a global rank's exchanges are inside its operator): worker W−1 deadlocks (it leaves
+    /// its step inside the exchange, its peers waiting there) and, separately, stalls (it blocks before the
+    /// exchange operator, with a stall timeout on the test's clock). Each fails the batch with
+    /// <see cref="DbspHangException"/>, recovers, and ends equal to the uninterrupted serial run; a stalled
+    /// worker is abandoned, and exits once released. Checkpoint policies rotate.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(HangRuns))]
+    public async Task HangInEveryExchangeKind_IsDetected_ThenRecovers(string name, int workers)
+    {
+        var c = Named(name);
+        using var mode = Mode(c);
+        using (var probe = Parallel(c, workers))
+        {
+            if (probe is null)
+            {
+                return; // a serial-only program: nothing exchanges
+            }
+        }
+
+        var oracle = await OracleAsync(c);
+        List<(int Op, string Kind)> exchanges;
+        await using (var shape = await Driver.CreateAsync(c, workers, "none"))
+        {
+            exchanges = shape.Circuits()[0].Operators
+                .Select((o, i) => (Op: i, Kind: Strip(o.GetType().Name)))
+                .Where(x => x.Kind.Contains("Exchange", StringComparison.Ordinal) || x.Kind == "RangeRankOp")
+                .GroupBy(x => x.Kind).Select(g => g.First()).ToList();
+        }
+
+        if (exchanges.Count == 0)
+        {
+            return; // nothing rendezvous (a temporal filter shards and never exchanges)
+        }
+
+        var k = 0;
+        foreach (var (op, kind) in exchanges)
+        {
+            foreach (var stall in new[] { false, true })
+            {
+                var policy = c.Codecs ? PolicyCycle[k++ % PolicyCycle.Length] : "none";
+                var what = $"{name} W={workers} {kind} (op {op}, {(stall ? "stall" : "deadlock")}, policy {policy})";
+                var abandonedBefore = ParallelCircuit.AbandonedWorkers;
+                using var harness = new HangHarness();
+                using var block = new HangHarness.Block();
+                await using var d = await Driver.CreateAsync(c, workers, policy);
+                for (var b = 0; b < FaultBatch; b++)
+                {
+                    await d.NextAsync();
+                }
+
+                Exception? e;
+                if (stall)
+                {
+                    block.Arm(d.Runner.TickCount, op, workers - 1, StepFaultPoint.BeforeOperator);
+                    HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(60);
+                    var batch = Task.Run(d.NextAsync);
+                    block.WaitEntered();
+                    var circuit = d.Runner.ParallelProgram!.Circuit;
+                    HangHarness.WaitUntil(() => circuit.Progress.Take(workers - 1).All(HangHarness.Waiting), what + ": the peers to wait");
+                    harness.MoveClock();
+                    e = await Record.ExceptionAsync(() => HangHarness.Bounded(batch));
+                }
+                else
+                {
+                    var fired = HangHarness.SkipOnce(d.Runner.TickCount, op, workers - 1, StepFaultPoint.InExchange);
+                    e = await Record.ExceptionAsync(() => HangHarness.Bounded(d.NextAsync()));
+                    Assert.True(fired(), $"{what}: the skip did not fire");
+                }
+
+                var hang = e is null ? null : Root(e) as DbspHangException;
+                Assert.True(hang is not null, $"{what}: threw {e}");
+                Assert.Equal(stall ? [workers - 1] : [], hang.Abandoned);
+                Assert.True(d.Runner.Poisoned, what);
+                StepFaults.Hook = null;
+
+                await HangHarness.Bounded(d.Runner.RecoverAsync().AsTask());
+                await d.Runner.RunBatchAsync(); // the failed batch, again
+                while (!d.Done)
+                {
+                    await d.NextAsync();
+                }
+
+                Assert.True(oracle == d.Render(), $"{what}:\n--- got\n{d.Render()}\n--- oracle\n{oracle}");
+                block.Release();
+                HangHarness.WaitUntil(() => ParallelCircuit.AbandonedWorkers == abandonedBefore, what + ": the abandoned worker to exit");
+            }
+        }
+    }
+
     public static TheoryData<string, int> DataErrors()
     {
         var data = new TheoryData<string, int>();

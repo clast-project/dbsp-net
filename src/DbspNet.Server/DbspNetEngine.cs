@@ -473,13 +473,22 @@ public sealed class DbspNetEngine
 
             // Nothing is read from a poisoned program, or one a recovery is still building.
             var readable = fault is null && _recovery is not { IsCompleted: false };
+            var batchRunning = _batch is { IsCompleted: false };
             return new EngineStats(
                 Deployed: _runner is not null,
-                BatchRunning: _batch is { IsCompleted: false },
+                BatchRunning: batchRunning,
                 TickCount: readable ? _runner?.TickCount ?? 0 : 0,
-                Outputs: readable ? OutputStats() : [],
+
+                // Not during a batch: a parallel output's first count runs a job on the workers, which
+                // are stepping (or hung, which /stats is how to see).
+                Outputs: readable && !batchRunning ? OutputStats() : [],
                 Poisoned: fault is not null,
-                Fault: fault?.Message);
+                Fault: fault?.Message,
+
+                // Read during a batch too: a step that hangs shows where (a serial one is never failed
+                // for it; docs/design-robustness.md, Phase 3, "Hang detection").
+                Progress: _recovery is not { IsCompleted: false } ? _runner?.Progress : null,
+                AbandonedWorkers: ParallelCircuit.AbandonedWorkers);
         }
     }
 

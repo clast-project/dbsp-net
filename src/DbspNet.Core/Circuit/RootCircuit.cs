@@ -176,6 +176,12 @@ public sealed class RootCircuit
         _inputs.Add(input);
     }
 
+    // The output and integrated-view handles built for this circuit (inputs are in _inputs), detached
+    // by DropState. Built once; null until the first.
+    private List<IDetachablePort>? _ports;
+
+    internal void AddPort(IDetachablePort port) => (_ports ??= []).Add(port);
+
     internal void AddOperator(IOperator op)
     {
         _operators.Add(op);
@@ -276,6 +282,7 @@ public sealed class RootCircuit
     {
         ArgumentNullException.ThrowIfNull(configure);
         var circuit = new RootCircuit();
+        circuit.Progress = new WorkerProgress(circuit, parallel?.WorkerId ?? 0);
         configure(new CircuitBuilder(circuit, parallel));
         return circuit;
     }
@@ -291,6 +298,7 @@ public sealed class RootCircuit
         lock (SyncRoot)
         {
             ThrowIfPoisoned();
+            Progress.Begin();
             try
             {
                 foreach (var input in _inputs)
@@ -325,11 +333,52 @@ public sealed class RootCircuit
                 {
                     StepFaults.EndStep();
                 }
+
+                // A failed step stays where it failed, for the dump; a healthy one is idle.
+                if (_fault is null)
+                {
+                    Progress.End();
+                }
             }
         }
     }
 
     private Exception? _fault;
+
+    /// <summary>Where this circuit is in its step (docs/design-robustness.md, Phase 3, "Hang
+    /// detection"): written at each operator boundary, read by the hang watch and <c>/stats</c>.</summary>
+    internal WorkerProgress Progress { get; private set; } = null!;
+
+    /// <summary>Where this circuit is now: the operator it steps, or idle (read from any thread).</summary>
+    public WorkerPosition Position => Progress.Position();
+
+    /// <summary>
+    /// A disposed parallel program with an abandoned worker (docs/design-robustness.md, Phase 3, "Hang
+    /// detection"): forget this healthy replica's operators, and with them its state, so a port of it
+    /// still held on the stuck worker's stack (a job's closure) keeps only this shell. Never steps again.
+    /// </summary>
+    internal void DropState()
+    {
+        // Handles first: one held elsewhere (an output's or a view's job closure, an ingest's) reaches its
+        // operator or stream directly, not through this list.
+        foreach (var input in _inputs)
+        {
+            ((IDetachablePort)input).Detach();
+        }
+
+        foreach (var port in _ports ?? [])
+        {
+            port.Detach();
+        }
+
+        _ports = null;
+        _operators.Clear();
+        _operatorLabels.Clear();
+        _operatorTags = null;
+        _inputs.Clear();
+        _namedPorts = null;
+        _release = null;
+    }
 
     /// <summary>The exception a step threw, which poisoned this circuit; null while it is healthy.
     /// A poisoned circuit refuses to step or be checkpointed; restore a new one instead.</summary>
@@ -390,6 +439,7 @@ public sealed class RootCircuit
                     StepSpillProfile.CurrentOp = i;
                 }
 
+                Progress.Operator(i);
                 StepFaults.BeforeOperator(this, i);
                 _operators[i].Step();
                 _relief.AtBoundary();
@@ -416,6 +466,7 @@ public sealed class RootCircuit
                     StepSpillProfile.CurrentOp = i;
                 }
 
+                Progress.Operator(i);
                 StepFaults.BeforeOperator(this, i);
                 _operators[i].Step();
                 if (plan is not null)
@@ -479,6 +530,7 @@ public sealed class RootCircuit
 
             try
             {
+                Progress.Operator(i);
                 StepFaults.BeforeOperator(this, i);
                 _operators[i].Step();
             }

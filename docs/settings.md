@@ -47,6 +47,7 @@ change behaviour through per-thread or per-async-context hooks, never through th
 | `DBSPNET_CLOCK_RESOLUTION_USECS` | 1000000 | Granularity of the clock NOW() reads, in microseconds. |
 | `DBSPNET_INGEST_VALIDATE` | on | Reject VARCHAR input that is not valid UTF-8. off passes the bytes through (garbage in, garbage out). |
 | `DBSPNET_SIGNED_INPUTS` | off | on compiles operators that stay exact when a delete removes a row never inserted (slower); off assumes it never happens, as Feldera does. |
+| `DBSPNET_STALL_TIMEOUT_SECS` | unset | Fail a parallel step (W>1) when a worker makes no progress (stays in one operator) for this many seconds (at most 31536000, a year), and abandon its thread; unset never does, as Feldera. A deadlock between workers fails at once either way. |
 
 `INGEST_VALIDATE` and `SIGNED_INPUTS` are the two settings of the input contract
 ([input-contract.md](input-contract.md)); its other checks cost nothing measurable and are always
