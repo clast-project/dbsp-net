@@ -851,6 +851,15 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
 
         Assert.True((await CheckpointVerifier.VerifyAsync(fs)).Ok);
 
+        // The note does not end the check: the rest of the store is still verified (a snapshot
+        // directory with nothing committed is still a problem beside a first start's leftovers).
+        var damaged = new InMemoryTableFileSystem();
+        await damaged.WriteAllBytesAsync("a.0.arrows", Array.Empty<byte>());
+        await damaged.WriteAllBytesAsync("snap-1/manifest.json", "{}"u8.ToArray());
+        report = await CheckpointVerifier.VerifyAsync(damaged);
+        Assert.Contains(report.Notes, n => n.Contains("first start", StringComparison.Ordinal));
+        Assert.Contains(report.Problems, p => p.Path == "current.txt");
+
         // Anything else with no manifest is still a lost one: a segment past 0, or one with bytes.
         foreach (var (path, bytes) in new[] { ("a.1.arrows", Array.Empty<byte>()), ("a.0.arrows", new byte[] { 1 }) })
         {

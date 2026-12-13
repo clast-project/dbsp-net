@@ -79,19 +79,19 @@ public static class CheckpointVerifier
         // first start's: WalRecorder creates segment 0's files before its first manifest, so a start
         // that fails in between (a full disk) or is killed there leaves them, empty (the writer
         // writes nothing before the first tick, and no tick runs before the manifest). Nothing was
-        // recorded, and the next start begins fresh over them.
-        if (!all.Contains(Pointer) && all.Where(IsWalSegment).ToList() is { Count: > 0 } segments)
+        // recorded, and the next start begins fresh over them: a note, and the rest of the store is
+        // still checked.
+        var segments = all.Where(IsWalSegment).ToList();
+        if (!all.Contains(Pointer) && segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0)) is { } segment)
         {
-            if (segments.All(p => SegmentId(p) == 0 && sizes[p] == 0))
-            {
-                report.Notes.Add(string.Create(CultureInfo.InvariantCulture,
-                    $"{segments.Count} empty WAL segment-0 file(s) and no WAL manifest: a first start that stopped before its first manifest; nothing was recorded"));
-                return report;
-            }
-
-            var segment = segments[0];
             report.Problems.Add(new VerifyProblem("manifest.json", $"missing: WAL segment files exist ('{segment}', ...) but no WAL manifest"));
             return report;
+        }
+
+        if (!all.Contains(Pointer) && segments.Count > 0)
+        {
+            report.Notes.Add(string.Create(CultureInfo.InvariantCulture,
+                $"{segments.Count} empty WAL segment-0 file(s) and no WAL manifest: a first start that stopped before its first manifest; nothing was recorded"));
         }
 
         // The pointer.
