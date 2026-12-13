@@ -64,11 +64,11 @@ public sealed class ParallelCircuit : IDisposable
 
     // A worker's status in the current dispatch (docs/design-robustness.md, Phase 3, "Hang detection"):
     // the worker moves it from Running when its job ends, the hang watch to Abandoned when it gives up on
-    // the worker. Whichever moves it first wins, so an abandoned worker never touches the circuit again.
-    private const int Running = 0;
-    private const int Finished = 1;
-    private const int Failed = 2;
-    private const int Abandoned = 3;
+    // the worker. Whichever moves it first wins, so an abandoned worker never touches the driver again.
+    private const int Running = WorkerProgress.Running;
+    private const int Finished = WorkerProgress.Finished;
+    private const int Failed = WorkerProgress.Failed;
+    private const int Abandoned = WorkerProgress.Abandoned;
 
     private static long s_abandonedAlive;
 
@@ -85,6 +85,10 @@ public sealed class ParallelCircuit : IDisposable
         _stepErrors = new Exception?[replicas.Length];
         _progress = replicas.Select(r => r.Progress).ToArray();
         _status = new int[replicas.Length];
+        foreach (var progress in _progress)
+        {
+            progress.Status = _status; // a worker in pressure relief at "done" can be abandoned
+        }
         _stepJob = StepJob;
 
         if (replicas.Length == 1)
@@ -461,12 +465,10 @@ public sealed class ParallelCircuit : IDisposable
         while (!barrier.SignalAndWait(HangWatch.SliceMs))
         {
             Interlocked.Increment(ref HangWatch.Looks);
-            if (_hang is not null)
-            {
-                continue; // detected: the released workers are on their way to "done"
-            }
 
-            if (HangWatch.Deadlock(_progress) is { } deadlock)
+            // Once a hang is detected the released workers are on their way to "done", but one still
+            // running may yet block in an operator, which the abort cannot release: keep looking for stalls.
+            if (_hang is null && HangWatch.Deadlock(_progress) is { } deadlock)
             {
                 Hang(deadlock, []);
                 continue;
@@ -519,19 +521,34 @@ public sealed class ParallelCircuit : IDisposable
     /// </summary>
     private void Hang(string verdict, List<int> abandoned)
     {
+        if (_hang is { } first)
+        {
+            // A later stall in the same dispatch: the step has failed already; stop waiting for these too.
+            var more = HangWatch.Dump(verdict, _progress);
+            Console.Error.WriteLine("dbspnet: " + more);
+            first.AlsoAbandoned(abandoned);
+            Abandon(abandoned);
+            return;
+        }
+
         var dump = HangWatch.Dump(verdict, _progress);
         var hang = new DbspHangException(dump, _progress.Select(p => p.Position()).ToArray(), abandoned);
         _hang = hang;
         Console.Error.WriteLine("dbspnet: " + dump);
         HangWatch.Detected?.Invoke(hang);
+        Abandon(abandoned);
+        _abort.Cancel();
+    }
+
+    // Stop waiting at "done" for workers the watch gave up on (their status is Abandoned already).
+    private void Abandon(List<int> abandoned)
+    {
         if (abandoned.Count > 0)
         {
             _abandoned += abandoned.Count;
             Interlocked.Add(ref s_abandonedAlive, abandoned.Count);
             _barrier!.RemoveParticipants(abandoned.Count);
         }
-
-        _abort.Cancel();
     }
 
     private void StepJob(int worker)
@@ -721,7 +738,13 @@ public sealed class ParallelCircuit : IDisposable
             progress.EnterWait(WorkerState.AtDone, barrier);
             try
             {
-                PressureRelief.WaitRelieving(barrier, relief, CancellationToken.None);
+                PressureRelief.WaitRelieving(barrier, relief, CancellationToken.None, progress);
+            }
+            catch (OperationCanceledException)
+            {
+                // Abandoned while it relieved the pressure (a stuck spill): it left the barrier.
+                AbandonedReturned();
+                return;
             }
             finally
             {
@@ -786,6 +809,18 @@ public sealed class ParallelCircuit : IDisposable
             // own replica's state alive (docs/design-robustness.md, Phase 3, "Hang detection").
             _finalTick = _replicas[0].TickCount;
             _finalTime = _replicas[0].LogicalTime;
+
+            // A job's closure on the stuck thread's stack may hold every replica's ports (an ingest's
+            // input handles hold their circuits): drop the healthy replicas' operators, whose threads are
+            // joined, so those ports keep only empty shells.
+            for (var w = 0; w < _replicas.Length; w++)
+            {
+                if (Volatile.Read(ref _status[w]) != Abandoned)
+                {
+                    _replicas[w].DropState();
+                }
+            }
+
             Array.Clear(_replicas);
             Array.Clear(_progress); // each holds its replica
             Array.Clear(_reductions);

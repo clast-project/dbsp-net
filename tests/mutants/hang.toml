@@ -2,12 +2,15 @@
 # detection"; docs/persistence.md, "Crash recovery"). The hang tests
 # (tests/DbspNet.Tests/Connectors/HangDetectionTests.cs) must kill each:
 #   - a deadlock that is not seen (the rule, or a wait that is not recorded: exchange, phase sync, done);
-#   - a deadlock seen where there is none (workers at one barrier, or one already released);
-#   - a stall that is not seen, one seen before its timeout, or a waiting peer taken for a stalled one;
+#   - a deadlock seen where there is none (workers at one barrier, one already released, or a scan
+#     that is no snapshot: a worker whose wait changed while its peers were read);
+#   - a stall that is not seen (also after a first hang in the same dispatch, and in pressure relief
+#     inside a wait, at an exchange or at "done"), one seen before its timeout, or a waiting peer taken
+#     for a stalled one;
 #   - a detected hang that is not routed (peers left waiting, the stuck worker still waited for, the
 #     cancellations reported instead of the hang);
-#   - an abandoned worker that is joined, touches the circuit when it returns, is never uncounted, or
-#     keeps every replica alive;
+#   - an abandoned worker that is joined, touches the circuit when it returns (or waits again after a
+#     relief), is never uncounted, or keeps every replica alive (from a step, or a job's closure);
 #   - progress that is not reported (the operator, the tick, the server's /stats).
 # A mutant that hides a hang leaves a test waiting, sometimes inside a step that no test-side bound can
 # reach, and a hang counts as killed. Each mutant runs with a 180 s timeout (the filtered tests pass in
@@ -24,10 +27,16 @@
 id      = "hang-deadlock-rule-never-fires"
 file    = "src/DbspNet.Core/Circuit/StepProgress.cs"
 find    = """
-        return mixed ? "every worker is waiting, at rendezvous that are not all the same one (a deadlock)" : null;
+        if (!mixed)
+        {
+            return null;
+        }
 """
 replace = """
-        return mixed && Environment.ProcessorCount < 0 ? "every worker is waiting, at rendezvous that are not all the same one (a deadlock)" : null;
+        if (!mixed || Environment.ProcessorCount > 0)
+        {
+            return null;
+        }
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
@@ -185,19 +194,15 @@ timeout = 180
 id      = "hang-peers-not-released"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
 find    = """
-        }
-
+        Abandon(abandoned);
         _abort.Cancel();
-    }
 """
 replace = """
-        }
-
+        Abandon(abandoned);
         if (Environment.ProcessorCount < 0)
         {
             _abort.Cancel();
         }
-    }
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
@@ -221,9 +226,13 @@ id      = "hang-dispose-joins-abandoned"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
 find    = """
                 if (Volatile.Read(ref _status[w]) != Abandoned)
+                {
+                    _threads[w].Join();
 """
 replace = """
                 if (Volatile.Read(ref _status[w]) != Abandoned || Environment.ProcessorCount > 0)
+                {
+                    _threads[w].Join();
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
@@ -349,6 +358,140 @@ find    = """
 """
 replace = """
                 Progress: Environment.ProcessorCount < 0 ? _runner?.Progress : null,
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
+expect  = "killed"
+timeout = 180
+
+[[mutant]]
+id      = "hang-deadlock-not-revalidated"
+file    = "src/DbspNet.Core/Circuit/StepProgress.cs"
+find    = """
+            if (workers[i].LiveWait() is null || workers[i].Version != versions[i])
+"""
+replace = """
+            if (workers[i].LiveWait() is null)
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
+expect  = "killed"
+timeout = 180
+
+[[mutant]]
+id      = "hang-stall-not-watched-after-first-hang"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = """
+            Interlocked.Increment(ref HangWatch.Looks);
+
+"""
+replace = """
+            Interlocked.Increment(ref HangWatch.Looks);
+            if (_hang is not null)
+            {
+                continue;
+            }
+
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
+expect  = "killed"
+timeout = 180
+
+[[mutant]]
+id      = "hang-later-stall-not-recorded"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = """
+            first.AlsoAbandoned(abandoned);
+"""
+replace = """
+            if (Environment.ProcessorCount < 0)
+            {
+                first.AlsoAbandoned(abandoned);
+            }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
+expect  = "killed"
+timeout = 180
+
+[[mutant]]
+id      = "hang-later-stall-still-awaited"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = """
+            first.AlsoAbandoned(abandoned);
+            Abandon(abandoned);
+"""
+replace = """
+            first.AlsoAbandoned(abandoned);
+            if (Environment.ProcessorCount < 0)
+            {
+                Abandon(abandoned);
+            }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
+expect  = "killed"
+timeout = 180
+
+[[mutant]]
+id      = "hang-relief-counts-as-waiting"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/PressureRelief.cs"
+find    = """
+            if (progress is null)
+            {
+                relief.AtBoundary();
+"""
+replace = """
+            if (progress is null || Environment.ProcessorCount > 0)
+            {
+                relief.AtBoundary();
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
+expect  = "killed"
+timeout = 180
+
+[[mutant]]
+id      = "hang-relief-at-done-not-abandonable"
+file    = "src/DbspNet.Core/Circuit/StepProgress.cs"
+find    = """
+            Volatile.Write(ref status![Worker], Running); // only this worker moves itself off Finished
+"""
+replace = """
+            if (Environment.ProcessorCount < 0)
+            {
+                Volatile.Write(ref status![Worker], Running);
+            }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
+expect  = "killed"
+timeout = 180
+
+[[mutant]]
+id      = "hang-relief-abandoned-waits-again"
+file    = "src/DbspNet.Core/Circuit/StepProgress.cs"
+find    = """
+        if (now == Abandoned)
+        {
+            return false;
+        }
+"""
+replace = """
+        if (now == Abandoned && Environment.ProcessorCount < 0)
+        {
+            return false;
+        }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
+expect  = "killed"
+timeout = 180
+
+[[mutant]]
+id      = "hang-abandoned-job-keeps-replicas"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = """
+                    _replicas[w].DropState();
+"""
+replace = """
+                    if (Environment.ProcessorCount < 0)
+                    {
+                        _replicas[w].DropState();
+                    }
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"

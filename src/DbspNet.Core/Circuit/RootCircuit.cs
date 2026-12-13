@@ -346,6 +346,21 @@ public sealed class RootCircuit
     /// <summary>Where this circuit is now: the operator it steps, or idle (read from any thread).</summary>
     public WorkerPosition Position => Progress.Position();
 
+    /// <summary>
+    /// A disposed parallel program with an abandoned worker (docs/design-robustness.md, Phase 3, "Hang
+    /// detection"): forget this healthy replica's operators, and with them its state, so a port of it
+    /// still held on the stuck worker's stack (a job's closure) keeps only this shell. Never steps again.
+    /// </summary>
+    internal void DropState()
+    {
+        _operators.Clear();
+        _operatorLabels.Clear();
+        _operatorTags = null;
+        _inputs.Clear();
+        _namedPorts = null;
+        _release = null;
+    }
+
     /// <summary>The exception a step threw, which poisoned this circuit; null while it is healthy.
     /// A poisoned circuit refuses to step or be checkpointed; restore a new one instead.</summary>
     public Exception? Fault => _fault;

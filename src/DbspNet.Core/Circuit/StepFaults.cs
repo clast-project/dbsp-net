@@ -15,6 +15,11 @@ internal enum StepFaultPoint
     /// <summary>Inside a data-parallel job's phase sync, before this worker waits for its peers. The
     /// operator index is -1.</summary>
     InPhaseSync,
+
+    /// <summary>Inside a barrier wait, in the pressure relief run between wait slices (a spill), before
+    /// it freezes anything. The operator index is the exchange's, or -1 at "done" (the step has
+    /// ended).</summary>
+    InRelief,
 }
 
 /// <summary>
@@ -71,6 +76,14 @@ internal static class StepFaults
         if (Hook is { } hook)
         {
             hook(circuit, -1, StepFaultPoint.InPhaseSync);
+        }
+    }
+
+    internal static void InRelief(RootCircuit circuit, int op)
+    {
+        if (Hook is { } hook)
+        {
+            hook(circuit, op, StepFaultPoint.InRelief);
         }
     }
 

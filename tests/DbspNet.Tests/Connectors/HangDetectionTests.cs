@@ -10,7 +10,10 @@ using System.Threading;
 using System.Threading.Tasks;
 using DbspNet.Connectors.Abstractions;
 using DbspNet.Connectors.EngineeredWood;
+using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
+using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Linear;
 using DbspNet.Persistence;
 using DbspNet.Persistence.IO;
 using DbspNet.Sql.Compiler;
@@ -311,6 +314,21 @@ public sealed class HangDetectionTests : IDisposable
         mixed[2].EnterWait(WorkerState.AtDone, other);
         Assert.NotNull(HangWatch.Deadlock(mixed));
 
+        // Read one after another, the workers are no snapshot: one whose wait changed between the rule's
+        // two passes (released, then waiting again) may have been released before a peer was read.
+        var moved = Fresh();
+        moved[0].EnterWait(WorkerState.AtExchange, one);
+        moved[1].EnterWait(WorkerState.AtExchange, one);
+        moved[2].EnterWait(WorkerState.AtDone, other);
+        HangWatch.BetweenPasses = () =>
+        {
+            moved[0].ExitWait();
+            moved[0].EnterWait(WorkerState.AtExchange, one);
+        };
+        Assert.Null(HangWatch.Deadlock(moved));
+        HangWatch.BetweenPasses = null;
+        Assert.NotNull(HangWatch.Deadlock(moved));
+
         mixed[2].ExitWait();
         Assert.Null(HangWatch.Deadlock(mixed)); // one worker is running: no deadlock yet
 
@@ -370,6 +388,189 @@ public sealed class HangDetectionTests : IDisposable
         await r.RunBatchAsync();
         AssertOracle(r);
         return (r, weak);
+    }
+
+    /// <summary>
+    /// A stall after the first hang is still watched: worker 2 stalls while worker 1 is making progress
+    /// (each look sees it move), so only worker 2 is abandoned; then worker 1 stops too, inside an
+    /// operator, where the first hang's abort cannot release it. It is abandoned as well, and the step
+    /// fails rather than waiting for it for ever.
+    /// </summary>
+    [Fact]
+    public async Task Stall_AfterTheFirstHang_IsStillWatched()
+    {
+        var abandonedBefore = ParallelCircuit.AbandonedWorkers;
+        var (r, p, versions) = await ParallelRunner(3, "none");
+        using var stuck = new HangHarness.Block();
+        using var later = new HangHarness.Block();
+        using var first = new ManualResetEventSlim();
+        try
+        {
+            versions.AddRange(FailStopTests.Versions());
+            var op = FirstExchange(p.Circuit.Replicas[0]);
+            stuck.Arm(tick: 0, op, worker: 2, StepFaultPoint.BeforeOperator);
+            later.Arm(tick: 0, op, worker: 1, StepFaultPoint.BeforeOperator);
+            HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(30);
+
+            // Until the first hang, worker 1 moves at every look (an operator that advances).
+            var progress1 = p.Circuit.Replicas[1].Progress;
+            var clock = HangWatch.Now;
+            HangWatch.Now = () =>
+            {
+                if (!first.IsSet)
+                {
+                    progress1.Operator(op);
+                }
+
+                return clock();
+            };
+            var detected = HangWatch.Detected;
+            HangWatch.Detected = h =>
+            {
+                detected?.Invoke(h);
+                first.Set();
+            };
+
+            var batch = Task.Run(async () => await r.RunBatchAsync());
+            stuck.WaitEntered();
+            later.WaitEntered();
+            HangHarness.WaitUntil(() => HangHarness.Waiting(p.Circuit.Progress[0]), "worker 0 to wait");
+            _harness.MoveClock();
+            Assert.True(first.Wait(TimeSpan.FromMinutes(2)), "the first stall was never detected");
+            Assert.False(batch.IsCompleted); // worker 1 is still in its operator
+            _harness.MoveClock();
+
+            var hang = Assert.IsType<DbspHangException>(Root(await Assert.ThrowsAnyAsync<Exception>(() => HangHarness.Bounded(batch))));
+            _harness.StopClock();
+            Assert.Equal([2, 1], hang.Abandoned);
+            Assert.Equal(abandonedBefore + 2, ParallelCircuit.AbandonedWorkers);
+
+            await HangHarness.Bounded(r.RecoverAsync().AsTask());
+            await r.RunBatchAsync();
+            AssertOracle(r);
+
+            stuck.Release();
+            later.Release();
+            HangHarness.WaitUntil(() => ParallelCircuit.AbandonedWorkers == abandonedBefore, "the abandoned workers to exit");
+        }
+        finally
+        {
+            stuck.Release();
+            later.Release();
+            r.ParallelProgram?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Pressure relief inside a wait is work, not waiting: worker 0 waits for a slow peer (at an exchange,
+    /// or at "done"), and under High pressure relieves between wait slices, where its spill blocks. Once
+    /// the peer arrives, worker 0 is the one not waiting: it is a stall, abandoned (at "done" too, where
+    /// it had finished its step), and the run recovers.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stall_InPressureRelief_IsAbandoned(bool atDone)
+    {
+        var abandonedBefore = ParallelCircuit.AbandonedWorkers;
+        using var pressure = DbspNet.Core.Operators.Stateful.Blocks.MemoryPressure.Use(
+            DbspNet.Core.Operators.Stateful.Blocks.PressureLevel.High); // before the build: the workers inherit it
+        var (r, p, versions) = await ParallelRunner(2, "none");
+        using var slow = new HangHarness.Block();
+        using var spill = new HangHarness.Block();
+        try
+        {
+            versions.AddRange(FailStopTests.Versions());
+            var ops = p.Circuit.Replicas[0].Operators.ToList();
+            var lastExchange = ops.FindLastIndex(o => o.GetType().Name.StartsWith("Exchange", StringComparison.Ordinal));
+            Assert.True(lastExchange + 1 < ops.Count);
+            var peerAt = atDone ? lastExchange + 1 : FirstExchange(p.Circuit.Replicas[0]);
+            var waitsIn = atDone ? -1 : peerAt; // worker 0's operator: the exchange, or none once its step ended
+            slow.Arm(tick: 0, peerAt, worker: 1, StepFaultPoint.BeforeOperator);
+            spill.Arm(tick: atDone ? 1 : 0, waitsIn, worker: 0, StepFaultPoint.InRelief); // at "done" the step has counted its tick
+            HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(30);
+
+            var batch = Task.Run(async () => await r.RunBatchAsync());
+            slow.WaitEntered();
+            spill.WaitEntered();
+            slow.Release();
+            HangHarness.WaitUntil(() => HangHarness.Waiting(p.Circuit.Progress[1]), "worker 1 to wait");
+            _harness.MoveClock();
+
+            var hang = Assert.IsType<DbspHangException>(Root(await Assert.ThrowsAnyAsync<Exception>(() => HangHarness.Bounded(batch))));
+            Assert.Equal([0], hang.Abandoned);
+            Assert.Equal(WorkerState.Running, hang.Workers[0].State);
+            Assert.Equal(abandonedBefore + 1, ParallelCircuit.AbandonedWorkers);
+
+            await HangHarness.Bounded(r.RecoverAsync().AsTask());
+            await r.RunBatchAsync();
+            AssertOracle(r);
+
+            spill.Release();
+            HangHarness.WaitUntil(() => ParallelCircuit.AbandonedWorkers == abandonedBefore, "the abandoned worker to exit");
+        }
+        finally
+        {
+            slow.Release();
+            spill.Release();
+            r.ParallelProgram?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// A worker abandoned in a data-parallel job keeps only its own replica's state: the job's closure,
+    /// on the stuck thread's stack, holds every worker's input handle (as an ingest's does), and each
+    /// handle its circuit; once disposed, the healthy replica's operators are collectible all the same.
+    /// </summary>
+    [Fact]
+    public void Stall_InADataParallelJob_KeepsOnlyItsOwnReplicaState()
+    {
+        var abandonedBefore = ParallelCircuit.AbandonedWorkers;
+        var block = new HangHarness.Block();
+        try
+        {
+            var ops = StallAJob(block);
+            HangHarness.Collect(() => ops[0].All(o => !o.IsAlive));
+            Assert.All(ops[0], o => Assert.False(o.IsAlive, "a healthy replica's operator is still reachable"));
+            Assert.Contains(ops[1], o => o.IsAlive);
+
+            block.Release();
+            HangHarness.WaitUntil(() => ParallelCircuit.AbandonedWorkers == abandonedBefore, "the abandoned worker to exit");
+            StepFaults.Hook = null;
+            HangHarness.Collect(() => ops[1].All(o => !o.IsAlive));
+            Assert.All(ops[1], o => Assert.False(o.IsAlive, "the abandoned replica is still reachable after its thread exited"));
+        }
+        finally
+        {
+            block.Dispose();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private WeakReference[][] StallAJob(HangHarness.Block block)
+    {
+        var circuit = ParallelCircuit.Build(2, b =>
+        {
+            var (_, s) = b.ZSetInput<long, Z64>("in");
+            b.Output(b.Filter(s, x => x >= 0), "out");
+        });
+        var handles = Enumerable.Range(0, 2).Select(w => circuit.WorkerInput<ZSet<long, Z64>>("in", w)).ToArray();
+        var ops = circuit.Replicas.Select(c => c.Operators.Select(o => new WeakReference(o)).ToArray()).ToArray();
+        Assert.All(ops, o => Assert.NotEmpty(o));
+        block.Arm(tick: 0, op: -1, worker: 1, StepFaultPoint.InPhaseSync);
+        HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(5);
+        var job = Task.Run(() => circuit.RunDataParallel((w, sync) =>
+        {
+            sync.Sync();
+            GC.KeepAlive(handles[w]); // the closure holds every worker's port, as an ingest's does
+        }));
+        block.WaitEntered();
+        HangHarness.WaitUntil(() => circuit.Progress[0].State == WorkerState.AtPhaseSync, "worker 0 to wait");
+        _harness.MoveClock();
+        var e = Assert.Throws<AggregateException>(() => HangHarness.Bounded(job).GetAwaiter().GetResult());
+        Assert.IsType<DbspHangException>(e.InnerExceptions[0]);
+        circuit.Dispose();
+        return ops;
     }
 
     /// <summary>A data-parallel job's phase sync deadlocks too: worker 1 leaves the job before its sync,
@@ -502,6 +703,9 @@ internal sealed class HangHarness : IDisposable
     /// <summary>Start the clock: from now each look of the watch is a stall timeout after the last.</summary>
     public void MoveClock() => _moving = true;
 
+    /// <summary>Stop the clock (a hang after the first one does not stop it).</summary>
+    public void StopClock() => _moving = false;
+
     public void Dispose()
     {
         StepFaults.Hook = null;
@@ -509,6 +713,7 @@ internal sealed class HangHarness : IDisposable
         HangWatch.Now = Stopwatch.GetTimestamp;
         HangWatch.StallTimeoutOverride = null;
         HangWatch.Detected = null;
+        HangWatch.BetweenPasses = null;
     }
 
     /// <summary>Throw <see cref="StepFaults.SkipRest"/> once, at <paramref name="point"/> of operator
@@ -563,8 +768,10 @@ internal sealed class HangHarness : IDisposable
             var fired = 0;
             var entered = _entered;
             var release = _release;
+            var previous = StepFaults.Hook; // another block's: both hold
             StepFaults.Hook = (c, i, at) =>
             {
+                previous?.Invoke(c, i, at);
                 if (at == point && c.TickCount == tick && i == op && c.Progress.Worker == worker
                     && Interlocked.Exchange(ref fired, 1) == 0)
                 {

@@ -413,9 +413,11 @@ Phase 2; `tests/DbspNet.Tests/Persistence/CrashLoops`):
   When every worker waits at a rendezvous and they are not all the same one (a deadlock), the step
   fails at once with `DbspHangException`, whose message is the dump: each worker's tick, operator and
   the rendezvous it waits at. With `DBSPNET_STALL_TIMEOUT_SECS` set, a worker that makes no progress
-  (stays in one operator) for that long fails the step the same way, and its thread is abandoned:
-  nothing waits for it, `Dispose` does not join it, and if it ever returns it exits without touching
-  the circuit; until then it keeps its own replica's state alive (`ParallelCircuit.AbandonedWorkers`,
+  (stays in one operator, or in a spill while it waits under memory pressure) for that long fails the
+  step the same way, and its thread is abandoned:
+  nothing waits for it, `Dispose` does not join it, and if it ever returns it exits at its next
+  rendezvous without touching the rest of the circuit; until then it keeps its own replica's state
+  alive (`ParallelCircuit.AbandonedWorkers`,
   `/stats` `abandonedWorkers`). Unset (the default, as in Feldera, which has no hang detection) a slow
   worker is waited for. Either way the circuit is poisoned and `RecoverAsync` (or `POST /recover`)
   recovers it like any failed step. A serial or W=1 step is never failed for a hang, since the

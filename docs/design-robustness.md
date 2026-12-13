@@ -1093,35 +1093,51 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
       byte-identical on all ten queries. The controlling thread waits for "done" in slices of 100 ms
       and, between slices, looks at every worker (`HangWatch`):
       - a *deadlock* is every worker in a live wait (its barrier has not moved on since it arrived)
-        and not all at one barrier; it fails at once, with no timeout. The abort releases the waiters,
+        and not all at one barrier; it fails at once, with no timeout. The workers are read one after
+        another, so the rule reads them twice and requires every one unchanged and still live the
+        second time: otherwise an exchange that completed between two reads (worker 0 read in it,
+        worker 1 read at "done" after it) would look like a deadlock. The abort releases the waiters,
         and the step fails.
       - a *stall* (with the timeout set) is a worker, not waiting, whose progress has not moved for the
         timeout. It is abandoned: the hang watch and the worker race to claim its status, so an
-        abandoned worker never touches the circuit again, and it leaves the "done" barrier. The abort
-        releases its peers, and the step fails without it.
+        abandoned worker never touches the parallel driver's shared state again (at most it finishes
+        what it was in on its own replica, until its next rendezvous throws), and it leaves the "done"
+        barrier. The abort releases its peers, and the step fails without it. The watch goes on looking
+        for stalls after a first hang, until "done" completes: a worker still running then may yet stop
+        in an operator, where the abort cannot reach it, and is abandoned the same way.
+      - *pressure relief* inside a wait (a worker waiting under High pressure freezes, and so spills,
+        between wait slices, §5.28 of docs/design-bounded-memory.md) is work, not waiting: the worker
+        is recorded as running while it relieves, so a spill that blocks is a stall like any other. At
+        "done" it is running again for the duration, so it can be abandoned there too; one abandoned
+        meanwhile does not wait again.
 
       Either throws `DbspHangException` (in the `AggregateException` a parallel step throws), whose
       message is the dump: the verdict, then each worker's tick, operator (kind and view) and where it
       waits, with how long it has been there; also written to stderr. The circuit is poisoned, so the
       runners and the server route it through fail-stop unchanged: 409 until `POST /recover`.
-      `Dispose` does not wake or join an abandoned worker; it drops the other replicas, so the thread
-      keeps only its own. A worker that returns after being abandoned exits at once (a disposed barrier
+      `Dispose` does not wake or join an abandoned worker; it drops the other replicas, and their
+      operators (a data-parallel job's closure on the stuck thread's stack, such as an ingest's, holds
+      every replica's input handles, and each handle its circuit), so the thread keeps only its own
+      replica's state. A worker that returns after being abandoned exits at once (a disposed barrier
       or the cancelled abort is all it can meet), and stops counting. `ProgramRunner.Progress` and the
       server's `/stats` (`progress`, `abandonedWorkers`) show every worker's place at any time, during a
       step too, serial included: that is what makes a serial hang visible.
     - *Tests.* `HangDetectionTests`: a deadlock (a worker leaves its step inside an exchange) fails at
       once with the dump and recovers to the oracle at W=2 and 3 under each checkpoint policy; a stall
       (blocked before an operator, or inside an exchange) is abandoned and recovered, released before or
-      after the dispose; without a timeout a stalled worker is waited for; an abandoned worker keeps
-      only its own replica alive (the others are collected while it runs); a phase-sync deadlock fails
-      a data-parallel job; a blocked serial step shows its operator and tick in `Progress`; the server's
+      after the dispose; without a timeout a stalled worker is waited for; a second stall after the first
+      hang is abandoned too; a spill that blocks in pressure relief, inside an exchange or at "done", is
+      a stall; the deadlock rule's second pass (a wait that changed between passes is no deadlock); an
+      abandoned worker keeps only its own replica alive (the others are collected while it runs), from
+      a step or from a data-parallel job whose closure holds every replica's ports; a phase-sync
+      deadlock fails a data-parallel job; a blocked serial step shows its operator and tick in `Progress`; the server's
       409, `/stats` and `/recover`. `StepFaultInjectionTests`: a deadlock and a stall at every exchange
       kind each case builds (a global rank included), at W=2 (and 3 for two cases), in the flat, spine,
       blocks and forced-spill families, each recovered and run to the end against a serial oracle. No
       test waits for wall time to pass: a deadlock needs no clock, and a stall's clock (`HangWatch.Now`)
       is the test's, moved only once the stuck worker's peers are all waiting. Every await that a broken
       detector would leave hanging is bounded, so a mutant fails rather than hangs. The injection hook
-      (`StepFaults`) gained a phase-sync point and `SkipRest` (a worker leaves its step or job as if it
+      (`StepFaults`) gained a phase-sync point, a relief point and `SkipRest` (a worker leaves its step or job as if it
       had finished); a hook that blocks is a stuck worker.
     - *Mutants.* In `tests/mutants/hang.toml`.
     - *Left out.* A stall in a serial or W=1 step is shown, never failed (decision 2); cancelling a

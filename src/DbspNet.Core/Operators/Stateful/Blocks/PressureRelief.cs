@@ -78,7 +78,14 @@ internal sealed class PressureRelief
     /// may freeze its traces. A timed-out <c>SignalAndWait</c> withdraws its signal, so the retry is the
     /// same rendezvous.
     /// </summary>
-    internal static void WaitRelieving(Barrier barrier, PressureRelief? relief, CancellationToken abort)
+    /// <remarks>
+    /// With a parallel worker's <paramref name="progress"/>, the relief runs as work, not as waiting
+    /// (docs/design-robustness.md, Phase 3, "Hang detection"): a spill that blocks is a stall the hang
+    /// watch can see. A worker it abandoned meanwhile throws <see cref="OperationCanceledException"/>
+    /// rather than wait again.
+    /// </remarks>
+    internal static void WaitRelieving(
+        Barrier barrier, PressureRelief? relief, CancellationToken abort, Circuit.WorkerProgress? progress = null)
     {
         if (relief is null || !MemoryPressure.Monitoring && MemoryPressure.Current < PressureLevel.High)
         {
@@ -89,7 +96,14 @@ internal sealed class PressureRelief
         while (!barrier.SignalAndWait(WaitSliceMs, abort))
         {
             WaitChecks++;
-            relief.AtBoundary();
+            if (progress is null)
+            {
+                relief.AtBoundary();
+            }
+            else if (!progress.Relieve(relief, barrier))
+            {
+                throw new OperationCanceledException("this worker was abandoned by the hang watch");
+            }
         }
     }
 

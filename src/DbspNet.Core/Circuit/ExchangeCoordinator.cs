@@ -66,7 +66,7 @@ internal sealed class ExchangeCoordinator<T> : IExchangeCoordinator
         progress?.EnterWait(WorkerState.AtExchange, _barrier);
         try
         {
-            PressureRelief.WaitRelieving(_barrier, PressureRelief.Current, abort);
+            PressureRelief.WaitRelieving(_barrier, PressureRelief.Current, abort, progress);
         }
         finally
         {

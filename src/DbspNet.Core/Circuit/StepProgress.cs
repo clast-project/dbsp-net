@@ -99,6 +99,15 @@ internal sealed class WorkerProgress
 
     internal int Worker { get; }
 
+    // A parallel worker's status, as its circuit's hang watch sees it (ParallelCircuit's _status, shared).
+    internal const int Running = 0;
+    internal const int Finished = 1;
+    internal const int Failed = 2;
+    internal const int Abandoned = 3;
+
+    /// <summary>The parallel circuit's per-worker status array (null: a serial circuit, or none yet).</summary>
+    internal int[]? Status { get; set; }
+
     /// <summary>Moves on every change; even unless a wait is being recorded.</summary>
     internal int Version => Volatile.Read(ref _version);
 
@@ -145,6 +154,40 @@ internal sealed class WorkerProgress
         _barrier = null;
         _state = WorkerState.Running;
         Volatile.Write(ref _version, _version + 1);
+    }
+
+    /// <summary>
+    /// Pressure relief between the slices of a wait at <paramref name="barrier"/>
+    /// (<see cref="DbspNet.Core.Operators.Stateful.Blocks.PressureRelief.WaitRelieving"/>): a freeze, which spills, so
+    /// it may block like any operator. While it runs the worker is not waiting, so the hang watch can see
+    /// it stall; at "done" it is running again, so the watch can abandon it. False: it was abandoned
+    /// meanwhile, and must not wait again (a stuck worker left the barrier's participants).
+    /// </summary>
+    internal bool Relieve(DbspNet.Core.Operators.Stateful.Blocks.PressureRelief relief, Barrier barrier)
+    {
+        var state = _state;
+        var status = Status;
+        var finished = state == WorkerState.AtDone && status is not null;
+        ExitWait();
+        if (finished)
+        {
+            Volatile.Write(ref status![Worker], Running); // only this worker moves itself off Finished
+        }
+
+        StepFaults.InRelief(_circuit, _op);
+        relief.AtBoundary();
+        var now = status is null
+            ? Running
+            : finished
+                ? Interlocked.CompareExchange(ref status[Worker], Finished, Running)
+                : Volatile.Read(ref status[Worker]);
+        if (now == Abandoned)
+        {
+            return false;
+        }
+
+        EnterWait(state, barrier);
+        return true;
     }
 
     /// <summary>
@@ -250,16 +293,27 @@ internal static class HangWatch
     /// <summary>Called with each hang's dump before the step fails (tests); null: nothing.</summary>
     internal static volatile Action<DbspHangException>? Detected;
 
+    /// <summary>Tests: called between the deadlock rule's two passes; null: nothing.</summary>
+    internal static volatile Action? BetweenPasses;
+
     /// <summary>
     /// A deadlock: every worker is in a live wait, and not all at the same barrier. Null: none.
     /// </summary>
+    /// <remarks>
+    /// The workers are read one after another, so one pass is no snapshot: worker 0 read at an exchange
+    /// that then completes, and worker 1 read at "done" after it, look deadlocked. A second pass checks
+    /// that every worker's version is unchanged and its wait still live: each was then in the wait it was
+    /// first read in from before the second pass began (no barrier moves back), so all were at once.
+    /// </remarks>
     internal static string? Deadlock(WorkerProgress[] workers)
     {
         Barrier? first = null;
         var mixed = false;
-        foreach (var w in workers)
+        var versions = new int[workers.Length];
+        for (var i = 0; i < workers.Length; i++)
         {
-            if (w.LiveWait() is not { } wait)
+            versions[i] = workers[i].Version;
+            if (workers[i].LiveWait() is not { } wait)
             {
                 return null;
             }
@@ -274,7 +328,21 @@ internal static class HangWatch
             }
         }
 
-        return mixed ? "every worker is waiting, at rendezvous that are not all the same one (a deadlock)" : null;
+        if (!mixed)
+        {
+            return null;
+        }
+
+        BetweenPasses?.Invoke();
+        for (var i = 0; i < workers.Length; i++)
+        {
+            if (workers[i].LiveWait() is null || workers[i].Version != versions[i])
+            {
+                return null;
+            }
+        }
+
+        return "every worker is waiting, at rendezvous that are not all the same one (a deadlock)";
     }
 
     /// <summary>Format a hang's dump: the verdict, then every worker's position.</summary>
@@ -318,7 +386,18 @@ public sealed class DbspHangException : Exception
         : base(message)
     {
         Workers = workers;
-        Abandoned = abandoned;
+        _abandoned = [.. abandoned];
+    }
+
+    private readonly List<int> _abandoned = [];
+
+    /// <summary>A worker abandoned later in the same dispatch (a second stall, after the first hang).</summary>
+    internal void AlsoAbandoned(IEnumerable<int> workers)
+    {
+        lock (_abandoned)
+        {
+            _abandoned.AddRange(workers);
+        }
     }
 
     /// <summary>Every worker's position when the hang was detected.</summary>
@@ -326,5 +405,14 @@ public sealed class DbspHangException : Exception
 
     /// <summary>The workers the step stopped waiting for (a stall): their threads are left running, and
     /// exit if they ever return.</summary>
-    public IReadOnlyList<int> Abandoned { get; } = [];
+    public IReadOnlyList<int> Abandoned
+    {
+        get
+        {
+            lock (_abandoned)
+            {
+                return [.. _abandoned];
+            }
+        }
+    }
 }
