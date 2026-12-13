@@ -308,6 +308,73 @@ class RunnerTests(unittest.TestCase):
         self.run_list(entries, "--only", "m2")
         self.assertEqual(sorted(self.by_id), ["canary-killed", "canary-survives", "m2"])
 
+    def test_a_shard_records_itself_in_its_results_and_summary(self):
+        entries = "".join(toml_entry(id=f"m{i}", file="src/DbspNet.Core/Join.cs", find="=> w;",
+                                     replace=f"=> w + {i + 1};", tests="WeightTests", expect="killed")
+                          for i in range(4))
+        self.run_list(entries, "--shard", "1/3")
+        with open(os.path.join(self.out, "results.json")) as f:
+            self.assertEqual(json.load(f)["shard"], [1, 3])
+        self.assertIn("### Mutation testing (shard 2 of 3)", self.summary)
+        self.assertIn("1 of 1 mutants scored", self.summary)
+        self.run_list(entries)
+        with open(os.path.join(self.out, "results.json")) as f:
+            self.assertEqual(json.load(f)["shard"], [0, 1])
+        self.assertTrue(self.summary.startswith("### Mutation testing\n"))
+
+    def shard_results(self, entries, shard, interrupt=None):
+        """Runs one shard into its own directory, as the workflow does; returns its results.json."""
+        self.out = os.path.join(self.root, "out-" + shard.replace("/", "-"))
+        self.tool.interrupt_on = interrupt
+        self.run_list(entries, "--shard", shard)
+        return os.path.join(self.out, "results.json")
+
+    def file_from(self, *paths):
+        gh, warnings = FakeGitHub({}), []
+        with contextlib.redirect_stdout(io.StringIO()):
+            problems = rm.file_issues_from(list(paths), {}, gh, warn=warnings.append)
+        created = [w[1] for w in gh.writes if w[0] == ("issue", "create")]
+        return sorted(c[c.index("--title") + 1] for c in created), warnings
+
+    def survivors(self, n):
+        return "".join(toml_entry(id=f"s{i}", file="src/DbspNet.Core/Join.cs", find="=> 1;", replace=f"=> {i + 2};",
+                                  tests="KeepTests", expect="killed") for i in range(n))
+
+    def test_issues_are_filed_from_every_shard(self):
+        self.tool.coverage = {6: 0}
+        paths = [self.shard_results(self.survivors(3), f"{i}/3") for i in range(3)]
+        titles, warnings = self.file_from(*paths)
+        self.assertEqual(titles, [f"Surviving mutant: s{i}" for i in range(3)])
+        self.assertEqual(warnings, [])
+        gh = FakeGitHub({})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(rm.main([a for p in paths for a in ("--file-issues-from", p)], github=gh), 0)
+
+    def test_an_invalid_or_missing_shard_is_reported_and_the_rest_still_file(self):
+        self.tool.coverage = {6: 0}
+        good = self.shard_results(self.survivors(3), "0/3")
+        # Shard 2 hits its time limit (SIGTERM) after scoring one survivor: it files nothing.
+        timed_out = self.shard_results(self.survivors(4) + toml_entry(
+            id="w", file="src/DbspNet.Core/Join.cs", find="=> w;", replace="=> -w;", tests="WeightTests|Unrelated",
+            expect="killed"), "1/3", interrupt="(WeightTests|Unrelated)&")
+        self.assertIn("s1", self.by_id)
+        # Shard 3 was killed outright: no results.json at all.
+        titles, warnings = self.file_from(good, timed_out)
+        self.assertEqual(titles, ["Surviving mutant: s0"])
+        self.assertEqual(len(warnings), 2, warnings)
+        self.assertIn("shard 2 of 3 was invalid (interrupted", warnings[0])
+        self.assertIn("shard 3 of 3 has no results.json", warnings[1])
+        gh = FakeGitHub({})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(rm.main(["--file-issues-from", good, "--file-issues-from", timed_out], github=gh), 3)
+
+    def test_unreadable_or_disagreeing_results_are_reported(self):
+        a = self.shard_results(self.survivors(1), "0/2")
+        b = self.shard_results(self.survivors(1), "0/3")
+        _, warnings = self.file_from(a, b, os.path.join(self.root, "nowhere.json"))
+        self.assertTrue(any("no readable results" in w for w in warnings), warnings)
+        self.assertTrue(any("disagree on the shard count" in w for w in warnings), warnings)
+
     def test_findings_file_one_issue_each_and_a_repeat_comments(self):
         gh = FakeGitHub({7: ("Surviving mutant: unused-changed", "CLOSED")})
         self.tool.coverage = {6: 0}
@@ -453,7 +520,8 @@ class RunnerTests(unittest.TestCase):
         self.assert_pristine_source()                                          # the mutant in flight was restored
         gh = FakeGitHub({})
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(rm.main(["--file-issues-from", os.path.join(self.out, "results.json")], github=gh), 0)
+            # Reported, and the filing step fails: its findings are incomplete.
+            self.assertEqual(rm.main(["--file-issues-from", os.path.join(self.out, "results.json")], github=gh), 3)
         self.assertEqual(gh.writes, [])
 
 
