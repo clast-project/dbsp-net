@@ -705,7 +705,14 @@ def file_issues_from(paths, ctx, github, warn=None):
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("not a JSON object")
             i, n = data.get("shard", (0, 1))
+            if not (type(i) is int and type(n) is int and 0 <= i < n):
+                raise ValueError(f"shard {data.get('shard')!r} is not [I, N] with 0 <= I < N")
+            results = data.get("results")
+            if not (isinstance(results, list) and all(isinstance(r, dict) for r in results)):
+                raise ValueError("`results` is not a list of objects")
         except (OSError, ValueError, TypeError) as e:
             problems.append(f"{path}: no readable results ({e})")
             continue
@@ -714,7 +721,10 @@ def file_issues_from(paths, ctx, github, warn=None):
         if data.get("invalid"):
             problems.append(f"{name} was invalid ({data['invalid']}); none of its results were filed")
             continue
-        file_issues(data["results"], ctx, github)
+        try:
+            file_issues(results, ctx, github)
+        except (KeyError, TypeError) as e:
+            problems.append(f"{path}: a malformed result ({e!r}); the rest of {name} was not filed")
     if len(seen) > 1:
         problems.append(f"the results disagree on the shard count ({', '.join(map(str, sorted(seen)))})")
     for n, have in sorted(seen.items()):

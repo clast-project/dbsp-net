@@ -375,6 +375,21 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(any("no readable results" in w for w in warnings), warnings)
         self.assertTrue(any("disagree on the shard count" in w for w in warnings), warnings)
 
+    def test_a_malformed_results_file_is_reported_and_later_shards_still_file(self):
+        self.tool.coverage = {6: 0}
+        good = self.shard_results(self.survivors(2), "1/2")
+        bad = []
+        for k, data in enumerate([[], {"shard": [0, 2]}, {"shard": [5, 2], "results": []},
+                                  {"shard": [0, 2], "invalid": None, "results": [{"verdict": "fail"}]}]):
+            bad.append(os.path.join(self.root, f"bad{k}.json"))
+            with open(bad[-1], "w") as f:
+                json.dump(data, f)
+        titles, warnings = self.file_from(*bad, good)
+        self.assertEqual(titles, ["Surviving mutant: s1"])
+        self.assertEqual(sum("no readable results" in w for w in warnings), 3, warnings)
+        self.assertEqual(sum("a malformed result" in w for w in warnings), 1, warnings)
+        self.assertFalse(any("shard 1 of 2 has no results.json" in w for w in warnings), warnings)
+
     def test_findings_file_one_issue_each_and_a_repeat_comments(self):
         gh = FakeGitHub({7: ("Surviving mutant: unused-changed", "CLOSED")})
         self.tool.coverage = {6: 0}
