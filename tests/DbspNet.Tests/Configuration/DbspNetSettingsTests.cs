@@ -254,12 +254,24 @@ public partial class DbspNetSettingsTests
             RestoreParallel = 0, ReadHandles = 0, StepSpillForcedChunk = 0, RunSpanBlockBytes = 0,
             RunSpanBlockEntries = 0, ProfileTop = 0, BlockAccessStacks = -2, SnapshotDir = " ",
             BlockSpillDir = " ", ProfileFile = " ", OutputTrace = " ", CheckpointInterval = "x",
-            Pressure = (PressureSetting)99, RunCompression = (RunCompressionSetting)99,
+            Pressure = (PressureSetting)99, RunCompression = (RunCompressionSetting)99, StallTimeoutSecs = 0,
         }));
         var registered = DbspNetSettings.Registry.Select(s => s.Name).ToHashSet(StringComparer.Ordinal);
         var named = e.Problems.Select(p => Regex.Match(p, "^DBSPNET_[A-Z_]+").Value).ToList();
         Assert.All(named, n => Assert.Contains(n, registered));
-        Assert.Equal(22, named.Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(23, named.Distinct(StringComparer.Ordinal).Count());
+    }
+
+    /// <summary>A typed stall timeout is held to the environment's range too: above it, the hang watch's
+    /// conversion to a <see cref="TimeSpan"/> would overflow.</summary>
+    [Theory]
+    [InlineData(-5)]
+    [InlineData(DbspNetSettings.MaxStallTimeoutSecs + 1)]
+    [InlineData(long.MaxValue)]
+    public void Configure_HoldsTheStallTimeoutToItsRange(long secs)
+    {
+        var e = Assert.Throws<DbspNetSettingsException>(() => DbspNetSettings.Configure(new DbspNetSettings { StallTimeoutSecs = secs }));
+        Assert.Contains(e.Problems, p => p.StartsWith("DBSPNET_STALL_TIMEOUT_SECS=", StringComparison.Ordinal));
     }
 
     [Theory]

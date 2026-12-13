@@ -508,3 +508,15 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Configuration.DbspNetSettingsTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "hang-stall-timeout-unchecked-when-typed"
+file    = "src/DbspNet.Core/Configuration/DbspNetSettings.cs"
+find    = """
+        InRange("STALL_TIMEOUT_SECS", StallTimeoutSecs, 1, MaxStallTimeoutSecs);
+"""
+replace = """
+        InRange("STALL_TIMEOUT_SECS", StallTimeoutSecs, 1, long.MaxValue);
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Configuration.DbspNetSettingsTests"
+expect  = "killed"

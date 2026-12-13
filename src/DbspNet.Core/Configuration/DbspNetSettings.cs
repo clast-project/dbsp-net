@@ -391,6 +391,14 @@ public sealed record DbspNetSettings
             }
         }
 
+        void InRange(string name, long? value, long min, long max)
+        {
+            if (value < min || value > max)
+            {
+                problems.Add(FormattableString.Invariant($"{Prefix}{name}={value}: expected an integer from {min} to {max}"));
+            }
+        }
+
         void Defined<TEnum>(string name, TEnum value)
             where TEnum : struct, Enum
         {
@@ -423,6 +431,7 @@ public sealed record DbspNetSettings
         AtLeast("STEP_SPILL_FORCED_CHUNK", StepSpillForcedChunk, 1);
         AtLeast("RUN_SPAN_BLOCK_BYTES", RunSpanBlockBytes, 1);
         AtLeast("RUN_SPAN_BLOCK_ENTRIES", RunSpanBlockEntries, 1);
+        InRange("STALL_TIMEOUT_SECS", StallTimeoutSecs, 1, MaxStallTimeoutSecs);
         AtLeast("PROFILE_TOP", ProfileTop, 1);
         AtLeast("BLOCK_ACCESS_STACKS", BlockAccessStacks, -1);
         NotEmpty("SNAPSHOT_DIR", SnapshotDir);
