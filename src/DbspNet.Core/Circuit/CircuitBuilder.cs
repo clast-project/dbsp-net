@@ -120,7 +120,9 @@ public sealed class CircuitBuilder
     public OutputHandle<T> Output<T>(Stream<T> source)
     {
         ArgumentNullException.ThrowIfNull(source);
-        return new OutputHandle<T>(source);
+        var handle = new OutputHandle<T>(source);
+        _root.AddPort(handle);
+        return handle;
     }
 
     /// <summary>
@@ -155,7 +157,9 @@ public sealed class CircuitBuilder
         var output = new Stream<ZSet<TRow, Z64>>(ZSet<TRow, Z64>.Empty);
         var op = new IntegrateOp<TRow>(input, output, snapshotCodec);
         AddRawOperator(op);
-        return (output, new IntegratedViewHandle<TRow>(op));
+        var view = new IntegratedViewHandle<TRow>(op);
+        _root.AddPort(view);
+        return (output, view);
     }
 
     /// <summary>A stored output view of structural rows held as blocks
@@ -169,7 +173,9 @@ public sealed class CircuitBuilder
         var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
         var op = new IntegrateOp<StructuralRow>(input, output, snapshotCodec, new DbspNet.Core.Operators.Stateful.Blocks.BlockedZSetTrace(format));
         AddRawOperator(op);
-        return (output, new IntegratedViewHandle<StructuralRow>(op));
+        var view = new IntegratedViewHandle<StructuralRow>(op);
+        _root.AddPort(view);
+        return (output, view);
     }
 
     /// <summary>

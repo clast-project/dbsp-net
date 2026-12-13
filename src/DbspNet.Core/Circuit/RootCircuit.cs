@@ -176,6 +176,12 @@ public sealed class RootCircuit
         _inputs.Add(input);
     }
 
+    // The output and integrated-view handles built for this circuit (inputs are in _inputs), detached
+    // by DropState. Built once; null until the first.
+    private List<IDetachablePort>? _ports;
+
+    internal void AddPort(IDetachablePort port) => (_ports ??= []).Add(port);
+
     internal void AddOperator(IOperator op)
     {
         _operators.Add(op);
@@ -353,6 +359,19 @@ public sealed class RootCircuit
     /// </summary>
     internal void DropState()
     {
+        // Handles first: one held elsewhere (an output's or a view's job closure, an ingest's) reaches its
+        // operator or stream directly, not through this list.
+        foreach (var input in _inputs)
+        {
+            ((IDetachablePort)input).Detach();
+        }
+
+        foreach (var port in _ports ?? [])
+        {
+            port.Detach();
+        }
+
+        _ports = null;
         _operators.Clear();
         _operatorLabels.Clear();
         _operatorTags = null;

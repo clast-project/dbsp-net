@@ -7,9 +7,9 @@ namespace DbspNet.Core.Circuit;
 /// <see cref="RootCircuit.Step"/>, <see cref="Current"/> exposes the value
 /// emitted during that tick.
 /// </summary>
-public sealed class OutputHandle<T>
+public sealed class OutputHandle<T> : IDetachablePort
 {
-    private readonly Stream<T> _stream;
+    private Stream<T>? _stream;
 
     internal OutputHandle(Stream<T> stream)
     {
@@ -18,5 +18,10 @@ public sealed class OutputHandle<T>
     }
 
     /// <summary>The value emitted on this output during the most recent step.</summary>
-    public T Current => _stream.Current;
+    public T Current => (_stream ?? throw Detached()).Current;
+
+    void IDetachablePort.Detach() => _stream = null;
+
+    private static ObjectDisposedException Detached() =>
+        new(nameof(OutputHandle<T>), "its parallel program was disposed with an abandoned worker");
 }

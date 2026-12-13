@@ -520,16 +520,19 @@ public sealed class HangDetectionTests : IDisposable
     /// <summary>
     /// A worker abandoned in a data-parallel job keeps only its own replica's state: the job's closure,
     /// on the stuck thread's stack, holds every worker's input handle (as an ingest's does), and each
-    /// handle its circuit; once disposed, the healthy replica's operators are collectible all the same.
+    /// handle its circuit; or every worker's integrated view (as an output's row count does), and each
+    /// view its operator. Once disposed, the healthy replica's operators are collectible all the same.
     /// </summary>
-    [Fact]
-    public void Stall_InADataParallelJob_KeepsOnlyItsOwnReplicaState()
+    [Theory]
+    [InlineData("inputs")]
+    [InlineData("views")]
+    public void Stall_InADataParallelJob_KeepsOnlyItsOwnReplicaState(string held)
     {
         var abandonedBefore = ParallelCircuit.AbandonedWorkers;
         var block = new HangHarness.Block();
         try
         {
-            var ops = StallAJob(block);
+            var ops = StallAJob(block, held);
             HangHarness.Collect(() => ops[0].All(o => !o.IsAlive));
             Assert.All(ops[0], o => Assert.False(o.IsAlive, "a healthy replica's operator is still reachable"));
             Assert.Contains(ops[1], o => o.IsAlive);
@@ -547,14 +550,20 @@ public sealed class HangDetectionTests : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private WeakReference[][] StallAJob(HangHarness.Block block)
+    private WeakReference[][] StallAJob(HangHarness.Block block, string held)
     {
+        var views = new List<IntegratedViewHandle<long>>();
         var circuit = ParallelCircuit.Build(2, b =>
         {
             var (_, s) = b.ZSetInput<long, Z64>("in");
-            b.Output(b.Filter(s, x => x >= 0), "out");
+            var (o, view) = b.Integrate(b.Filter(s, x => x >= 0));
+            views.Add(view); // the replicas are built in worker order
+            b.Output(o, "out");
         });
-        var handles = Enumerable.Range(0, 2).Select(w => circuit.WorkerInput<ZSet<long, Z64>>("in", w)).ToArray();
+        object[] handles = held == "inputs"
+            ? Enumerable.Range(0, 2).Select(w => (object)circuit.WorkerInput<ZSet<long, Z64>>("in", w)).ToArray()
+            : [.. views];
+        views.Clear();
         var ops = circuit.Replicas.Select(c => c.Operators.Select(o => new WeakReference(o)).ToArray()).ToArray();
         Assert.All(ops, o => Assert.NotEmpty(o));
         block.Arm(tick: 0, op: -1, worker: 1, StepFaultPoint.InPhaseSync);
@@ -562,7 +571,7 @@ public sealed class HangDetectionTests : IDisposable
         var job = Task.Run(() => circuit.RunDataParallel((w, sync) =>
         {
             sync.Sync();
-            GC.KeepAlive(handles[w]); // the closure holds every worker's port, as an ingest's does
+            GC.KeepAlive(handles[w]); // the closure holds every worker's port or view
         }));
         block.WaitEntered();
         HangHarness.WaitUntil(() => circuit.Progress[0].State == WorkerState.AtPhaseSync, "worker 0 to wait");

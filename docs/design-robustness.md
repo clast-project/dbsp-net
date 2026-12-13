@@ -1115,10 +1115,11 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
       message is the dump: the verdict, then each worker's tick, operator (kind and view) and where it
       waits, with how long it has been there; also written to stderr. The circuit is poisoned, so the
       runners and the server route it through fail-stop unchanged: 409 until `POST /recover`.
-      `Dispose` does not wake or join an abandoned worker; it drops the other replicas, and their
-      operators (a data-parallel job's closure on the stuck thread's stack, such as an ingest's, holds
-      every replica's input handles, and each handle its circuit), so the thread keeps only its own
-      replica's state. A worker that returns after being abandoned exits at once (a disposed barrier
+      `Dispose` does not wake or join an abandoned worker; it drops the other replicas, their operators,
+      and every handle built for them (inputs, outputs, integrated views, which hollow out), so the
+      thread keeps only its own replica's state. A data-parallel job's closure on the stuck thread's
+      stack can hold every replica's handles: an ingest's holds the input handles, each holding its
+      circuit; an output's row count holds the integrated views, each holding its operator. A worker that returns after being abandoned exits at once (a disposed barrier
       or the cancelled abort is all it can meet), and stops counting. `ProgramRunner.Progress` and the
       server's `/stats` (`progress`, `abandonedWorkers`) show every worker's place at any time, during a
       step too, serial included: that is what makes a serial hang visible.
@@ -1129,7 +1130,7 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
       hang is abandoned too; a spill that blocks in pressure relief, inside an exchange or at "done", is
       a stall; the deadlock rule's second pass (a wait that changed between passes is no deadlock); an
       abandoned worker keeps only its own replica alive (the others are collected while it runs), from
-      a step or from a data-parallel job whose closure holds every replica's ports; a phase-sync
+      a step or from a data-parallel job whose closure holds every replica's input handles or views; a phase-sync
       deadlock fails a data-parallel job; a blocked serial step shows its operator and tick in `Progress`; the server's
       409, `/stats` and `/recover`. `StepFaultInjectionTests`: a deadlock and a stall at every exchange
       kind each case builds (a global rank included), at W=2 (and 3 for two cases), in the flat, spine,

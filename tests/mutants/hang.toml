@@ -20,7 +20,9 @@
 # check already excludes it: an equivalent mutant); the sequence lock's odd-version check (a torn read
 # needs a writer preempted mid-record, which no test can arrange); clearing the coordinators' mailboxes
 # and the reductions on an abandoned dispose (they hold rows, not replicas, so the replica leak test
-# cannot see them); the setting's own read (resolved once per process from the environment; the tests
+# cannot see them); detaching the input handles on an abandoned dispose (an input handle holds its
+# circuit, whose operators are dropped anyway, and only this tick's pending rows besides, which the leak
+# test cannot tell from garbage); the setting's own read (resolved once per process from the environment; the tests
 # use the override).
 
 [[mutant]]
@@ -520,3 +522,25 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Configuration.DbspNetSettingsTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "hang-abandoned-job-keeps-views"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = """
+        foreach (var port in _ports ?? [])
+        {
+            port.Detach();
+        }
+"""
+replace = """
+        foreach (var port in _ports ?? [])
+        {
+            if (Environment.ProcessorCount < 0)
+            {
+                port.Detach();
+            }
+        }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
+expect  = "killed"
+timeout = 60
