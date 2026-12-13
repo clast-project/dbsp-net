@@ -891,7 +891,8 @@ about finding those failures before users do.
       must find what it reported.
     - *Cost.* PR CI: one seed per configuration, about 70 s of child processes in four test classes
       that run in parallel (a launch is 0.2–1 s). Nightly `crash-loops` (x64, arm64): 10 loops per
-      configuration from a new seed, plus timer kills.
+      configuration from a new seed, plus timer kills, split across five shards per arch
+      (`DBSPNET_CRASH_SHARD`; docs/ci.md, "Crash loops").
     - *Left out* (agreed): power loss with real processes (needs a VM; the simulated tests cover it),
       exactly-once sink output (the next item), the HTTP server, real slow devices (dm-delay needs
       root), Windows, and a per-operator state digest (a wrong restored state the views never show

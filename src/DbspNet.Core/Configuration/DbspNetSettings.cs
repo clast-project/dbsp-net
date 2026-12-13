@@ -203,6 +203,10 @@ public sealed record DbspNetSettings
     /// null is the fixed-seed subset's seed.</summary>
     public long? RandomSeed { get; init; }
 
+    /// <summary><c>DBSPNET_CRASH_SHARD</c> (test): <c>k/n</c>, the share of the crash loops this process
+    /// runs: loop i of each configuration when <c>i mod n = k - 1</c>; null runs every loop.</summary>
+    public (int Index, int Count)? CrashShard { get; init; }
+
     /// <summary><c>DBSPNET_CORRUPTION_FLIPS</c> (test): byte flips per configuration in the checkpoint
     /// corruption sweep; null runs the PR slice.</summary>
     public int? CorruptionFlips { get; init; }
@@ -582,6 +586,8 @@ public sealed record DbspNetSettings
             (s, v) => s with { RandomPrograms = Int(v, min: 1) }),
         T("RANDOM_SEED", "unset", "Seed of the first random program (program i has seed + i); a failure prints its seed, and this with DBSPNET_RANDOM_PROGRAMS=1 replays it.",
             (s, v) => s with { RandomSeed = Long(v, min: 0) }),
+        T("CRASH_SHARD", "unset", "k/n (1 <= k <= n): run only the crash loops i of each configuration with i mod n = k - 1; the nightly crash-loops job splits its loops across n jobs this way. Unset runs every loop.",
+            (s, v) => s with { CrashShard = Shard(v) }),
         T("CORRUPTION_FLIPS", "unset", "Byte flips per configuration in the checkpoint corruption sweep (the nightly runs thousands); unset runs the PR slice. Flip i of a configuration is seeded by i, so a failure names the flip that replays it.",
             (s, v) => s with { CorruptionFlips = Int(v, min: 1) }),
         T("SLT_CORPUS", "unset", "The extracted sqllogictest corpus's test directory, which the nightly sqllogictest gate runs (scripts/sqllogictest/fetch.sh); unset runs only the vendored PR slice.",
@@ -727,6 +733,18 @@ public sealed record DbspNetSettings
         int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n >= min
             ? n
             : throw new FormatException($"expected an integer of at least {min}");
+
+    /// <summary>k/n with 1 &lt;= k &lt;= n.</summary>
+    private static (int Index, int Count) Shard(string value)
+    {
+        var parts = value.Split('/');
+        return parts.Length == 2
+            && int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var k)
+            && int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var n)
+            && k >= 1 && k <= n
+                ? (k, n)
+                : throw new FormatException("expected k/n with 1 <= k <= n");
+    }
 
     private static IReadOnlyList<string> List(string value) =>
         [.. value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct(StringComparer.Ordinal)];
