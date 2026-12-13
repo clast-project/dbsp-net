@@ -480,7 +480,8 @@ public sealed class ParallelCircuit : IDisposable
             }
 
             now = HangWatch.Now();
-            var limitTicks = (long)(limit.TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
+            // Saturating: the setting is at most a year, but the test override is any TimeSpan.
+            var limitTicks = (long)Math.Min(limit.TotalSeconds * System.Diagnostics.Stopwatch.Frequency, long.MaxValue / 2.0);
             List<int>? stalled = null;
             for (var w = 0; w < workers; w++)
             {
@@ -503,7 +504,13 @@ public sealed class ParallelCircuit : IDisposable
                 continue;
             }
 
-            // Give up on each stalled worker that has not finished in the meantime.
+            // Give up on each stalled worker that has not finished in the meantime. The scan above is not
+            // atomic with this claim, and need not be: the status CAS is the claim. A worker that moved
+            // just after the scan (it had made no progress for the whole timeout) is abandoned all the
+            // same, and cannot signal "done", which it reaches only by moving its status off Running
+            // first; it meets the cancelled abort at its next exchange or phase sync (barriers it never
+            // left), or a failed CAS at the end of its job, and exits. A worker relieving at "done" is
+            // Running only while it relieves, and claims Finished back before it waits again.
             var abandoned = stalled.Where(w => Interlocked.CompareExchange(ref _status[w], Abandoned, Running) == Running).ToList();
             if (abandoned.Count > 0)
             {

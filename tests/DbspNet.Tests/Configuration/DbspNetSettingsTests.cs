@@ -81,6 +81,7 @@ public partial class DbspNetSettingsTests
         // docs/design-robustness.md, Phase 3, "Hang detection": off unless set, as in Feldera.
         Assert.Null(new DbspNetSettings().StallTimeoutSecs);
         Assert.Equal(600, Parse(("DBSPNET_STALL_TIMEOUT_SECS", "600")).StallTimeoutSecs);
+        Assert.Equal(31536000, Parse(("DBSPNET_STALL_TIMEOUT_SECS", "31536000")).StallTimeoutSecs);
     }
 
     [Fact]
@@ -177,6 +178,8 @@ public partial class DbspNetSettingsTests
     [InlineData("DBSPNET_MEMORY_LIMIT_MIB", "0")]
     [InlineData("DBSPNET_STALL_TIMEOUT_SECS", "0")]
     [InlineData("DBSPNET_STALL_TIMEOUT_SECS", "ten minutes")]
+    [InlineData("DBSPNET_STALL_TIMEOUT_SECS", "31536001")]
+    [InlineData("DBSPNET_STALL_TIMEOUT_SECS", "9223372036854775807")]
     public void AnOutOfRangeValue_Fails(string name, string value)
     {
         var problem = Assert.Single(Problems((name, value)));

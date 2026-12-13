@@ -12,10 +12,10 @@
 #   - an abandoned worker that is joined, touches the circuit when it returns (or waits again after a
 #     relief), is never uncounted, or keeps every replica alive (from a step, or a job's closure);
 #   - progress that is not reported (the operator, the tick, the server's /stats).
-# A mutant that hides a hang leaves a test waiting, sometimes inside a step that no test-side bound can
-# reach, and a hang counts as killed. Each mutant runs with a 180 s timeout (the filtered tests pass in
-# about 30 s, and the tests' own waits are bounded at 2 minutes), so that the hanging ones do not spend
-# the default 600 s each.
+# A mutant that hides a hang leaves a test waiting, sometimes inside a step or a dispose that no
+# test-side bound can reach, and a hang counts as killed. Each runs with a 60 s timeout: the filtered
+# tests, with the mutant's build, take about 8 s on CI, and the weekly run's 130-minute limit cannot
+# afford the default 600 s (or even 180 s) for the ~17 that hang.
 # Not listed: the stall check's `_status == Running` (a finished worker waits at "done", so the live-wait
 # check already excludes it: an equivalent mutant); the sequence lock's odd-version check (a torn read
 # needs a writer preempted mid-record, which no test can arrange); clearing the coordinators' mailboxes
@@ -40,7 +40,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-deadlock-rule-ignores-barrier"
@@ -53,7 +53,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-released-wait-counts-as-live"
@@ -66,7 +66,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-exchange-wait-not-recorded"
@@ -82,7 +82,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-phase-sync-wait-not-recorded"
@@ -98,7 +98,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-done-wait-not-recorded"
@@ -114,7 +114,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-stall-never-fires"
@@ -130,7 +130,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-stall-ignores-timeout"
@@ -143,7 +143,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-stall-counts-waiting-peers"
@@ -156,7 +156,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-status-not-reset-per-dispatch"
@@ -172,7 +172,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-abandoned-still-awaited"
@@ -188,7 +188,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-peers-not-released"
@@ -206,7 +206,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-cancellations-reported-instead"
@@ -219,7 +219,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-dispose-joins-abandoned"
@@ -236,7 +236,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-abandoned-failure-touches-circuit"
@@ -257,7 +257,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-abandoned-finish-touches-circuit"
@@ -270,7 +270,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-abandoned-never-uncounted"
@@ -286,7 +286,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-abandoned-keeps-every-replica"
@@ -302,7 +302,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-abandoned-progress-keeps-replicas"
@@ -318,7 +318,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-operator-not-recorded"
@@ -335,7 +335,7 @@ replace = """
 count   = 3
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-position-tick-off-by-one"
@@ -348,7 +348,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-server-stats-without-progress"
@@ -361,7 +361,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-deadlock-not-revalidated"
@@ -374,7 +374,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-stall-not-watched-after-first-hang"
@@ -393,7 +393,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-later-stall-not-recorded"
@@ -409,7 +409,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-later-stall-still-awaited"
@@ -427,7 +427,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-relief-counts-as-waiting"
@@ -444,7 +444,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-relief-at-done-not-abandonable"
@@ -460,7 +460,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-relief-abandoned-waits-again"
@@ -479,7 +479,7 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
 
 [[mutant]]
 id      = "hang-abandoned-job-keeps-replicas"
@@ -495,4 +495,16 @@ replace = """
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
-timeout = 180
+timeout = 60
+
+[[mutant]]
+id      = "hang-stall-timeout-unbounded"
+file    = "src/DbspNet.Core/Configuration/DbspNetSettings.cs"
+find    = """
+            (s, v) => s with { StallTimeoutSecs = Long(v, min: 1, max: MaxStallTimeoutSecs) }),
+"""
+replace = """
+            (s, v) => s with { StallTimeoutSecs = Long(v, min: 1, max: long.MaxValue) }),
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Configuration.DbspNetSettingsTests"
+expect  = "killed"
