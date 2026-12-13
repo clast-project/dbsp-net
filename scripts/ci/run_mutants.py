@@ -5,7 +5,7 @@
 
   run_mutants.py [--check] [--only ID]... [--shard I/N] [--out DIR] [--config C]
                  [--confirm-limit N] [--file-issues] [--dry-run] [--changed PATHS] [LIST ...]
-  run_mutants.py --file-issues-from RESULTS_JSON [--dry-run]
+  run_mutants.py --file-issues-from RESULTS_JSON... [--dry-run]
 
 Each LIST is a TOML file of [[mutant]] entries (default: every tests/mutants/*.toml). A mutant is one
 exact text replacement in one source file:
@@ -51,8 +51,11 @@ anything builds); 3 an invalid run (pristine red, canary wrong, a restore that d
 interrupted by Ctrl-C or SIGTERM: what was scored is still written). Results go to --out (results.json, summary.md, logs/), and the
 summary to $GITHUB_STEP_SUMMARY too. --file-issues opens or comments on one issue per finding
 (label mutation-survivor, title "Surviving mutant: <id>" or "Mutant list entry broken: <id>");
---file-issues-from does the same from an earlier run's results.json (the workflow files issues in a
-separate job, the only one with issues: write). An invalid run files nothing: it has no findings.
+--file-issues-from does the same from earlier runs' results.json files (the workflow files issues in a
+separate job, the only one with issues: write), one per --shard I/N run, each recording its shard. An
+invalid run files nothing: it has no findings. A shard that is invalid (a time limit is an interrupt)
+or has no results.json at all is reported, and makes --file-issues-from exit 3 once the valid shards'
+findings are filed.
 """
 import contextlib
 import glob
@@ -618,8 +621,12 @@ def describe(res):
     return o + (": " + res["detail"] if res["detail"] else "")
 
 
-def summary_markdown(results, mutants_total, invalid=None):
-    lines = ["### Mutation testing", ""]
+def summary_markdown(results, mutants_total, invalid=None, shard=(0, 1)):
+    i, n = shard
+    lines = ["### Mutation testing" + (f" (shard {i + 1} of {n})" if n > 1 else ""), ""]
+    if n > 1:
+        lines += [f"This shard runs one mutant in {n} (and the canaries, which every shard runs); "
+                  "the other shards' summaries are beside it.", ""]
     if invalid:
         lines += [f"**Invalid run:** {invalid}", ""]
     counts = {}
@@ -667,13 +674,17 @@ def issue_title(res):
     return ("Mutant list entry broken: " if res["outcome"] in LIST_ERRORS else "Surviving mutant: ") + res["id"]
 
 
-def file_issues(results, ctx, github):
-    findings = [r for r in results if r["verdict"] == "fail" and not r["canary"]]
-    if not findings:
+def issue_drafts(results, ctx):
+    """(title, body) for each finding. Pure: a malformed result raises here, before anything is filed."""
+    return [(issue_title(r), issue_body(r, ctx)) for r in results if r["verdict"] == "fail" and not r["canary"]]
+
+
+def file_issues(results, ctx, github, drafts=None):
+    drafts = issue_drafts(results, ctx) if drafts is None else drafts
+    if not drafts:
         return
     github.ensure_label()
-    for res in findings:
-        title, text = issue_title(res), issue_body(res, ctx)
+    for title, text in drafts:
         issue = github.find(title)
         if issue is None:
             github.gh("issue", "create", "--title", title, "--label", LABEL, "--body-file", "-",
@@ -686,6 +697,52 @@ def file_issues(results, ctx, github):
         prefix = "Still undetected" + (" (reopened)" if issue["state"] != "OPEN" else "") + ".\n\n"
         github.gh("issue", "comment", n, "--body-file", "-", input_text=prefix + text, writes=True)
         print(f"commented on #{n}: {title}")
+
+
+def file_issues_from(paths, ctx, github, warn=None):
+    """Files the findings of every valid results.json in `paths` (one per shard). Returns the problems:
+    a file that can't be read, an invalid shard (it files nothing), shards that disagree on N, and a
+    shard with no results.json (its job hit a hard limit or never uploaded)."""
+    warn = warn or (lambda text: print(("::error::" if os.environ.get("GITHUB_ACTIONS") else "run_mutants: ") + text))
+    problems, seen = [], {}
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("not a JSON object")
+            i, n = data.get("shard", (0, 1))
+            if not (type(i) is int and type(n) is int and 0 <= i < n):
+                raise ValueError(f"shard {data.get('shard')!r} is not [I, N] with 0 <= I < N")
+            results = data.get("results")
+            if not (isinstance(results, list) and all(isinstance(r, dict) for r in results)):
+                raise ValueError("`results` is not a list of objects")
+        except (OSError, ValueError, TypeError) as e:
+            problems.append(f"{path}: no readable results ({e})")
+            continue
+        seen.setdefault(n, set()).add(i)
+        name = f"shard {i + 1} of {n}" if n > 1 else "the run"
+        if data.get("invalid"):
+            problems.append(f"{name} was invalid ({data['invalid']}); none of its results were filed")
+            continue
+        # Every issue is drafted before any is filed, so a malformed result (a missing key, a null where
+        # an object belongs) files nothing from its shard, and an error from GitHub is never mistaken
+        # for one.
+        try:
+            drafts = issue_drafts(results, ctx)
+        except (KeyError, TypeError, AttributeError, ValueError) as e:
+            problems.append(f"{path}: a malformed result ({e!r}); nothing from {name} was filed")
+            continue
+        file_issues(results, ctx, github, drafts)
+    if len(seen) > 1:
+        problems.append(f"the results disagree on the shard count ({', '.join(map(str, sorted(seen)))})")
+    for n, have in sorted(seen.items()):
+        for i in sorted(set(range(n)) - have):
+            problems.append(f"shard {i + 1} of {n} has no results.json (did its job hit its time limit?); "
+                            "its mutants were not scored")
+    for p in problems:
+        warn(p)
+    return problems
 
 
 def make_github(dry_run):
@@ -710,7 +767,7 @@ def make_github(dry_run):
 def parse_args(argv):
     opts = {"check": False, "only": [], "shard": None, "out": os.path.join(ROOT, "TestResults", "mutants"),
             "config": "Release", "confirm_limit": 10, "file_issues": False, "dry_run": False, "lists": [],
-            "issues_from": None, "changed": None}
+            "issues_from": [], "changed": None}
     it = iter(argv)
     for a in it:
         if a == "--check":
@@ -731,7 +788,7 @@ def parse_args(argv):
         elif a == "--file-issues":
             opts["file_issues"] = True
         elif a == "--file-issues-from":
-            opts["issues_from"] = next(it)
+            opts["issues_from"].append(next(it))
         elif a == "--dry-run":
             opts["dry_run"] = True
         elif a == "--changed":
@@ -803,14 +860,8 @@ def main(argv, tool=None, github=None):
     try:
         opts = parse_args(argv)
         if opts["issues_from"]:
-            with open(opts["issues_from"], encoding="utf-8") as f:
-                data = json.load(f)
-            if data.get("invalid"):
-                print(f"run_mutants: the run was invalid ({data['invalid']}); no issues filed")
-                return 0
             gh, ctx = (github, {}) if github else make_github(opts["dry_run"])
-            file_issues(data["results"], ctx, gh)
-            return 0
+            return 3 if file_issues_from(opts["issues_from"], ctx, gh) else 0
         mutants = load_lists(opts["lists"])
     except (ValueError, StopIteration, OSError, KeyError, json.JSONDecodeError, tomllib.TOMLDecodeError) as e:
         print(f"run_mutants: {e}", file=sys.stderr)
@@ -853,8 +904,8 @@ def main(argv, tool=None, github=None):
     if invalid:
         print(f"run_mutants: INVALID RUN: {invalid}", file=sys.stderr)
     with open(os.path.join(opts["out"], "results.json"), "w", encoding="utf-8") as f:
-        json.dump({"invalid": invalid, "results": results}, f, indent=2)
-    md = summary_markdown(results, len(chosen), invalid)
+        json.dump({"invalid": invalid, "shard": list(opts["shard"] or (0, 1)), "results": results}, f, indent=2)
+    md = summary_markdown(results, len(chosen), invalid, opts["shard"] or (0, 1))
     with open(os.path.join(opts["out"], "summary.md"), "w", encoding="utf-8") as f:
         f.write(md)
     if os.environ.get("GITHUB_STEP_SUMMARY"):

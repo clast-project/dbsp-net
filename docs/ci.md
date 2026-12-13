@@ -211,11 +211,22 @@ an old mtime and the incremental build keeps the mutant binary):
 **Reporting.** A list with a malformed entry (a typo in `expect`, an `equivalent` without a
 `reason`) is refused before anything builds (exit 2): a typo must not become an exemption. The job
 fails on a survivor or a broken list entry (a `find` that no longer matches,
-a mutant that doesn't build, compiles to the same bytes, or whose filter runs no test). The summary
-table is in the job summary, and `results.json`, `summary.md` and per-mutant logs are in the
-`mutation-results` artifact. On main, `file-issues` opens one issue per finding (label
-`mutation-survivor`; "Surviving mutant: <id>" or "Mutant list entry broken: <id>"), or comments on
-the open one, reopening it if closed.
+a mutant that doesn't build, compiles to the same bytes, or whose filter runs no test). Each shard
+(below) puts its summary table in its job summary ("Mutation testing (shard 2 of 3)"), and its
+`results.json` (which records the shard), `summary.md` and per-mutant logs in its own
+`mutation-results-<shard>` artifact. On main, `file-issues` downloads every shard's artifact and
+opens one issue per finding (label `mutation-survivor`; "Surviving mutant: <id>" or "Mutant list
+entry broken: <id>"), or comments on the open one, reopening it if closed. An invalid shard files
+nothing, and neither does a shard that hit its time limit (an interrupt is an invalid run); a shard
+with no `results.json` at all (killed outright, or its job never uploaded) is caught because every
+other shard's results name the shard count. Either is reported as an error, and `file-issues` fails
+after filing the other shards' findings.
+
+**Shards.** The full run (weekly, or a dispatch without `only`) is a matrix of three jobs
+(`fail-fast: false`): shard *I* of *N* (`run_mutants.py --shard I/N`) runs the mutants whose index in
+the lists is *I* mod *N*. Every shard also runs the canaries and pays for its own clean build and
+pristine test run, so a fourth shard saves less than a third did. A PR or an `only` dispatch is one
+shard. Each shard has the 130-minute step limit (150 for the job).
 
 **Accepting a survivor.** Only after checking that the path is reachable (example: `IncrementalAggregateOp`
 keeps no cached state for groups of 8 rows or fewer, so a checkpoint mutant survives every test
@@ -237,8 +248,8 @@ is updated in the same PR. A bug fix adds its reverted form as a mutant.
 the PR's diff against its base). A PR that changes the runner or `mutation.yml` runs the canaries,
 which show the runner still tells a kill from a survivor; its unit tests (`test_run_mutants.py`) run
 in `ci-scripts`. Every list together took 77–130 minutes by December 2026, against the step's
-130-minute limit, so the full run is the weekly one on main; dispatch the workflow by hand for a full
-run on a branch.
+130-minute limit, so the full run is the weekly one on main, in shards; dispatch the workflow by hand
+for a full run on a branch.
 
 **Running it locally.**
 
@@ -246,6 +257,7 @@ run on a branch.
 python3 scripts/ci/run_mutants.py --check                       # validate the lists, no dotnet
 python3 scripts/ci/run_mutants.py --only join-weight-not-multiplied --only sql-sum-bigint-unchecked  # chosen mutants (plus the canaries)
 python3 scripts/ci/run_mutants.py --confirm-limit 0             # skip whole-suite reruns while iterating
+python3 scripts/ci/run_mutants.py --shard 1/3                   # the second of three shards
 git diff --name-only origin/main...HEAD > /tmp/changed.txt
 python3 scripts/ci/run_mutants.py --changed /tmp/changed.txt     # what a PR would run
 ```

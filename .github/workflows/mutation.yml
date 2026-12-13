@@ -17,8 +17,8 @@ on:
         default: ""
   # A PR runs the lists it changes, plus the canaries (run_mutants.py --changed); a change to the
   # runner or this workflow runs the canaries, and the runner's unit tests run in ci.yml. Every list
-  # together no longer fits the step's limit on a slow runner, so the full run is the weekly one (or a
-  # manual dispatch). Issues are never filed from a PR. An engine change that moves a mutant's text is caught sooner, in ci.yml's ci-scripts
+  # together no longer fits one job's limit on a slow runner, so the full run is the weekly one (or a
+  # manual dispatch), split into shards. Issues are never filed from a PR. An engine change that moves a mutant's text is caught sooner, in ci.yml's ci-scripts
   # job (test_run_mutants: the checked-in lists are valid).
   pull_request:
     branches: [main]
@@ -37,9 +37,17 @@ env:
   NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
 
 jobs:
+  # A full run (weekly, or a dispatch without `only`) is split into shards: shard I of N runs the
+  # mutants whose index % N == I, and every shard runs the canaries and pays for its own clean build
+  # and pristine test run. A PR or an `only` dispatch is one shard (0/1 = every chosen mutant).
   mutants:
+    name: mutants (shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON((github.event_name == 'pull_request' || github.event.inputs.only != '') && '[0]' || '[0, 1, 2]') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -67,8 +75,9 @@ jobs:
       - name: Run the mutants
         env:
           ONLY: ${{ github.event.inputs.only }}
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: |
-          args=()
+          args=(--shard "$SHARD")
           for id in $ONLY; do args+=(--only "$id"); done
           if [ -f "$RUNNER_TEMP/changed.txt" ]; then args+=(--changed "$RUNNER_TEMP/changed.txt"); fi
           status=0
@@ -85,12 +94,15 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: mutation-results
+          name: mutation-results-${{ matrix.shard }} # one artifact per shard: v4+ refuses a duplicate name
           path: TestResults/mutants
           if-no-files-found: warn
 
   # One issue per surviving mutant or broken list entry, or a comment on its open one (reopened if
-  # closed). Main only, never a PR; the only job with issues: write.
+  # closed), from every shard's results. Main only, never a PR; the only job with issues: write. Each
+  # results.json records its shard (I/N), so a shard with no results.json (its job hit the 150-minute
+  # limit, or never uploaded) is reported, as is an invalid one (it files nothing): this job then fails
+  # after filing the rest.
   file-issues:
     needs: [mutants]
     if: ${{ failure() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
@@ -104,7 +116,9 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: mutation-results
+          pattern: mutation-results-*
+          # results/mutation-results-<shard>/, but straight into results/ when only one artifact
+          # matches (download-artifact v8: artifacts.length === 1); the step takes either layout.
           path: results
 
       - name: Open or update mutation-survivor issues
@@ -112,8 +126,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if [ ! -f results/results.json ]; then
-            echo "::error::No results.json: the mutation run did not get far enough to score anything."
+          shopt -s nullglob
+          args=()
+          if [ -f results/results.json ]; then args+=(--file-issues-from results/results.json); fi
+          for f in results/*/results.json; do args+=(--file-issues-from "$f"); done
+          if [ ${#args[@]} -eq 0 ]; then
+            echo "::error::No results.json: no shard of the mutation run got far enough to score anything."
             exit 1
           fi
-          python3 scripts/ci/run_mutants.py --file-issues-from results/results.json
+          python3 scripts/ci/run_mutants.py "${args[@]}"
