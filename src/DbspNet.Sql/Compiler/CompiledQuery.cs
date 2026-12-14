@@ -204,6 +204,13 @@ public sealed class TableInput
     /// </summary>
     internal event Action<ZSet<StructuralRow, Z64>>? OnPushed;
 
+    /// <summary>
+    /// Fires when <see cref="DiscardQueued"/> drops every push since the last step, so an observer
+    /// of <see cref="OnPushed"/> (the WAL's per-tick buffer) drops them too: a discarded batch never
+    /// reached the circuit and must not be recorded or replayed.
+    /// </summary>
+    internal event Action? OnDiscarded;
+
     public void Insert(params object?[] values) => PushSingle(values, weight: 1);
 
     public void Delete(params object?[] values) => PushSingle(values, weight: -1);
@@ -250,7 +257,11 @@ public sealed class TableInput
 
     /// <summary>Drop every push queued since the last step (<see cref="InputHandle{T}.Discard"/>):
     /// a runner that rejects a version after pushing its first batches leaves no state changed.</summary>
-    internal void DiscardQueued() => _handle.Discard();
+    internal void DiscardQueued()
+    {
+        _handle.Discard();
+        OnDiscarded?.Invoke();
+    }
 
     private void PushSingle(object?[] values, long weight)
     {

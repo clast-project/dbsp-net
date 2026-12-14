@@ -35,6 +35,9 @@ public enum IngestErrorCode
     /// <summary>A source batch lacks a declared column.</summary>
     MissingColumn,
 
+    /// <summary>An Arrow batch whose column count is not the table's.</summary>
+    ColumnCount,
+
     /// <summary>A weight column (an IPC <c>__weight</c>, a CDF <c>_change_type</c>) of the wrong type.</summary>
     WeightColumnType,
 
@@ -90,6 +93,7 @@ internal static class IngestErrors
         IngestErrorCode.ArrowType => "arrow_type",
         IngestErrorCode.DecimalScale => "decimal_scale",
         IngestErrorCode.MissingColumn => "missing_column",
+        IngestErrorCode.ColumnCount => "column_count",
         IngestErrorCode.WeightColumnType => "weight_column_type",
         IngestErrorCode.InvalidUtf8 => "invalid_utf8",
         IngestErrorCode.NullInNotNull => "null_in_not_null",

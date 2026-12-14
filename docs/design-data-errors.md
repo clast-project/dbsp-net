@@ -241,7 +241,7 @@ Two relaxations of the gate's error rule, both confined to the edge families:
 `DecodeArrowDeltas`, `ReadArrowStream` and its batches, and the Delta/Parquet runners. Each
 rejection is an `InputContractException` with a `Code` (`IngestErrorCode`, snake_case in
 `IngestErrors.Name`) and a `Kind`: batch (`arrow_type`, `decimal_scale`, `missing_column`,
-`weight_column_type`) or row (`invalid_utf8`, `null_in_not_null`, `append_only_delete`,
+`column_count`, `weight_column_type`) or row (`invalid_utf8`, `null_in_not_null`, `append_only_delete`,
 `malformed_weight`, `decimal_precision`, `malformed_decimal`, `date_out_of_range`,
 `timestamp_out_of_range`, `time_out_of_range`, `wrong_type`). Every throw goes through
 `IngestErrors.Batch` or `IngestErrors.Row`, and a row error names its row, so PR 3 only has to route
@@ -274,9 +274,13 @@ the row errors. Until then a row error still rejects its batch.
   `InputContractException` raised before the step, drop the table's queued input (`InputHandle.Discard`:
   the version's earlier batches were queued, not committed) and fail the drain. The cursor stays on
   the version, `RecoverAsync` doesn't poison, and the next drain meets the same rejection until the
-  version is fixed (Curt, 2026-12-14: discard rather than poison).
+  version is fixed (Curt, 2026-12-14: discard rather than poison). A `WalRecorder` on the same
+  query drops the discarded pushes from its tick buffer too (`TableInput.OnDiscarded`), so a replay
+  never ingests them.
 - **Recorded deviations.** A Delta/Parquet source batch without a declared column was an
-  `InvalidOperationException`; it is now `missing_column`, a batch error. The expression range
+  `InvalidOperationException`; it is now `missing_column`, a batch error. An Arrow batch whose
+  column count is not the table's was an `ArgumentException`, which poisoned a runner; it is now
+  `column_count`, a batch error. The expression range
   checks from PR 1 stay as defence in depth: a row pushed through `PushDecoded` bypasses ingest, and
   two tests (`FusedConcatWsTests`, `FusedMd5ConcatTests`) use that to keep reaching them.
 

@@ -61,6 +61,46 @@ public class WalRecorderTests : IDisposable
         Assert.Equal(2, manifest.Segments[0].Ticks);
     }
 
+    /// <summary>
+    /// A runner that rejects a version discards the table's queued pushes (TableInput.DiscardQueued,
+    /// #50): they never reached the circuit, so the WAL must not record them either, or a replay
+    /// would ingest rows the original run never did.
+    /// </summary>
+    [Fact]
+    public async Task DiscardedPushes_AreNotRecorded()
+    {
+        static CompiledQuery Stored()
+        {
+            var resolver = new Resolver(new Catalog());
+            resolver.Resolve(Parser.ParseStatement("CREATE TABLE t (id INT NOT NULL)"));
+            var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement("SELECT id FROM t"))).Query;
+            return PlanToCircuit.Compile(plan, options: new CompileOptions { StoredOutput = true });
+        }
+
+        var producer = Stored();
+        await using (var wal = await WalRecorder.CreateAsync(producer, _walDir))
+        {
+            producer.Table("t").Insert(1);
+            await wal.StepAsync();
+            producer.Table("t").Insert(2);
+            producer.Table("t").DiscardQueued();
+            producer.Table("t").Insert(3);
+            await wal.StepAsync();
+        }
+
+        Assert.Equal(2, producer.CurrentView.Count);
+        Assert.Equal(0L, producer.CurrentView.WeightOf(new DbspNet.Core.Collections.StructuralRow(2)).Value);
+
+        var consumer = Stored();
+        await using (await WalRecorder.CreateAsync(consumer, _walDir))
+        {
+        }
+
+        Assert.Equal(1L, consumer.CurrentView.WeightOf(new DbspNet.Core.Collections.StructuralRow(1)).Value);
+        Assert.Equal(1L, consumer.CurrentView.WeightOf(new DbspNet.Core.Collections.StructuralRow(3)).Value);
+        Assert.Equal(0L, consumer.CurrentView.WeightOf(new DbspNet.Core.Collections.StructuralRow(2)).Value);
+    }
+
     [Fact]
     public async Task Replay_RestoresEngineToSameOutputState()
     {

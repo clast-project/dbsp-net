@@ -272,6 +272,42 @@ public class IngestCleanTests
             n => new Decimal128Array.Builder(new Decimal128Type(10, 2)).AppendRange(Enumerable.Repeat(1.5m, n - 1)).Append(100m).Build(),
             IngestErrorCode.DecimalPrecision, rowError: true);
 
+    // ---- The column count: a batch error, not an ArgumentException (which poisons a runner) ----
+
+    [Fact]
+    public void ArrowBatch_OfTheWrongColumnCount_IsABatchError_OnEveryArrowPath()
+    {
+        const string ddl = "CREATE TABLE t (k INT)";
+        var batch = new RecordBatch.Builder()
+            .Append("k", false, new Int32Array.Builder().Append(1).Build())
+            .Append("extra", false, new Int32Array.Builder().Append(2).Build())
+            .Build();
+        var q = PlanToCircuit.Compile(Plan("SELECT k FROM t", ddl));
+        Check(Rejected(IngestErrorCode.ColumnCount, () => q.Table("t").PushArrow(batch)));
+        Check(Rejected(IngestErrorCode.ColumnCount, () => q.Table("t").DecodeArrowDeltas(batch, [1L])));
+        using var stream = new MemoryStream();
+        using (var writer = new Apache.Arrow.Ipc.ArrowStreamWriter(stream, batch.Schema, leaveOpen: true))
+        {
+            writer.WriteRecordBatch(batch);
+            writer.WriteEnd();
+        }
+
+        stream.Position = 0;
+        Check(Rejected(IngestErrorCode.ColumnCount, () => q.Table("t").ReadArrowStream(stream)));
+
+        Assert.True(SqlProgram.TryCompileParallel([ddl, "CREATE VIEW v AS SELECT k FROM t"], new HashSet<string> { "v" }, 3, out var pp));
+        using (pp)
+        {
+            Check(Rejected(IngestErrorCode.ColumnCount, () => pp!.Table("t").PushArrow(batch, [1L])));
+        }
+
+        static void Check(InputContractException e)
+        {
+            Assert.Equal(IngestErrorKind.Batch, e.Kind);
+            Assert.Equal("t", e.Table);
+        }
+    }
+
     // ---- Batch errors before the weights' row errors ----
 
     [Fact]
@@ -489,6 +525,7 @@ public class IngestCleanTests
         Assert.Equal(IngestErrorKind.Batch, IngestErrors.KindOf(IngestErrorCode.ArrowType));
         Assert.Equal(IngestErrorKind.Batch, IngestErrors.KindOf(IngestErrorCode.DecimalScale));
         Assert.Equal(IngestErrorKind.Batch, IngestErrors.KindOf(IngestErrorCode.MissingColumn));
+        Assert.Equal(IngestErrorKind.Batch, IngestErrors.KindOf(IngestErrorCode.ColumnCount));
         Assert.Equal(IngestErrorKind.Batch, IngestErrors.KindOf(IngestErrorCode.WeightColumnType));
         Assert.Equal(IngestErrorKind.Row, IngestErrors.KindOf(IngestErrorCode.InvalidUtf8));
         Assert.Equal(IngestErrorKind.Row, IngestErrors.KindOf(IngestErrorCode.WrongType));

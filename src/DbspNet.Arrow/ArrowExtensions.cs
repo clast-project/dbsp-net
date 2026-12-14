@@ -355,9 +355,12 @@ public static class ArrowExtensions
     {
         if (batch.ColumnCount != schema.Count)
         {
-            throw new ArgumentException(
-                $"batch arity {batch.ColumnCount} does not match table arity {schema.Count}",
-                nameof(batch));
+            // Schema drift, as a column of the wrong type is: a batch error, so a runner fails the
+            // drain without poisoning.
+            throw IngestErrors.Batch(
+                IngestErrorCode.ColumnCount,
+                $"the Arrow batch has {batch.ColumnCount} columns; the table has {schema.Count}",
+                table, column: null);
         }
 
         for (var c = 0; c < schema.Count; c++)

@@ -631,3 +631,19 @@ find    = "        DbspNet.Arrow.ArrowExtensions.CheckShape(projected, schema, s
 replace = ""
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "ingest-column-count-is-argument-exception"
+file    = "src/DbspNet.Arrow/ArrowExtensions.cs"
+find    = "                table, column: null);\n        }\n\n        for (var c = 0; c < schema.Count; c++)"
+replace = "                table, column: null) is { } e ? new ArgumentException(e.Message) : null!;\n        }\n\n        for (var c = 0; c < schema.Count; c++)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-wal-records-discarded-pushes"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "            void Discarded() => _tickBuffers[local].Clear();"
+replace = "            void Discarded() => _ = _tickBuffers[local];"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderTests"
+expect  = "killed"
