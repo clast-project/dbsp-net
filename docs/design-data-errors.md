@@ -3,8 +3,8 @@
 Phase 3 of [design-robustness.md](design-robustness.md), "Per-error data policy". For each data
 error: a SQL error, a NULL (only where SQL or Feldera says so), or a row in an error output that
 carries the offending row and the reason. Status: **decided 2026-12-13** (Curt: quarantine for Q1, the rest as written); survey taken
-2026-12-13 (`main` @ `1a33c08`; Feldera `origin/main` @ `44cbd0dd6`). PRs 1 (expressions) and 2 (ingest)
-**built** ("Built", below); PR 3 (`error_view`) to come.
+2026-12-13 (`main` @ `1a33c08`; Feldera `origin/main` @ `44cbd0dd6`). PRs 1 (expressions), 2 (ingest) and
+3 (`error_view`, quarantine by default) **built** ("Built", below).
 
 ## How the survey was done
 
@@ -295,6 +295,87 @@ fails if the generator stops planting one. Direct tests: `IngestCleanTests` (eve
 and 20,000 rows; every `object?[]` target) and `IngestRejectionRunnerTests` (serial and W=3
 runners, journal on and off, and the pipeline runner). Mutants: the `ingest-*` entries in
 `tests/mutants/dataerrors.toml`, one per check.
+
+**PR 3, `error_view`.** Everything listed under PR 3 above. Decisions taken while building it
+(Curt, 2026-12-14) are marked *decided*.
+
+- **The table.** `error_view` (`ErrorView`, `src/DbspNet.Sql/Compiler/IngestQuarantine.cs`) has
+  Feldera's three columns, `table_or_view_name`, `message` and `metadata`, all `VARCHAR NOT NULL`.
+  Every program resolves it, as an `append_only` table, and the name is reserved in any case. A
+  program builds it only when something reads it (an output on it, or a view over it), as an input
+  of its own: a program that doesn't read it compiles exactly as before, so its plan fingerprint,
+  and every checkpoint written before PR 3, is unchanged. Being an input, it is state like any
+  table: a snapshot carries it, a view over it reads it (and doesn't feed it), and an output on it
+  is written like any view, a Changelog Delta sink included. A `WalRecorder` records it with the
+  source tables. *Decided*: a single query (`CompiledQuery`, typed, parallel and parallel typed)
+  has no catalog to name it in, so it exposes the tick's rows as `Errors`, through an input and an
+  output port of its own (ports, not operators: its fingerprint is unchanged too). Those rows are
+  a tick's change, like `Current`, not state, so a `WalRecorder` over a query doesn't record them:
+  its files and table set are as before PR 3.
+- **The rows.** One per bad row (*decided*: its first error, in a fixed order: the weight, then the
+  columns left to right), at +1, never retracted. The message is the code and text,
+  `null_in_not_null: NULL in NOT NULL column (column 'b')`. The metadata is compact JSON:
+  `{"columns":{...},"weight":w,"source":s,"offset":o,"row":n}`. The columns are the row as pushed
+  (a decoded Arrow row's cells, invalid UTF-8 as U+FFFD; a DATE, TIMESTAMP or TIME out of range as
+  its raw number); `weight` is `null` when it is the weight that is malformed; `source` and
+  `offset` are the runner's connector and version (null for a direct push); *decided*: `row` is
+  the row's position in the version (or push, or IPC stream), so two equal bad rows stay two rows.
+  Feldera's late-row metadata is the row's Rust `Debug` form; ours is the same JSON for every kind
+  (a recorded deviation: the doc asks for JSON, and one parser reads every row).
+- **The policy.** `DBSPNET_INGEST_ERRORS` (`quarantine` | `reject`), or `CompileOptions.IngestErrors`,
+  pinned at compile, so `RecoverAsync` recompiles under the same one. Each check reports into a
+  per-push collector (`RowFaults`) rather than throwing: under reject there is none and the first
+  error throws, so PR 2's behaviour is unchanged. Each ingest path skips the bad rows: the `object?[]`
+  pushes, the Arrow decode (`DecodeCore`), and the sharded push, which leaves bad rows as holes in
+  its blocks (decoded on several threads at ≥16,384 rows, into the one collector) and compacts them
+  out before the exchange, so each bad row is logged exactly once. `ReadArrowStream` collects every
+  batch's bad rows at their positions in the stream and logs them with the push of the whole stream;
+  a batch error is a property of the stream's one schema, so it still rejects the whole stream. The
+  Delta CDF projection doesn't know the policy: it records a malformed `_change_type` on the
+  `VersionBatch` (`WeightErrors`), and the runner's push throws or quarantines it. The pipelined
+  `PipelineRunner` decodes on its reader thread and hands each batch's bad rows to the engine thread
+  with its rows. A runner's version may stream several batches, and a later batch's batch error
+  rejects all of them: the serial drains hold the version's row errors in the sink
+  (`BeginVersion`) and count and log them only once every batch is in (`CommitVersion`), so a
+  rejected version leaves only its rejection in `/stats` and the log. The pipelined drain checks
+  the whole version on its reader before pushing any of it.
+- **LATENESS.** `LatenessOperator` emits the rows it drops on a second stream (same operator type,
+  so the fingerprint holds), which becomes `late_row: Late row (column 'ts')` rows, as Feldera's
+  controlled filter makes them.
+- **Checkpoints and replay.** The runners record the policy in every snapshot (`ingest.errors`); a
+  restore under the other is refused with an `InvalidDataException` naming both. *Decided*: a
+  snapshot that records none (written before PR 3, when every row error rejected its batch, so no
+  journaled tick holds one) restores under either. A journal without a snapshot, replayed under
+  the other policy, fails cleanly at the first tick the new policy rejects. Replay and `RecoverAsync`
+  push the version's bytes through quarantine again, so the error rows are logged exactly once in
+  the restored state.
+- **Counters.** `IngestErrorStats()` on every compile and runner, and `/stats` `ingestErrors`: per
+  table its row errors plus the batches a runner rejected, its LATENESS-dropped rows, and its last
+  message (a late row's too, after the step that drops it, whether or not anything reads
+  `error_view`). In memory: a recovery or a restart starts them at 0. Each error, late rows
+  included, is logged to standard error, rate-limited per table as Feldera's are (10 a minute,
+  then "suppressed N ingest errors of table 't' in the last Xs").
+- **Cost.** A clean push takes an empty collector back from its sink, so the good path allocates
+  nothing: the Nexmark B/ev gate measures +40 B per run (the first collector), 0 B/ev.
+
+The gate: `RandomProgramTests.IngestErrors_AreQuarantined_ByEveryEngine` runs the PR 2 ingest family
+under quarantine. Every engine, on both compile paths, must take a faulted push's good rows (equal
+to the batch oracle over the good rows only) and hold the planted error in `error_view`: the serial
+program's rows are read back (the message's code, the metadata's weight and row) and compared with
+the planted ones, and every other engine's must equal the serial program's (a single-query engine's
+over the tables it reads). `IngestErrors_AreRejectedCleanly_ByEveryEngine` runs the same streams
+under reject. The other random-program oracles (plain, edge and checkpoint chaos) run under the
+default, so their stream generator's own violations are quarantined too, and checkpoint chaos
+restores `error_view` with the rest. The generator plants a fault only on a row whose content its
+push doesn't change again: a quarantined insert whose delete is applied would leave a well-formed
+stream with a negative weight, which the engines (as Feldera) don't promise to handle. Direct tests:
+`IngestQuarantineTests` (every compile, `object?[]` and Arrow at 5 and 20,000 rows, the decoded and
+stream paths, LATENESS, the reserved name, reject) and `QuarantineRunnerTests` (serial and W=3
+runners: source and offset, restart from a snapshot or a journal, recovery, the policy refusal, CDF
+change types, a Changelog Delta sink on `error_view`, the pipeline runner's two drains, an IPC NULL
+weight, the WAL, the log's rate limit), and `DbspNetEngineTests` for `/stats`. Mutants: the
+`quarantine-*`, `error-row-*`, `snapshot-policy-*` and `lateness-*` entries in
+`tests/mutants/dataerrors.toml`.
 
 ## Decision
 

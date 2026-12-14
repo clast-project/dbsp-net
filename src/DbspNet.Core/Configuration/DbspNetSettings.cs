@@ -107,6 +107,11 @@ public sealed record DbspNetSettings
     /// on; docs/input-contract.md row D).</summary>
     public bool IngestValidate { get; init; } = true;
 
+    /// <summary><c>DBSPNET_INGEST_ERRORS</c>: what an ingest row error does (docs/design-data-errors.md).
+    /// True (quarantine, the default): the batch's good rows are pushed and each bad row is logged in
+    /// <c>error_view</c>. False (reject): the whole batch is rejected, as before.</summary>
+    public bool IngestQuarantine { get; init; } = true;
+
     /// <summary><c>DBSPNET_SIGNED_INPUTS</c>: compile operators that are exact when an input's integrated
     /// row weight goes negative (a delete of a row never inserted), instead of the faster ones that
     /// assume it never does (docs/input-contract.md row A).</summary>
@@ -523,6 +528,8 @@ public sealed record DbspNetSettings
             (s, v) => s with { ClockResolutionMicros = Long(v, min: 1) }),
         S("INGEST_VALIDATE", "on", "Reject VARCHAR input that is not valid UTF-8. off passes the bytes through (garbage in, garbage out).",
             (s, v) => s with { IngestValidate = Bool(v) }),
+        S("INGEST_ERRORS", "quarantine", "What an ingest row error does: quarantine pushes the batch's good rows and logs each bad row in error_view; reject fails the whole batch. A batch error (a column's Arrow type) always fails the batch.",
+            (s, v) => s with { IngestQuarantine = Choice(v, ("quarantine", true), ("reject", false)) }),
         S("SIGNED_INPUTS", "off", "on compiles operators that stay exact when a delete removes a row never inserted (slower); off assumes it never happens, as Feldera does.",
             (s, v) => s with { SignedInputs = Bool(v) }),
         S("STALL_TIMEOUT_SECS", "unset", "Fail a parallel step (W>1) when a worker makes no progress (stays in one operator) for this many seconds (at most 31536000, a year), and abandon its thread; unset never does, as Feldera. A deadlock between workers fails at once either way.",

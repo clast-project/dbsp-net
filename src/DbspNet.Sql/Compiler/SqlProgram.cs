@@ -31,8 +31,11 @@ public static class SqlProgram
         NullCollation nullCollation = NullCollation.High,
         SqlDialect dialect = SqlDialect.Default)
     {
+        // The ingest-error policy is read once and pinned: a recovery rebuilds under the same one.
+        options = PinIngestErrors(options);
         var resolved = Resolve(statements, outputViews, numericStringCoercion, nullCollation, dialect);
-        var program = PlanToCircuit.CompileProgram(resolved.Tables, resolved.Views, snapshotCodecs, options);
+        var program = PlanToCircuit.CompileProgram(
+            resolved.Tables, resolved.Views, snapshotCodecs, options, resolved.ErrorViewOutput);
 
         // The inputs, copied: a recovery compiles again from exactly these (docs/design-robustness.md, Phase 3).
         var sql = statements.ToArray();
@@ -43,8 +46,22 @@ public static class SqlProgram
 
     // The output views as the program names them, matched as the caller's set matched them (its
     // comparer may ignore case): a rebuild must select exactly the same views.
-    private static HashSet<string> OutputNames(ResolvedProgram resolved) =>
-        new(resolved.Views.Where(v => v.IsOutput).Select(v => v.ViewName), StringComparer.Ordinal);
+    private static HashSet<string> OutputNames(ResolvedProgram resolved)
+    {
+        var names = new HashSet<string>(resolved.Views.Where(v => v.IsOutput).Select(v => v.ViewName), StringComparer.Ordinal);
+        if (resolved.ErrorViewOutput)
+        {
+            names.Add(ErrorView.Name);
+        }
+
+        return names;
+    }
+
+    private static CompileOptions PinIngestErrors(CompileOptions? options)
+    {
+        options ??= CompileOptions.Default;
+        return options.IngestErrors is null ? options with { IngestErrors = options.ResolvedIngestErrors } : options;
+    }
 
     /// <summary>
     /// Data-parallel compile of a program onto <paramref name="workers"/> replicas
@@ -68,9 +85,10 @@ public static class SqlProgram
         NullCollation nullCollation = NullCollation.High,
         SqlDialect dialect = SqlDialect.Default)
     {
+        options = PinIngestErrors(options);
         var resolved = Resolve(statements, outputViews, numericStringCoercion, nullCollation, dialect);
         if (!PlanToCircuit.TryCompileProgramParallel(
-                resolved.Tables, resolved.Views, workers, out compiled, snapshotCodecs, options))
+                resolved.Tables, resolved.Views, workers, out compiled, snapshotCodecs, options, resolved.ErrorViewOutput))
         {
             return false;
         }
@@ -145,6 +163,10 @@ public static class SqlProgram
     private static ResolvedProgram ResolveCore(IReadOnlyList<string> statements, ISet<string> outputViews)
     {
         var catalog = new Catalog();
+
+        // The built-in error_view (docs/design-data-errors.md): every program has it, so a view may
+        // read it; no statement may declare it.
+        catalog.Register(ErrorView.Name, ErrorView.Schema, appendOnly: true);
         var resolver = new Resolver(catalog);
         var tables = new List<CreateTablePlan>();
         var views = new List<ProgramView>();
@@ -152,6 +174,13 @@ public static class SqlProgram
         foreach (var sql in statements)
         {
             var plan = resolver.Resolve(SqlParser.ParseStatement(sql));
+            var declared = (plan as CreateTablePlan)?.TableName ?? (plan as CreateViewPlan)?.ViewName;
+            if (declared is not null && ErrorView.IsReserved(declared))
+            {
+                throw new ArgumentException(
+                    $"'{declared}' is reserved: every program has the built-in {ErrorView.Name} (docs/design-data-errors.md)");
+            }
+
             switch (plan)
             {
                 case CreateTablePlan table:
@@ -173,10 +202,14 @@ public static class SqlProgram
             }
         }
 
-        return new ResolvedProgram(tables, views);
+        return new ResolvedProgram(tables, views) { ErrorViewOutput = outputViews.Contains(ErrorView.Name) };
     }
 }
 
 /// <summary>A resolved program: source tables and views (in dependency order).</summary>
 public sealed record ResolvedProgram(
-    IReadOnlyList<CreateTablePlan> Tables, IReadOnlyList<ProgramView> Views);
+    IReadOnlyList<CreateTablePlan> Tables, IReadOnlyList<ProgramView> Views)
+{
+    /// <summary>Whether the built-in <c>error_view</c> is one of the outputs.</summary>
+    public bool ErrorViewOutput { get; init; }
+}

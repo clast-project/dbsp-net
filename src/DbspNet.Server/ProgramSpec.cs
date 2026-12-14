@@ -83,10 +83,17 @@ public sealed record OutputStat(string View, long Rows, string Status = "success
 /// <param name="Progress">Where each worker of the deployed program is now: its tick, operator and the
 /// rendezvous it waits at (docs/design-robustness.md, Phase 3, "Hang detection").</param>
 /// <param name="AbandonedWorkers">Worker threads a detected stall left running in this process.</param>
+/// <param name="IngestErrors">Per source table: its ingest errors (row errors plus rejected batches), its
+/// LATENESS-dropped rows and its last error message, since deploy or the last recovery
+/// (docs/design-data-errors.md, "Counters").</param>
 public sealed record EngineStats(
     bool Deployed, bool BatchRunning, long TickCount, IReadOnlyList<OutputStat> Outputs,
     bool Poisoned = false, string? Fault = null,
-    IReadOnlyList<DbspNet.Core.Circuit.WorkerPosition>? Progress = null, long AbandonedWorkers = 0);
+    IReadOnlyList<DbspNet.Core.Circuit.WorkerPosition>? Progress = null, long AbandonedWorkers = 0,
+    IReadOnlyList<TableIngestStat>? IngestErrors = null);
+
+/// <summary>One source table's ingest errors in <see cref="EngineStats"/>.</summary>
+public sealed record TableIngestStat(string Table, long IngestErrors, long LateRows, string? LastError);
 
 /// <summary>Result of recover: the tick the program was restored to, and how long it took.</summary>
 public sealed record RecoverResult(long RestoredTick, double DurationS);

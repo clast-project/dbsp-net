@@ -73,6 +73,13 @@ public sealed class SnapshotCheckpointStore : ICheckpointStore, IParallelCheckpo
     /// <summary>Manifest-metadata key under which the offsets JSON is stored.</summary>
     public const string OffsetsMetadataKey = "connector.offsets";
 
+    /// <summary>Manifest-metadata key of the ingest-error policy the checkpoint was written under
+    /// (<c>quarantine</c> or <c>reject</c>; docs/design-data-errors.md). A restore under another
+    /// policy is refused: replaying the journal would quarantine or reject different rows. A
+    /// checkpoint without it (written before quarantine existed, when every row error rejected its
+    /// batch, so no journaled tick holds one) restores under either.</summary>
+    public const string IngestErrorsMetadataKey = "ingest.errors";
+
     private readonly ITableFileSystem _fs;
     private readonly int _retainCount;
 
@@ -141,7 +148,23 @@ public sealed class SnapshotCheckpointStore : ICheckpointStore, IParallelCheckpo
 
         await ParallelSnapshot.ReadAsync(circuit, _fs, cancellationToken).ConfigureAwait(false);
         var metadata = await ParallelSnapshot.ReadMetadataAsync(_fs, cancellationToken).ConfigureAwait(false);
+        CheckIngestErrors(metadata);
         return new CheckpointState(circuit.TickCount, ParseOffsets(metadata));
+    }
+
+    // Refuse a checkpoint written under another ingest-error policy than this program's
+    // (IngestErrorsMetadataKey). The restore fails, so the runner is left poisoned, not resumed.
+    private void CheckIngestErrors(IReadOnlyDictionary<string, string>? recorded)
+    {
+        if (recorded is not null
+            && recorded.TryGetValue(IngestErrorsMetadataKey, out var written)
+            && ProgramMetadata.TryGetValue(IngestErrorsMetadataKey, out var running)
+            && !string.Equals(written, running, StringComparison.Ordinal))
+        {
+            throw new InvalidDataException(
+                $"the checkpoint was written under DBSPNET_INGEST_ERRORS={written}, but this program runs under {running}: "
+                + $"restore it under {written}, or start without it (docs/design-data-errors.md)");
+        }
     }
 
     private Dictionary<string, string> OffsetsMetadata(IReadOnlyList<SourceCheckpoint> offsets)
@@ -177,6 +200,7 @@ public sealed class SnapshotCheckpointStore : ICheckpointStore, IParallelCheckpo
         await Snapshot.ReadAsync(circuit, _fs, cancellationToken).ConfigureAwait(false);
 
         var metadata = await Snapshot.ReadMetadataAsync(_fs, cancellationToken).ConfigureAwait(false);
+        CheckIngestErrors(metadata);
         return new CheckpointState(circuit.TickCount, ParseOffsets(metadata));
     }
 }

@@ -23,6 +23,17 @@ namespace DbspNet.Sql.Compiler;
 /// </remarks>
 public sealed class TypedCompiledQuery
 {
+    /// <summary>The <c>error_view</c> rows of the last tick (see <see cref="CompiledQuery.Errors"/>).</summary>
+    public ZSet<StructuralRow, Z64> Errors => ErrorRows?.Current ?? ZSet<StructuralRow, Z64>.Empty;
+
+    internal QueryErrorRows? ErrorRows { get; init; }
+
+    /// <summary>The query's ingest errors: its policy and counters.</summary>
+    internal IngestErrorSink? ErrorSink { get; init; }
+
+    /// <summary>Each source table's ingest errors so far.</summary>
+    public IReadOnlyList<IngestErrorStat> IngestErrorStats() => ErrorSink?.Stats() ?? [];
+
     internal TypedCompiledQuery(
         RootCircuit circuit,
         IReadOnlyDictionary<string, TypedTableInput> inputs,
@@ -100,11 +111,13 @@ public sealed class TypedTableInput
         Func<object?[], object> factory,
         object handle,
         string name = "",
-        bool appendOnly = false)
+        bool appendOnly = false,
+        IngestErrorSink? errors = null)
     {
         Schema = schema;
         RowType = rowType;
         _contract = new InputContract(name, schema, appendOnly);
+        Errors = errors ?? new IngestErrorSink(IngestErrorPolicyMode.Current);
         _factory = factory;
         _pushOneBoxedRowPositive = BuildPushSingleton(rowType, handle, +1L);
         _pushOneBoxedRowNegative = BuildPushSingleton(rowType, handle, -1L);
@@ -117,15 +130,52 @@ public sealed class TypedTableInput
     /// the boundary encode running on the worker threads (see
     /// <see cref="ParallelIngestor{TRow}"/>).
     /// </summary>
-    internal TypedTableInput(Schema schema, Type rowType, ITableIngestor ingestor, string name = "", bool appendOnly = false)
+    internal TypedTableInput(
+        Schema schema, Type rowType, ITableIngestor ingestor, string name = "", bool appendOnly = false,
+        IngestErrorSink? errors = null)
     {
         Schema = schema;
         RowType = rowType;
         _ingestor = ingestor;
         _contract = new InputContract(name, schema, appendOnly);
+        Errors = errors ?? new IngestErrorSink(IngestErrorPolicyMode.Current);
     }
 
     private readonly InputContract _contract;
+
+    /// <summary>Where this table's quarantined rows go (see <see cref="TableInput.Errors"/>). Set by
+    /// the compile once the query's sink exists.</summary>
+    internal IngestErrorSink Errors { get; set; }
+
+    /// <summary>The source a runner is pushing from (see <see cref="TableInput.Source"/>).</summary>
+    internal IngestSource? Source { get; set; }
+
+    /// <summary>Log the bad rows of a push in error_view (nothing when there are none).</summary>
+    internal void LogFaults(RowFaults? faults)
+    {
+        if (faults is { Any: true })
+        {
+            Errors.Log(Name, Schema, faults, Source);
+        }
+
+        faults?.Release();
+    }
+
+    // A single insert or delete: false when it was quarantined (logged, not pushed).
+    private bool CheckSingle(object?[] values, long weight)
+    {
+        ValidateArity(values);
+        var faults = Errors.NewFaults();
+        if (_contract.Check(values, weight, row: 0, faults))
+        {
+            faults?.Release();
+            return true;
+        }
+
+        faults!.Attach(0, values, weight);
+        LogFaults(faults);
+        return false;
+    }
 
     public Schema Schema { get; }
 
@@ -140,8 +190,11 @@ public sealed class TypedTableInput
 
     public void Insert(params object?[] values)
     {
-        ValidateArity(values);
-        _contract.Check(values, +1L, row: 0);
+        if (!CheckSingle(values, +1L))
+        {
+            return;
+        }
+
         if (_ingestor is not null)
         {
             _ingestor.PushOne(values, +1L);
@@ -154,8 +207,11 @@ public sealed class TypedTableInput
 
     public void Delete(params object?[] values)
     {
-        ValidateArity(values);
-        _contract.Check(values, -1L, row: 0);
+        if (!CheckSingle(values, -1L))
+        {
+            return;
+        }
+
         if (_ingestor is not null)
         {
             _ingestor.PushOne(values, -1L);
@@ -175,26 +231,65 @@ public sealed class TypedTableInput
             // worker threads. Reuse the caller's list when it is already one
             // (the common large-batch case), else materialize once.
             var raw = deltas as IReadOnlyList<(object?[] Values, long Weight)> ?? new List<(object?[], long)>(deltas);
+            var faults = Errors.NewFaults();
             for (var i = 0; i < raw.Count; i++)
             {
                 ValidateArity(raw[i].Values);
-                _contract.Check(raw[i].Values, raw[i].Weight, i);
+                if (!_contract.Check(raw[i].Values, raw[i].Weight, i, faults))
+                {
+                    faults!.Attach(i, raw[i].Values, raw[i].Weight);
+                }
+            }
+
+            if (faults is { Any: true })
+            {
+                // Only the good rows go to the workers (a rare copy: a push with a bad row).
+                var good = new List<(object?[] Values, long Weight)>(raw.Count - faults.Count);
+                for (var i = 0; i < raw.Count; i++)
+                {
+                    if (!faults.IsBad(i))
+                    {
+                        good.Add(raw[i]);
+                    }
+                }
+
+                raw = good;
             }
 
             _ingestor.Push(raw);
+            LogFaults(faults);
+            LogDecoded(deltas);
             return;
         }
 
         var rows = new List<(object Row, long Weight)>();
+        var rowFaults = Errors.NewFaults();
         long row = 0;
         foreach (var (vs, w) in deltas)
         {
             ValidateArity(vs);
-            _contract.Check(vs, w, row++);
+            if (!_contract.Check(vs, w, row, rowFaults))
+            {
+                rowFaults!.Attach(row++, vs, w);
+                continue;
+            }
+
+            row++;
             rows.Add((_factory!(BoundaryEncoder.Encode(Schema, vs)), w));
         }
 
         _pushBatch!(rows);
+        LogFaults(rowFaults);
+        LogDecoded(deltas);
+    }
+
+    // Rows a decoder checked (DecodeArrowDeltas) carry the bad rows it skipped.
+    private void LogDecoded(IEnumerable<(object?[] Values, long Weight)> deltas)
+    {
+        if (deltas is DecodedDeltas { Faults: { } decoded })
+        {
+            LogFaults(decoded);
+        }
     }
 
     /// <summary><see cref="Push"/> for rows the Arrow decoder has already checked against the whole
@@ -209,6 +304,7 @@ public sealed class TypedTableInput
         if (_ingestor is not null)
         {
             _ingestor.Push(deltas);
+            LogDecoded(deltas);
             return;
         }
 
@@ -219,6 +315,7 @@ public sealed class TypedTableInput
         }
 
         _pushBatch!(rows);
+        LogDecoded(deltas);
     }
 
     private void ValidateArity(object?[] values)

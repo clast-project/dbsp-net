@@ -81,18 +81,68 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// The gate's ingest family (docs/design-data-errors.md): the engine oracle over streams whose
-    /// pushes go as Arrow batches or <c>object?[]</c> rows, a quarter of them carrying one row error
-    /// (a cell of the wrong CLR type, invalid UTF-8, a DECIMAL past its precision, a date, timestamp or
-    /// time out of range, a NULL in a NOT NULL column, an append_only delete) or one batch error (a
-    /// column of the wrong Arrow type or DECIMAL scale). Every engine, on both compile paths, must
-    /// reject each such push with its code and keep its state, and the rest must equal the batch
-    /// oracle; never another exception.
+    /// The gate's ingest family under DBSPNET_INGEST_ERRORS=reject (docs/design-data-errors.md): the
+    /// engine oracle over streams whose pushes go as Arrow batches or <c>object?[]</c> rows, a quarter
+    /// of them carrying one row error (a cell of the wrong CLR type, invalid UTF-8, a DECIMAL past its
+    /// precision, a date, timestamp or time out of range, a NULL in a NOT NULL column, an append_only
+    /// delete) or one batch error (a column of the wrong Arrow type or DECIMAL scale). Every engine, on
+    /// both compile paths, must reject each such push with its code and keep its state, and the rest
+    /// must equal the batch oracle; never another exception.
     /// </summary>
     [Theory]
     [MemberData(nameof(IngestFamilies))]
     public void IngestErrors_AreRejectedCleanly_ByEveryEngine(string family, bool signedStream) =>
-        RunEngineOracle(family, signedStream, chaos: false, nameof(IngestErrors_AreRejectedCleanly_ByEveryEngine), ingest: true);
+        RunEngineOracle(family, signedStream, chaos: false, nameof(IngestErrors_AreRejectedCleanly_ByEveryEngine), ingest: true,
+            policy: IngestErrorPolicy.Reject);
+
+    /// <summary>
+    /// The same streams under quarantine, the default (docs/design-data-errors.md): every engine, on
+    /// both compile paths, pushes a faulted push's good rows (equal to the batch oracle over the good
+    /// rows only) and logs its bad row in error_view (the planted code, weight and position, the same
+    /// in every engine), and still rejects a batch error with its code.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(IngestFamilies))]
+    public void IngestErrors_AreQuarantined_ByEveryEngine(string family, bool signedStream) =>
+        RunEngineOracle(family, signedStream, chaos: false, nameof(IngestErrors_AreQuarantined_ByEveryEngine), ingest: true,
+            policy: IngestErrorPolicy.Quarantine);
+
+    /// <summary>
+    /// A well-formed ingest-family stream stays well-formed under quarantine: applying what quarantine
+    /// applies of each push (all of a good one, all but the bad row of one with a row error, nothing
+    /// of a batch error or the generator's own violations) never takes a row's weight below zero. The
+    /// generator's bookkeeping must undo only the bad row of a quarantined push, not all of it.
+    /// </summary>
+    [Fact]
+    public void IngestStreams_StayWellFormed_UnderQuarantine()
+    {
+        var negative = new List<string>();
+        foreach (var f in TypeFamily.Ingest)
+        {
+            for (var i = 0; i < 1000; i++)
+            {
+                var program = RandomProgram.Generate(f, PrSeed + i, signed: false, ingest: true, quarantine: true);
+                var weights = new Dictionary<string, long>(StringComparer.Ordinal);
+                foreach (var push in program.Ticks.SelectMany(t => t))
+                {
+                    var applied = !push.Violates ? push.Changes
+                        : push.Fault is { } fault && IngestErrors.KindOf(fault.Code) == IngestErrorKind.Row
+                            ? push.Changes.Where(c => !ReferenceEquals(c.Row, fault.Row))
+                            : [];
+                    foreach (var (row, w) in applied)
+                    {
+                        var key = push.Table + "|" + Cells.RowKey(row);
+                        if ((weights[key] = weights.GetValueOrDefault(key) + w) < 0)
+                        {
+                            negative.Add($"{f.Name} seed {PrSeed + i}: {key}");
+                        }
+                    }
+                }
+            }
+        }
+
+        Assert.Empty(negative);
+    }
 
     /// <summary>
     /// The PR seed's ingest-family streams plant every ingest error the gate covers, on each delivery
@@ -143,9 +193,12 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
     public void CheckpointChaos_MatchesAnUninterruptedRun(string family, bool signedStream) =>
         RunEngineOracle(family, signedStream, chaos: true, nameof(CheckpointChaos_MatchesAnUninterruptedRun));
 
-    private void RunEngineOracle(string family, bool signedStream, bool chaos, string testName, bool ingest = false)
+    private void RunEngineOracle(
+        string family, bool signedStream, bool chaos, string testName, bool ingest = false, IngestErrorPolicy? policy = null)
     {
         var f = TypeFamily.ByName(family);
+        // The stream's bookkeeping follows what the policy applies of a faulted push.
+        var quarantine = ingest && (policy ?? IngestErrorPolicyMode.Current) == IngestErrorPolicy.Quarantine;
         var settings = DbspNetSettings.Current;
         var count = chaos
             ? settings.RandomPrograms is { } n ? Math.Max(1, n / 4) : PrPrograms / 2
@@ -158,10 +211,15 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
         Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = Parallelism(settings) }, i =>
         {
             var seed = baseSeed + i;
-            var program = RandomProgram.Generate(f, seed, signedStream, ingest);
+            var program = RandomProgram.Generate(f, seed, signedStream, ingest, quarantine);
             var workers = Workers(seed);
             try
             {
+                if (policy is { } p)
+                {
+                    IngestErrorPolicyMode.Current = p;
+                }
+
                 var plan = chaos ? ChaosPlan.ForEngines(program, workers) : null;
                 var o = ProgramOracle.Run(program, workers, plan);
                 coverage.Record(o);
@@ -190,7 +248,12 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
         }
 
         var (firstSeed, firstMessage) = failures.OrderBy(x => x.Seed).First();
-        var failing = RandomProgram.Generate(f, firstSeed, signedStream, ingest);
+        if (policy is { } shrinkPolicy)
+        {
+            IngestErrorPolicyMode.Current = shrinkPolicy;
+        }
+
+        var failing = RandomProgram.Generate(f, firstSeed, signedStream, ingest, quarantine);
         var failingPlan = chaos ? ChaosPlan.ForEngines(failing, Workers(firstSeed)) : null;
         var shrunk = ProgramOracle.Shrink(failing, Workers(firstSeed), failingPlan);
         string shrunkMessage;

@@ -55,8 +55,24 @@ public sealed class ParallelStructuralCompiledQuery : IDisposable
 
     public ShardedTableInput Table(string name) => Inputs[name];
 
+    /// <summary>The <c>error_view</c> rows of the last tick (see <see cref="CompiledQuery.Errors"/>),
+    /// gathered across the replicas.</summary>
+    public ZSet<StructuralRow, Z64> Errors => ErrorRows?.Current ?? ZSet<StructuralRow, Z64>.Empty;
+
+    internal QueryErrorRows? ErrorRows { get; init; }
+
+    /// <summary>The query's ingest errors: its policy and counters.</summary>
+    internal IngestErrorSink? ErrorSink { get; init; }
+
+    /// <summary>Each source table's ingest errors and late rows so far.</summary>
+    public IReadOnlyList<IngestErrorStat> IngestErrorStats() => ErrorSink?.Stats() ?? [];
+
     /// <summary>Push the queued deltas on every replica, then commit one tick.</summary>
-    public void Step() => Circuit.Step();
+    public void Step()
+    {
+        Circuit.Step();
+        ErrorSink?.PublishLate();
+    }
 
     /// <summary>Advance the logical clock before the next <see cref="Step"/>.</summary>
     public void AdvanceClock(long microsSinceEpoch) => Circuit.AdvanceTime(microsSinceEpoch);
@@ -123,6 +139,19 @@ public sealed class ParallelCompiledProgram : IDisposable
 
     public ShardedTableInput Table(string name) => Inputs[name];
 
+    /// <summary>The built-in <c>error_view</c>'s input, when something reads it; null otherwise
+    /// (see <see cref="CompiledProgram.ErrorInput"/>).</summary>
+    internal ShardedTableInput? ErrorInput { get; init; }
+
+    /// <summary>The program's ingest errors: its policy and counters.</summary>
+    internal IngestErrorSink ErrorSink { get; init; } = new(IngestErrorPolicy.Reject);
+
+    /// <summary>The policy the program was compiled under (docs/design-data-errors.md).</summary>
+    public IngestErrorPolicy IngestErrors => ErrorSink.Policy;
+
+    /// <summary>Each source table's ingest errors and late rows so far.</summary>
+    public IReadOnlyList<IngestErrorStat> IngestErrorStats() => ErrorSink.Stats();
+
     /// <summary>
     /// Advance the logical clock that <c>NOW()</c> reads, on every replica, before the next
     /// <see cref="Step"/>. Monotone non-decreasing; see <see cref="ParallelCircuit.AdvanceTime"/>.
@@ -147,6 +176,7 @@ public sealed class ParallelCompiledProgram : IDisposable
     public void Step()
     {
         Circuit.Step();
+        ErrorSink.PublishLate();
         foreach (var output in Outputs.Values)
         {
             output.AfterStep();
@@ -337,13 +367,21 @@ public sealed class ShardedTableInput
         Schema schema,
         IRowCodec<StructuralRow> codec,
         string name = "",
-        bool appendOnly = false)
+        bool appendOnly = false,
+        IngestErrorSink? errors = null)
     {
         _handle = handle;
         _codec = codec;
         Schema = schema;
         _contract = new InputContract(name, schema, appendOnly);
+        Errors = errors ?? new IngestErrorSink(IngestErrorPolicyMode.Current);
     }
+
+    /// <summary>Where this table's quarantined rows go (see <see cref="TableInput.Errors"/>).</summary>
+    internal IngestErrorSink Errors { get; }
+
+    /// <summary>The source a runner is pushing from (see <see cref="TableInput.Source"/>).</summary>
+    internal IngestSource? Source { get; set; }
 
     public Schema Schema { get; }
 
@@ -363,16 +401,42 @@ public sealed class ShardedTableInput
         var b = deltas.TryGetNonEnumeratedCount(out var n)
             ? new ZSetBuilder<StructuralRow, Z64>(n)
             : new ZSetBuilder<StructuralRow, Z64>();
+        var faults = Errors.NewFaults();
         long row = 0;
         foreach (var (vs, w) in deltas)
         {
             ValidateArity(vs);
-            _contract.Check(vs, w, row++);
+            if (!_contract.Check(vs, w, row, faults))
+            {
+                faults!.Attach(row++, vs, w);
+                continue;
+            }
+
+            row++;
             b.Add(_codec.BuildRow(Schema, BoundaryEncoder.Encode(Schema, vs)), new Z64(w));
         }
 
         _handle.Push(b.Build());
+        LogFaults(faults);
+        if (deltas is DecodedDeltas { Faults: { } decoded })
+        {
+            LogFaults(decoded);
+        }
     }
+
+    /// <summary>Log the bad rows of a push in error_view (nothing when there are none).</summary>
+    internal void LogFaults(RowFaults? faults)
+    {
+        if (faults is { Any: true })
+        {
+            Errors.Log(Name, Schema, faults, Source);
+        }
+
+        faults?.Release();
+    }
+
+    /// <summary>Queue an encoded delta, split across the replicas (error_view's error rows).</summary>
+    internal void PushEncoded(ZSet<StructuralRow, Z64> zset) => _handle.Push(zset);
 
     /// <summary>
     /// Push <paramref name="rowCount"/> rows given column-major (<c>columns[c][i]</c> is
@@ -395,22 +459,30 @@ public sealed class ShardedTableInput
     /// until a background gen2 frees it (docs/design-chunked-deltas.md §8). Same rows, same order.
     /// </summary>
     public void PushColumnBlocks(int rowCount, long[]? weights, Func<int, int, object?[][]> decode) =>
-        PushColumnBlocks(rowCount, weights, decode, decoded: false);
+        PushColumnBlocks(rowCount, weights, decode, decoded: false, Errors.NewFaults());
 
     /// <summary>Drop every push queued since the last step, on every replica
-    /// (<see cref="InputHandle{T}.Discard"/>).</summary>
-    internal void DiscardQueued() => _handle.Discard();
+    /// (<see cref="InputHandle{T}.Discard"/>), and the error rows queued with them.</summary>
+    internal void DiscardQueued()
+    {
+        _handle.Discard();
+        Errors.Discard?.Invoke();
+    }
 
     /// <param name="decoded">The Arrow decoder has checked every cell's type and value already:
     /// only NULLs and weights are checked here.</param>
-    internal void PushColumnBlocks(int rowCount, long[]? weights, Func<int, int, object?[][]> decode, bool decoded)
+    /// <param name="faults">Where the bad rows go under quarantine (the decoder records its own
+    /// there too); null under reject, where the first throws. Each bad row is skipped, and logged
+    /// once after the build, whichever thread found it.</param>
+    internal void PushColumnBlocks(
+        int rowCount, long[]? weights, Func<int, int, object?[][]> decode, bool decoded, RowFaults? faults)
     {
         ArgumentNullException.ThrowIfNull(decode);
         if (weights is not null && Array.IndexOf(weights, 0L, 0, rowCount) >= 0)
         {
             // Zero weights drop rows, so the built rows are not contiguous source rows; decode
             // the batch whole, as before.
-            PushColumns(decode(0, rowCount), weights, rowCount, decoded);
+            PushColumns(decode(0, rowCount), weights, rowCount, decoded, faults);
             return;
         }
 
@@ -431,17 +503,21 @@ public sealed class ShardedTableInput
                     }
 
                     var i = block + r;
-                    if (decoded)
+                    var w = weights is null ? 1 : weights[i];
+                    var ok = decoded
+                        ? _contract.CheckDecoded(values, w, i, faults)
+                        : _contract.Check(values, w, i, faults);
+
+                    // A row the decoder found bad (a cell of this block, checked on this thread) or
+                    // the check above: left as a hole (weight 0), compacted out below.
+                    if (!ok || (faults is not null && faults.IsBad(i)))
                     {
-                        _contract.CheckDecoded(values, weights is null ? 1 : weights[i], i);
-                    }
-                    else
-                    {
-                        _contract.Check(values, weights is null ? 1 : weights[i], i);
+                        faults!.Attach(i, values, w);
+                        continue;
                     }
 
                     keys[i] = _codec.AdoptRow(Schema, BoundaryEncoder.Encode(Schema, values));
-                    zs[i] = new Z64(weights is null ? 1 : weights[i]);
+                    zs[i] = new Z64(w);
                 }
             }
         }
@@ -467,13 +543,29 @@ public sealed class ShardedTableInput
             }
         }
 
-        _handle.PushRows(keys, zs, rowCount);
+        var pushed = rowCount;
+        if (faults is { Any: true })
+        {
+            // Compact out the bad rows' holes, keeping the good rows in order.
+            pushed = 0;
+            for (var i = 0; i < rowCount; i++)
+            {
+                if (!faults.IsBad(i))
+                {
+                    keys[pushed] = keys[i];
+                    zs[pushed++] = zs[i];
+                }
+            }
+        }
+
+        _handle.PushRows(keys, zs, pushed);
+        LogFaults(faults);
     }
 
     public void PushColumns(object?[][] columns, long[]? weights, int rowCount) =>
-        PushColumns(columns, weights, rowCount, decoded: false);
+        PushColumns(columns, weights, rowCount, decoded: false, Errors.NewFaults());
 
-    private void PushColumns(object?[][] columns, long[]? weights, int rowCount, bool decoded)
+    private void PushColumns(object?[][] columns, long[]? weights, int rowCount, bool decoded, RowFaults? faults)
     {
         ArgumentNullException.ThrowIfNull(columns);
         if (columns.Length != Schema.Count)
@@ -482,18 +574,30 @@ public sealed class ShardedTableInput
                 $"column count {columns.Length} does not match schema arity {Schema.Count}", nameof(columns));
         }
 
-        _contract.CheckColumns(columns, weights, rowCount, firstRow: 0, cells: !decoded);
+        _contract.CheckColumns(columns, weights, rowCount, firstRow: 0, cells: !decoded, faults);
 
-        // Source row of every pushed row: all of them unless some weight is zero.
+        // Source row of every pushed row: all of them unless some weight is zero or some row is bad
+        // (each bad row's cells kept for its error row).
         int[]? source = null;
         var count = rowCount;
-        if (weights is not null && Array.IndexOf(weights, 0L, 0, rowCount) >= 0)
+        var anyBad = faults is { Any: true };
+        if (anyBad || (weights is not null && Array.IndexOf(weights, 0L, 0, rowCount) >= 0))
         {
             source = new int[rowCount];
             count = 0;
             for (var i = 0; i < rowCount; i++)
             {
-                if (weights[i] != 0)
+                if (anyBad && faults!.IsBad(i))
+                {
+                    var values = new object?[columns.Length];
+                    for (var c = 0; c < values.Length; c++)
+                    {
+                        values[c] = columns[c][i];
+                    }
+
+                    faults.Attach(i, values, weights is null ? 1 : weights[i]);
+                }
+                else if (weights is null || weights[i] != 0)
                 {
                     source[count++] = i;
                 }
@@ -531,12 +635,22 @@ public sealed class ShardedTableInput
         }
 
         _handle.PushRows(keys, zs, count);
+        LogFaults(faults);
     }
 
     private void PushSingle(object?[] values, long weight)
     {
         ValidateArity(values);
-        _contract.Check(values, weight, row: 0);
+        var faults = Errors.NewFaults();
+        if (!_contract.Check(values, weight, row: 0, faults))
+        {
+            faults!.Attach(0, values, weight);
+            LogFaults(faults);
+            return;
+        }
+
+        faults?.Release();
+
         var b = new ZSetBuilder<StructuralRow, Z64>(1);
         b.Add(_codec.BuildRow(Schema, BoundaryEncoder.Encode(Schema, values)), new Z64(weight));
         _handle.Push(b.Build());

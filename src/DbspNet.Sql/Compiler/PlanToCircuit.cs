@@ -142,13 +142,22 @@ public static partial class PlanToCircuit
         var inputSchemas = new Dictionary<string, Schema>(StringComparer.Ordinal);
         var appendOnly = new HashSet<string>(StringComparer.Ordinal);
 
+        // The query's error_view rows, as CompileCore's: a sharded input of their own and each
+        // replica's LATENESS drops, read back through named output ports (no operator).
+        var errors = new IngestErrorSink(options.ResolvedIngestErrors);
+        var late = new List<LateSource>();
+        var lateNames = new List<(LateSource Source, string Port)>();
+
         var prevStagingCapacity = SpineStagingConfig.Capacity;
         SpineStagingConfig.Capacity = options.TraceFamily == TraceFamily.Spine ? options.SpineStagingCapacity : 0;
         ParallelCircuit circuit;
+        var replica = 0;
         try
         {
             circuit = ParallelCircuit.Build(workers, builder =>
             {
+                var first = replica++ == 0;
+                var replicaLate = new List<LateSource>();
                 var streams = new Dictionary<string, Stream<ZSet<StructuralRow, Z64>>>(StringComparer.Ordinal);
 
                 // This replica's own frontiers: the build closure runs once per replica, so each
@@ -166,7 +175,8 @@ public static partial class PlanToCircuit
                 {
                     // Named input port so ShardedInput can find each replica's copy.
                     var (_, stream) = builder.ZSetInput<StructuralRow, Z64>(name);
-                    stream = EnforceDeclaredLateness(builder, stream, name, info.Lateness, frontiers);
+                    stream = EnforceDeclaredLateness(
+                        builder, stream, name, info.Lateness, frontiers, schema: info.Schema, late: replicaLate);
                     streams[name] = stream;
                     inputSchemas[name] = info.Schema;
                     if (info.AppendOnly)
@@ -183,6 +193,20 @@ public static partial class PlanToCircuit
                 RegisterTemporalFrontiers(builder, temporalFrontierSpecs, frontiers);
                 var queryStream = CompilePlan(builder, plan, ctx);
                 builder.Output(queryStream, ParallelResultPort);
+
+                var (_, errorStream) = builder.ZSetInput<StructuralRow, Z64>(ErrorView.Name);
+                builder.Output(errorStream, ErrorView.Name + ":out");
+                for (var i = 0; i < replicaLate.Count; i++)
+                {
+                    var port = $"{ErrorView.Name}:late:{i}";
+                    builder.Output(replicaLate[i].Rows!, port);
+                    if (first)
+                    {
+                        lateNames.Add((replicaLate[i], port));
+                    }
+                }
+
+                late.AddRange(replicaLate);
             });
             circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
         }
@@ -191,16 +215,32 @@ public static partial class PlanToCircuit
             SpineStagingConfig.Capacity = prevStagingCapacity;
         }
 
+        var errorInput = circuit.ShardedInput<StructuralRow, Z64>(
+            ErrorView.Name, row => StablePartitionHash.OfWholeRow(row, ErrorView.Schema));
+        var errorOutput = circuit.ShardedOutput<StructuralRow, Z64>(ErrorView.Name + ":out");
+        var lateOutputs = new List<(LateSource, Func<ZSet<StructuralRow, Z64>>)>();
+        foreach (var (source, port) in lateNames)
+        {
+            var handle = circuit.ShardedOutput<StructuralRow, Z64>(port);
+            lateOutputs.Add((source, () => handle.Current));
+        }
+
+        WireErrorSink(errors, errorInput.Push, errorInput.Discard, late);
+
         var inputs = new Dictionary<string, ShardedTableInput>(StringComparer.Ordinal);
         foreach (var (name, schema) in inputSchemas)
         {
             var handle = circuit.ShardedInput<StructuralRow, Z64>(
                 name, row => StablePartitionHash.OfWholeRow(row, schema));
-            inputs[name] = new ShardedTableInput(handle, schema, codec, name, appendOnly.Contains(name));
+            inputs[name] = new ShardedTableInput(handle, schema, codec, name, appendOnly.Contains(name), errors);
         }
 
         var output = circuit.ShardedOutput<StructuralRow, Z64>(ParallelResultPort);
-        compiled = new ParallelStructuralCompiledQuery(circuit, inputs, output, plan.Schema);
+        compiled = new ParallelStructuralCompiledQuery(circuit, inputs, output, plan.Schema)
+        {
+            ErrorRows = new QueryErrorRows(() => errorOutput.Current, lateOutputs),
+            ErrorSink = errors,
+        };
         return true;
     }
 
@@ -233,7 +273,10 @@ public static partial class PlanToCircuit
         string table,
         IReadOnlyDictionary<int, long>? lateness,
         Dictionary<LatenessSource, IFrontier> frontiers,
-        ReshardRecorder? reshard = null)
+        ReshardRecorder? reshard = null,
+        Schema? schema = null,
+        List<LateSource>? late = null,
+        bool lateRows = true)
     {
         if (lateness is null)
         {
@@ -245,7 +288,20 @@ public static partial class PlanToCircuit
             var index = column;
             var frontier = new MutableFrontier();
             var mark = ReshardRecorder.Mark(builder);
-            stream = builder.EnforceLateness(stream, row => MonotoneKey.Extract(row[index]), bound, frontier);
+            if (late is not null && schema is not null)
+            {
+                // The same LatenessOperator, also handing over its drop count (/stats) and, when
+                // something reads error_view (lateRows), the rows it drops: else it keeps no copy.
+                var (output, rows, dropped) = builder.EnforceLatenessWithLate(
+                    stream, row => MonotoneKey.Extract(row[index]), bound, frontier, lateRows);
+                stream = output;
+                late.Add(new LateSource(table, schema[index].Name, schema, rows, dropped));
+            }
+            else
+            {
+                stream = builder.EnforceLateness(stream, row => MonotoneKey.Extract(row[index]), bound, frontier);
+            }
+
             reshard?.Record(builder, mark, new IdenticalBlobReshardFile("frontier.bin"));
             frontiers[new LatenessSource(table, column)] = frontier;
         }
@@ -293,6 +349,15 @@ public static partial class PlanToCircuit
         OutputHandle<ZSet<StructuralRow, Z64>>? output = null;
         IntegratedViewHandle<StructuralRow>? view = null;
 
+        // The query's error_view rows (docs/design-data-errors.md): its ingest errors through an input
+        // of their own, read back through an output port, and its LATENESS columns' dropped rows. Ports
+        // only, no operator: a snapshot's plan fingerprint is what it was.
+        var errors = new IngestErrorSink(options.ResolvedIngestErrors);
+        var late = new List<LateSource>();
+        InputHandle<ZSet<StructuralRow, Z64>>? errorInput = null;
+        OutputHandle<ZSet<StructuralRow, Z64>>? errorOutput = null;
+        var lateOutputs = new List<(LateSource, Func<ZSet<StructuralRow, Z64>>)>();
+
         // The spine memtable capacity (CompileOptions.SpineStagingCapacity) is
         // realised through the SpineStagingConfig ambient seam, which each trace
         // reads once at construction. Set it for the duration of the build (the
@@ -312,12 +377,21 @@ public static partial class PlanToCircuit
             foreach (var (name, info) in tables)
             {
                 var (handle, stream) = builder.ZSetInput<StructuralRow, Z64>();
-                inputs[name] = new TableInput(handle, info.Schema, codec, name, info.AppendOnly);
+                inputs[name] = new TableInput(handle, info.Schema, codec, name, info.AppendOnly, errors);
 
                 // For each declared-LATENESS column, interpose an EnforceLateness
                 // operator that drops late rows and advances a frontier the
                 // downstream stateful operators GC against.
-                streams[name] = EnforceDeclaredLateness(builder, stream, name, info.Lateness, frontiers);
+                streams[name] = EnforceDeclaredLateness(
+                    builder, stream, name, info.Lateness, frontiers, schema: info.Schema, late: late);
+            }
+
+            (errorInput, var errorStream) = builder.ZSetInput<StructuralRow, Z64>();
+            errorOutput = builder.Output(errorStream);
+            foreach (var source in late)
+            {
+                var port = builder.Output(source.Rows!);
+                lateOutputs.Add((source, () => port.Current));
             }
 
             RegisterTemporalFrontiers(builder, temporalFrontierSpecs, frontiers);
@@ -393,7 +467,26 @@ public static partial class PlanToCircuit
             SpineStagingConfig.Capacity = prevStagingCapacity;
         }
 
-        return new CompiledQuery(circuit!, inputs!, output!, plan.Schema, view);
+        var queryErrorInput = errorInput!;
+        WireErrorSink(errors, queryErrorInput.Push, queryErrorInput.Discard, late);
+        return new CompiledQuery(circuit!, inputs!, output!, plan.Schema, view)
+        {
+            ErrorRows = new QueryErrorRows(() => errorOutput!.Current, lateOutputs),
+            ErrorSink = errors,
+        };
+    }
+
+    /// <summary>Point <paramref name="errors"/> at the circuit's error_view input and register its
+    /// LATENESS drop counts.</summary>
+    private static void WireErrorSink(
+        IngestErrorSink errors, Action<ZSet<StructuralRow, Z64>>? push, Action? discard, IEnumerable<LateSource> late)
+    {
+        errors.Push = push;
+        errors.Discard = discard;
+        foreach (var source in late)
+        {
+            errors.RegisterLate(source.Table, source.Column, source.Dropped);
+        }
     }
 
     /// <summary>
@@ -409,7 +502,17 @@ public static partial class PlanToCircuit
         IReadOnlyList<CreateTablePlan> tables,
         IReadOnlyList<ProgramView> views,
         ISqlSnapshotCodecs? snapshotCodecs = null,
-        CompileOptions? options = null)
+        CompileOptions? options = null) =>
+        CompileProgram(tables, views, snapshotCodecs, options, errorViewOutput: false);
+
+    /// <param name="errorViewOutput">Materialise the built-in <c>error_view</c> as an output
+    /// (<see cref="CompiledProgram.Outputs"/>), as an output view is.</param>
+    internal static CompiledProgram CompileProgram(
+        IReadOnlyList<CreateTablePlan> tables,
+        IReadOnlyList<ProgramView> views,
+        ISqlSnapshotCodecs? snapshotCodecs,
+        CompileOptions? options,
+        bool errorViewOutput)
     {
         ArgumentNullException.ThrowIfNull(tables);
         ArgumentNullException.ThrowIfNull(views);
@@ -485,6 +588,14 @@ public static partial class PlanToCircuit
         Dictionary<string, TableInput>? inputs = null;
         Dictionary<string, ProgramOutput>? outputs = null;
 
+        // error_view (docs/design-data-errors.md) is built only when something reads it: an output on
+        // it, or a reachable view over it. Otherwise its rows are only counted, and the circuit (and a
+        // snapshot's plan fingerprint) is what it was before error_view existed.
+        var errors = new IngestErrorSink(options.ResolvedIngestErrors);
+        var buildErrorView = errorViewOutput || reachable.Contains(ErrorView.Name);
+        var late = new List<LateSource>();
+        TableInput? errorInput = null;
+
         // One frontier per declared LATENESS column, shared program-wide: every view that
         // (transitively) reads the column GCs against the same frontier (issue #3).
         var frontiers = new Dictionary<LatenessSource, IFrontier>();
@@ -510,15 +621,33 @@ public static partial class PlanToCircuit
                 foreach (var t in tables)
                 {
                     var (handle, stream) = builder.ZSetInput<StructuralRow, Z64>();
-                    inputs[t.TableName] = new TableInput(handle, t.Schema, codec, t.TableName, t.AppendOnly);
+                    inputs[t.TableName] = new TableInput(handle, t.Schema, codec, t.TableName, t.AppendOnly, errors);
 
                     // For each declared-LATENESS column, interpose an EnforceLateness operator
                     // that drops late rows and advances the frontier downstream stateful
                     // operators GC against — as CompileCore does. The shared table stream is
                     // the enforced one, so every view sees the same late-row drop.
-                    stream = EnforceDeclaredLateness(builder, stream, t.TableName, DeclaredLateness(t.Schema), frontiers);
+                    stream = EnforceDeclaredLateness(
+                        builder, stream, t.TableName, DeclaredLateness(t.Schema), frontiers, schema: t.Schema, late: late,
+                        lateRows: buildErrorView);
                     streams[t.TableName] = stream;
                     schemas[t.TableName] = t.Schema;
+                }
+
+                if (buildErrorView)
+                {
+                    var (handle, stream) = builder.ZSetInput<StructuralRow, Z64>();
+                    errorInput = new TableInput(handle, ErrorView.Schema, codec, ErrorView.Name);
+                    stream = WithLateErrors(builder, stream, late);
+                    streams[ErrorView.Name] = stream;
+                    schemas[ErrorView.Name] = ErrorView.Schema;
+                    if (errorViewOutput)
+                    {
+                        builder.BuildLabel = ErrorView.Name;
+                        var viewCodec = snapshotCodecs?.CreateZSetTraceCodec(ErrorView.Schema);
+                        var integrated = EmitIntegrate(builder, stream, ErrorView.Schema, viewCodec, options);
+                        outputs[ErrorView.Name] = new ProgramOutput(ErrorView.Schema, integrated.View);
+                    }
                 }
 
                 // Each compiled view's output-column monotonicity, so a view that scans it
@@ -642,7 +771,27 @@ public static partial class PlanToCircuit
             StateAttribution.Attach(circuit!, captured);
         }
 
-        return new CompiledProgram(circuit!, inputs!, outputs!);
+        WireErrorSink(errors, errorInput is null ? null : errorInput.PushEncoded, errorInput is null ? null : errorInput.DiscardQueued, late);
+        return new CompiledProgram(circuit!, inputs!, outputs!)
+        {
+            ErrorInput = errorInput,
+            ErrorSink = errors,
+        };
+    }
+
+    /// <summary>error_view's stream: its ingest errors (<paramref name="stream"/>) plus, for each
+    /// LATENESS column, the error rows of the rows it drops.</summary>
+    private static Stream<ZSet<StructuralRow, Z64>> WithLateErrors(
+        CircuitBuilder builder, Stream<ZSet<StructuralRow, Z64>> stream, IReadOnlyList<LateSource> late)
+    {
+        foreach (var source in late)
+        {
+            var errors = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
+            builder.AddRawOperator(new LateErrorOperator(source, errors));
+            stream = builder.Union(stream, errors);
+        }
+
+        return stream;
     }
 
     /// <summary>
@@ -683,7 +832,19 @@ public static partial class PlanToCircuit
         int workers,
         out ParallelCompiledProgram? compiled,
         ISqlSnapshotCodecs? snapshotCodecs = null,
-        CompileOptions? options = null)
+        CompileOptions? options = null) =>
+        TryCompileProgramParallel(tables, views, workers, out compiled, snapshotCodecs, options, errorViewOutput: false);
+
+    /// <param name="errorViewOutput">Materialise the built-in <c>error_view</c> as an output, as
+    /// <see cref="CompileProgram(IReadOnlyList{CreateTablePlan}, IReadOnlyList{ProgramView}, ISqlSnapshotCodecs?, CompileOptions?, bool)"/>.</param>
+    internal static bool TryCompileProgramParallel(
+        IReadOnlyList<CreateTablePlan> tables,
+        IReadOnlyList<ProgramView> views,
+        int workers,
+        out ParallelCompiledProgram? compiled,
+        ISqlSnapshotCodecs? snapshotCodecs,
+        CompileOptions? options,
+        bool errorViewOutput)
     {
         ArgumentNullException.ThrowIfNull(tables);
         ArgumentNullException.ThrowIfNull(views);
@@ -776,6 +937,16 @@ public static partial class PlanToCircuit
         var viewShards = new Dictionary<string, List<IntegratedViewHandle<StructuralRow>>>(
             StringComparer.Ordinal);
 
+        // error_view, as in CompileProgram: built only when an output or a reachable view reads it.
+        // Each replica's LATENESS operators add their own late rows; the ingest errors are sharded.
+        var errors = new IngestErrorSink(options.ResolvedIngestErrors);
+        var buildErrorView = errorViewOutput || reachable.Contains(ErrorView.Name);
+        var late = new List<LateSource>();
+        if (errorViewOutput)
+        {
+            outputSchemas[ErrorView.Name] = ErrorView.Schema;
+        }
+
         var prevStagingCapacity = SpineStagingConfig.Capacity;
         SpineStagingConfig.Capacity = options.TraceFamily == TraceFamily.Spine ? options.SpineStagingCapacity : 0;
         ParallelCircuit circuit;
@@ -796,11 +967,13 @@ public static partial class PlanToCircuit
                 var frontiers = new Dictionary<LatenessSource, IFrontier>();
                 var viewMonotonicity = new Dictionary<string, MonotoneColumn?[]>(StringComparer.Ordinal);
 
+                var replicaLate = new List<LateSource>();
                 foreach (var t in tables)
                 {
                     var (_, stream) = builder.ZSetInput<StructuralRow, Z64>(t.TableName);
                     stream = EnforceDeclaredLateness(
-                        builder, stream, t.TableName, DeclaredLateness(t.Schema), frontiers, reshard);
+                        builder, stream, t.TableName, DeclaredLateness(t.Schema), frontiers, reshard, t.Schema, replicaLate,
+                        lateRows: buildErrorView);
                     streams[t.TableName] = stream;
                     schemas[t.TableName] = t.Schema;
                     inputSchemas[t.TableName] = t.Schema;
@@ -809,6 +982,31 @@ public static partial class PlanToCircuit
                         appendOnly.Add(t.TableName);
                     }
 
+                }
+
+                late.AddRange(replicaLate);
+                if (buildErrorView)
+                {
+                    var (_, stream) = builder.ZSetInput<StructuralRow, Z64>(ErrorView.Name);
+                    stream = WithLateErrors(builder, stream, replicaLate);
+                    streams[ErrorView.Name] = stream;
+                    schemas[ErrorView.Name] = ErrorView.Schema;
+                    if (errorViewOutput)
+                    {
+                        builder.BuildLabel = ErrorView.Name;
+                        var viewCodec = snapshotCodecs?.CreateZSetTraceCodec(ErrorView.Schema);
+                        var mark = ReshardRecorder.Mark(builder);
+                        var integrated = EmitIntegrate(builder, stream, ErrorView.Schema, viewCodec, options);
+                        reshard.Record(builder, mark, Z("view.arrows", ReshardPlacement.Anywhere, viewCodec));
+                        builder.Output(integrated.Output, "view:" + ErrorView.Name);
+                        if (!viewShards.TryGetValue(ErrorView.Name, out var shardList))
+                        {
+                            shardList = new List<IntegratedViewHandle<StructuralRow>>(workers);
+                            viewShards[ErrorView.Name] = shardList;
+                        }
+
+                        shardList.Add(integrated.View);
+                    }
                 }
 
                 foreach (var (v, optimized) in prepared)
@@ -892,8 +1090,18 @@ public static partial class PlanToCircuit
         {
             var handle = circuit.ShardedInput<StructuralRow, Z64>(
                 name, row => StablePartitionHash.OfWholeRow(row, schema));
-            inputs[name] = new ShardedTableInput(handle, schema, codec, name, appendOnly.Contains(name));
+            inputs[name] = new ShardedTableInput(handle, schema, codec, name, appendOnly.Contains(name), errors);
         }
+
+        ShardedTableInput? errorInput = null;
+        if (buildErrorView)
+        {
+            var handle = circuit.ShardedInput<StructuralRow, Z64>(
+                ErrorView.Name, row => StablePartitionHash.OfWholeRow(row, ErrorView.Schema));
+            errorInput = new ShardedTableInput(handle, ErrorView.Schema, codec, ErrorView.Name);
+        }
+
+        WireErrorSink(errors, errorInput is null ? null : errorInput.PushEncoded, errorInput is null ? null : errorInput.DiscardQueued, late);
 
         var outputs = new Dictionary<string, ParallelProgramOutput>(StringComparer.Ordinal);
         foreach (var (name, schema) in outputSchemas)
@@ -902,7 +1110,11 @@ public static partial class PlanToCircuit
             outputs[name] = new ParallelProgramOutput(schema, handle, viewShards[name], circuit);
         }
 
-        compiled = new ParallelCompiledProgram(circuit, inputs, outputs, reshard.Specs);
+        compiled = new ParallelCompiledProgram(circuit, inputs, outputs, reshard.Specs)
+        {
+            ErrorInput = errorInput,
+            ErrorSink = errors,
+        };
         return true;
     }
 

@@ -11,22 +11,31 @@ and what was built follow it.
 | row | assumption | default | how |
 |---|---|---|---|
 | A | no negative integrated row weight | **accepted**, as Feldera | no check; `DBSPNET_SIGNED_INPUTS=on` compiles the exact operators instead |
-| B | an `append_only` table gets only inserts | **reject** | the push throws |
-| C | no NULL in a NOT NULL column | **reject** | the push throws |
-| D | VARCHAR is valid UTF-8 (Arrow) | **reject** | the push throws; `DBSPNET_INGEST_VALIDATE=off` passes bytes through |
+| B | an `append_only` table gets only inserts | **quarantine** | the delete is an `error_view` row (its metadata keeps `"weight": -1`); the push's other rows go in. `DBSPNET_INGEST_ERRORS=reject`: the push throws |
+| C | no NULL in a NOT NULL column | **quarantine** | the row is an `error_view` row; `reject`: the push throws |
+| D | VARCHAR is valid UTF-8 (Arrow) | **quarantine** | the row is an `error_view` row (`reject`: the push throws); `DBSPNET_INGEST_VALIDATE=off` passes bytes through |
 | E | a scalar subquery returns at most one row | **reject** | the step throws |
 | F | Arrow TIMESTAMP/TIME are in µs | **validate** | other units are rescaled; an overflow is rejected |
-| G | Arrow DECIMAL matches the declared type | **reject** | another scale, or a value beyond the precision, throws |
-| H | Arrow change weights are well-formed | **reject** | an unknown or NULL `_change_type`, a non-string one, or a NULL or non-Int64 `__weight` throws |
+| G | Arrow DECIMAL matches the declared type | **reject** / **quarantine** | another scale is a batch error and throws; a value beyond the precision is a row error, an `error_view` row (`reject`: throws) |
+| H | Arrow change weights are well-formed | **reject** / **quarantine** | a non-string `_change_type` or a non-Int64 `__weight` column is a batch error and throws; an unknown or NULL `_change_type`, or a NULL `__weight`, is a row error, an `error_view` row whose weight is `null` (`reject`: throws) |
 | I | weights don't overflow | unchanged | `Z64` is `checked`; the step throws |
-| J | rows arrive within LATENESS | unchanged, as Feldera | dropped and counted; quarantine is Phase 3 |
+| J | rows arrive within LATENESS | as Feldera | dropped, counted (`/stats` `lateRows`), and an `error_view` row (`late_row: Late row`) |
 | K | NaN equals NaN on the typed path | a bug | fixed in a separate PR |
 
 Every rejection throws `InputContractException` (`DbspNet.Sql.Compiler`), naming the table, the
 column and the row where it knows them. **An ingest rejection happens before anything reaches the
 circuit**: the whole push (or Arrow batch) is checked first, so a rejected push changes no state
-and the caller can carry on. Feldera instead drops the batch and counts a parse error; routing the
-rejected rows to an error output is Phase 3's quarantine. **E is different**: it can only be seen
+and the caller can carry on.
+
+**Quarantine (the default since PR 3 of [design-data-errors.md](design-data-errors.md)).** A *row
+error* (B, C, D, G's precision, H's values, and a cell of the wrong CLR type in an `object?[]` push)
+no longer fails the push: its good rows are pushed and each bad row is one row of the built-in
+`error_view` (Feldera's `table_or_view_name`, `message`, `metadata`) at +1, in the same tick. The
+message is the error's code and text (`null_in_not_null: ... (column 'c')`); the metadata is JSON of
+the row's columns, its change weight, the source and offset it came from (a runner's) and its row in
+the version. A *batch error* (a column's Arrow type, a DECIMAL scale) still fails the whole push,
+without poisoning a runner. `DBSPNET_INGEST_ERRORS=reject` restores the PR 2 behaviour: every
+error fails its push. A checkpoint records the policy, and a restore under the other is refused. **E is different**: it can only be seen
 once the subquery's result is known, so it throws from `Step`, and what a failed step leaves
 behind is Phase 3's question (design-robustness gap 4: discard the process).
 
@@ -64,7 +73,18 @@ signed Z-sets sets `DBSPNET_SIGNED_INPUTS=on` and pays for exact operators. Both
   one row at +1 beside another at -1 emits both, and the -1 cancels once its insert arrives.
   Keeping only the positive rows would make the scalar subquery the one operator to drop them.
 - F: `ArrowColumns.Extract`; G: `ArrowColumns.ShapeError` (scale) and `ArrowColumns.CheckIngest` (precision).
-- H: `ArrowProjection` (Delta CDF) and `ArrowIpc` (`__weight`).
+- H: `ArrowProjection` (Delta CDF) and `ArrowIpc` (`__weight`). The CDF projection does not know
+  the policy: it records each malformed change type on its `VersionBatch.WeightErrors`, and the
+  push throws the first (reject) or quarantines each row (quarantine).
+- Quarantine: each check reports into a per-push collector (`RowFaults`,
+  `src/DbspNet.Sql/Compiler/IngestQuarantine.cs`) instead of throwing; under reject there is none
+  and the first error throws, as before. The push skips the rows it holds and its table's
+  `IngestErrorSink` turns each into an `error_view` row. The sharded Arrow push at the size where
+  it decodes on several threads records into the one collector (each row once), and leaves its bad
+  rows as holes it compacts out before the exchange. A clean push takes an empty collector back
+  from the sink, so the good path allocates nothing (the B/ev gate: +40 B per run, 0 B/ev).
+- J: `LatenessOperator` emits the rows it drops on a second stream, which a program that reads
+  `error_view` (and every single query, through its `Errors` port) turns into `late_row` rows.
 - A: `SignedInputsMode` switches off outer-join input pruning (`PlanOptimizer.PruneJoinInputs`)
   and range ranks (`RangeRankMode`), overriding any per-thread test override of those, and
   replaces row E's count with the distinct and per-row checks. It compiles the presence
@@ -189,7 +209,9 @@ Overflow needs ~2^63 rows or absurd pushed weights.
 
 `LatenessOperator` drops a late row and counts it (`DroppedCount`); a late *retraction* is dropped
 too, so its row stays downstream forever. **Feldera does exactly this**, and documents it ("Inputs
-that violate lateness are discarded … old records can never be updated or deleted").
+that violate lateness are discarded … old records can never be updated or deleted"). Since PR 3 of
+design-data-errors.md each dropped row is also an `error_view` row, as Feldera's controlled filter
+makes it (message `Late row`, the row's columns in the metadata, at +1).
 
 ### K. NaN equals NaN (typed path) — a bug, not a contract
 

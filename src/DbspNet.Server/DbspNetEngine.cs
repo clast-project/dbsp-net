@@ -488,7 +488,12 @@ public sealed class DbspNetEngine
                 // Read during a batch too: a step that hangs shows where (a serial one is never failed
                 // for it; docs/design-robustness.md, Phase 3, "Hang detection").
                 Progress: _recovery is not { IsCompleted: false } ? _runner?.Progress : null,
-                AbandonedWorkers: ParallelCircuit.AbandonedWorkers);
+                AbandonedWorkers: ParallelCircuit.AbandonedWorkers,
+
+                // Counters, safe to read during a batch; not from a program a recovery is building.
+                IngestErrors: _recovery is not { IsCompleted: false }
+                    ? _runner?.IngestErrorStats().Select(s => new TableIngestStat(s.Table, s.IngestErrors, s.LateRows, s.LastError)).ToList()
+                    : null);
         }
     }
 

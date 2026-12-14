@@ -384,6 +384,43 @@ public sealed class DbspNetEngineTests : IDisposable
     }
 
     /// <summary>
+    /// Quarantine through the server (docs/design-data-errors.md, PR 3): a NULL in a NOT NULL column
+    /// of a source row is stepped past, an output may be declared on error_view (written to Delta like
+    /// any view), and <c>/stats</c> reports the table's ingest errors and its last message.
+    /// </summary>
+    [Fact]
+    public async Task AQuarantinedRow_IsInStats_AndInAnErrorViewOutput()
+    {
+        var nullable = new SqlSchema([new SchemaColumn("company_id", new SqlIntegerType(true)), new SchemaColumn("name_code", new SqlIntegerType(true)), new SchemaColumn("effective_ts", new SqlIntegerType(true))]);
+        var companyDir = Path.Combine(_root, "q_company");
+        var tradeDir = Path.Combine(_root, "q_trade");
+        var totalsDir = Path.Combine(_root, "q_totals");
+        var errorsDir = Path.Combine(_root, "q_errors");
+        Directory.CreateDirectory(totalsDir);
+        Directory.CreateDirectory(errorsDir);
+        var company = await CreateTable(companyDir, nullable);
+        await Append(company, nullable, new List<object?[]>(), new object?[] { 1, 100, 1 }, new object?[] { 2, null, 1 });
+        var trade = await CreateTable(tradeDir, TradeSchema());
+        await Append(trade, TradeSchema(), new List<object?[]>(), new object?[] { 10, 1, 50 });
+
+        var engine = new DbspNetEngine();
+        await engine.DeployAsync(new ProgramSpec(
+            ProgramSql,
+            [new InputSpec("company", companyDir), new InputSpec("trade", tradeDir)],
+            [new OutputSpec("company_totals", totalsDir), new OutputSpec(ErrorView.Name, errorsDir)]));
+        engine.Resume();
+        await engine.WaitAsync();
+
+        var stats = engine.GetStats();
+        Assert.False(stats.Poisoned);
+        var company_ = Assert.Single(stats.IngestErrors!, s => s.Table == "company");
+        Assert.Equal(1L, company_.IngestErrors);
+        Assert.StartsWith("null_in_not_null: ", company_.LastError, StringComparison.Ordinal);
+        Assert.Equal(1L, stats.Outputs.Single(o => o.View == ErrorView.Name).Rows);
+        Assert.Equal(1L, stats.Outputs.Single(o => o.View == "company_totals").Rows);
+    }
+
+    /// <summary>
     /// A view declared `+stored: true` with no output connector must still be COMPUTED. ivm-bench
     /// has two (fact_market_history, daily_market_pulse): Feldera computes them and the benchmark
     /// measures that compute, only the Delta write is skipped. Because DbspNet prunes any view that

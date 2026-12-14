@@ -113,7 +113,7 @@ Everything after this phase depends on it.
   adopted from Feldera, and pick a production default for each:
   - *validate* (pay the cost),
   - *reject* (fail the tick with a clear error), or
-  - *quarantine* (route to an error output; see Phase 3).
+  - *quarantine* (route to an error output; see Phase 3, built as `error_view`).
 
   Benchmarks can keep the fast setting explicitly.
 
@@ -1046,7 +1046,7 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
   - invalid UTF-8;
   - out-of-range dates;
   - malformed JSON.
-  - **In progress.** Survey, table and design in [design-data-errors.md](design-data-errors.md),
+  - **Done.** Survey, table and design in [design-data-errors.md](design-data-errors.md),
     decided 2026-12-13: expressions stay fail-stop (as Feldera) but every error is clean; ingest
     row errors are quarantined to a built-in `error_view` (`DBSPNET_INGEST_ERRORS=reject` opts
     out); three PRs.
@@ -1056,7 +1056,18 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
       gate (`DataErrors_EndInAValueOrOneCleanError`, boundary-value families, PR CI + nightly) also
       found a typed `TRY_CAST` compile failure and AVG-of-integer drift, fixed (snapshot manifest
       8). Details in design-data-errors.md, "Built".
-    - *PR 2 (ingest clean) and PR 3 (`error_view`):* to come.
+    - *PR 2, ingest clean: built.* Clean rejections for wrong Arrow types, range and value checks
+      at ingest on every path, atomic `ReadArrowStream`, and no poison on a pre-push rejection
+      (the ingest family of the gate).
+    - *PR 3, `error_view`: built.* The built-in `error_view` (Feldera's three columns) in every
+      program that reads it, and an `Errors` delta on every single query. Quarantine by default:
+      a push's good rows go in and each bad row is an `error_view` row (code and text; JSON of the
+      row, its weight, source, offset and position), on every ingest path, the parallel decode
+      included; batch errors still fail the batch. LATENESS-dropped rows are `error_view` rows too.
+      The policy rides in every snapshot and a restore under the other is refused; replay and
+      recovery log each error row once. `/stats` gains per-table `ingestErrors`, `lateRows` and the
+      last message; the log is rate-limited as Feldera's. 0 B/ev on the good path. The gate runs
+      the ingest family under both policies. Details in design-data-errors.md, "Built".
 - **Schema drift at ingest.** Cover these cases at the connector:
   - a column added, removed or retyped upstream;
   - a nullability change;

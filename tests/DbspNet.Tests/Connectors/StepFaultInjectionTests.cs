@@ -104,6 +104,9 @@ public sealed class StepFaultInjectionTests : IDisposable
         new("lateness", ["CREATE TABLE l (ts BIGINT NOT NULL LATENESS 10, x INT NOT NULL)"],
         [
             "CREATE VIEW lsum AS SELECT ts, SUM(x) AS s FROM l GROUP BY ts",
+
+            // A view over error_view, which the late rows feed (LateErrorOperator).
+            "CREATE VIEW lerr AS SELECT table_or_view_name, COUNT(*) AS n FROM error_view GROUP BY table_or_view_name",
         ]),
         new("recursive", ["CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)"],
         [

@@ -34,7 +34,23 @@ public sealed class PipelineRunner
         _outputs = outputs;
         _checkpoint = checkpoint;
         _checkpointEveryTicks = checkpointEveryTicks;
+        if (checkpoint is SnapshotCheckpointStore store)
+        {
+            store.ProgramMetadata[SnapshotCheckpointStore.IngestErrorsMetadataKey] =
+                IngestErrorPolicyMode.Name(Errors.Policy);
+        }
+
+        _errorLog.Attach(Errors);
     }
+
+    // The query's ingest errors (docs/design-data-errors.md), logged at a rate limit.
+    private IngestErrorSink Errors => _query.ErrorSink ?? throw new InvalidOperationException("the query has no ingest-error sink");
+
+    private readonly IngestErrorLog _errorLog = new(line => ProgramRunner.IngestErrorWriter(line));
+
+    /// <summary>Each source table's ingest errors (row errors plus rejected batches), its late rows,
+    /// and its last error message.</summary>
+    public IReadOnlyList<IngestErrorStat> IngestErrorStats() => Errors.Stats();
 
     /// <summary>The compiled query this runner drives (for inspection/tests).</summary>
     public CompiledQuery Query => _query;
@@ -180,25 +196,42 @@ public sealed class PipelineRunner
                 var stepping = false;
                 try
                 {
+                    var source = new IngestSource(b.Connector.Name, batch.Offset.Serialize());
+                    b.TableInput.Source = source;
+
+                    // The version's row errors are counted and logged once all of its batches are in: a
+                    // later batch's batch error rejects the whole version.
+                    Errors.BeginVersion();
                     await foreach (var vb in batch.Content.WithCancellation(cancellationToken).ConfigureAwait(false))
                     {
                         touched = true;
-                        b.TableInput.PushArrow(vb.Batch, vb.Weights);
+                        ArrowExtensions.PushArrow(b.TableInput, vb.Batch, vb.Weights, vb.WeightErrors);
+                        source.RowBase += vb.Batch.Length;
                     }
 
+                    b.TableInput.Source = null;
+                    Errors.CommitVersion();
                     touched = true;
                     stepping = true;
                     _query.Step();
                 }
-                catch (InputContractException) when (!stepping)
+                catch (InputContractException e) when (!stepping)
                 {
+                    b.TableInput.Source = null;
                     b.TableInput.DiscardQueued();
+                    Errors.DiscardVersion();
+                    Errors.CountRejected(b.TableInput.Name, e);
                     throw;
                 }
                 catch (Exception e) when (touched)
                 {
                     Poison(e);
                     throw;
+                }
+                finally
+                {
+                    // Not committed (a throw before the step): nothing of the version is counted.
+                    Errors.DiscardVersion();
                 }
 
                 ticks++;
@@ -267,7 +300,16 @@ public sealed class PipelineRunner
                 try
                 {
                     // Decoded and checked on the reader thread: a rejected version never gets here.
-                    b.TableInput.PushDecoded(dv.Deltas);
+                    // Each batch's bad rows (under quarantine) are logged as it is pushed.
+                    var source = new IngestSource(b.Connector.Name, dv.Offset.Serialize());
+                    b.TableInput.Source = source;
+                    foreach (var (deltas, rowBase) in dv.Batches)
+                    {
+                        source.RowBase = rowBase;
+                        b.TableInput.PushDecoded(deltas);
+                    }
+
+                    b.TableInput.Source = null;
                     _query.Step();
                 }
                 catch (Exception e)
@@ -388,14 +430,24 @@ public sealed class PipelineRunner
                         continue;
                     }
 
-                    var deltas = new List<(object?[] Values, long Weight)>();
-                    await foreach (var vb in batch.Content.WithCancellation(cancellationToken).ConfigureAwait(false))
+                    var batches = new List<(DecodedDeltas, long)>();
+                    long rowBase = 0;
+                    try
                     {
-                        deltas.AddRange(b.TableInput.DecodeArrowDeltas(vb.Batch, vb.Weights));
+                        await foreach (var vb in batch.Content.WithCancellation(cancellationToken).ConfigureAwait(false))
+                        {
+                            batches.Add((ArrowExtensions.DecodeArrowDeltas(b.TableInput, vb.Batch, vb.Weights, vb.WeightErrors), rowBase));
+                            rowBase += vb.Batch.Length;
+                        }
+                    }
+                    catch (InputContractException e)
+                    {
+                        Errors.CountRejected(b.TableInput.Name, e);
+                        throw;
                     }
 
                     readCursors[s] = batch.Offset;
-                    await writer.WriteAsync(new DecodedVersion(s, batch.Offset, deltas), cancellationToken).ConfigureAwait(false);
+                    await writer.WriteAsync(new DecodedVersion(s, batch.Offset, batches), cancellationToken).ConfigureAwait(false);
                     progressed = true;
                 }
             }
@@ -409,8 +461,10 @@ public sealed class PipelineRunner
         }
     }
 
+    // One version decoded off the engine thread: each batch's checked rows (carrying its bad rows)
+    // and its first row's position in the version.
     private readonly record struct DecodedVersion(
-        int SourceIndex, IConnectorOffset Offset, List<(object?[] Values, long Weight)> Deltas);
+        int SourceIndex, IConnectorOffset Offset, List<(DecodedDeltas Deltas, long RowBase)> Batches);
 
     /// <summary>Force a checkpoint now (e.g. before a clean shutdown).</summary>
     public async ValueTask CheckpointAsync(CancellationToken cancellationToken = default)

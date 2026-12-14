@@ -97,6 +97,7 @@ public sealed class InputContractException : Exception
 internal sealed class InputContract
 {
     private readonly int[] _notNull;
+    private readonly bool[] _isNotNull;
 
     // Per column: the CLR type a non-null cell must have, whether a string is also taken (VARCHAR,
     // DECIMAL: BoundaryEncoder converts it), and the value check its type needs.
@@ -113,12 +114,14 @@ internal sealed class InputContract
         _clr = new Type[schema.Count];
         _text = new bool[schema.Count];
         _check = new ValueCheck[schema.Count];
+        _isNotNull = new bool[schema.Count];
         for (var i = 0; i < schema.Count; i++)
         {
             var type = schema[i].Type;
             if (!type.Nullable)
             {
                 notNull.Add(i);
+                _isNotNull[i] = true;
             }
 
             _clr[i] = type.ClrType;
@@ -153,52 +156,67 @@ internal sealed class InputContract
 
     internal bool AppendOnly { get; }
 
-    /// <summary>Throws <see cref="InputContractException"/> unless <paramref name="values"/> (row
-    /// <paramref name="row"/> of its push) with <paramref name="weight"/> meets the contract: the
-    /// checks of <see cref="CheckDecoded"/>, then each cell's CLR type and value.</summary>
+    /// <summary>Whether <paramref name="values"/> (row <paramref name="row"/> of its push) with
+    /// <paramref name="weight"/> meets the contract: no negative weight on an <c>append_only</c> table,
+    /// then each column left to right, its NULL or its cell's CLR type and value. The first violation
+    /// is reported (<see cref="RowFaults.Report"/>): thrown under reject (<paramref name="faults"/>
+    /// null), else recorded, and the row is bad.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal void Check(object?[] values, long weight, long row)
+    internal bool Check(object?[] values, long weight, long row, RowFaults? faults = null)
     {
-        CheckDecoded(values, weight, row);
+        if (weight < 0 && AppendOnly)
+        {
+            RowFaults.Report(faults, RowFaults.WeightOrder, DeleteError(row));
+            return false;
+        }
+
         var n = Math.Min(values.Length, _clr.Length);
         for (var i = 0; i < n; i++)
         {
             if (values[i] is { } v)
             {
-                CheckCell(v, i, row);
+                if (!CheckCell(v, i, row, faults))
+                {
+                    return false;
+                }
+            }
+            else if (_isNotNull[i])
+            {
+                RowFaults.Report(faults, i, NullError(i, row));
+                return false;
             }
         }
+
+        return true;
     }
 
     /// <summary>One non-null cell's CLR type, then its value.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void CheckCell(object v, int column, long row)
+    private bool CheckCell(object v, int column, long row, RowFaults? faults)
     {
         if (v.GetType() != _clr[column])
         {
             if (v is string s && _text[column])
             {
-                CheckText(s, column, row);
-                return;
+                return CheckText(s, column, row, faults);
             }
 
-            ThrowWrongType(v, column, row);
+            RowFaults.Report(faults, column, WrongTypeError(v, column, row));
+            return false;
         }
 
-        if (_check[column] != ValueCheck.None)
-        {
-            CheckValue(v, column, row);
-        }
+        return _check[column] == ValueCheck.None || CheckValue(v, column, row, faults);
     }
 
     /// <summary>The checks a decoded row still needs: no negative weight on an <c>append_only</c>
-    /// table, no NULL in a NOT NULL column.</summary>
+    /// table, no NULL in a NOT NULL column. Reports as <see cref="Check"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal void CheckDecoded(object?[] values, long weight, long row)
+    internal bool CheckDecoded(object?[] values, long weight, long row, RowFaults? faults = null)
     {
         if (weight < 0 && AppendOnly)
         {
-            ThrowDelete(row);
+            RowFaults.Report(faults, RowFaults.WeightOrder, DeleteError(row));
+            return false;
         }
 
         var notNull = _notNull;
@@ -206,14 +224,19 @@ internal sealed class InputContract
         {
             if (values[notNull[i]] is null)
             {
-                ThrowNull(notNull[i], row);
+                RowFaults.Report(faults, notNull[i], NullError(notNull[i], row));
+                return false;
             }
         }
+
+        return true;
     }
 
     /// <summary>The checks for a columnar push (<paramref name="columns"/>[c][r]): weights and NULLs,
-    /// and with <paramref name="cells"/> each cell's type and value, as <see cref="Check"/>.</summary>
-    internal void CheckColumns(object?[][] columns, long[]? weights, int rowCount, long firstRow, bool cells = true)
+    /// and with <paramref name="cells"/> each cell's type and value, as <see cref="Check"/>. Under
+    /// quarantine every bad row is recorded (its first error in <see cref="Check"/>'s order).</summary>
+    internal void CheckColumns(
+        object?[][] columns, long[]? weights, int rowCount, long firstRow, bool cells = true, RowFaults? faults = null)
     {
         if (AppendOnly && weights is not null)
         {
@@ -221,7 +244,7 @@ internal sealed class InputContract
             {
                 if (weights[r] < 0)
                 {
-                    ThrowDelete(firstRow + r);
+                    RowFaults.Report(faults, RowFaults.WeightOrder, DeleteError(firstRow + r));
                 }
             }
         }
@@ -233,7 +256,7 @@ internal sealed class InputContract
             {
                 if (column[r] is null)
                 {
-                    ThrowNull(c, firstRow + r);
+                    RowFaults.Report(faults, c, NullError(c, firstRow + r));
                 }
             }
         }
@@ -250,22 +273,23 @@ internal sealed class InputContract
             {
                 if (column[r] is { } v)
                 {
-                    CheckCell(v, c, firstRow + r);
+                    CheckCell(v, c, firstRow + r, faults);
                 }
             }
         }
     }
 
     // A cell of the column's own CLR type whose type needs a value check.
-    private void CheckValue(object v, int column, long row)
+    private bool CheckValue(object v, int column, long row, RowFaults? faults)
     {
+        InputContractException? error = null;
         switch (_check[column])
         {
             case ValueCheck.Utf8 when IngestValidation.Utf8:
-                if (!System.Text.Unicode.Utf8.IsValid(((Utf8String)v).Span))
+                if (IngestValidation.FirstInvalidUtf8(((Utf8String)v).Span) is var bad and >= 0)
                 {
-                    throw IngestErrors.Row(
-                        IngestErrorCode.InvalidUtf8, "VARCHAR value is not valid UTF-8", Table, Schema[column].Name, row);
+                    error = IngestErrors.Row(
+                        IngestErrorCode.InvalidUtf8, $"VARCHAR value is not valid UTF-8 at byte {bad}", Table, Schema[column].Name, row);
                 }
 
                 break;
@@ -273,7 +297,7 @@ internal sealed class InputContract
                 var d = (SqlDecimalType)Schema[column].Type;
                 if (!IngestValidation.FitsPrecision(((Decimal128)v).Mantissa, d.Precision))
                 {
-                    throw IngestErrors.Row(
+                    error = IngestErrors.Row(
                         IngestErrorCode.DecimalPrecision,
                         $"DECIMAL value with mantissa {((Decimal128)v).Mantissa} does not fit DECIMAL({d.Precision}, {d.Scale})",
                         Table, Schema[column].Name, row);
@@ -283,7 +307,7 @@ internal sealed class InputContract
             case ValueCheck.Date:
                 if (!TemporalRange.InRange((Date32)v))
                 {
-                    throw IngestErrors.Row(
+                    error = IngestErrors.Row(
                         IngestErrorCode.DateOutOfRange, IngestValidation.DateMessage(((Date32)v).Days),
                         Table, Schema[column].Name, row);
                 }
@@ -292,7 +316,7 @@ internal sealed class InputContract
             case ValueCheck.Timestamp:
                 if (!TemporalRange.InRange((Timestamp)v))
                 {
-                    throw IngestErrors.Row(
+                    error = IngestErrors.Row(
                         IngestErrorCode.TimestampOutOfRange, IngestValidation.TimestampMessage(((Timestamp)v).Microseconds, "µs"),
                         Table, Schema[column].Name, row);
                 }
@@ -301,28 +325,37 @@ internal sealed class InputContract
             case ValueCheck.Time:
                 if (!IngestValidation.InDay(((Time64)v).Microseconds))
                 {
-                    throw IngestErrors.Row(
+                    error = IngestErrors.Row(
                         IngestErrorCode.TimeOutOfRange, IngestValidation.TimeMessage(((Time64)v).Microseconds, "µs"),
                         Table, Schema[column].Name, row);
                 }
 
                 break;
         }
+
+        if (error is null)
+        {
+            return true;
+        }
+
+        RowFaults.Report(faults, column, error);
+        return false;
     }
 
     // A string in a VARCHAR or DECIMAL column: BoundaryEncoder encodes it after the check, so the
     // check must find whatever that encode would trip on (a lone surrogate, which UTF-8 encoding
     // would silently replace; DECIMAL text that does not parse or does not fit).
-    private void CheckText(string s, int column, long row)
+    private bool CheckText(string s, int column, long row, RowFaults? faults)
     {
         switch (Schema[column].Type)
         {
             case SqlVarcharType:
                 if (IngestValidation.Utf8 && !IngestValidation.IsValidUtf16(s))
                 {
-                    throw IngestErrors.Row(
+                    RowFaults.Report(faults, column, IngestErrors.Row(
                         IngestErrorCode.InvalidUtf8, "VARCHAR string holds a lone surrogate, which is not valid Unicode",
-                        Table, Schema[column].Name, row);
+                        Table, Schema[column].Name, row));
+                    return false;
                 }
 
                 break;
@@ -336,33 +369,36 @@ internal sealed class InputContract
                 {
                     var tooLarge = DbspNet.Sql.Expressions.SqlCasts.IsPlainDecimalText(
                         System.Text.Encoding.UTF8.GetBytes(s));
-                    throw IngestErrors.Row(
+                    RowFaults.Report(faults, column, IngestErrors.Row(
                         tooLarge ? IngestErrorCode.DecimalPrecision : IngestErrorCode.MalformedDecimal,
                         tooLarge ? $"DECIMAL text '{s}' does not fit DECIMAL({d.Precision}, {d.Scale})" : $"DECIMAL text '{s}' is not a number",
-                        Table, Schema[column].Name, row, e);
+                        Table, Schema[column].Name, row, e));
+                    return false;
                 }
 
                 break;
         }
+
+        return true;
     }
 
-    private void ThrowWrongType(object v, int column, long row)
+    private InputContractException WrongTypeError(object v, int column, long row)
     {
         var type = Schema[column].Type;
         var takes = _text[column] ? $"{_clr[column].Name} or String" : _clr[column].Name;
-        throw IngestErrors.Row(
+        return IngestErrors.Row(
             IngestErrorCode.WrongType,
             $"a {v.GetType().Name} was pushed to a {type.Name} column, which takes {takes}",
             Table, Schema[column].Name, row);
     }
 
-    private void ThrowDelete(long row) =>
-        throw IngestErrors.Row(
+    private InputContractException DeleteError(long row) =>
+        IngestErrors.Row(
             IngestErrorCode.AppendOnlyDelete,
             "a delete (negative weight) was pushed to a table declared append_only", Table, column: null, row);
 
-    private void ThrowNull(int column, long row) =>
-        throw IngestErrors.Row(
+    private InputContractException NullError(int column, long row) =>
+        IngestErrors.Row(
             IngestErrorCode.NullInNotNull, "NULL pushed to a NOT NULL column", Table, Schema[column].Name, row);
 }
 
@@ -398,6 +434,29 @@ internal static class IngestValidation
 
     /// <summary>A TIME of <paramref name="micros"/> µs lies within one day.</summary>
     internal static bool InDay(long micros) => micros is >= 0 and < Interval.MicrosPerDay;
+
+    /// <summary>The byte offset of the first invalid UTF-8 sequence in <paramref name="bytes"/>, or -1
+    /// when they are valid.</summary>
+    internal static int FirstInvalidUtf8(ReadOnlySpan<byte> bytes)
+    {
+        if (System.Text.Unicode.Utf8.IsValid(bytes))
+        {
+            return -1;
+        }
+
+        var offset = 0;
+        while (offset < bytes.Length)
+        {
+            if (System.Text.Rune.DecodeFromUtf8(bytes[offset..], out _, out var consumed) != System.Buffers.OperationStatus.Done)
+            {
+                return offset;
+            }
+
+            offset += consumed;
+        }
+
+        return -1;
+    }
 
     /// <summary>False when <paramref name="s"/> holds a surrogate that is not half of a pair.</summary>
     internal static bool IsValidUtf16(string s)

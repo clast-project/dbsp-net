@@ -50,7 +50,11 @@ public sealed class CompiledQuery : ICompiledCircuit
     /// <summary>
     /// Convenience: push the queued deltas on every input, then commit one tick.
     /// </summary>
-    public void Step() => Circuit.Step();
+    public void Step()
+    {
+        Circuit.Step();
+        ErrorSink?.PublishLate();
+    }
 
     /// <summary>
     /// Convenience: advance the logical clock (<c>NOW()</c> for temporal filters)
@@ -71,6 +75,21 @@ public sealed class CompiledQuery : ICompiledCircuit
     /// <summary>The current output <b>delta</b> Z-set (only meaningful after
     /// <see cref="Step"/>).</summary>
     public ZSet<StructuralRow, Z64> Current => Output.Current;
+
+    /// <summary>
+    /// The <c>error_view</c> rows of the last tick (<see cref="ErrorView.Schema"/>): each ingest row
+    /// error quarantined by a push before the step, and each row a LATENESS column dropped, at +1
+    /// (docs/design-data-errors.md). A program has the same rows as its table <c>error_view</c>.
+    /// </summary>
+    public ZSet<StructuralRow, Z64> Errors => ErrorRows?.Current ?? ZSet<StructuralRow, Z64>.Empty;
+
+    internal QueryErrorRows? ErrorRows { get; init; }
+
+    /// <summary>The query's ingest errors: its policy and counters.</summary>
+    internal IngestErrorSink? ErrorSink { get; init; }
+
+    /// <summary>Each source table's ingest errors and late rows so far.</summary>
+    public IReadOnlyList<IngestErrorStat> IngestErrorStats() => ErrorSink?.Stats() ?? [];
 
     /// <summary>
     /// The full current <b>view</b> contents — every output delta integrated so far
@@ -178,13 +197,23 @@ public sealed class TableInput
         Schema schema,
         IRowCodec<StructuralRow> codec,
         string name = "",
-        bool appendOnly = false)
+        bool appendOnly = false,
+        IngestErrorSink? errors = null)
     {
         _handle = handle;
         _codec = codec;
         Schema = schema;
         _contract = new InputContract(name, schema, appendOnly);
+        Errors = errors ?? new IngestErrorSink(IngestErrorPolicyMode.Current);
     }
+
+    /// <summary>Where this table's quarantined rows go, and the policy that decides whether they are
+    /// quarantined (shared by every table of the circuit).</summary>
+    internal IngestErrorSink Errors { get; }
+
+    /// <summary>The source a runner is pushing from, for the metadata of the error rows a push
+    /// logs; null for a push made directly.</summary>
+    internal IngestSource? Source { get; set; }
 
     public Schema Schema { get; }
 
@@ -222,18 +251,44 @@ public sealed class TableInput
             ? new ZSetBuilder<StructuralRow, Z64>(n)
             : new ZSetBuilder<StructuralRow, Z64>();
         // The whole push is checked before any of it reaches the circuit: a rejected push
-        // changes no state (docs/input-contract.md).
+        // changes no state (docs/input-contract.md). Under quarantine a bad row is skipped and
+        // logged in error_view instead (docs/design-data-errors.md).
+        var faults = Errors.NewFaults();
         long row = 0;
         foreach (var (vs, w) in deltas)
         {
             ValidateArity(vs);
-            _contract.Check(vs, w, row++);
+            if (!_contract.Check(vs, w, row, faults))
+            {
+                faults!.Attach(row++, vs, w);
+                continue;
+            }
+
+            row++;
             b.Add(_codec.BuildRow(Schema, BoundaryEncoder.Encode(Schema, vs)), new Z64(w));
         }
 
         var zset = b.Build();
         OnPushed?.Invoke(zset);
         _handle.Push(zset);
+        LogFaults(faults);
+
+        // Rows a decoder checked (DecodeArrowDeltas) carry the bad rows it skipped.
+        if (deltas is DecodedDeltas { Faults: { } decoded })
+        {
+            LogFaults(decoded);
+        }
+    }
+
+    /// <summary>Log the bad rows of a push in error_view (nothing when there are none).</summary>
+    internal void LogFaults(RowFaults? faults)
+    {
+        if (faults is { Any: true })
+        {
+            Errors.Log(Name, Schema, faults, Source);
+        }
+
+        faults?.Release();
     }
 
     /// <summary>
@@ -241,7 +296,14 @@ public sealed class TableInput
     /// contract (types, values, NULLs and weights, at their positions in the batch): only the arity
     /// is checked here, so a decoded row's VARCHAR is not validated as UTF-8 twice.
     /// </summary>
-    internal void PushDecoded(List<(object?[] Values, long Weight)> deltas) => PushEncoded(EncodeDecoded(deltas));
+    internal void PushDecoded(List<(object?[] Values, long Weight)> deltas)
+    {
+        PushEncoded(EncodeDecoded(deltas));
+        if (deltas is DecodedDeltas { Faults: { } faults })
+        {
+            LogFaults(faults);
+        }
+    }
 
     /// <summary>
     /// The first half of <see cref="PushDecoded"/>: checked rows encoded into the Z-set a push would
@@ -273,12 +335,24 @@ public sealed class TableInput
     {
         _handle.Discard();
         OnDiscarded?.Invoke();
+
+        // The version's error rows were queued with it (a runner ticks one source at a time).
+        Errors.Discard?.Invoke();
     }
 
     private void PushSingle(object?[] values, long weight)
     {
         ValidateArity(values);
-        _contract.Check(values, weight, row: 0);
+        var faults = Errors.NewFaults();
+        if (!_contract.Check(values, weight, row: 0, faults))
+        {
+            faults!.Attach(0, values, weight);
+            LogFaults(faults);
+            return;
+        }
+
+        faults?.Release();
+
         var z = ZSet.Singleton(
             _codec.BuildRow(Schema, BoundaryEncoder.Encode(Schema, values)),
             new Z64(weight));
