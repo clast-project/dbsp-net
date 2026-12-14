@@ -550,6 +550,42 @@ public class IngestQuarantineTests
         Assert.Equal(2, logged.Count);
     }
 
+    /// <summary>
+    /// A program's LATENESS operator keeps a copy of the rows it drops only when something reads
+    /// error_view (they become its late rows); else it only counts them, serial and parallel.
+    /// </summary>
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, 1)]
+    [InlineData(false, 3)]
+    [InlineData(true, 3)]
+    public void LatenessOperator_CopiesLateRows_OnlyWhenErrorViewIsRead(bool readsErrorView, int workers)
+    {
+        string[] sql = ["CREATE TABLE l (ts BIGINT NOT NULL LATENESS 10, x INT NOT NULL)", "CREATE VIEW v AS SELECT ts, SUM(x) AS s FROM l GROUP BY ts"];
+        var outputs = new HashSet<string>(readsErrorView ? ["v", ErrorView.Name] : ["v"], StringComparer.Ordinal);
+        IReadOnlyList<DbspNet.Core.Circuit.IOperator> ops;
+        ParallelCompiledProgram? pp = null;
+        if (workers == 1)
+        {
+            ops = SqlProgram.Compile(sql, outputs).Circuit.Operators;
+        }
+        else
+        {
+            Assert.True(SqlProgram.TryCompileParallel(sql, outputs, workers, out pp));
+            ops = pp!.Circuit.Replicas[0].Operators;
+        }
+
+        try
+        {
+            var lateness = Assert.Single(ops.OfType<DbspNet.Core.Operators.Stateful.LatenessOperator<StructuralRow>>());
+            Assert.Equal(readsErrorView, lateness.EmitsLateRows);
+        }
+        finally
+        {
+            pp?.Dispose();
+        }
+    }
+
     /// <summary>A view over error_view sees its rows, and does not feed it: its own rows are not error rows.</summary>
     [Fact]
     public void AViewOverErrorView_ReadsIt_AndDoesNotFeedIt()

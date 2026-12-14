@@ -89,6 +89,9 @@ internal sealed class LatenessOperator<TRow> : IOperator, ISnapshotable, IIntros
     /// <summary>Total rows dropped as late so far. Exposed for tests / observability.</summary>
     internal long DroppedCount => _droppedCount;
 
+    /// <summary>Whether it hands over the rows it drops (something reads <c>error_view</c>).</summary>
+    internal bool EmitsLateRows => _late is not null;
+
     // Input-side, so it retains no trace; its GcFrontier is the watermark it
     // advertises and GcDroppedTotal is the late-row drops it enforces.
     public string MetricName => "Lateness";

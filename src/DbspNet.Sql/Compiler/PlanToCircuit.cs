@@ -199,7 +199,7 @@ public static partial class PlanToCircuit
                 for (var i = 0; i < replicaLate.Count; i++)
                 {
                     var port = $"{ErrorView.Name}:late:{i}";
-                    builder.Output(replicaLate[i].Rows, port);
+                    builder.Output(replicaLate[i].Rows!, port);
                     if (first)
                     {
                         lateNames.Add((replicaLate[i], port));
@@ -275,7 +275,8 @@ public static partial class PlanToCircuit
         Dictionary<LatenessSource, IFrontier> frontiers,
         ReshardRecorder? reshard = null,
         Schema? schema = null,
-        List<LateSource>? late = null)
+        List<LateSource>? late = null,
+        bool lateRows = true)
     {
         if (lateness is null)
         {
@@ -289,10 +290,10 @@ public static partial class PlanToCircuit
             var mark = ReshardRecorder.Mark(builder);
             if (late is not null && schema is not null)
             {
-                // The same LatenessOperator, also handing over the rows it drops (error_view's late
-                // rows) and its drop count (/stats).
+                // The same LatenessOperator, also handing over its drop count (/stats) and, when
+                // something reads error_view (lateRows), the rows it drops: else it keeps no copy.
                 var (output, rows, dropped) = builder.EnforceLatenessWithLate(
-                    stream, row => MonotoneKey.Extract(row[index]), bound, frontier);
+                    stream, row => MonotoneKey.Extract(row[index]), bound, frontier, lateRows);
                 stream = output;
                 late.Add(new LateSource(table, schema[index].Name, schema, rows, dropped));
             }
@@ -389,7 +390,7 @@ public static partial class PlanToCircuit
             errorOutput = builder.Output(errorStream);
             foreach (var source in late)
             {
-                var port = builder.Output(source.Rows);
+                var port = builder.Output(source.Rows!);
                 lateOutputs.Add((source, () => port.Current));
             }
 
@@ -627,7 +628,8 @@ public static partial class PlanToCircuit
                     // operators GC against — as CompileCore does. The shared table stream is
                     // the enforced one, so every view sees the same late-row drop.
                     stream = EnforceDeclaredLateness(
-                        builder, stream, t.TableName, DeclaredLateness(t.Schema), frontiers, schema: t.Schema, late: late);
+                        builder, stream, t.TableName, DeclaredLateness(t.Schema), frontiers, schema: t.Schema, late: late,
+                        lateRows: buildErrorView);
                     streams[t.TableName] = stream;
                     schemas[t.TableName] = t.Schema;
                 }
@@ -970,7 +972,8 @@ public static partial class PlanToCircuit
                 {
                     var (_, stream) = builder.ZSetInput<StructuralRow, Z64>(t.TableName);
                     stream = EnforceDeclaredLateness(
-                        builder, stream, t.TableName, DeclaredLateness(t.Schema), frontiers, reshard, t.Schema, replicaLate);
+                        builder, stream, t.TableName, DeclaredLateness(t.Schema), frontiers, reshard, t.Schema, replicaLate,
+                        lateRows: buildErrorView);
                     streams[t.TableName] = stream;
                     schemas[t.TableName] = t.Schema;
                     inputSchemas[t.TableName] = t.Schema;

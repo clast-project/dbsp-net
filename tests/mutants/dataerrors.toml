@@ -753,3 +753,11 @@ find    = "        _holding = true;"
 replace = "        _holding = false;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.QuarantineRunnerTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "lateness-copies-late-rows-unread"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "frontiers, schema: t.Schema, late: late,\n                        lateRows: buildErrorView);"
+replace = "frontiers, schema: t.Schema, late: late,\n                        lateRows: buildErrorView || true);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestQuarantineTests"
+expect  = "killed"

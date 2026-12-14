@@ -738,9 +738,10 @@ internal sealed class IngestErrorSink
 }
 
 /// <summary>One LATENESS column's dropped rows, for <c>error_view</c>: the table and column, the
-/// table's schema, the stream of rows dropped each tick (with their weights), and the drop count.</summary>
+/// table's schema, the stream of rows dropped each tick (with their weights; null in a program that
+/// doesn't read error_view), and the drop count.</summary>
 internal sealed record LateSource(
-    string Table, string Column, Schema Schema, DbspNet.Core.Circuit.Stream<ZSet<StructuralRow, Z64>> Rows, Func<long> Dropped)
+    string Table, string Column, Schema Schema, DbspNet.Core.Circuit.Stream<ZSet<StructuralRow, Z64>>? Rows, Func<long> Dropped)
 {
     /// <summary>The error row of each late row: +1 each, the row's weight in its metadata
     /// (docs/design-data-errors.md, "Weights").</summary>
@@ -774,7 +775,7 @@ internal sealed record LateSource(
 internal sealed class LateErrorOperator(LateSource source, DbspNet.Core.Circuit.Stream<ZSet<StructuralRow, Z64>> output)
     : DbspNet.Core.Circuit.IOperator
 {
-    public void Step() => output.SetCurrent(source.ToErrors(source.Rows.Current));
+    public void Step() => output.SetCurrent(source.ToErrors(source.Rows!.Current));
 }
 
 /// <summary>
