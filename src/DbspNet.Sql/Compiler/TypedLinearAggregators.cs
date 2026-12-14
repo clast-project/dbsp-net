@@ -197,8 +197,8 @@ internal sealed class LinearCountAggregator<TIn> : TypedLinearAggregator<TIn>
 /// <c>SUM</c> over a BIGINT accumulator. The NULL rule is "NULL iff the summed
 /// weight of non-NULL-argument rows is zero" — for a non-NULL argument that weight
 /// is the group's own (non-zero whenever a result is asked), so one class serves
-/// both nullabilities. Overflow: the same <c>checked(sum + v * w)</c> per delta row
-/// as <see cref="TypedSumLongAggregator{TIn}"/>.
+/// both nullabilities. Overflow: as <see cref="TypedSumLongAggregator{TIn}"/>, a delta's
+/// rows accumulate exactly (<see cref="BigintSum"/>) and only the group's sum is checked.
 /// </summary>
 internal sealed class LinearSumLongAggregator<TIn> : TypedLinearAggregator<TIn>
     where TIn : notnull
@@ -215,13 +215,18 @@ internal sealed class LinearSumLongAggregator<TIn> : TypedLinearAggregator<TIn>
     public override void Fold(object state, ZSet<TIn, Z64> delta)
     {
         var s = (LinearLongCell)state;
+        // The tick's rows accumulate exactly (BigintSum), so their order doesn't decide whether it
+        // overflows; the group's sum after the tick is its SUM, which must fit a BIGINT.
+        Int128 sum = s.Sum;
         foreach (var (row, w) in delta)
         {
             var v = _arg(row);
             if (!v.HasValue) continue;
-            s.Sum = checked(s.Sum + v.GetValueOrDefault() * w.Value);
+            sum = BigintSum.Add(sum, v.GetValueOrDefault(), w.Value);
             s.N += w.Value;
         }
+
+        s.Sum = BigintSum.Result(sum);
     }
 
     public override void ResultInto(object state, object?[] results, int[] slots)
@@ -297,6 +302,71 @@ internal sealed class LinearDoubleAggregator<TIn> : TypedLinearAggregator<TIn>
         => new LinearDoubleCell { Sum = LinearStateIo.ReadDouble(ref reader), N = LinearStateIo.ReadInt64(ref reader) };
 }
 
+internal sealed class LinearExactCell
+{
+    public Int128 Sum;
+    public long N;
+}
+
+/// <summary>
+/// <c>AVG</c> of an integer argument typed DOUBLE (the default dialect). The sum is kept exactly
+/// (Int128) and divided only at the result, so the mean doesn't depend on the order the rows arrive
+/// in: a double running total loses a small row beside a huge one, and retracting the huge one later
+/// leaves 0 where the group's mean is the small row (docs/design-data-errors.md). Persisted as
+/// (sum, count) at 24 bytes, snapshot manifest 8.
+/// </summary>
+internal sealed class LinearIntegerAvgAggregator<TIn> : TypedLinearAggregator<TIn>
+    where TIn : notnull
+{
+    private readonly Func<TIn, long?> _arg;
+
+    public LinearIntegerAvgAggregator(Func<TIn, long?> arg)
+    {
+        _arg = arg;
+    }
+
+    public override object NewState() => new LinearExactCell();
+
+    public override void Fold(object state, ZSet<TIn, Z64> delta)
+    {
+        var s = (LinearExactCell)state;
+        foreach (var (row, w) in delta)
+        {
+            var v = _arg(row);
+            if (!v.HasValue) continue;
+            s.Sum += (Int128)v.GetValueOrDefault() * w.Value;
+            s.N += w.Value;
+        }
+    }
+
+    public override void ResultInto(object state, object?[] results, int[] slots)
+    {
+        var s = (LinearExactCell)state;
+        results[slots[0]] = s.N == 0 ? null : (double)s.Sum / s.N;
+    }
+
+    public override bool IsZero(object state)
+    {
+        var s = (LinearExactCell)state;
+        return s.N == 0 && s.Sum == Int128.Zero;
+    }
+
+    public override void Write(IBufferWriter<byte> writer, object state)
+    {
+        var s = (LinearExactCell)state;
+        LinearStateIo.WriteInt64(writer, (long)(ulong)s.Sum);
+        LinearStateIo.WriteInt64(writer, (long)(s.Sum >> 64));
+        LinearStateIo.WriteInt64(writer, s.N);
+    }
+
+    public override object Read(ref ReadOnlySpan<byte> reader)
+    {
+        var lo = (ulong)LinearStateIo.ReadInt64(ref reader);
+        var hi = LinearStateIo.ReadInt64(ref reader);
+        return new LinearExactCell { Sum = ((Int128)hi << 64) | lo, N = LinearStateIo.ReadInt64(ref reader) };
+    }
+}
+
 /// <summary>
 /// <c>SUM</c> / <c>AVG</c> over a DECIMAL argument, accumulated in <see cref="Int256"/>
 /// and narrowed at output exactly as <see cref="TypedSumDecimalAggregator{TIn}"/> /
@@ -307,11 +377,18 @@ internal sealed class LinearDecimalAggregator<TIn> : TypedLinearAggregator<TIn>
 {
     private readonly Func<TIn, Decimal128?> _arg;
     private readonly bool _avg;
+    private readonly int _precision;
+    private readonly int _scale;
 
-    public LinearDecimalAggregator(Func<TIn, Decimal128?> arg, bool avg)
+    /// <param name="precision">The result type's precision: a SUM that needs more digits is an
+    /// <see cref="OverflowException"/> (<see cref="DecimalRuntime.NarrowSumToDecimal"/>). An AVG
+    /// is never wider than its widest row.</param>
+    public LinearDecimalAggregator(Func<TIn, Decimal128?> arg, bool avg, int precision, int scale)
     {
         _arg = arg;
         _avg = avg;
+        _precision = precision;
+        _scale = scale;
     }
 
     public override object NewState() => new LinearWideCell();
@@ -333,7 +410,9 @@ internal sealed class LinearDecimalAggregator<TIn> : TypedLinearAggregator<TIn>
         var s = (LinearWideCell)state;
         results[slots[0]] = s.N == 0
             ? null
-            : DecimalRuntime.NarrowToDecimal128(_avg ? s.Sum / (Int256)s.N : s.Sum);
+            : _avg
+                ? DecimalRuntime.NarrowToDecimal128(s.Sum / (Int256)s.N)
+                : DecimalRuntime.NarrowSumToDecimal(s.Sum, _precision, _scale);
     }
 
     public override bool IsZero(object state)

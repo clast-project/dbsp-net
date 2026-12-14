@@ -90,12 +90,12 @@ public class ParallelStateSelectionTests
             ["IncrementalAggregateOp{TypedSqlMinMaxCompactAggregator}", "LinearAggregateOp"],
             StateOps(Q4, workers, Arms.All(true)));
         Assert.Equal(
-            ["IncrementalAggregateOp{TypedSqlMinMaxAggregator}", "IncrementalAggregateOp{TypedAvgDoubleNullableAggregator}"],
+            ["IncrementalAggregateOp{TypedSqlMinMaxAggregator}", "IncrementalAggregateOp{TypedAvgIntegerAggregator}"],
             StateOps(Q4, workers, Arms.All(false)));
 
         // Each switch alone flips only its own operator.
         Assert.Equal(
-            ["IncrementalAggregateOp{TypedSqlMinMaxCompactAggregator}", "IncrementalAggregateOp{TypedAvgDoubleNullableAggregator}"],
+            ["IncrementalAggregateOp{TypedSqlMinMaxCompactAggregator}", "IncrementalAggregateOp{TypedAvgIntegerAggregator}"],
             StateOps(Q4, workers, Arms.All(true) with { Linear = false }));
         Assert.Equal(
             ["IncrementalAggregateOp{TypedSqlMinMaxAggregator}", "LinearAggregateOp"],

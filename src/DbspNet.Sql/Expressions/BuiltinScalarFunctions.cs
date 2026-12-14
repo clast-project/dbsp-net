@@ -987,7 +987,7 @@ internal static class BuiltinScalarFunctions
             var methodName = floor ? nameof(DecimalRuntime.Floor) : nameof(DecimalRuntime.Ceil);
             var method = typeof(DecimalRuntime).GetMethod(methodName)!;
             return NullPropagatingUnary(arg, typeof(Clast.DatabaseDecimal.Values.Decimal128),
-                unboxed => Expression.Call(method, unboxed, Expression.Constant((byte)d.Scale)));
+                unboxed => Expression.Call(typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.CheckPrecision))!, Expression.Call(method, unboxed, Expression.Constant((byte)d.Scale)), Expression.Constant(d.Precision)));
         }
 
         var clr = ClrOf(argType);
@@ -1019,7 +1019,7 @@ internal static class BuiltinScalarFunctions
             if (args.Length == 1)
             {
                 return NullPropagatingUnary(args[0], typeof(Clast.DatabaseDecimal.Values.Decimal128),
-                    unboxed => Expression.Call(roundMethod, unboxed, scaleConst, Expression.Constant(0)));
+                    unboxed => Expression.Call(typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.CheckPrecision))!, Expression.Call(roundMethod, unboxed, scaleConst, Expression.Constant(0)), Expression.Constant(decType.Precision)));
             }
 
             var isNullDec = Expression.OrElse(
@@ -1030,7 +1030,7 @@ internal static class BuiltinScalarFunctions
             var digitsAsIntDec = digitsClrDec == typeof(int)
                 ? Expression.Convert(args[1], typeof(int))
                 : Expression.Convert(Expression.Convert(args[1], digitsClrDec), typeof(int));
-            var callDec = Expression.Call(roundMethod, unboxedXDec, scaleConst, digitsAsIntDec);
+            var callDec = Expression.Call(typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.CheckPrecision))!, Expression.Call(roundMethod, unboxedXDec, scaleConst, digitsAsIntDec), Expression.Constant(decType.Precision));
             return Expression.Condition(isNullDec, NullObject, Expression.Convert(callDec, typeof(object)));
         }
 
@@ -2162,10 +2162,24 @@ internal static class SqlPatternMatch
 
     private static readonly ConcurrentDictionary<(string Pattern, RegexOptions Options), Regex> PosixCache = new();
 
+    // A pattern can come from a column, so a bad one is a data error: FormatException (a SQL data
+    // error, docs/design-data-errors.md), never the engine's ArgumentException.
     public static Regex Compile(string pattern, char? escape, bool caseInsensitive, bool similar) =>
         Cache.GetOrAdd(
             (pattern, escape, caseInsensitive, similar),
-            static k => Build(k.Pattern, k.Escape, k.Ci, k.Similar));
+            static k => InvalidPatternIsFormatError(k.Pattern, () => Build(k.Pattern, k.Escape, k.Ci, k.Similar)));
+
+    private static Regex InvalidPatternIsFormatError(string pattern, Func<Regex> build)
+    {
+        try
+        {
+            return build();
+        }
+        catch (ArgumentException e)
+        {
+            throw new FormatException($"invalid regular expression '{pattern}': {e.Message}", e);
+        }
+    }
 
     /// <summary>Whether UTF-16 index <paramref name="i"/> falls between the halves of a surrogate
     /// pair: a position no code-point regex engine (PostgreSQL, Rust) can match at.</summary>
@@ -2179,7 +2193,8 @@ internal static class SqlPatternMatch
     /// (POSIX ERE is, for the common constructs, a subset of .NET's syntax).
     /// </summary>
     public static Regex CompileRegex(string pattern, RegexOptions options) =>
-        PosixCache.GetOrAdd((pattern, options), static k => new Regex(k.Pattern, k.Options));
+        PosixCache.GetOrAdd((pattern, options),
+            static k => InvalidPatternIsFormatError(k.Pattern, () => new Regex(k.Pattern, k.Options)));
 
     /// <summary>
     /// Parse a <c>REGEXP_*</c> flags string. Supported: <c>i</c> (ignore case),
@@ -2206,7 +2221,7 @@ internal static class SqlPatternMatch
                 case 'm': options |= RegexOptions.Multiline; break;
                 case 's': options |= RegexOptions.Singleline; break;
                 case 'g': global = true; break;
-                default: throw new InvalidOperationException($"unsupported regexp flag '{ch}'");
+                default: throw new FormatException($"unsupported regexp flag '{ch}'");
             }
         }
 
@@ -2367,7 +2382,7 @@ internal static class SqlPatternMatch
         {
             0 => null,
             1 => s[0],
-            _ => throw new InvalidOperationException("ESCAPE must be a single-character string"),
+            _ => throw new FormatException("ESCAPE must be a single-character string"),
         };
     }
 
@@ -2492,7 +2507,7 @@ internal static class SqlPatternMatch
                 i++;
                 if (i >= pattern.Length)
                 {
-                    throw new InvalidOperationException("LIKE pattern may not end with the escape character");
+                    throw new FormatException("LIKE pattern may not end with the escape character");
                 }
 
                 sb.Append(Regex.Escape(pattern[i].ToString()));
@@ -2522,7 +2537,7 @@ internal static class SqlPatternMatch
                 i++;
                 if (i >= pattern.Length)
                 {
-                    throw new InvalidOperationException("SIMILAR TO pattern may not end with the escape character");
+                    throw new FormatException("SIMILAR TO pattern may not end with the escape character");
                 }
 
                 sb.Append(Regex.Escape(pattern[i].ToString()));
@@ -2568,7 +2583,7 @@ internal static class SqlPatternMatch
 
         if (inBracket)
         {
-            throw new InvalidOperationException("SIMILAR TO pattern has an unterminated bracket expression");
+            throw new FormatException("SIMILAR TO pattern has an unterminated bracket expression");
         }
 
         return sb.ToString();

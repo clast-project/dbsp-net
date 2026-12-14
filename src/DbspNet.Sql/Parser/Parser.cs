@@ -200,10 +200,11 @@ public sealed class Parser
                 return new SqlTypeSpec("BIGINT");
             case TokenKind.TinyInt:
             case TokenKind.SmallInt:
-                // No native 8/16-bit type; widen to INTEGER (lossy, like CHAR→VARCHAR).
-                // Benchmark values are small flags/tiers where this is exact.
+                // No native 8/16-bit type: both are stored as INTEGER (TypeInference), but the
+                // spec keeps the name so a CAST to them range-checks (docs/design-data-errors.md).
+                var narrow = t.Kind == TokenKind.TinyInt ? "TINYINT" : "SMALLINT";
                 Advance();
-                return new SqlTypeSpec("INTEGER");
+                return new SqlTypeSpec(narrow);
             case TokenKind.Real:
                 Advance();
                 return new SqlTypeSpec("REAL");
@@ -1669,7 +1670,9 @@ public sealed class Parser
                 return ParseTypedTemporalLiteral();
             case TokenKind.Extract:
                 return ParseExtractExpression();
-            case TokenKind.Identifier when IsContextualKeyword("try_cast") && PeekAt(1).Kind == TokenKind.LParen:
+            // SAFE_CAST is Feldera's spelling of TRY_CAST.
+            case TokenKind.Identifier when (IsContextualKeyword("try_cast") || IsContextualKeyword("safe_cast"))
+                && PeekAt(1).Kind == TokenKind.LParen:
                 return ParseCastExpression(safe: true);
             case TokenKind.Cast:
                 return ParseCastExpression();

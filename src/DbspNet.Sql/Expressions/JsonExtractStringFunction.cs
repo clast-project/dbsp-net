@@ -68,9 +68,7 @@ internal sealed class JsonExtractStringFunction : IScalarFunction
         // bytes. Invalid UTF-8 goes through the string, which turns bad bytes into U+FFFD where the
         // byte parser would throw.
         var utf8 = ((Utf8String)source).Memory;
-        using var document = System.Text.Unicode.Utf8.IsValid(utf8.Span)
-            ? JsonDocument.Parse(utf8)
-            : JsonDocument.Parse(((Utf8String)source).ToStringDecoded());
+        using var document = Parse((Utf8String)source, utf8);
         var value = document.RootElement;
         foreach (var key in path)
         {
@@ -96,6 +94,22 @@ internal sealed class JsonExtractStringFunction : IScalarFunction
             JsonValueKind.False => Utf8String.Of("false"),
             _ => Serialize(value),
         };
+    }
+
+    // Malformed JSON is a SQL data error (FormatException, docs/design-data-errors.md), as in
+    // Feldera, whose PARSE_JSON fails on it; System.Text.Json's own JsonException is not one.
+    private static JsonDocument Parse(Utf8String source, ReadOnlyMemory<byte> utf8)
+    {
+        try
+        {
+            return System.Text.Unicode.Utf8.IsValid(utf8.Span)
+                ? JsonDocument.Parse(utf8)
+                : JsonDocument.Parse(source.ToStringDecoded());
+        }
+        catch (JsonException e)
+        {
+            throw new FormatException($"malformed JSON: {e.Message}", e);
+        }
     }
 
     // A JSON string's value: its raw bytes between the quotes when it has no escape sequence (the

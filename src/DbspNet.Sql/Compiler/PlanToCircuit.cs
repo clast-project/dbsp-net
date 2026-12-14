@@ -5976,7 +5976,8 @@ public static partial class PlanToCircuit
             case AggregateKind.Avg:
                 return new SqlAvgAggregator(
                     ExpressionCompiler.CompileScalar(call.Argument!),
-                    call.ResultType);
+                    call.ResultType,
+                    call.Argument!.Type);
             case AggregateKind.VarSamp:
                 return new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: false);
             case AggregateKind.VarPop:

@@ -116,13 +116,17 @@ public static partial class TypedPlanCompiler
             case AggregateKind.Sum when call.ResultType is SqlDoubleType:
                 return Linear(typeof(LinearDoubleAggregator<>), typeof(double?), false);
 
-            case AggregateKind.Sum when call.ResultType is SqlDecimalType && underlying == typeof(Decimal128):
-                return Linear(typeof(LinearDecimalAggregator<>), typeof(Decimal128?), false);
+            case AggregateKind.Sum when call.ResultType is SqlDecimalType sumType && underlying == typeof(Decimal128):
+                return Linear(typeof(LinearDecimalAggregator<>), typeof(Decimal128?), false, sumType.Precision, sumType.Scale);
 
-            case AggregateKind.Avg when call.ResultType is SqlDecimalType:
+            case AggregateKind.Avg when call.ResultType is SqlDecimalType avgType:
                 return underlying == typeof(Decimal128)
-                    ? Linear(typeof(LinearDecimalAggregator<>), typeof(Decimal128?), true)
+                    ? Linear(typeof(LinearDecimalAggregator<>), typeof(Decimal128?), true, avgType.Precision, avgType.Scale)
                     : null;
+
+            case AggregateKind.Avg when call.ResultType is SqlDoubleType
+                && call.Argument!.Type is SqlIntegerType or SqlBigintType:
+                return Linear(typeof(LinearIntegerAvgAggregator<>), typeof(long?));
 
             case AggregateKind.Avg when call.ResultType is SqlDoubleType:
                 return Linear(typeof(LinearDoubleAggregator<>), typeof(double?), true);

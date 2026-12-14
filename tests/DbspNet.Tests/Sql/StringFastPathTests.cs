@@ -239,6 +239,14 @@ public class StringFastPathTests
             var fast = Outcome(() => SqlCasts.ParseDecimal128Utf8(s, type, Clast.DatabaseDecimal.DecimalRounding.HalfUp));
             var slow = Outcome(() => Clast.DatabaseDecimal.Text.DecimalText.ParseDecimal128(
                 s.ToStringDecoded().AsSpan(), type, Clast.DatabaseDecimal.DecimalRounding.HalfUp));
+
+            // The library reports a well-formed number too big for the type as malformed; the cast
+            // reports it as the overflow it is (docs/design-data-errors.md).
+            if (slow == "throws:FormatException" && double.TryParse(s.ToStringDecoded(), System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var number) && double.IsFinite(number))
+            {
+                slow = "throws:OverflowException";
+            }
             Assert.True(fast == slow, $"DECIMAL [{Convert.ToHexString(s.Span)}] {fast} vs {slow}");
             parsed += fast.StartsWith("ok:", StringComparison.Ordinal) ? 1 : 0;
         }
@@ -275,6 +283,13 @@ public class StringFastPathTests
             var path = paths[rng.Next(paths.Length)].Split('.');
             var fast = Outcome(() => (JsonExtractStringFunction.Extract(source, path) as Utf8String?) is { } u ? Convert.ToHexString(u.Span) : "NULL");
             var slow = Outcome(() => Reference(source, path));
+
+            // Malformed JSON is a SQL data error, FormatException, not the parser's own exception
+            // (docs/design-data-errors.md).
+            if (slow is "throws:JsonException" or "throws:JsonReaderException")
+            {
+                slow = "throws:FormatException";
+            }
             if (slow == "ok:skip")
             {
                 continue;

@@ -25,14 +25,22 @@ internal static class TemporalArithmetic
     public static Date32 AddToDate(Date32 d, Interval iv)
     {
         var date = d.ToDateOnly();
-        if (iv.Months != 0)
+        try
         {
-            date = date.AddMonths(iv.Months);
-        }
+            if (iv.Months != 0)
+            {
+                date = date.AddMonths(iv.Months);
+            }
 
-        if (iv.Micros != 0)
+            if (iv.Micros != 0)
+            {
+                date = date.AddDays((int)(iv.Micros / Interval.MicrosPerDay));
+            }
+        }
+        catch (ArgumentOutOfRangeException e)
         {
-            date = date.AddDays((int)(iv.Micros / Interval.MicrosPerDay));
+            // DateOnly's range is SQL's (0001-01-01 to 9999-12-31): leaving it is a data error.
+            throw TemporalRange.ResultOutOfRange("DATE", e);
         }
 
         return Date32.FromDateOnly(date);
@@ -43,14 +51,22 @@ internal static class TemporalArithmetic
     public static Timestamp AddToTimestamp(Timestamp t, Interval iv)
     {
         var dt = t.ToDateTime();
-        if (iv.Months != 0)
+        try
         {
-            dt = dt.AddMonths(iv.Months);
-        }
+            if (iv.Months != 0)
+            {
+                dt = dt.AddMonths(iv.Months);
+            }
 
-        if (iv.Micros != 0)
+            if (iv.Micros != 0)
+            {
+                dt = dt.AddTicks(checked(iv.Micros * 10));
+            }
+        }
+        catch (Exception e) when (e is ArgumentOutOfRangeException or OverflowException)
         {
-            dt = dt.AddTicks(iv.Micros * 10);
+            // DateTime's range is SQL's (0001-01-01 to 9999-12-31): leaving it is a data error.
+            throw TemporalRange.ResultOutOfRange("TIMESTAMP", e);
         }
 
         return Timestamp.FromDateTime(dt);
@@ -63,7 +79,8 @@ internal static class TemporalArithmetic
         // Year-month intervals on TIME are rejected at resolve time; only the
         // microsecond component applies, wrapped into [0, 24h).
         var day = Time64.MicrosecondsPerDay;
-        var micros = (t.Microseconds + iv.Micros) % day;
+        // Reduce the interval first: a huge one would overflow the sum.
+        var micros = (t.Microseconds + (iv.Micros % day)) % day;
         if (micros < 0)
         {
             micros += day;
@@ -80,19 +97,23 @@ internal static class TemporalArithmetic
     public static Interval SubIntervals(Interval a, Interval b) =>
         new(checked(a.Months - b.Months), checked(a.Micros - b.Micros));
 
-    public static Interval Negate(Interval a) => new(-a.Months, -a.Micros);
+    public static Interval Negate(Interval a) => new(checked(-a.Months), checked(-a.Micros));
 
+    // checked: a product or quotient past the interval's range (or NaN) is an overflow, not a
+    // wrapped value.
     public static Interval MulInterval(Interval a, double k) =>
-        new((int)Math.Round(a.Months * k), (long)Math.Round(a.Micros * k));
+        new(checked((int)Math.Round(a.Months * k)), checked((long)Math.Round(a.Micros * k)));
 
     public static Interval DivInterval(Interval a, double k) =>
-        new((int)Math.Round(a.Months / k), (long)Math.Round(a.Micros / k));
+        k == 0
+            ? throw new DivideByZeroException()
+            : new(checked((int)Math.Round(a.Months / k)), checked((long)Math.Round(a.Micros / k)));
 
     public static Interval DiffDates(Date32 a, Date32 b) =>
         new(0, (long)(a.Days - b.Days) * Interval.MicrosPerDay);
 
     public static Interval DiffTimestamps(Timestamp a, Timestamp b) =>
-        new(0, a.Microseconds - b.Microseconds);
+        new(0, checked(a.Microseconds - b.Microseconds));
 
     public static Interval DiffTimes(Time64 a, Time64 b) =>
         new(0, a.Microseconds - b.Microseconds);

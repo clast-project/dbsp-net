@@ -33,6 +33,11 @@ ticks (or runner batches) the seed picks, restore or re-shard, and must match th
 The reference test (`BatchOracleEqualsDuckDb`) compares each program's final views with DuckDB's,
 run in-process from the `DuckDB.NET.Data.Full` package, a test-only dependency with native
 libraries for linux-x64, linux-arm64 and osx; every CI job that runs the test suite loads it.
+The data-error gate (`DataErrors_EndInAValueOrOneCleanError`, [design-data-errors.md](design-data-errors.md))
+runs the same engine oracle over six boundary-value families (`edge-text`, `edge-time`,
+`edge-decimal`, each in both dialects), at the same counts: every program must end in the batch
+oracle's value or one clean data error, and the oracle range-checks each DATE, TIMESTAMP and
+DECIMAL it produces, so a silently wrapped value fails even when every engine agrees.
 The tests carry `[Trait("Category", "RandomPrograms")]`.
 
 - **PR CI** runs a fixed-seed subset in `build-test`, as part of the full suite: 30 programs per

@@ -561,6 +561,15 @@ internal static class BatchPlanEvaluator
                 // group of rows whose weights cancel raises the same data errors (docs/design-
                 // robustness.md Phase 1, finding 9). Well-formed inputs never leave such a group.
                 RaiseArgumentErrors(plan, groupZSet);
+
+                // The incremental aggregate also folds such a group (its trace still holds the
+                // rows), so a result that does not fit its type (a DECIMAL or BIGINT SUM,
+                // docs/design-data-errors.md) raises there too; the value itself is not emitted.
+                for (var i = 0; i < aggCount; i++)
+                {
+                    _ = sqlAggs[i].Compute(groupZSet);
+                }
+
                 continue;
             }
 
@@ -1037,7 +1046,7 @@ internal static class BatchPlanEvaluator
         AggregateKind.Min => new SqlMinMaxAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: true),
         AggregateKind.Max when SignedInputsMode.Enabled => new SqlMinMaxPerValueAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: false),
         AggregateKind.Max => new SqlMinMaxAggregator(ExpressionCompiler.CompileScalar(call.Argument!), wantMin: false),
-        AggregateKind.Avg => new SqlAvgAggregator(ExpressionCompiler.CompileScalar(call.Argument!), call.ResultType),
+        AggregateKind.Avg => new SqlAvgAggregator(ExpressionCompiler.CompileScalar(call.Argument!), call.ResultType, call.Argument!.Type),
         AggregateKind.VarSamp => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: false),
         AggregateKind.VarPop => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: false, sqrt: false),
         AggregateKind.StddevSamp => new SqlStddevAggregator(ExpressionCompiler.CompileScalar(call.Argument!), sample: true, sqrt: true),

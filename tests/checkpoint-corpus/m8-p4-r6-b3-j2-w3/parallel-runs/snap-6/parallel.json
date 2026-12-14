@@ -1,0 +1,15 @@
+{
+  "schema_version": 4,
+  "workers": 3,
+  "tick": 6,
+  "metadata": {
+    "connector.offsets": "[]"
+  },
+  "partition_hash": 1117521462,
+  "worker_manifests": [
+    "4ad3d819bcf8eb22",
+    "2c959081ab5ebc1d",
+    "f78a71b319cd2d82"
+  ]
+}
+xxh3:9359b7215e4b45b7

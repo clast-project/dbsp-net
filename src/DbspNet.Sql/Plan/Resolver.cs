@@ -5441,7 +5441,10 @@ public sealed class Resolver
             return new ResolvedLiteral(LiteralKind.Null, null, target.WithNullable(true));
         }
 
-        return new ResolvedCast(operand, target, cast.Safe);
+        return new ResolvedCast(operand, target, cast.Safe)
+        {
+            NarrowIntegerBits = TypeInference.NarrowIntegerBits(cast.TargetType),
+        };
     }
 
     private static ResolvedExpression ResolveScalarFunction(
@@ -5451,7 +5454,7 @@ public sealed class Resolver
         Schema? outerSchema = null,
         IReadOnlyDictionary<Expression, ResolvedExpression>? preBound = null)
     {
-        if (!ScalarFunctionRegistry.IsKnown(fn.FunctionName))
+        if (!ScalarFunctionRegistry.IsKnown(fn.FunctionName) && fn.FunctionName != DivNullName)
         {
             throw new ResolveException($"unknown function '{fn.FunctionName}'");
         }
@@ -5474,7 +5477,40 @@ public sealed class Resolver
             throw new ResolveException($"ALL applies only to an aggregate, not {fn.FunctionName.ToUpperInvariant()}");
         }
 
+        if (fn.FunctionName == DivNullName)
+        {
+            return ResolveDivNull(args);
+        }
+
         return ScalarFunctionRegistry.Resolve(fn.FunctionName, args);
+    }
+
+    private const string DivNullName = "div_null";
+
+    /// <summary>
+    /// <c>DIV_NULL(a, b)</c>, as Feldera has it: <c>a / b</c>, typed as the division is, but NULL
+    /// where the division raises an arithmetic error (a zero divisor or an overflow). It is the
+    /// division node itself with <see cref="ResolvedBinary.NullOnArithmeticError"/> set, so both
+    /// compilers build it with the division's own code.
+    /// </summary>
+    private static ResolvedExpression ResolveDivNull(List<ResolvedExpression> args)
+    {
+        if (args.Count != 2)
+        {
+            throw new ResolveException("DIV_NULL takes two arguments");
+        }
+
+        if (!TypeInference.IsNumeric(args[0].Type) || !TypeInference.IsNumeric(args[1].Type))
+        {
+            throw new ResolveException("DIV_NULL requires numeric arguments");
+        }
+
+        if (ResolveArithmetic(BinaryOperator.Divide, args[0], args[1]) is not ResolvedBinary division)
+        {
+            throw new ResolveException("DIV_NULL requires numeric arguments");
+        }
+
+        return division with { NullOnArithmeticError = true, Type = division.Type.WithNullable(true) };
     }
 
     private static void EnsureBooleanCoercible(ResolvedExpression e, string context)
@@ -5769,7 +5805,7 @@ public sealed class Resolver
             BinaryExpression bin => BuildBinaryPost(bin, preSchema, groupKeys, aggregates, aggIndex, aggStartColumn, subqueryMap, postSchema, preBound),
             IsNullExpression isn => BuildIsNullPost(isn, preSchema, groupKeys, aggregates, aggIndex, aggStartColumn, subqueryMap, postSchema, preBound),
             CastExpression cast => BuildCastPost(cast, preSchema, groupKeys, aggregates, aggIndex, aggStartColumn, subqueryMap, postSchema, preBound),
-            FunctionCallExpression fn when ScalarFunctionRegistry.IsKnown(fn.FunctionName) && !IsAggregateName(fn.FunctionName, fn.IsStar)
+            FunctionCallExpression fn when (ScalarFunctionRegistry.IsKnown(fn.FunctionName) || fn.FunctionName == DivNullName) && !IsAggregateName(fn.FunctionName, fn.IsStar)
                 => BuildBuiltinCallPost(fn, preSchema, groupKeys, aggregates, aggIndex, aggStartColumn, subqueryMap, postSchema, preBound),
             CaseExpression ce => ResolveCaseWhen(ce, e => ResolvePostAggregateExpression(
                 e, preSchema, groupKeys, aggregates, aggIndex, aggStartColumn, subqueryMap, postSchema, preBound)),
@@ -5875,7 +5911,10 @@ public sealed class Resolver
         {
             return new ResolvedLiteral(LiteralKind.Null, null, target.WithNullable(true));
         }
-        return new ResolvedCast(op, target, cast.Safe);
+        return new ResolvedCast(op, target, cast.Safe)
+        {
+            NarrowIntegerBits = TypeInference.NarrowIntegerBits(cast.TargetType),
+        };
     }
 
     private static ResolvedExpression BuildBuiltinCallPost(

@@ -18,6 +18,9 @@ internal static class TypeInference
     public static SqlType FromSpec(SqlTypeSpec spec, bool nullable) => spec.Name switch
     {
         "INTEGER" => new SqlIntegerType(nullable),
+        // No native 8/16-bit type: stored as INTEGER; a CAST to them range-checks
+        // (ResolvedCast.NarrowIntegerBits).
+        "SMALLINT" or "TINYINT" => new SqlIntegerType(nullable),
         "BIGINT" => new SqlBigintType(nullable),
         "REAL" => new SqlRealType(nullable),
         "DOUBLE PRECISION" => new SqlDoubleType(nullable),
@@ -32,6 +35,15 @@ internal static class TypeInference
             spec.IntervalQualifier ?? throw new ResolveException("INTERVAL requires a field qualifier"),
             nullable),
         _ => throw new ResolveException($"unsupported type '{spec.Name}'"),
+    };
+
+    /// <summary>The width a CAST to <paramref name="spec"/> range-checks to: 16 for SMALLINT,
+    /// 8 for TINYINT, 0 for any other type.</summary>
+    public static int NarrowIntegerBits(SqlTypeSpec spec) => spec.Name switch
+    {
+        "SMALLINT" => 16,
+        "TINYINT" => 8,
+        _ => 0,
     };
 
     public static bool IsNumeric(SqlType t) =>

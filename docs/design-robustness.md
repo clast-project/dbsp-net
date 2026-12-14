@@ -1046,6 +1046,17 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
   - invalid UTF-8;
   - out-of-range dates;
   - malformed JSON.
+  - **In progress.** Survey, table and design in [design-data-errors.md](design-data-errors.md),
+    decided 2026-12-13: expressions stay fail-stop (as Feldera) but every error is clean; ingest
+    row errors are quarantined to a built-in `error_view` (`DBSPNET_INGEST_ERRORS=reject` opts
+    out); three PRs.
+    - *PR 1, expressions: built.* Temporal range checks, checked SMALLINT/TINYINT casts, exact
+      BIGINT and DECIMAL SUM checked on their result, DECIMAL rounding that carries, JSON and regex
+      as `FormatException`, Feldera's strict integer-text cast, `SAFE_CAST` and `DIV_NULL`. The
+      gate (`DataErrors_EndInAValueOrOneCleanError`, boundary-value families, PR CI + nightly) also
+      found a typed `TRY_CAST` compile failure and AVG-of-integer drift, fixed (snapshot manifest
+      8). Details in design-data-errors.md, "Built".
+    - *PR 2 (ingest clean) and PR 3 (`error_view`):* to come.
 - **Schema drift at ingest.** Cover these cases at the connector:
   - a column added, removed or retyped upstream;
   - a nullability change;

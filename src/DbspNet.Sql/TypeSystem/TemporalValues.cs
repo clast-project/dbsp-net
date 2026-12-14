@@ -18,7 +18,9 @@ public readonly record struct Date32(int Days) : IComparable<Date32>, IComparabl
     public static Date32 FromDateOnly(DateOnly date) =>
         new(date.DayNumber - UnixEpochDayNumber);
 
-    public DateOnly ToDateOnly() => DateOnly.FromDayNumber(Days + UnixEpochDayNumber);
+    /// <summary>The calendar date. A value outside SQL's range (0001-01-01 to 9999-12-31) throws
+    /// <see cref="OverflowException"/>, a SQL data error, rather than a BCL range error.</summary>
+    public DateOnly ToDateOnly() => DateOnly.FromDayNumber(TemporalRange.Check(this).Days + UnixEpochDayNumber);
 
     public static Date32 Parse(string s) =>
         FromDateOnly(DateOnly.ParseExact(s, "yyyy-MM-dd", CultureInfo.InvariantCulture));
@@ -62,6 +64,53 @@ public readonly record struct Date32(int Days) : IComparable<Date32>, IComparabl
 
     public override string ToString() =>
         ToDateOnly().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+}
+
+/// <summary>
+/// SQL's DATE and TIMESTAMP range, 0001-01-01 to 9999-12-31 (Feldera's, and .NET's). Every
+/// expression that makes a new DATE or TIMESTAMP checks its result here, so a value out of range
+/// is a SQL data error (<see cref="OverflowException"/>), never a wrapped or unformattable value
+/// (docs/design-data-errors.md).
+/// </summary>
+public static class TemporalRange
+{
+    /// <summary>0001-01-01, in days since 1970-01-01.</summary>
+    public const int MinDays = -719_162;
+
+    /// <summary>9999-12-31, in days since 1970-01-01.</summary>
+    public const int MaxDays = 2_932_896;
+
+    /// <summary>0001-01-01 00:00:00, in µs since the epoch.</summary>
+    public const long MinMicros = MinDays * Interval.MicrosPerDay;
+
+    /// <summary>9999-12-31 23:59:59.999999, in µs since the epoch.</summary>
+    public const long MaxMicros = ((MaxDays + 1L) * Interval.MicrosPerDay) - 1;
+
+    /// <summary>True when <paramref name="days"/> is a DATE in range.</summary>
+    public static bool InRange(Date32 d) => d.Days is >= MinDays and <= MaxDays;
+
+    /// <summary>True when <paramref name="t"/> is a TIMESTAMP in range.</summary>
+    public static bool InRange(Timestamp t) => t.Microseconds is >= MinMicros and <= MaxMicros;
+
+    /// <summary>Returns <paramref name="d"/>, or throws if it is out of range.</summary>
+    public static Date32 Check(Date32 d) => InRange(d) ? d : throw DateOutOfRange(d.Days);
+
+    /// <summary>Returns <paramref name="t"/>, or throws if it is out of range.</summary>
+    public static Timestamp Check(Timestamp t) => InRange(t) ? t : throw TimestampOutOfRange(t.Microseconds);
+
+    /// <summary>The error for a DATE out of range.</summary>
+    public static OverflowException DateOutOfRange(long days) =>
+        new($"DATE out of range (0001-01-01 to 9999-12-31): {days} days from 1970-01-01");
+
+    /// <summary>The error for a TIMESTAMP out of range.</summary>
+    public static OverflowException TimestampOutOfRange(long micros) =>
+        new($"TIMESTAMP out of range (0001-01-01 to 9999-12-31): {micros} µs from 1970-01-01");
+
+    /// <summary>The error for a DATE or TIMESTAMP computation whose result left the range
+    /// (a BCL <see cref="ArgumentOutOfRangeException"/> from <c>AddMonths</c>/<c>AddDays</c>,
+    /// or a µs overflow).</summary>
+    public static OverflowException ResultOutOfRange(string type, Exception? inner = null) =>
+        new($"{type} out of range (0001-01-01 to 9999-12-31)", inner);
 }
 
 /// <summary>
@@ -129,8 +178,11 @@ public readonly record struct Timestamp(long Microseconds) : IComparable<Timesta
     public static Timestamp FromDateTime(DateTime dt) =>
         new((dt.Ticks - UnixEpochTicks) / 10);
 
+    /// <summary>The wall-clock time. A value outside SQL's range (0001-01-01 to 9999-12-31) throws
+    /// <see cref="OverflowException"/>, a SQL data error, rather than wrapping (µs × 10 overflows a
+    /// long past ±9.2e17 µs, which once read back as 1969).</summary>
     public DateTime ToDateTime() =>
-        new(Microseconds * 10 + UnixEpochTicks, DateTimeKind.Unspecified);
+        new(TemporalRange.Check(this).Microseconds * 10 + UnixEpochTicks, DateTimeKind.Unspecified);
 
     /// <summary>The midnight <c>TIMESTAMP</c> of a <c>DATE</c> — `CAST(d AS
     /// TIMESTAMP)`: the start of that day (00:00:00). Strictly monotone in the

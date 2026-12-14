@@ -386,7 +386,26 @@ public static class TypedExpressionCompiler
     {
         var l = Build(bin.Left, row, rowType);
         var r = Build(bin.Right, row, rowType);
+        if (bin.NullOnArithmeticError)
+        {
+            // DIV_NULL: the operands are evaluated outside the handler (as the call's arguments);
+            // only the division's own arithmetic error becomes NULL. Compiled on its own, as
+            // TRY_CAST is, so the tree holds no LINQ try node.
+            var lp = Expression.Parameter(l.Type, "divNullLeft");
+            var rp = Expression.Parameter(r.Type, "divNullRight");
+            var quotient = LiftToNullable(BuildBinaryOver(bin, lp, rp));
+            var division = Expression.Lambda(quotient, lp, rp).Compile();
+            return Expression.Call(
+                typeof(TypedExpressionCompiler).GetMethod(nameof(DivNullApply), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+                    .MakeGenericMethod(l.Type, r.Type, quotient.Type),
+                Expression.Constant(division), l, r);
+        }
 
+        return BuildBinaryOver(bin, l, r);
+    }
+
+    private static Expression BuildBinaryOver(ResolvedBinary bin, Expression l, Expression r)
+    {
         switch (bin.Operator)
         {
             case BinOp.And:
@@ -710,25 +729,59 @@ public static class TypedExpressionCompiler
         // TRY_CAST: the operand is evaluated once, outside the handler, so an error raised
         // inside it (a nested strict CAST) propagates; only this conversion's own failures
         // become NULL, as in the structural compiler.
-        var input = Expression.Variable(operand.Type, "castInput");
+        // The conversion is compiled on its own and called through TryCastApply, whose C# try/catch
+        // turns the conversion's failure into NULL: a LINQ try node inside the tree cannot sit under
+        // a member access on a value type (TRY_CAST(x AS BIGINT) IS NULL reads .HasValue of a long?),
+        // which the LINQ compiler refuses with NotSupportedException.
+        var input = Expression.Parameter(operand.Type, "castInput");
         var converted = LiftToNullable(BuildStrictCast(cast, input));
-        var nullResult = Expression.Default(converted.Type);
-        return Expression.Block(
-            [input],
-            Expression.Assign(input, operand),
-            Expression.TryCatch(
-                converted,
-                Expression.Catch(typeof(FormatException), nullResult),
-                Expression.Catch(typeof(OverflowException), nullResult),
-                Expression.Catch(typeof(ArgumentException), nullResult)));
+        var conversion = Expression.Lambda(converted, input).Compile();
+        return Expression.Call(
+            typeof(TypedExpressionCompiler).GetMethod(nameof(TryCastApply), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+                .MakeGenericMethod(operand.Type, converted.Type),
+            Expression.Constant(conversion), operand);
+    }
+
+    private static TOut? TryCastApply<TIn, TOut>(Func<TIn, TOut> conversion, TIn value)
+    {
+        try
+        {
+            return conversion(value);
+        }
+        catch (Exception e) when (e is FormatException or OverflowException or ArgumentException)
+        {
+            return default;
+        }
+    }
+
+    private static TOut? DivNullApply<TLeft, TRight, TOut>(Func<TLeft, TRight, TOut> division, TLeft left, TRight right)
+    {
+        try
+        {
+            return division(left, right);
+        }
+        catch (ArithmeticException)
+        {
+            return default;
+        }
     }
 
     /// <summary><paramref name="cast"/> applied to an already-built operand (only the cast's
     /// operand <em>type</em> is read).</summary>
     internal static Expression StrictCast(ResolvedCast cast, Expression operand) =>
-        cast.Operand.Type == cast.Type ? operand : BuildStrictCast(cast, operand);
+        cast.Operand.Type == cast.Type && cast.NarrowIntegerBits == 0 ? operand : BuildStrictCast(cast, operand);
 
     private static Expression BuildStrictCast(ResolvedCast cast, Expression operand)
+    {
+        var value = BuildStrictCastCore(cast, operand);
+        return cast.NarrowIntegerBits == 0
+            ? value
+            : PropagateUnary(value, v => Expression.Call(
+                typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrow))!, v,
+                Expression.Constant(cast.NarrowIntegerBits)));
+    }
+
+    private static Expression BuildStrictCastCore(ResolvedCast cast, Expression operand)
     {
         var srcType = cast.Operand.Type;
         var dstType = cast.Type;
@@ -778,7 +831,7 @@ public static class TypedExpressionCompiler
 
         if (srcClr == typeof(Utf8String) && IsNumericNonDecimal(dstClr))
         {
-            return PropagateUnary(operand, op => BuildUtf8ToNumeric(op, dstClr));
+            return PropagateUnary(operand, op => BuildUtf8ToNumeric(op, dstClr, cast.StrictIntegerText));
         }
 
         if (srcClr == typeof(Utf8String) && IsTemporal(dstClr))
@@ -852,16 +905,9 @@ public static class TypedExpressionCompiler
             Expression.Call(method, operand));
     }
 
-    private static Expression BuildUtf8ToNumeric(Expression operand, Type dstClr)
+    private static Expression BuildUtf8ToNumeric(Expression operand, Type dstClr, bool strictInteger)
     {
-        var method = dstClr switch
-        {
-            var t when t == typeof(int) => typeof(SqlCasts).GetMethod(nameof(SqlCasts.ParseInt32Utf8))!,
-            var t when t == typeof(long) => typeof(SqlCasts).GetMethod(nameof(SqlCasts.ParseInt64Utf8))!,
-            var t when t == typeof(float) => typeof(SqlCasts).GetMethod(nameof(SqlCasts.ParseSingleUtf8))!,
-            var t when t == typeof(double) => typeof(SqlCasts).GetMethod(nameof(SqlCasts.ParseDoubleUtf8))!,
-            _ => throw Unsupported(),
-        };
+        var method = SqlCasts.Utf8ToNumericParser(dstClr, strictInteger) ?? throw Unsupported();
         return Expression.Call(method, operand);
     }
 
