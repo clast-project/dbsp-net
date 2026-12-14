@@ -63,7 +63,7 @@ signed Z-sets sets `DBSPNET_SIGNED_INPUTS=on` and pays for exact operators. Both
   Rows of negative weight pass through the guard, as they pass through any join in signed mode:
   one row at +1 beside another at -1 emits both, and the -1 cancels once its insert arrives.
   Keeping only the positive rows would make the scalar subquery the one operator to drop them.
-- F, G (scale): `ArrowColumns.Extract`.
+- F: `ArrowColumns.Extract`; G: `ArrowColumns.ShapeError` (scale) and `ArrowColumns.CheckIngest` (precision).
 - H: `ArrowProjection` (Delta CDF) and `ArrowIpc` (`__weight`).
 - A: `SignedInputsMode` switches off outer-join input pruning (`PlanOptimizer.PruneJoinInputs`)
   and range ranks (`RangeRankMode`), overriding any per-thread test override of those, and

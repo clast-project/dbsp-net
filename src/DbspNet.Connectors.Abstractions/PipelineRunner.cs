@@ -172,8 +172,12 @@ public sealed class PipelineRunner
                 // A version may stream several batches; push each (PushArrow copies the
                 // values out, so only one Arrow batch is live at a time), then Step once
                 // — one engine tick per source version. A read that fails before the first push
-                // leaves nothing behind, and is retriable; from the first push on, a throw poisons.
+                // leaves nothing behind, and is retriable; from the first push on, a throw poisons,
+                // except a rejected batch (InputContractException) before the step: its version's
+                // queued pushes are discarded, so nothing changed, and the cursor stays on the
+                // version (docs/design-data-errors.md).
                 var touched = false;
+                var stepping = false;
                 try
                 {
                     await foreach (var vb in batch.Content.WithCancellation(cancellationToken).ConfigureAwait(false))
@@ -183,7 +187,13 @@ public sealed class PipelineRunner
                     }
 
                     touched = true;
+                    stepping = true;
                     _query.Step();
+                }
+                catch (InputContractException) when (!stepping)
+                {
+                    b.TableInput.DiscardQueued();
+                    throw;
                 }
                 catch (Exception e) when (touched)
                 {
@@ -256,7 +266,8 @@ public sealed class PipelineRunner
                 var b = _inputs[dv.SourceIndex];
                 try
                 {
-                    b.TableInput.Push(dv.Deltas);
+                    // Decoded and checked on the reader thread: a rejected version never gets here.
+                    b.TableInput.PushDecoded(dv.Deltas);
                     _query.Step();
                 }
                 catch (Exception e)

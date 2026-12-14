@@ -306,11 +306,18 @@ public class KeyProbeTests
         }
 
         // Once unmeasured: the runtime's one-off allocations on this thread (tier-up, OSR) land
-        // here and not in the measured pass (CI arm64 once charged ~3.7 KB of them to it).
+        // here and not in the measured pass (CI arm64 once charged ~3.7 KB of them to it). They can
+        // still land later (CI x64 charged 3.1 KB to the measured pass), so the cheapest of three
+        // passes counts: a key row per row is 1.28 MB on every pass, a one-off only on one.
         AddAll();
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        AddAll();
-        var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        var bytes = long.MaxValue;
+        for (var pass = 0; pass < 3; pass++)
+        {
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            AddAll();
+            bytes = Math.Min(bytes, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+
         Assert.True(bytes < 1024, $"{bytes} B for {n} rows into existing groups (a key row is 64 B)");
     }
 

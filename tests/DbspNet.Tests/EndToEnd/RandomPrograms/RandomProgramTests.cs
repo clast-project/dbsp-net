@@ -3,6 +3,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using DbspNet.Core.Configuration;
+using DbspNet.Sql.Compiler;
 using Xunit.Abstractions;
 
 namespace DbspNet.Tests.EndToEnd.RandomPrograms;
@@ -67,6 +68,69 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
     public void DataErrors_EndInAValueOrOneCleanError(string family, bool signedStream) =>
         RunEngineOracle(family, signedStream, chaos: false, nameof(DataErrors_EndInAValueOrOneCleanError));
 
+    public static TheoryData<string, bool> IngestFamilies()
+    {
+        var data = new TheoryData<string, bool>();
+        foreach (var f in TypeFamily.Ingest)
+        {
+            data.Add(f.Name, false);
+            data.Add(f.Name, true);
+        }
+
+        return data;
+    }
+
+    /// <summary>
+    /// The gate's ingest family (docs/design-data-errors.md): the engine oracle over streams whose
+    /// pushes go as Arrow batches or <c>object?[]</c> rows, a quarter of them carrying one row error
+    /// (a cell of the wrong CLR type, invalid UTF-8, a DECIMAL past its precision, a date, timestamp or
+    /// time out of range, a NULL in a NOT NULL column, an append_only delete) or one batch error (a
+    /// column of the wrong Arrow type or DECIMAL scale). Every engine, on both compile paths, must
+    /// reject each such push with its code and keep its state, and the rest must equal the batch
+    /// oracle; never another exception.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(IngestFamilies))]
+    public void IngestErrors_AreRejectedCleanly_ByEveryEngine(string family, bool signedStream) =>
+        RunEngineOracle(family, signedStream, chaos: false, nameof(IngestErrors_AreRejectedCleanly_ByEveryEngine), ingest: true);
+
+    /// <summary>
+    /// The PR seed's ingest-family streams plant every ingest error the gate covers, on each delivery
+    /// it applies to: a generator change that stops planting one fails here, not silently.
+    /// </summary>
+    [Fact]
+    public void IngestErrors_ThePrSeedPlantsEveryCode()
+    {
+        var planted = new HashSet<(IngestErrorCode Code, bool Arrow)>();
+        foreach (var f in TypeFamily.Ingest)
+        {
+            foreach (var signed in new[] { false, true })
+            {
+                for (var i = 0; i < PrPrograms; i++)
+                {
+                    foreach (var push in RandomProgram.Generate(f, PrSeed + i, signed, ingest: true).Ticks.SelectMany(t => t))
+                    {
+                        if (push.Expected is { } code)
+                        {
+                            planted.Add((code, push.Arrow));
+                        }
+                    }
+                }
+            }
+        }
+
+        IngestErrorCode[] both =
+        [
+            IngestErrorCode.InvalidUtf8, IngestErrorCode.NullInNotNull, IngestErrorCode.AppendOnlyDelete,
+            IngestErrorCode.DecimalPrecision, IngestErrorCode.DateOutOfRange, IngestErrorCode.TimestampOutOfRange,
+            IngestErrorCode.TimeOutOfRange,
+        ];
+        var expected = both.SelectMany(c => new[] { (c, true), (c, false) })
+            .Concat([(IngestErrorCode.ArrowType, true), (IngestErrorCode.DecimalScale, true)])
+            .Concat([(IngestErrorCode.WrongType, false), (IngestErrorCode.MalformedDecimal, false)]);
+        Assert.Empty(expected.Where(e => !planted.Contains(e)).Select(e => $"{IngestErrors.Name(e.Item1)} ({(e.Item2 ? "Arrow" : "object?[]")})"));
+    }
+
     /// <summary>
     /// Checkpoint chaos (<see cref="ChaosPlan"/>): the serial and the parallel program, each
     /// checkpointed after one or two ticks the seed picks (in the run or the stream layout), then
@@ -79,7 +143,7 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
     public void CheckpointChaos_MatchesAnUninterruptedRun(string family, bool signedStream) =>
         RunEngineOracle(family, signedStream, chaos: true, nameof(CheckpointChaos_MatchesAnUninterruptedRun));
 
-    private void RunEngineOracle(string family, bool signedStream, bool chaos, string testName)
+    private void RunEngineOracle(string family, bool signedStream, bool chaos, string testName, bool ingest = false)
     {
         var f = TypeFamily.ByName(family);
         var settings = DbspNetSettings.Current;
@@ -94,7 +158,7 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
         Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = Parallelism(settings) }, i =>
         {
             var seed = baseSeed + i;
-            var program = RandomProgram.Generate(f, seed, signedStream);
+            var program = RandomProgram.Generate(f, seed, signedStream, ingest);
             var workers = Workers(seed);
             try
             {
@@ -126,7 +190,7 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
         }
 
         var (firstSeed, firstMessage) = failures.OrderBy(x => x.Seed).First();
-        var failing = RandomProgram.Generate(f, firstSeed, signedStream);
+        var failing = RandomProgram.Generate(f, firstSeed, signedStream, ingest);
         var failingPlan = chaos ? ChaosPlan.ForEngines(failing, Workers(firstSeed)) : null;
         var shrunk = ProgramOracle.Shrink(failing, Workers(firstSeed), failingPlan);
         string shrunkMessage;

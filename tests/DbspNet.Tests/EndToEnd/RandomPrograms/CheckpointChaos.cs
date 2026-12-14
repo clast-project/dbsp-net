@@ -206,6 +206,9 @@ internal sealed class CheckpointedSerialEngine : IProgramEngine
 
     public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes) => _program.Table(table).Push(changes);
 
+    public void PushArrow(string table, Apache.Arrow.RecordBatch batch, long[] weights) =>
+        DbspNet.Arrow.ArrowExtensions.PushArrow(_program.Table(table), batch, weights);
+
     public void Step()
     {
         _program.Step();
@@ -305,6 +308,9 @@ internal sealed class CheckpointedParallelEngine : IProgramEngine
     public bool HasTable(string table) => _program.Inputs.ContainsKey(table);
 
     public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes) => _program.Table(table).Push(changes);
+
+    public void PushArrow(string table, Apache.Arrow.RecordBatch batch, long[] weights) =>
+        DbspNet.Arrow.ArrowExtensions.PushArrow(_program.Table(table), batch, weights);
 
     public void Step()
     {

@@ -394,14 +394,23 @@ public sealed class ShardedTableInput
     /// column is an <c>object?[n]</c> on the large-object heap, card-scanned by every young GC
     /// until a background gen2 frees it (docs/design-chunked-deltas.md §8). Same rows, same order.
     /// </summary>
-    public void PushColumnBlocks(int rowCount, long[]? weights, Func<int, int, object?[][]> decode)
+    public void PushColumnBlocks(int rowCount, long[]? weights, Func<int, int, object?[][]> decode) =>
+        PushColumnBlocks(rowCount, weights, decode, decoded: false);
+
+    /// <summary>Drop every push queued since the last step, on every replica
+    /// (<see cref="InputHandle{T}.Discard"/>).</summary>
+    internal void DiscardQueued() => _handle.Discard();
+
+    /// <param name="decoded">The Arrow decoder has checked every cell's type and value already:
+    /// only NULLs and weights are checked here.</param>
+    internal void PushColumnBlocks(int rowCount, long[]? weights, Func<int, int, object?[][]> decode, bool decoded)
     {
         ArgumentNullException.ThrowIfNull(decode);
         if (weights is not null && Array.IndexOf(weights, 0L, 0, rowCount) >= 0)
         {
             // Zero weights drop rows, so the built rows are not contiguous source rows; decode
             // the batch whole, as before.
-            PushColumns(decode(0, rowCount), weights, rowCount);
+            PushColumns(decode(0, rowCount), weights, rowCount, decoded);
             return;
         }
 
@@ -422,7 +431,15 @@ public sealed class ShardedTableInput
                     }
 
                     var i = block + r;
-                    _contract.Check(values, weights is null ? 1 : weights[i], i);
+                    if (decoded)
+                    {
+                        _contract.CheckDecoded(values, weights is null ? 1 : weights[i], i);
+                    }
+                    else
+                    {
+                        _contract.Check(values, weights is null ? 1 : weights[i], i);
+                    }
+
                     keys[i] = _codec.AdoptRow(Schema, BoundaryEncoder.Encode(Schema, values));
                     zs[i] = new Z64(weights is null ? 1 : weights[i]);
                 }
@@ -453,7 +470,10 @@ public sealed class ShardedTableInput
         _handle.PushRows(keys, zs, rowCount);
     }
 
-    public void PushColumns(object?[][] columns, long[]? weights, int rowCount)
+    public void PushColumns(object?[][] columns, long[]? weights, int rowCount) =>
+        PushColumns(columns, weights, rowCount, decoded: false);
+
+    private void PushColumns(object?[][] columns, long[]? weights, int rowCount, bool decoded)
     {
         ArgumentNullException.ThrowIfNull(columns);
         if (columns.Length != Schema.Count)
@@ -462,7 +482,7 @@ public sealed class ShardedTableInput
                 $"column count {columns.Length} does not match schema arity {Schema.Count}", nameof(columns));
         }
 
-        _contract.CheckColumns(columns, weights, rowCount, firstRow: 0);
+        _contract.CheckColumns(columns, weights, rowCount, firstRow: 0, cells: !decoded);
 
         // Source row of every pushed row: all of them unless some weight is zero.
         int[]? source = null;

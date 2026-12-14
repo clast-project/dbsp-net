@@ -250,6 +250,20 @@ public static class ArrowExtensions
         PushArrowCore(input, batch, weights.ToArray(), strings ?? DefaultIngestStrings);
     }
 
+    /// <summary>
+    /// <see cref="PushArrow(TableInput, RecordBatch, ReadOnlySpan{long}, StringDecoding?)"/> for a
+    /// typed compile's source table: the same decode and the same checks of the input contract.
+    /// </summary>
+    public static void PushArrow(
+        this TypedTableInput input, RecordBatch batch, ReadOnlySpan<long> weights, StringDecoding? strings = null)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(batch);
+        ValidateWeights(batch, weights);
+        input.PushDecoded(DecodeCore(
+            input.Schema, batch, weights.ToArray(), strings ?? DefaultIngestStrings, input.Name, input.AppendOnly));
+    }
+
     /// <summary>Zero-copy push: <see cref="PushArrow(TableInput, RecordBatch, StringDecoding?)"/>
     /// with <see cref="StringDecoding.Alias"/>.</summary>
     [Obsolete("Use PushArrow(batch, strings: StringDecoding.Alias).")]
@@ -309,12 +323,7 @@ public static class ArrowExtensions
         ValidateWeights(batch, weights);
         var schema = input.Schema;
         var decoding = strings ?? DefaultIngestStrings;
-        if (batch.ColumnCount != schema.Count)
-        {
-            throw new ArgumentException(
-                $"batch arity {batch.ColumnCount} does not match table arity {schema.Count}",
-                nameof(batch));
-        }
+        CheckShape(batch, schema, input.Name);
 
         // Decoded in row blocks inside the parallel row build, not as whole-batch boxed columns:
         // a whole column is an object?[rowCount] on the large-object heap (design-chunked-deltas §8).
@@ -329,59 +338,70 @@ public static class ArrowExtensions
             return columns;
         }
 
-        input.PushColumnBlocks(batch.Length, weights.ToArray(), Decode);
+        // The decoder has checked every cell (ExtractChecked); the build checks NULLs and weights.
+        input.PushColumnBlocks(batch.Length, weights.ToArray(), Decode, decoded: true);
     }
 
     private static void PushArrowCore(
         TableInput input, RecordBatch batch, long[]? weights, StringDecoding strings) =>
-        input.Push(DecodeCore(input.Schema, batch, weights, strings, input.Name, input.AppendOnly));
+        input.PushDecoded(DecodeCore(input.Schema, batch, weights, strings, input.Name, input.AppendOnly));
 
     /// <summary>
-    /// <see cref="ArrowColumns.Extract(IArrowArray, SqlType, int, int, StringDecoding)"/> for one
-    /// column of a block, with a contract violation it finds (invalid UTF-8, a DECIMAL of the wrong
-    /// scale or precision, a time unit that overflows) reported as an
-    /// <see cref="InputContractException"/> naming the table and column (docs/input-contract.md).
+    /// The batch errors (docs/design-data-errors.md): the batch's arity, and each column's Arrow type
+    /// against the declared one (<see cref="ArrowColumns.ShapeError"/>). Checked on the whole batch
+    /// before any row is decoded, so a batch with both kinds of error reports the batch error.
     /// </summary>
-    private static object?[] ExtractChecked(
-        RecordBatch batch, SqlSchema schema, int column, int from, int count, StringDecoding strings, string table)
+    internal static void CheckShape(RecordBatch batch, SqlSchema schema, string table)
     {
-        try
+        if (batch.ColumnCount != schema.Count)
         {
-            var array = batch.Column(column);
-            var type = schema[column].Type;
-            var cells = ArrowColumns.Extract(array, type, from, count, strings);
-            ArrowColumns.CheckIngest(array, type, from, count, cells);
-            return cells;
+            // Schema drift, as a column of the wrong type is: a batch error, so a runner fails the
+            // drain without poisoning.
+            throw IngestErrors.Batch(
+                IngestErrorCode.ColumnCount,
+                $"the Arrow batch has {batch.ColumnCount} columns; the table has {schema.Count}",
+                table, column: null);
         }
-        catch (InvalidDataException e)
+
+        for (var c = 0; c < schema.Count; c++)
         {
-            throw new InputContractException(
-                $"{e.Message} in rows {from}..{from + count - 1}", table, schema[column].Name, inner: e);
-        }
-        catch (InvalidCastException e)
-        {
-            throw new InputContractException(
-                $"the Arrow column is {batch.Column(column).Data.DataType.Name}, which does not hold {schema[column].Type.Display}",
-                table, schema[column].Name, inner: e);
+            if (ArrowColumns.ShapeError(batch.Column(c), schema[c].Type) is { } e)
+            {
+                throw IngestErrors.Batch(e.Code, e.Message, table, schema[c].Name);
+            }
         }
     }
 
     /// <summary>
-    /// Decodes <paramref name="batch"/> into deltas, dropping zero-weight rows. The row checks of
-    /// the input contract (docs/input-contract.md rows B and C) run here, before the drop, so they
-    /// cover every row of the batch, as the sharded path's do, and report its position in the
-    /// batch; <see cref="TableInput.Push"/> checks again, against positions in the compacted list.
+    /// <see cref="ArrowColumns.Extract(IArrowArray, SqlType, int, int, StringDecoding)"/> for one
+    /// column of a block, then the row checks of the input contract on it
+    /// (<see cref="ArrowColumns.CheckIngest"/>: invalid UTF-8, a DECIMAL past its precision, a date,
+    /// time or timestamp out of range), each an <see cref="InputContractException"/> naming the table,
+    /// column and row (docs/input-contract.md). The column's type was checked by
+    /// <see cref="CheckShape"/>.
+    /// </summary>
+    private static object?[] ExtractChecked(
+        RecordBatch batch, SqlSchema schema, int column, int from, int count, StringDecoding strings, string table)
+    {
+        var array = batch.Column(column);
+        var type = schema[column].Type;
+        var cells = ArrowColumns.Extract(array, type, from, count, strings);
+        ArrowColumns.CheckIngest(array, type, from, count, cells, table, schema[column].Name);
+        return cells;
+    }
+
+    /// <summary>
+    /// Decodes <paramref name="batch"/> into deltas, dropping zero-weight rows. Every check of the input
+    /// contract runs here: the batch's shape first (<see cref="CheckShape"/>), then each block's cells
+    /// (<see cref="ExtractChecked"/>), NULLs and weights, before the drop, so they cover every row of
+    /// the batch, as the sharded path's do, and report its position in the batch. The rows are pushed
+    /// with <see cref="TableInput.PushDecoded"/>, which checks nothing again.
     /// </summary>
     private static List<(object?[] Values, long Weight)> DecodeCore(
         SqlSchema schema, RecordBatch batch, long[]? weights, StringDecoding strings, string table, bool appendOnly)
     {
         var columnCount = schema.Count;
-        if (batch.ColumnCount != columnCount)
-        {
-            throw new ArgumentException(
-                $"batch arity {batch.ColumnCount} does not match table arity {columnCount}",
-                nameof(batch));
-        }
+        CheckShape(batch, schema, table);
 
         var rowCount = batch.Length;
 
@@ -408,16 +428,17 @@ public static class ArrowExtensions
                 var weight = hasWeights ? weights![i] : 1L;
                 if (weight < 0 && appendOnly)
                 {
-                    throw new InputContractException(
-                        "a delete (negative weight) was pushed to a table declared append_only", table, row: i);
+                    throw IngestErrors.Row(
+                        IngestErrorCode.AppendOnlyDelete,
+                        "a delete (negative weight) was pushed to a table declared append_only", table, column: null, i);
                 }
 
                 foreach (var c in notNull)
                 {
                     if (perColumn[c][r] is null)
                     {
-                        throw new InputContractException(
-                            "NULL pushed to a NOT NULL column", table, schema[c].Name, i);
+                        throw IngestErrors.Row(
+                            IngestErrorCode.NullInNotNull, "NULL pushed to a NOT NULL column", table, schema[c].Name, i);
                     }
                 }
 

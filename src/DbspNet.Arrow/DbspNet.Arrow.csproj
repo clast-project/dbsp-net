@@ -16,6 +16,8 @@
          ArrowIpcExtensions writes; sharing the AppendWeightField /
          WeightFieldName constants avoids drift. -->
     <InternalsVisibleTo Include="DbspNet.Persistence" />
+    <!-- ArrowProjection checks a projected batch's shapes (ArrowExtensions.CheckShape) before its change types. -->
+    <InternalsVisibleTo Include="DbspNet.Connectors.EngineeredWood" />
     <InternalsVisibleTo Include="DbspNet.Tests" />
   </ItemGroup>
   <ItemGroup>

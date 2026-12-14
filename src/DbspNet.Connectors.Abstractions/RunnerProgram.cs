@@ -196,6 +196,8 @@ internal abstract class RunnerProgram
         public override SqlSchema Schema => table.Schema;
 
         public override void PushArrow(RecordBatch batch, ReadOnlySpan<long> weights) => table.PushArrow(batch, weights);
+
+        public override void DiscardQueued() => table.DiscardQueued();
     }
 
     private sealed class ShardedInput(ShardedTableInput table) : RunnerInput
@@ -203,6 +205,8 @@ internal abstract class RunnerProgram
         public override SqlSchema Schema => table.Schema;
 
         public override void PushArrow(RecordBatch batch, ReadOnlySpan<long> weights) => table.PushArrow(batch, weights);
+
+        public override void DiscardQueued() => table.DiscardQueued();
     }
 
     private sealed class SerialOutput(ProgramOutput output) : RunnerOutput
@@ -242,6 +246,10 @@ internal abstract class RunnerInput
     public abstract SqlSchema Schema { get; }
 
     public abstract void PushArrow(RecordBatch batch, ReadOnlySpan<long> weights);
+
+    /// <summary>Drop every push queued since the last step: a version rejected after its first
+    /// batches were pushed leaves the program as it was.</summary>
+    public abstract void DiscardQueued();
 }
 
 /// <summary>One output view of a <see cref="RunnerProgram"/>: the full current view and

@@ -204,6 +204,13 @@ public sealed class TableInput
     /// </summary>
     internal event Action<ZSet<StructuralRow, Z64>>? OnPushed;
 
+    /// <summary>
+    /// Fires when <see cref="DiscardQueued"/> drops every push since the last step, so an observer
+    /// of <see cref="OnPushed"/> (the WAL's per-tick buffer) drops them too: a discarded batch never
+    /// reached the circuit and must not be recorded or replayed.
+    /// </summary>
+    internal event Action? OnDiscarded;
+
     public void Insert(params object?[] values) => PushSingle(values, weight: 1);
 
     public void Delete(params object?[] values) => PushSingle(values, weight: -1);
@@ -227,6 +234,45 @@ public sealed class TableInput
         var zset = b.Build();
         OnPushed?.Invoke(zset);
         _handle.Push(zset);
+    }
+
+    /// <summary>
+    /// <see cref="Push"/> for rows the Arrow decoder has already checked against the whole input
+    /// contract (types, values, NULLs and weights, at their positions in the batch): only the arity
+    /// is checked here, so a decoded row's VARCHAR is not validated as UTF-8 twice.
+    /// </summary>
+    internal void PushDecoded(List<(object?[] Values, long Weight)> deltas) => PushEncoded(EncodeDecoded(deltas));
+
+    /// <summary>
+    /// The first half of <see cref="PushDecoded"/>: checked rows encoded into the Z-set a push would
+    /// queue, without pushing it. <c>ReadArrowStream</c> encodes each batch as it reads it and pushes
+    /// them all once the whole stream has passed, so it holds the stream encoded, not as boxed rows.
+    /// </summary>
+    internal ZSet<StructuralRow, Z64> EncodeDecoded(List<(object?[] Values, long Weight)> deltas)
+    {
+        var b = new ZSetBuilder<StructuralRow, Z64>(deltas.Count);
+        foreach (var (vs, w) in deltas)
+        {
+            ValidateArity(vs);
+            b.Add(_codec.BuildRow(Schema, BoundaryEncoder.Encode(Schema, vs)), new Z64(w));
+        }
+
+        return b.Build();
+    }
+
+    /// <summary>The second half of <see cref="PushDecoded"/>: queue an encoded delta.</summary>
+    internal void PushEncoded(ZSet<StructuralRow, Z64> zset)
+    {
+        OnPushed?.Invoke(zset);
+        _handle.Push(zset);
+    }
+
+    /// <summary>Drop every push queued since the last step (<see cref="InputHandle{T}.Discard"/>):
+    /// a runner that rejects a version after pushing its first batches leaves no state changed.</summary>
+    internal void DiscardQueued()
+    {
+        _handle.Discard();
+        OnDiscarded?.Invoke();
     }
 
     private void PushSingle(object?[] values, long weight)

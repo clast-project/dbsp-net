@@ -11,6 +11,17 @@ internal sealed record Push(string Table, IReadOnlyList<(object?[] Row, long Wei
     /// <summary>The push breaks the input contract (a NULL in a NOT NULL column, or a negative weight on
     /// an append_only table): every engine must reject it and keep its state (docs/input-contract.md).</summary>
     public bool Violates { get; init; }
+
+    /// <summary>The ingest check a violating push breaks: every engine must reject it with this code
+    /// (docs/design-data-errors.md, the gate's ingest family). Null: any rejection (the stream
+    /// generator's own violations, before the ingest family).</summary>
+    public DbspNet.Sql.Compiler.IngestErrorCode? Expected { get; init; }
+
+    /// <summary>Pushed as an Arrow batch (<see cref="IngestFaults.Batch"/>), not as <c>object?[]</c> rows.</summary>
+    public bool Arrow { get; init; }
+
+    /// <summary>The ingest error planted in the push (the ingest family), or null.</summary>
+    public IngestFault? Fault { get; init; }
 }
 
 /// <summary>One view of a program. <see cref="OracleSql"/> is the same query over base tables only
@@ -37,7 +48,10 @@ internal sealed record RandomProgram(
     /// the default build requires (docs/input-contract.md row A). In signed mode (the engine compiled
     /// under <c>DBSPNET_SIGNED_INPUTS=on</c>) a delete may remove a row that was never inserted.
     /// </summary>
-    public static RandomProgram Generate(TypeFamily family, long seed, bool signed)
+    /// <param name="ingest">The gate's ingest family (docs/design-data-errors.md): pushes go as Arrow
+    /// batches or <c>object?[]</c> rows, and some carry one row or batch error each
+    /// (<see cref="StreamGenerator"/>).</param>
+    public static RandomProgram Generate(TypeFamily family, long seed, bool signed, bool ingest = false)
     {
         // System.Random(int) is the legacy seeded algorithm: the same sequence on every runtime and
         // architecture, which is what makes a printed seed a reproduction.
@@ -53,7 +67,7 @@ internal sealed record RandomProgram(
             views.Add(new ProgramView("v2", v2, $"WITH v1 AS ({v1}) {v2}"));
         }
 
-        var ticks = new StreamGenerator(r, family, signed).Ticks();
+        var ticks = new StreamGenerator(r, family, signed, ingest).Ticks();
         return new RandomProgram(family, seed, signed, views, ticks);
     }
 
@@ -94,9 +108,9 @@ internal sealed record RandomProgram(
 
             foreach (var p in Ticks[t])
             {
-                sb.Append(CultureInfo.InvariantCulture, $" {p.Table}[");
+                sb.Append(CultureInfo.InvariantCulture, $" {p.Table}{(p.Arrow ? " (Arrow)" : string.Empty)}[");
                 sb.Append(string.Join(", ", p.Changes.Select(c => $"{(c.Weight > 0 ? "+" : string.Empty)}{c.Weight} ({string.Join(", ", c.Row.Select(Cells.Show))})")));
-                sb.Append(p.Violates ? "] (violates the contract)" : "]");
+                sb.Append(p.Violates ? $"] (violates the contract{(p.Expected is { } code ? ": " + DbspNet.Sql.Compiler.IngestErrors.Name(code) : string.Empty)}{(p.Fault is { } f ? $", row {p.Changes.Select(c => c.Row).ToList().FindIndex(x => ReferenceEquals(x, f.Row))} column {f.Column}" : string.Empty)})" : "]");
             }
 
             sb.Append('\n');

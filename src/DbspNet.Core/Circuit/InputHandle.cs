@@ -72,6 +72,21 @@ public sealed class InputHandle<T> : IInputCommit, IDetachablePort
         }
     }
 
+    /// <summary>
+    /// Drop every value pushed since the last step, as if none had been: the next
+    /// <see cref="RootCircuit.Step"/> sees only what is pushed after this. A rejected ingest whose
+    /// earlier batches were already queued leaves the circuit as it was (docs/design-data-errors.md).
+    /// </summary>
+    internal void Discard()
+    {
+        lock (_root.SyncRoot)
+        {
+            _queued?.Clear();
+            _pending = _zero;
+            _hasPending = false;
+        }
+    }
+
     void IDetachablePort.Detach()
     {
         lock (_root.SyncRoot)

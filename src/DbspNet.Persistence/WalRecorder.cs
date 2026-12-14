@@ -64,7 +64,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         = new(StringComparer.Ordinal);
 
     // Subscriptions on each TableInput — kept so we can detach on Dispose.
-    private readonly List<(TableInput Input, Action<ZSet<StructuralRow, Z64>> Handler)>
+    private readonly List<(TableInput Input, Action<ZSet<StructuralRow, Z64>> Handler, Action Discarded)>
         _subscriptions = new();
 
     // Open writers for the current recording segment, paired with the
@@ -309,9 +309,10 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
             return;
         }
 
-        foreach (var (input, handler) in _subscriptions)
+        foreach (var (input, handler, discarded) in _subscriptions)
         {
             input.OnPushed -= handler;
+            input.OnDiscarded -= discarded;
         }
 
         await CloseWritersAsync().ConfigureAwait(false);
@@ -369,8 +370,14 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
             _tickBuffers[table] = new Dictionary<StructuralRow, long>();
             var local = table;
             void Handler(ZSet<StructuralRow, Z64> zset) => Accumulate(local, zset);
+
+            // A runner that rejects a version drops the table's queued pushes (TableInput.DiscardQueued):
+            // drop them from this tick's buffer too, or the next StepAsync records rows that never
+            // reached the circuit.
+            void Discarded() => _tickBuffers[local].Clear();
             input.OnPushed += Handler;
-            _subscriptions.Add((input, Handler));
+            input.OnDiscarded += Discarded;
+            _subscriptions.Add((input, Handler, Discarded));
         }
     }
 

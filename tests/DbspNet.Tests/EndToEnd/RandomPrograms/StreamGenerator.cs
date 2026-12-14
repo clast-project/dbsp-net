@@ -14,8 +14,17 @@ namespace DbspNet.Tests.EndToEnd.RandomPrograms;
 /// on <c>d</c> (append_only, row B) is marked
 /// <see cref="Push.Violates"/>: the engines must reject it, which is correct behaviour.
 /// </para>
+/// <para>
+/// Ingest mode (the gate's ingest family, docs/design-data-errors.md): each push is an Arrow batch or
+/// <c>object?[]</c> rows, at random, and about one in four also carries one ingest error
+/// (<see cref="IngestFault"/>): a row error (a cell of the wrong CLR type, invalid UTF-8, a DECIMAL
+/// past its precision, a date out of range, ...) or, in an Arrow batch, a batch error (a column of the
+/// wrong Arrow type or DECIMAL scale). Every violating push names the code every engine must reject it
+/// with. Without ingest mode the generator draws exactly what it did before, so existing seeds keep
+/// their programs.
+/// </para>
 /// </summary>
-internal sealed class StreamGenerator(Random r, TypeFamily f, bool signed)
+internal sealed class StreamGenerator(Random r, TypeFamily f, bool signed, bool ingest = false)
 {
     private readonly Dictionary<string, List<object?[]>> _live = new(StringComparer.Ordinal)
     {
@@ -30,7 +39,7 @@ internal sealed class StreamGenerator(Random r, TypeFamily f, bool signed)
             var pushes = new List<Push>();
             for (var p = r.Next(0, 4); p > 0; p--)
             {
-                pushes.Add(NextPush());
+                pushes.Add(ingest ? Ingest(NextPush()) : NextPush());
             }
 
             ticks.Add(pushes);
@@ -140,6 +149,72 @@ internal sealed class StreamGenerator(Random r, TypeFamily f, bool signed)
         }
 
         return new Push(table, changes);
+    }
+
+    // The ingest family: the delivery, then (one push in four, when the push is not already a
+    // violation) one planted error.
+    private Push Ingest(Push push)
+    {
+        var arrow = r.Next(2) == 0;
+        if (push.Violates)
+        {
+            return push with
+            {
+                Arrow = arrow,
+                Expected = push.Table == "c"
+                    ? DbspNet.Sql.Compiler.IngestErrorCode.NullInNotNull
+                    : DbspNet.Sql.Compiler.IngestErrorCode.AppendOnlyDelete,
+            };
+        }
+
+        if (r.Next(4) != 0)
+        {
+            return push with { Arrow = arrow };
+        }
+
+        // Undo the bookkeeping of the push's rows, last change first (a push may insert a row and then
+        // delete it): a rejected push changes nothing.
+        var live = _live[push.Table];
+        foreach (var (row, w) in push.Changes.Reverse())
+        {
+            if (w > 0)
+            {
+                RemoveCopies(live, row, (int)w);
+            }
+            else
+            {
+                for (var i = 0; i < -w; i++)
+                {
+                    live.Add(row);
+                }
+            }
+        }
+
+        var schema = IngestFaults.Schema(f, push.Table);
+        // Every (column, code) the table admits; half the time only the type-specific ones, so a
+        // family's one TIMESTAMP column is not drowned out by the wrong-type code every column admits.
+        var faults = Enumerable.Range(0, schema.Count)
+            .SelectMany(c => IngestFaults.Codes(schema[c].Type, arrow).Select(code => (Column: c, Code: code)))
+            .ToList();
+        var specific = faults.Where(x => x.Code is not (DbspNet.Sql.Compiler.IngestErrorCode.WrongType or DbspNet.Sql.Compiler.IngestErrorCode.ArrowType)).ToList();
+        var (column, code) = specific.Count > 0 && r.Next(2) == 0 ? specific[r.Next(specific.Count)] : faults[r.Next(faults.Count)];
+        var index = r.Next(push.Changes.Count);
+        var changes = push.Changes.ToList();
+        var bad = (object?[])changes[index].Row.Clone();
+        if (!arrow)
+        {
+            bad[column] = IngestFaults.BadCell(r, schema[column].Type, code);
+        }
+
+        changes[index] = (bad, changes[index].Weight);
+        return push with
+        {
+            Changes = changes,
+            Arrow = arrow,
+            Violates = true,
+            Expected = code,
+            Fault = new IngestFault(bad, column, code),
+        };
     }
 
     private static void RemoveCopies(List<object?[]> live, object?[] row, int count)

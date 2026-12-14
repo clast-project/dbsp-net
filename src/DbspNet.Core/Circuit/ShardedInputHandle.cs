@@ -35,6 +35,16 @@ public sealed class ShardedInputHandle<TKey, TWeight>
     /// <summary>The replica count <c>W</c> this input is split across.</summary>
     public int Workers => _shards.Length;
 
+    /// <summary>Drop every value queued on any replica since the last step
+    /// (<see cref="InputHandle{T}.Discard"/>).</summary>
+    internal void Discard()
+    {
+        foreach (var shard in _shards)
+        {
+            shard.Discard();
+        }
+    }
+
     /// <summary>
     /// Split <paramref name="delta"/> by <c>partition(key) % W</c> and queue each
     /// shard on its replica for the next <see cref="ParallelCircuit.Step"/>.
