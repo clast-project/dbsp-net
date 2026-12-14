@@ -18,9 +18,9 @@ find    = '''
                 continue;
             }
 
-            total += w.Value;'''
+            total = checked(total + w.Value);'''
 replace = '''
-            total += w.Value;'''
+            total = checked(total + w.Value);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomQueryPbtTests|FullyQualifiedName~DbspNet.Tests.Sql.WindowAggregateTests"
 expect  = "killed"
 
@@ -33,9 +33,9 @@ find    = '''
                 continue;
             }
 
-            s.Count += w.Value;'''
+            s.Count = checked(s.Count + w.Value);'''
 replace = '''
-            s.Count += w.Value;'''
+            s.Count = checked(s.Count + w.Value);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
 
@@ -54,7 +54,7 @@ find    = '''
         var s = state as CountState ?? new CountState();
         foreach (var (_, w) in delta)
         {
-            s.Count += w.Value;'''
+            s.Count = checked(s.Count + w.Value);'''
 replace = '''
         var s = state as CountState ?? new CountState();
         foreach (var (_, w) in delta)
@@ -150,7 +150,7 @@ id      = "sql-avg-double-update-ignores-retraction"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
 find    = '''
                 s.Sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
-                s.NonNullCount += w.Value;'''
+                s.NonNullCount = checked(s.NonNullCount + w.Value);'''
 replace = '''
                 s.Sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
                 s.NonNullCount += 1;'''
@@ -228,8 +228,8 @@ expect  = "killed"
 [[mutant]]
 id      = "typed-count-nullable-counts-null"
 file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
-find    = "if (_hasValue(row)) s += w.Value;"
-replace = "s += w.Value;"
+find    = "if (_hasValue(row)) s = checked(s + w.Value);"
+replace = "s = checked(s + w.Value);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
 
@@ -290,8 +290,8 @@ expect  = "killed"
 [[mutant]]
 id      = "linear-count-counts-null"
 file    = "src/DbspNet.Sql/Compiler/TypedLinearAggregators.cs"
-find    = "if (_hasValue is null || _hasValue(row)) s.N += w.Value;"
-replace = "s.N += w.Value;"
+find    = "if (_hasValue is null || _hasValue(row)) s.N = checked(s.N + w.Value);"
+replace = "s.N = checked(s.N + w.Value);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
 

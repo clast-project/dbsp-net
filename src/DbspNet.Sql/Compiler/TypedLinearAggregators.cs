@@ -177,7 +177,7 @@ internal sealed class LinearCountAggregator<TIn> : TypedLinearAggregator<TIn>
         var s = (LinearLongCell)state;
         foreach (var (row, w) in delta)
         {
-            if (_hasValue is null || _hasValue(row)) s.N += w.Value;
+            if (_hasValue is null || _hasValue(row)) s.N = checked(s.N + w.Value);
         }
     }
 
@@ -223,7 +223,7 @@ internal sealed class LinearSumLongAggregator<TIn> : TypedLinearAggregator<TIn>
             var v = _arg(row);
             if (!v.HasValue) continue;
             sum = BigintSum.Add(sum, v.GetValueOrDefault(), w.Value);
-            s.N += w.Value;
+            s.N = checked(s.N + w.Value);
         }
 
         s.Sum = BigintSum.Result(sum);
@@ -279,7 +279,7 @@ internal sealed class LinearDoubleAggregator<TIn> : TypedLinearAggregator<TIn>
             var v = _arg(row);
             if (!v.HasValue) continue;
             s.Sum += v.GetValueOrDefault() * w.Value;
-            s.N += w.Value;
+            s.N = checked(s.N + w.Value);
         }
     }
 
@@ -335,7 +335,7 @@ internal sealed class LinearIntegerAvgAggregator<TIn> : TypedLinearAggregator<TI
             var v = _arg(row);
             if (!v.HasValue) continue;
             s.Sum = BigintSum.Add(s.Sum, v.GetValueOrDefault(), w.Value);
-            s.N += w.Value;
+            s.N = checked(s.N + w.Value);
         }
     }
 
@@ -401,7 +401,7 @@ internal sealed class LinearDecimalAggregator<TIn> : TypedLinearAggregator<TIn>
             var v = _arg(row);
             if (!v.HasValue) continue;
             s.Sum += (Int256)v.GetValueOrDefault().Mantissa * w.Value;
-            s.N += w.Value;
+            s.N = checked(s.N + w.Value);
         }
     }
 

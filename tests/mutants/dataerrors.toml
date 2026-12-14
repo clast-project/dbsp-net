@@ -298,8 +298,8 @@ expect  = "killed"
 [[mutant]]
 id      = "dataerrors-structural-avg-sum-wraps-compute"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
-find    = "sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                count += w.Value;"
-replace = "sum += (Int128)Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;\n                count += w.Value;"
+find    = "sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                count = checked(count + w.Value);"
+replace = "sum += (Int128)Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;\n                count = checked(count + w.Value);"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
 expect  = "killed"
 
@@ -333,4 +333,31 @@ file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "        return original.WithNullable(false).Equals(key.WithNullable(false));"
 replace = "        return original is not null && key is not null;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedExistsTests"
+expect  = "killed"
+
+# #48 review, round 4: an aggregate's non-NULL count is checked (under signed inputs a NULL row
+# can keep the group's checked total weight in range while the count wraps)
+
+[[mutant]]
+id      = "dataerrors-count-col-wraps"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "                continue;\n            }\n\n            s.Count = checked(s.Count + w.Value);"
+replace = "                continue;\n            }\n\n            s.Count = unchecked(s.Count + w.Value);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-avg-integer-count-wraps-compute"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                count = checked(count + w.Value);"
+replace = "sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                count = unchecked(count + w.Value);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-avg-integer-count-wraps-update"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                s.NonNullCount = checked(s.NonNullCount + w.Value);"
+replace = "s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                s.NonNullCount = unchecked(s.NonNullCount + w.Value);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
 expect  = "killed"

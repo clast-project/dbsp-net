@@ -121,7 +121,7 @@ internal sealed class SqlCountStarAggregator : SqlAggregator
         var total = 0L;
         foreach (var (_, w) in rows)
         {
-            total += w.Value;
+            total = checked(total + w.Value);
         }
 
         return total;
@@ -136,7 +136,7 @@ internal sealed class SqlCountStarAggregator : SqlAggregator
         var s = state as CountState ?? new CountState();
         foreach (var (_, w) in delta)
         {
-            s.Count += w.Value;
+            s.Count = checked(s.Count + w.Value);
         }
 
         state = s;
@@ -186,7 +186,7 @@ internal sealed class SqlCountAggregator : SqlAggregator
                 continue;
             }
 
-            total += w.Value;
+            total = checked(total + w.Value);
         }
 
         return total;
@@ -206,7 +206,7 @@ internal sealed class SqlCountAggregator : SqlAggregator
                 continue;
             }
 
-            s.Count += w.Value;
+            s.Count = checked(s.Count + w.Value);
         }
 
         state = s;
@@ -699,7 +699,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                 }
 
                 sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);
-                count += w.Value;
+                count = checked(count + w.Value);
             }
 
             return FinishInteger(sum, count);
@@ -718,7 +718,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                 }
 
                 sum += (Int256)((Decimal128)v).Mantissa * w.Value;
-                count += w.Value;
+                count = checked(count + w.Value);
             }
 
             // Result scale matches input column scale; integer-divide the
@@ -741,7 +741,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                 }
 
                 sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
-                count += w.Value;
+                count = checked(count + w.Value);
             }
 
             return count == 0 ? null : sum / count;
@@ -766,7 +766,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                 }
 
                 s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);
-                s.NonNullCount += w.Value;
+                s.NonNullCount = checked(s.NonNullCount + w.Value);
             }
 
             state = s;
@@ -785,7 +785,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                 }
 
                 s.Sum += (Int256)((Decimal128)v).Mantissa * w.Value;
-                s.NonNullCount += w.Value;
+                s.NonNullCount = checked(s.NonNullCount + w.Value);
             }
 
             state = s;
@@ -805,7 +805,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                 }
 
                 s.Sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
-                s.NonNullCount += w.Value;
+                s.NonNullCount = checked(s.NonNullCount + w.Value);
             }
 
             state = s;
@@ -905,7 +905,7 @@ internal sealed class SqlStddevAggregator : SqlAggregator
             var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
             sum += x * w.Value;
             sumSq += x * x * w.Value;
-            n += w.Value;
+            n = checked(n + w.Value);
         }
 
         return Finish(sum, sumSq, n);
@@ -929,7 +929,7 @@ internal sealed class SqlStddevAggregator : SqlAggregator
             var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
             s.Sum += x * w.Value;
             s.SumSq += x * x * w.Value;
-            s.NonNullCount += w.Value;
+            s.NonNullCount = checked(s.NonNullCount + w.Value);
         }
 
         state = s;

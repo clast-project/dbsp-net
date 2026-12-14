@@ -239,6 +239,27 @@ public sealed class DataErrorTests
             Tick("a", A(3, "c", long.MaxValue, w: long.MaxValue)));
     }
 
+    /// <summary>Under signed inputs a NULL row of weight −MAX keeps the group's total weight (which the
+    /// Z-set arithmetic checks) in range while the non-NULL count reaches 2·MAX: COUNT(y) was −2 and
+    /// AVG(y) −3.7e19 on every engine. The aggregates' counts are checked: a clean overflow (#48 review).</summary>
+    [Theory]
+    [InlineData("edge-text")]
+    [InlineData("edge-text-feldera")]
+    public void SignedInputs_ANonNullCountPastTheRange_IsAnOverflow(string family)
+    {
+        var rows = Tick("a", A(1, "a", 3L, w: long.MaxValue), A(1, "c", null, w: -long.MaxValue), A(1, "b", 5L, w: long.MaxValue));
+        foreach (var sql in new[]
+        {
+            "SELECT COUNT(y) AS r FROM a",
+            "SELECT AVG(y) AS r FROM a",
+            "SELECT AVG(CAST(y AS DOUBLE)) AS r FROM a",
+            "SELECT k, AVG(y) AS r FROM a GROUP BY k",
+        })
+        {
+            ExpectUnder(signed: true, typedMayRefuse: true, Overflow, family, sql, rows);
+        }
+    }
+
     /// <summary>Under signed inputs a NOT NULL argument's count cancels only with the group's weight, so
     /// the group has no row (here the empty-input default, NULL): the aggregate's own zero-count result
     /// is never output. A guard: TypedAvgIntegerAggregator returns NULL there anyway (#48 review).</summary>

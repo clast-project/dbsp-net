@@ -112,7 +112,7 @@ internal sealed class TypedCountStarAggregator<TIn> : TypedSqlAggregator<TIn>
         var total = 0L;
         foreach (var (_, w) in rows)
         {
-            total += w.Value;
+            total = checked(total + w.Value);
         }
 
         return total;
@@ -123,7 +123,7 @@ internal sealed class TypedCountStarAggregator<TIn> : TypedSqlAggregator<TIn>
         var s = state is long prior ? prior : 0L;
         foreach (var (_, w) in delta)
         {
-            s += w.Value;
+            s = checked(s + w.Value);
         }
 
         state = s;
@@ -310,7 +310,7 @@ internal sealed class TypedAvgDecimalAggregator<TIn> : TypedSqlAggregator<TIn>
         foreach (var (row, w) in rows)
         {
             sum += (Int256)_argExtract(row).Mantissa * w.Value;
-            count += w.Value;
+            count = checked(count + w.Value);
         }
 
         // An emptied group: the operator drops it, but may still ask for its value.
@@ -323,7 +323,7 @@ internal sealed class TypedAvgDecimalAggregator<TIn> : TypedSqlAggregator<TIn>
         foreach (var (row, w) in delta)
         {
             s.Sum += (Int256)_argExtract(row).Mantissa * w.Value;
-            s.Count += w.Value;
+            s.Count = checked(s.Count + w.Value);
         }
 
         state = s;
@@ -361,7 +361,7 @@ internal sealed class TypedAvgDoubleAggregator<TIn> : TypedSqlAggregator<TIn>
         foreach (var (row, w) in rows)
         {
             sum += _argExtract(row) * w.Value;
-            count += w.Value;
+            count = checked(count + w.Value);
         }
 
         // Guarded by the operator: empty group skips the aggregator.
@@ -374,7 +374,7 @@ internal sealed class TypedAvgDoubleAggregator<TIn> : TypedSqlAggregator<TIn>
         foreach (var (row, w) in delta)
         {
             s.Sum += _argExtract(row) * w.Value;
-            s.Count += w.Value;
+            s.Count = checked(s.Count + w.Value);
         }
 
         state = s;
@@ -420,7 +420,7 @@ internal sealed class TypedCountNullableAggregator<TIn> : TypedSqlAggregator<TIn
         var total = 0L;
         foreach (var (row, w) in rows)
         {
-            if (_hasValue(row)) total += w.Value;
+            if (_hasValue(row)) total = checked(total + w.Value);
         }
 
         return total;
@@ -431,7 +431,7 @@ internal sealed class TypedCountNullableAggregator<TIn> : TypedSqlAggregator<TIn
         var s = state is long prior ? prior : 0L;
         foreach (var (row, w) in delta)
         {
-            if (_hasValue(row)) s += w.Value;
+            if (_hasValue(row)) s = checked(s + w.Value);
         }
 
         state = s;
@@ -673,7 +673,7 @@ internal sealed class TypedAvgIntegerAggregator<TIn> : TypedSqlAggregator<TIn>
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             sum = BigintSum.Add(sum, v.GetValueOrDefault(), w.Value);
-            count += w.Value;
+            count = checked(count + w.Value);
         }
 
         return Finish(sum, count);
@@ -687,7 +687,7 @@ internal sealed class TypedAvgIntegerAggregator<TIn> : TypedSqlAggregator<TIn>
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             s.Sum = BigintSum.Add(s.Sum, v.GetValueOrDefault(), w.Value);
-            s.NonNullCount += w.Value;
+            s.NonNullCount = checked(s.NonNullCount + w.Value);
         }
 
         state = s;
@@ -723,7 +723,7 @@ internal sealed class TypedAvgDoubleNullableAggregator<TIn> : TypedSqlAggregator
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             sum += v.GetValueOrDefault() * w.Value;
-            count += w.Value;
+            count = checked(count + w.Value);
         }
 
         return count == 0 ? null : (object)(sum / count);
@@ -737,7 +737,7 @@ internal sealed class TypedAvgDoubleNullableAggregator<TIn> : TypedSqlAggregator
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             s.Sum += v.GetValueOrDefault() * w.Value;
-            s.NonNullCount += w.Value;
+            s.NonNullCount = checked(s.NonNullCount + w.Value);
         }
 
         state = s;
@@ -788,7 +788,7 @@ internal sealed class TypedAvgDecimalNullableAggregator<TIn> : TypedSqlAggregato
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             sum += (Int256)v.GetValueOrDefault().Mantissa * w.Value;
-            count += w.Value;
+            count = checked(count + w.Value);
         }
 
         return count == 0
@@ -804,7 +804,7 @@ internal sealed class TypedAvgDecimalNullableAggregator<TIn> : TypedSqlAggregato
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             s.Sum += (Int256)v.GetValueOrDefault().Mantissa * w.Value;
-            s.NonNullCount += w.Value;
+            s.NonNullCount = checked(s.NonNullCount + w.Value);
         }
 
         state = s;
