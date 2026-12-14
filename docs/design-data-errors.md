@@ -248,7 +248,9 @@ rejection is an `InputContractException` with a `Code` (`IngestErrorCode`, snake
 the row errors. Until then a row error still rejects its batch.
 
 - **Batch errors first.** A batch's shape (`ArrowColumns.ShapeError`) is checked over every column
-  before any row is decoded. A batch error therefore wins over a row error in an earlier column, and
+  before any row is decoded, and before any weight value: an IPC `__weight` and a Delta CDF
+  `_change_type` are read only after the data columns' shapes (and, for CDF, their presence) pass.
+  A batch error therefore wins over a row error in an earlier column or a weight, and
   the sharded parallel decode never meets an unsupported array: the `AggregateException` at ≥16,384
   rows is gone. INTEGER takes Int8/16/32; DECIMAL takes Decimal32/64/128 of the declared scale;
   TIMESTAMP takes a TimestampArray or a plain FixedSizeBinary(12) (INT96).

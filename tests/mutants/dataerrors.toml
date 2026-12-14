@@ -612,3 +612,22 @@ find    = "            _queued?.Clear();\n            _pending = _zero;\n       
 replace = "            _ = _hasPending;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.IngestRejectionRunnerTests"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Batch errors before the weights' row errors (#50 review)
+
+[[mutant]]
+id      = "ingest-ipc-weights-before-shape"
+file    = "src/DbspNet.Arrow/ArrowIpc.cs"
+find    = "                ArrowExtensions.CheckShape(rowsBatch, input.Schema, input.Name);\n"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-cdf-change-types-before-shape"
+file    = "src/DbspNet.Connectors.EngineeredWood/ArrowProjection.cs"
+find    = "        DbspNet.Arrow.ArrowExtensions.CheckShape(projected, schema, sourceName);\n"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"

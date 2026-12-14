@@ -272,6 +272,54 @@ public class IngestCleanTests
             n => new Decimal128Array.Builder(new Decimal128Type(10, 2)).AppendRange(Enumerable.Repeat(1.5m, n - 1)).Append(100m).Build(),
             IngestErrorCode.DecimalPrecision, rowError: true);
 
+    // ---- Batch errors before the weights' row errors ----
+
+    [Fact]
+    public void IpcBatch_WithAWrongColumnTypeAndANullWeight_ReportsTheBatchError()
+    {
+        var q = PlanToCircuit.Compile(Plan("SELECT k FROM t", "CREATE TABLE t (k INT)"));
+        var batch = new RecordBatch.Builder()
+            .Append("k", false, new Int64Array.Builder().Append(1).Append(2).Build())
+            .Append("__weight", true, new Int64Array.Builder().Append(1).AppendNull().Build())
+            .Build();
+        using var stream = new MemoryStream();
+        using (var writer = new Apache.Arrow.Ipc.ArrowStreamWriter(stream, batch.Schema, leaveOpen: true))
+        {
+            writer.WriteRecordBatch(batch);
+            writer.WriteEnd();
+        }
+
+        stream.Position = 0;
+        var e = Rejected(IngestErrorCode.ArrowType, () => q.Table("t").ReadArrowStream(stream));
+        Assert.Equal(IngestErrorKind.Batch, e.Kind);
+        Assert.Equal("k", e.Column);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("wrong type")]
+    public void CdfBatch_WithAColumnErrorAndABadChangeType_ReportsTheBatchError(string columnError)
+    {
+        var schema = new DbspNet.Sql.Plan.Schema([new SchemaColumn("k", new SqlBigintType(false))]);
+        var arrow = ArrowSchemaBridge.ToArrow(schema);
+        var builder = new RecordBatch.Builder();
+        if (columnError == "wrong type")
+        {
+            builder.Append("k", false, new Int32Array.Builder().Append(1).Build());
+        }
+        else
+        {
+            builder.Append("other", false, new Int64Array.Builder().Append(1).Build());
+        }
+
+        var batch = builder.Append("_change_type", true, new StringArray.Builder().AppendNull().Build()).Build();
+        var e = Rejected(
+            columnError == "wrong type" ? IngestErrorCode.ArrowType : IngestErrorCode.MissingColumn,
+            () => DbspNet.Connectors.EngineeredWood.ArrowProjection.Project(batch, schema, arrow, "src"));
+        Assert.Equal(IngestErrorKind.Batch, e.Kind);
+        Assert.Equal("k", e.Column);
+    }
+
     // ---- ReadArrowStream: one push, checked whole ----
 
     [Fact]

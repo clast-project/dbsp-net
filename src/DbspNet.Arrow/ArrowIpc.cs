@@ -139,11 +139,14 @@ public static class ArrowIpcExtensions
     // One IPC batch decoded and checked (its weight column split off), not yet pushed.
     private static List<(object?[] Values, long Weight)> DecodeBatch(TableInput input, RecordBatch batch)
     {
-        if (TryStripWeightColumn(batch, input.Schema.Count, input.Name, out var rowsBatch, out var weights))
+        if (TryStripWeightColumn(batch, input.Schema.Count, input.Name, out var rowsBatch, out var weightArray))
         {
             using (rowsBatch)
             {
-                return input.DecodeArrowDeltas(rowsBatch, weights);
+                // Batch errors first (docs/design-data-errors.md): the data columns' shapes before
+                // any weight value, so a wrong Arrow type is not reported as a NULL weight.
+                ArrowExtensions.CheckShape(rowsBatch, input.Schema, input.Name);
+                return input.DecodeArrowDeltas(rowsBatch, ReadWeights(weightArray, input.Name));
             }
         }
 
@@ -156,17 +159,18 @@ public static class ArrowIpcExtensions
     /// Splits off the weight column: a trailing <c>__weight</c> exactly one column beyond the
     /// table's arity, which must be Int64 (docs/input-contract.md row H; another type is rejected
     /// rather than ingested as data at weight +1). At the table's own arity a <c>__weight</c>
-    /// column is the table's last data column, whatever its type.
+    /// column is the table's last data column, whatever its type. Only the column's type is checked
+    /// here (a batch error); its values are read by <see cref="ReadWeights"/>.
     /// </summary>
     private static bool TryStripWeightColumn(
-        RecordBatch batch, int tableArity, string table, out RecordBatch rowsBatch, out long[] weights)
+        RecordBatch batch, int tableArity, string table, out RecordBatch rowsBatch, out Int64Array weightArray)
     {
         var schema = batch.Schema;
         var lastIdx = schema.FieldsList.Count - 1;
         if (lastIdx != tableArity || schema.FieldsList[lastIdx].Name != WeightFieldName)
         {
             rowsBatch = null!;
-            weights = null!;
+            weightArray = null!;
             return false;
         }
 
@@ -192,11 +196,16 @@ public static class ArrowIpcExtensions
         }
 
         rowsBatch = new RecordBatch(dataSchema, dataArrays, batch.Length);
+        weightArray = (Int64Array)batch.Column(lastIdx);
+        return true;
+    }
 
-        var weightArray = (Int64Array)batch.Column(lastIdx);
-        weights = new long[batch.Length];
+    /// <summary>The weight column's values: a NULL weight is a row error.</summary>
+    private static long[] ReadWeights(Int64Array weightArray, string table)
+    {
+        var weights = new long[weightArray.Length];
         var values = weightArray.Values;
-        for (var i = 0; i < batch.Length; i++)
+        for (var i = 0; i < weights.Length; i++)
         {
             // A NULL weight read its backing slot, usually 0, which dropped the row silently
             // (docs/input-contract.md row H).
@@ -204,13 +213,13 @@ public static class ArrowIpcExtensions
             {
                 throw DbspNet.Sql.Compiler.IngestErrors.Row(
                     DbspNet.Sql.Compiler.IngestErrorCode.MalformedWeight,
-                    "NULL weight in an Arrow IPC batch", table, schema.FieldsList[lastIdx].Name, i);
+                    "NULL weight in an Arrow IPC batch", table, WeightFieldName, i);
             }
 
             weights[i] = values[i];
         }
 
-        return true;
+        return weights;
     }
 
     internal static ArrowSchema AppendWeightField(ArrowSchema dataSchema)

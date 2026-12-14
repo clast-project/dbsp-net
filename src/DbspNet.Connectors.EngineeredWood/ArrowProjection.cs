@@ -26,7 +26,28 @@ internal static class ArrowProjection
             byName[raw.Schema.FieldsList[i].Name] = i;
         }
 
+        // Batch errors first (docs/design-data-errors.md): every declared column, and its Arrow
+        // shape, before any change-type value.
         var rowCount = raw.Length;
+        var dataArrays = new IArrowArray[schema.Count];
+        for (var d = 0; d < schema.Count; d++)
+        {
+            // Resolve each declared column to a top-level source field or a nested-struct
+            // path (a lowered ROW leaf), then extract it — flattening the nested source and
+            // propagating parent-struct nulls. Flat sources take the single-segment path.
+            if (!NestedArrowResolver.TryResolve(raw.Schema, schema[d].Name, out var path, out _))
+            {
+                // Schema drift: a batch error, so the runner stops on the version without poisoning.
+                throw IngestErrors.Batch(
+                    IngestErrorCode.MissingColumn, "the source batch has no such column", sourceName, schema[d].Name);
+            }
+
+            dataArrays[d] = NestedArrowResolver.Extract(raw, path);
+        }
+
+        var projected = new RecordBatch(resolvedArrow, dataArrays, rowCount);
+        DbspNet.Arrow.ArrowExtensions.CheckShape(projected, schema, sourceName);
+
         var weights = new long[rowCount];
         if (byName.TryGetValue(CdfConfig.ChangeTypeColumn, out var changeIdx))
         {
@@ -60,22 +81,6 @@ internal static class ArrowProjection
             System.Array.Fill(weights, 1L);
         }
 
-        var dataArrays = new IArrowArray[schema.Count];
-        for (var d = 0; d < schema.Count; d++)
-        {
-            // Resolve each declared column to a top-level source field or a nested-struct
-            // path (a lowered ROW leaf), then extract it — flattening the nested source and
-            // propagating parent-struct nulls. Flat sources take the single-segment path.
-            if (!NestedArrowResolver.TryResolve(raw.Schema, schema[d].Name, out var path, out _))
-            {
-                // Schema drift: a batch error, so the runner stops on the version without poisoning.
-                throw IngestErrors.Batch(
-                    IngestErrorCode.MissingColumn, "the source batch has no such column", sourceName, schema[d].Name);
-            }
-
-            dataArrays[d] = NestedArrowResolver.Extract(raw, path);
-        }
-
-        return new VersionBatch(new RecordBatch(resolvedArrow, dataArrays, rowCount), weights);
+        return new VersionBatch(projected, weights);
     }
 }

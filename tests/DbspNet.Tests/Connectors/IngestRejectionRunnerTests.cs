@@ -147,26 +147,35 @@ public sealed class IngestRejectionRunnerTests
             r = await ProgramRunner.CreateAsync(pp!, [source], [], store, policy);
         }
 
-        await r.RestoreAsync();
-
-        for (var attempt = 0; attempt < 2; attempt++)
+        try
         {
-            var e = await Assert.ThrowsAsync<InputContractException>(async () => await r.RunBatchAsync());
-            Assert.Equal(batchError ? IngestErrorCode.ArrowType : IngestErrorCode.NullInNotNull, e.Code);
+            await r.RestoreAsync();
+
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                var e = await Assert.ThrowsAsync<InputContractException>(async () => await r.RunBatchAsync());
+                Assert.Equal(batchError ? IngestErrorCode.ArrowType : IngestErrorCode.NullInNotNull, e.Code);
+                Assert.False(r.Poisoned);
+            }
+
+            await r.RecoverAsync();
             Assert.False(r.Poisoned);
+            await Assert.ThrowsAsync<InputContractException>(async () => await r.RunBatchAsync());
+            Assert.False(r.Poisoned);
+
+            source.Versions[1] = [Rows((1, 20)), Rows((3, 7))];
+            await r.RunBatchAsync();
+            foreach (var (view, expected) in Oracle((1, 10), (2, 5), (1, 20), (3, 7)))
+            {
+                var got = workers == 1 ? r.Program!.Outputs[view].CurrentView : r.ParallelProgram!.Outputs[view].CurrentView;
+                Assert.True(expected.Equals(got), $"{view}: {FailStopTests.Show(got)} ≠ {FailStopTests.Show(expected)}");
+            }
         }
-
-        await r.RecoverAsync();
-        Assert.False(r.Poisoned);
-        await Assert.ThrowsAsync<InputContractException>(async () => await r.RunBatchAsync());
-        Assert.False(r.Poisoned);
-
-        source.Versions[1] = [Rows((1, 20)), Rows((3, 7))];
-        await r.RunBatchAsync();
-        foreach (var (view, expected) in Oracle((1, 10), (2, 5), (1, 20), (3, 7)))
+        finally
         {
-            var got = workers == 1 ? r.Program!.Outputs[view].CurrentView : r.ParallelProgram!.Outputs[view].CurrentView;
-            Assert.True(expected.Equals(got), $"{view}: {FailStopTests.Show(got)} ≠ {FailStopTests.Show(expected)}");
+            // RecoverAsync replaced the parallel program: dispose whichever is current, so its
+            // workers stop even when an assertion fails.
+            r.ParallelProgram?.Dispose();
         }
     }
 

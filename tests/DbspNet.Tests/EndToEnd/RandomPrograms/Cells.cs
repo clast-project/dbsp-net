@@ -30,6 +30,7 @@ internal static class Cells
         Utf8String u => "s'" + u + "'",
         Date32 d => "D" + d.Days.ToString(CultureInfo.InvariantCulture),
         Timestamp t => "T" + t.Microseconds.ToString(CultureInfo.InvariantCulture),
+        Time64 t => "t" + t.Microseconds.ToString(CultureInfo.InvariantCulture),
         Interval i => "I" + i.Months.ToString(CultureInfo.InvariantCulture) + "m" + i.Micros.ToString(CultureInfo.InvariantCulture),
         _ => v.GetType().Name + ":" + Convert.ToString(v, CultureInfo.InvariantCulture),
     };
@@ -60,6 +61,7 @@ internal static class Cells
         Date32 d when d.Days is < TemporalRange.MinDays or > TemporalRange.MaxDays => $"DATE ({d.Days} days, out of range)",
         Date32 d => "DATE " + d.ToDateOnly().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
         Timestamp t when t.Microseconds is < TemporalRange.MinMicros or > TemporalRange.MaxMicros => $"TIMESTAMP ({t.Microseconds} µs, out of range)",
+        Time64 t when !DbspNet.Sql.Compiler.IngestValidation.InDay(t.Microseconds) => $"TIME ({t.Microseconds} µs, out of range)",
         _ => Convert.ToString(v, CultureInfo.InvariantCulture) ?? "?",
     };
 
