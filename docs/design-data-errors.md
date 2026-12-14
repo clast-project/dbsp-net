@@ -268,8 +268,10 @@ the row errors. Until then a row error still rejects its batch.
   no allocation.
 - **Arrow rows are checked once.** The Arrow decoder runs the whole contract, then pushes through
   `PushDecoded` (arity only), so UTF-8 is not validated twice.
-- **`ReadArrowStream`** decodes every batch, then pushes once; a row error names its row's position
-  in the stream.
+- **`ReadArrowStream`** decodes, checks and encodes every batch, then pushes them all; a row error
+  names its row's position in the stream. Each batch is encoded as it is read, so the peak heap is
+  main's (pushing batch by batch), not the whole stream as boxed rows (measured: 2.1M rows, 628 MiB
+  vs main's 630 and 697 boxed).
 - **No poison on a pre-push rejection.** `ProgramRunner` and `PipelineRunner` catch an
   `InputContractException` raised before the step, drop the table's queued input (`InputHandle.Discard`:
   the version's earlier batches were queued, not committed) and fail the drain. The cursor stays on

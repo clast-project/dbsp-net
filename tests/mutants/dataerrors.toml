@@ -568,7 +568,7 @@ expect  = "killed"
 [[mutant]]
 id      = "ingest-ipc-stream-pushed-per-batch"
 file    = "src/DbspNet.Arrow/ArrowIpc.cs"
-find    = "                    rows.AddRange(DecodeBatch(input, batch));"
+find    = "                    encoded.Add(input.EncodeDecoded(DecodeBatch(input, batch)));"
 replace = "                    input.PushDecoded(DecodeBatch(input, batch));"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
 expect  = "killed"

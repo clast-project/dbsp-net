@@ -75,10 +75,11 @@ public static class ArrowIpcExtensions
     /// Does not call <c>Step()</c> between batches — caller controls
     /// commit timing. To process each batch as its own tick, use
     /// <see cref="ReadArrowStreamBatches"/> instead.
-    /// <para>The stream is one push: every batch is decoded and checked before any row is pushed, so a
-    /// stream with a rejected batch (an <see cref="DbspNet.Sql.Compiler.InputContractException"/>)
-    /// changes nothing, as a rejected <see cref="TableInput.Push"/> doesn't. The decoded rows own their
-    /// bytes (<see cref="StringDecoding.Copy"/>), so each batch is disposed once decoded.</para>
+    /// <para>The stream is one push: every batch is decoded, checked and encoded before any row is
+    /// pushed, so a stream with a rejected batch (an <see cref="DbspNet.Sql.Compiler.InputContractException"/>)
+    /// changes nothing, as a rejected <see cref="TableInput.Push"/> doesn't. Each batch is encoded as it
+    /// is read, so only one batch is ever held as boxed rows; the encoded rows own their bytes, so each
+    /// batch is disposed once encoded.</para>
     /// </remarks>
     public static int ReadArrowStream(
         this TableInput input, Stream source, bool leaveOpen = false)
@@ -87,7 +88,11 @@ public static class ArrowIpcExtensions
         ArgumentNullException.ThrowIfNull(source);
         using var reader = new ArrowStreamReader(source, leaveOpen);
         var total = 0;
-        var rows = new List<(object?[] Values, long Weight)>();
+
+        // Each batch encoded as it is read (only one batch is ever held as boxed rows), and pushed
+        // only once the whole stream has passed: the same peak as pushing batch by batch, since the
+        // pushes stay queued until the next step anyway.
+        var encoded = new List<DbspNet.Core.Collections.ZSet<DbspNet.Core.Collections.StructuralRow, DbspNet.Core.Algebra.Z64>>();
         long firstRow = 0;
         while (reader.ReadNextRecordBatch() is { } batch)
         {
@@ -95,7 +100,7 @@ public static class ArrowIpcExtensions
             {
                 try
                 {
-                    rows.AddRange(DecodeBatch(input, batch));
+                    encoded.Add(input.EncodeDecoded(DecodeBatch(input, batch)));
                 }
                 catch (DbspNet.Sql.Compiler.InputContractException e) when (e.Row is { } row && firstRow > 0)
                 {
@@ -108,7 +113,11 @@ public static class ArrowIpcExtensions
             }
         }
 
-        input.PushDecoded(rows);
+        foreach (var zset in encoded)
+        {
+            input.PushEncoded(zset);
+        }
+
         return total;
     }
 

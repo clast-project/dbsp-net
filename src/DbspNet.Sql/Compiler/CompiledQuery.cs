@@ -241,7 +241,14 @@ public sealed class TableInput
     /// contract (types, values, NULLs and weights, at their positions in the batch): only the arity
     /// is checked here, so a decoded row's VARCHAR is not validated as UTF-8 twice.
     /// </summary>
-    internal void PushDecoded(List<(object?[] Values, long Weight)> deltas)
+    internal void PushDecoded(List<(object?[] Values, long Weight)> deltas) => PushEncoded(EncodeDecoded(deltas));
+
+    /// <summary>
+    /// The first half of <see cref="PushDecoded"/>: checked rows encoded into the Z-set a push would
+    /// queue, without pushing it. <c>ReadArrowStream</c> encodes each batch as it reads it and pushes
+    /// them all once the whole stream has passed, so it holds the stream encoded, not as boxed rows.
+    /// </summary>
+    internal ZSet<StructuralRow, Z64> EncodeDecoded(List<(object?[] Values, long Weight)> deltas)
     {
         var b = new ZSetBuilder<StructuralRow, Z64>(deltas.Count);
         foreach (var (vs, w) in deltas)
@@ -250,7 +257,12 @@ public sealed class TableInput
             b.Add(_codec.BuildRow(Schema, BoundaryEncoder.Encode(Schema, vs)), new Z64(w));
         }
 
-        var zset = b.Build();
+        return b.Build();
+    }
+
+    /// <summary>The second half of <see cref="PushDecoded"/>: queue an encoded delta.</summary>
+    internal void PushEncoded(ZSet<StructuralRow, Z64> zset)
+    {
         OnPushed?.Invoke(zset);
         _handle.Push(zset);
     }
