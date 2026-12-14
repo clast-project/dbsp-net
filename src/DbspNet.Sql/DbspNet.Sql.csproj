@@ -15,6 +15,9 @@
          layer but safe to expose to tests within the same repo. -->
     <InternalsVisibleTo Include="DbspNet.Tests" />
     <InternalsVisibleTo Include="DbspNet.Connectors.Abstractions" />
+    <!-- The Arrow decoder raises ingest errors through IngestErrors and pushes rows it has
+         checked through TableInput.PushDecoded (docs/design-data-errors.md). -->
+    <InternalsVisibleTo Include="DbspNet.Arrow" />
     <InternalsVisibleTo Include="DbspNet.Connectors.EngineeredWood" />
     <!-- WalRecorder subscribes to TableInput.OnPushed to capture per-tick
          input deltas for the durable log. -->

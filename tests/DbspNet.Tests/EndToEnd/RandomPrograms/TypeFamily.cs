@@ -105,8 +105,16 @@ internal sealed class TypeFamily
         EdgeDecimal(SqlDialect.Default), EdgeDecimal(SqlDialect.Feldera),
     ];
 
+    /// <summary>
+    /// The families of the gate's ingest family (docs/design-data-errors.md): every plain family, whose
+    /// streams then carry Arrow batches and <c>object?[]</c> pushes with planted ingest errors, and
+    /// <c>ingest-time</c>, the one family with a TIME column (TIME outside a day is a row error). Not in
+    /// <see cref="All"/>: the other oracles keep their families.
+    /// </summary>
+    public static readonly TypeFamily[] Ingest = [.. All, IngestTime()];
+
     public static TypeFamily ByName(string name) =>
-        All.Concat(Edge).FirstOrDefault(f => f.Name == name) ?? throw new ArgumentException($"no type family '{name}'", nameof(name));
+        All.Concat(Edge).Concat(Ingest).FirstOrDefault(f => f.Name == name) ?? throw new ArgumentException($"no type family '{name}'", nameof(name));
 
     private static string DialectSuffix(SqlDialect d) => d == SqlDialect.Feldera ? "-feldera" : "";
 
@@ -375,6 +383,42 @@ internal sealed class TypeFamily
             [
                 (r, p, q) => $"{p} {Cmp(r)} {q}",
                 (r, p, q) => $"{p} + INTERVAL '1' MONTH > {q}",
+            ],
+        };
+    }
+
+    // ---- The ingest family's TIME column: INT x beside a TIME y, so queries over x stay ordinary ----
+
+    private static TypeFamily IngestTime()
+    {
+        var times = new[] { "00:00:00", "00:00:00.000001", "06:30:00", "12:00:00", "23:59:59.999999" };
+        var lits = new[] { "-1", "0", "1", "2", "3" };
+        var timeLits = new[] { "CAST('06:30:00' AS TIME)", "CAST('12:00:00' AS TIME)" };
+        return new TypeFamily
+        {
+            Name = "ingest-time",
+            RangeOrderable = true,
+            X = "INT",
+            Y = "TIME",
+            XValues = [-1, 0, 1, 2, 3],
+            YValues = [.. times.Select(t => (object)Time64.Parse(t))],
+            XLiterals = lits,
+            YLiterals = timeLits,
+            Predicates =
+            [
+                (r, x, y) => $"{x} {Cmp(r)} {Pick(r, lits)}",
+                (r, x, y) => $"{y} {Cmp(r)} {Pick(r, timeLits)}",
+                (r, x, y) => $"{y} IS NULL",
+            ],
+            Expressions =
+            [
+                (r, x, y) => $"{x} + {Pick(r, lits)}",
+                (r, x, y) => $"CAST({y} AS VARCHAR)",
+                (r, x, y) => y,
+            ],
+            XPairPredicates =
+            [
+                (r, p, q) => $"{p} {Cmp(r)} {q}",
             ],
         };
     }

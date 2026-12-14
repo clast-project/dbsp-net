@@ -3,8 +3,8 @@
 Phase 3 of [design-robustness.md](design-robustness.md), "Per-error data policy". For each data
 error: a SQL error, a NULL (only where SQL or Feldera says so), or a row in an error output that
 carries the offending row and the reason. Status: **decided 2026-12-13** (Curt: quarantine for Q1, the rest as written); survey taken
-2026-12-13 (`main` @ `1a33c08`; Feldera `origin/main` @ `44cbd0dd6`). PR 1 (expressions) **built**
-("Built", below); PRs 2 and 3 to come.
+2026-12-13 (`main` @ `1a33c08`; Feldera `origin/main` @ `44cbd0dd6`). PRs 1 (expressions) and 2 (ingest)
+**built** ("Built", below); PR 3 (`error_view`) to come.
 
 ## How the survey was done
 
@@ -235,6 +235,58 @@ Two relaxations of the gate's error rule, both confined to the edge families:
   filter pushed below a join meets rows the join would have dropped, and SQL leaves that order to
   the implementation. Counted in the test output ("ticks whose error the optimizer's evaluation
   order decided").
+
+**PR 2, ingest.** Everything listed under PR 2 above, on every ingest path: `object?[]` pushes
+(serial, sharded, typed, parallel typed), Arrow `PushArrow` (serial, sharded, typed),
+`DecodeArrowDeltas`, `ReadArrowStream` and its batches, and the Delta/Parquet runners. Each
+rejection is an `InputContractException` with a `Code` (`IngestErrorCode`, snake_case in
+`IngestErrors.Name`) and a `Kind`: batch (`arrow_type`, `decimal_scale`, `missing_column`,
+`weight_column_type`) or row (`invalid_utf8`, `null_in_not_null`, `append_only_delete`,
+`malformed_weight`, `decimal_precision`, `malformed_decimal`, `date_out_of_range`,
+`timestamp_out_of_range`, `time_out_of_range`, `wrong_type`). Every throw goes through
+`IngestErrors.Batch` or `IngestErrors.Row`, and a row error names its row, so PR 3 only has to route
+the row errors. Until then a row error still rejects its batch.
+
+- **Batch errors first.** A batch's shape (`ArrowColumns.ShapeError`) is checked over every column
+  before any row is decoded. A batch error therefore wins over a row error in an earlier column, and
+  the sharded parallel decode never meets an unsupported array: the `AggregateException` at ≥16,384
+  rows is gone. INTEGER takes Int8/16/32; DECIMAL takes Decimal32/64/128 of the declared scale;
+  TIMESTAMP takes a TimestampArray or a plain FixedSizeBinary(12) (INT96).
+- **Range checks** use Feldera's messages ("date value '…' out of range", and the same for
+  timestamp and time; `crates/sqllib/src/timestamp.rs` at `44cbd0dd6`). A TIMESTAMP in seconds or
+  milliseconds that overflows µs saturates and is rejected rather than wrapping. An INT96 Julian day
+  past the range is checked arithmetic: unchecked, 2,140,413,308 wrapped to an instant in 9999.
+- **`object?[]` cells.** A cell must hold its column's exact storage type (`int` for INT, `long` for
+  BIGINT, `Utf8String` or `string` for VARCHAR, `Decimal128` or `string` for DECIMAL, `Date32`,
+  `Timestamp`, `Time64`). That includes an `int` in a BIGINT column, which was stored as a boxed
+  `int` and compared unequal to the `long` rows. Then the same value checks as Arrow. A `string`
+  holding a lone surrogate is `invalid_utf8`: UTF-8 encoding would have replaced it silently. DECIMAL
+  text that doesn't parse is `decimal_precision` if it is a plain number, else `malformed_decimal`.
+  The per-cell work is one type compare and, for the five checked types, a range or validity test:
+  no allocation.
+- **Arrow rows are checked once.** The Arrow decoder runs the whole contract, then pushes through
+  `PushDecoded` (arity only), so UTF-8 is not validated twice.
+- **`ReadArrowStream`** decodes every batch, then pushes once; a row error names its row's position
+  in the stream.
+- **No poison on a pre-push rejection.** `ProgramRunner` and `PipelineRunner` catch an
+  `InputContractException` raised before the step, drop the table's queued input (`InputHandle.Discard`:
+  the version's earlier batches were queued, not committed) and fail the drain. The cursor stays on
+  the version, `RecoverAsync` doesn't poison, and the next drain meets the same rejection until the
+  version is fixed (Curt, 2026-12-14: discard rather than poison).
+- **Recorded deviations.** A Delta/Parquet source batch without a declared column was an
+  `InvalidOperationException`; it is now `missing_column`, a batch error. The expression range
+  checks from PR 1 stay as defence in depth: a row pushed through `PushDecoded` bypasses ingest, and
+  two tests (`FusedConcatWsTests`, `FusedMd5ConcatTests`) use that to keep reaching them.
+
+The gate: `RandomProgramTests.IngestErrors_AreRejectedCleanly_ByEveryEngine` over `TypeFamily.Ingest`
+(the six plain families plus `ingest-time`, a TIME column), well-formed and signed, in PR CI on the
+fixed seed and nightly at 4,000 programs each. Each push goes as an Arrow batch or `object?[]` rows;
+one in four carries a planted error (`IngestFault`). Every engine, on both compile paths, must reject
+it with its code, and the rest must equal the batch oracle. `IngestErrors_ThePrSeedPlantsEveryCode`
+fails if the generator stops planting one. Direct tests: `IngestCleanTests` (every Arrow path at 3
+and 20,000 rows; every `object?[]` target) and `IngestRejectionRunnerTests` (serial and W=3
+runners, journal on and off, and the pipeline runner). Mutants: the `ingest-*` entries in
+`tests/mutants/dataerrors.toml`, one per check.
 
 ## Decision
 

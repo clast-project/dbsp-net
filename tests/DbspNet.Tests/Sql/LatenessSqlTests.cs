@@ -129,7 +129,7 @@ public class LatenessSqlTests
 
         // A late row (ts = 5 < frontier 20) is dropped at the input: no output,
         // and the already-collected group 5 is not resurrected.
-        q.Table("events").Insert(5, 1);
+        q.Table("events").Insert(5L, 1);
         q.Step();
         Assert.True(q.Current.IsEmpty);
         Assert.Equal(11, RetainedGroups(q));

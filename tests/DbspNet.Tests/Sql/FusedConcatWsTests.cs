@@ -55,7 +55,7 @@ public class FusedConcatWsTests
     private static readonly object?[] Doubles = [null, 0.0, -0.0, 0.1, 1e300, -2.5e-8, double.NaN, double.PositiveInfinity, 1.0 / 3];
     private static readonly object?[] Reals = [null, 0f, 1.5f, float.NegativeInfinity, 3.4028235E+38f, 0.1f];
     private static readonly object?[] Bools = [null, true, false];
-    private static readonly object?[] Dates = [null, new Date32(0), new Date32(-719162), new Date32(2932896), new Date32(20000), new Date32(int.MaxValue / 2)];
+    private static readonly object?[] Dates = [null, new Date32(0), new Date32(-719162), new Date32(2932896), new Date32(20000)];
     private static readonly object?[] Strings = [null, "", "a", "héllo wörld", "x-y", "日本"];
     private static readonly object?[] Stamps = [null, Timestamp.Parse("2026-05-04 12:30:45.5"), Timestamp.Parse("1999-12-31 00:00:00")];
     private static readonly object?[] Decimals = [null, "1.25", "-0.10", "99999999.99"];
@@ -92,7 +92,9 @@ public class FusedConcatWsTests
         foreach (var fused in new[] { false, true })
         {
             var q = Compile(query, fused);
-            q.Table("t").Insert(1, null, null, null, null, new Date32(int.MaxValue / 2), null, null, null);
+            // Ingest rejects a DATE past 9999-12-31 (docs/design-data-errors.md); pushed unchecked to pin
+            // the formatter's own range check, which stays as defence in depth.
+            q.Table("t").PushDecoded([([1, null, null, null, null, new Date32(int.MaxValue / 2), null, null, null], 1)]);
             q.Step();
             var row = Assert.Single(q.Current).Key;
             Assert.Equal("a-bad-b", ((Utf8String)row[0]!).ToStringDecoded());

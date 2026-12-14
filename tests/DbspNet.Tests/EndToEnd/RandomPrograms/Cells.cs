@@ -54,9 +54,12 @@ internal static class Cells
     {
         null => "NULL",
         string s => "'" + s + "'",
+        Utf8String u when !System.Text.Unicode.Utf8.IsValid(u.Span) => "invalid UTF-8 " + Convert.ToHexString(u.Span),
         Utf8String u => "'" + u + "'",
         double d => d.ToString("R", CultureInfo.InvariantCulture),
+        Date32 d when d.Days is < TemporalRange.MinDays or > TemporalRange.MaxDays => $"DATE ({d.Days} days, out of range)",
         Date32 d => "DATE " + d.ToDateOnly().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+        Timestamp t when t.Microseconds is < TemporalRange.MinMicros or > TemporalRange.MaxMicros => $"TIMESTAMP ({t.Microseconds} µs, out of range)",
         _ => Convert.ToString(v, CultureInfo.InvariantCulture) ?? "?",
     };
 

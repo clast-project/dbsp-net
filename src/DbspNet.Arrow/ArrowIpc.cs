@@ -75,6 +75,10 @@ public static class ArrowIpcExtensions
     /// Does not call <c>Step()</c> between batches — caller controls
     /// commit timing. To process each batch as its own tick, use
     /// <see cref="ReadArrowStreamBatches"/> instead.
+    /// <para>The stream is one push: every batch is decoded and checked before any row is pushed, so a
+    /// stream with a rejected batch (an <see cref="DbspNet.Sql.Compiler.InputContractException"/>)
+    /// changes nothing, as a rejected <see cref="TableInput.Push"/> doesn't. The decoded rows own their
+    /// bytes (<see cref="StringDecoding.Copy"/>), so each batch is disposed once decoded.</para>
     /// </remarks>
     public static int ReadArrowStream(
         this TableInput input, Stream source, bool leaveOpen = false)
@@ -83,15 +87,28 @@ public static class ArrowIpcExtensions
         ArgumentNullException.ThrowIfNull(source);
         using var reader = new ArrowStreamReader(source, leaveOpen);
         var total = 0;
+        var rows = new List<(object?[] Values, long Weight)>();
+        long firstRow = 0;
         while (reader.ReadNextRecordBatch() is { } batch)
         {
             using (batch)
             {
-                IngestBatch(input, batch);
+                try
+                {
+                    rows.AddRange(DecodeBatch(input, batch));
+                }
+                catch (DbspNet.Sql.Compiler.InputContractException e) when (e.Row is { } row && firstRow > 0)
+                {
+                    // Name the row's position in the stream, not in its batch.
+                    throw e.AtRow(firstRow + row);
+                }
+
                 total += batch.Length;
+                firstRow += batch.Length;
             }
         }
 
+        input.PushDecoded(rows);
         return total;
     }
 
@@ -117,19 +134,22 @@ public static class ArrowIpcExtensions
         }
     }
 
-    private static void IngestBatch(TableInput input, RecordBatch batch)
+    private static void IngestBatch(TableInput input, RecordBatch batch) => input.PushDecoded(DecodeBatch(input, batch));
+
+    // One IPC batch decoded and checked (its weight column split off), not yet pushed.
+    private static List<(object?[] Values, long Weight)> DecodeBatch(TableInput input, RecordBatch batch)
     {
         if (TryStripWeightColumn(batch, input.Schema.Count, input.Name, out var rowsBatch, out var weights))
         {
             using (rowsBatch)
             {
-                input.PushArrow(rowsBatch, weights);
+                return input.DecodeArrowDeltas(rowsBatch, weights);
             }
         }
-        else
-        {
-            input.PushArrow(batch);
-        }
+
+        var ones = new long[batch.Length];
+        System.Array.Fill(ones, 1L);
+        return input.DecodeArrowDeltas(batch, ones);
     }
 
     /// <summary>
@@ -152,7 +172,8 @@ public static class ArrowIpcExtensions
 
         if (schema.FieldsList[lastIdx].DataType is not Int64Type)
         {
-            throw new DbspNet.Sql.Compiler.InputContractException(
+            throw DbspNet.Sql.Compiler.IngestErrors.Batch(
+                DbspNet.Sql.Compiler.IngestErrorCode.WeightColumnType,
                 $"the {WeightFieldName} column of an Arrow IPC batch is {schema.FieldsList[lastIdx].DataType.Name}, not Int64",
                 table, WeightFieldName);
         }
@@ -181,7 +202,8 @@ public static class ArrowIpcExtensions
             // (docs/input-contract.md row H).
             if (weightArray.IsNull(i))
             {
-                throw new DbspNet.Sql.Compiler.InputContractException(
+                throw DbspNet.Sql.Compiler.IngestErrors.Row(
+                    DbspNet.Sql.Compiler.IngestErrorCode.MalformedWeight,
                     "NULL weight in an Arrow IPC batch", table, schema.FieldsList[lastIdx].Name, i);
             }
 

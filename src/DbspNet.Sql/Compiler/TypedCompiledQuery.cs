@@ -197,6 +197,30 @@ public sealed class TypedTableInput
         _pushBatch!(rows);
     }
 
+    /// <summary><see cref="Push"/> for rows the Arrow decoder has already checked against the whole
+    /// input contract: only the arity is checked here (see <see cref="TableInput.PushDecoded"/>).</summary>
+    internal void PushDecoded(List<(object?[] Values, long Weight)> deltas)
+    {
+        foreach (var (vs, _) in deltas)
+        {
+            ValidateArity(vs);
+        }
+
+        if (_ingestor is not null)
+        {
+            _ingestor.Push(deltas);
+            return;
+        }
+
+        var rows = new List<(object Row, long Weight)>(deltas.Count);
+        foreach (var (vs, w) in deltas)
+        {
+            rows.Add((_factory!(BoundaryEncoder.Encode(Schema, vs)), w));
+        }
+
+        _pushBatch!(rows);
+    }
+
     private void ValidateArity(object?[] values)
     {
         if (values.Length != Schema.Count)

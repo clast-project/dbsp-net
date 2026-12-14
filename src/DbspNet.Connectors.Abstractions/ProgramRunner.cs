@@ -699,9 +699,13 @@ public sealed class ProgramRunner
                 }
 
                 // From the version's first push to the end of its step, a throw leaves input queued or the program
-                // partly stepped: poison (docs/design-robustness.md, Phase 3). A failed read before it is retriable.
+                // partly stepped: poison (docs/design-robustness.md, Phase 3). A failed read before it is retriable,
+                // and so is a rejected batch (InputContractException) anywhere before the step: the version's queued
+                // pushes are discarded, nothing changed, and the cursor stays on the version
+                // (docs/design-data-errors.md), so the drain fails with the rejection and a later one meets it again.
                 long? clock;
                 var touched = false;
+                var stepping = false;
                 try
                 {
                     long pushTicks = 0;
@@ -739,6 +743,7 @@ public sealed class ProgramRunner
                     }
 
                     touched = true;
+                    stepping = true;
                     clock = AdvanceClockForStep();
                     var stepStart = _profile is null && !TickTimes ? 0 : Stopwatch.GetTimestamp();
                     if (DbspNet.Core.Circuit.AllocCensus.Enabled)
@@ -768,11 +773,17 @@ public sealed class ProgramRunner
                     AccumulateIncrementalChanges();
                     AccumulateChangelogs();
                 }
+                catch (InputContractException) when (!stepping)
+                {
+                    b.TableInput.DiscardQueued();
+                    throw;
+                }
                 catch (Exception e) when (touched)
                 {
                     Poison(e);
                     throw;
                 }
+
                 b.Cursor = batch.Offset;
                 if (Journaling)
                 {

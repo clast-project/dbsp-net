@@ -173,13 +173,15 @@ public class FusedMd5ConcatTests
         foreach (var fused in new[] { false, true })
         {
             var q = Compile("SELECT md5(coalesce(try_cast(ts as varchar), 'bad') || '-' || 'x') AS k FROM t", fused, SqlDialect.Default);
-            q.Table("t").Insert(1, null, null, null, null, null, null, huge, null, null, null);
+            // Ingest rejects a TIMESTAMP past 9999-12-31 (docs/design-data-errors.md); pushed unchecked to
+            // pin the formatter's own range check, which stays as defence in depth.
+            q.Table("t").PushDecoded([([1, null, null, null, null, null, null, huge, null, null, null], 1)]);
             q.Step();
             var expected = Hex("bad-x"u8);
             Assert.Equal(expected, ((Utf8String)Assert.Single(q.Current).Key[0]!).ToStringDecoded());
 
             var strict = Compile("SELECT md5(cast(ts as varchar) || '-' || 'x') AS k FROM t", fused, SqlDialect.Default);
-            strict.Table("t").Insert(1, null, null, null, null, null, null, huge, null, null, null);
+            strict.Table("t").PushDecoded([([1, null, null, null, null, null, null, huge, null, null, null], 1)]);
             // Past 9999-12-31: the range check's clean OverflowException (docs/design-data-errors.md),
             // no longer the BCL's ArgumentOutOfRangeException.
             Assert.Throws<OverflowException>(() => strict.Step());
@@ -187,7 +189,7 @@ public class FusedMd5ConcatTests
             // Every part is evaluated, as the string path evaluates its argument array: a NULL part before
             // a failing one does not hide the failure.
             var after = Compile("SELECT md5(s || '-' || cast(ts as varchar)) AS k FROM t", fused, SqlDialect.Default);
-            after.Table("t").Insert(1, null, null, null, null, null, null, huge, null, null, null);
+            after.Table("t").PushDecoded([([1, null, null, null, null, null, null, huge, null, null, null], 1)]);
             Assert.Throws<OverflowException>(() => after.Step());
         }
     }

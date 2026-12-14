@@ -270,7 +270,8 @@ public class InputContractTests
             var e = Assert.Throws<InputContractException>(() => q.Table("t").PushArrow(StringBatch([0xC3]), mode));
             Assert.Equal("t", e.Table);
             Assert.Equal("s", e.Column);
-            Assert.IsType<InvalidDataException>(e.InnerException);
+            Assert.Equal(IngestErrorCode.InvalidUtf8, e.Code);
+            Assert.Equal(1L, e.Row);
         }
 
         q.Step();
@@ -390,7 +391,8 @@ public class InputContractTests
             .Build();
         var e = Assert.Throws<InputContractException>(() => q.Table("t").PushArrow(batch));
         Assert.Equal("s", e.Column);
-        Assert.IsType<InvalidCastException>(e.InnerException);
+        Assert.Equal(IngestErrorCode.ArrowType, e.Code);
+        Assert.Equal(IngestErrorKind.Batch, e.Kind);
     }
 
     // ---- Row F: Arrow TIMESTAMP / TIME units are rescaled to microseconds ----

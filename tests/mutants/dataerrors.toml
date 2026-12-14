@@ -379,3 +379,236 @@ find    = "ResolvedCast { Safe: false, NarrowIntegerBits: 0, Operand: var o } =>
 replace = "ResolvedCast { Operand: var o } => IntegerLiteral(o),"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
 expect  = "killed"
+
+# =============================================================================================
+# PR 2, ingest clean (docs/design-data-errors.md, "At ingest"): each ingest check, dropped. The
+# direct tests (IngestCleanTests, IngestRejectionRunnerTests) or the gate's ingest family
+# (RandomProgramTests.IngestErrors_*) must kill each.
+
+# ---------------------------------------------------------------------------------------------
+# Arrow batch errors: the column's Arrow type and DECIMAL scale
+
+[[mutant]]
+id      = "ingest-arrow-integer-width-unchecked"
+file    = "src/DbspNet.Arrow/ArrowColumns.cs"
+find    = "            SqlIntegerType => array is Int32Array or Int16Array or Int8Array,"
+replace = "            SqlIntegerType => array is Int32Array or Int16Array or Int8Array or Int64Array,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-arrow-decimal-type-unchecked"
+file    = "src/DbspNet.Arrow/ArrowColumns.cs"
+find    = "            SqlDecimalType => array is Decimal128Array or Decimal64Array or Decimal32Array,"
+replace = "            SqlDecimalType => true,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-arrow-timestamp-binary-width-unchecked"
+file    = "src/DbspNet.Arrow/ArrowColumns.cs"
+find    = "                    && array.Data.DataType is FixedSizeBinaryType { ByteWidth: 12 }),"
+replace = "                    && array.Data.DataType is FixedSizeBinaryType),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-arrow-decimal-scale-unchecked"
+file    = "src/DbspNet.Arrow/ArrowColumns.cs"
+find    = "            if (scale != declared.Scale)"
+replace = "            if (scale != declared.Scale && false)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-arrow-shape-not-checked-sharded"
+file    = "src/DbspNet.Arrow/ArrowExtensions.cs"
+find    = "        var decoding = strings ?? DefaultIngestStrings;\n        CheckShape(batch, schema, input.Name);"
+replace = "        var decoding = strings ?? DefaultIngestStrings;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Arrow row errors: the cell's value
+
+[[mutant]]
+id      = "ingest-arrow-int96-overflow-wraps"
+file    = "src/DbspNet.Arrow/ArrowColumns.cs"
+find    = "                micros = checked(((julianDay - julianUnixEpochDay) * microsPerDay) + (nanosOfDay / 1000L));"
+replace = "                micros = unchecked(((julianDay - julianUnixEpochDay) * microsPerDay) + (nanosOfDay / 1000L));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-arrow-decimal-precision-unchecked"
+file    = "src/DbspNet.Arrow/ArrowColumns.cs"
+find    = "                    if (cells[i] is Decimal128 v && !IngestValidation.FitsPrecision(v.Mantissa, d.Precision))"
+replace = "                    if (cells[i] is Decimal128 v && false)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-arrow-date-range-unchecked"
+file    = "src/DbspNet.Arrow/ArrowColumns.cs"
+find    = "                        if (values[i] is < TemporalRange.MinDays or > TemporalRange.MaxDays && !dates.IsNull(i))"
+replace = "                        if (values[i] is < TemporalRange.MinDays && !dates.IsNull(i))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-arrow-timestamp-range-unchecked"
+file    = "src/DbspNet.Arrow/ArrowColumns.cs"
+find    = "                    if (cells[i] is Timestamp t && !TemporalRange.InRange(t))"
+replace = "                    if (cells[i] is Timestamp t && false)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-arrow-time-range-unchecked"
+file    = "src/DbspNet.Arrow/ArrowColumns.cs"
+find    = "                    if (cells[i] is Time64 t && !IngestValidation.InDay(t.Microseconds))"
+replace = "                    if (cells[i] is Time64 t && false)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-arrow-utf8-row-misnamed"
+file    = "src/DbspNet.Arrow/ArrowColumns.cs"
+find    = "                if (FirstInvalidUtf8(s, from, n) is var bad and >= 0)"
+replace = "                if (FirstInvalidUtf8(s, from, n) is var bad and >= 0 && (bad = 0) == 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# object?[] pushes: the cell's CLR type, then its value
+
+[[mutant]]
+id      = "ingest-object-clr-type-unchecked"
+file    = "src/DbspNet.Sql/Compiler/InputContract.cs"
+find    = "        if (v.GetType() != _clr[column])"
+replace = "        if (v.GetType() != _clr[column] && v is string)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-object-utf8-unchecked"
+file    = "src/DbspNet.Sql/Compiler/InputContract.cs"
+find    = "                if (!System.Text.Unicode.Utf8.IsValid(((Utf8String)v).Span))"
+replace = "                if (false)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-object-lone-surrogate-unchecked"
+file    = "src/DbspNet.Sql/Compiler/InputContract.cs"
+find    = "                if (IngestValidation.Utf8 && !IngestValidation.IsValidUtf16(s))"
+replace = "                if (false)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-object-decimal-precision-unchecked"
+file    = "src/DbspNet.Sql/Compiler/InputContract.cs"
+find    = "                if (!IngestValidation.FitsPrecision(((Decimal128)v).Mantissa, d.Precision))"
+replace = "                if (!IngestValidation.FitsPrecision(((Decimal128)v).Mantissa, 38))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-precision-bound-inclusive"
+file    = "src/DbspNet.Sql/Compiler/InputContract.cs"
+find    = "        return mantissa < bound && mantissa > -bound;"
+replace = "        return mantissa <= bound && mantissa >= -bound;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-object-decimal-text-misclassified"
+file    = "src/DbspNet.Sql/Compiler/InputContract.cs"
+find    = "                        tooLarge ? IngestErrorCode.DecimalPrecision : IngestErrorCode.MalformedDecimal,"
+replace = "                        IngestErrorCode.MalformedDecimal,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-object-date-range-unchecked"
+file    = "src/DbspNet.Sql/Compiler/InputContract.cs"
+find    = "                if (!TemporalRange.InRange((Date32)v))"
+replace = "                if (false)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-object-timestamp-range-unchecked"
+file    = "src/DbspNet.Sql/Compiler/InputContract.cs"
+find    = "                if (!TemporalRange.InRange((Timestamp)v))"
+replace = "                if (false)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-time-in-day-inclusive"
+file    = "src/DbspNet.Sql/Compiler/InputContract.cs"
+find    = "    internal static bool InDay(long micros) => micros is >= 0 and < Interval.MicrosPerDay;"
+replace = "    internal static bool InDay(long micros) => micros is >= 0 and <= Interval.MicrosPerDay;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-sharded-columns-skip-cells"
+file    = "src/DbspNet.Sql/Compiler/ParallelStructuralCompiledQuery.cs"
+find    = "        _contract.CheckColumns(columns, weights, rowCount, firstRow: 0, cells: !decoded);"
+replace = "        _contract.CheckColumns(columns, weights, rowCount, firstRow: 0, cells: false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests|FullyQualifiedName~DbspNet.Tests.Sql.InputContractTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Atomic ReadArrowStream; no poison on a pre-push rejection
+
+[[mutant]]
+id      = "ingest-ipc-stream-pushed-per-batch"
+file    = "src/DbspNet.Arrow/ArrowIpc.cs"
+find    = "                    rows.AddRange(DecodeBatch(input, batch));"
+replace = "                    input.PushDecoded(DecodeBatch(input, batch));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-ipc-stream-row-in-batch"
+file    = "src/DbspNet.Arrow/ArrowIpc.cs"
+find    = "                    throw e.AtRow(firstRow + row);"
+replace = "                    throw e.AtRow(row);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-runner-rejection-poisons"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "                catch (InputContractException) when (!stepping)"
+replace = "                catch (InputContractException) when (!stepping && false)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.IngestRejectionRunnerTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-runner-rejection-keeps-queued-input"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "                    b.TableInput.DiscardQueued();"
+replace = "                    _ = b.TableInput;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.IngestRejectionRunnerTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-pipeline-rejection-poisons"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = "                catch (InputContractException) when (!stepping)"
+replace = "                catch (InputContractException) when (!stepping && false)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.IngestRejectionRunnerTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ingest-discard-keeps-queue"
+file    = "src/DbspNet.Core/Circuit/InputHandle.cs"
+find    = "            _queued?.Clear();\n            _pending = _zero;\n            _hasPending = false;"
+replace = "            _ = _hasPending;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.IngestRejectionRunnerTests"
+expect  = "killed"

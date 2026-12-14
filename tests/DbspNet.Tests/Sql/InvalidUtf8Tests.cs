@@ -1,8 +1,9 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 // What the engine does with VARCHAR bytes that are not valid UTF-8 (docs/design-connectors.md,
-// G5, contract item 4). Nothing validates them on the way in, so these pin the "garbage in,
-// garbage out" behaviour: no string function throws, and state stays consistent — equality,
+// G5, contract item 4) when ingest does not validate them (DBSPNET_INGEST_VALIDATE=off; on by
+// default, every ingest path rejects them: InputContractTests, IngestCleanTests). These pin the
+// "garbage in, garbage out" behaviour of that setting: no string function throws, and state stays consistent — equality,
 // hashing, grouping, joins and snapshots all treat a VARCHAR as its bytes, so retracting the same
 // bytes cancels exactly, on every path and across a restore. What garbage comes OUT is lossy only
 // where a function decodes to a .NET string (LIKE / REGEXP_*), which substitutes U+FFFD.
@@ -19,8 +20,13 @@ using DbspNet.Sql.TypeSystem;
 
 namespace DbspNet.Tests.Sql;
 
-public class InvalidUtf8Tests
+public sealed class InvalidUtf8Tests : IDisposable
 {
+    // Every test pushes malformed bytes, which only DBSPNET_INGEST_VALIDATE=off lets in.
+    public InvalidUtf8Tests() => DbspNet.Sql.Compiler.IngestValidation.Utf8 = false;
+
+    public void Dispose() => DbspNet.Sql.Compiler.IngestValidation.ResetUtf8();
+
     private const string Ddl = "CREATE TABLE t (k BIGINT NOT NULL, s VARCHAR NOT NULL)";
     private const string Ddl2 = "CREATE TABLE u (j BIGINT NOT NULL, s VARCHAR NOT NULL)";
 
@@ -182,13 +188,26 @@ public class InvalidUtf8Tests
 
         producer.Step();
         Accumulate(producer, net);
+
+        // The override is per thread and the awaits may move us: clear it on this thread before
+        // leaving it (Dispose runs on the last one), so it doesn't leak to the pool and switch off
+        // validation in another test.
+        DbspNet.Sql.Compiler.IngestValidation.ResetUtf8();
         await Snapshot.WriteAsync(producer.Circuit, fs);
 
         var consumer = PlanToCircuit.Compile(Plan(Sql, Ddl), ArrowSqlSnapshotCodecs.Instance);
         await Snapshot.ReadAsync(consumer.Circuit, fs);
-        for (var i = 0; i < Malformed.Length; i++)
+        DbspNet.Sql.Compiler.IngestValidation.Utf8 = false;
+        try
         {
-            consumer.Table("t").Delete((long)i, Value(i));
+            for (var i = 0; i < Malformed.Length; i++)
+            {
+                consumer.Table("t").Delete((long)i, Value(i));
+            }
+        }
+        finally
+        {
+            DbspNet.Sql.Compiler.IngestValidation.ResetUtf8();
         }
 
         consumer.Step();

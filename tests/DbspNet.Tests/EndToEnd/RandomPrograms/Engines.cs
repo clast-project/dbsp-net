@@ -1,5 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using DbspNet.Arrow;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
 using DbspNet.Sql.Compiler;
@@ -7,6 +8,8 @@ using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
+using RecordBatch = Apache.Arrow.RecordBatch;
+using Schema = DbspNet.Sql.Plan.Schema;
 
 namespace DbspNet.Tests.EndToEnd.RandomPrograms;
 
@@ -18,6 +21,9 @@ internal interface IProgramEngine : IDisposable
     bool HasTable(string table);
 
     void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes);
+
+    /// <summary>The same push as an Arrow batch (the gate's ingest family).</summary>
+    void PushArrow(string table, RecordBatch batch, long[] weights);
 
     void Step();
 
@@ -32,6 +38,8 @@ internal sealed class SerialProgramEngine(CompiledProgram program) : IProgramEng
     public bool HasTable(string table) => program.Inputs.ContainsKey(table);
 
     public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes) => program.Table(table).Push(changes);
+
+    public void PushArrow(string table, RecordBatch batch, long[] weights) => program.Table(table).PushArrow(batch, weights);
 
     public void Step() => program.Step();
 
@@ -50,6 +58,8 @@ internal sealed class ParallelProgramEngine(ParallelCompiledProgram program) : I
     public bool HasTable(string table) => program.Inputs.ContainsKey(table);
 
     public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes) => program.Table(table).Push(changes);
+
+    public void PushArrow(string table, RecordBatch batch, long[] weights) => program.Table(table).PushArrow(batch, weights);
 
     public void Step() => program.Step();
 
@@ -156,6 +166,14 @@ internal sealed class SingleQueryEngine : IProgramEngine
         }
     }
 
+    public void PushArrow(string table, RecordBatch batch, long[] weights)
+    {
+        foreach (var v in _views.Where(v => v.Query.HasTable(table)))
+        {
+            v.Query.PushArrow(table, batch, weights);
+        }
+    }
+
     public void Step()
     {
         foreach (var v in _views)
@@ -182,6 +200,8 @@ internal sealed class SingleQueryEngine : IProgramEngine
 
         void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes);
 
+        void PushArrow(string table, RecordBatch batch, long[] weights);
+
         void Step();
 
         SortedDictionary<string, long> Delta();
@@ -192,6 +212,8 @@ internal sealed class SingleQueryEngine : IProgramEngine
         public bool HasTable(string table) => q.Inputs.ContainsKey(table);
 
         public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes) => q.Table(table).Push(changes);
+
+        public void PushArrow(string table, RecordBatch batch, long[] weights) => q.Table(table).PushArrow(batch, weights);
 
         public void Step() => q.Step();
 
@@ -208,6 +230,8 @@ internal sealed class SingleQueryEngine : IProgramEngine
 
         public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes) => q.Table(table).Push(changes);
 
+        public void PushArrow(string table, RecordBatch batch, long[] weights) => q.Table(table).PushArrow(batch, weights);
+
         public void Step() => q.Step();
 
         public SortedDictionary<string, long> Delta() => Cells.Canonical(q.Current);
@@ -223,6 +247,8 @@ internal sealed class SingleQueryEngine : IProgramEngine
 
         public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes) => q.Table(table).Push(changes);
 
+        public void PushArrow(string table, RecordBatch batch, long[] weights) => q.Table(table).PushArrow(batch, weights);
+
         public void Step() => q.Step();
 
         public SortedDictionary<string, long> Delta() => Cells.Canonical(q.Current);
@@ -235,6 +261,8 @@ internal sealed class SingleQueryEngine : IProgramEngine
         public bool HasTable(string table) => q.Inputs.ContainsKey(table);
 
         public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes) => q.Table(table).Push(changes);
+
+        public void PushArrow(string table, RecordBatch batch, long[] weights) => q.Table(table).PushArrow(batch, weights);
 
         public void Step() => q.Step();
 

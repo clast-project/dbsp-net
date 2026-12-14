@@ -8,6 +8,7 @@ using Apache.Arrow.Types;
 using Clast.DatabaseDecimal;
 using Clast.DatabaseDecimal.Binary;
 using Clast.DatabaseDecimal.Values;
+using DbspNet.Sql.Compiler;
 using DbspNet.Sql.TypeSystem;
 
 namespace DbspNet.Arrow;
@@ -45,66 +46,138 @@ public enum StringDecoding
 
 internal static class ArrowColumns
 {
-    // DBSPNET_INGEST_VALIDATE (on by default) checks that every VARCHAR cell decoded by Copy / Arena /
-    // Alias is valid UTF-8 (docs/input-contract.md row D; docs/design-connectors.md, "The contract").
-    // off passes malformed bytes through: garbage in, garbage out. Tests override it per thread.
-    [ThreadStatic]
-    private static bool? _validateUtf8Override;
-
+    // DBSPNET_INGEST_VALIDATE: whether VARCHAR cells are checked for UTF-8 (IngestValidation.Utf8, shared
+    // with the object?[] push). Tests override it per thread.
     internal static bool ValidateUtf8
     {
-        get => _validateUtf8Override ?? DbspNet.Core.Configuration.DbspNetSettings.Current.IngestValidate;
-        set => _validateUtf8Override = value;
+        get => IngestValidation.Utf8;
+        set => IngestValidation.Utf8 = value;
     }
 
-    internal static void ResetValidateUtf8() => _validateUtf8Override = null;
+    internal static void ResetValidateUtf8() => IngestValidation.ResetUtf8();
 
     /// <summary>
     /// Throws <see cref="InvalidDataException"/> unless rows <c>[from, from + n)</c> of
-    /// <paramref name="a"/> are each valid UTF-8. One vectorised pass over the rows' contiguous
-    /// bytes, then a check that every cell starts on a code-point boundary (not a continuation
-    /// byte): a valid concatenation cut only at boundaries is valid in every piece. A column with
-    /// nulls is checked cell by cell instead, skipping the null slots: Arrow lets a null slot hold
-    /// any bytes, which are not the column's data.
+    /// <paramref name="a"/> are each valid UTF-8 (<see cref="FirstInvalidUtf8"/>).
     /// </summary>
     internal static void EnsureValidUtf8(StringArray a, int from, int n)
     {
+        if (FirstInvalidUtf8(a, from, n) >= 0)
+        {
+            throw new InvalidDataException("VARCHAR column holds a cell that is not valid UTF-8");
+        }
+    }
+
+    /// <summary>
+    /// The first row of <c>[from, from + n)</c> of <paramref name="a"/> that is not valid UTF-8, or -1.
+    /// One vectorised pass over the rows' contiguous bytes, then a check that every cell starts on a
+    /// code-point boundary (not a continuation byte): a valid concatenation cut only at boundaries is
+    /// valid in every piece. Only when that fails are the cells checked one by one, to name the row.
+    /// A column with nulls is checked cell by cell, skipping the null slots: Arrow lets a null slot
+    /// hold any bytes, which are not the column's data.
+    /// </summary>
+    internal static int FirstInvalidUtf8(StringArray a, int from, int n)
+    {
         if (n == 0)
         {
-            return;
+            return -1;
         }
 
         var offsets = a.ValueOffsets;
         var bytes = a.ValueBuffer.Span;
-        if (a.NullCount > 0)
+        if (a.NullCount == 0)
         {
-            for (var i = from; i < from + n; i++)
+            var first = offsets[from];
+            var end = offsets[from + n];
+            var valid = System.Text.Unicode.Utf8.IsValid(bytes[first..end]);
+            for (var i = 1; valid && i < n; i++)
             {
-                if (!a.IsNull(i) && !System.Text.Unicode.Utf8.IsValid(bytes[offsets[i]..offsets[i + 1]]))
-                {
-                    throw new InvalidDataException("VARCHAR column holds a cell that is not valid UTF-8");
-                }
+                var start = offsets[from + i];
+                valid = start >= end || (bytes[start] & 0xC0) != 0x80;
             }
 
-            return;
-        }
-
-        var first = offsets[from];
-        var end = offsets[from + n];
-        if (!System.Text.Unicode.Utf8.IsValid(bytes[first..end]))
-        {
-            throw new InvalidDataException("VARCHAR column holds bytes that are not valid UTF-8");
-        }
-
-        for (var i = 1; i < n; i++)
-        {
-            var start = offsets[from + i];
-            if (start < end && (bytes[start] & 0xC0) == 0x80)
+            if (valid)
             {
-                throw new InvalidDataException("VARCHAR column holds a cell that is not valid UTF-8");
+                return -1;
             }
         }
+
+        for (var i = from; i < from + n; i++)
+        {
+            if (!a.IsNull(i) && !System.Text.Unicode.Utf8.IsValid(bytes[offsets[i]..offsets[i + 1]]))
+            {
+                return i;
+            }
+        }
+
+        return -1;
     }
+
+    /// <summary>
+    /// The batch-level check (docs/design-data-errors.md, a batch error): whether
+    /// <paramref name="array"/>'s Arrow type holds the declared <paramref name="type"/>. Null when it
+    /// does; else the error's code and message. Runs on the whole batch before any row is decoded, so
+    /// <see cref="Extract(IArrowArray, SqlType, int, int, StringDecoding)"/> never meets a column it
+    /// cannot read.
+    /// </summary>
+    internal static (IngestErrorCode Code, string Message)? ShapeError(IArrowArray array, SqlType type)
+    {
+        var ok = type switch
+        {
+            // INTEGER binds against any narrow signed int (FromArrowType widens Int8/Int16/Int32).
+            SqlIntegerType => array is Int32Array or Int16Array or Int8Array,
+            SqlBigintType => array is Int64Array,
+            SqlRealType => array is FloatArray,
+            SqlDoubleType => array is DoubleArray,
+            SqlBooleanType => array is BooleanArray,
+            SqlVarcharType => array is StringArray or LargeStringArray,
+            SqlDateType => array is Date32Array,
+            SqlTimeType => array is Time64Array,
+            // Parquet's legacy INT96 surfaces as a plain FixedSizeBinary(12) (not a decimal, whose
+            // arrays derive from FixedSizeBinaryArray).
+            SqlTimestampType => array is TimestampArray
+                || (array.GetType() == typeof(Apache.Arrow.Arrays.FixedSizeBinaryArray)
+                    && array.Data.DataType is FixedSizeBinaryType { ByteWidth: 12 }),
+            SqlDecimalType => array is Decimal128Array or Decimal64Array or Decimal32Array,
+            _ => false,
+        };
+        if (!ok)
+        {
+            return (IngestErrorCode.ArrowType,
+                $"the Arrow column is {Describe(array.Data.DataType)}, which does not hold {type.Display}");
+        }
+
+        // The mantissa is read as-is, so its scale must be the declared one: a different scale would
+        // multiply every value by a power of ten (docs/input-contract.md row G).
+        if (type is SqlDecimalType declared)
+        {
+            var scale = array.Data.DataType switch
+            {
+                Decimal128Type d => d.Scale,
+                Decimal64Type d => d.Scale,
+                Decimal32Type d => d.Scale,
+                _ => declared.Scale,
+            };
+            if (scale != declared.Scale)
+            {
+                return (IngestErrorCode.DecimalScale,
+                    $"DECIMAL source has scale {scale}; the column is declared DECIMAL({declared.Precision}, {declared.Scale})");
+            }
+        }
+
+        return null;
+    }
+
+    private static string Describe(IArrowType t) => t switch
+    {
+        Decimal256Type d => $"decimal256({d.Precision}, {d.Scale})",
+        Decimal128Type d => $"decimal128({d.Precision}, {d.Scale})",
+        Decimal64Type d => $"decimal64({d.Precision}, {d.Scale})",
+        Decimal32Type d => $"decimal32({d.Precision}, {d.Scale})",
+        FixedSizeBinaryType f => $"fixed_size_binary({f.ByteWidth})",
+        TimestampType ts => $"timestamp[{ts.Unit}]",
+        _ => t.Name,
+    };
 
     // ---- Extraction: Arrow column → DbspNet typed object?[] ----
 
@@ -127,8 +200,8 @@ internal static class ArrowColumns
             Int32Array a32 => ExtractInt32(a32, from, rowCount),
             Int16Array a16 => ExtractInt16(a16, from, rowCount),
             Int8Array a8 => ExtractInt8(a8, from, rowCount),
-            _ => throw new NotSupportedException(
-                $"INTEGER source column is {array.GetType().Name}; expected Int8/Int16/Int32Array"),
+            _ => throw new InvalidOperationException(
+                $"INTEGER source column is {array.GetType().Name}; ShapeError admits only Int8/Int16/Int32Array"),
         },
         SqlBigintType => ExtractInt64((Int64Array)array, from, rowCount),
         SqlRealType => ExtractFloat((FloatArray)array, from, rowCount),
@@ -164,8 +237,8 @@ internal static class ArrowColumns
             Decimal128Array d128 => ExtractDecimal(d128, 16, dt, from, rowCount),
             Decimal64Array d64 => ExtractDecimal(d64, 8, dt, from, rowCount),
             Decimal32Array d32 => ExtractDecimal(d32, 4, dt, from, rowCount),
-            _ => throw new NotSupportedException(
-                $"DECIMAL source column is {array.GetType().Name}; expected Decimal32/64/128Array"),
+            _ => throw new InvalidOperationException(
+                $"DECIMAL source column is {array.GetType().Name}; ShapeError admits only Decimal32/64/128Array"),
         },
         _ => throw new NotSupportedException($"no Arrow extractor for {type.Display}"),
     };
@@ -426,7 +499,9 @@ internal static class ArrowColumns
     }
 
     /// <summary>A value in <paramref name="unit"/> as microseconds: nanoseconds round toward
-    /// negative infinity (so order is kept), and a coarser unit that overflows is rejected.</summary>
+    /// negative infinity (so order is kept), and a coarser unit that overflows saturates to
+    /// <see cref="long.MinValue"/> or <see cref="long.MaxValue"/>, far outside every type's range, so
+    /// <see cref="CheckIngest"/> rejects it as out of range (a row error).</summary>
     internal static long ToMicros(long value, TimeUnit unit)
     {
         try
@@ -442,9 +517,17 @@ internal static class ArrowColumns
         }
         catch (OverflowException)
         {
-            throw new InvalidDataException($"a {unit} time value {value} overflows microseconds");
+            return value < 0 ? long.MinValue : long.MaxValue;
         }
     }
+
+    private static string UnitName(TimeUnit unit) => unit switch
+    {
+        TimeUnit.Second => "s",
+        TimeUnit.Millisecond => "ms",
+        TimeUnit.Microsecond => "µs",
+        _ => "ns",
+    };
 
     // Parquet INT96 timestamp: 12 bytes little-endian = int64 nanoseconds-of-day followed by
     // int32 Julian day. Convert to the µs-since-Unix-epoch DbspNet Timestamp. (Interpreted as
@@ -454,13 +537,6 @@ internal static class ArrowColumns
     {
         const long julianUnixEpochDay = 2440588L; // Julian day number of 1970-01-01
         const long microsPerDay = 86_400_000_000L;
-
-        var width = ((FixedSizeBinaryType)a.Data.DataType).ByteWidth;
-        if (width != 12)
-        {
-            throw new NotSupportedException(
-                $"TIMESTAMP source column is FixedSizeBinary({width}); only INT96 (12 bytes) is decodable");
-        }
 
         var result = new object?[n];
         for (var i = 0; i < n; i++)
@@ -474,7 +550,18 @@ internal static class ArrowColumns
             var bytes = a.GetBytes(from + i);
             var nanosOfDay = BinaryPrimitives.ReadInt64LittleEndian(bytes);
             var julianDay = BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(8));
-            var micros = ((julianDay - julianUnixEpochDay) * microsPerDay) + (nanosOfDay / 1000L);
+            // Checked: a garbage Julian day (up to 2^31) times µs a day overflows a long, which
+            // wrapped to an in-range instant. Saturated instead, so CheckIngest rejects it.
+            long micros;
+            try
+            {
+                micros = checked(((julianDay - julianUnixEpochDay) * microsPerDay) + (nanosOfDay / 1000L));
+            }
+            catch (OverflowException)
+            {
+                micros = julianDay < julianUnixEpochDay ? long.MinValue : long.MaxValue;
+            }
+
             result[i] = new Timestamp(micros);
         }
 
@@ -490,21 +577,7 @@ internal static class ArrowColumns
     private static object?[] ExtractDecimal(
         Apache.Arrow.Arrays.FixedSizeBinaryArray a, int byteWidth, SqlDecimalType declared, int from, int n)
     {
-        // The mantissa is read as-is, so its scale must be the declared one: a different scale would
-        // multiply every value by a power of ten (docs/input-contract.md row G).
-        var scale = a.Data.DataType switch
-        {
-            Decimal128Type d => d.Scale,
-            Decimal64Type d => d.Scale,
-            Decimal32Type d => d.Scale,
-            _ => declared.Scale,
-        };
-        if (scale != declared.Scale)
-        {
-            throw new InvalidDataException(
-                $"DECIMAL source has scale {scale}; the column is declared DECIMAL({declared.Precision}, {declared.Scale})");
-        }
-
+        // ShapeError has checked the scale against the declared one.
         var result = new object?[n];
         if (n == 0)
         {
@@ -530,56 +603,92 @@ internal static class ArrowColumns
     }
 
     /// <summary>
-    /// The ingest checks of the input contract (docs/input-contract.md) on one decoded column block:
-    /// VARCHAR bytes are valid UTF-8 (row D, when <see cref="ValidateUtf8"/> is on) and DECIMAL
-    /// values fit the declared precision (row G). Ingest only: restore reads bytes the engine wrote.
-    /// Throws <see cref="InvalidDataException"/>.
+    /// The row checks of the input contract (docs/input-contract.md) on one decoded column block, each a
+    /// row error (<see cref="IngestErrors.Row"/>) naming its row's position in the batch: VARCHAR bytes
+    /// are valid UTF-8 (row D, when <see cref="ValidateUtf8"/> is on), DECIMAL values fit the declared
+    /// precision (row G), DATE and TIMESTAMP lie in 0001–9999 and TIME within a day (Feldera's ranges).
+    /// Ingest only: restore reads bytes the engine wrote.
     /// </summary>
-    internal static void CheckIngest(IArrowArray array, SqlType type, int from, int n, object?[] cells)
+    internal static void CheckIngest(
+        IArrowArray array, SqlType type, int from, int n, object?[] cells, string table, string column)
     {
         switch (type)
         {
             case SqlVarcharType when ValidateUtf8 && array is StringArray s:
-                EnsureValidUtf8(s, from, n);
+                if (FirstInvalidUtf8(s, from, n) is var bad and >= 0)
+                {
+                    throw IngestErrors.Row(
+                        IngestErrorCode.InvalidUtf8, "VARCHAR column holds a cell that is not valid UTF-8", table, column, bad);
+                }
+
                 break;
             case SqlVarcharType when ValidateUtf8 && array is LargeStringArray l:
                 for (var i = from; i < from + n; i++)
                 {
                     if (!l.IsNull(i) && !System.Text.Unicode.Utf8.IsValid(l.GetBytes(i)))
                     {
-                        throw new InvalidDataException("VARCHAR column holds a cell that is not valid UTF-8");
+                        throw IngestErrors.Row(
+                            IngestErrorCode.InvalidUtf8, "VARCHAR column holds a cell that is not valid UTF-8", table, column, i);
                     }
                 }
 
                 break;
             case SqlDecimalType d:
-                var bound = Pow10[d.Precision];
-                foreach (var cell in cells)
+                for (var i = 0; i < n; i++)
                 {
-                    if (cell is Decimal128 v && (v.Mantissa >= bound || v.Mantissa <= -bound))
+                    if (cells[i] is Decimal128 v && !IngestValidation.FitsPrecision(v.Mantissa, d.Precision))
                     {
-                        throw new InvalidDataException(
-                            $"DECIMAL value with mantissa {v.Mantissa} does not fit DECIMAL({d.Precision}, {d.Scale})");
+                        throw IngestErrors.Row(
+                            IngestErrorCode.DecimalPrecision,
+                            $"DECIMAL value with mantissa {v.Mantissa} does not fit DECIMAL({d.Precision}, {d.Scale})",
+                            table, column, from + i);
+                    }
+                }
+
+                break;
+            case SqlDateType when array is Date32Array dates:
+                {
+                    // The raw values: a null slot may hold any value, so it is skipped.
+                    var values = dates.Values;
+                    for (var i = from; i < from + n; i++)
+                    {
+                        if (values[i] is < TemporalRange.MinDays or > TemporalRange.MaxDays && !dates.IsNull(i))
+                        {
+                            throw IngestErrors.Row(
+                                IngestErrorCode.DateOutOfRange, IngestValidation.DateMessage(values[i]), table, column, i);
+                        }
+                    }
+
+                    break;
+                }
+
+            case SqlTimestampType:
+                for (var i = 0; i < n; i++)
+                {
+                    if (cells[i] is Timestamp t && !TemporalRange.InRange(t))
+                    {
+                        var message = array is TimestampArray ts
+                            ? IngestValidation.TimestampMessage(ts.Values[from + i], UnitName(((TimestampType)ts.Data.DataType).Unit))
+                            : IngestValidation.TimestampMessage(t.Microseconds, "µs, from INT96");
+                        throw IngestErrors.Row(IngestErrorCode.TimestampOutOfRange, message, table, column, from + i);
+                    }
+                }
+
+                break;
+            case SqlTimeType when array is Time64Array times:
+                for (var i = 0; i < n; i++)
+                {
+                    if (cells[i] is Time64 t && !IngestValidation.InDay(t.Microseconds))
+                    {
+                        throw IngestErrors.Row(
+                            IngestErrorCode.TimeOutOfRange,
+                            IngestValidation.TimeMessage(times.Values[from + i], UnitName(((Time64Type)times.Data.DataType).Unit)),
+                            table, column, from + i);
                     }
                 }
 
                 break;
         }
-    }
-
-    /// <summary>10^p for p = 0..38: a DECIMAL(p, s) mantissa lies strictly between ±10^p.</summary>
-    private static readonly Int128[] Pow10 = BuildPow10();
-
-    private static Int128[] BuildPow10()
-    {
-        var p = new Int128[39];
-        p[0] = 1;
-        for (var i = 1; i < p.Length; i++)
-        {
-            p[i] = p[i - 1] * 10;
-        }
-
-        return p;
     }
 
     // ---- Build: DbspNet typed object?[] → Arrow column ----

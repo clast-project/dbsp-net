@@ -25,6 +25,9 @@ internal sealed record Outcome(string? Divergence, string? AgreedError, IReadOnl
     /// <summary>The chaos plan the run used (runner oracle), or null.</summary>
     public ChaosPlan? Plan { get; init; }
 
+    /// <summary>Each rejected push's code and delivery (<c>invalid_utf8, Arrow</c>), once per push.</summary>
+    public IReadOnlyList<string> RejectedCodes { get; init; } = [];
+
     public bool Diverged => Divergence is not null;
 }
 
@@ -99,22 +102,32 @@ internal static class ProgramOracle
             }
 
             var rejections = 0;
+            var rejectedCodes = new List<string>();
             var nonEmpty = 0;
             var orderDependent = 0;
             for (var t = 0; t < program.Ticks.Count; t++)
             {
                 foreach (var push in program.Ticks[t])
                 {
+                    // The ingest family delivers some pushes as one Arrow batch, built once for every engine.
+                    var arrow = push.Arrow ? IngestFaults.Batch(push, IngestFaults.Schema(program.Family, push.Table)) : default;
                     foreach (var e in engines.Where(e => e.HasTable(push.Table)))
                     {
-                        string? rejected = null;
+                        InputContractException? rejected = null;
                         try
                         {
-                            e.Push(push.Table, push.Changes);
+                            if (push.Arrow)
+                            {
+                                e.PushArrow(push.Table, arrow.Batch, arrow.Weights);
+                            }
+                            else
+                            {
+                                e.Push(push.Table, push.Changes);
+                            }
                         }
                         catch (InputContractException ex)
                         {
-                            rejected = ex.Message;
+                            rejected = ex;
                         }
 
                         if (push.Violates && rejected is null)
@@ -124,13 +137,24 @@ internal static class ProgramOracle
 
                         if (!push.Violates && rejected is not null)
                         {
-                            return Diverge($"tick {t}: {e.Label} rejected a well-formed push to {push.Table}: {rejected}");
+                            return Diverge($"tick {t}: {e.Label} rejected a well-formed push to {push.Table}: {rejected.Message}");
+                        }
+
+                        if (push.Expected is { } code && rejected is not null && rejected.Code != code)
+                        {
+                            return Diverge($"tick {t}: {e.Label} rejected the push to {push.Table} with "
+                                + $"{(rejected.Code is { } got ? IngestErrors.Name(got) : "no code")}, not {IngestErrors.Name(code)}: {rejected.Message}");
                         }
 
                         if (push.Violates)
                         {
                             rejections++;
                         }
+                    }
+
+                    if (push.Expected is { } planted)
+                    {
+                        rejectedCodes.Add($"{IngestErrors.Name(planted)} ({IngestErrors.KindOf(planted).ToString().ToLowerInvariant()} error, {(push.Arrow ? "Arrow" : "object?[]")})");
                     }
 
                     if (!push.Violates)
@@ -250,6 +274,7 @@ internal static class ProgramOracle
             {
                 NonEmptyViews = nonEmpty,
                 OrderDependent = orderDependent,
+                RejectedCodes = rejectedCodes,
                 ChaosEvents = engines.OfType<CheckpointedSerialEngine>().Sum(e => e.Executed)
                     + engines.OfType<CheckpointedParallelEngine>().Sum(e => e.Executed),
             };
@@ -515,6 +540,12 @@ internal static class ProgramOracle
     /// stream no row's integrated weight goes negative.</summary>
     private static bool WellFormed(RandomProgram p)
     {
+        // A planted ingest error's row must survive the shrink, or the push no longer breaks the contract.
+        if (p.Ticks.SelectMany(t => t).Any(x => x.Fault is { } f && !x.Changes.Any(c => ReferenceEquals(c.Row, f.Row))))
+        {
+            return false;
+        }
+
         if (p.Signed)
         {
             return true;
@@ -561,6 +592,11 @@ internal sealed class Coverage
         }
 
         Add("contract rejections checked", o.Rejections);
+        foreach (var code in o.RejectedCodes)
+        {
+            Add("ingest rejection: " + code);
+        }
+
         if (o.OrderDependent > 0)
         {
             Add("ticks whose error the optimizer's evaluation order decided", o.OrderDependent);

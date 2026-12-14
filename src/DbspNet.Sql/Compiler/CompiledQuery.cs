@@ -229,6 +229,29 @@ public sealed class TableInput
         _handle.Push(zset);
     }
 
+    /// <summary>
+    /// <see cref="Push"/> for rows the Arrow decoder has already checked against the whole input
+    /// contract (types, values, NULLs and weights, at their positions in the batch): only the arity
+    /// is checked here, so a decoded row's VARCHAR is not validated as UTF-8 twice.
+    /// </summary>
+    internal void PushDecoded(List<(object?[] Values, long Weight)> deltas)
+    {
+        var b = new ZSetBuilder<StructuralRow, Z64>(deltas.Count);
+        foreach (var (vs, w) in deltas)
+        {
+            ValidateArity(vs);
+            b.Add(_codec.BuildRow(Schema, BoundaryEncoder.Encode(Schema, vs)), new Z64(w));
+        }
+
+        var zset = b.Build();
+        OnPushed?.Invoke(zset);
+        _handle.Push(zset);
+    }
+
+    /// <summary>Drop every push queued since the last step (<see cref="InputHandle{T}.Discard"/>):
+    /// a runner that rejects a version after pushing its first batches leaves no state changed.</summary>
+    internal void DiscardQueued() => _handle.Discard();
+
     private void PushSingle(object?[] values, long weight)
     {
         ValidateArity(values);
