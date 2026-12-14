@@ -237,3 +237,54 @@ find    = "                    _ = sqlAggs[i].Compute(groupZSet);"
 replace = "                    _ = sqlAggs[i];"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# #48 review: expression equality, the nullability-only cast, the floating epoch
+
+[[mutant]]
+id      = "dataerrors-resolver-merges-narrow-casts"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "                    && x.NarrowIntegerBits == y.NarrowIntegerBits"
+replace = "                    && x.NarrowIntegerBits >= 0"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-resolver-merges-div-null-with-division"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "                    && x.NullOnArithmeticError == y.NullOnArithmeticError"
+replace = "                    && x.Left is not null"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-cse-merges-narrow-casts"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = "                    && x.NarrowIntegerBits == y.NarrowIntegerBits"
+replace = "                    && x.NarrowIntegerBits >= 0"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-cse-merges-div-null-with-division"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = "                    && x.NullOnArithmeticError == y.NullOnArithmeticError"
+replace = "                    && x.Left is not null"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-narrow-cast-seen-as-nullability-only"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "e is ResolvedCast { Operand: ResolvedColumn c, NarrowIntegerBits: 0 } cast"
+replace = "e is ResolvedCast { Operand: ResolvedColumn c } cast"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-float-epoch-millis-admits-one-past"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "        return TemporalRange.Check(new Timestamp((long)micros));"
+replace = "        return new Timestamp((long)micros);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"

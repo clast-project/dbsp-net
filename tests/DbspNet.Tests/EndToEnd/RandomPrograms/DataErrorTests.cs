@@ -248,6 +248,63 @@ public sealed class DataErrorTests
             "SELECT k, TRY_CAST(y AS SMALLINT) AS r FROM a", Tick("a", A(1, "a", 100_000L)));
     }
 
+    /// <summary>Two aggregates whose arguments differ only in a narrow cast or DIV_NULL must not be
+    /// merged into one: the deduplicated one would drop the other's error, or its NULL (#48 review).</summary>
+    [Theory]
+    [InlineData("edge-text")]
+    [InlineData("edge-text-feldera")]
+    public void Aggregates_ThatDifferOnlyInAnErrorCheck_AreNotMerged(string family)
+    {
+        Expect("error OverflowException: value 100000 is out of range for SMALLINT", family,
+            "SELECT SUM(CAST(y AS INT)) AS a, SUM(CAST(y AS SMALLINT)) AS b FROM a", Tick("a", A(1, "a", 100_000L)));
+        Expect(DivideByZero, family,
+            "SELECT SUM(DIV_NULL(y, z)) AS a, SUM(y / z) AS b FROM a", Tick("a", A(1, "a", 7L, z: 0)));
+        Expect("(n0)x1", family,
+            "SELECT COUNT(DISTINCT TRY_CAST(z AS TINYINT)) AS c FROM a", Tick("a", A(1, "a", 0L, z: 1000)));
+        Expect("error OverflowException: value 1000 is out of range for TINYINT", family,
+            "SELECT COUNT(DISTINCT CAST(z AS TINYINT)) AS c FROM a", Tick("a", A(1, "a", 0L, z: 1000)));
+    }
+
+    /// <summary>The plan CSE interns equal subtrees, keeping the first: a branch that differs only in a
+    /// narrow cast or DIV_NULL must stay its own, or the second loses its error (#48 review).</summary>
+    [Theory]
+    [InlineData("edge-text")]
+    [InlineData("edge-text-feldera")]
+    public void Subplans_ThatDifferOnlyInAnErrorCheck_AreNotShared(string family)
+    {
+        Expect("error OverflowException: value 100000 is out of range for SMALLINT", family,
+            "SELECT k, CAST(y AS INT) AS r FROM a UNION ALL SELECT k, CAST(y AS SMALLINT) AS r FROM a",
+            Tick("a", A(1, "a", 100_000L)));
+        Expect(DivideByZero, family,
+            "SELECT k, DIV_NULL(y, z) AS r FROM a UNION ALL SELECT k, y / z AS r FROM a",
+            Tick("a", A(1, "a", 7L, z: 0)));
+    }
+
+    /// <summary>A DOUBLE SUM over only NULLs is NULL, grouped (the batch oracle's structural
+    /// aggregator) and windowed (its incremental update); its BIGINT sibling is exact now, so the
+    /// DOUBLE one is checked on its own.</summary>
+    [Theory]
+    [InlineData("edge-text")]
+    [InlineData("edge-text-feldera")]
+    public void DoubleSum_OverOnlyNulls_IsNull(string family)
+    {
+        var rows = Tick("a", A(1, "a", 5L), A(1, "b", 6L));
+        Expect("(n1, ∅)x1", family,
+            "SELECT k, SUM(CASE WHEN y < 0 THEN CAST(y AS DOUBLE) END) AS s FROM a GROUP BY k", rows);
+        ExpectFallback("(n1, ∅)x2", family,
+            "SELECT k, SUM(CASE WHEN y < 0 THEN CAST(y AS DOUBLE) END) OVER (PARTITION BY k ORDER BY y "
+            + "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s FROM a", rows);
+    }
+
+    /// <summary>An untyped NULL operand takes the other's type, as in <c>a / b</c> (#48 review).</summary>
+    [Theory]
+    [InlineData("edge-text")]
+    [InlineData("edge-text-feldera")]
+    public void DivNull_TakesAnUntypedNull(string family)
+    {
+        Expect("(n1, ∅, ∅)x1", family, "SELECT k, DIV_NULL(NULL, y) AS l, DIV_NULL(y, NULL) AS r FROM a", Tick("a", A(1, "a", 7L)));
+    }
+
     // ---------------------------------------------------------------- decimal overflow
 
     [Theory]
@@ -375,6 +432,29 @@ public sealed class DataErrorTests
     public void TimestampFromAHugeEpoch_IsAnError(string family)
     {
         Expect(TimestampRange, family, "SELECT k, CAST(y AS TIMESTAMP) AS r FROM a", Tick("a", A(1, "a", long.MaxValue)));
+    }
+
+    /// <summary>A floating epoch one past 9999-12-31 23:59:59.999999: <c>(double)MaxMicros</c> rounds up,
+    /// so the range comparison alone admitted 10000-01-01 (#48 review).</summary>
+    [Theory]
+    [InlineData("edge-text", 253_402_300_800_000_000L)]
+    [InlineData("edge-text-feldera", 253_402_300_800_000L)]
+    public void TimestampFromAFloatEpochJustPastTheRange_IsAnError(string family, long epoch)
+    {
+        Expect(TimestampRange, family, "SELECT k, CAST(CAST(y AS DOUBLE) AS TIMESTAMP) AS r FROM a", Tick("a", A(1, "a", epoch)));
+        Expect("(n1, ∅)x1", family, "SELECT k, TRY_CAST(CAST(y AS DOUBLE) AS TIMESTAMP) AS r FROM a", Tick("a", A(1, "a", epoch)));
+    }
+
+    /// <summary>A tumbling window that starts before 0001-01-01 is an error on both compilers; the typed
+    /// one built the DATE / TIMESTAMP unchecked (#48 review).</summary>
+    [Theory]
+    [InlineData("edge-time")]
+    [InlineData("edge-time-feldera")]
+    public void TumbleStart_BeforeTheRange_IsAnError(string family)
+    {
+        var row = Tick("a", A(1, Date("0001-01-01"), Stamp("0001-01-01 00:00:00")));
+        Expect(DateRange, family, "SELECT k, TUMBLE_START(x, INTERVAL '7' DAY) AS r FROM a", row);
+        Expect(TimestampRange, family, "SELECT k, TUMBLE_START(y, INTERVAL '7' DAY) AS r FROM a", row);
     }
 
     /// <summary>A join residual's error is raised only for a pair that exists: here no b row has k = 1,

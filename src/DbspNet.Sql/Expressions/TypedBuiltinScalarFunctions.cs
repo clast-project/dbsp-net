@@ -74,13 +74,18 @@ internal static class TypedBuiltinScalarFunctions
             {
                 var bucket = Expression.Call(
                     floor, Expression.Property(v, nameof(Timestamp.Microseconds)), sizeConst);
-                return Expression.New(typeof(Timestamp).GetConstructor(new[] { typeof(long) })!, bucket);
+                // A bucket can start before 0001-01-01: an error, as in the structural compiler.
+                return Expression.Call(
+                    typeof(TemporalRange).GetMethod(nameof(TemporalRange.Check), [typeof(Timestamp)])!,
+                    Expression.New(typeof(Timestamp).GetConstructor(new[] { typeof(long) })!, bucket));
             }
 
-            // DATE: days are an int; floor in long, narrow back.
+            // DATE: days are an int; floor in long, narrow back (checked), then range-check.
             var days = Expression.Convert(Expression.Property(v, nameof(Date32.Days)), typeof(long));
-            var dayBucket = Expression.Convert(Expression.Call(floor, days, sizeConst), typeof(int));
-            return Expression.New(typeof(Date32).GetConstructor(new[] { typeof(int) })!, dayBucket);
+            var dayBucket = Expression.ConvertChecked(Expression.Call(floor, days, sizeConst), typeof(int));
+            return Expression.Call(
+                typeof(TemporalRange).GetMethod(nameof(TemporalRange.Check), [typeof(Date32)])!,
+                Expression.New(typeof(Date32).GetConstructor(new[] { typeof(int) })!, dayBucket));
         });
     }
 

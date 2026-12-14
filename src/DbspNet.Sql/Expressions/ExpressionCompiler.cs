@@ -969,7 +969,9 @@ internal static class SqlCasts
             throw new OverflowException($"{millis} milliseconds is out of range for TIMESTAMP");
         }
 
-        return new((long)micros);
+        // (double)MaxMicros rounds up, so the comparison admits one value past the range: check again
+        // on the integer.
+        return TemporalRange.Check(new Timestamp((long)micros));
     }
 
     public static Timestamp TimestampFromEpochMicros(long micros) => TemporalRange.Check(new Timestamp(micros));
@@ -982,7 +984,7 @@ internal static class SqlCasts
             throw new OverflowException($"{micros} microseconds is out of range for TIMESTAMP");
         }
 
-        return new((long)whole);
+        return TemporalRange.Check(new Timestamp((long)whole));  // as TimestampFromFloatEpochMillis
     }
 
     public static double RoundIntegralCast(double value) => Math.Round(value, MidpointRounding.ToEven);

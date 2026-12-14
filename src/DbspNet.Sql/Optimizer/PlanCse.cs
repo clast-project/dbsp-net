@@ -452,14 +452,21 @@ public static class PlanCse
         switch (a, b)
         {
             case (ResolvedBinary x, ResolvedBinary y):
+                // DIV_NULL(a, b) is a / b that is NULL where the division raises.
                 return x.Operator == y.Operator
+                    && x.NullOnArithmeticError == y.NullOnArithmeticError
                     && ExprEqual(x.Left, y.Left) && ExprEqual(x.Right, y.Right);
             case (ResolvedUnary x, ResolvedUnary y):
                 return x.Operator == y.Operator && ExprEqual(x.Operand, y.Operand);
             case (ResolvedIsNull x, ResolvedIsNull y):
                 return x.Negated == y.Negated && ExprEqual(x.Operand, y.Operand);
             case (ResolvedCast x, ResolvedCast y):
-                return x.Safe == y.Safe && ExprEqual(x.Operand, y.Operand);
+                // A SMALLINT / TINYINT cast is typed INTEGER but checks its range, and a strict
+                // integer parse raises where a rounding one doesn't (docs/design-data-errors.md).
+                return x.Safe == y.Safe
+                    && x.NarrowIntegerBits == y.NarrowIntegerBits
+                    && x.StrictIntegerText == y.StrictIntegerText
+                    && ExprEqual(x.Operand, y.Operand);
             case (ResolvedFunctionCall x, ResolvedFunctionCall y):
                 return string.Equals(x.FunctionName, y.FunctionName, StringComparison.Ordinal)
                     && x.Dialect == y.Dialect

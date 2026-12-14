@@ -2772,8 +2772,9 @@ public static partial class TypedPlanCompiler
 
     // A CAST that only widens nullability (the CASE result type is nullable)
     // doesn't change the value; see through it so FILTER members share a base.
+    // A SMALLINT / TINYINT cast is typed INTEGER but checks its range: not one of them.
     private static ResolvedExpression UnwrapNullableCast(ResolvedExpression e)
-        => e is ResolvedCast { Operand: ResolvedColumn c } cast && c.Type.WithNullable(true).Equals(cast.Type.WithNullable(true))
+        => e is ResolvedCast { Operand: ResolvedColumn c, NarrowIntegerBits: 0 } cast && c.Type.WithNullable(true).Equals(cast.Type.WithNullable(true))
             ? c
             : e;
 

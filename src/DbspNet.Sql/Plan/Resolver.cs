@@ -3955,8 +3955,9 @@ public sealed class Resolver
         return false;
     }
 
+    // Not a SMALLINT / TINYINT cast: it checks its range, which a join key would drop.
     private static ResolvedExpression TryUnwrapCast(ResolvedExpression e) =>
-        e is ResolvedCast { Safe: false } c ? c.Operand : e;
+        e is ResolvedCast { Safe: false, NarrowIntegerBits: 0 } c ? c.Operand : e;
 
     /// <summary>
     /// Walk <paramref name="plan"/> to collect every outer-column index
@@ -5500,7 +5501,10 @@ public sealed class Resolver
             throw new ResolveException("DIV_NULL takes two arguments");
         }
 
-        if (!TypeInference.IsNumeric(args[0].Type) || !TypeInference.IsNumeric(args[1].Type))
+        // An untyped NULL takes the other operand's type, as in a / b; one side must be numeric.
+        static bool NumericOrNull(SqlType t) => TypeInference.IsNumeric(t) || t is SqlNullType;
+        if (!NumericOrNull(args[0].Type) || !NumericOrNull(args[1].Type)
+            || (args[0].Type is SqlNullType && args[1].Type is SqlNullType))
         {
             throw new ResolveException("DIV_NULL requires numeric arguments");
         }
@@ -6106,7 +6110,9 @@ public sealed class Resolver
         switch (a, b)
         {
             case (ResolvedBinary x, ResolvedBinary y):
+                // DIV_NULL(a, b) is a / b that is NULL where the division raises.
                 return x.Operator == y.Operator
+                    && x.NullOnArithmeticError == y.NullOnArithmeticError
                     && ResolvedExprEqual(x.Left, y.Left)
                     && ResolvedExprEqual(x.Right, y.Right);
             case (ResolvedUnary x, ResolvedUnary y):
@@ -6114,7 +6120,12 @@ public sealed class Resolver
             case (ResolvedIsNull x, ResolvedIsNull y):
                 return x.Negated == y.Negated && ResolvedExprEqual(x.Operand, y.Operand);
             case (ResolvedCast x, ResolvedCast y):
-                return x.Safe == y.Safe && ResolvedExprEqual(x.Operand, y.Operand);
+                // A SMALLINT / TINYINT cast is typed INTEGER but checks its range, and a strict
+                // integer parse raises where a rounding one doesn't (docs/design-data-errors.md).
+                return x.Safe == y.Safe
+                    && x.NarrowIntegerBits == y.NarrowIntegerBits
+                    && x.StrictIntegerText == y.StrictIntegerText
+                    && ResolvedExprEqual(x.Operand, y.Operand);
             case (ResolvedFunctionCall x, ResolvedFunctionCall y):
                 return string.Equals(x.FunctionName, y.FunctionName, StringComparison.Ordinal)
                     && x.Dialect == y.Dialect

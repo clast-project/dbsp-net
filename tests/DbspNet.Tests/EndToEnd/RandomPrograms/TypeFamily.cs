@@ -71,7 +71,8 @@ internal sealed class TypeFamily
     /// must still fail at the same tick with only recognized data errors
     /// (<see cref="ProgramOracle.AgreedError"/>). The <see cref="Edge"/> families; the others keep
     /// the strict rule (one type and message everywhere), which catches an unrelated failure
-    /// beside the expected one.
+    /// beside the expected one. The same families also let the optimized plan decide an error
+    /// whose evaluation order the optimizer picks (ProgramOracle); the others don't.
     /// </summary>
     public bool MixedErrors { get; init; }
 

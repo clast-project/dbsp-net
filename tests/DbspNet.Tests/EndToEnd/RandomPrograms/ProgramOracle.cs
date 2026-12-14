@@ -176,8 +176,9 @@ internal static class ProgramOracle
 
                 // The engines and the batch oracle disagree only on whether the step raised: the
                 // optimizer may have moved a raising expression (a filter pushed below a join), so the
-                // optimized plan, which the engines run, decides (BatchOracle.EvaluateOptimized).
-                if ((failed.Count == engines.Count) != (batchError is not null))
+                // optimized plan, which the engines run, decides (BatchOracle.EvaluateOptimized). The
+                // edge families only (TypeFamily.MixedErrors); the others keep the strict contract.
+                if (program.Family.MixedErrors && (failed.Count == engines.Count) != (batchError is not null))
                 {
                     var optimized = new Dictionary<string, SortedDictionary<string, long>>(StringComparer.Ordinal);
                     Exception? optimizedError = null;
