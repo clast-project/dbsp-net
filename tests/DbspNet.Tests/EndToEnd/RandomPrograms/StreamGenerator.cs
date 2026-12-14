@@ -172,6 +172,17 @@ internal sealed class StreamGenerator(Random r, TypeFamily f, bool signed, bool 
             return push with { Arrow = arrow };
         }
 
+        // The bad row is one whose content the push does not change again: under quarantine the push's
+        // other changes are applied, so a delete of the bad row's insert would leave a well-formed
+        // stream with a negative weight (and a reinsert after its bad delete, two copies).
+        var unique = Enumerable.Range(0, push.Changes.Count)
+            .Where(i => push.Changes.Count(c => Cells.RowKey(c.Row) == Cells.RowKey(push.Changes[i].Row)) == 1)
+            .ToList();
+        if (unique.Count == 0)
+        {
+            return push with { Arrow = arrow };
+        }
+
         // Undo the bookkeeping of the push's rows, last change first (a push may insert a row and then
         // delete it): a rejected push changes nothing.
         var live = _live[push.Table];
@@ -198,7 +209,7 @@ internal sealed class StreamGenerator(Random r, TypeFamily f, bool signed, bool 
             .ToList();
         var specific = faults.Where(x => x.Code is not (DbspNet.Sql.Compiler.IngestErrorCode.WrongType or DbspNet.Sql.Compiler.IngestErrorCode.ArrowType)).ToList();
         var (column, code) = specific.Count > 0 && r.Next(2) == 0 ? specific[r.Next(specific.Count)] : faults[r.Next(faults.Count)];
-        var index = r.Next(push.Changes.Count);
+        var index = unique[r.Next(unique.Count)];
         var changes = push.Changes.ToList();
         var bad = (object?[])changes[index].Row.Clone();
         if (!arrow)

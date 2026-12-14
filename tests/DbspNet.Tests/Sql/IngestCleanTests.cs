@@ -23,6 +23,10 @@ namespace DbspNet.Tests.Sql;
 /// </summary>
 public class IngestCleanTests
 {
+    // The contract under DBSPNET_INGEST_ERRORS=reject, where a row error fails its whole batch
+    // (docs/design-data-errors.md); quarantine, the default, is IngestQuarantineTests'.
+    public IngestCleanTests() => DbspNet.Sql.Compiler.IngestErrorPolicyMode.Current = DbspNet.Sql.Compiler.IngestErrorPolicy.Reject;
+
     private static LogicalPlan Plan(string sql, params string[] ddl)
     {
         var resolver = new Resolver(new Catalog());

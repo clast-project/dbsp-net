@@ -241,6 +241,8 @@ internal sealed class CheckpointedSerialEngine : IProgramEngine
 
     public SortedDictionary<string, long> View(string view) => Cells.Canonical(_program.Outputs[view].CurrentView);
 
+    public SortedDictionary<string, long> Errors() => Cells.Canonical(_program.Outputs[ErrorView.Name].CurrentView);
+
     /// <summary>Events carried out so far.</summary>
     public int Executed { get; private set; }
 
@@ -361,6 +363,8 @@ internal sealed class CheckpointedParallelEngine : IProgramEngine
     }
 
     public SortedDictionary<string, long> View(string view) => Cells.Canonical(_program.Outputs[view].CurrentView);
+
+    public SortedDictionary<string, long> Errors() => Cells.Canonical(_program.Outputs[ErrorView.Name].CurrentView);
 
     /// <summary>Events carried out so far.</summary>
     public int Executed { get; private set; }

@@ -62,6 +62,9 @@ internal abstract class RunnerProgram
     /// <summary>The state-attribution section (DBSPNET_STATE_ATTRIBUTION, serial programs only), or null.</summary>
     public virtual string? StateAttributionReport() => null;
 
+    /// <summary>The program's ingest errors: its policy and counters (docs/design-data-errors.md).</summary>
+    internal abstract IngestErrorSink IngestErrors { get; }
+
     /// <summary>Compiles the program again into fresh state (<c>ProgramRunner.RecoverAsync</c>), or
     /// null when it was not compiled from SQL. The function holds no reference to this program.</summary>
     public abstract Func<RunnerProgram>? Rebuilder { get; }
@@ -87,6 +90,8 @@ internal abstract class RunnerProgram
             program.Rebuild is { } rebuild ? () => new Serial(rebuild()) : null;
 
         public override CompiledProgram SerialProgram => program;
+
+        internal override IngestErrorSink IngestErrors => program.ErrorSink;
 
         public override long TickCount => program.Circuit.TickCount;
 
@@ -140,6 +145,8 @@ internal abstract class RunnerProgram
             program.Rebuild is { } rebuild ? () => new Parallel(rebuild()) : null;
 
         public override ParallelCompiledProgram ParallelProgram => program;
+
+        internal override IngestErrorSink IngestErrors => program.ErrorSink;
 
         public override void Dispose() => program.Dispose();
 
@@ -195,18 +202,34 @@ internal abstract class RunnerProgram
     {
         public override SqlSchema Schema => table.Schema;
 
-        public override void PushArrow(RecordBatch batch, ReadOnlySpan<long> weights) => table.PushArrow(batch, weights);
+        public override string Name => table.Name;
+
+        public override void PushArrow(VersionBatch batch) =>
+            DbspNet.Arrow.ArrowExtensions.PushArrow(table, batch.Batch, batch.Weights, batch.WeightErrors);
 
         public override void DiscardQueued() => table.DiscardQueued();
+
+        internal override IngestSource? Source
+        {
+            set => table.Source = value;
+        }
     }
 
     private sealed class ShardedInput(ShardedTableInput table) : RunnerInput
     {
         public override SqlSchema Schema => table.Schema;
 
-        public override void PushArrow(RecordBatch batch, ReadOnlySpan<long> weights) => table.PushArrow(batch, weights);
+        public override string Name => table.Name;
+
+        public override void PushArrow(VersionBatch batch) =>
+            DbspNet.Arrow.ArrowExtensions.PushArrow(table, batch.Batch, batch.Weights, batch.WeightErrors);
 
         public override void DiscardQueued() => table.DiscardQueued();
+
+        internal override IngestSource? Source
+        {
+            set => table.Source = value;
+        }
     }
 
     private sealed class SerialOutput(ProgramOutput output) : RunnerOutput
@@ -245,11 +268,19 @@ internal abstract class RunnerInput
 {
     public abstract SqlSchema Schema { get; }
 
-    public abstract void PushArrow(RecordBatch batch, ReadOnlySpan<long> weights);
+    /// <summary>The table's name.</summary>
+    public abstract string Name { get; }
+
+    /// <summary>Push one batch of a version: its rows, weights, and the weights its connector found
+    /// malformed. Under quarantine its bad rows go to <c>error_view</c> (docs/design-data-errors.md).</summary>
+    public abstract void PushArrow(VersionBatch batch);
 
     /// <summary>Drop every push queued since the last step: a version rejected after its first
     /// batches were pushed leaves the program as it was.</summary>
     public abstract void DiscardQueued();
+
+    /// <summary>The version being pushed, for its error rows' metadata; null between versions.</summary>
+    internal abstract IngestSource? Source { set; }
 }
 
 /// <summary>One output view of a <see cref="RunnerProgram"/>: the full current view and

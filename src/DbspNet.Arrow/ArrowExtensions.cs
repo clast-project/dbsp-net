@@ -261,7 +261,8 @@ public static class ArrowExtensions
         ArgumentNullException.ThrowIfNull(batch);
         ValidateWeights(batch, weights);
         input.PushDecoded(DecodeCore(
-            input.Schema, batch, weights.ToArray(), strings ?? DefaultIngestStrings, input.Name, input.AppendOnly));
+            input.Schema, batch, weights.ToArray(), strings ?? DefaultIngestStrings, input.Name, input.AppendOnly,
+            input.Errors.NewFaults()));
     }
 
     /// <summary>Zero-copy push: <see cref="PushArrow(TableInput, RecordBatch, StringDecoding?)"/>
@@ -288,13 +289,90 @@ public static class ArrowExtensions
     /// </summary>
     /// <param name="strings">How VARCHAR cells take their bytes; <c>null</c> means
     /// <see cref="StringDecoding.Copy"/>.</param>
-    public static List<(object?[] Values, long Weight)> DecodeArrowDeltas(
+    /// <remarks>Under <see cref="IngestErrorPolicy.Quarantine"/> (the input's policy) a bad row is
+    /// left out of the result, which carries it (<see cref="DecodedDeltas"/>): pushing the result with
+    /// <see cref="TableInput.Push"/> logs it in <c>error_view</c> in the same tick as the good rows.
+    /// A batch error, or under reject a row error, throws.</remarks>
+    public static DecodedDeltas DecodeArrowDeltas(
         this TableInput input, RecordBatch batch, ReadOnlySpan<long> weights, StringDecoding? strings = null)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(batch);
         ValidateWeights(batch, weights);
-        return DecodeCore(input.Schema, batch, weights.ToArray(), strings ?? DefaultIngestStrings, input.Name, input.AppendOnly);
+        return DecodeCore(
+            input.Schema, batch, weights.ToArray(), strings ?? DefaultIngestStrings, input.Name, input.AppendOnly,
+            input.Errors.NewFaults());
+    }
+
+    /// <summary><see cref="DecodeArrowDeltas"/> with some rows' weights already found malformed
+    /// (<paramref name="faults"/>, their weights 0): a weight column read before the data.</summary>
+    internal static DecodedDeltas DecodeArrowDeltas(
+        TableInput input, RecordBatch batch, long[] weights, RowFaults? faults, StringDecoding? strings = null) =>
+        DecodeCore(input.Schema, batch, weights, strings ?? DefaultIngestStrings, input.Name, input.AppendOnly, faults);
+
+    /// <summary>
+    /// A runner's push of one source batch whose weights the connector has read, some found
+    /// malformed (<paramref name="weightErrors"/>, their weights 0): under reject the first fails
+    /// the batch, under quarantine each is one of the batch's bad rows.
+    /// </summary>
+    internal static void PushArrow(
+        TableInput input, RecordBatch batch, long[] weights, IReadOnlyList<InputContractException>? weightErrors)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ValidateWeights(batch, weights);
+        CheckShape(batch, input.Schema, input.Name);
+        var faults = WeightFaults(input.Errors, weightErrors);
+        input.PushDecoded(DecodeCore(input.Schema, batch, weights, DefaultIngestStrings, input.Name, input.AppendOnly, faults));
+    }
+
+    /// <summary>The sharded counterpart of <see cref="PushArrow(TableInput, RecordBatch, long[], IReadOnlyList{InputContractException}?)"/>.</summary>
+    internal static void PushArrow(
+        ShardedTableInput input, RecordBatch batch, long[] weights, IReadOnlyList<InputContractException>? weightErrors)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ValidateWeights(batch, weights);
+        var schema = input.Schema;
+        CheckShape(batch, schema, input.Name);
+        var faults = WeightFaults(input.Errors, weightErrors);
+        object?[][] Decode(int from, int count)
+        {
+            var columns = new object?[schema.Count][];
+            for (var c = 0; c < columns.Length; c++)
+            {
+                columns[c] = ExtractChecked(batch, schema, c, from, count, DefaultIngestStrings, input.Name, faults);
+            }
+
+            return columns;
+        }
+
+        input.PushColumnBlocks(batch.Length, weights, Decode, decoded: true, faults);
+    }
+
+    /// <summary>The decode half of <see cref="PushArrow(TableInput, RecordBatch, long[], IReadOnlyList{InputContractException}?)"/>,
+    /// for a runner that decodes on one thread and pushes on another: the result carries its bad
+    /// rows, which <see cref="TableInput.PushDecoded"/> logs.</summary>
+    internal static DecodedDeltas DecodeArrowDeltas(
+        TableInput input, RecordBatch batch, long[] weights, IReadOnlyList<InputContractException>? weightErrors)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ValidateWeights(batch, weights);
+        CheckShape(batch, input.Schema, input.Name);
+        return DecodeCore(
+            input.Schema, batch, weights, DefaultIngestStrings, input.Name, input.AppendOnly,
+            WeightFaults(input.Errors, weightErrors));
+    }
+
+    // The collector for a push whose connector found malformed weights: under reject (no collector)
+    // the first is thrown, the batch's shape having passed.
+    private static RowFaults? WeightFaults(IngestErrorSink errors, IReadOnlyList<InputContractException>? weightErrors)
+    {
+        var faults = errors.NewFaults();
+        foreach (var e in weightErrors ?? [])
+        {
+            RowFaults.Report(faults, RowFaults.WeightOrder, e);
+        }
+
+        return faults;
     }
 
     private static void ValidateWeights(RecordBatch batch, ReadOnlySpan<long> weights)
@@ -327,24 +405,27 @@ public static class ArrowExtensions
 
         // Decoded in row blocks inside the parallel row build, not as whole-batch boxed columns:
         // a whole column is an object?[rowCount] on the large-object heap (design-chunked-deltas §8).
+        var faults = input.Errors.NewFaults();
         object?[][] Decode(int from, int count)
         {
             var columns = new object?[schema.Count][];
             for (var c = 0; c < columns.Length; c++)
             {
-                columns[c] = ExtractChecked(batch, schema, c, from, count, decoding, input.Name);
+                columns[c] = ExtractChecked(batch, schema, c, from, count, decoding, input.Name, faults);
             }
 
             return columns;
         }
 
-        // The decoder has checked every cell (ExtractChecked); the build checks NULLs and weights.
-        input.PushColumnBlocks(batch.Length, weights.ToArray(), Decode, decoded: true);
+        // The decoder has checked every cell (ExtractChecked); the build checks NULLs and weights,
+        // skips the bad rows, and logs them once, whichever thread decoded them.
+        input.PushColumnBlocks(batch.Length, weights.ToArray(), Decode, decoded: true, faults);
     }
 
     private static void PushArrowCore(
         TableInput input, RecordBatch batch, long[]? weights, StringDecoding strings) =>
-        input.PushDecoded(DecodeCore(input.Schema, batch, weights, strings, input.Name, input.AppendOnly));
+        input.PushDecoded(DecodeCore(
+            input.Schema, batch, weights, strings, input.Name, input.AppendOnly, input.Errors.NewFaults()));
 
     /// <summary>
     /// The batch errors (docs/design-data-errors.md): the batch's arity, and each column's Arrow type
@@ -381,12 +462,13 @@ public static class ArrowExtensions
     /// <see cref="CheckShape"/>.
     /// </summary>
     private static object?[] ExtractChecked(
-        RecordBatch batch, SqlSchema schema, int column, int from, int count, StringDecoding strings, string table)
+        RecordBatch batch, SqlSchema schema, int column, int from, int count, StringDecoding strings, string table,
+        RowFaults? faults)
     {
         var array = batch.Column(column);
         var type = schema[column].Type;
         var cells = ArrowColumns.Extract(array, type, from, count, strings);
-        ArrowColumns.CheckIngest(array, type, from, count, cells, table, schema[column].Name);
+        ArrowColumns.CheckIngest(array, type, from, count, cells, table, schema[column].Name, faults, column);
         return cells;
     }
 
@@ -397,15 +479,16 @@ public static class ArrowExtensions
     /// the batch, as the sharded path's do, and report its position in the batch. The rows are pushed
     /// with <see cref="TableInput.PushDecoded"/>, which checks nothing again.
     /// </summary>
-    private static List<(object?[] Values, long Weight)> DecodeCore(
-        SqlSchema schema, RecordBatch batch, long[]? weights, StringDecoding strings, string table, bool appendOnly)
+    private static DecodedDeltas DecodeCore(
+        SqlSchema schema, RecordBatch batch, long[]? weights, StringDecoding strings, string table, bool appendOnly,
+        RowFaults? faults)
     {
         var columnCount = schema.Count;
         CheckShape(batch, schema, table);
 
         var rowCount = batch.Length;
 
-        var deltas = new List<(object?[] Values, long Weight)>(rowCount);
+        var deltas = new DecodedDeltas(rowCount);
         var hasWeights = weights is not null;
         var perColumn = new object?[columnCount][];
         var notNull = Enumerable.Range(0, columnCount).Where(c => !schema[c].Type.Nullable).ToArray();
@@ -419,7 +502,7 @@ public static class ArrowExtensions
             var count = Math.Min(BlockRows, rowCount - block);
             for (var c = 0; c < columnCount; c++)
             {
-                perColumn[c] = ExtractChecked(batch, schema, c, block, count, strings, table);
+                perColumn[c] = ExtractChecked(batch, schema, c, block, count, strings, table, faults);
             }
 
             for (var r = 0; r < count; r++)
@@ -428,21 +511,25 @@ public static class ArrowExtensions
                 var weight = hasWeights ? weights![i] : 1L;
                 if (weight < 0 && appendOnly)
                 {
-                    throw IngestErrors.Row(
+                    RowFaults.Report(faults, RowFaults.WeightOrder, IngestErrors.Row(
                         IngestErrorCode.AppendOnlyDelete,
-                        "a delete (negative weight) was pushed to a table declared append_only", table, column: null, i);
+                        "a delete (negative weight) was pushed to a table declared append_only", table, column: null, i));
                 }
 
                 foreach (var c in notNull)
                 {
                     if (perColumn[c][r] is null)
                     {
-                        throw IngestErrors.Row(
-                            IngestErrorCode.NullInNotNull, "NULL pushed to a NOT NULL column", table, schema[c].Name, i);
+                        RowFaults.Report(faults, c, IngestErrors.Row(
+                            IngestErrorCode.NullInNotNull, "NULL pushed to a NOT NULL column", table, schema[c].Name, i));
+                        break;
                     }
                 }
 
-                if (weight == 0)
+                // A bad row (any check above, a cell, or a malformed weight found before the decode)
+                // is skipped, its cells kept for its error row.
+                var bad = faults is not null && faults.IsBad(i);
+                if (weight == 0 && !bad)
                 {
                     continue;
                 }
@@ -453,10 +540,23 @@ public static class ArrowExtensions
                     row[c] = perColumn[c][r];
                 }
 
+                if (bad)
+                {
+                    faults!.Attach(i, row, weight);
+                    continue;
+                }
+
                 deltas.Add((row, weight));
             }
         }
 
+        // The bad rows ride with the rows to their push, which logs them; a clean decode's collector
+        // goes back for the next.
+        deltas.Faults = faults is { Any: true } ? faults : null;
+        if (deltas.Faults is null)
+        {
+            faults?.Release();
+        }
         return deltas;
     }
 }

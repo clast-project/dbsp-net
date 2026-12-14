@@ -24,6 +24,10 @@ namespace DbspNet.Tests.Connectors;
 /// </summary>
 public sealed class IngestRejectionRunnerTests
 {
+    // The contract under DBSPNET_INGEST_ERRORS=reject, where a row error fails its whole batch
+    // (docs/design-data-errors.md); quarantine, the default, is IngestQuarantineTests'.
+    public IngestRejectionRunnerTests() => DbspNet.Sql.Compiler.IngestErrorPolicyMode.Current = DbspNet.Sql.Compiler.IngestErrorPolicy.Reject;
+
     private static readonly string[] ProgramSql =
     [
         "CREATE TABLE t (a INT NOT NULL, b INT NOT NULL)",

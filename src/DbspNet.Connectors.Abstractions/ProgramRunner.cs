@@ -150,8 +150,27 @@ public sealed class ProgramRunner
                 nameof(checkpoint));
         }
 
+        // The ingest-error policy rides in every checkpoint, and a restore under another is refused:
+        // replaying the journal would quarantine (or reject) different rows (docs/design-data-errors.md).
+        if (checkpoint is SnapshotCheckpointStore store)
+        {
+            store.ProgramMetadata[SnapshotCheckpointStore.IngestErrorsMetadataKey] =
+                IngestErrorPolicyMode.Name(program.IngestErrors.Policy);
+        }
+
+        _errorLog.Attach(program.IngestErrors);
         _sinceSnapshot.Start();
     }
+
+    // Each ingest error, logged at a rate limit (as Feldera does).
+    private readonly IngestErrorLog _errorLog = new(line => IngestErrorWriter(line));
+
+    /// <summary>Where the runner's ingest-error log lines go: standard error. Tests capture them.</summary>
+    internal static Action<string> IngestErrorWriter { get; set; } = line => Console.Error.WriteLine(line);
+
+    /// <summary>Each source table's ingest errors (row errors plus rejected batches), its late rows,
+    /// and its last error message, since the program was compiled or recovered.</summary>
+    public IReadOnlyList<IngestErrorStat> IngestErrorStats() => _program.IngestErrors.Stats();
 
     /// <summary>When each batch is made durable; <see cref="CheckpointPolicy.EveryBatch"/> unless
     /// the runner was created with another policy.</summary>
@@ -396,7 +415,9 @@ public sealed class ProgramRunner
             // The old program first: its state (and a parallel program's workers) is released
             // before the new one is built, so a recovery does not hold two copies.
             _program.Dispose();
+            _errorLog.Detach(_program.IngestErrors);
             _program = rebuild();
+            _errorLog.Attach(_program.IngestErrors);
             Program = _program.SerialProgram;
             ParallelProgram = _program.ParallelProgram;
             foreach (var b in _inputs)
@@ -492,9 +513,28 @@ public sealed class ProgramRunner
                     $"replaying tick {t.Tick}: source '{t.Source}' returned a version ending at {offset}, but the journal recorded {t.Offset}");
             }
 
-            await foreach (var vb in batch.Content.WithCancellation(cancellationToken).ConfigureAwait(false))
+            var source = new IngestSource(b.Connector.Name, offset);
+            b.TableInput.Source = source;
+            try
             {
-                b.TableInput.PushArrow(vb.Batch, vb.Weights);
+                await foreach (var vb in batch.Content.WithCancellation(cancellationToken).ConfigureAwait(false))
+                {
+                    b.TableInput.PushArrow(vb);
+                    source.RowBase += vb.Batch.Length;
+                }
+            }
+            catch (InputContractException e)
+            {
+                // The tick was taken; only a policy other than the one it ran under rejects it now.
+                throw new InvalidDataException(
+                    $"replaying tick {t.Tick}: source '{t.Source}' at {offset} is now rejected ({e.Message}); "
+                    + $"this program runs under DBSPNET_INGEST_ERRORS={IngestErrorPolicyMode.Name(_program.IngestErrors.Policy)}, "
+                    + "and a journal must be replayed under the policy it was written under",
+                    e);
+            }
+            finally
+            {
+                b.TableInput.Source = null;
             }
 
             _program.Step();
@@ -710,12 +750,16 @@ public sealed class ProgramRunner
                 {
                     long pushTicks = 0;
                     long rows = 0;
+
+                    // The version, for the metadata of the error rows its pushes log.
+                    var source = new IngestSource(b.Connector.Name, batch.Offset.Serialize());
+                    b.TableInput.Source = source;
                     await foreach (var vb in batch.Content.WithCancellation(cancellationToken).ConfigureAwait(false))
                     {
                         touched = true;
                         if (_profile is null)
                         {
-                            b.TableInput.PushArrow(vb.Batch, vb.Weights);
+                            b.TableInput.PushArrow(vb);
                         }
                         else
                         {
@@ -725,7 +769,7 @@ public sealed class ProgramRunner
                             }
 
                             var p0 = Stopwatch.GetTimestamp();
-                            b.TableInput.PushArrow(vb.Batch, vb.Weights);
+                            b.TableInput.PushArrow(vb);
                             pushTicks += Stopwatch.GetTimestamp() - p0;
                             if (DbspNet.Core.Circuit.AllocCensus.Enabled)
                             {
@@ -733,7 +777,11 @@ public sealed class ProgramRunner
                             }
                             rows += vb.Batch.Length;
                         }
+
+                        source.RowBase += vb.Batch.Length;
                     }
+
+                    b.TableInput.Source = null;
 
                     if (_profile is not null)
                     {
@@ -773,9 +821,11 @@ public sealed class ProgramRunner
                     AccumulateIncrementalChanges();
                     AccumulateChangelogs();
                 }
-                catch (InputContractException) when (!stepping)
+                catch (InputContractException e) when (!stepping)
                 {
+                    b.TableInput.Source = null;
                     b.TableInput.DiscardQueued();
+                    _program.IngestErrors.CountRejected(b.TableInput.Name, e);
                     throw;
                 }
                 catch (Exception e) when (touched)

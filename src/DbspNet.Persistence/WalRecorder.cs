@@ -93,7 +93,21 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         _fs = walFs;
         _snapshotFs = snapshotFs;
         _planFingerprint = WalManifest.ComputePlanFingerprint(compiled);
+
+        // A program that reads error_view holds its rows as state: they are recorded and replayed as
+        // a table's are (a replayed source push carries only its good rows). The plan fingerprint
+        // stays over the source tables.
+        var inputs = new Dictionary<string, TableInput>(compiled.Inputs, StringComparer.Ordinal);
+        if (compiled is CompiledProgram { ErrorInput: { } errorInput })
+        {
+            inputs[ErrorView.Name] = errorInput;
+        }
+
+        _inputs = inputs;
     }
+
+    // Every input the WAL records: the source tables, and error_view's when the program reads it.
+    private readonly IReadOnlyDictionary<string, TableInput> _inputs;
 
     /// <summary>
     /// Convenience factory for the local-filesystem case. Equivalent to
@@ -200,7 +214,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
 
         foreach (var table in _writers.Keys)
         {
-            var schema = _compiled.Inputs[table].Schema;
+            var schema = _inputs[table].Schema;
             var buffer = _tickBuffers[table];
             var delta = MaterialiseTickBuffer(schema, buffer);
             _writers[table].Writer.WriteDelta(delta);
@@ -295,7 +309,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         // cleanup of the orphan files.
         foreach (var seg in pruned)
         {
-            foreach (var table in _compiled.Inputs.Keys)
+            foreach (var table in _inputs.Keys)
             {
                 await _fs.DeleteAsync(SegmentKey(table, seg.Id), cancellationToken).ConfigureAwait(false);
             }
@@ -365,7 +379,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
 
     private void SubscribeToInputs()
     {
-        foreach (var (table, input) in _compiled.Inputs)
+        foreach (var (table, input) in _inputs)
         {
             _tickBuffers[table] = new Dictionary<StructuralRow, long>();
             var local = table;
@@ -407,7 +421,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
 
     private async ValueTask OpenWritersAsync(CancellationToken cancellationToken)
     {
-        foreach (var (table, input) in _compiled.Inputs)
+        foreach (var (table, input) in _inputs)
         {
             var dataSchema = ArrowSchemaBridge.ToArrow(input.Schema);
             var schemaWithWeight = ArrowIpcExtensions.AppendWeightField(dataSchema);
@@ -439,7 +453,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         var readers = new Dictionary<string, (ArrowStreamReader Reader, IRandomAccessFile File, Stream Stream)>(StringComparer.Ordinal);
         try
         {
-            foreach (var table in _compiled.Inputs.Keys)
+            foreach (var table in _inputs.Keys)
             {
                 var key = SegmentKey(table, segment.Id);
                 if (!await _fs.ExistsAsync(key, cancellationToken).ConfigureAwait(false))
@@ -501,7 +515,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
                         }
 
                         memory.Position = 0;
-                        _compiled.Inputs[table].ReadArrowStream(memory);
+                        _inputs[table].ReadArrowStream(memory);
                     }
                 }
 
@@ -549,7 +563,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
 
     private void ValidateTablesMatch(WalManifest manifest)
     {
-        var current = _compiled.Inputs.Keys.OrderBy(k => k, StringComparer.Ordinal).ToArray();
+        var current = _inputs.Keys.OrderBy(k => k, StringComparer.Ordinal).ToArray();
         var recorded = manifest.Tables.OrderBy(k => k, StringComparer.Ordinal).ToArray();
         if (!current.SequenceEqual(recorded, StringComparer.Ordinal))
         {
@@ -576,7 +590,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         var manifest = new WalManifest(
             WalManifest.CurrentSchemaVersion,
             _planFingerprint,
-            _compiled.Inputs.Keys.OrderBy(k => k, StringComparer.Ordinal).ToArray(),
+            _inputs.Keys.OrderBy(k => k, StringComparer.Ordinal).ToArray(),
             snapshot);
         return manifest.WriteAsync(_fs, ManifestKey, cancellationToken);
     }

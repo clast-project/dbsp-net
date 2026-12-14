@@ -474,8 +474,8 @@ expect  = "killed"
 [[mutant]]
 id      = "ingest-arrow-utf8-row-misnamed"
 file    = "src/DbspNet.Arrow/ArrowColumns.cs"
-find    = "                if (FirstInvalidUtf8(s, from, n) is var bad and >= 0)"
-replace = "                if (FirstInvalidUtf8(s, from, n) is var bad and >= 0 && (bad = 0) == 0)"
+find    = "                    Bad(faults, columnIndex, table, column, IngestErrorCode.InvalidUtf8, Utf8Message(s.GetBytes(bad)), bad);"
+replace = "                    Bad(faults, columnIndex, table, column, IngestErrorCode.InvalidUtf8, Utf8Message(s.GetBytes(bad)), 0);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
 expect  = "killed"
 
@@ -493,8 +493,8 @@ expect  = "killed"
 [[mutant]]
 id      = "ingest-object-utf8-unchecked"
 file    = "src/DbspNet.Sql/Compiler/InputContract.cs"
-find    = "                if (!System.Text.Unicode.Utf8.IsValid(((Utf8String)v).Span))"
-replace = "                if (false)"
+find    = "                if (IngestValidation.FirstInvalidUtf8(((Utf8String)v).Span) is var bad and >= 0)"
+replace = "                if (IngestValidation.FirstInvalidUtf8(((Utf8String)v).Span) is var bad and >= 0 && false)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
 expect  = "killed"
 
@@ -557,8 +557,8 @@ expect  = "killed"
 [[mutant]]
 id      = "ingest-sharded-columns-skip-cells"
 file    = "src/DbspNet.Sql/Compiler/ParallelStructuralCompiledQuery.cs"
-find    = "        _contract.CheckColumns(columns, weights, rowCount, firstRow: 0, cells: !decoded);"
-replace = "        _contract.CheckColumns(columns, weights, rowCount, firstRow: 0, cells: false);"
+find    = "        _contract.CheckColumns(columns, weights, rowCount, firstRow: 0, cells: !decoded, faults);"
+replace = "        _contract.CheckColumns(columns, weights, rowCount, firstRow: 0, cells: false, faults);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests|FullyQualifiedName~DbspNet.Tests.Sql.InputContractTests"
 expect  = "killed"
 
@@ -568,8 +568,8 @@ expect  = "killed"
 [[mutant]]
 id      = "ingest-ipc-stream-pushed-per-batch"
 file    = "src/DbspNet.Arrow/ArrowIpc.cs"
-find    = "                    encoded.Add(input.EncodeDecoded(DecodeBatch(input, batch)));"
-replace = "                    input.PushDecoded(DecodeBatch(input, batch));"
+find    = "                    encoded.Add(input.EncodeDecoded(decoded));"
+replace = "                    input.PushDecoded(decoded);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests"
 expect  = "killed"
 
@@ -584,8 +584,8 @@ expect  = "killed"
 [[mutant]]
 id      = "ingest-runner-rejection-poisons"
 file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
-find    = "                catch (InputContractException) when (!stepping)"
-replace = "                catch (InputContractException) when (!stepping && false)"
+find    = "                catch (InputContractException e) when (!stepping)"
+replace = "                catch (InputContractException e) when (!stepping && false)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.IngestRejectionRunnerTests"
 expect  = "killed"
 
@@ -600,8 +600,8 @@ expect  = "killed"
 [[mutant]]
 id      = "ingest-pipeline-rejection-poisons"
 file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
-find    = "                catch (InputContractException) when (!stepping)"
-replace = "                catch (InputContractException) when (!stepping && false)"
+find    = "                catch (InputContractException e) when (!stepping)"
+replace = "                catch (InputContractException e) when (!stepping && false)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.IngestRejectionRunnerTests"
 expect  = "killed"
 
@@ -646,4 +646,86 @@ file    = "src/DbspNet.Persistence/WalRecorder.cs"
 find    = "            void Discarded() => _tickBuffers[local].Clear();"
 replace = "            void Discarded() => _ = _tickBuffers[local];"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderTests"
+expect  = "killed"
+
+# =============================================================================================
+# PR 3, error_view (docs/design-data-errors.md, "The error output"; "Ingest: row errors, then a
+# policy"): the quarantine split, the error row's content, the policy in the snapshot and the
+# LATENESS row. The direct tests (IngestQuarantineTests, QuarantineRunnerTests) or the gate's
+# quarantine run (RandomProgramTests.IngestErrors_AreQuarantined_*) must kill each.
+
+# ---------------------------------------------------------------------------------------------
+# The quarantine split: a bad row is skipped, every good row pushed, on each path
+
+[[mutant]]
+id      = "quarantine-object-push-keeps-the-bad-row"
+file    = "src/DbspNet.Sql/Compiler/CompiledQuery.cs"
+find    = "                faults!.Attach(row++, vs, w);\n                continue;"
+replace = "                faults!.Attach(row, vs, w);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestQuarantineTests|FullyQualifiedName~DbspNet.Tests.Connectors.QuarantineRunnerTests|FullyQualifiedName~RandomProgramTests.IngestErrors_AreQuarantined"
+expect  = "killed"
+
+[[mutant]]
+id      = "quarantine-arrow-decode-keeps-the-bad-row"
+file    = "src/DbspNet.Arrow/ArrowExtensions.cs"
+find    = "                var bad = faults is not null && faults.IsBad(i);"
+replace = "                var bad = false;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestQuarantineTests|FullyQualifiedName~DbspNet.Tests.Connectors.QuarantineRunnerTests|FullyQualifiedName~RandomProgramTests.IngestErrors_AreQuarantined"
+expect  = "killed"
+
+[[mutant]]
+id      = "quarantine-sharded-keeps-the-holes"
+file    = "src/DbspNet.Sql/Compiler/ParallelStructuralCompiledQuery.cs"
+find    = "                if (!faults.IsBad(i))\n                {\n                    keys[pushed] = keys[i];"
+replace = "                if (!faults.IsBad(i) || true)\n                {\n                    keys[pushed] = keys[i];"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestQuarantineTests|FullyQualifiedName~DbspNet.Tests.Connectors.QuarantineRunnerTests|FullyQualifiedName~RandomProgramTests.IngestErrors_AreQuarantined"
+expect  = "killed"
+
+[[mutant]]
+id      = "quarantine-under-reject-too"
+file    = "src/DbspNet.Sql/Compiler/IngestQuarantine.cs"
+find    = "        Policy == IngestErrorPolicy.Quarantine ? Interlocked.Exchange(ref _spare, null) ?? new RowFaults(this) : null;"
+replace = "        Interlocked.Exchange(ref _spare, null) ?? new RowFaults(this);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestQuarantineTests|FullyQualifiedName~DbspNet.Tests.Sql.IngestCleanTests|FullyQualifiedName~RandomProgramTests.IngestErrors_AreRejectedCleanly"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# The error row's content: the row's position in its version, its weight
+
+[[mutant]]
+id      = "error-row-position-ignores-the-version"
+file    = "src/DbspNet.Sql/Compiler/IngestQuarantine.cs"
+find    = "            var values = ErrorRows.Ingest(table, schema, rowBase + row, e, source);"
+replace = "            var values = ErrorRows.Ingest(table, schema, row, e, source);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestQuarantineTests|FullyQualifiedName~DbspNet.Tests.Connectors.QuarantineRunnerTests|FullyQualifiedName~RandomProgramTests.IngestErrors_AreQuarantined"
+expect  = "killed"
+
+[[mutant]]
+id      = "error-row-weight-always-one"
+file    = "src/DbspNet.Sql/Compiler/IngestQuarantine.cs"
+find    = "            WriteNullable(w, \"weight\", weight);"
+replace = "            WriteNullable(w, \"weight\", (long?)1);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestQuarantineTests|FullyQualifiedName~DbspNet.Tests.Connectors.QuarantineRunnerTests|FullyQualifiedName~RandomProgramTests.IngestErrors_AreQuarantined"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# The policy in the snapshot: a restore under the other is refused
+
+[[mutant]]
+id      = "snapshot-policy-not-compared"
+file    = "src/DbspNet.Connectors.Abstractions/ICheckpointStore.cs"
+find    = "            && !string.Equals(written, running, StringComparison.Ordinal))"
+replace = "            && false)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestQuarantineTests|FullyQualifiedName~DbspNet.Tests.Connectors.QuarantineRunnerTests|FullyQualifiedName~RandomProgramTests.IngestErrors_AreQuarantined"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# LATENESS: a late row is an error_view row too
+
+[[mutant]]
+id      = "lateness-late-row-not-logged"
+file    = "src/DbspNet.Sql/Compiler/IngestQuarantine.cs"
+find    = "        if (late.IsEmpty)\n        {\n            return ZSet<StructuralRow, Z64>.Empty;"
+replace = "        if (true)\n        {\n            return ZSet<StructuralRow, Z64>.Empty;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestQuarantineTests|FullyQualifiedName~DbspNet.Tests.Connectors.QuarantineRunnerTests|FullyQualifiedName~RandomProgramTests.IngestErrors_AreQuarantined"
 expect  = "killed"

@@ -254,4 +254,14 @@ public sealed record CompileOptions
     /// default while gated; program path only.
     /// </remarks>
     public bool EliminateDeadColumns { get; init; }
+
+    /// <summary>
+    /// What an ingest row error does in the compiled circuit (docs/design-data-errors.md): null reads
+    /// <c>DBSPNET_INGEST_ERRORS</c> when the circuit is compiled. A program pins the value it read, so
+    /// a recovery rebuilds under the same policy.
+    /// </summary>
+    public IngestErrorPolicy? IngestErrors { get; init; }
+
+    /// <summary>The policy a compile under these options pins.</summary>
+    internal IngestErrorPolicy ResolvedIngestErrors => IngestErrors ?? IngestErrorPolicyMode.Current;
 }

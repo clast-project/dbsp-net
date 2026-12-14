@@ -49,6 +49,7 @@ internal static class ArrowProjection
         DbspNet.Arrow.ArrowExtensions.CheckShape(projected, schema, sourceName);
 
         var weights = new long[rowCount];
+        List<InputContractException>? weightErrors = null;
         if (byName.TryGetValue(CdfConfig.ChangeTypeColumn, out var changeIdx))
         {
             // Every row must name a change type the weights understand. An unknown, NULL or
@@ -65,15 +66,23 @@ internal static class ArrowProjection
             };
             for (var i = 0; i < rowCount; i++)
             {
-                weights[i] = kindOf(i) switch
+                var kind = kindOf(i);
+                switch (kind)
                 {
-                    CdfConfig.Insert or CdfConfig.UpdatePostimage => 1L,
-                    CdfConfig.Delete or CdfConfig.UpdatePreimage => -1L,
-                    var kind => throw IngestErrors.Row(
-                        IngestErrorCode.MalformedWeight,
-                        kind is null ? "NULL change type" : $"unknown change type '{kind}'",
-                        sourceName, CdfConfig.ChangeTypeColumn, i),
-                };
+                    case CdfConfig.Insert or CdfConfig.UpdatePostimage:
+                        weights[i] = 1L;
+                        break;
+                    case CdfConfig.Delete or CdfConfig.UpdatePreimage:
+                        weights[i] = -1L;
+                        break;
+                    default:
+                        // A row error: the push rejects the batch with it or quarantines the row.
+                        (weightErrors ??= []).Add(IngestErrors.Row(
+                            IngestErrorCode.MalformedWeight,
+                            kind is null ? "NULL change type" : $"unknown change type '{kind}'",
+                            sourceName, CdfConfig.ChangeTypeColumn, i));
+                        break;
+                }
             }
         }
         else
@@ -81,6 +90,6 @@ internal static class ArrowProjection
             System.Array.Fill(weights, 1L);
         }
 
-        return new VersionBatch(projected, weights);
+        return new VersionBatch(projected, weights) { WeightErrors = weightErrors };
     }
 }

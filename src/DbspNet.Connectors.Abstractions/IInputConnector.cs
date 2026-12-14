@@ -68,4 +68,11 @@ public sealed record InputBatch(
 
 /// <summary>One Arrow batch of a version, with its matching signed per-row weights
 /// (<c>Weights.Length == Batch.Length</c>).</summary>
-public readonly record struct VersionBatch(RecordBatch Batch, long[] Weights);
+public readonly record struct VersionBatch(RecordBatch Batch, long[] Weights)
+{
+    /// <summary>The rows whose weight the connector could not read (a NULL or unknown change type),
+    /// each a <c>malformed_weight</c> row error, their weights left 0. The push decides what they do:
+    /// under reject the first fails the batch, under quarantine each row goes to <c>error_view</c>
+    /// (docs/design-data-errors.md).</summary>
+    public IReadOnlyList<DbspNet.Sql.Compiler.InputContractException>? WeightErrors { get; init; }
+}

@@ -20,6 +20,10 @@ namespace DbspNet.Tests.Sql;
 /// </summary>
 public class InputContractTests
 {
+    // The contract under DBSPNET_INGEST_ERRORS=reject, where a row error fails its whole batch
+    // (docs/design-data-errors.md); quarantine, the default, is IngestQuarantineTests'.
+    public InputContractTests() => DbspNet.Sql.Compiler.IngestErrorPolicyMode.Current = DbspNet.Sql.Compiler.IngestErrorPolicy.Reject;
+
     private const string Ddl = "CREATE TABLE a (k INT NOT NULL, v BIGINT NOT NULL, n BIGINT)";
     private const string AppendDdl = "CREATE TABLE w (k INT NOT NULL, v BIGINT) WITH ('append_only' = 'true')";
 
@@ -556,17 +560,22 @@ public class InputContractTests
     }
 
     [Fact]
-    public void UnknownOrNullChangeType_IsRejected()
+    public void UnknownOrNullChangeType_IsAMalformedWeightRowError()
     {
+        // The projection records it on the batch; the push rejects or quarantines the row.
         var unknown = ChangeBatch(new StringArray.Builder().Append("upsert").Build());
-        var e = Assert.Throws<InputContractException>(
-            () => DbspNet.Connectors.EngineeredWood.ArrowProjection.Project(unknown, CdfSchema, CdfArrow, "src"));
+        var e = Assert.Single(DbspNet.Connectors.EngineeredWood.ArrowProjection.Project(unknown, CdfSchema, CdfArrow, "src").WeightErrors!);
         Assert.Equal("src", e.Table);
+        Assert.Equal(IngestErrorCode.MalformedWeight, e.Code);
+        Assert.Equal(0, e.Row);
         Assert.Contains("upsert", e.Message);
 
         var missing = ChangeBatch(new StringArray.Builder().AppendNull().Build());
-        Assert.Throws<InputContractException>(
-            () => DbspNet.Connectors.EngineeredWood.ArrowProjection.Project(missing, CdfSchema, CdfArrow, "src"));
+        Assert.Contains("NULL change type", Assert.Single(
+            DbspNet.Connectors.EngineeredWood.ArrowProjection.Project(missing, CdfSchema, CdfArrow, "src").WeightErrors!).Message);
+
+        var good = ChangeBatch(new StringArray.Builder().Append("insert").Build());
+        Assert.Null(DbspNet.Connectors.EngineeredWood.ArrowProjection.Project(good, CdfSchema, CdfArrow, "src").WeightErrors);
     }
 
     [Fact]

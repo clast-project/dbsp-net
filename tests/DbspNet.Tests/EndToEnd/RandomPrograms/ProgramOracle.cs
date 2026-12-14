@@ -28,6 +28,10 @@ internal sealed record Outcome(string? Divergence, string? AgreedError, IReadOnl
     /// <summary>Each rejected push's code and delivery (<c>invalid_utf8, Arrow</c>), once per push.</summary>
     public IReadOnlyList<string> RejectedCodes { get; init; } = [];
 
+    /// <summary>Under quarantine: each quarantined row's code and delivery, once per row; every
+    /// engine's <c>error_view</c> held it.</summary>
+    public IReadOnlyList<string> QuarantinedCodes { get; init; } = [];
+
     public bool Diverged => Divergence is not null;
 }
 
@@ -59,8 +63,16 @@ internal static class ProgramOracle
         try
         {
             var statements = program.Statements.ToList();
-            var viewSet = new HashSet<string>(program.Views.Select(v => v.Name), StringComparer.Ordinal);
+
+            // error_view is an output of every program engine, so its rows are compared too.
+            var viewSet = new HashSet<string>(program.Views.Select(v => v.Name), StringComparer.Ordinal) { ErrorView.Name };
             var oracle = new BatchOracle(program);
+
+            // The ingest-error policy the engines compile under (the caller's, else the default):
+            // under quarantine a push's row errors go to error_view and its good rows are pushed.
+            var quarantine = IngestErrorPolicyMode.Current == IngestErrorPolicy.Quarantine;
+            var expectedErrors = new SortedDictionary<string, long>(StringComparer.Ordinal);
+            var quarantinedCodes = new List<string>();
 
             var serial = new SerialProgramEngine(SqlProgram.Compile(statements, viewSet, dialect: program.Family.Dialect));
             engines.Add(serial);
@@ -111,6 +123,12 @@ internal static class ProgramOracle
                 {
                     // The ingest family delivers some pushes as one Arrow batch, built once for every engine.
                     var arrow = push.Arrow ? IngestFaults.Batch(push, IngestFaults.Schema(program.Family, push.Table)) : default;
+                    // The push's planted error: its code (the generator's own violations are a NULL
+                    // in c or a delete from append_only d), and the row it is in.
+                    var code = push.Expected ?? (push.Table == "c" ? IngestErrorCode.NullInNotNull : IngestErrorCode.AppendOnlyDelete);
+                    var badRow = push.Fault is { } fault ? push.Changes.Select(c => c.Row).ToList().FindIndex(x => ReferenceEquals(x, fault.Row)) : 0;
+                    var quarantined = push.Violates && quarantine && IngestErrors.KindOf(code) == IngestErrorKind.Row;
+                    var rejects = push.Violates && !quarantined;
                     foreach (var e in engines.Where(e => e.HasTable(push.Table)))
                     {
                         InputContractException? rejected = null;
@@ -130,29 +148,31 @@ internal static class ProgramOracle
                             rejected = ex;
                         }
 
-                        if (push.Violates && rejected is null)
+                        if (rejects && rejected is null)
                         {
                             return Diverge($"tick {t}: {e.Label} accepted a push that breaks the input contract ({push.Table})");
                         }
 
-                        if (!push.Violates && rejected is not null)
+                        if (!rejects && rejected is not null)
                         {
-                            return Diverge($"tick {t}: {e.Label} rejected a well-formed push to {push.Table}: {rejected.Message}");
+                            return Diverge(quarantined
+                                ? $"tick {t}: {e.Label} rejected a push to {push.Table} whose row error quarantine logs: {rejected.Message}"
+                                : $"tick {t}: {e.Label} rejected a well-formed push to {push.Table}: {rejected.Message}");
                         }
 
-                        if (push.Expected is { } code && rejected is not null && rejected.Code != code)
+                        if (push.Expected is { } expectedCode && rejected is not null && rejected.Code != expectedCode)
                         {
                             return Diverge($"tick {t}: {e.Label} rejected the push to {push.Table} with "
-                                + $"{(rejected.Code is { } got ? IngestErrors.Name(got) : "no code")}, not {IngestErrors.Name(code)}: {rejected.Message}");
+                                + $"{(rejected.Code is { } got ? IngestErrors.Name(got) : "no code")}, not {IngestErrors.Name(expectedCode)}: {rejected.Message}");
                         }
 
-                        if (push.Violates)
+                        if (rejects)
                         {
                             rejections++;
                         }
                     }
 
-                    if (push.Expected is { } planted)
+                    if (push.Expected is { } planted && rejects)
                     {
                         rejectedCodes.Add($"{IngestErrors.Name(planted)} ({IngestErrors.KindOf(planted).ToString().ToLowerInvariant()} error, {(push.Arrow ? "Arrow" : "object?[]")})");
                     }
@@ -160,6 +180,19 @@ internal static class ProgramOracle
                     if (!push.Violates)
                     {
                         oracle.Push(push.Table, push.Changes);
+                    }
+                    else if (quarantined)
+                    {
+                        // The good rows only; the bad one is an error_view row at +1, whatever its weight.
+                        oracle.Push(push.Table, push.Changes.Where((_, i) => i != badRow).ToList());
+                        if (serial.HasTable(push.Table))
+                        {
+                            Cells.AddInto(expectedErrors, new SortedDictionary<string, long>(StringComparer.Ordinal)
+                            {
+                                [Cells.RowKey([ErrorKey(push.Table, code, push.Changes[badRow].Weight, badRow)])] = 1,
+                            });
+                            quarantinedCodes.Add($"{IngestErrors.Name(code)} ({(push.Arrow ? "Arrow" : "object?[]")})");
+                        }
                     }
                 }
 
@@ -253,6 +286,28 @@ internal static class ProgramOracle
                     return Diverge(sb.ToString());
                 }
 
+                // error_view: the serial program's rows are the planted ones (table, code, weight and
+                // position, read back from each row), and every other engine's equal the serial
+                // program's (a single-query engine's over the tables it reads).
+                var serialErrors = serial.Errors();
+                var gotErrors = Cells.Canonical(Decode(serial.ErrorRows));
+                if (!Cells.Same(expectedErrors, gotErrors))
+                {
+                    return Diverge($"tick {t}, error_view: serial program ≠ the planted row errors\n" + Cells.Diff(expectedErrors, gotErrors));
+                }
+
+                foreach (var e in engines.Where(e => !ReferenceEquals(e, serial)))
+                {
+                    var want = new SortedDictionary<string, long>(
+                        serialErrors.Where(kv => e.HasTable(ErrorTable(kv.Key))).ToDictionary(kv => kv.Key, kv => kv.Value),
+                        StringComparer.Ordinal);
+                    var got = e.Errors();
+                    if (!Cells.Same(want, got))
+                    {
+                        return Diverge($"tick {t}, error_view: {e.Label} ≠ serial program\n" + Cells.Diff(want, got));
+                    }
+                }
+
                 nonEmpty = expected.Values.Count(x => x.Count > 0);
                 foreach (var v in oracle.Views)
                 {
@@ -275,6 +330,7 @@ internal static class ProgramOracle
                 NonEmptyViews = nonEmpty,
                 OrderDependent = orderDependent,
                 RejectedCodes = rejectedCodes,
+                QuarantinedCodes = quarantinedCodes,
                 ChaosEvents = engines.OfType<CheckpointedSerialEngine>().Sum(e => e.Executed)
                     + engines.OfType<CheckpointedParallelEngine>().Sum(e => e.Executed),
             };
@@ -289,6 +345,30 @@ internal static class ProgramOracle
             }
 
             SignedInputsMode.Reset();
+        }
+    }
+
+    // An error row as the oracle checks it: its table, the code its message starts with, and the
+    // weight and position its metadata records.
+    private static string ErrorKey(string table, IngestErrorCode code, long? weight, long? row) =>
+        FormattableString.Invariant($"{table} {IngestErrors.Name(code)} weight={weight?.ToString(CultureInfo.InvariantCulture) ?? "null"} row={row?.ToString(CultureInfo.InvariantCulture) ?? "null"}");
+
+    // The table of a canonical error_view row key: its first cell, (s'table', ...).
+    private static string ErrorTable(string key) => key[3..key.IndexOf('\'', 3)];
+
+    // The serial program's error_view rows as ErrorKeys, read back from the row (independently of
+    // the engine's own formatting: the message's leading code and the metadata's JSON).
+    private static IEnumerable<(object?[] Values, long Weight)> Decode(DbspNet.Core.Collections.ZSet<DbspNet.Core.Collections.StructuralRow, DbspNet.Core.Algebra.Z64> rows)
+    {
+        foreach (var (row, w) in rows)
+        {
+            var table = row[0]!.ToString()!;
+            var message = row[1]!.ToString()!;
+            using var json = System.Text.Json.JsonDocument.Parse(row[2]!.ToString()!);
+            var meta = json.RootElement;
+            var code = Enum.GetValues<IngestErrorCode>().Single(c => message.StartsWith(IngestErrors.Name(c) + ":", StringComparison.Ordinal));
+            long? Number(string name) => meta.GetProperty(name).ValueKind == System.Text.Json.JsonValueKind.Null ? null : meta.GetProperty(name).GetInt64();
+            yield return ([ErrorKey(table, code, Number("weight"), Number("row"))], w.Value);
         }
     }
 
@@ -595,6 +675,11 @@ internal sealed class Coverage
         foreach (var code in o.RejectedCodes)
         {
             Add("ingest rejection: " + code);
+        }
+
+        foreach (var code in o.QuarantinedCodes)
+        {
+            Add("ingest quarantine: " + code);
         }
 
         if (o.OrderDependent > 0)

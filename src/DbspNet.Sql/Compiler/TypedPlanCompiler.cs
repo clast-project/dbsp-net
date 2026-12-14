@@ -85,6 +85,12 @@ public static partial class TypedPlanCompiler
         TypedNode? topNode = null;
         object? outputHandle = null;
 
+        // The query's error_view rows (docs/design-data-errors.md), as the structural compile's: an
+        // input and an output port of their own. A typed query has no LATENESS.
+        var errors = new IngestErrorSink(IngestErrorPolicyMode.Current);
+        InputHandle<ZSet<StructuralRow, Z64>>? errorInput = null;
+        OutputHandle<ZSet<StructuralRow, Z64>>? errorOutput = null;
+
         try
         {
             var circuit = RootCircuit.Build(builder =>
@@ -93,7 +99,16 @@ public static partial class TypedPlanCompiler
                 topNode = TryCompileNode(plan, ctx)
                     ?? throw new UnsupportedPlanException();
                 outputHandle = InvokeOutput(builder, topNode.RowType, topNode.Stream);
+                (errorInput, var errorStream) = builder.ZSetInput<StructuralRow, Z64>();
+                errorOutput = builder.Output(errorStream);
             });
+
+            errors.Push = errorInput!.Push;
+            errors.Discard = errorInput.Discard;
+            foreach (var input in inputs.Values)
+            {
+                input.Errors = errors;
+            }
 
             var factory = TypedRowEmitter.BuildBoxedFactory(topNode!.Schema)
                 ?? throw new InvalidOperationException(
@@ -105,7 +120,11 @@ public static partial class TypedPlanCompiler
 
             compiled = new TypedCompiledQuery(
                 circuit, inputs, topNode.Schema, topNode.RowType,
-                currentGetter, currentReader, weightOf);
+                currentGetter, currentReader, weightOf)
+            {
+                ErrorRows = new QueryErrorRows(() => errorOutput!.Current, []),
+                ErrorSink = errors,
+            };
             return true;
         }
         catch (UnsupportedPlanException)
@@ -169,8 +188,17 @@ public static partial class TypedPlanCompiler
                 var top = TryCompileNode(plan, ctx) ?? throw new UnsupportedPlanException();
                 InvokeNamedOutput(builder, top.RowType, top.Stream, OutputPortName);
                 topNode = top;
+                var (_, errorStream) = builder.ZSetInput<StructuralRow, Z64>(ErrorView.Name);
+                builder.Output(errorStream, ErrorView.Name + ":out");
             });
             circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
+
+            var errors = new IngestErrorSink(compileOptions.ResolvedIngestErrors);
+            var errorInput = circuit.ShardedInput<StructuralRow, Z64>(
+                ErrorView.Name, row => StablePartitionHash.OfWholeRow(row, ErrorView.Schema));
+            var errorOutput = circuit.ShardedOutput<StructuralRow, Z64>(ErrorView.Name + ":out");
+            errors.Push = errorInput.Push;
+            errors.Discard = errorInput.Discard;
 
             var outputRowType = topNode!.RowType;
             var outputSchema = topNode.Schema;
@@ -182,7 +210,7 @@ public static partial class TypedPlanCompiler
             foreach (var (tableName, m) in meta)
             {
                 var ingestor = BuildParallelIngestor(circuit, tableName, m.RowType, m.Schema, m.Factory);
-                inputs[tableName] = new TypedTableInput(m.Schema, m.RowType, ingestor, tableName, m.AppendOnly);
+                inputs[tableName] = new TypedTableInput(m.Schema, m.RowType, ingestor, tableName, m.AppendOnly, errors);
             }
 
             var shardedOutput = InvokeShardedOutput(circuit, outputRowType, OutputPortName);
@@ -204,7 +232,11 @@ public static partial class TypedPlanCompiler
             }
 
             compiled = new ParallelTypedCompiledQuery(
-                circuit, inputs, outputSchema, outputRowType, currentGetter, currentReader, weightOf, disjointGather);
+                circuit, inputs, outputSchema, outputRowType, currentGetter, currentReader, weightOf, disjointGather)
+            {
+                ErrorRows = new QueryErrorRows(() => errorOutput.Current, []),
+                ErrorSink = errors,
+            };
             return true;
         }
         catch (UnsupportedPlanException)

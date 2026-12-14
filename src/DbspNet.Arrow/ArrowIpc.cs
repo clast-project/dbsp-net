@@ -93,6 +93,10 @@ public static class ArrowIpcExtensions
         // only once the whole stream has passed: the same peak as pushing batch by batch, since the
         // pushes stay queued until the next step anyway.
         var encoded = new List<DbspNet.Core.Collections.ZSet<DbspNet.Core.Collections.StructuralRow, DbspNet.Core.Algebra.Z64>>();
+
+        // Under quarantine, the stream's bad rows, at their positions in the stream: logged once the
+        // whole stream has passed, with its good rows (a batch error still rejects the whole stream).
+        DbspNet.Sql.Compiler.RowFaults? faults = null;
         long firstRow = 0;
         while (reader.ReadNextRecordBatch() is { } batch)
         {
@@ -100,7 +104,12 @@ public static class ArrowIpcExtensions
             {
                 try
                 {
-                    encoded.Add(input.EncodeDecoded(DecodeBatch(input, batch)));
+                    var decoded = DecodeBatch(input, batch);
+                    encoded.Add(input.EncodeDecoded(decoded));
+                    if (decoded.Faults is { } batchFaults)
+                    {
+                        (faults ??= new DbspNet.Sql.Compiler.RowFaults()).AddAll(batchFaults, firstRow);
+                    }
                 }
                 catch (DbspNet.Sql.Compiler.InputContractException e) when (e.Row is { } row && firstRow > 0)
                 {
@@ -118,6 +127,7 @@ public static class ArrowIpcExtensions
             input.PushEncoded(zset);
         }
 
+        input.LogFaults(faults);
         return total;
     }
 
@@ -145,8 +155,9 @@ public static class ArrowIpcExtensions
 
     private static void IngestBatch(TableInput input, RecordBatch batch) => input.PushDecoded(DecodeBatch(input, batch));
 
-    // One IPC batch decoded and checked (its weight column split off), not yet pushed.
-    private static List<(object?[] Values, long Weight)> DecodeBatch(TableInput input, RecordBatch batch)
+    // One IPC batch decoded and checked (its weight column split off), not yet pushed; under
+    // quarantine it carries its bad rows.
+    private static DbspNet.Sql.Compiler.DecodedDeltas DecodeBatch(TableInput input, RecordBatch batch)
     {
         if (TryStripWeightColumn(batch, input.Schema.Count, input.Name, out var rowsBatch, out var weightArray))
         {
@@ -155,7 +166,9 @@ public static class ArrowIpcExtensions
                 // Batch errors first (docs/design-data-errors.md): the data columns' shapes before
                 // any weight value, so a wrong Arrow type is not reported as a NULL weight.
                 ArrowExtensions.CheckShape(rowsBatch, input.Schema, input.Name);
-                return input.DecodeArrowDeltas(rowsBatch, ReadWeights(weightArray, input.Name));
+                var faults = input.Errors.NewFaults();
+                return ArrowExtensions.DecodeArrowDeltas(
+                    input, rowsBatch, ReadWeights(weightArray, input.Name, faults), faults);
             }
         }
 
@@ -209,8 +222,9 @@ public static class ArrowIpcExtensions
         return true;
     }
 
-    /// <summary>The weight column's values: a NULL weight is a row error.</summary>
-    private static long[] ReadWeights(Int64Array weightArray, string table)
+    /// <summary>The weight column's values: a NULL weight is a row error, thrown under reject
+    /// (<paramref name="faults"/> null), else recorded with the row's weight left 0.</summary>
+    private static long[] ReadWeights(Int64Array weightArray, string table, DbspNet.Sql.Compiler.RowFaults? faults)
     {
         var weights = new long[weightArray.Length];
         var values = weightArray.Values;
@@ -220,9 +234,10 @@ public static class ArrowIpcExtensions
             // (docs/input-contract.md row H).
             if (weightArray.IsNull(i))
             {
-                throw DbspNet.Sql.Compiler.IngestErrors.Row(
+                DbspNet.Sql.Compiler.RowFaults.Report(faults, DbspNet.Sql.Compiler.RowFaults.WeightOrder, DbspNet.Sql.Compiler.IngestErrors.Row(
                     DbspNet.Sql.Compiler.IngestErrorCode.MalformedWeight,
-                    "NULL weight in an Arrow IPC batch", table, WeightFieldName, i);
+                    "NULL weight in an Arrow IPC batch", table, WeightFieldName, i));
+                continue;
             }
 
             weights[i] = values[i];

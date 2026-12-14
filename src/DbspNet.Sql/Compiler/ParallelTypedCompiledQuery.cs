@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
+using DbspNet.Core.Collections;
 using DbspNet.Sql.Plan;
 
 namespace DbspNet.Sql.Compiler;
@@ -18,6 +19,17 @@ namespace DbspNet.Sql.Compiler;
 /// </remarks>
 public sealed class ParallelTypedCompiledQuery : IDisposable
 {
+    /// <summary>The <c>error_view</c> rows of the last tick (see <see cref="CompiledQuery.Errors"/>).</summary>
+    public ZSet<StructuralRow, Z64> Errors => ErrorRows?.Current ?? ZSet<StructuralRow, Z64>.Empty;
+
+    internal QueryErrorRows? ErrorRows { get; init; }
+
+    /// <summary>The query's ingest errors: its policy and counters.</summary>
+    internal IngestErrorSink? ErrorSink { get; init; }
+
+    /// <summary>Each source table's ingest errors so far.</summary>
+    public IReadOnlyList<IngestErrorStat> IngestErrorStats() => ErrorSink?.Stats() ?? [];
+
     private readonly Func<object> _currentZSetGetter;
     private readonly Func<object, IEnumerable<KeyValuePair<object, Z64>>> _currentReader;
     private readonly Func<object?[], Z64> _outputWeightOf;

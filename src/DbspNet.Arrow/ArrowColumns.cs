@@ -610,15 +610,25 @@ internal static class ArrowColumns
     /// Ingest only: restore reads bytes the engine wrote.
     /// </summary>
     internal static void CheckIngest(
-        IArrowArray array, SqlType type, int from, int n, object?[] cells, string table, string column)
+        IArrowArray array, SqlType type, int from, int n, object?[] cells, string table, string column,
+        RowFaults? faults = null, int columnIndex = 0)
     {
+        // Under reject (faults null) the first error throws; under quarantine each bad cell is
+        // recorded and the scan goes on. (A static helper, not a capturing local function: a closure
+        // would allocate on every call, bad cell or not.)
         switch (type)
         {
             case SqlVarcharType when ValidateUtf8 && array is StringArray s:
-                if (FirstInvalidUtf8(s, from, n) is var bad and >= 0)
+                for (var start = from; start < from + n;)
                 {
-                    throw IngestErrors.Row(
-                        IngestErrorCode.InvalidUtf8, "VARCHAR column holds a cell that is not valid UTF-8", table, column, bad);
+                    var bad = FirstInvalidUtf8(s, start, from + n - start);
+                    if (bad < 0)
+                    {
+                        break;
+                    }
+
+                    Bad(faults, columnIndex, table, column, IngestErrorCode.InvalidUtf8, Utf8Message(s.GetBytes(bad)), bad);
+                    start = bad + 1;
                 }
 
                 break;
@@ -627,8 +637,7 @@ internal static class ArrowColumns
                 {
                     if (!l.IsNull(i) && !System.Text.Unicode.Utf8.IsValid(l.GetBytes(i)))
                     {
-                        throw IngestErrors.Row(
-                            IngestErrorCode.InvalidUtf8, "VARCHAR column holds a cell that is not valid UTF-8", table, column, i);
+                        Bad(faults, columnIndex, table, column, IngestErrorCode.InvalidUtf8, Utf8Message(l.GetBytes(i)), i);
                     }
                 }
 
@@ -638,10 +647,11 @@ internal static class ArrowColumns
                 {
                     if (cells[i] is Decimal128 v && !IngestValidation.FitsPrecision(v.Mantissa, d.Precision))
                     {
-                        throw IngestErrors.Row(
+                        Bad(
+                            faults, columnIndex, table, column,
                             IngestErrorCode.DecimalPrecision,
                             $"DECIMAL value with mantissa {v.Mantissa} does not fit DECIMAL({d.Precision}, {d.Scale})",
-                            table, column, from + i);
+                            from + i);
                     }
                 }
 
@@ -654,8 +664,7 @@ internal static class ArrowColumns
                     {
                         if (values[i] is < TemporalRange.MinDays or > TemporalRange.MaxDays && !dates.IsNull(i))
                         {
-                            throw IngestErrors.Row(
-                                IngestErrorCode.DateOutOfRange, IngestValidation.DateMessage(values[i]), table, column, i);
+                            Bad(faults, columnIndex, table, column, IngestErrorCode.DateOutOfRange, IngestValidation.DateMessage(values[i]), i);
                         }
                     }
 
@@ -670,7 +679,7 @@ internal static class ArrowColumns
                         var message = array is TimestampArray ts
                             ? IngestValidation.TimestampMessage(ts.Values[from + i], UnitName(((TimestampType)ts.Data.DataType).Unit))
                             : IngestValidation.TimestampMessage(t.Microseconds, "µs, from INT96");
-                        throw IngestErrors.Row(IngestErrorCode.TimestampOutOfRange, message, table, column, from + i);
+                        Bad(faults, columnIndex, table, column, IngestErrorCode.TimestampOutOfRange, message, from + i);
                     }
                 }
 
@@ -680,16 +689,24 @@ internal static class ArrowColumns
                 {
                     if (cells[i] is Time64 t && !IngestValidation.InDay(t.Microseconds))
                     {
-                        throw IngestErrors.Row(
+                        Bad(
+                            faults, columnIndex, table, column,
                             IngestErrorCode.TimeOutOfRange,
                             IngestValidation.TimeMessage(times.Values[from + i], UnitName(((Time64Type)times.Data.DataType).Unit)),
-                            table, column, from + i);
+                            from + i);
                     }
                 }
 
                 break;
         }
     }
+
+    private static void Bad(
+        RowFaults? faults, int columnIndex, string table, string column, IngestErrorCode code, string message, long row) =>
+        RowFaults.Report(faults, columnIndex, IngestErrors.Row(code, message, table, column, row));
+
+    private static string Utf8Message(ReadOnlySpan<byte> bytes) =>
+        $"VARCHAR value is not valid UTF-8 at byte {IngestValidation.FirstInvalidUtf8(bytes)}";
 
     // ---- Build: DbspNet typed object?[] → Arrow column ----
 

@@ -66,6 +66,20 @@ public sealed class CompiledProgram : ICompiledCircuit
     private bool? _usesClock;
 
     public TableInput Table(string name) => Inputs[name];
+
+    /// <summary>The built-in <c>error_view</c>'s input, when something reads it (an output on it, or
+    /// a view over it); null otherwise. Not in <see cref="Inputs"/>: only the engine writes it. A WAL
+    /// records it, as it does a table.</summary>
+    internal TableInput? ErrorInput { get; init; }
+
+    /// <summary>The program's ingest errors: its policy and counters.</summary>
+    internal IngestErrorSink ErrorSink { get; init; } = new(IngestErrorPolicy.Reject);
+
+    /// <summary>The policy the program was compiled under (docs/design-data-errors.md).</summary>
+    public IngestErrorPolicy IngestErrors => ErrorSink.Policy;
+
+    /// <summary>Each source table's ingest errors and late rows so far.</summary>
+    public IReadOnlyList<IngestErrorStat> IngestErrorStats() => ErrorSink.Stats();
 }
 
 /// <summary>

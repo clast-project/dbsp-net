@@ -28,6 +28,10 @@ internal interface IProgramEngine : IDisposable
     void Step();
 
     SortedDictionary<string, long> View(string view);
+
+    /// <summary>Every <c>error_view</c> row so far (docs/design-data-errors.md): a program's output on
+    /// it, a single-query engine's queries' error deltas summed.</summary>
+    SortedDictionary<string, long> Errors();
 }
 
 /// <summary>The serial program compile (<see cref="SqlProgram.Compile"/>): what the server runs at W=1.</summary>
@@ -44,6 +48,11 @@ internal sealed class SerialProgramEngine(CompiledProgram program) : IProgramEng
     public void Step() => program.Step();
 
     public SortedDictionary<string, long> View(string view) => Cells.Canonical(program.Outputs[view].CurrentView);
+
+    public SortedDictionary<string, long> Errors() => Cells.Canonical(ErrorRows);
+
+    /// <summary>The program's <c>error_view</c> rows (the oracle compiles it with that output).</summary>
+    public ZSet<StructuralRow, Z64> ErrorRows => program.Outputs[ErrorView.Name].CurrentView;
 
     public void Dispose()
     {
@@ -65,6 +74,8 @@ internal sealed class ParallelProgramEngine(ParallelCompiledProgram program) : I
 
     public SortedDictionary<string, long> View(string view) => Cells.Canonical(program.Outputs[view].CurrentView);
 
+    public SortedDictionary<string, long> Errors() => Cells.Canonical(program.Outputs[ErrorView.Name].CurrentView);
+
     public void Dispose() => program.Dispose();
 }
 
@@ -74,7 +85,7 @@ internal sealed class ParallelProgramEngine(ParallelCompiledProgram program) : I
 /// </summary>
 internal sealed class SingleQueryEngine : IProgramEngine
 {
-    private readonly List<(string View, IQueryHandle Query, SortedDictionary<string, long> Integrated)> _views = [];
+    private readonly List<(string View, IQueryHandle Query, SortedDictionary<string, long> Integrated, SortedDictionary<string, long> Errors)> _views = [];
 
     private SingleQueryEngine(string label) => Label = label;
 
@@ -120,7 +131,7 @@ internal sealed class SingleQueryEngine : IProgramEngine
                     return null;
                 }
 
-                engine._views.Add((view.Name, handle, new SortedDictionary<string, long>(StringComparer.Ordinal)));
+                engine._views.Add((view.Name, handle, new SortedDictionary<string, long>(StringComparer.Ordinal), new SortedDictionary<string, long>(StringComparer.Ordinal)));
             }
 
             return engine;
@@ -180,7 +191,24 @@ internal sealed class SingleQueryEngine : IProgramEngine
         {
             v.Query.Step();
             Cells.AddInto(v.Integrated, v.Query.Delta());
+            Cells.AddInto(v.Errors, v.Query.ErrorDelta());
         }
+    }
+
+    // Each query logs the bad rows of the tables it reads, so a table two queries read has its rows
+    // in both, the same: one copy each (the larger count, which is the same in both).
+    public SortedDictionary<string, long> Errors()
+    {
+        var all = new SortedDictionary<string, long>(StringComparer.Ordinal);
+        foreach (var v in _views)
+        {
+            foreach (var (k, w) in v.Errors)
+            {
+                all[k] = Math.Max(all.GetValueOrDefault(k), w);
+            }
+        }
+
+        return all;
     }
 
     public SortedDictionary<string, long> View(string view) =>
@@ -205,6 +233,8 @@ internal sealed class SingleQueryEngine : IProgramEngine
         void Step();
 
         SortedDictionary<string, long> Delta();
+
+        SortedDictionary<string, long> ErrorDelta();
     }
 
     private sealed class StructuralHandle(CompiledQuery q) : IQueryHandle
@@ -218,6 +248,8 @@ internal sealed class SingleQueryEngine : IProgramEngine
         public void Step() => q.Step();
 
         public SortedDictionary<string, long> Delta() => Cells.Canonical(q.Current);
+
+        public SortedDictionary<string, long> ErrorDelta() => Cells.Canonical(q.Errors);
 
         public void Dispose()
         {
@@ -236,6 +268,8 @@ internal sealed class SingleQueryEngine : IProgramEngine
 
         public SortedDictionary<string, long> Delta() => Cells.Canonical(q.Current);
 
+        public SortedDictionary<string, long> ErrorDelta() => Cells.Canonical(q.Errors);
+
         public void Dispose()
         {
         }
@@ -253,6 +287,8 @@ internal sealed class SingleQueryEngine : IProgramEngine
 
         public SortedDictionary<string, long> Delta() => Cells.Canonical(q.Current);
 
+        public SortedDictionary<string, long> ErrorDelta() => Cells.Canonical(q.Errors);
+
         public void Dispose() => q.Dispose();
     }
 
@@ -267,6 +303,8 @@ internal sealed class SingleQueryEngine : IProgramEngine
         public void Step() => q.Step();
 
         public SortedDictionary<string, long> Delta() => Cells.Canonical(q.Current);
+
+        public SortedDictionary<string, long> ErrorDelta() => Cells.Canonical(q.Errors);
 
         public void Dispose() => q.Dispose();
     }

@@ -58,12 +58,16 @@ internal sealed class LatenessOperator<TRow> : IOperator, ISnapshotable, IIntros
     private bool _hasMax;
     private long _droppedCount;
 
+    // The rows dropped this tick, with their weights (error_view's late rows); null when nothing reads them.
+    private readonly Stream<ZSet<TRow, Z64>>? _late;
+
     public LatenessOperator(
         Stream<ZSet<TRow, Z64>> input,
         Stream<ZSet<TRow, Z64>> output,
         Func<TRow, long> monotone,
         long lateness,
-        MutableFrontier frontier)
+        MutableFrontier frontier,
+        Stream<ZSet<TRow, Z64>>? late = null)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(output);
@@ -79,6 +83,7 @@ internal sealed class LatenessOperator<TRow> : IOperator, ISnapshotable, IIntros
         _monotone = monotone;
         _lateness = lateness;
         _frontier = frontier;
+        _late = late;
     }
 
     /// <summary>Total rows dropped as late so far. Exposed for tests / observability.</summary>
@@ -104,6 +109,7 @@ internal sealed class LatenessOperator<TRow> : IOperator, ISnapshotable, IIntros
         if (delta.IsEmpty)
         {
             _output.SetCurrent(ZSet<TRow, Z64>.Empty);
+            _late?.SetCurrent(ZSet<TRow, Z64>.Empty);
             return;
         }
 
@@ -130,16 +136,19 @@ internal sealed class LatenessOperator<TRow> : IOperator, ISnapshotable, IIntros
         }
 
         var filtered = delta;
+        var late = ZSet<TRow, Z64>.Empty;
         if (anyLate)
         {
             // Drops only late rows, so the input count is a tight upper bound. Late rows are rare, so
             // only a tick that has one pays the copy; every other tick passes the delta through.
             var b = new ZSetBuilder<TRow, Z64>(delta.Count);
+            var dropped = _late is null ? null : new ZSetBuilder<TRow, Z64>();
             foreach (var (row, w) in delta)
             {
                 if (_monotone(row) < threshold)
                 {
                     _droppedCount++;
+                    dropped?.Add(row, w);
                     continue;
                 }
 
@@ -147,9 +156,11 @@ internal sealed class LatenessOperator<TRow> : IOperator, ISnapshotable, IIntros
             }
 
             filtered = b.Build();
+            late = dropped?.Build() ?? late;
         }
 
         _output.SetCurrent(filtered);
+        _late?.SetCurrent(late);
 
         if (sawAny && (!_hasMax || localMax > _maxSeen))
         {

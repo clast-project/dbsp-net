@@ -45,6 +45,27 @@ public static class StatefulOperators
     }
 
     /// <summary>
+    /// <see cref="EnforceLateness{TRow}"/> that also returns the rows it drops each tick, with their
+    /// weights (<c>error_view</c>'s late rows), and a reader of how many it has dropped so far.
+    /// </summary>
+    internal static (Stream<ZSet<TRow, Z64>> Output, Stream<ZSet<TRow, Z64>> Late, Func<long> Dropped) EnforceLatenessWithLate<TRow>(
+        this CircuitBuilder builder,
+        Stream<ZSet<TRow, Z64>> input,
+        Func<TRow, long> monotone,
+        long lateness,
+        MutableFrontier frontier)
+        where TRow : notnull
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        var output = new Stream<ZSet<TRow, Z64>>(ZSet<TRow, Z64>.Empty);
+        var late = new Stream<ZSet<TRow, Z64>>(ZSet<TRow, Z64>.Empty);
+        var op = new LatenessOperator<TRow>(input, output, monotone, lateness, frontier, late);
+        builder.AddRawOperator(op);
+        builder.JoinGlobalMax(op);
+        return (output, late, () => op.DroppedCount);
+    }
+
+    /// <summary>
     /// Temporal filter (the advancing-clock predicate): keep each input row
     /// only while the logical clock <paramref name="clock"/> lies inside the
     /// row's validity window — <c>now {&gt;|&gt;=} timeKey + appearOffset</c> and
