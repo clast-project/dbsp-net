@@ -362,6 +362,54 @@ public class IngestQuarantineTests
         }
     }
 
+    /// <summary>
+    /// Many bad UTF-8 cells in one block, alternately C3 and A9 (each invalid alone, valid joined, so a
+    /// check of the block's bytes as a whole cannot tell where they are), with a null and good cells
+    /// among them: past the first bad cell the scan goes cell by cell, and each bad row is logged once.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Targets))]
+    public void ArrowPush_ManyBadUtf8Cells_EachLoggedOnce(string target)
+    {
+        using var e = Make(target, "t", Ddl);
+        const int length = 40;
+        var a = new Int32Array.Builder();
+        var b = new StringArray.Builder();
+        var d = new Date32Array.Builder();
+        var bad = new List<int>();
+        for (var i = 0; i < length; i++)
+        {
+            a.Append(i);
+            d.Append(new DateTime(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            if (i % 10 == 9)
+            {
+                b.AppendNull();
+            }
+            else if (i % 10 == 0)
+            {
+                b.Append("ok" + i.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            else
+            {
+                b.Append(new byte[] { i % 2 == 0 ? (byte)0xC3 : (byte)0xA9 }.AsSpan());
+                bad.Add(i);
+            }
+        }
+
+        var batch = new RecordBatch.Builder()
+            .Append("a", true, a.Build())
+            .Append("b", true, b.Build())
+            .Append("d", true, d.Build())
+            .Build();
+        e.PushArrow(batch, Ones(length));
+        e.Step();
+
+        Assert.Equal(length - bad.Count, e.View.Count);
+        var rows = Rows(e.Errors);
+        Assert.Equal(bad, Positions(rows));
+        Assert.All(rows, r => AssertMessage(r.Message, IngestErrorCode.InvalidUtf8, "b"));
+    }
+
     /// <summary>A batch error (a column of the wrong Arrow type) still fails the whole push under
     /// quarantine, logs nothing, and leaves the table as it was; counted once in the stats only when a
     /// runner rejects a batch (a direct push throws to its caller).</summary>
@@ -469,10 +517,37 @@ public class IngestQuarantineTests
         Assert.Equal(("l", "late_row: Late row (column 'ts')", 1L), (row.Table, row.Message, row.Weight));
         Assert.Equal("""{"columns":{"ts":50,"x":7},"weight":1,"source":null,"offset":null,"row":null}""", row.Metadata);
         var stat = Assert.Single(e.Stats());
-        Assert.Equal(("l", 0L, 1L), (stat.Table, stat.IngestErrors, stat.LateRows));
+        Assert.Equal(("l", 0L, 1L, "late_row: Late row (column 'ts')"), (stat.Table, stat.IngestErrors, stat.LateRows, stat.LastError));
 
         e.Step();
         Assert.Single(Rows(e.Errors));
+    }
+
+    /// <summary>
+    /// A late row is its table's last error and is raised for the runner's log after the step that
+    /// dropped it, also in a program where nothing reads error_view; counted as a late row only.
+    /// </summary>
+    [Fact]
+    public void LateRow_IsTheLastError_AndLogged_WithNoErrorViewReader()
+    {
+        var p = SqlProgram.Compile(
+            ["CREATE TABLE l (ts BIGINT NOT NULL LATENESS 10, x INT NOT NULL)", "CREATE VIEW v AS SELECT ts, SUM(x) AS s FROM l GROUP BY ts"],
+            new HashSet<string>(["v"], StringComparer.Ordinal));
+        var logged = new List<(string, string)>();
+        p.ErrorSink.Logged += (t, m) => logged.Add((t, m));
+        p.Inputs["l"].Push([(new object?[] { 100L, 1 }, 1)]);
+        p.Step();
+        Assert.Empty(logged);
+
+        p.Inputs["l"].Push([(new object?[] { 50L, 7 }, 1), (new object?[] { 40L, 8 }, 1), (new object?[] { 95L, 2 }, 1)]);
+        p.Step();
+        Assert.Equal([("l", "late_row: Late row (column 'ts')"), ("l", "late_row: Late row (column 'ts')")], logged);
+        var stat = Assert.Single(p.IngestErrorStats());
+        Assert.Equal(("l", 0L, 2L, "late_row: Late row (column 'ts')"), (stat.Table, stat.IngestErrors, stat.LateRows, stat.LastError));
+
+        // Each drop is raised once: a step that drops nothing raises nothing.
+        p.Step();
+        Assert.Equal(2, logged.Count);
     }
 
     /// <summary>A view over error_view sees its rows, and does not feed it: its own rows are not error rows.</summary>

@@ -50,7 +50,11 @@ public sealed class CompiledQuery : ICompiledCircuit
     /// <summary>
     /// Convenience: push the queued deltas on every input, then commit one tick.
     /// </summary>
-    public void Step() => Circuit.Step();
+    public void Step()
+    {
+        Circuit.Step();
+        ErrorSink?.PublishLate();
+    }
 
     /// <summary>
     /// Convenience: advance the logical clock (<c>NOW()</c> for temporal filters)

@@ -345,9 +345,10 @@ runners, journal on and off, and the pipeline runner). Mutants: the `ingest-*` e
   the restored state.
 - **Counters.** `IngestErrorStats()` on every compile and runner, and `/stats` `ingestErrors`: per
   table its row errors plus the batches a runner rejected, its LATENESS-dropped rows, and its last
-  message. In memory: a recovery or a restart starts them at 0. Each error is logged to standard
-  error, rate-limited per table as Feldera's are (10 a minute, then "suppressed N ingest errors of
-  table 't' in the last Xs").
+  message (a late row's too, after the step that drops it, whether or not anything reads
+  `error_view`). In memory: a recovery or a restart starts them at 0. Each error, late rows
+  included, is logged to standard error, rate-limited per table as Feldera's are (10 a minute,
+  then "suppressed N ingest errors of table 't' in the last Xs").
 - **Cost.** A clean push takes an empty collector back from its sink, so the good path allocates
   nothing: the Nexmark B/ev gate measures +40 B per run (the first collector), 0 B/ev.
 

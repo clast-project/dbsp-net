@@ -51,7 +51,7 @@ internal sealed record RandomProgram(
     /// <param name="ingest">The gate's ingest family (docs/design-data-errors.md): pushes go as Arrow
     /// batches or <c>object?[]</c> rows, and some carry one row or batch error each
     /// (<see cref="StreamGenerator"/>).</param>
-    public static RandomProgram Generate(TypeFamily family, long seed, bool signed, bool ingest = false)
+    public static RandomProgram Generate(TypeFamily family, long seed, bool signed, bool ingest = false, bool quarantine = false)
     {
         // System.Random(int) is the legacy seeded algorithm: the same sequence on every runtime and
         // architecture, which is what makes a printed seed a reproduction.
@@ -67,7 +67,7 @@ internal sealed record RandomProgram(
             views.Add(new ProgramView("v2", v2, $"WITH v1 AS ({v1}) {v2}"));
         }
 
-        var ticks = new StreamGenerator(r, family, signed, ingest).Ticks();
+        var ticks = new StreamGenerator(r, family, signed, ingest, quarantine).Ticks();
         return new RandomProgram(family, seed, signed, views, ticks);
     }
 

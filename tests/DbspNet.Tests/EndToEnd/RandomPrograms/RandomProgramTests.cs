@@ -108,6 +108,43 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
             policy: IngestErrorPolicy.Quarantine);
 
     /// <summary>
+    /// A well-formed ingest-family stream stays well-formed under quarantine: applying what quarantine
+    /// applies of each push (all of a good one, all but the bad row of one with a row error, nothing
+    /// of a batch error or the generator's own violations) never takes a row's weight below zero. The
+    /// generator's bookkeeping must undo only the bad row of a quarantined push, not all of it.
+    /// </summary>
+    [Fact]
+    public void IngestStreams_StayWellFormed_UnderQuarantine()
+    {
+        var negative = new List<string>();
+        foreach (var f in TypeFamily.Ingest)
+        {
+            for (var i = 0; i < 1000; i++)
+            {
+                var program = RandomProgram.Generate(f, PrSeed + i, signed: false, ingest: true, quarantine: true);
+                var weights = new Dictionary<string, long>(StringComparer.Ordinal);
+                foreach (var push in program.Ticks.SelectMany(t => t))
+                {
+                    var applied = !push.Violates ? push.Changes
+                        : push.Fault is { } fault && IngestErrors.KindOf(fault.Code) == IngestErrorKind.Row
+                            ? push.Changes.Where(c => !ReferenceEquals(c.Row, fault.Row))
+                            : [];
+                    foreach (var (row, w) in applied)
+                    {
+                        var key = push.Table + "|" + Cells.RowKey(row);
+                        if ((weights[key] = weights.GetValueOrDefault(key) + w) < 0)
+                        {
+                            negative.Add($"{f.Name} seed {PrSeed + i}: {key}");
+                        }
+                    }
+                }
+            }
+        }
+
+        Assert.Empty(negative);
+    }
+
+    /// <summary>
     /// The PR seed's ingest-family streams plant every ingest error the gate covers, on each delivery
     /// it applies to: a generator change that stops planting one fails here, not silently.
     /// </summary>
@@ -160,6 +197,8 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
         string family, bool signedStream, bool chaos, string testName, bool ingest = false, IngestErrorPolicy? policy = null)
     {
         var f = TypeFamily.ByName(family);
+        // The stream's bookkeeping follows what the policy applies of a faulted push.
+        var quarantine = ingest && (policy ?? IngestErrorPolicyMode.Current) == IngestErrorPolicy.Quarantine;
         var settings = DbspNetSettings.Current;
         var count = chaos
             ? settings.RandomPrograms is { } n ? Math.Max(1, n / 4) : PrPrograms / 2
@@ -172,7 +211,7 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
         Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = Parallelism(settings) }, i =>
         {
             var seed = baseSeed + i;
-            var program = RandomProgram.Generate(f, seed, signedStream, ingest);
+            var program = RandomProgram.Generate(f, seed, signedStream, ingest, quarantine);
             var workers = Workers(seed);
             try
             {
@@ -214,7 +253,7 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
             IngestErrorPolicyMode.Current = shrinkPolicy;
         }
 
-        var failing = RandomProgram.Generate(f, firstSeed, signedStream, ingest);
+        var failing = RandomProgram.Generate(f, firstSeed, signedStream, ingest, quarantine);
         var failingPlan = chaos ? ChaosPlan.ForEngines(failing, Workers(firstSeed)) : null;
         var shrunk = ProgramOracle.Shrink(failing, Workers(firstSeed), failingPlan);
         string shrunkMessage;

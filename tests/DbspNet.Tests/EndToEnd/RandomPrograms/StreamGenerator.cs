@@ -24,7 +24,7 @@ namespace DbspNet.Tests.EndToEnd.RandomPrograms;
 /// their programs.
 /// </para>
 /// </summary>
-internal sealed class StreamGenerator(Random r, TypeFamily f, bool signed, bool ingest = false)
+internal sealed class StreamGenerator(Random r, TypeFamily f, bool signed, bool ingest = false, bool quarantine = false)
 {
     private readonly Dictionary<string, List<object?[]>> _live = new(StringComparer.Ordinal)
     {
@@ -183,10 +183,24 @@ internal sealed class StreamGenerator(Random r, TypeFamily f, bool signed, bool 
             return push with { Arrow = arrow };
         }
 
-        // Undo the bookkeeping of the push's rows, last change first (a push may insert a row and then
-        // delete it): a rejected push changes nothing.
+        var schema = IngestFaults.Schema(f, push.Table);
+        // Every (column, code) the table admits; half the time only the type-specific ones, so a
+        // family's one TIMESTAMP column is not drowned out by the wrong-type code every column admits.
+        var faults = Enumerable.Range(0, schema.Count)
+            .SelectMany(c => IngestFaults.Codes(schema[c].Type, arrow).Select(code => (Column: c, Code: code)))
+            .ToList();
+        var specific = faults.Where(x => x.Code is not (DbspNet.Sql.Compiler.IngestErrorCode.WrongType or DbspNet.Sql.Compiler.IngestErrorCode.ArrowType)).ToList();
+        var (column, code) = specific.Count > 0 && r.Next(2) == 0 ? specific[r.Next(specific.Count)] : faults[r.Next(faults.Count)];
+        var index = unique[r.Next(unique.Count)];
+
+        // Undo the bookkeeping the fault cancels. A rejected push changes nothing: each of its rows,
+        // last change first (a push may insert a row and then delete it). Under quarantine a row error
+        // drops only the bad row, the rest is applied; a batch error still rejects the whole push.
         var live = _live[push.Table];
-        foreach (var (row, w) in push.Changes.Reverse())
+        var dropsOnlyTheBadRow = quarantine
+            && DbspNet.Sql.Compiler.IngestErrors.KindOf(code) == DbspNet.Sql.Compiler.IngestErrorKind.Row;
+        var undone = dropsOnlyTheBadRow ? [push.Changes[index]] : push.Changes.AsEnumerable().Reverse();
+        foreach (var (row, w) in undone)
         {
             if (w > 0)
             {
@@ -201,15 +215,6 @@ internal sealed class StreamGenerator(Random r, TypeFamily f, bool signed, bool 
             }
         }
 
-        var schema = IngestFaults.Schema(f, push.Table);
-        // Every (column, code) the table admits; half the time only the type-specific ones, so a
-        // family's one TIMESTAMP column is not drowned out by the wrong-type code every column admits.
-        var faults = Enumerable.Range(0, schema.Count)
-            .SelectMany(c => IngestFaults.Codes(schema[c].Type, arrow).Select(code => (Column: c, Code: code)))
-            .ToList();
-        var specific = faults.Where(x => x.Code is not (DbspNet.Sql.Compiler.IngestErrorCode.WrongType or DbspNet.Sql.Compiler.IngestErrorCode.ArrowType)).ToList();
-        var (column, code) = specific.Count > 0 && r.Next(2) == 0 ? specific[r.Next(specific.Count)] : faults[r.Next(faults.Count)];
-        var index = unique[r.Next(unique.Count)];
         var changes = push.Changes.ToList();
         var bad = (object?[])changes[index].Row.Clone();
         if (!arrow)

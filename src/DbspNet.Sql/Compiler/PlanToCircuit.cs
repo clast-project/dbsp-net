@@ -484,7 +484,7 @@ public static partial class PlanToCircuit
         errors.Discard = discard;
         foreach (var source in late)
         {
-            errors.RegisterLate(source.Table, source.Dropped);
+            errors.RegisterLate(source.Table, source.Column, source.Dropped);
         }
     }
 

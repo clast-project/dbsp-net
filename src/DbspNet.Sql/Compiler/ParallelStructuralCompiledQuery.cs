@@ -68,7 +68,11 @@ public sealed class ParallelStructuralCompiledQuery : IDisposable
     public IReadOnlyList<IngestErrorStat> IngestErrorStats() => ErrorSink?.Stats() ?? [];
 
     /// <summary>Push the queued deltas on every replica, then commit one tick.</summary>
-    public void Step() => Circuit.Step();
+    public void Step()
+    {
+        Circuit.Step();
+        ErrorSink?.PublishLate();
+    }
 
     /// <summary>Advance the logical clock before the next <see cref="Step"/>.</summary>
     public void AdvanceClock(long microsSinceEpoch) => Circuit.AdvanceTime(microsSinceEpoch);
@@ -172,6 +176,7 @@ public sealed class ParallelCompiledProgram : IDisposable
     public void Step()
     {
         Circuit.Step();
+        ErrorSink.PublishLate();
         foreach (var output in Outputs.Values)
         {
             output.AfterStep();

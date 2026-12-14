@@ -46,7 +46,11 @@ public sealed class CompiledProgram : ICompiledCircuit
     public IReadOnlyDictionary<string, ProgramOutput> Outputs { get; }
 
     /// <summary>Commit queued input deltas and fire the whole circuit one tick.</summary>
-    public void Step() => Circuit.Step();
+    public void Step()
+    {
+        Circuit.Step();
+        ErrorSink.PublishLate();
+    }
 
     /// <summary>
     /// Advance the logical clock that <c>NOW()</c> reads, before the next <see cref="Step"/>

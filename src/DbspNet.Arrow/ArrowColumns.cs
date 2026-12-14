@@ -619,16 +619,23 @@ internal static class ArrowColumns
         switch (type)
         {
             case SqlVarcharType when ValidateUtf8 && array is StringArray s:
-                for (var start = from; start < from + n;)
                 {
-                    var bad = FirstInvalidUtf8(s, start, from + n - start);
+                    // One fast check of the whole block; past the first bad cell, cell by cell (calling
+                    // FirstInvalidUtf8 again on each suffix would be quadratic in the bad cells).
+                    var bad = FirstInvalidUtf8(s, from, n);
                     if (bad < 0)
                     {
                         break;
                     }
 
                     Bad(faults, columnIndex, table, column, IngestErrorCode.InvalidUtf8, Utf8Message(s.GetBytes(bad)), bad);
-                    start = bad + 1;
+                    for (var i = bad + 1; i < from + n; i++)
+                    {
+                        if (!s.IsNull(i) && !System.Text.Unicode.Utf8.IsValid(s.GetBytes(i)))
+                        {
+                            Bad(faults, columnIndex, table, column, IngestErrorCode.InvalidUtf8, Utf8Message(s.GetBytes(i)), i);
+                        }
+                    }
                 }
 
                 break;

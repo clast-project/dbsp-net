@@ -296,9 +296,12 @@ internal static class ErrorRows
     internal static object?[] Late(string table, Schema schema, string column, object?[] values, long weight) =>
         [
             Utf8String.Of(table),
-            Utf8String.Of($"{ErrorView.LateRowCode}: Late row (column '{column}')"),
+            Utf8String.Of(LateMessage(column)),
             Utf8String.Of(Metadata(schema, values, weight, source: null, offset: null, row: null)),
         ];
+
+    /// <summary>A late row's message: Feldera's "Late row", with the LATENESS column.</summary>
+    internal static string LateMessage(string column) => $"{ErrorView.LateRowCode}: Late row (column '{column}')";
 
     /// <summary>The metadata JSON (see the class remarks).</summary>
     internal static string Metadata(
@@ -511,7 +514,7 @@ internal sealed class IngestErrorSink
 {
     private readonly object _gate = new();
     private readonly Dictionary<string, Counters> _tables = new(StringComparer.Ordinal);
-    private readonly List<(string Table, Func<long> Count)> _late = [];
+    private readonly List<LateCounter> _late = [];
 
     internal IngestErrorSink(IngestErrorPolicy policy) => Policy = policy;
 
@@ -541,12 +544,50 @@ internal sealed class IngestErrorSink
 
     internal void Return(RowFaults faults) => Volatile.Write(ref _spare, faults);
 
-    /// <summary>Register a LATENESS operator's drop count for <paramref name="table"/>.</summary>
-    internal void RegisterLate(string table, Func<long> droppedCount)
+    /// <summary>Register a LATENESS operator's drop count for <paramref name="column"/> of
+    /// <paramref name="table"/>.</summary>
+    internal void RegisterLate(string table, string column, Func<long> droppedCount)
     {
         lock (_gate)
         {
-            _late.Add((table, droppedCount));
+            _late.Add(new LateCounter(table, ErrorRows.LateMessage(column), droppedCount));
+        }
+    }
+
+    /// <summary>
+    /// After a step: each row a LATENESS column dropped in it becomes its table's last error and is
+    /// raised on <see cref="Logged"/>, whether or not anything reads <c>error_view</c>. Counted in
+    /// <see cref="IngestErrorStat.LateRows"/>, not in <see cref="IngestErrorStat.IngestErrors"/>.
+    /// </summary>
+    internal void PublishLate()
+    {
+        if (_late.Count == 0)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            foreach (var late in _late)
+            {
+                var n = late.Count() - late.Published;
+                if (n <= 0)
+                {
+                    continue;
+                }
+
+                late.Published += n;
+                if (!_tables.TryGetValue(late.Table, out var c))
+                {
+                    _tables[late.Table] = c = new Counters();
+                }
+
+                c.Last = late.Message;
+                for (var i = 0L; i < n; i++)
+                {
+                    Logged?.Invoke(late.Table, late.Message);
+                }
+            }
         }
     }
 
@@ -598,9 +639,9 @@ internal sealed class IngestErrorSink
         lock (_gate)
         {
             var late = new Dictionary<string, long>(StringComparer.Ordinal);
-            foreach (var (table, count) in _late)
+            foreach (var l in _late)
             {
-                late[table] = late.GetValueOrDefault(table) + count();
+                late[l.Table] = late.GetValueOrDefault(l.Table) + l.Count();
             }
 
             var names = new SortedSet<string>(_tables.Keys, StringComparer.Ordinal);
@@ -634,6 +675,15 @@ internal sealed class IngestErrorSink
     {
         public long Errors;
         public string? Last;
+    }
+
+    // One LATENESS column's drop count, and how many of its drops PublishLate has raised.
+    private sealed class LateCounter(string table, string message, Func<long> count)
+    {
+        public string Table { get; } = table;
+        public string Message { get; } = message;
+        public Func<long> Count { get; } = count;
+        public long Published;
     }
 }
 
