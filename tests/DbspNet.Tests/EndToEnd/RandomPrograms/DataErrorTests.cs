@@ -368,6 +368,22 @@ public sealed class DataErrorTests
             Tick("a", A(1, "a", 1L)));
     }
 
+    /// <summary>A rank bound behind a cast that can fail or yield NULL is not a TOP-K bound:
+    /// <c>rn &lt;= TRY_CAST(1000 AS TINYINT)</c> is <c>rn &lt;= NULL</c>, no row passes, and the strict
+    /// cast raises (#48 review).</summary>
+    [Theory]
+    [InlineData("edge-text")]
+    [InlineData("edge-text-feldera")]
+    public void ARankBoundBehindANarrowCast_IsNotATopKBound(string family)
+    {
+        var rows = Tick("a", A(1, "a", 1L), A(2, "a", 2L));
+        // A rank kept as a CTE column: the optimizer's RankTopK, not the resolver's literal-only TOP-K.
+        const string Ranked = "WITH r AS (SELECT k, y, ROW_NUMBER() OVER (PARTITION BY x ORDER BY y) AS rn FROM a) SELECT k, rn FROM r WHERE rn <= ";
+        ExpectFallback("", family, Ranked + "TRY_CAST(1000 AS TINYINT)", rows);
+        ExpectFallback("error OverflowException: value 1000 is out of range for TINYINT", family, Ranked + "CAST(1000 AS TINYINT)", rows);
+        ExpectFallback("(n1, n1)x1", family, Ranked + "CAST(1 AS BIGINT)", rows);
+    }
+
     /// <summary>An untyped NULL operand takes the other's type, as in <c>a / b</c> (#48 review).</summary>
     [Theory]
     [InlineData("edge-text")]
@@ -398,6 +414,11 @@ public sealed class DataErrorTests
     {
         var row = Tick("a", A(1, Dec("99.99", 4, 2), Dec(Nines, 38, 0)));
         Expect("error OverflowException", family, "SELECT k, ROUND(y, -1) AS r FROM a", row);
+        // 38 nines to the nearest 10^38: the half-unit test doubled the remainder past Int128, which
+        // wrapped and rounded to 0 (#48 review).
+        Expect("error OverflowException", family, "SELECT k, ROUND(y, -38) AS r FROM a", row);
+        Expect("error OverflowException", family, "SELECT k, ROUND(y, -38) AS r FROM a", Tick("a", A(1, Dec("0.00", 4, 2), Dec("-" + Nines, 38, 0))));
+        Expect("(n1, Decimal128:0)x1", family, "SELECT k, ROUND(y, -38) AS r FROM a", Tick("a", A(1, Dec("0.00", 4, 2), Dec("4" + new string('9', 37), 38, 0))));
         Expect("error OverflowException", family, "SELECT k, CAST(x * 100 AS DECIMAL(4,2)) AS r FROM a", row);
     }
 

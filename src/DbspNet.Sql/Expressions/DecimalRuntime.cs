@@ -319,7 +319,8 @@ internal static class DecimalRuntime
         var q = m / pow;                       // truncates toward zero
         var r = m - (q * pow);                 // remainder, carries the sign of m
         var rAbs = r < Int128.Zero ? -r : r;
-        if (rAbs * 2 >= pow)
+        // rAbs >= pow - rAbs, not rAbs * 2 >= pow: 38 nines doubled leaves Int128 (#48 review).
+        if (rAbs >= pow - rAbs)
         {
             q += m < Int128.Zero ? -Int128.One : Int128.One;
         }

@@ -361,3 +361,21 @@ find    = "s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.
 replace = "s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                s.NonNullCount = unchecked(s.NonNullCount + w.Value);"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
 expect  = "killed"
+
+# #48 review, round 5: decimal half-unit test, rank bounds behind a narrow cast
+
+[[mutant]]
+id      = "dataerrors-decimal-round-doubles-the-remainder"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = "        if (rAbs >= pow - rAbs)"
+replace = "        if (rAbs * 2 >= pow)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-rank-bound-sees-through-a-narrow-cast"
+file    = "src/DbspNet.Sql/Optimizer/RankTopK.cs"
+find    = "ResolvedCast { Safe: false, NarrowIntegerBits: 0, Operand: var o } => IntegerLiteral(o),"
+replace = "ResolvedCast { Operand: var o } => IntegerLiteral(o),"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
