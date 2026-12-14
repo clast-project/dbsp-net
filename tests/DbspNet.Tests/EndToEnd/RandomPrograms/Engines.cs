@@ -6,6 +6,7 @@ using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
+using DbspNet.Sql.TypeSystem;
 
 namespace DbspNet.Tests.EndToEnd.RandomPrograms;
 
@@ -94,7 +95,7 @@ internal sealed class SingleQueryEngine : IProgramEngine
         {
             foreach (var view in program.Views)
             {
-                var resolved = Resolve(program.Family.Ddl, view.OracleSql);
+                var resolved = Resolve(program.Family.Ddl, view.OracleSql, program.Family.Dialect);
                 var plan = optimize ? PlanOptimizer.Optimize(resolved) : resolved;
                 IQueryHandle? handle = kind switch
                 {
@@ -121,15 +122,26 @@ internal sealed class SingleQueryEngine : IProgramEngine
         }
     }
 
-    internal static LogicalPlan Resolve(IEnumerable<string> ddl, string sql)
+    /// <param name="dialect">The dialect to resolve under; null keeps the ambient one
+    /// (<see cref="SqlDialectMode"/>), which a caller may have set around the whole test.</param>
+    internal static LogicalPlan Resolve(IEnumerable<string> ddl, string sql, SqlDialect? dialect = null)
     {
-        var resolver = new Resolver(new Catalog());
-        foreach (var s in ddl)
+        var prior = SqlDialectMode.Dialect;
+        SqlDialectMode.Dialect = dialect ?? prior;
+        try
         {
-            resolver.Resolve(Parser.ParseStatement(s));
-        }
+            var resolver = new Resolver(new Catalog());
+            foreach (var s in ddl)
+            {
+                resolver.Resolve(Parser.ParseStatement(s));
+            }
 
-        return ((SelectPlan)resolver.Resolve(Parser.ParseStatement(sql))).Query;
+            return ((SelectPlan)resolver.Resolve(Parser.ParseStatement(sql))).Query;
+        }
+        finally
+        {
+            SqlDialectMode.Dialect = prior;
+        }
     }
 
     public bool HasTable(string table) => _views.Any(v => v.Query.HasTable(table));
@@ -241,6 +253,7 @@ internal sealed class BatchOracle
 {
     private readonly RandomProgram _program;
     private readonly Dictionary<string, LogicalPlan> _plans = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, LogicalPlan> _optimized = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ZSet<StructuralRow, Z64>> _state = new(StringComparer.Ordinal);
 
     public BatchOracle(RandomProgram program)
@@ -248,7 +261,7 @@ internal sealed class BatchOracle
         _program = program;
         foreach (var v in program.Views)
         {
-            _plans[v.Name] = SingleQueryEngine.Resolve(program.Family.Ddl, v.OracleSql);
+            _plans[v.Name] = SingleQueryEngine.Resolve(program.Family.Ddl, v.OracleSql, program.Family.Dialect);
         }
 
         foreach (var t in new[] { "a", "b", "c", "d" })
@@ -277,6 +290,24 @@ internal sealed class BatchOracle
             new Dictionary<string, ZSet<StructuralRow, Z64>>(_state, StringComparer.Ordinal),
             new Dictionary<CteRef, ZSet<StructuralRow, Z64>>());
         return BatchPlanEvaluator.Evaluate(_plans[view], ctx);
+    }
+
+    /// <summary>The view's rows over the current tables, evaluated from its <em>optimized</em> plan:
+    /// what the engines run. Where a raising expression is evaluated depends on the optimizer (a
+    /// filter pushed below a join meets rows the join would drop), and SQL leaves that order to the
+    /// implementation, so an error that only this evaluation raises is the engines' to raise.</summary>
+    public ZSet<StructuralRow, Z64> EvaluateOptimized(string view)
+    {
+        if (!_optimized.TryGetValue(view, out var plan))
+        {
+            plan = PlanOptimizer.Optimize(_plans[view]);
+            _optimized[view] = plan;
+        }
+
+        var ctx = new BatchEvalContext(
+            new Dictionary<string, ZSet<StructuralRow, Z64>>(_state, StringComparer.Ordinal),
+            new Dictionary<CteRef, ZSet<StructuralRow, Z64>>());
+        return BatchPlanEvaluator.Evaluate(plan, ctx);
     }
 
     /// <summary>The view's output schema (its columns' SQL types).</summary>

@@ -180,13 +180,15 @@ public class FusedMd5ConcatTests
 
             var strict = Compile("SELECT md5(cast(ts as varchar) || '-' || 'x') AS k FROM t", fused, SqlDialect.Default);
             strict.Table("t").Insert(1, null, null, null, null, null, null, huge, null, null, null);
-            Assert.ThrowsAny<ArgumentException>(() => strict.Step());
+            // Past 9999-12-31: the range check's clean OverflowException (docs/design-data-errors.md),
+            // no longer the BCL's ArgumentOutOfRangeException.
+            Assert.Throws<OverflowException>(() => strict.Step());
 
             // Every part is evaluated, as the string path evaluates its argument array: a NULL part before
             // a failing one does not hide the failure.
             var after = Compile("SELECT md5(s || '-' || cast(ts as varchar)) AS k FROM t", fused, SqlDialect.Default);
             after.Table("t").Insert(1, null, null, null, null, null, null, huge, null, null, null);
-            Assert.ThrowsAny<ArgumentException>(() => after.Step());
+            Assert.Throws<OverflowException>(() => after.Step());
         }
     }
 

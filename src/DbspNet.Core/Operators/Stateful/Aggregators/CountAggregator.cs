@@ -19,7 +19,7 @@ public sealed class CountStarAggregator<T> : IAggregator<T, long>
         var total = 0L;
         foreach (var (_, w) in multiset)
         {
-            total += w.Value;
+            total = checked(total + w.Value);
         }
 
         return Optional<long>.Some(total);

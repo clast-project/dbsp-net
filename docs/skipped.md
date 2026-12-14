@@ -729,6 +729,11 @@ reflect that shape, not a backlog.
 - `TINYINT` / `SMALLINT` — **parsed**, widened to `INTEGER` (lossy, like
   `CHAR`→`VARCHAR`): no native 8/16-bit runtime type. Fine where values are
   small flags/tiers (the ivm-bench use). A true narrow integer type is deferred.
+  `CAST(x AS SMALLINT)` / `TINYINT` *is* range-checked (an `OverflowException` past the
+  type's range; NULL under `TRY_CAST`), so the cast never returns a value the type can't
+  hold (docs/design-data-errors.md). Arithmetic on such a column, and a column declared
+  SMALLINT, still run as INTEGER: `s + s` of two SMALLINT 30000s is 60000, where Feldera
+  raises.
 - **ROW/STRUCT** — `ROW(field TYPE, …)` column declarations (nested) and
   multi-level dotted field access (`cm.Customer.ContactInfo.C_PHONE_1.C_CTRY_CODE`)
   are **[DONE]**, but by FLATTENING at CREATE TABLE — a ROW column expands into
@@ -1131,7 +1136,15 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   format. `SIGN(NaN)` is NaN (#24). A -0.0 divisor divides as +0.0, so `1 / x` is +Infinity for
   both zeros (#23): equal values give equal results, at the cost of IEEE's signed infinity, where
   Feldera's `fp_div` and DuckDB return -Infinity.
-- **[P2]** Decimal precision/scale overflow.
+- Decimal precision/scale overflow — **implemented** for arithmetic, casts, SUM (checked
+  on the group's result, as Feldera's final cast) and ROUND / FLOOR / CEIL (a carry past the
+  precision); docs/design-data-errors.md. The result type is still not widened as Calcite does
+  (SUM keeps its argument's precision, as in Feldera).
+- **[P2]** `CAST(text AS DECIMAL)` takes plain decimal notation only (`[+|-]digits[.digits]`):
+  an exponent (`'1e1'`, `'1.5E-3'`) is a `FormatException`, where Feldera's parser
+  (`crates/fxp`) accepts it. A clean error, not a wrong value; the decimal library has no
+  exponent parse. A plain-notation number too large for the type is an `OverflowException`,
+  however many digits it has.
 
 ## Test surface
 

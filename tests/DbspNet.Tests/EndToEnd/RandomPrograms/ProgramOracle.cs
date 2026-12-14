@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using DbspNet.Sql.Compiler;
+using DbspNet.Sql.TypeSystem;
 
 namespace DbspNet.Tests.EndToEnd.RandomPrograms;
 
@@ -12,6 +13,11 @@ internal sealed record Outcome(string? Divergence, string? AgreedError, IReadOnl
 {
     /// <summary>Views with rows after the last tick (a check that the programs produce output at all).</summary>
     public int NonEmptyViews { get; init; }
+
+    /// <summary>Ticks where the unoptimized plan and the engines disagreed on whether the step raised,
+    /// and the optimized plan sided with the engines (an error whose evaluation order the optimizer
+    /// decides, docs/design-data-errors.md).</summary>
+    public int OrderDependent { get; init; }
 
     /// <summary>Checkpoint-chaos events carried out (checkpoint, then restore or re-shard).</summary>
     public int ChaosEvents { get; init; }
@@ -53,7 +59,7 @@ internal static class ProgramOracle
             var viewSet = new HashSet<string>(program.Views.Select(v => v.Name), StringComparer.Ordinal);
             var oracle = new BatchOracle(program);
 
-            var serial = new SerialProgramEngine(SqlProgram.Compile(statements, viewSet));
+            var serial = new SerialProgramEngine(SqlProgram.Compile(statements, viewSet, dialect: program.Family.Dialect));
             engines.Add(serial);
 
             // (engine, what it must equal: null = the batch oracle)
@@ -94,6 +100,7 @@ internal static class ProgramOracle
 
             var rejections = 0;
             var nonEmpty = 0;
+            var orderDependent = 0;
             for (var t = 0; t < program.Ticks.Count; t++)
             {
                 foreach (var push in program.Ticks[t])
@@ -152,7 +159,14 @@ internal static class ProgramOracle
                 {
                     foreach (var v in oracle.Views)
                     {
-                        expected[v] = oracle.View(v);
+                        var rows = oracle.Evaluate(v);
+                        if (OutOfRange(rows, oracle.Schema(v)) is { } wrong)
+                        {
+                            return Diverge($"tick {t}, view {v}: the batch oracle produced {wrong}, a silently wrong value "
+                                + "(docs/design-data-errors.md: it must be a data error)");
+                        }
+
+                        expected[v] = Cells.Canonical(rows);
                     }
                 }
                 catch (Exception ex)
@@ -160,12 +174,46 @@ internal static class ProgramOracle
                     batchError = ex;
                 }
 
+                // The engines and the batch oracle disagree only on whether the step raised: the
+                // optimizer may have moved a raising expression (a filter pushed below a join), so the
+                // optimized plan, which the engines run, decides (BatchOracle.EvaluateOptimized). The
+                // edge families only (TypeFamily.MixedErrors); the others keep the strict contract.
+                if (program.Family.MixedErrors && (failed.Count == engines.Count) != (batchError is not null))
+                {
+                    var optimized = new Dictionary<string, SortedDictionary<string, long>>(StringComparer.Ordinal);
+                    Exception? optimizedError = null;
+                    try
+                    {
+                        foreach (var v in oracle.Views)
+                        {
+                            var rows = oracle.EvaluateOptimized(v);
+                            if (OutOfRange(rows, oracle.Schema(v)) is { } wrong)
+                            {
+                                return Diverge($"tick {t}, view {v}: the batch oracle (optimized plan) produced {wrong}, a silently wrong value");
+                            }
+
+                            optimized[v] = Cells.Canonical(rows);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        optimizedError = ex;
+                    }
+
+                    if ((optimizedError is not null) == (failed.Count == engines.Count))
+                    {
+                        orderDependent++;
+                        batchError = optimizedError;
+                        expected = optimized;
+                    }
+                }
+
                 if (failed.Count > 0 || batchError is not null)
                 {
                     if (failed.Count == engines.Count && batchError is not null
-                        && AgreedError([batchError, .. failed.Select(f => f.Error)]) is { } agreed)
+                        && AgreedError([batchError, .. failed.Select(f => f.Error)], program.Family.MixedErrors) is { } agreed)
                     {
-                        return new Outcome(null, agreed, refused, rejections);
+                        return new Outcome(null, agreed, refused, rejections) { OrderDependent = orderDependent };
                     }
 
                     var sb = new StringBuilder(FormattableString.Invariant($"tick {t}: the step failed in some engines only, or not with one recognized data error\n"));
@@ -201,6 +249,7 @@ internal static class ProgramOracle
             return new Outcome(null, null, refused, rejections)
             {
                 NonEmptyViews = nonEmpty,
+                OrderDependent = orderDependent,
                 ChaosEvents = engines.OfType<CheckpointedSerialEngine>().Sum(e => e.Executed)
                     + engines.OfType<CheckpointedParallelEngine>().Sum(e => e.Executed),
             };
@@ -245,7 +294,7 @@ internal static class ProgramOracle
             pairs.Add((typed, null));
         }
 
-        if (SqlProgram.TryCompileParallel(statements, viewSet, workers, out var parallel))
+        if (SqlProgram.TryCompileParallel(statements, viewSet, workers, out var parallel, dialect: program.Family.Dialect))
         {
             var pe = new ParallelProgramEngine(parallel!);
             engines.Add(pe);
@@ -283,25 +332,72 @@ internal static class ProgramOracle
     }
 
     /// <summary>
+    /// A value no SQL type can hold, checked independently of the engine's own checks
+    /// (docs/design-data-errors.md, the gate): a DATE or TIMESTAMP outside 0001-01-01 to 9999-12-31
+    /// (bounds taken from <see cref="DateOnly"/> and <see cref="DateTime"/>, not the engine's
+    /// constants), or a DECIMAL with more digits than its column's precision. Null when every cell
+    /// is in range.
+    /// </summary>
+    internal static string? OutOfRange(DbspNet.Core.Collections.ZSet<DbspNet.Core.Collections.StructuralRow, DbspNet.Core.Algebra.Z64> rows, DbspNet.Sql.Plan.Schema schema)
+    {
+        var minDays = DateOnly.MinValue.DayNumber - new DateOnly(1970, 1, 1).DayNumber;
+        var maxDays = DateOnly.MaxValue.DayNumber - new DateOnly(1970, 1, 1).DayNumber;
+        var epochTicks = new DateTime(1970, 1, 1).Ticks;
+        var minMicros = (DateTime.MinValue.Ticks - epochTicks) / 10;
+        var maxMicros = (DateTime.MaxValue.Ticks - epochTicks) / 10;
+        foreach (var (row, _) in rows)
+        {
+            for (var i = 0; i < row.Count; i++)
+            {
+                switch (row[i])
+                {
+                    case Date32 d when d.Days < minDays || d.Days > maxDays:
+                        return $"DATE {d.Days} days from 1970-01-01 in column {schema[i].Name}";
+                    case Timestamp ts when ts.Microseconds < minMicros || ts.Microseconds > maxMicros:
+                        return $"TIMESTAMP {ts.Microseconds} µs from 1970-01-01 in column {schema[i].Name}";
+                    case Clast.DatabaseDecimal.Values.Decimal128 m when schema[i].Type is SqlDecimalType dt
+                        && System.Numerics.BigInteger.Abs((System.Numerics.BigInteger)m.Mantissa)
+                            >= System.Numerics.BigInteger.Pow(10, dt.Precision):
+                        return $"DECIMAL mantissa {m.Mantissa} in column {schema[i].Name} of type {dt.Display}";
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
     /// The one error every run raised, when they all raised the same recognized SQL data error (same
     /// type, same message): an arithmetic overflow or domain error, a bad text-to-value cast, or an
     /// input-contract failure such as a scalar subquery of two rows. Anything else (a
     /// NullReferenceException beside an overflow, two different messages) is null: a divergence.
+    /// With <paramref name="mixed"/> (<see cref="TypeFamily.MixedErrors"/>) the errors may differ,
+    /// but each must still be a recognized data error.
     /// </summary>
-    internal static string? AgreedError(IReadOnlyList<Exception> errors)
+    internal static string? AgreedError(IReadOnlyList<Exception> errors, bool mixed = false)
     {
         // Every worker that threw counts: a parallel step's AggregateException holds one error per
         // failing worker, and each of them must be the same error.
         var roots = errors.SelectMany(Leaves).ToList();
         var first = roots[0];
-        var recognized = first is ArithmeticException or FormatException or InputContractException;
-        if (!recognized || roots.Any(e => e.GetType() != first.GetType() || !string.Equals(e.Message, first.Message, StringComparison.Ordinal)))
+        if (!roots.All(IsDataError))
         {
             return null;
         }
 
-        return first.GetType().Name + ": " + first.Message;
+        if (roots.All(e => e.GetType() == first.GetType() && string.Equals(e.Message, first.Message, StringComparison.Ordinal)))
+        {
+            return first.GetType().Name + ": " + first.Message;
+        }
+
+        // A tick with several bad rows (TypeFamily.MixedErrors): which one an engine, or a worker,
+        // meets first is not defined, so each may raise a different data error.
+        return mixed
+            ? "mixed: " + string.Join(" | ", roots.Select(e => e.GetType().Name).Distinct().Order(StringComparer.Ordinal))
+            : null;
     }
+
+    private static bool IsDataError(Exception e) => e is ArithmeticException or FormatException or InputContractException;
 
     private static IEnumerable<Exception> Leaves(Exception e) => Root(e) switch
     {
@@ -465,6 +561,10 @@ internal sealed class Coverage
         }
 
         Add("contract rejections checked", o.Rejections);
+        if (o.OrderDependent > 0)
+        {
+            Add("ticks whose error the optimizer's evaluation order decided", o.OrderDependent);
+        }
         Add("views with rows at the end", o.NonEmptyViews);
         if (o.ChaosEvents > 0)
         {

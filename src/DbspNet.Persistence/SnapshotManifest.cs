@@ -78,8 +78,13 @@ public sealed record SnapshotManifest(
     /// reader that accepted it could be talked out of checking by one flipped version byte, so it is
     /// refused in either layout, serial or parallel.
     /// </para>
+    /// <para>
+    /// v7 → v8: AVG of an integer typed DOUBLE keeps its sum exactly (docs/design-data-errors.md): the
+    /// linear aggregate's cell for it was a double running total (16 bytes) and is now an Int128 sum
+    /// (24 bytes), which a v7 cell would be misread as. Refused in either layout, serial or parallel.
+    /// </para>
     /// </summary>
-    public const int CurrentSchemaVersion = 7;
+    public const int CurrentSchemaVersion = 8;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -101,6 +106,7 @@ public sealed record SnapshotManifest(
                     5 => "; it predates the SQL result changes of the DuckDB reference oracle (BOOLEAN and float text, " +
                          "NaN order, RANGE NULL keys; docs/persistence.md), so start the program from empty state",
                     6 => "; it predates content checksums (docs/design-robustness.md, Phase 2), so start the program from empty state",
+                    7 => "; it predates exact AVG over integers (docs/design-data-errors.md), so start the program from empty state",
                     _ => FormatAge.Advice(SchemaVersion, CurrentSchemaVersion),
                 });
         }

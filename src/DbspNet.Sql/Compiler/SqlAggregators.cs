@@ -121,7 +121,7 @@ internal sealed class SqlCountStarAggregator : SqlAggregator
         var total = 0L;
         foreach (var (_, w) in rows)
         {
-            total += w.Value;
+            total = checked(total + w.Value);
         }
 
         return total;
@@ -136,7 +136,7 @@ internal sealed class SqlCountStarAggregator : SqlAggregator
         var s = state as CountState ?? new CountState();
         foreach (var (_, w) in delta)
         {
-            s.Count += w.Value;
+            s.Count = checked(s.Count + w.Value);
         }
 
         state = s;
@@ -186,7 +186,7 @@ internal sealed class SqlCountAggregator : SqlAggregator
                 continue;
             }
 
-            total += w.Value;
+            total = checked(total + w.Value);
         }
 
         return total;
@@ -206,12 +206,30 @@ internal sealed class SqlCountAggregator : SqlAggregator
                 continue;
             }
 
-            s.Count += w.Value;
+            s.Count = checked(s.Count + w.Value);
         }
 
         state = s;
         return s.Count;
     }
+}
+
+/// <summary>
+/// The BIGINT <c>SUM</c> accumulator, as Feldera's (an i128 accumulator, then a checked cast to
+/// the result type): rows accumulate exactly in <see cref="Int128"/>, and only the result is
+/// checked against BIGINT. So a SUM overflows iff its true value does, whatever the order its
+/// rows arrive in, tick by tick or worker by worker (a <c>checked</c> long running total threw
+/// on <c>{MAX, MAX, -MAX}</c> in one order and not another). Shared by every BIGINT SUM.
+/// </summary>
+internal static class BigintSum
+{
+    /// <summary><paramref name="acc"/> + <paramref name="v"/> × <paramref name="w"/>. The
+    /// product fits an <see cref="Int128"/> (|v × w| &lt; 2^126); the sum is checked.</summary>
+    public static Int128 Add(Int128 acc, long v, long w) => checked(acc + ((Int128)v * w));
+
+    /// <summary>The SUM's BIGINT value; an <see cref="OverflowException"/> if it doesn't fit.</summary>
+    public static long Result(Int128 acc) =>
+        acc >= long.MinValue && acc <= long.MaxValue ? (long)acc : throw new OverflowException();
 }
 
 internal sealed class SqlSumAggregator : SqlAggregator
@@ -241,7 +259,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
     // instead, and that example is NULL.
     private sealed class SumStateLong
     {
-        public long Sum;
+        public Int128 Sum; // BigintSum: exact, checked only at the result
         public long DistinctNonNullRows;
     }
 
@@ -270,7 +288,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
         {
             case SqlBigintType:
                 {
-                    long sum = 0;
+                    Int128 sum = 0;
                     var any = false;
                     long n = 0;
                     foreach (var (row, w) in rows)
@@ -281,12 +299,12 @@ internal sealed class SqlSumAggregator : SqlAggregator
                             continue;
                         }
 
-                        sum = checked(sum + (Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value));
+                        sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);
                         any = true;
                         n = checked(n + w.Value);
                     }
 
-                    return SumPresence.Present(_summedWeight, any, n) ? sum : null;
+                    return SumPresence.Present(_summedWeight, any, n) ? BigintSum.Result(sum) : null;
                 }
 
             case SqlDoubleType:
@@ -330,7 +348,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
                         n = checked(n + w.Value);
                     }
 
-                    return SumPresence.Present(_summedWeight, any, n) ? (object)DecimalRuntime.NarrowToDecimal128(sum) : null;
+                    return SumPresence.Present(_summedWeight, any, n) ? (object)NarrowSum(sum) : null;
                 }
 
             default:
@@ -357,12 +375,12 @@ internal sealed class SqlSumAggregator : SqlAggregator
                             continue;
                         }
 
-                        s.Sum = checked(s.Sum + (Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value));
+                        s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);
                         SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, row, w.Value, after);
                     }
 
                     state = s;
-                    return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)s.Sum : null;
+                    return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)BigintSum.Result(s.Sum) : null;
                 }
 
             case SqlDoubleType:
@@ -401,7 +419,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
 
                     state = s;
                     return SumPresence.Present(_summedWeight, s.DistinctNonNullRows)
-                        ? (object)DecimalRuntime.NarrowToDecimal128(s.Sum)
+                        ? (object)NarrowSum(s.Sum)
                         : null;
                 }
 
@@ -410,8 +428,14 @@ internal sealed class SqlSumAggregator : SqlAggregator
         }
     }
 
+    private Decimal128 NarrowSum(Int256 sum)
+    {
+        var t = (SqlDecimalType)_resultType;
+        return DecimalRuntime.NarrowSumToDecimal(sum, t.Precision, t.Scale);
+    }
+
     // Only the DOUBLE accumulator is order-sensitive. The BIGINT and DECIMAL forms
-    // accumulate in exact integer arithmetic (long / Int256), so folding the restored
+    // accumulate in exact integer arithmetic (Int128 / Int256), so folding the restored
     // group reproduces them bit-for-bit and there is nothing to persist.
     public override bool CanPersistState => _resultType is SqlDoubleType;
 
@@ -603,10 +627,18 @@ internal sealed class SqlAvgAggregator : SqlAggregator
     private readonly Func<StructuralRow, object?> _argExtract;
     private readonly SqlType _resultType;
 
-    public SqlAvgAggregator(Func<StructuralRow, object?> argExtract, SqlType resultType)
+    private readonly bool _exactInteger;
+
+    /// <param name="argumentType">The argument's type. An integer argument is summed exactly
+    /// (Int128) even when the mean is DOUBLE, so it doesn't depend on the order the rows arrive in:
+    /// a double running total loses a small row beside a huge one, and retracting the huge one
+    /// later leaves 0 where the group's mean is the small row (docs/design-data-errors.md).</param>
+    public SqlAvgAggregator(Func<StructuralRow, object?> argExtract, SqlType resultType, SqlType? argumentType = null)
     {
         _argExtract = argExtract;
         _resultType = resultType;
+        _exactInteger = resultType is SqlIntegerType or SqlBigintType
+            || argumentType is SqlIntegerType or SqlBigintType;
     }
 
     private sealed class AvgStateDouble
@@ -631,15 +663,21 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         public long NonNullCount;
     }
 
-    private bool IsInteger => _resultType is SqlIntegerType or SqlBigintType;
+    private bool IsInteger => _exactInteger;
 
     /// <summary>The integer AVG (SqlDialect.Feldera): Σ / n truncated toward zero, in the
-    /// argument's type. NULL when the non-NULL rows' weights sum to zero, as for the other forms.</summary>
+    /// argument's type; or, typed DOUBLE (the default dialect), Σ / n in double. NULL when the
+    /// non-NULL rows' weights sum to zero, as for the other forms.</summary>
     private object? FinishInteger(Int128 sum, long count)
     {
         if (count == 0)
         {
             return null;
+        }
+
+        if (_resultType is SqlDoubleType)
+        {
+            return (double)sum / count;
         }
 
         var mean = sum / count;
@@ -660,8 +698,8 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                     continue;
                 }
 
-                sum += (Int128)Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
-                count += w.Value;
+                sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);
+                count = checked(count + w.Value);
             }
 
             return FinishInteger(sum, count);
@@ -680,7 +718,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                 }
 
                 sum += (Int256)((Decimal128)v).Mantissa * w.Value;
-                count += w.Value;
+                count = checked(count + w.Value);
             }
 
             // Result scale matches input column scale; integer-divide the
@@ -703,7 +741,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                 }
 
                 sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
-                count += w.Value;
+                count = checked(count + w.Value);
             }
 
             return count == 0 ? null : sum / count;
@@ -727,8 +765,8 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                     continue;
                 }
 
-                s.Sum += (Int128)Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
-                s.NonNullCount += w.Value;
+                s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);
+                s.NonNullCount = checked(s.NonNullCount + w.Value);
             }
 
             state = s;
@@ -747,7 +785,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                 }
 
                 s.Sum += (Int256)((Decimal128)v).Mantissa * w.Value;
-                s.NonNullCount += w.Value;
+                s.NonNullCount = checked(s.NonNullCount + w.Value);
             }
 
             state = s;
@@ -767,7 +805,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                 }
 
                 s.Sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
-                s.NonNullCount += w.Value;
+                s.NonNullCount = checked(s.NonNullCount + w.Value);
             }
 
             state = s;
@@ -777,7 +815,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
 
     // As with SUM: the DECIMAL and integer forms accumulate exactly, so only the
     // DOUBLE accumulator can drift when re-derived by folding.
-    public override bool CanPersistState => _resultType is SqlDoubleType;
+    public override bool CanPersistState => _resultType is SqlDoubleType && !_exactInteger;
 
     public override void WriteState(IBufferWriter<byte> writer, object? state)
     {
@@ -867,7 +905,7 @@ internal sealed class SqlStddevAggregator : SqlAggregator
             var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
             sum += x * w.Value;
             sumSq += x * x * w.Value;
-            n += w.Value;
+            n = checked(n + w.Value);
         }
 
         return Finish(sum, sumSq, n);
@@ -891,7 +929,7 @@ internal sealed class SqlStddevAggregator : SqlAggregator
             var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
             s.Sum += x * w.Value;
             s.SumSq += x * x * w.Value;
-            s.NonNullCount += w.Value;
+            s.NonNullCount = checked(s.NonNullCount + w.Value);
         }
 
         state = s;

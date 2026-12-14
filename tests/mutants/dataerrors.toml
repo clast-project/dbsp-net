@@ -1,0 +1,381 @@
+# Mutants over the data-error checks inside expressions (scripts/ci/run_mutants.py;
+# docs/design-data-errors.md, PR 1; docs/design-robustness.md, Phase 3 "Per-error data policy").
+# DataErrorTests (every engine and the batch oracle, both dialects) must kill each:
+#   - a range or precision check that is dropped, so a wrapped DATE / TIMESTAMP, an over-precision
+#     DECIMAL or an out-of-range SMALLINT is returned instead of an error;
+#   - an exact accumulator that goes back to per-row checking or a double running total, so the
+#     answer depends on row order or a retraction;
+#   - a clean error that goes back to the raw .NET one (JsonException, RegexParseException,
+#     ArgumentOutOfRangeException, the decimal parser's FormatException for an overflow);
+#   - a NULL-on-error escape (TRY_CAST, DIV_NULL) that catches too little, or is not set at all;
+#   - the Feldera-dialect integer-text parse that goes back to rounding ('12.5' is 13).
+
+# ---------------------------------------------------------------------------------------------
+# BIGINT SUM: exact until the group's result
+
+[[mutant]]
+id      = "dataerrors-bigint-sum-accumulates-wrapping"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "public static Int128 Add(Int128 acc, long v, long w) => checked(acc + ((Int128)v * w));"
+replace = "public static Int128 Add(Int128 acc, long v, long w) => unchecked((long)acc + (v * w));"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-bigint-sum-result-unchecked"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "acc >= long.MinValue && acc <= long.MaxValue ? (long)acc : throw new OverflowException();"
+replace = "(long)acc;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-linear-bigint-sum-checked-per-row"
+file    = "src/DbspNet.Sql/Compiler/TypedLinearAggregators.cs"
+find    = "            sum = BigintSum.Add(sum, v.GetValueOrDefault(), w.Value);"
+replace = "            sum = checked((long)sum + (v.GetValueOrDefault() * w.Value));"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# AVG of an integer: exact
+
+[[mutant]]
+id      = "dataerrors-linear-avg-of-integer-is-double"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.LinearAggregate.cs"
+find    = "                && call.Argument!.Type is SqlIntegerType or SqlBigintType:"
+replace = "                && call.Argument!.Type is SqlIntegerType or SqlBigintType && call.Argument!.Type.Nullable && !call.Argument!.Type.Nullable:"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-typed-avg-of-integer-is-double"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "        if (call.Argument.Type is SqlIntegerType or SqlBigintType)"
+replace = "        if (call.Argument.Type is SqlIntegerType or SqlBigintType && call.Argument.Type.Nullable && !call.Argument.Type.Nullable)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-structural-avg-of-integer-is-double"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "            || argumentType is SqlIntegerType or SqlBigintType;"
+replace = "            || (argumentType is SqlIntegerType or SqlBigintType && argumentType.Nullable && !argumentType.Nullable);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# DECIMAL precision
+
+[[mutant]]
+id      = "dataerrors-decimal-sum-precision-unchecked"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = "        if ((Int256)narrowed != value || Int128.Abs(narrowed) >= Pow10[precision])"
+replace = "        if ((Int256)narrowed != value)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-decimal-rounding-carry-unchecked"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = "        Int128.Abs(v.Mantissa) < Pow10[precision]"
+replace = "        precision >= 0"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-decimal-text-overflow-is-format-error"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "        catch (FormatException e) when (IsPlainDecimalText(s.Span))"
+replace = "        catch (FormatException e) when (type.Precision < 0 && IsPlainDecimalText(s.Span))"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Narrow integer casts
+
+[[mutant]]
+id      = "dataerrors-smallint-cast-unchecked"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "            16 when value is < short.MinValue or > short.MaxValue => throw new OverflowException("
+replace = "            16 when value < short.MinValue && value > short.MaxValue => throw new OverflowException("
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-tinyint-cast-unchecked"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "            8 when value is < sbyte.MinValue or > sbyte.MaxValue => throw new OverflowException("
+replace = "            8 when value < sbyte.MinValue && value > sbyte.MaxValue => throw new OverflowException("
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Feldera's strict integer-text cast
+
+[[mutant]]
+id      = "dataerrors-feldera-integer-text-rounds"
+file    = "src/DbspNet.Sql/Plan/ResolvedExpression.cs"
+find    = "    public bool StrictIntegerText { get; init; } = SqlDialectMode.IsFeldera;"
+replace = "    public bool StrictIntegerText { get; init; }"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# DATE / TIMESTAMP range
+
+[[mutant]]
+id      = "dataerrors-date-arithmetic-raw-bcl-error"
+file    = "src/DbspNet.Sql/Expressions/TemporalArithmetic.cs"
+find    = """
+        catch (ArgumentOutOfRangeException e)
+        {
+            // DateOnly's range is SQL's (0001-01-01 to 9999-12-31): leaving it is a data error.
+            throw TemporalRange.ResultOutOfRange("DATE", e);
+"""
+replace = """
+        catch (ArgumentOutOfRangeException)
+        {
+            throw;
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-timestamp-arithmetic-raw-bcl-error"
+file    = "src/DbspNet.Sql/Expressions/TemporalArithmetic.cs"
+find    = "            throw TemporalRange.ResultOutOfRange(\"TIMESTAMP\", e);"
+replace = "            throw;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-timestamp-from-epoch-micros-unchecked"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "    public static Timestamp TimestampFromEpochMicros(long micros) => TemporalRange.Check(new Timestamp(micros));"
+replace = "    public static Timestamp TimestampFromEpochMicros(long micros) => new Timestamp(micros);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-timestamp-from-epoch-millis-wraps"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "        millis is >= TemporalRange.MinMicros / 1000 and <= TemporalRange.MaxMicros / 1000"
+replace = "        millis != 0 || millis == 0"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-dateadd-years-wrap"
+file    = "src/DbspNet.Sql/Expressions/TemporalScalarFunctions.cs"
+find    = "        TemporalField.Year => new Interval(checked((int)checked(k * 12)), 0),"
+replace = "        TemporalField.Year => new Interval(unchecked((int)(k * 12)), 0),"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Malformed JSON, bad patterns: FormatException, not the library's own
+
+[[mutant]]
+id      = "dataerrors-json-raw-library-error"
+file    = "src/DbspNet.Sql/Expressions/JsonExtractStringFunction.cs"
+find    = "        catch (JsonException e)"
+replace = "        catch (JsonException e) when (e.LineNumber < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-regex-raw-library-error"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "        catch (ArgumentException e)"
+replace = "        catch (ArgumentException e) when (e.Message.Length < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# NULL-on-error escapes: TRY_CAST / SAFE_CAST, DIV_NULL
+
+[[mutant]]
+id      = "dataerrors-typed-try-cast-misses-format-errors"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = "        catch (Exception e) when (e is FormatException or OverflowException or ArgumentException)"
+replace = "        catch (Exception e) when (e is OverflowException or ArgumentException)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-typed-div-null-catches-nothing"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = "        catch (ArithmeticException)"
+replace = "        catch (ArithmeticException) when (left is null && right is null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-structural-div-null-catches-overflow-only"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "                Expression.Catch(typeof(ArithmeticException), NullObject)));"
+replace = "                Expression.Catch(typeof(OverflowException), NullObject)));"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-div-null-is-plain-division"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "        return division with { NullOnArithmeticError = true, Type = division.Type.WithNullable(true) };"
+replace = "        return division with { Type = division.Type.WithNullable(true) };"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# The batch oracle: a cancelling group's SUM (signed inputs)
+
+[[mutant]]
+id      = "dataerrors-oracle-skips-cancelling-group-result"
+file    = "src/DbspNet.Sql/Compiler/BatchPlanEvaluator.cs"
+find    = "                    _ = sqlAggs[i].Compute(groupZSet);"
+replace = "                    _ = sqlAggs[i];"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# #48 review: expression equality, the nullability-only cast, the floating epoch
+
+[[mutant]]
+id      = "dataerrors-resolver-merges-narrow-casts"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "                    && x.NarrowIntegerBits == y.NarrowIntegerBits"
+replace = "                    && x.NarrowIntegerBits >= 0"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-resolver-merges-div-null-with-division"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "                    && x.NullOnArithmeticError == y.NullOnArithmeticError"
+replace = "                    && x.Left is not null"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-cse-merges-narrow-casts"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = "                    && x.NarrowIntegerBits == y.NarrowIntegerBits"
+replace = "                    && x.NarrowIntegerBits >= 0"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-cse-merges-div-null-with-division"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = "                    && x.NullOnArithmeticError == y.NullOnArithmeticError"
+replace = "                    && x.Left is not null"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-narrow-cast-seen-as-nullability-only"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "e is ResolvedCast { Operand: ResolvedColumn c, NarrowIntegerBits: 0 } cast"
+replace = "e is ResolvedCast { Operand: ResolvedColumn c } cast"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-float-epoch-millis-admits-one-past"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "        return TemporalRange.Check(new Timestamp((long)micros));"
+replace = "        return new Timestamp((long)micros);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# #48 review, round 2: the exact AVG's sum and zero count, decimal text, correlated keys
+# (The exact AVG's incremental Update sums are checked too, but no input reaches a wrapped sum there:
+# Σ|weight| ≥ 2^64 is needed, and the checked Z-set weight arithmetic overflows first. The same holds
+# for the typed AVG's zero-count NULL, which only a zero-weight group reaches, and it has no row.)
+
+[[mutant]]
+id      = "dataerrors-structural-avg-sum-wraps-compute"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                count = checked(count + w.Value);"
+replace = "sum += (Int128)Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;\n                count = checked(count + w.Value);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-decimal-text-any-failure-is-overflow"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "        return digits > 0;"
+replace = "        return true;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-decimal-text-overflow-judged-by-double"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "catch (FormatException e) when (IsPlainDecimalText(s.Span))"
+replace = "catch (FormatException e) when (IsPlainDecimalText(s.Span) && double.IsFinite(double.Parse(s.Span, CultureInfo.InvariantCulture)))"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-correlated-key-strips-a-raising-cast"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "e is ResolvedCast { Safe: false, NarrowIntegerBits: 0 } c && IsNonRaisingWidening(c.Operand.Type, c.Type)"
+replace = "e is ResolvedCast { Safe: false, NarrowIntegerBits: 0 } c"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-correlated-key-drops-the-cast-target-type"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "        return original.WithNullable(false).Equals(key.WithNullable(false));"
+replace = "        return original is not null && key is not null;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedExistsTests"
+expect  = "killed"
+
+# #48 review, round 4: an aggregate's non-NULL count is checked (under signed inputs a NULL row
+# can keep the group's checked total weight in range while the count wraps)
+
+[[mutant]]
+id      = "dataerrors-count-col-wraps"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "                continue;\n            }\n\n            s.Count = checked(s.Count + w.Value);"
+replace = "                continue;\n            }\n\n            s.Count = unchecked(s.Count + w.Value);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-avg-integer-count-wraps-compute"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                count = checked(count + w.Value);"
+replace = "sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                count = unchecked(count + w.Value);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-avg-integer-count-wraps-update"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                s.NonNullCount = checked(s.NonNullCount + w.Value);"
+replace = "s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                s.NonNullCount = unchecked(s.NonNullCount + w.Value);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+# #48 review, round 5: decimal half-unit test, rank bounds behind a narrow cast
+
+[[mutant]]
+id      = "dataerrors-decimal-round-doubles-the-remainder"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = "        if (rAbs >= pow - rAbs)"
+replace = "        if (rAbs * 2 >= pow)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-rank-bound-sees-through-a-narrow-cast"
+file    = "src/DbspNet.Sql/Optimizer/RankTopK.cs"
+find    = "ResolvedCast { Safe: false, NarrowIntegerBits: 0, Operand: var o } => IntegerLiteral(o),"
+replace = "ResolvedCast { Operand: var o } => IntegerLiteral(o),"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
+expect  = "killed"

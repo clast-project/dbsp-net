@@ -163,6 +163,40 @@ internal static class DecimalRuntime
     }
 
     /// <summary>
+    /// Narrow a DECIMAL <c>SUM</c>'s <see cref="Int256"/> accumulator to its result type,
+    /// DECIMAL(<paramref name="precision"/>, <paramref name="scale"/>), which is the argument's
+    /// (as in Feldera, whose wider accumulator is cast back to the argument's type and fails if the
+    /// sum doesn't fit). A sum of more than <paramref name="precision"/> digits throws
+    /// <see cref="OverflowException"/>; only checking the Int128 range let a 39-digit sum out as a
+    /// DECIMAL(38,0), and a 5-digit one as a DECIMAL(4,2).
+    /// </summary>
+    public static Decimal128 NarrowSumToDecimal(Int256 value, int precision, int scale)
+    {
+        var narrowed = (Int128)value;
+        if ((Int256)narrowed != value || Int128.Abs(narrowed) >= Pow10[precision])
+        {
+            throw new OverflowException($"The result does not fit NUMERIC({precision},{scale}).");
+        }
+
+        return new Decimal128(narrowed);
+    }
+
+    // 10^0 .. 10^38: every power a DECIMAL precision needs. 10^38 < Int128.MaxValue.
+    private static readonly Int128[] Pow10 = BuildPow10();
+
+    private static Int128[] BuildPow10()
+    {
+        var p = new Int128[39];
+        p[0] = 1;
+        for (var i = 1; i < p.Length; i++)
+        {
+            p[i] = p[i - 1] * 10;
+        }
+
+        return p;
+    }
+
+    /// <summary>
     /// <c>ABS</c> on a fixed-point decimal: just absolute the mantissa. The
     /// type's precision and scale are unchanged.
     /// </summary>
@@ -196,6 +230,17 @@ internal static class DecimalRuntime
 
         return new Decimal128(v.Mantissa < Int128.Zero ? -one : one);
     }
+
+    /// <summary>
+    /// <paramref name="v"/>, or an <see cref="OverflowException"/> if it has more than
+    /// <paramref name="precision"/> digits. FLOOR, CEIL and ROUND keep their argument's type, and
+    /// rounding can carry into a new digit (<c>CEIL(99.5)</c> in DECIMAL(3,1), <c>ROUND</c> of 38
+    /// nines to tens): that is an overflow, as any arithmetic past the type is.
+    /// </summary>
+    public static Decimal128 CheckPrecision(Decimal128 v, int precision) =>
+        Int128.Abs(v.Mantissa) < Pow10[precision]
+            ? v
+            : throw new OverflowException($"The result does not fit NUMERIC({precision}).");
 
     /// <summary>
     /// <c>FLOOR</c> rounded toward −∞. Result has the same type (precision /
@@ -274,7 +319,8 @@ internal static class DecimalRuntime
         var q = m / pow;                       // truncates toward zero
         var r = m - (q * pow);                 // remainder, carries the sign of m
         var rAbs = r < Int128.Zero ? -r : r;
-        if (rAbs * 2 >= pow)
+        // rAbs >= pow - rAbs, not rAbs * 2 >= pow: 38 nines doubled leaves Int128 (#48 review).
+        if (rAbs >= pow - rAbs)
         {
             q += m < Int128.Zero ? -Int128.One : Int128.One;
         }

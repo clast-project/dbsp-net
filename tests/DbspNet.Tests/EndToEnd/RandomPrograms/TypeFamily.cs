@@ -62,6 +62,20 @@ internal sealed class TypeFamily
     /// <summary>Why a family keeps a value out of <see cref="YValues"/> (documentation only).</summary>
     public string? DomainNote { get; init; }
 
+    /// <summary>The dialect the family's programs compile under (every engine and the batch oracle).</summary>
+    public SqlDialect Dialect { get; init; }
+
+    /// <summary>
+    /// A tick may hold several rows that raise different data errors, and which one an engine (or a
+    /// parallel worker) meets first is not defined, so the engines may disagree on the error: each
+    /// must still fail at the same tick with only recognized data errors
+    /// (<see cref="ProgramOracle.AgreedError"/>). The <see cref="Edge"/> families; the others keep
+    /// the strict rule (one type and message everywhere), which catches an unrelated failure
+    /// beside the expected one. The same families also let the optimized plan decide an error
+    /// whose evaluation order the optimizer picks (ProgramOracle); the others don't.
+    /// </summary>
+    public bool MixedErrors { get; init; }
+
     public string[] Ddl =>
     [
         $"CREATE TABLE a (k INT, x {X}, y {Y}, z INT)",
@@ -75,8 +89,26 @@ internal sealed class TypeFamily
         Int(), Varchar(), Decimal(), Double(), Temporal(), Boolean(),
     ];
 
+    /// <summary>
+    /// The data-error families (docs/design-data-errors.md, the gate): boundary values and the
+    /// expressions that raise on them (overflow, a zero divisor, a failed cast, a DATE or TIMESTAMP
+    /// past 0001–9999, malformed JSON, a bad pattern), each under both dialects. Every program must
+    /// end in a value equal to the batch oracle's, a NULL that TRY_CAST, SAFE_CAST or DIV_NULL
+    /// gives, or one recognized data error raised by every engine at the same tick. Run by the
+    /// engine oracle only: the DuckDB comparison is for SQL semantics, and these programs are
+    /// about errors, whose texts are ours.
+    /// </summary>
+    public static readonly TypeFamily[] Edge =
+    [
+        EdgeText(SqlDialect.Default), EdgeText(SqlDialect.Feldera),
+        EdgeTime(SqlDialect.Default), EdgeTime(SqlDialect.Feldera),
+        EdgeDecimal(SqlDialect.Default), EdgeDecimal(SqlDialect.Feldera),
+    ];
+
     public static TypeFamily ByName(string name) =>
-        All.FirstOrDefault(f => f.Name == name) ?? throw new ArgumentException($"no type family '{name}'", nameof(name));
+        All.Concat(Edge).FirstOrDefault(f => f.Name == name) ?? throw new ArgumentException($"no type family '{name}'", nameof(name));
+
+    private static string DialectSuffix(SqlDialect d) => d == SqlDialect.Feldera ? "-feldera" : "";
 
     private static T Pick<T>(Random r, T[] xs) => xs[r.Next(xs.Length)];
 
@@ -388,6 +420,172 @@ internal sealed class TypeFamily
             [
                 (r, p, q) => $"{p} {Pick(r, ["=", "<>", "<", ">="])} {q}",
                 (r, p, q) => $"{p} AND {q}",
+            ],
+        };
+    }
+
+    // ---- Data-error families (Edge): text that casts fail on, beside BIGINT at its limits ----
+
+    private static TypeFamily EdgeText(SqlDialect dialect)
+    {
+        // Common values outnumber the ones that raise, so most programs run some ticks first.
+        string[] xs =
+        [
+            "1", "2", "12", "a", "b", "1", "2", "a",
+            " 12 ", "12.5", "1e3", "abc", "", "99999999999", "-0", "99.99", "123.456",
+            "9999-12-31", "0001-01-01", "2024-02-30", "{\"a\":\"x\"}", "{bad", "(",
+        ];
+        var lits = new[] { "'1'", "'12'", "'a'", "'9999-12-31'", "'{\"a\":\"x\"}'" };
+        var ylits = new[] { "0", "1", "-1", "2", "100000" };
+        return new TypeFamily
+        {
+            Name = "edge-text" + DialectSuffix(dialect),
+            Dialect = dialect,
+            MixedErrors = true,
+            X = "VARCHAR",
+            Y = "BIGINT",
+            XValues = xs,
+            YValues = [0L, 1L, 2L, -1L, 7L, 0L, 1L, long.MaxValue, long.MinValue, 100_000L, 2_147_483_648L, 1L << 40],
+            XLiterals = lits,
+            YLiterals = ylits,
+            SummableY = true,
+            DomainNote = "y holds BIGINT's limits, so SUM(y) overflows iff the group's true sum does",
+            Predicates =
+            [
+                (r, x, y) => $"CAST({x} AS INT) > {Pick(r, ylits)}",
+                (r, x, y) => $"TRY_CAST({x} AS BIGINT) IS NULL",
+                (r, x, y) => $"SAFE_CAST({x} AS DATE) IS NOT NULL",
+                (r, x, y) => $"{y} + 1 > {Pick(r, ylits)}",
+                (r, x, y) => $"REGEXP_LIKE('a(b', {x})",
+                (r, x, y) => $"JSON_EXTRACT_STRING({x}, '$.a') = 'x'",
+                (r, x, y) => $"CAST({y} AS SMALLINT) = {Pick(r, ylits)}",
+                (r, x, y) => $"{x} {Cmp(r)} {Pick(r, lits)}",
+            ],
+            Expressions =
+            [
+                (r, x, y) => $"CAST({x} AS {Pick(r, ["INT", "BIGINT", "DOUBLE", "DATE", "TIMESTAMP"])})",
+                (r, x, y) => $"TRY_CAST({x} AS {Pick(r, ["INT", "BIGINT", "DECIMAL(4,2)", "DATE"])})",
+                (r, x, y) => $"SAFE_CAST({x} AS INT)",
+                (r, x, y) => $"CAST({x} AS DECIMAL(4,2))",
+                (r, x, y) => $"CAST({x} AS DATE) {Pick(r, ["+", "-"])} INTERVAL '1' {Pick(r, ["DAY", "YEAR"])}",
+                (r, x, y) => $"JSON_EXTRACT_STRING({x}, '$.a')",
+                (r, x, y) => $"{y} {Pick(r, ["+", "-", "*"])} {Pick(r, ["2", y])}",
+                (r, x, y) => $"ABS({y})",
+                (r, x, y) => $"-{y}",
+                (r, x, y) => $"{y} / {Pick(r, ylits)}",
+                (r, x, y) => $"DIV_NULL({y}, {Pick(r, ylits)})",
+                (r, x, y) => $"CAST({y} AS {Pick(r, ["INT", "SMALLINT", "TINYINT", "DECIMAL(10,0)"])})",
+                (r, x, y) => $"CAST({y} AS TIMESTAMP)",
+                (r, x, y) => $"DATEADD('{Pick(r, ["day", "second", "year"])}', {y}, {Pick(r, ["DATE '2000-01-01'", "TIMESTAMP '2000-01-01 00:00:00'"])})",
+            ],
+            XPairPredicates =
+            [
+                (r, p, q) => $"{p} = {q}",
+                (r, p, q) => $"CAST({p} AS INT) = CAST({q} AS INT)",
+                (r, p, q) => $"JSON_EXTRACT_STRING({p}, '$.a') = {q}",
+            ],
+        };
+    }
+
+    // ---- Data-error families (Edge): DATE and TIMESTAMP at 0001-01-01 and 9999-12-31 ----
+
+    private static TypeFamily EdgeTime(SqlDialect dialect)
+    {
+        var dates = new[] { "2000-01-01", "1970-01-01", "2000-01-01", "0001-01-01", "0001-01-02", "9999-12-31", "9999-12-30", "9999-06-30" };
+        var stamps = new[]
+        {
+            "2000-02-29 12:00:00", "1970-01-01 00:00:00", "2000-02-29 12:00:00",
+            "0001-01-01 00:00:00", "9999-12-31 23:59:59.999999", "9999-12-31 00:00:00", "0001-01-01 12:00:00",
+        };
+        var dateLits = new[] { "DATE '2000-01-01'", "DATE '9999-12-31'", "DATE '0001-01-01'" };
+        var stampLits = new[] { "TIMESTAMP '2000-01-01 00:00:00'", "TIMESTAMP '9999-12-31 23:59:59'" };
+        return new TypeFamily
+        {
+            Name = "edge-time" + DialectSuffix(dialect),
+            Dialect = dialect,
+            MixedErrors = true,
+            RangeOrderable = true,
+            X = "DATE",
+            Y = "TIMESTAMP",
+            XValues = [.. dates.Select(d => (object)Date32.Parse(d))],
+            YValues = [.. stamps.Select(t => (object)Timestamp.Parse(t))],
+            XLiterals = dateLits,
+            YLiterals = stampLits,
+            Predicates =
+            [
+                (r, x, y) => $"{x} + INTERVAL '1' DAY > {Pick(r, dateLits)}",
+                (r, x, y) => $"{y} - INTERVAL '1' {Pick(r, ["SECOND", "DAY", "MONTH"])} < {Pick(r, stampLits)}",
+                (r, x, y) => $"EXTRACT(YEAR FROM {y}) > 5000",
+                (r, x, y) => $"DATEADD('month', 1, {x}) {Cmp(r)} {Pick(r, dateLits)}",
+                (r, x, y) => $"{x} {Cmp(r)} {Pick(r, dateLits)}",
+            ],
+            Expressions =
+            [
+                (r, x, y) => $"{x} {Pick(r, ["+", "-"])} INTERVAL '{Pick(r, ["1", "2"])}' {Pick(r, ["DAY", "MONTH", "YEAR"])}",
+                (r, x, y) => $"{y} {Pick(r, ["+", "-"])} INTERVAL '1' {Pick(r, ["SECOND", "DAY", "YEAR"])}",
+                (r, x, y) => $"DATEADD('{Pick(r, ["day", "month", "hour"])}', {Pick(r, ["1", "-1", "100000"])}, {Pick(r, [x, y])})",
+                (r, x, y) => $"DATE_TRUNC('{Pick(r, ["week", "year", "month", "day"])}', {y})",
+                (r, x, y) => $"{y} - CAST({x} AS TIMESTAMP)",
+                (r, x, y) => $"EXTRACT({Pick(r, ["YEAR", "DOW", "EPOCH"])} FROM {y})",
+                (r, x, y) => $"CAST({y} AS DATE)",
+                (r, x, y) => $"CAST({x} AS TIMESTAMP)",
+                (r, x, y) => $"CAST({Pick(r, [x, y])} AS VARCHAR)",
+                (r, x, y) => $"DATEDIFF('{Pick(r, ["day", "year", "second"])}', {x}, CAST({y} AS DATE))",
+            ],
+            XPairPredicates =
+            [
+                (r, p, q) => $"{p} = {q}",
+                (r, p, q) => $"{p} + INTERVAL '1' DAY > {q}",
+            ],
+        };
+    }
+
+    // ---- Data-error families (Edge): DECIMAL at its precision ----
+
+    private static TypeFamily EdgeDecimal(SqlDialect dialect)
+    {
+        var nines = new string('9', 38);
+        var xs = new[] { "1.00", "0.01", "1.00", "99.99", "-99.99", "0.00", "50.00" };
+        var ys = new[] { "1", "2", "1", nines, "-" + nines, "8" + new string('0', 37), "0" };
+        return new TypeFamily
+        {
+            Name = "edge-decimal" + DialectSuffix(dialect),
+            Dialect = dialect,
+            MixedErrors = true,
+            X = "DECIMAL(4,2)",
+            Y = "DECIMAL(38,0)",
+            XValues = [.. xs.Select(s => (object)Dec(s, 4, 2))],
+            YValues = [.. ys.Select(s => (object)Dec(s, 38, 0))],
+            XLiterals = ["CAST(1 AS DECIMAL(4,2))", "CAST(99.99 AS DECIMAL(4,2))", "CAST(0 AS DECIMAL(4,2))"],
+            YLiterals = ["CAST(1 AS DECIMAL(38,0))", "CAST(0 AS DECIMAL(38,0))"],
+            SummableY = true,
+            DomainNote = "y holds DECIMAL(38,0)'s limits, so SUM(y) overflows iff the group's true sum needs 39 digits",
+            Predicates =
+            [
+                (r, x, y) => $"{x} + {x} > 1",
+                (r, x, y) => $"{y} * 2 > 0",
+                (r, x, y) => $"CAST({x} * 100 AS DECIMAL(4,2)) > 0",
+                (r, x, y) => $"{y} / {x} > 1",
+                (r, x, y) => $"{x} {Cmp(r)} CAST(1 AS DECIMAL(4,2))",
+            ],
+            Expressions =
+            [
+                (r, x, y) => $"{x} {Pick(r, ["+", "-", "*"])} {x}",
+                (r, x, y) => $"{y} {Pick(r, ["+", "-"])} {y}",
+                (r, x, y) => $"{y} * {Pick(r, ["2", "-1"])}",
+                (r, x, y) => $"{y} / {x}",
+                (r, x, y) => $"{x} % {x}",
+                (r, x, y) => $"DIV_NULL({y}, {x})",
+                (r, x, y) => $"CAST({x} * 100 AS DECIMAL(4,2))",
+                (r, x, y) => $"CAST({y} AS {Pick(r, ["BIGINT", "INT", "DECIMAL(10,2)", "DOUBLE"])})",
+                (r, x, y) => $"TRY_CAST({y} AS DECIMAL(10,2))",
+                (r, x, y) => $"ROUND({y}, -1)",
+                (r, x, y) => $"-{y}",
+            ],
+            XPairPredicates =
+            [
+                (r, p, q) => $"{p} = {q}",
+                (r, p, q) => $"{p} * {q} > 1",
             ],
         };
     }

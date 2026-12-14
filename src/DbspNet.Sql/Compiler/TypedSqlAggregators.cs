@@ -112,7 +112,7 @@ internal sealed class TypedCountStarAggregator<TIn> : TypedSqlAggregator<TIn>
         var total = 0L;
         foreach (var (_, w) in rows)
         {
-            total += w.Value;
+            total = checked(total + w.Value);
         }
 
         return total;
@@ -123,7 +123,7 @@ internal sealed class TypedCountStarAggregator<TIn> : TypedSqlAggregator<TIn>
         var s = state is long prior ? prior : 0L;
         foreach (var (_, w) in delta)
         {
-            s += w.Value;
+            s = checked(s + w.Value);
         }
 
         state = s;
@@ -150,25 +150,33 @@ internal sealed class TypedSumLongAggregator<TIn> : TypedSqlAggregator<TIn>
 
     public override object? Compute(IMultiset<TIn, Z64> rows)
     {
-        long sum = 0;
+        Int128 sum = 0;
         foreach (var (row, w) in rows)
         {
-            sum = checked(sum + _argExtract(row) * w.Value);
+            sum = BigintSum.Add(sum, _argExtract(row), w.Value);
         }
 
-        return sum;
+        return BigintSum.Result(sum);
     }
 
+    // The state is the running total, boxed as a long while it fits one (the common case, so
+    // the allocation is a long's) and as an Int128 past it (BigintSum).
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
     {
-        var s = state is long prior ? prior : 0L;
+        Int128 s = state switch
+        {
+            long prior => prior,
+            Int128 wide => wide,
+            _ => 0,
+        };
         foreach (var (row, w) in delta)
         {
-            s = checked(s + _argExtract(row) * w.Value);
+            s = BigintSum.Add(s, _argExtract(row), w.Value);
         }
 
-        state = s;
-        return s;
+        var fits = s >= long.MinValue && s <= long.MaxValue;
+        state = fits ? (object)(long)s : s;
+        return BigintSum.Result(s);
     }
 }
 
@@ -234,10 +242,16 @@ internal sealed class TypedSumDecimalAggregator<TIn> : TypedSqlAggregator<TIn>
     where TIn : notnull
 {
     private readonly Func<TIn, Decimal128> _argExtract;
+    private readonly int _precision;
+    private readonly int _scale;
 
-    public TypedSumDecimalAggregator(Func<TIn, Decimal128> argExtract)
+    /// <param name="precision">The result type's (the argument's) precision; a sum that needs more
+    /// digits is an <see cref="OverflowException"/> (<see cref="DecimalRuntime.NarrowSumToDecimal"/>).</param>
+    public TypedSumDecimalAggregator(Func<TIn, Decimal128> argExtract, int precision, int scale)
     {
         _argExtract = argExtract;
+        _precision = precision;
+        _scale = scale;
     }
 
     public override Type ResultClrType => typeof(Decimal128);
@@ -250,7 +264,7 @@ internal sealed class TypedSumDecimalAggregator<TIn> : TypedSqlAggregator<TIn>
             sum += (Int256)_argExtract(row).Mantissa * w.Value;
         }
 
-        return DecimalRuntime.NarrowToDecimal128(sum);
+        return DecimalRuntime.NarrowSumToDecimal(sum, _precision, _scale);
     }
 
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
@@ -262,7 +276,7 @@ internal sealed class TypedSumDecimalAggregator<TIn> : TypedSqlAggregator<TIn>
         }
 
         state = s;
-        return DecimalRuntime.NarrowToDecimal128(s);
+        return DecimalRuntime.NarrowSumToDecimal(s, _precision, _scale);
     }
 }
 
@@ -296,7 +310,7 @@ internal sealed class TypedAvgDecimalAggregator<TIn> : TypedSqlAggregator<TIn>
         foreach (var (row, w) in rows)
         {
             sum += (Int256)_argExtract(row).Mantissa * w.Value;
-            count += w.Value;
+            count = checked(count + w.Value);
         }
 
         // An emptied group: the operator drops it, but may still ask for its value.
@@ -309,7 +323,7 @@ internal sealed class TypedAvgDecimalAggregator<TIn> : TypedSqlAggregator<TIn>
         foreach (var (row, w) in delta)
         {
             s.Sum += (Int256)_argExtract(row).Mantissa * w.Value;
-            s.Count += w.Value;
+            s.Count = checked(s.Count + w.Value);
         }
 
         state = s;
@@ -347,7 +361,7 @@ internal sealed class TypedAvgDoubleAggregator<TIn> : TypedSqlAggregator<TIn>
         foreach (var (row, w) in rows)
         {
             sum += _argExtract(row) * w.Value;
-            count += w.Value;
+            count = checked(count + w.Value);
         }
 
         // Guarded by the operator: empty group skips the aggregator.
@@ -360,7 +374,7 @@ internal sealed class TypedAvgDoubleAggregator<TIn> : TypedSqlAggregator<TIn>
         foreach (var (row, w) in delta)
         {
             s.Sum += _argExtract(row) * w.Value;
-            s.Count += w.Value;
+            s.Count = checked(s.Count + w.Value);
         }
 
         state = s;
@@ -406,7 +420,7 @@ internal sealed class TypedCountNullableAggregator<TIn> : TypedSqlAggregator<TIn
         var total = 0L;
         foreach (var (row, w) in rows)
         {
-            if (_hasValue(row)) total += w.Value;
+            if (_hasValue(row)) total = checked(total + w.Value);
         }
 
         return total;
@@ -417,7 +431,7 @@ internal sealed class TypedCountNullableAggregator<TIn> : TypedSqlAggregator<TIn
         var s = state is long prior ? prior : 0L;
         foreach (var (row, w) in delta)
         {
-            if (_hasValue(row)) s += w.Value;
+            if (_hasValue(row)) s = checked(s + w.Value);
         }
 
         state = s;
@@ -448,7 +462,7 @@ internal sealed class TypedSumLongNullableAggregator<TIn> : TypedSqlAggregator<T
 
     private sealed class SumState
     {
-        public long Sum;
+        public Int128 Sum; // BigintSum: exact, checked only at the result
         public long DistinctNonNullRows;
     }
 
@@ -456,19 +470,19 @@ internal sealed class TypedSumLongNullableAggregator<TIn> : TypedSqlAggregator<T
 
     public override object? Compute(IMultiset<TIn, Z64> rows)
     {
-        long sum = 0;
+        Int128 sum = 0;
         var any = false;
         long n = 0;
         foreach (var (row, w) in rows)
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
-            sum = checked(sum + v.GetValueOrDefault() * w.Value);
+            sum = BigintSum.Add(sum, v.GetValueOrDefault(), w.Value);
             any = true;
             n = checked(n + w.Value);
         }
 
-        return SumPresence.Present(_summedWeight, any, n) ? (object)sum : null;
+        return SumPresence.Present(_summedWeight, any, n) ? (object)BigintSum.Result(sum) : null;
     }
 
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
@@ -478,12 +492,12 @@ internal sealed class TypedSumLongNullableAggregator<TIn> : TypedSqlAggregator<T
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
-            s.Sum = checked(s.Sum + v.GetValueOrDefault() * w.Value);
+            s.Sum = BigintSum.Add(s.Sum, v.GetValueOrDefault(), w.Value);
             SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, row, w.Value, after);
         }
 
         state = s;
-        return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)s.Sum : null;
+        return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)BigintSum.Result(s.Sum) : null;
     }
 }
 
@@ -564,11 +578,15 @@ internal sealed class TypedSumDecimalNullableAggregator<TIn> : TypedSqlAggregato
 {
     private readonly Func<TIn, Decimal128?> _argExtract;
     private readonly bool _summedWeight;
+    private readonly int _precision;
+    private readonly int _scale;
 
     /// <param name="summedWeightPresence">DBSPNET_SIGNED_INPUTS: NULL iff the non-NULL rows' summed
     /// weight is zero (see <see cref="SqlSumAggregator"/>).</param>
-    public TypedSumDecimalNullableAggregator(Func<TIn, Decimal128?> argExtract, bool summedWeightPresence)
+    public TypedSumDecimalNullableAggregator(Func<TIn, Decimal128?> argExtract, bool summedWeightPresence, int precision, int scale)
     {
+        _precision = precision;
+        _scale = scale;
         _argExtract = argExtract;
         _summedWeight = summedWeightPresence;
     }
@@ -595,7 +613,7 @@ internal sealed class TypedSumDecimalNullableAggregator<TIn> : TypedSqlAggregato
             n = checked(n + w.Value);
         }
 
-        return SumPresence.Present(_summedWeight, any, n) ? (object)DecimalRuntime.NarrowToDecimal128(sum) : null;
+        return SumPresence.Present(_summedWeight, any, n) ? (object)DecimalRuntime.NarrowSumToDecimal(sum, _precision, _scale) : null;
     }
 
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
@@ -611,8 +629,69 @@ internal sealed class TypedSumDecimalNullableAggregator<TIn> : TypedSqlAggregato
 
         state = s;
         return SumPresence.Present(_summedWeight, s.DistinctNonNullRows)
-            ? (object)DecimalRuntime.NarrowToDecimal128(s.Sum)
+            ? (object)DecimalRuntime.NarrowSumToDecimal(s.Sum, _precision, _scale)
             : null;
+    }
+}
+
+/// <summary>
+/// <c>AVG</c> of an integer argument typed DOUBLE (the default dialect), either nullability. The sum
+/// is kept exactly (Int128) and divided only at the result, so the mean doesn't depend on the order
+/// the rows arrive in: a double running total loses a small row beside a huge one, and retracting
+/// the huge one later leaves 0 where the group's mean is the small row
+/// (docs/design-data-errors.md). Exact, so not persisted: a restore refolds the group.
+/// </summary>
+internal sealed class TypedAvgIntegerAggregator<TIn> : TypedSqlAggregator<TIn>
+    where TIn : notnull
+{
+    private readonly Func<TIn, long?> _argExtract;
+    private readonly bool _nullable;
+
+    public TypedAvgIntegerAggregator(Func<TIn, long?> argExtract, bool nullable)
+    {
+        _argExtract = argExtract;
+        _nullable = nullable;
+    }
+
+    private sealed class AvgState
+    {
+        public Int128 Sum;
+        public long NonNullCount;
+    }
+
+    public override Type ResultClrType => typeof(double);
+
+    private object? Finish(Int128 sum, long count)
+        => count == 0 ? null : (object)((double)sum / count);  // signed weights can cancel a non-NULL group too
+
+    public override object? Compute(IMultiset<TIn, Z64> rows)
+    {
+        Int128 sum = 0;
+        long count = 0;
+        foreach (var (row, w) in rows)
+        {
+            var v = _argExtract(row);
+            if (!v.HasValue) continue;
+            sum = BigintSum.Add(sum, v.GetValueOrDefault(), w.Value);
+            count = checked(count + w.Value);
+        }
+
+        return Finish(sum, count);
+    }
+
+    public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
+    {
+        var s = state as AvgState ?? new AvgState();
+        foreach (var (row, w) in delta)
+        {
+            var v = _argExtract(row);
+            if (!v.HasValue) continue;
+            s.Sum = BigintSum.Add(s.Sum, v.GetValueOrDefault(), w.Value);
+            s.NonNullCount = checked(s.NonNullCount + w.Value);
+        }
+
+        state = s;
+        return Finish(s.Sum, s.NonNullCount);
     }
 }
 
@@ -644,7 +723,7 @@ internal sealed class TypedAvgDoubleNullableAggregator<TIn> : TypedSqlAggregator
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             sum += v.GetValueOrDefault() * w.Value;
-            count += w.Value;
+            count = checked(count + w.Value);
         }
 
         return count == 0 ? null : (object)(sum / count);
@@ -658,7 +737,7 @@ internal sealed class TypedAvgDoubleNullableAggregator<TIn> : TypedSqlAggregator
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             s.Sum += v.GetValueOrDefault() * w.Value;
-            s.NonNullCount += w.Value;
+            s.NonNullCount = checked(s.NonNullCount + w.Value);
         }
 
         state = s;
@@ -709,7 +788,7 @@ internal sealed class TypedAvgDecimalNullableAggregator<TIn> : TypedSqlAggregato
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             sum += (Int256)v.GetValueOrDefault().Mantissa * w.Value;
-            count += w.Value;
+            count = checked(count + w.Value);
         }
 
         return count == 0
@@ -725,7 +804,7 @@ internal sealed class TypedAvgDecimalNullableAggregator<TIn> : TypedSqlAggregato
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             s.Sum += (Int256)v.GetValueOrDefault().Mantissa * w.Value;
-            s.NonNullCount += w.Value;
+            s.NonNullCount = checked(s.NonNullCount + w.Value);
         }
 
         state = s;

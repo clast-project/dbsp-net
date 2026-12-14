@@ -1,0 +1,257 @@
+# Data-error policy — survey and design
+
+Phase 3 of [design-robustness.md](design-robustness.md), "Per-error data policy". For each data
+error: a SQL error, a NULL (only where SQL or Feldera says so), or a row in an error output that
+carries the offending row and the reason. Status: **decided 2026-12-13** (Curt: quarantine for Q1, the rest as written); survey taken
+2026-12-13 (`main` @ `1a33c08`; Feldera `origin/main` @ `44cbd0dd6`). PR 1 (expressions) **built**
+("Built", below); PRs 2 and 3 to come.
+
+## How the survey was done
+
+- **Today** was observed, not read: throwaway probes ran ~100 expression cases on seven engines
+  (batch oracle, structural and typed single query, serial and W=2 program, parallel structural
+  and typed) under both `SqlDialect`s, and every ingest class at each ingest site.
+- **Feldera** is read from `../feldera` at `origin/main` (Dec 2026); where the August checkout we
+  benchmark against differs, it says so.
+
+## Facts that shape the design
+
+1. **Our server has no record ingest.** Data enters only through the Delta tables named at
+   `/deploy`. There is no JSON, CSV or HTTP `/ingress` site, so "malformed JSON at ingest" has no
+   site today. In expressions, `JSON_EXTRACT_STRING` is the one JSON function; there is no
+   JSON/VARIANT type.
+2. **Every expression error fails the step and poisons the circuit**, on every engine, identically
+   across the structural and typed paths. Operator position does not change the exception. Join
+   residuals are the exception that proves the rule: `DeferredResidualErrors` holds an error on a
+   pair that exists only between the two incremental terms, and throws only if the pair's net
+   weight is non-zero.
+3. **Feldera fails the pipeline on every expression error.** It has no tolerant mode. The escapes
+   are per call: `SAFE_CAST`/`TRY_CAST`, `DIV_NULL`, `TRY_PARSE_JSON`, and `MAKE_DATE` returning
+   NULL.
+4. **Feldera drops bad input and carries on.** JSON, CSV and Avro drop the record. Arrow, Parquet
+   and Delta drop the whole RecordBatch, good rows included. Either way it counts the error in
+   `num_parse_errors`, keeps the last 100, logs at a rate limit, and answers `/ingress` with 400
+   after pushing the good records. It has no error-tolerance setting and no dead-letter output.
+5. **Feldera's `ERROR_VIEW` exists, for late rows only.** It is `(table_or_view_name VARCHAR NOT
+   NULL, message VARCHAR NOT NULL, metadata VARCHAR NOT NULL)`, an ordinary view fed by the
+   LATENESS filters (message `"Late row"`, metadata the row), so checkpoints and sinks treat it like
+   any view. Since 2026-11 it also takes rejected primary-key events on a key with LATENESS.
+6. **An ingest rejection poisons our `ProgramRunner` permanently.** `touched` is set before the
+   first `PushArrow` (`ProgramRunner.cs:704-711`), so an `InputContractException`, which changed no
+   state, poisons. `RecoverAsync` replays the same Delta version and poisons again. A bad version
+   is a poison pill with no way past it.
+7. **The recognized-data-error rule** (`ProgramOracle.AgreedError`) accepts `ArithmeticException`,
+   `FormatException` and `InputContractException`, with one type and message on every engine.
+   The random-program generator never reaches the cases below that throw anything else.
+
+## The table
+
+Legend: **err** = the step fails with a recognized data error (SQL error, fail-stop); **reject** =
+`InputContractException` before anything reaches the circuit; **⚠ crash** = a non-recognized
+exception; **⚠ silent** = a wrong value with no error. "Ingest" means Delta/Parquet via the runner
+and direct `PushArrow`/IPC unless the `object?[]` push is named.
+
+### Inside expressions (structural = typed wherever typed compiles)
+
+| Error | Today | Feldera | Proposed |
+|---|---|---|---|
+| INT/BIGINT `+ - *`, unary `-`, `MIN/-1` | err (`OverflowException`) | panic (fail) | keep |
+| `ABS(INT_MIN)` | err | panic | keep |
+| `SUM(BIGINT)` | err, **order-dependent**: `{MAX, MAX, −MAX}` in one tick overflows, though the sum is `MAX`; across ticks it doesn't | accumulates in i128, then checks the final cast | Int128 accumulator, check the result: overflow iff the true sum overflows |
+| `CAST` to INT/BIGINT out of range, NaN/Inf→INT | err | error (fail) | keep |
+| `CAST(x AS SMALLINT/TINYINT)` | **⚠ silent**: both are parsed as INTEGER, 100000 passes | error | range-check the CAST (storage stays INTEGER; true 8/16-bit arithmetic stays a type-system gap in docs/skipped.md) |
+| DECIMAL arithmetic / CAST over precision | err | panic | keep |
+| `SUM(DECIMAL(38,s))` past 38 digits | **⚠ silent**: 39 digits returned in a DECIMAL(38,0) column (only the Int128 range is checked) | accumulator panics, final cast checked | check the declared precision at the result |
+| `CAST(VARCHAR AS DECIMAL)` too large | err, but a `FormatException` "Cannot parse" | error | `OverflowException` naming the type |
+| int, DECIMAL `/ %` by 0 | err (`DivideByZeroException`) | panic | keep; add Feldera's `DIV_NULL(a,b)` (NULL on a zero divisor or overflow) |
+| DOUBLE `/ %` by 0 | ±Inf / NaN | same (IEEE) | keep |
+| `CAST(VARCHAR AS INT)` malformed | err; `'12.5'`→13 and `'1e3'`→1000 (DuckDB-style) | error on both | Feldera dialect: error; Default dialect keeps DuckDB's (the existing `SqlDialect` split) |
+| `CAST(VARCHAR AS DOUBLE/DATE/TIMESTAMP/TIME)` malformed | err (`FormatException`) | error | keep |
+| `CAST(VARCHAR AS BOOLEAN)` | `InvalidOperationException` at **compile** | supported, error on bad text | out of scope (a missing cast, not a data error): a clean compile error |
+| `TRY_CAST` | NULL on failure; operand errors still raise | `SAFE_CAST`/`TRY_CAST` the same | add `SAFE_CAST` as an alias |
+| Invalid UTF-8 | no expression can produce it | none can (VARBINARY→VARCHAR is hex) | nothing to do |
+| DATE/TIMESTAMP ± INTERVAL past 9999 / before 0001 | **⚠ crash** (`ArgumentOutOfRangeException`); not deferred in a join residual, so the incremental engines fail where the batch oracle doesn't | error ("Cannot add interval … to date"), range 0001–9999 | `OverflowException` "DATE/TIMESTAMP out of range"; `DeferredResidualErrors` covers it |
+| `DATEADD` with a large count | **⚠ silent**: unchecked `k * MicrosPerX` wraps (`TemporalScalarFunctions.cs:641-645`) | error | checked; out of range → err |
+| TIMESTAMP outside 0001–9999 (e.g. `CAST(BIGINT AS TIMESTAMP)`) | **⚠ silent**: stored raw; `Timestamp.ToDateTime` (`µs*10`, unchecked) wraps it to 1969; Default dialect unchecked, NaN → the epoch; Feldera dialect accepts year ~33658 | error | every TIMESTAMP/DATE construction range-checks 0001-01-01..9999-12-31 → err |
+| `MAKE_DATE`-style construction | no such function | NULL on bad fields | n/a |
+| `JSON_EXTRACT_STRING` on malformed JSON | **⚠ crash** (`JsonReaderException`) | `PARSE_JSON` errors, `TRY_PARSE_JSON` NULL | `FormatException`; JSON type/`PARSE_JSON` stay out of scope |
+| `REGEXP_*` with a bad pattern from a column | **⚠ crash** (`RegexParseException`) | error | `FormatException` naming the pattern |
+| An `AND` guard: `WHERE z<>0 AND i/z>0` | err (no short-circuit guarantee) | Calcite: same, no guarantee | keep (SQL leaves the order undefined); document `CASE`/`DIV_NULL` as the guards |
+
+### At ingest
+
+| Error | Today | Feldera | Proposed (see Q1 for the routing) |
+|---|---|---|---|
+| Arrow integer of the wrong width (Int64 into INT) | **⚠ crash**: bare `NotSupportedException`; `AggregateException` on the sharded path at ≥16,384 rows | the batch is a parse error | reject: a column-level type mismatch is schema drift (the next item), so the whole batch, with a clean message |
+| Arrow DECIMAL beyond precision / wrong scale | reject | batch parse error | row error (precision); scale stays batch-level |
+| DECIMAL of the wrong Arrow type (Int32, Decimal256), FixedSizeBinary(≠12) for TIMESTAMP | **⚠ crash**: `NotSupportedException` | batch parse error | reject (batch, clean message) |
+| Invalid UTF-8 | reject | batch parse error (record parse error for JSON/CSV/Avro) | row error |
+| NULL in NOT NULL; delete on `append_only`; malformed change weight | reject | NULL: batch parse error | row error |
+| DATE/TIMESTAMP outside 0001–9999, TIME outside a day | **⚠ silent** at ingest; later a crash in the step (`ArgumentOutOfRangeException`), or at Arrow output (where it isn't poisoned, so every retry fails the same way), or a wrap to 1969 past ±9.2e17 µs | parse error (range checks added Oct 2026) | row error |
+| Arrow TIMESTAMP with a time zone | zone ignored (the UTC instant is taken) | untraced | keep the UTC instant, document it; revisit with schema drift |
+| `ReadArrowStream`: batch k rejected | batches 0..k−1 already pushed (a partial stream) | per batch | check the whole stream before pushing, as a push is checked |
+| `object?[]` push: wrong CLR type (`long` in INT, string in DATE, CLR `decimal`) | **⚠ crash** in the step (`InvalidCastException`, `InvalidOperationException`), poisons | n/a (typed serde) | reject at push (a type test per cell; 0 B/ev) |
+| `object?[]` push: DECIMAL text `"1.234"` into DECIMAL(4,2) | **⚠ silent** round to 1.23 | string→DECIMAL rounds half-even | keep (Feldera rounds too); document it |
+| `object?[]` push: `Decimal128` beyond precision, invalid UTF-8 `Utf8String` | accepted, then an err in the step or bad bytes in the output | n/a | reject (the same checks as Arrow) |
+| Integer overflow / division by zero | n/a at ingest (no expressions; an out-of-range value is the wrong-width row above) | n/a | n/a |
+| Malformed JSON | no JSON ingest | per record; a syntax error drops the rest of the chunk | n/a until a record format exists; whoever adds one routes per record, as here |
+| Row past LATENESS | dropped and counted (`DroppedCount`, not on `/stats`) | dropped, counted, **and a row in `ERROR_VIEW`** | the same as Feldera |
+
+## The design
+
+### Expressions: fail-stop, as Feldera
+
+Every expression error stays a SQL error that fails the step. The work is to make every class
+**clean** (one recognized type: `OverflowException`, `DivideByZeroException` or
+`FormatException`, with one message, on every engine and in the batch oracle) and to remove the
+four silent wrongs. `DeferredResidualErrors.IsDataError` stays `ArithmeticException or
+FormatException`, so the new date and JSON errors are deferred in join residuals for free. The
+per-call escapes are `TRY_CAST`, `SAFE_CAST` (added) and `DIV_NULL` (added). An expression error
+is deterministic, so `RecoverAsync` fails on it again. As in Feldera, the way out is a new program
+(deploy one with `TRY_CAST`), not a skip.
+
+Expression errors do **not** go to the error output. An error inside a view is a function of the
+whole input, so routing it would need the circuit to retract the error row when the offending row
+leaves. That is a different feature (Feldera doesn't have it either); see "Left out".
+
+### Ingest: row errors, then a policy
+
+Every ingest check is split into two kinds:
+
+- a **batch error**, where the batch's shape is wrong (a column's Arrow type, a DECIMAL scale);
+  that is schema drift and always fails the batch;
+- a **row error**, where a value is wrong (UTF-8, NULL in NOT NULL, an `append_only` delete, a
+  malformed weight, DECIMAL precision, a date out of range).
+
+The whole batch is checked before anything is pushed, as today. What happens to the rows with
+row errors is the policy (Q1).
+
+**Fix the poison regardless of policy.** A rejection found before the batch's first push changed
+no state, so it must not poison. The runner fails the drain with the `InputContractException`;
+its cursor stays on that version.
+
+### The error output: `error_view`, Feldera's schema
+
+- **Where.** A built-in table `error_view` in every program, with Feldera's three columns:
+  `table_or_view_name`, `message` and `metadata`.
+  - `message` is a stable code plus the text, such as `invalid_utf8: column s, byte 3`.
+  - `metadata` is JSON: the row's columns, the change weight, and the source name and offset (the
+    Delta version).
+  It is a table in the circuit, not a side channel. That gives three things:
+  - checkpoints carry it;
+  - a view can be defined over it;
+  - an output declared on it (`ProgramSpec.Outputs`) is written like any view, Changelog Delta
+    sinks included.
+  As in Feldera, views over `error_view` don't feed it.
+- **Who writes it.**
+  - The runner pushes ingest row errors into it, in the same tick as the batch's good rows.
+  - `LatenessOperator` pushes late rows into it.
+- **Weights.** Every error row is inserted at +1 and never retracted. It is a log of events, not a
+  view over the current input. A rejected delete is logged as a +1 row whose metadata says
+  `"weight": -1`. Otherwise a rejected delete would cancel its rejected insert, and both errors
+  would vanish.
+- **Fail-stop.** Quarantine runs before the push, so it never poisons. A step that fails later
+  poisons as today, and the batch's error rows go with it: `RecoverAsync` replays the version and
+  logs them again, exactly once in the recovered state.
+- **Checkpoints and replay.** Quarantine is a pure function of the batch's bytes, the declared
+  schema and the policy. Journal replay pushes the same bytes, so it logs the same rows at the
+  same tick. The policy is recorded in the snapshot, and a restore under a different policy is
+  refused, as a changed program is. Otherwise replay would diverge from the journal.
+- **Exactly-once.** It needs nothing new. `error_view` is a view, so a Changelog Delta sink on it
+  gets `txn`-deduplicated batches, journal-first, like any other output.
+- **Counters.**
+  - `/stats` gains `ingestErrors` per table (row errors, plus rejected batches) and `lateRows`,
+    which counts even when no output is declared on `error_view`.
+  - The last error message is kept per table.
+  - Logs are rate-limited, as in Feldera.
+- **Cost.** Nothing on the good path. The checks already run, and an empty `error_view` is an
+  empty delta per tick. The Nexmark B/ev gate checks that.
+
+### The gate ("done when")
+
+A new property test, run in PR CI on a fixed seed and nightly on a fresh one:
+- **Inputs.** It extends the random-program generator with **boundary values**: INT/BIGINT
+  min/max, 0 divisors, 9999-12-31 and 0001-01-01, NaN/±Inf, DECIMAL(38) maxima, malformed text,
+  `DATEADD` counts near the limit, and bad JSON and regex patterns. It also adds an **ingest
+  family**: Arrow batches and `object?[]` pushes carrying each row error and batch error.
+- **Assertion.** Every outcome is one of: a value equal to the batch oracle's; a recognized data
+  error agreed by every engine (the existing `AgreedError` rule, so a crash fails; see "Built" for
+  the two ways the edge families relax it);
+  `NULL` from `TRY_CAST`/`SAFE_CAST`/`DIV_NULL`; or the expected `error_view` row with the good
+  rows ingested.
+- **Silent wrongs.** The batch oracle range-checks every DATE/TIMESTAMP and DECIMAL it produces,
+  through an independent `checked` reference, so a wrapped or over-precision value fails the test
+  even when every engine agrees.
+- **Mutants.** `tests/mutants/dataerrors.toml` holds one mutant per check (each range check, the
+  Int128 SUM, the poison fix, the quarantine split and the error row's content).
+
+### PRs
+
+1. **Expressions clean.** Temporal range checks (construction, `±INTERVAL`, `DATEADD`, numeric→
+   TIMESTAMP in both dialects), the SMALLINT/TINYINT cast check, the Int128 `SUM(BIGINT)`, the
+   DECIMAL SUM precision, `FormatException` for JSON and regex, the Feldera-dialect integer-text
+   cast, `SAFE_CAST` and `DIV_NULL`. The boundary-value generator and the expression half of the
+   gate.
+2. **Ingest clean.** Clean rejections for wrong Arrow types, range checks at ingest, the
+   `object?[]` type and value checks, atomic `ReadArrowStream`, and no poison on a pre-push
+   rejection. The ingest family of the gate.
+3. **`error_view`.** The built-in table, the quarantine policy (Q1), LATENESS rows, `/stats`
+   counters, the policy in the snapshot, and docs (input-contract.md rows B–D, G, H and J;
+   settings.md; design-robustness.md).
+
+## Built
+
+**PR 1, expressions.** Everything listed under PR 1 above, on both compilers and in the batch
+oracle, and the gate `RandomProgramTests.DataErrors_EndInAValueOrOneCleanError`: six edge families
+(`edge-text`, `edge-time`, `edge-decimal`, each in both dialects; `TypeFamily.Edge`), well-formed and
+signed, in PR CI on the fixed seed and nightly at 4,000 programs each. Direct tests per class:
+`DataErrorTests` (every engine and the oracle, both dialects). Mutants: `tests/mutants/dataerrors.toml`.
+
+The gate found five more problems, all fixed here:
+
+- **Typed `TRY_CAST` / `DIV_NULL` under `IS NULL`** failed to compile: a LINQ try node beneath a
+  member access on a `Nullable<T>` is refused (`NotSupportedException`). The conversion is now
+  compiled as its own delegate and called through a C# try/catch (`TryCastApply`, `DivNullApply`).
+- **`ROUND`, `FLOOR`, `CEIL` on DECIMAL** could carry into a digit past the precision
+  (`ROUND(99…9, -1)` was -10^38): `DecimalRuntime.CheckPrecision` raises instead.
+- **The linear aggregate** (the default typed `GROUP BY` of COUNT/SUM/AVG) had its own BIGINT and
+  DECIMAL SUM: both now follow the trace-backed rule (exact until the group's result, which must fit).
+- **AVG of an integer, typed DOUBLE** (default dialect) kept a double running total: `+MAX`, then
+  `+7, −MAX` gave 0. It is exact now (Int128) on every path. The linear cell's persisted form
+  changed, so the snapshot manifest went to version 8 and refuses version 7 (docs/persistence.md);
+  checkpoint corpus generation `m8-p4-r6-b3-j2-w3`. Not a data error, but a silent wrong value the
+  gate's extreme values exposed.
+- **A group whose weights cancel** (signed inputs only): the incremental aggregate folds it and so
+  raises a SUM that doesn't fit; the batch oracle skipped it. The oracle now computes it too, as it
+  already raised such a group's argument errors.
+
+Two relaxations of the gate's error rule, both confined to the edge families:
+
+- **Mixed errors** (`TypeFamily.MixedErrors`). A tick with two bad rows may fail with either row's
+  error, and which one an engine, or a parallel worker, meets first is not defined. Every engine
+  must still fail at the same tick, with only recognized data errors.
+- **Evaluation order.** When the engines all raise and the batch oracle doesn't (or the reverse),
+  the oracle re-evaluates the view's *optimized* plan, which the engines run, and that decides. A
+  filter pushed below a join meets rows the join would have dropped, and SQL leaves that order to
+  the implementation. Counted in the test output ("ticks whose error the optimizer's evaluation
+  order decided").
+
+## Decision
+
+**Q1: what happens to ingest rows with row errors, by default. Decided: (a) quarantine.** This is the one place where
+matching Feldera gives a wrong answer. Feldera drops the whole Arrow/Delta RecordBatch, so every
+good row beside a bad one is lost, and only a counter records it. The options:
+
+- **(a) Quarantine** (recommended). Push the good rows and log each bad row in `error_view`.
+  `DBSPNET_INGEST_ERRORS=reject` opts out.
+- **(b) Reject, as decided on 2026-12-06.** Fail the batch, without poisoning, so the source stops
+  on that version until it is fixed. `error_view` then takes only late rows.
+- **(c) Feldera.** Drop the whole batch and count it.
+
+## Left out
+
+- **Routing expression errors per row** (a retractable error view, or NULL-on-error modes).
+  Feldera has neither.
+- **A JSON/VARIANT type and `PARSE_JSON`.** No record-format ingest (JSON, CSV, HTTP `/ingress`).
+- **True 8- and 16-bit integer arithmetic.**
+- **An operator "skip this version" command** for a source that the reject policy stops on.

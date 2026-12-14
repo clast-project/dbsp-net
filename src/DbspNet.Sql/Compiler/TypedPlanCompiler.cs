@@ -2496,7 +2496,7 @@ public static partial class TypedPlanCompiler
                 : Activator.CreateInstance(closed, widened);
         }
 
-        if (call.ResultType is SqlDecimalType)
+        if (call.ResultType is SqlDecimalType sumType)
         {
             // Arg must already be Decimal128 — SUM only widens within
             // the decimal family by adjusting precision, not by
@@ -2507,8 +2507,8 @@ public static partial class TypedPlanCompiler
                 : typeof(TypedSumDecimalAggregator<>);
             var closed = open.MakeGenericType(inputRowType);
             return argNullable
-                ? Activator.CreateInstance(closed, argExtract, SignedInputsMode.Enabled)
-                : Activator.CreateInstance(closed, argExtract);
+                ? Activator.CreateInstance(closed, argExtract, SignedInputsMode.Enabled, sumType.Precision, sumType.Scale)
+                : Activator.CreateInstance(closed, argExtract, sumType.Precision, sumType.Scale);
         }
 
         return null;
@@ -2537,6 +2537,15 @@ public static partial class TypedPlanCompiler
         // AVG of an integer typed as the integer (SqlDialect.Feldera) has no typed
         // aggregator: the structural path's SqlAvgAggregator computes it.
         if (call.ResultType is not SqlDoubleType) return null;
+
+        if (call.Argument.Type is SqlIntegerType or SqlBigintType)
+        {
+            // Exact: TypedAvgIntegerAggregator.
+            var asLong = RecompileWidened(call.Argument, inputRowType, typeof(long?));
+            if (asLong is null) return null;
+            return Activator.CreateInstance(
+                typeof(TypedAvgIntegerAggregator<>).MakeGenericType(inputRowType), asLong, argNullable);
+        }
 
         // Any other AVG produces a double-running-total
         // aggregator. Recompile the arg expression widened to double
@@ -2763,8 +2772,9 @@ public static partial class TypedPlanCompiler
 
     // A CAST that only widens nullability (the CASE result type is nullable)
     // doesn't change the value; see through it so FILTER members share a base.
+    // A SMALLINT / TINYINT cast is typed INTEGER but checks its range: not one of them.
     private static ResolvedExpression UnwrapNullableCast(ResolvedExpression e)
-        => e is ResolvedCast { Operand: ResolvedColumn c } cast && c.Type.WithNullable(true).Equals(cast.Type.WithNullable(true))
+        => e is ResolvedCast { Operand: ResolvedColumn c, NarrowIntegerBits: 0 } cast && c.Type.WithNullable(true).Equals(cast.Type.WithNullable(true))
             ? c
             : e;
 

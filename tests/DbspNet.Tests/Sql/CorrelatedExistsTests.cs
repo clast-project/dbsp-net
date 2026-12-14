@@ -265,6 +265,44 @@ public class CorrelatedExistsTests
     }
 
     [Fact]
+    public void ACorrelationKeyUnderAValueChangingCast_IsRefused()
+    {
+        // CAST(ts AS DATE) truncates: stripping it to make a key compared the raw timestamp, so an event
+        // at 01:00 on the order's day didn't match (a silently wrong answer). The decorrelator keys on
+        // bare columns, so the predicate is refused (#48 review).
+        var e = Assert.Throws<ResolveException>(() => Compile(
+            [
+                "CREATE TABLE orders (cust INT NOT NULL, d DATE NOT NULL)",
+                "CREATE TABLE evts (id INT NOT NULL, ts TIMESTAMP NOT NULL)",
+            ],
+            "SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM evts WHERE CAST(evts.ts AS DATE) = orders.d)"));
+        Assert.Contains("equi-correlation", e.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ACorrelationKeyCastPastTheColumnsCommonType_IsRefused()
+    {
+        // CAST(o.k AS DOUBLE) = e.r compares a BIGINT and a REAL at DOUBLE; a bare-column key would
+        // compare at the columns' common type, so 16777217 and REAL 16777216 could match (#48 review).
+        var ddl = new[]
+        {
+            "CREATE TABLE o (k BIGINT NOT NULL)",
+            "CREATE TABLE e (r REAL NOT NULL)",
+        };
+        // (BIGINT and REAL meet at REAL.)
+        var ex = Assert.Throws<ResolveException>(() => Compile(ddl,
+            "SELECT k FROM o WHERE EXISTS (SELECT 1 FROM e WHERE CAST(o.k AS DOUBLE) = e.r)"));
+        Assert.Contains("equi-correlation", ex.Message, StringComparison.Ordinal);
+
+        // The resolver's own widening (to the common type) still decorrelates.
+        var q = Compile(ddl, "SELECT k FROM o WHERE EXISTS (SELECT 1 FROM e WHERE o.k = e.r)");
+        q.Table("o").Insert(16_777_216L);
+        q.Table("e").Insert(16_777_216f);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 16_777_216L));
+    }
+
+    [Fact]
     public void CorrelationKeysOfDifferentTypes_MatchOnTheCommonType()
     {
         // DATE outer column = TIMESTAMP inner column: the comparison happens at the

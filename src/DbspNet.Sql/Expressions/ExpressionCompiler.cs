@@ -238,6 +238,14 @@ public static class ExpressionCompiler
     {
         var l = Build(bin.Left, row);
         var r = Build(bin.Right, row);
+        if (bin.NullOnArithmeticError)
+        {
+            // DIV_NULL: the operands are evaluated (Once) outside the handler.
+            return Once([l, r], o => Expression.TryCatch(
+                Expression.Convert(BuildBinaryOver(bin, o[0], o[1]), typeof(object)),
+                Expression.Catch(typeof(ArithmeticException), NullObject)));
+        }
+
         return bin.Operator is BinOp.And or BinOp.Or
             ? BuildBinaryOver(bin, l, r)
             : Once([l, r], o => BuildBinaryOver(bin, o[0], o[1]));
@@ -583,9 +591,18 @@ public static class ExpressionCompiler
     /// <summary><paramref name="cast"/> applied to an already-built operand (only the cast's
     /// operand <em>type</em> is read).</summary>
     internal static Expression CastValue(ResolvedCast cast, Expression operand) =>
-        cast.Operand.Type == cast.Type ? operand : BuildCastValue(cast, operand);
+        cast.Operand.Type == cast.Type && cast.NarrowIntegerBits == 0 ? operand : BuildCastValue(cast, operand);
 
     private static Expression BuildCastValue(ResolvedCast cast, Expression operand)
+    {
+        var value = BuildCastValueCore(cast, operand);
+        return cast.NarrowIntegerBits == 0
+            ? value
+            : Expression.Call(typeof(SqlCasts).GetMethod(nameof(SqlCasts.CheckNarrowBoxed))!,
+                value, Expression.Constant(cast.NarrowIntegerBits));
+    }
+
+    private static Expression BuildCastValueCore(ResolvedCast cast, Expression operand)
     {
         if (cast.Operand.Type is SqlNullType)
         {
@@ -657,14 +674,8 @@ public static class ExpressionCompiler
         {
             // Parsed from the UTF-8 bytes (SqlCasts.Parse*Utf8), with no .NET string in between.
             var unboxed = Expression.Convert(operand, typeof(Utf8String));
-            var method = dstClr switch
-            {
-                var t when t == typeof(int) => typeof(SqlCasts).GetMethod(nameof(SqlCasts.ParseInt32Utf8))!,
-                var t when t == typeof(long) => typeof(SqlCasts).GetMethod(nameof(SqlCasts.ParseInt64Utf8))!,
-                var t when t == typeof(float) => typeof(SqlCasts).GetMethod(nameof(SqlCasts.ParseSingleUtf8))!,
-                var t when t == typeof(double) => typeof(SqlCasts).GetMethod(nameof(SqlCasts.ParseDoubleUtf8))!,
-                _ => throw new InvalidOperationException($"no string-to-{dstClr} parser"),
-            };
+            var method = SqlCasts.Utf8ToNumericParser(dstClr, cast.StrictIntegerText)
+                ?? throw new InvalidOperationException($"no string-to-{dstClr} parser");
             converted = Expression.Convert(Expression.Call(method, unboxed), typeof(object));
         }
         else if (srcClr == typeof(Utf8String) && dstClr == typeof(Date32))
@@ -923,40 +934,57 @@ internal static class SqlCasts
     /// <summary>
     /// <c>CAST(numeric AS TIMESTAMP)</c> over an already-unboxed numeric
     /// <paramref name="value"/>. By default the number is microseconds since the epoch
-    /// (<see cref="Timestamp"/>'s native unit, unchecked as before). With
+    /// (<see cref="Timestamp"/>'s native unit; a fraction truncates toward zero). With
     /// <paramref name="epochMillis"/> (<see cref="DbspNet.Sql.TypeSystem.SqlDialect.Feldera"/>)
-    /// it is milliseconds. Integers convert exactly and throw on overflow. Floating-point
-    /// values round half-even to the microsecond, as Feldera's sqllib does. Shared by both
-    /// expression compilers.
+    /// it is milliseconds, and floating-point values round half-even to the microsecond, as
+    /// Feldera's sqllib does. Either way a result outside 0001-01-01 to 9999-12-31, or a NaN
+    /// or infinity, is an <see cref="OverflowException"/> (<see cref="TemporalRange"/>).
+    /// Shared by both expression compilers.
     /// </summary>
     public static Expression NumericToTimestamp(Expression value, bool epochMillis)
     {
-        if (!epochMillis)
-        {
-            return Expression.New(
-                typeof(Timestamp).GetConstructor([typeof(long)])!, Expression.Convert(value, typeof(long)));
-        }
-
         var integral = value.Type == typeof(int) || value.Type == typeof(long)
             || value.Type == typeof(short) || value.Type == typeof(sbyte) || value.Type == typeof(byte);
-        return integral
-            ? Expression.Call(typeof(SqlCasts).GetMethod(nameof(TimestampFromEpochMillis))!,
-                Expression.Convert(value, typeof(long)))
-            : Expression.Call(typeof(SqlCasts).GetMethod(nameof(TimestampFromFloatEpochMillis))!,
-                Expression.Convert(value, typeof(double)));
+        var method = (integral, epochMillis) switch
+        {
+            (true, true) => nameof(TimestampFromEpochMillis),
+            (false, true) => nameof(TimestampFromFloatEpochMillis),
+            (true, false) => nameof(TimestampFromEpochMicros),
+            (false, false) => nameof(TimestampFromFloatEpochMicros),
+        };
+        return Expression.Call(typeof(SqlCasts).GetMethod(method)!,
+            Expression.Convert(value, integral ? typeof(long) : typeof(double)));
     }
 
-    public static Timestamp TimestampFromEpochMillis(long millis) => new(checked(millis * 1000));
+    public static Timestamp TimestampFromEpochMillis(long millis) =>
+        millis is >= TemporalRange.MinMicros / 1000 and <= TemporalRange.MaxMicros / 1000
+            ? new(millis * 1000)
+            : throw TemporalRange.TimestampOutOfRange(millis > 0 ? long.MaxValue : long.MinValue);
 
     public static Timestamp TimestampFromFloatEpochMillis(double millis)
     {
         var micros = Math.Round(millis * 1000.0, MidpointRounding.ToEven);
-        if (!(micros >= long.MinValue && micros < long.MaxValue))
+        if (!(micros >= TemporalRange.MinMicros && micros <= TemporalRange.MaxMicros))
         {
             throw new OverflowException($"{millis} milliseconds is out of range for TIMESTAMP");
         }
 
-        return new((long)micros);
+        // (double)MaxMicros rounds up, so the comparison admits one value past the range: check again
+        // on the integer.
+        return TemporalRange.Check(new Timestamp((long)micros));
+    }
+
+    public static Timestamp TimestampFromEpochMicros(long micros) => TemporalRange.Check(new Timestamp(micros));
+
+    public static Timestamp TimestampFromFloatEpochMicros(double micros)
+    {
+        var whole = Math.Truncate(micros);
+        if (!(whole >= TemporalRange.MinMicros && whole <= TemporalRange.MaxMicros))
+        {
+            throw new OverflowException($"{micros} microseconds is out of range for TIMESTAMP");
+        }
+
+        return TemporalRange.Check(new Timestamp((long)whole));  // as TimestampFromFloatEpochMillis
     }
 
     public static double RoundIntegralCast(double value) => Math.Round(value, MidpointRounding.ToEven);
@@ -971,6 +999,98 @@ internal static class SqlCasts
             throw new OverflowException("finite DOUBLE exceeds REAL range");
         }
         return result;
+    }
+
+    /// <summary>The VARCHAR-to-<paramref name="dstClr"/> parser: <c>Parse*Utf8</c>, or for an
+    /// integer under <see cref="ResolvedCast.StrictIntegerText"/> the strict one. Null when there
+    /// is none.</summary>
+    internal static System.Reflection.MethodInfo? Utf8ToNumericParser(Type dstClr, bool strictInteger) => dstClr switch
+    {
+        var t when t == typeof(int) => typeof(SqlCasts).GetMethod(
+            strictInteger ? nameof(ParseInt32Utf8Strict) : nameof(ParseInt32Utf8))!,
+        var t when t == typeof(long) => typeof(SqlCasts).GetMethod(
+            strictInteger ? nameof(ParseInt64Utf8Strict) : nameof(ParseInt64Utf8))!,
+        var t when t == typeof(float) => typeof(SqlCasts).GetMethod(nameof(ParseSingleUtf8))!,
+        var t when t == typeof(double) => typeof(SqlCasts).GetMethod(nameof(ParseDoubleUtf8))!,
+        _ => null,
+    };
+
+    /// <summary>The range check of a CAST to SMALLINT (16 bits) or TINYINT (8), which are stored
+    /// as INTEGER (<see cref="ResolvedCast.NarrowIntegerBits"/>).</summary>
+    public static int CheckNarrow(int value, int bits) =>
+        bits switch
+        {
+            16 when value is < short.MinValue or > short.MaxValue => throw new OverflowException(
+                $"value {value} is out of range for SMALLINT"),
+            8 when value is < sbyte.MinValue or > sbyte.MaxValue => throw new OverflowException(
+                $"value {value} is out of range for TINYINT"),
+            _ => value,
+        };
+
+    /// <summary><see cref="CheckNarrow"/> over a boxed value (the structural compiler); NULL
+    /// passes.</summary>
+    public static object? CheckNarrowBoxed(object? value, int bits) =>
+        value is int i ? CheckNarrow(i, bits) : value;
+
+    /// <summary>CAST(varchar AS INTEGER) as Feldera reads it (<see cref="ResolvedCast.StrictIntegerText"/>):
+    /// ASCII whitespace and control characters around an optionally signed run of decimal digits.
+    /// Anything else is a <see cref="FormatException"/>; a value past the type is an
+    /// <see cref="OverflowException"/>.</summary>
+    public static int ParseInt32Utf8Strict(Utf8String s)
+    {
+        var v = ParseIntegerStrict(s.Span);
+        return v >= int.MinValue && v <= int.MaxValue
+            ? (int)v
+            : throw new OverflowException($"'{s.ToStringDecoded()}' is out of range for INTEGER");
+    }
+
+    /// <summary>CAST(varchar AS BIGINT) as Feldera reads it; see <see cref="ParseInt32Utf8Strict"/>.</summary>
+    public static long ParseInt64Utf8Strict(Utf8String s)
+    {
+        var v = ParseIntegerStrict(s.Span);
+        return v >= long.MinValue && v <= long.MaxValue
+            ? (long)v
+            : throw new OverflowException($"'{s.ToStringDecoded()}' is out of range for BIGINT");
+    }
+
+    private static Int128 ParseIntegerStrict(ReadOnlySpan<byte> b)
+    {
+        // Feldera's sqllib trims every code point at or below U+0020, then Rust's integer parse.
+        var start = 0;
+        var end = b.Length;
+        while (start < end && b[start] <= 0x20) start++;
+        while (end > start && b[end - 1] <= 0x20) end--;
+        var text = b[start..end];
+        var negative = false;
+        if (text.Length > 0 && text[0] is (byte)'+' or (byte)'-')
+        {
+            negative = text[0] == (byte)'-';
+            text = text[1..];
+        }
+
+        if (text.Length == 0)
+        {
+            throw new FormatException("invalid integer input");
+        }
+
+        Int128 value = 0;
+        foreach (var d in text)
+        {
+            if (d is < (byte)'0' or > (byte)'9')
+            {
+                throw new FormatException("invalid integer input");
+            }
+
+            // Past 20 digits the value has left every integer type; stop before Int128 would.
+            if (value > long.MaxValue)
+            {
+                throw new OverflowException("integer input exceeds BIGINT range");
+            }
+
+            value = (value * 10) + (d - '0');
+        }
+
+        return negative ? -value : value;
     }
 
     public static int ParseInt32(string s) =>
@@ -1046,10 +1166,57 @@ internal static class SqlCasts
 
     /// <summary>CAST(varchar AS DECIMAL) straight from the UTF-8 bytes. Since Clast.DatabaseDecimal 0.4.0
     /// the library's UTF-8 overload decodes (not byte-widens) into a bounded buffer, which is what this
-    /// method used to do by hand.</summary>
+    /// method used to do by hand.
+    /// The library reports a number too large for the type as a <see cref="FormatException"/>; a
+    /// well-formed number that fails is rethrown as the <see cref="OverflowException"/> it is. Well-formed
+    /// is the library's own grammar (<see cref="IsPlainDecimalText"/>), decided without DOUBLE, whose
+    /// range would call a long run of digits malformed. Exponents (<c>1e1</c>) are not in that grammar:
+    /// a format error, where Feldera parses them (docs/skipped.md).</summary>
     public static Clast.DatabaseDecimal.Values.Decimal128 ParseDecimal128Utf8(
-        Utf8String s, Clast.DatabaseDecimal.DecimalType type, Clast.DatabaseDecimal.DecimalRounding rounding) =>
-        Clast.DatabaseDecimal.Text.DecimalText.ParseDecimal128(s.Span, type, rounding);
+        Utf8String s, Clast.DatabaseDecimal.DecimalType type, Clast.DatabaseDecimal.DecimalRounding rounding)
+    {
+        try
+        {
+            return Clast.DatabaseDecimal.Text.DecimalText.ParseDecimal128(s.Span, type, rounding);
+        }
+        catch (FormatException e) when (IsPlainDecimalText(s.Span))
+        {
+            throw new OverflowException(
+                $"The value does not fit NUMERIC({type.Precision},{type.Scale}).", e);
+        }
+    }
+
+    /// <summary>[ws] [+|-] digits [. [digits]] [ws], or [+|-] . digits: a number in plain decimal notation,
+    /// of any length. The whitespace is the library's own (any Unicode white space, NBSP too). Only
+    /// called on the error path.</summary>
+    internal static bool IsPlainDecimalText(ReadOnlySpan<byte> utf8)
+    {
+        var text = System.Text.Encoding.UTF8.GetString(utf8).AsSpan().Trim();
+        if (text.Length > 0 && (text[0] == '+' || text[0] == '-'))
+        {
+            text = text[1..];
+        }
+
+        var digits = 0;
+        var point = false;
+        foreach (var b in text)
+        {
+            if (b is >= '0' and <= '9')
+            {
+                digits++;
+            }
+            else if (b == '.' && !point)
+            {
+                point = true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        return digits > 0;
+    }
 
     // Number / boolean -> VARCHAR, formatted straight to UTF-8 bytes. The invariant-culture default
     // format is the same text NumericToString produces; the string path stays as the fallback.

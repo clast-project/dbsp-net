@@ -268,7 +268,7 @@ the uncorrupted run. Must-kill mutants for each check are in `tests/mutants/chec
 What a build reads, what it migrates, and when it stops reading a format. The six persisted formats
 are versioned independently: snapshot manifest (`manifest.json`), parallel manifest
 (`parallel.json`), run file, block set, tick journal and WAL manifest. A **generation** is one
-combination of their versions, named after them: `m7-p4-r6-b3-j2-w3` is snapshot manifest 7,
+combination of their versions, named after them: `m8-p4-r6-b3-j2-w3` is snapshot manifest 8,
 parallel 4, run 6, block set 3, journal 2, WAL 3. Files without a version of their own (`runs.txt`,
 stream-layout op files, WAL segments) are covered by the manifest that lists them.
 
@@ -324,9 +324,10 @@ entries, written by recipe 1 (`tests/DbspNet.Tests/Persistence/Corpus/Checkpoint
 
 The mixed program has a block-held join, GROUP BY with exact and DOUBLE aggregates (whose per-group
 state is persisted), DISTINCT and TOP-K; the window program LAG, RANK and a framed SUM. A generation
-is about 360 KiB. Two generations are checked in: `m7-p4-r6-b3-j2-w3`, the current one, and
-`m6-p3-r5-b2-j1-w2`, written by the same recipe on `b287f16` (the last build before content
-checksums), none of whose versions is read.
+is about 360 KiB. Three generations are checked in: `m8-p4-r6-b3-j2-w3`, the current one;
+`m7-p4-r6-b3-j2-w3`, whose snapshot manifest is no longer read (exact AVG over integers, below),
+so each of its entries is a refusal test; and `m6-p3-r5-b2-j1-w2`, written by the same recipe
+on `b287f16` (the last build before content checksums), none of whose versions is read.
 
 **What the tests require** (`CheckpointCorpusTests`, in every PR run, about a second):
 
@@ -606,6 +607,10 @@ state holds (BOOLEAN text TRUE / FALSE, DOUBLE and REAL text as ryu's, NaN equal
 every value, a RANGE window's NULL key where it sorts; docs/design-robustness.md, Phase 1), so a
 restored snapshot could retract rows the new build never emits. A parallel snapshot is refused too,
 since each worker's manifest is a serial one.
+Schema version 8 (2026-12) refuses version 7: AVG of an integer typed DOUBLE (the default dialect)
+keeps its sum exactly (docs/design-data-errors.md), and the linear aggregate's cell for it went from
+a double running total (16 bytes) to an Int128 sum (24 bytes), which a version-7 cell would be
+misread as. The trace-backed AVG no longer persists that state at all; it refolds.
 `SnapshotCheckpointStore` implements both `ICheckpointStore` and `IParallelCheckpointStore`, and
 the parallel `ProgramRunner.CreateAsync` overload takes the latter. A persistent deploy with
 `DBSPNET_WORKERS > 1` therefore runs parallel instead of falling back to serial.

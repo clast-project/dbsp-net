@@ -620,8 +620,9 @@ internal static class TemporalFunctions
     public static object? TumbleStart(object? src, long size) => src switch
     {
         null => null,
-        Timestamp ts => (object)new Timestamp(FloorToBucket(ts.Microseconds, size)),
-        Date32 d => (object)new Date32((int)FloorToBucket(d.Days, size)),
+        // A window wider than the value's distance from 0001-01-01 can start before it.
+        Timestamp ts => (object)TemporalRange.Check(new Timestamp(FloorToBucket(ts.Microseconds, size))),
+        Date32 d => (object)TemporalRange.Check(new Date32(checked((int)FloorToBucket(d.Days, size)))),
         _ => throw new InvalidOperationException($"tumble_start: unsupported source {src.GetType().Name}"),
     };
 
@@ -635,14 +636,14 @@ internal static class TemporalFunctions
 
     private static Interval UnitToInterval(TemporalField unit, long k) => unit switch
     {
-        TemporalField.Year => new Interval(checked((int)(k * 12)), 0),
-        TemporalField.Quarter => new Interval(checked((int)(k * 3)), 0),
+        TemporalField.Year => new Interval(checked((int)checked(k * 12)), 0),
+        TemporalField.Quarter => new Interval(checked((int)checked(k * 3)), 0),
         TemporalField.Month => new Interval(checked((int)k), 0),
-        TemporalField.Week => new Interval(0, k * 7 * Interval.MicrosPerDay),
-        TemporalField.Day => new Interval(0, k * Interval.MicrosPerDay),
-        TemporalField.Hour => new Interval(0, k * Interval.MicrosPerHour),
-        TemporalField.Minute => new Interval(0, k * Interval.MicrosPerMinute),
-        TemporalField.Second => new Interval(0, k * Interval.MicrosPerSecond),
+        TemporalField.Week => new Interval(0, checked(k * 7 * Interval.MicrosPerDay)),
+        TemporalField.Day => new Interval(0, checked(k * Interval.MicrosPerDay)),
+        TemporalField.Hour => new Interval(0, checked(k * Interval.MicrosPerHour)),
+        TemporalField.Minute => new Interval(0, checked(k * Interval.MicrosPerMinute)),
+        TemporalField.Second => new Interval(0, checked(k * Interval.MicrosPerSecond)),
         _ => throw new InvalidOperationException($"DATEADD: bad unit {unit}"),
     };
 

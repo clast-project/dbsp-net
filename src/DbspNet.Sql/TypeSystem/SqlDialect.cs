@@ -20,11 +20,17 @@ namespace DbspNet.Sql.TypeSystem;
 /// already-rounded quotient. With half-even, <c>ROUND(0.05844998…, 4)</c> computed through
 /// a scale-6 quotient gives 0.0585. Feldera, and the exact value, give 0.0584.</description></item>
 /// <item><description><b><c>AVG</c> of an INTEGER or BIGINT:</b> its type.
-/// <see cref="Default"/> makes it DOUBLE, as DuckDB does. <see cref="Feldera"/> gives it the
+/// <see cref="Default"/> makes it DOUBLE, as DuckDB does (the sum still kept exactly, in Int128,
+/// and divided once, so it doesn't depend on row order). <see cref="Feldera"/> gives it the
 /// argument's type, as Calcite does: the sum, kept in a wider integer so it cannot overflow,
 /// divided by the count and truncated toward zero, so <c>AVG</c> of 1 and 2 is 1 and of
 /// −1 and −2 is −1. (PostgreSQL's is NUMERIC, which neither dialect follows.) AVG of a
 /// DECIMAL or a DOUBLE is the same in both.</description></item>
+/// <item><description><b><c>CAST(VARCHAR AS INTEGER / BIGINT)</c>:</b> what text is an integer.
+/// <see cref="Default"/> parses any number and rounds it, as DuckDB does (<c>'12.5'</c> is 13).
+/// <see cref="Feldera"/> trims surrounding whitespace and accepts only a sign and digits, as
+/// Feldera's sqllib does, so <c>'12.5'</c> is an error (docs/design-data-errors.md). The resolver
+/// stamps it on the cast (<c>ResolvedCast.StrictIntegerText</c>).</description></item>
 /// <item><description><b>Three-argument <c>REGEXP_REPLACE</c>:</b> which matches it replaces and how it
 /// reads the replacement. <see cref="Default"/> replaces the first match, with PostgreSQL's
 /// <c>\1</c> references, as PostgreSQL and DuckDB do. <see cref="Feldera"/> replaces every match
@@ -53,6 +59,7 @@ public enum SqlDialect
 /// <summary>
 /// The <see cref="SqlDialect"/> in force while a program is resolved. The resolver
 /// stamps it onto the nodes it affects (<c>ResolvedCast.NumericEpochMillis</c>,
+/// <c>ResolvedCast.StrictIntegerText</c>,
 /// <c>ResolvedBinary.DecimalDivisionTowardZero</c>, <c>ResolvedFunctionCall.Dialect</c>), so both expression compilers read it
 /// from the plan and never from this thread-static.
 /// </summary>

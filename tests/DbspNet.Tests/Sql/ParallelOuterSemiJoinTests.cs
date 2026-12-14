@@ -85,7 +85,9 @@ public class ParallelOuterSemiJoinTests
         // Semi / anti join read directly by an aggregate (every outer column used).
         ("ex_direct", "SELECT a.k1, COUNT(*) AS n, SUM(a.v) AS sv, MIN(a.k2) AS mk, SUM(a.ts) AS st FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k1 = a.k1) GROUP BY a.k1"),
         ("ex_mixed", "SELECT e.dt, e.r FROM e WHERE EXISTS (SELECT 1 FROM f WHERE f.ts = e.dt)"),
-        ("nex_mixed", "SELECT e.dt FROM e WHERE NOT EXISTS (SELECT 1 FROM f WHERE CAST(f.ts AS DATE) = e.dt)"),
+        // DATE outer against TIMESTAMP inner, at the common type. (CAST(f.ts AS DATE) = e.dt is refused:
+        // the truncation can't be a bare-column key; CorrelatedExistsTests.)
+        ("nex_mixed", "SELECT e.dt FROM e WHERE NOT EXISTS (SELECT 1 FROM f WHERE f.ts = e.dt)"),
         ("real_agg", "SELECT e.r, COUNT(*) AS n FROM e GROUP BY e.r"),
         ("nex_direct", "SELECT a.k1, COUNT(*) AS n, SUM(a.v) AS sv, MIN(a.k2) AS mk, SUM(a.ts) AS st FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k1 = a.k1) GROUP BY a.k1"),
     ];

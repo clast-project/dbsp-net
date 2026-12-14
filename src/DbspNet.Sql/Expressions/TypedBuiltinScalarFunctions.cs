@@ -74,13 +74,18 @@ internal static class TypedBuiltinScalarFunctions
             {
                 var bucket = Expression.Call(
                     floor, Expression.Property(v, nameof(Timestamp.Microseconds)), sizeConst);
-                return Expression.New(typeof(Timestamp).GetConstructor(new[] { typeof(long) })!, bucket);
+                // A bucket can start before 0001-01-01: an error, as in the structural compiler.
+                return Expression.Call(
+                    typeof(TemporalRange).GetMethod(nameof(TemporalRange.Check), [typeof(Timestamp)])!,
+                    Expression.New(typeof(Timestamp).GetConstructor(new[] { typeof(long) })!, bucket));
             }
 
-            // DATE: days are an int; floor in long, narrow back.
+            // DATE: days are an int; floor in long, narrow back (checked), then range-check.
             var days = Expression.Convert(Expression.Property(v, nameof(Date32.Days)), typeof(long));
-            var dayBucket = Expression.Convert(Expression.Call(floor, days, sizeConst), typeof(int));
-            return Expression.New(typeof(Date32).GetConstructor(new[] { typeof(int) })!, dayBucket);
+            var dayBucket = Expression.ConvertChecked(Expression.Call(floor, days, sizeConst), typeof(int));
+            return Expression.Call(
+                typeof(TemporalRange).GetMethod(nameof(TemporalRange.Check), [typeof(Date32)])!,
+                Expression.New(typeof(Date32).GetConstructor(new[] { typeof(int) })!, dayBucket));
         });
     }
 
@@ -386,7 +391,7 @@ internal static class TypedBuiltinScalarFunctions
             var name = floor ? nameof(DecimalRuntime.Floor) : nameof(DecimalRuntime.Ceil);
             var method = typeof(DecimalRuntime).GetMethod(name)!;
             return TypedExpressionCompiler.PropagateUnary(arg, v =>
-                Expression.Call(method, v, Expression.Constant((byte)d.Scale)));
+                Expression.Call(typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.CheckPrecision))!, Expression.Call(method, v, Expression.Constant((byte)d.Scale)), Expression.Constant(d.Precision)));
         }
 
         var clr = argType.ClrType;
@@ -413,14 +418,14 @@ internal static class TypedBuiltinScalarFunctions
             if (args.Length == 1)
             {
                 return TypedExpressionCompiler.PropagateUnary(args[0], v =>
-                    Expression.Call(method, v, scale, Expression.Constant(0)));
+                    Expression.Call(typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.CheckPrecision))!, Expression.Call(method, v, scale, Expression.Constant(0)), Expression.Constant(decType.Precision)));
             }
 
             // Two-arg: NULL on either propagates.
             return TypedExpressionCompiler.PropagateBinary(args[0], args[1], (xv, dv) =>
             {
                 var digits = dv.Type == typeof(int) ? dv : Expression.Convert(dv, typeof(int));
-                return Expression.Call(method, xv, scale, digits);
+                return Expression.Call(typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.CheckPrecision))!, Expression.Call(method, xv, scale, digits), Expression.Constant(decType.Precision));
             });
         }
 

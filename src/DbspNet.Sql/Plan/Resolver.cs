@@ -3937,7 +3937,8 @@ public sealed class Resolver
         }
 
         if (TryUnwrapCast(bin.Left) is ResolvedCorrelationRef cl
-            && TryUnwrapCast(bin.Right) is ResolvedColumn cr)
+            && TryUnwrapCast(bin.Right) is ResolvedColumn cr
+            && KeepsTheComparisonType(bin, cl.Type, cr.Type))
         {
             outerIdx = cl.OuterIndex;
             innerIdx = cr.Index;
@@ -3945,7 +3946,8 @@ public sealed class Resolver
         }
 
         if (TryUnwrapCast(bin.Right) is ResolvedCorrelationRef cl2
-            && TryUnwrapCast(bin.Left) is ResolvedColumn cr2)
+            && TryUnwrapCast(bin.Left) is ResolvedColumn cr2
+            && KeepsTheComparisonType(bin, cl2.Type, cr2.Type))
         {
             outerIdx = cl2.OuterIndex;
             innerIdx = cr2.Index;
@@ -3955,8 +3957,35 @@ public sealed class Resolver
         return false;
     }
 
+    // The key is compared at the bare columns' common type (DecorrelateSubqueryPlan); the predicate
+    // compared at its operands' (the cast targets'). They must be the same: CAST(outer.k AS DOUBLE) =
+    // inner.r over BIGINT and REAL compares at DOUBLE, its bare key would round the BIGINT to REAL.
+    private static bool KeepsTheComparisonType(ResolvedBinary predicate, SqlType outerType, SqlType innerType)
+    {
+        var original = TypeInference.CommonComparableType(predicate.Left.Type, predicate.Right.Type);
+        var key = TypeInference.CommonComparableType(outerType, innerType);
+        return original.WithNullable(false).Equals(key.WithNullable(false));
+    }
+
+    // Only a cast that can't raise and doesn't change the value compared: nullability alone, a numeric
+    // widening or DATE to TIMESTAMP (the implicit casts of a mixed-type comparison). Any other cast can
+    // fail (text to a number, a narrowing, SMALLINT / TINYINT: a bad row would be silently skipped
+    // instead of raising, docs/design-data-errors.md) or changes the value (TIMESTAMP to DATE
+    // truncates): stripped, the key compared the unconverted value. Such a predicate isn't an
+    // equi-correlation, so it is refused.
     private static ResolvedExpression TryUnwrapCast(ResolvedExpression e) =>
-        e is ResolvedCast { Safe: false } c ? c.Operand : e;
+        e is ResolvedCast { Safe: false, NarrowIntegerBits: 0 } c && IsNonRaisingWidening(c.Operand.Type, c.Type)
+            ? c.Operand
+            : e;
+
+    private static bool IsNonRaisingWidening(SqlType from, SqlType to)
+    {
+        var target = to.WithNullable(false);
+        return from.WithNullable(false).Equals(target)
+            || (from is SqlDateType && to is SqlTimestampType)
+            || (TypeInference.IsNumeric(from) && TypeInference.IsNumeric(to)
+                && TypeInference.CommonNumericType(from, to).WithNullable(false).Equals(target));
+    }
 
     /// <summary>
     /// Walk <paramref name="plan"/> to collect every outer-column index
@@ -5441,7 +5470,10 @@ public sealed class Resolver
             return new ResolvedLiteral(LiteralKind.Null, null, target.WithNullable(true));
         }
 
-        return new ResolvedCast(operand, target, cast.Safe);
+        return new ResolvedCast(operand, target, cast.Safe)
+        {
+            NarrowIntegerBits = TypeInference.NarrowIntegerBits(cast.TargetType),
+        };
     }
 
     private static ResolvedExpression ResolveScalarFunction(
@@ -5451,7 +5483,7 @@ public sealed class Resolver
         Schema? outerSchema = null,
         IReadOnlyDictionary<Expression, ResolvedExpression>? preBound = null)
     {
-        if (!ScalarFunctionRegistry.IsKnown(fn.FunctionName))
+        if (!ScalarFunctionRegistry.IsKnown(fn.FunctionName) && fn.FunctionName != DivNullName)
         {
             throw new ResolveException($"unknown function '{fn.FunctionName}'");
         }
@@ -5474,7 +5506,43 @@ public sealed class Resolver
             throw new ResolveException($"ALL applies only to an aggregate, not {fn.FunctionName.ToUpperInvariant()}");
         }
 
+        if (fn.FunctionName == DivNullName)
+        {
+            return ResolveDivNull(args);
+        }
+
         return ScalarFunctionRegistry.Resolve(fn.FunctionName, args);
+    }
+
+    private const string DivNullName = "div_null";
+
+    /// <summary>
+    /// <c>DIV_NULL(a, b)</c>, as Feldera has it: <c>a / b</c>, typed as the division is, but NULL
+    /// where the division raises an arithmetic error (a zero divisor or an overflow). It is the
+    /// division node itself with <see cref="ResolvedBinary.NullOnArithmeticError"/> set, so both
+    /// compilers build it with the division's own code.
+    /// </summary>
+    private static ResolvedExpression ResolveDivNull(List<ResolvedExpression> args)
+    {
+        if (args.Count != 2)
+        {
+            throw new ResolveException("DIV_NULL takes two arguments");
+        }
+
+        // An untyped NULL takes the other operand's type, as in a / b; one side must be numeric.
+        static bool NumericOrNull(SqlType t) => TypeInference.IsNumeric(t) || t is SqlNullType;
+        if (!NumericOrNull(args[0].Type) || !NumericOrNull(args[1].Type)
+            || (args[0].Type is SqlNullType && args[1].Type is SqlNullType))
+        {
+            throw new ResolveException("DIV_NULL requires numeric arguments");
+        }
+
+        if (ResolveArithmetic(BinaryOperator.Divide, args[0], args[1]) is not ResolvedBinary division)
+        {
+            throw new ResolveException("DIV_NULL requires numeric arguments");
+        }
+
+        return division with { NullOnArithmeticError = true, Type = division.Type.WithNullable(true) };
     }
 
     private static void EnsureBooleanCoercible(ResolvedExpression e, string context)
@@ -5769,7 +5837,7 @@ public sealed class Resolver
             BinaryExpression bin => BuildBinaryPost(bin, preSchema, groupKeys, aggregates, aggIndex, aggStartColumn, subqueryMap, postSchema, preBound),
             IsNullExpression isn => BuildIsNullPost(isn, preSchema, groupKeys, aggregates, aggIndex, aggStartColumn, subqueryMap, postSchema, preBound),
             CastExpression cast => BuildCastPost(cast, preSchema, groupKeys, aggregates, aggIndex, aggStartColumn, subqueryMap, postSchema, preBound),
-            FunctionCallExpression fn when ScalarFunctionRegistry.IsKnown(fn.FunctionName) && !IsAggregateName(fn.FunctionName, fn.IsStar)
+            FunctionCallExpression fn when (ScalarFunctionRegistry.IsKnown(fn.FunctionName) || fn.FunctionName == DivNullName) && !IsAggregateName(fn.FunctionName, fn.IsStar)
                 => BuildBuiltinCallPost(fn, preSchema, groupKeys, aggregates, aggIndex, aggStartColumn, subqueryMap, postSchema, preBound),
             CaseExpression ce => ResolveCaseWhen(ce, e => ResolvePostAggregateExpression(
                 e, preSchema, groupKeys, aggregates, aggIndex, aggStartColumn, subqueryMap, postSchema, preBound)),
@@ -5875,7 +5943,10 @@ public sealed class Resolver
         {
             return new ResolvedLiteral(LiteralKind.Null, null, target.WithNullable(true));
         }
-        return new ResolvedCast(op, target, cast.Safe);
+        return new ResolvedCast(op, target, cast.Safe)
+        {
+            NarrowIntegerBits = TypeInference.NarrowIntegerBits(cast.TargetType),
+        };
     }
 
     private static ResolvedExpression BuildBuiltinCallPost(
@@ -6067,7 +6138,9 @@ public sealed class Resolver
         switch (a, b)
         {
             case (ResolvedBinary x, ResolvedBinary y):
+                // DIV_NULL(a, b) is a / b that is NULL where the division raises.
                 return x.Operator == y.Operator
+                    && x.NullOnArithmeticError == y.NullOnArithmeticError
                     && ResolvedExprEqual(x.Left, y.Left)
                     && ResolvedExprEqual(x.Right, y.Right);
             case (ResolvedUnary x, ResolvedUnary y):
@@ -6075,7 +6148,12 @@ public sealed class Resolver
             case (ResolvedIsNull x, ResolvedIsNull y):
                 return x.Negated == y.Negated && ResolvedExprEqual(x.Operand, y.Operand);
             case (ResolvedCast x, ResolvedCast y):
-                return x.Safe == y.Safe && ResolvedExprEqual(x.Operand, y.Operand);
+                // A SMALLINT / TINYINT cast is typed INTEGER but checks its range, and a strict
+                // integer parse raises where a rounding one doesn't (docs/design-data-errors.md).
+                return x.Safe == y.Safe
+                    && x.NarrowIntegerBits == y.NarrowIntegerBits
+                    && x.StrictIntegerText == y.StrictIntegerText
+                    && ResolvedExprEqual(x.Operand, y.Operand);
             case (ResolvedFunctionCall x, ResolvedFunctionCall y):
                 return string.Equals(x.FunctionName, y.FunctionName, StringComparison.Ordinal)
                     && x.Dialect == y.Dialect

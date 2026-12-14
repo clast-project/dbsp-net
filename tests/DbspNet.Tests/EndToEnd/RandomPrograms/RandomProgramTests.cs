@@ -42,6 +42,31 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
     public void IncrementalEqualsBatch_AndSerialEqualsParallel(string family, bool signedStream) =>
         RunEngineOracle(family, signedStream, chaos: false, nameof(IncrementalEqualsBatch_AndSerialEqualsParallel));
 
+    public static TheoryData<string, bool> EdgeFamilies()
+    {
+        var data = new TheoryData<string, bool>();
+        foreach (var f in TypeFamily.Edge)
+        {
+            data.Add(f.Name, false);
+            data.Add(f.Name, true);
+        }
+
+        return data;
+    }
+
+    /// <summary>
+    /// The data-error gate (docs/design-data-errors.md): programs over boundary values and the
+    /// expressions that raise on them (<see cref="TypeFamily.Edge"/>), each under both dialects,
+    /// through the same engine oracle. Every program ends in values equal to the batch oracle's
+    /// (a NULL included, where TRY_CAST, SAFE_CAST or DIV_NULL gives one), or in one recognized
+    /// data error raised by every engine at the same tick; never another exception, and never a
+    /// value out of its type's range (<see cref="ProgramOracle.OutOfRange"/>).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(EdgeFamilies))]
+    public void DataErrors_EndInAValueOrOneCleanError(string family, bool signedStream) =>
+        RunEngineOracle(family, signedStream, chaos: false, nameof(DataErrors_EndInAValueOrOneCleanError));
+
     /// <summary>
     /// Checkpoint chaos (<see cref="ChaosPlan"/>): the serial and the parallel program, each
     /// checkpointed after one or two ticks the seed picks (in the run or the stream layout), then

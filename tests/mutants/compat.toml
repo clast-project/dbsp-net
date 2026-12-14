@@ -14,8 +14,8 @@
 [[mutant]]
 id      = "compat-snapshot-manifest-version-bumped"
 file    = "src/DbspNet.Persistence/SnapshotManifest.cs"
-find    = "public const int CurrentSchemaVersion = 7;"
-replace = "public const int CurrentSchemaVersion = 8;"
+find    = "public const int CurrentSchemaVersion = 8;"
+replace = "public const int CurrentSchemaVersion = 9;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
 expect  = "killed"
 

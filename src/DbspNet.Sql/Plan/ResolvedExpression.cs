@@ -48,6 +48,14 @@ public sealed record ResolvedBinary(
     /// result type. A rewriter that rebuilds the node must use <c>with</c> to keep it.
     /// </summary>
     public bool DecimalDivisionTowardZero { get; init; } = SqlDialectMode.IsFeldera;
+
+    /// <summary>
+    /// <c>DIV_NULL(a, b)</c>, Feldera's: the division is NULL where it would raise an arithmetic
+    /// error (a zero divisor, or a quotient past the result type). Only the division's own error:
+    /// the operands are evaluated outside it, so an error inside one still raises. A rewriter
+    /// that rebuilds the node must use <c>with</c> to keep it.
+    /// </summary>
+    public bool NullOnArithmeticError { get; init; }
 }
 
 public sealed record ResolvedUnary(
@@ -66,6 +74,22 @@ public sealed record ResolvedCast(ResolvedExpression Operand, SqlType Type, bool
     /// cast. A rewriter that rebuilds the node must use <c>with</c> to keep it.
     /// </summary>
     public bool NumericEpochMillis { get; init; } = SqlDialectMode.IsFeldera;
+
+    /// <summary>
+    /// A cast written to SMALLINT (16) or TINYINT (8), which are stored as INTEGER: the result
+    /// is range-checked to that width, and a value outside it is an <see cref="OverflowException"/>.
+    /// 0 for every other cast. A rewriter that rebuilds the node must use <c>with</c> to keep it.
+    /// </summary>
+    public int NarrowIntegerBits { get; init; }
+
+    /// <summary>
+    /// A VARCHAR-to-integer cast accepts only an optionally signed run of digits, with ASCII
+    /// whitespace around it, as Feldera's sqllib does (<see cref="SqlDialect.Feldera"/>); a
+    /// fraction or an exponent is a <see cref="FormatException"/>. Otherwise (the default
+    /// dialect) the text is read as a number and rounded half-even, as DuckDB does. Captured
+    /// from the dialect in force during resolve, like <see cref="NumericEpochMillis"/>.
+    /// </summary>
+    public bool StrictIntegerText { get; init; } = SqlDialectMode.IsFeldera;
 }
 
 /// <summary>
