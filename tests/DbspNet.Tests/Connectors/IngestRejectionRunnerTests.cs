@@ -210,10 +210,15 @@ public sealed class IngestRejectionRunnerTests
             }
         });
 
-        // Not poisoned: once the version is fixed the next drain takes it, and the rejected attempt's
+        // Version 0 stepped before the rejection (in pipelined mode, the reader rejects version 1
+        // after the engine took version 0).
+        Assert.Equal(1L, r.Query.CurrentView.WeightOf(new StructuralRow([1, 10L])).Value);
+
+        // Not poisoned (DrainAsync would throw DbspPoisonedException): once the version is fixed the
+        // next drain takes it, and only it (the cursor stayed on it), and the rejected attempt's
         // queued batch is gone.
         source.Versions[1] = [Rows((1, 20))];
-        await r.DrainAsync();
+        Assert.Equal(1L, await r.DrainAsync());
         Assert.Equal(1L, r.Query.CurrentView.WeightOf(new StructuralRow([1, 30L])).Value);
         Assert.Equal(1, r.Query.CurrentView.Count);
     }
