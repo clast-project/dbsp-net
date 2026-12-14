@@ -309,7 +309,9 @@ runners, journal on and off, and the pipeline runner). Mutants: the `ingest-*` e
   is written like any view, a Changelog Delta sink included. A `WalRecorder` records it with the
   source tables. *Decided*: a single query (`CompiledQuery`, typed, parallel and parallel typed)
   has no catalog to name it in, so it exposes the tick's rows as `Errors`, through an input and an
-  output port of its own (ports, not operators: its fingerprint is unchanged too).
+  output port of its own (ports, not operators: its fingerprint is unchanged too). Those rows are
+  a tick's change, like `Current`, not state, so a `WalRecorder` over a query doesn't record them:
+  its files and table set are as before PR 3.
 - **The rows.** One per bad row (*decided*: its first error, in a fixed order: the weight, then the
   columns left to right), at +1, never retracted. The message is the code and text,
   `null_in_not_null: NULL in NOT NULL column (column 'b')`. The metadata is compact JSON:
@@ -332,7 +334,11 @@ runners, journal on and off, and the pipeline runner). Mutants: the `ingest-*` e
   Delta CDF projection doesn't know the policy: it records a malformed `_change_type` on the
   `VersionBatch` (`WeightErrors`), and the runner's push throws or quarantines it. The pipelined
   `PipelineRunner` decodes on its reader thread and hands each batch's bad rows to the engine thread
-  with its rows.
+  with its rows. A runner's version may stream several batches, and a later batch's batch error
+  rejects all of them: the serial drains hold the version's row errors in the sink
+  (`BeginVersion`) and count and log them only once every batch is in (`CommitVersion`), so a
+  rejected version leaves only its rejection in `/stats` and the log. The pipelined drain checks
+  the whole version on its reader before pushing any of it.
 - **LATENESS.** `LatenessOperator` emits the rows it drops on a second stream (same operator type,
   so the fingerprint holds), which becomes `late_row: Late row (column 'ts')` rows, as Feldera's
   controlled filter makes them.

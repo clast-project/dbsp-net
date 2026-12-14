@@ -609,14 +609,64 @@ internal sealed class IngestErrorSink
             var values = ErrorRows.Ingest(table, schema, rowBase + row, e, source);
             last = ((Utf8String)values[1]!).ToStringDecoded();
             b?.Add(StructuralRowCodec.Instance.BuildRow(ErrorView.Schema, values), Z64.One);
-            Logged?.Invoke(table, last);
+            if (_holding)
+            {
+                // A runner's version still being pushed (BeginVersion): its counts and log lines wait
+                // for CommitVersion, as its error rows wait in the error_view input's queue.
+                _held.Add((table, last));
+            }
+            else
+            {
+                Logged?.Invoke(table, last);
+            }
         }
 
-        Count(table, bad.Count, last);
         if (b is not null)
         {
             Push!(b.Build());
         }
+
+        if (!_holding)
+        {
+            Count(table, bad.Count, last);
+        }
+    }
+
+    // BeginVersion..CommitVersion/DiscardVersion: the held errors (one per bad row). Runner-thread only.
+    private readonly List<(string Table, string Message)> _held = [];
+    private bool _holding;
+
+    /// <summary>
+    /// A runner starts pushing one source version, possibly several batches: until
+    /// <see cref="CommitVersion"/> the row errors <see cref="Log"/> records are held, not counted or
+    /// raised on <see cref="Logged"/>, so a later batch's batch error, which rejects the whole version
+    /// (<see cref="DiscardVersion"/>), leaves no trace of the earlier batches' row errors.
+    /// </summary>
+    internal void BeginVersion()
+    {
+        _held.Clear();
+        _holding = true;
+    }
+
+    /// <summary>The version is accepted: count and raise its held row errors, in order.</summary>
+    internal void CommitVersion()
+    {
+        _holding = false;
+        foreach (var (table, message) in _held)
+        {
+            Logged?.Invoke(table, message);
+            Count(table, 1, message);
+        }
+
+        _held.Clear();
+    }
+
+    /// <summary>The version is rejected (its queued pushes, error rows included, are discarded):
+    /// drop its held row errors.</summary>
+    internal void DiscardVersion()
+    {
+        _holding = false;
+        _held.Clear();
     }
 
     /// <summary>Count a rejected batch of <paramref name="table"/>: under reject a row error too, so

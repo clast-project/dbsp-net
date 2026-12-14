@@ -198,6 +198,10 @@ public sealed class PipelineRunner
                 {
                     var source = new IngestSource(b.Connector.Name, batch.Offset.Serialize());
                     b.TableInput.Source = source;
+
+                    // The version's row errors are counted and logged once all of its batches are in: a
+                    // later batch's batch error rejects the whole version.
+                    Errors.BeginVersion();
                     await foreach (var vb in batch.Content.WithCancellation(cancellationToken).ConfigureAwait(false))
                     {
                         touched = true;
@@ -206,6 +210,7 @@ public sealed class PipelineRunner
                     }
 
                     b.TableInput.Source = null;
+                    Errors.CommitVersion();
                     touched = true;
                     stepping = true;
                     _query.Step();
@@ -214,6 +219,7 @@ public sealed class PipelineRunner
                 {
                     b.TableInput.Source = null;
                     b.TableInput.DiscardQueued();
+                    Errors.DiscardVersion();
                     Errors.CountRejected(b.TableInput.Name, e);
                     throw;
                 }
@@ -221,6 +227,11 @@ public sealed class PipelineRunner
                 {
                     Poison(e);
                     throw;
+                }
+                finally
+                {
+                    // Not committed (a throw before the step): nothing of the version is counted.
+                    Errors.DiscardVersion();
                 }
 
                 ticks++;

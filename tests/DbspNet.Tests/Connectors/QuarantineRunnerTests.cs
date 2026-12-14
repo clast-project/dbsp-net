@@ -400,6 +400,74 @@ public sealed class QuarantineRunnerTests : IDisposable
         Assert.Equal(1L, Assert.Single(r.IngestErrorStats()).IngestErrors);
     }
 
+    // One version: a batch with a row error (a NULL in NOT NULL b), then a batch error (b as BIGINT).
+    private static Source RowErrorThenBatchError() => new(
+    [
+        [
+            V(Rows((1, 10), (9, null))),
+            V(new RecordBatch.Builder()
+                .Append("a", false, new Int32Array.Builder().Append(2).Build())
+                .Append("b", false, new Int64Array.Builder().Append(5).Build())
+                .Build()),
+        ],
+    ]);
+
+    /// <summary>
+    /// A version whose later batch has a batch error is rejected whole, on every drain: the earlier
+    /// batch's quarantined row is neither counted nor logged, so the stats and the log hold the
+    /// rejected batch only, and error_view nothing. (The pipelined drain checks the whole version
+    /// on its reader before it pushes any of it.)
+    /// </summary>
+    [Theory]
+    [InlineData("program", 1)]
+    [InlineData("program", 3)]
+    [InlineData("pipeline", 0)]
+    [InlineData("pipelined", 0)]
+    public async Task ALaterBatchError_RejectsTheVersion_AndCountsNoneOfItsRowErrors(string runner, int workers)
+    {
+        var logged = new List<string>();
+        if (runner == "program")
+        {
+            var r = await Runner(workers, RowErrorThenBatchError(), null, null);
+            try
+            {
+                var sink = r.Program?.ErrorSink ?? r.ParallelProgram!.ErrorSink;
+                sink.Logged += (_, m) => logged.Add(m);
+                await Assert.ThrowsAsync<InputContractException>(async () => await r.RunBatchAsync());
+                Assert.False(r.Poisoned);
+                Assert.Empty(Sql.IngestQuarantineTests.Rows(Output(r, ErrorView.Name)));
+                AssertOnlyTheRejection(r.IngestErrorStats(), logged);
+            }
+            finally
+            {
+                r.ParallelProgram?.Dispose();
+            }
+
+            return;
+        }
+
+        const string sql = "SELECT a, SUM(b) AS s FROM t GROUP BY a";
+        var p = await PipelineRunner.CreateAsync(
+            new Catalog(),
+            new (IInputConnector, SqlSchema?)[] { (RowErrorThenBatchError(), TwoInts()) },
+            cat => PlanToCircuit.Compile(
+                ((SelectPlan)new Resolver(cat).Resolve(DbspNet.Sql.Parser.Parser.ParseStatement(sql))).Query,
+                options: new CompileOptions { StoredOutput = true }),
+            System.Array.Empty<IOutputConnector>());
+        p.Query.ErrorSink!.Logged += (_, m) => logged.Add(m);
+        await Assert.ThrowsAsync<InputContractException>(async () =>
+            _ = runner == "pipelined" ? await p.DrainPipelinedAsync() : await p.DrainAsync());
+        AssertOnlyTheRejection(p.IngestErrorStats(), logged);
+    }
+
+    private static void AssertOnlyTheRejection(IReadOnlyList<IngestErrorStat> stats, List<string> logged)
+    {
+        var stat = Assert.Single(stats);
+        Assert.Equal(1L, stat.IngestErrors);
+        Assert.StartsWith("arrow_type: ", stat.LastError, StringComparison.Ordinal);
+        Assert.StartsWith("arrow_type: ", Assert.Single(logged), StringComparison.Ordinal);
+    }
+
     /// <summary>An Arrow IPC stream's NULL weight is a row error: quarantined with a null weight.</summary>
     [Fact]
     public void ArrowIpc_NullWeight_IsQuarantined()

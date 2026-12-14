@@ -754,6 +754,10 @@ public sealed class ProgramRunner
                     // The version, for the metadata of the error rows its pushes log.
                     var source = new IngestSource(b.Connector.Name, batch.Offset.Serialize());
                     b.TableInput.Source = source;
+
+                    // The version's row errors are counted and logged once all of its batches are in: a
+                    // later batch's batch error rejects the whole version.
+                    _program.IngestErrors.BeginVersion();
                     await foreach (var vb in batch.Content.WithCancellation(cancellationToken).ConfigureAwait(false))
                     {
                         touched = true;
@@ -782,6 +786,7 @@ public sealed class ProgramRunner
                     }
 
                     b.TableInput.Source = null;
+                    _program.IngestErrors.CommitVersion();
 
                     if (_profile is not null)
                     {
@@ -825,6 +830,7 @@ public sealed class ProgramRunner
                 {
                     b.TableInput.Source = null;
                     b.TableInput.DiscardQueued();
+                    _program.IngestErrors.DiscardVersion();
                     _program.IngestErrors.CountRejected(b.TableInput.Name, e);
                     throw;
                 }
@@ -832,6 +838,11 @@ public sealed class ProgramRunner
                 {
                     Poison(e);
                     throw;
+                }
+                finally
+                {
+                    // Not committed (a throw before the step): nothing of the version is counted.
+                    _program.IngestErrors.DiscardVersion();
                 }
 
                 b.Cursor = batch.Offset;

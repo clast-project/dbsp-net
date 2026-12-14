@@ -745,3 +745,11 @@ find    = "                    for (var i = bad + 1; i < from + n; i++)"
 replace = "                    for (var i = bad + 1; i < bad + 1; i++)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestQuarantineTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "runner-version-row-errors-not-held"
+file    = "src/DbspNet.Sql/Compiler/IngestQuarantine.cs"
+find    = "        _holding = true;"
+replace = "        _holding = false;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.QuarantineRunnerTests"
+expect  = "killed"
