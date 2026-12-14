@@ -1,5 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using DbspNet.Sql.Plan;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.TypeSystem;
 
@@ -223,6 +224,33 @@ public sealed class DataErrorTests
             [("a", [A(2, "b", 7L), A(1, "a", long.MaxValue, w: -1)])]);
     }
 
+    /// <summary>Under signed inputs, ticks of +MAX×MAX and MIN×−MAX keep the count small while the exact
+    /// sum grows by ~2^126 each: by the third it doesn't fit Int128. Every engine and the batch oracle end
+    /// in a clean overflow, not a wrapped mean (#48 review), whichever check meets it first: the AVG's
+    /// checked sum, the narrowing of the mean, or the Z-set weight arithmetic over the group.</summary>
+    [Theory]
+    [InlineData("edge-text")]
+    [InlineData("edge-text-feldera")]
+    public void SignedInputs_AnExactAvgSumThatOutgrowsInt128_IsAnOverflow(string family)
+    {
+        ExpectUnder(signed: true, typedMayRefuse: true, Overflow, family, "SELECT AVG(y) AS av FROM a",
+            Tick("a", A(1, "a", long.MaxValue, w: long.MaxValue)),
+            Tick("a", A(2, "b", long.MinValue, w: -long.MaxValue)),
+            Tick("a", A(3, "c", long.MaxValue, w: long.MaxValue)));
+    }
+
+    /// <summary>Under signed inputs a NOT NULL argument's count cancels only with the group's weight, so
+    /// the group has no row (here the empty-input default, NULL): the aggregate's own zero-count result
+    /// is never output. A guard: TypedAvgIntegerAggregator returns NULL there anyway (#48 review).</summary>
+    [Theory]
+    [InlineData("edge-text")]
+    [InlineData("edge-text-feldera")]
+    public void SignedInputs_AnAvgWhoseCountCancels_IsNull(string family)
+    {
+        ExpectUnder(signed: true, typedMayRefuse: true, "(∅)x1", family, "SELECT AVG(COALESCE(y, 0)) AS av FROM a",
+            Tick("a", A(1, "a", 5L), A(2, "b", 7L, w: -1)));
+    }
+
     /// <summary>Under signed inputs a group whose weights cancel is still folded by the incremental
     /// aggregate, so a SUM that doesn't fit raises there; the batch oracle must raise it too.</summary>
     [Fact]
@@ -280,20 +308,43 @@ public sealed class DataErrorTests
             Tick("a", A(1, "a", 7L, z: 0)));
     }
 
-    /// <summary>A DOUBLE SUM over only NULLs is NULL, grouped (the batch oracle's structural
+    /// <summary>A DOUBLE SUM (and AVG) over only NULLs is NULL, grouped (the batch oracle's structural
     /// aggregator) and windowed (its incremental update); its BIGINT sibling is exact now, so the
     /// DOUBLE one is checked on its own.</summary>
     [Theory]
     [InlineData("edge-text")]
     [InlineData("edge-text-feldera")]
-    public void DoubleSum_OverOnlyNulls_IsNull(string family)
+    public void DoubleSumAndAvg_OverOnlyNulls_AreNull(string family)
     {
         var rows = Tick("a", A(1, "a", 5L), A(1, "b", 6L));
         Expect("(n1, ∅)x1", family,
             "SELECT k, SUM(CASE WHEN y < 0 THEN CAST(y AS DOUBLE) END) AS s FROM a GROUP BY k", rows);
+        // AVG likewise: only a DOUBLE argument reaches its double running total now.
+        Expect("(n1, ∅)x1", family,
+            "SELECT k, AVG(CASE WHEN y < 0 THEN CAST(y AS DOUBLE) END) AS s FROM a GROUP BY k", rows);
         ExpectFallback("(n1, ∅)x2", family,
             "SELECT k, SUM(CASE WHEN y < 0 THEN CAST(y AS DOUBLE) END) OVER (PARTITION BY k ORDER BY y "
             + "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s FROM a", rows);
+    }
+
+    /// <summary>A correlated key compares the converted value, and a join key can't raise: a cast that can
+    /// fail is not stripped to make one. Such a predicate is refused at compile time, where it used to
+    /// compare the raw text and skip a malformed row silently (#48 review).</summary>
+    [Theory]
+    [InlineData("edge-text")]
+    [InlineData("edge-text-feldera")]
+    public void ACorrelatedKeysFailingCast_IsNotStripped(string family)
+    {
+        var fam = TypeFamily.ByName(family);
+        var program = new RandomProgram(fam, 0, false,
+            [new ProgramView("v", "SELECT k FROM a AS o WHERE o.z IN (SELECT i.z FROM a AS i WHERE CAST(i.x AS INT) = o.k)", "")], []);
+        var e = Assert.Throws<ResolveException>(() => SqlProgram.Compile(
+            program.Statements.ToList(), new HashSet<string>(["v"], StringComparer.Ordinal), dialect: fam.Dialect));
+        Assert.Contains("equi-correlation", e.Message, StringComparison.Ordinal);
+
+        // A widening cast is still stripped: the INT outer key against the BIGINT inner column decorrelates.
+        ExpectFallback("(n1)x1", family, "SELECT k FROM a AS o WHERE o.z IN (SELECT i.z FROM a AS i WHERE i.y = o.k)",
+            Tick("a", A(1, "a", 1L)));
     }
 
     /// <summary>An untyped NULL operand takes the other's type, as in <c>a / b</c> (#48 review).</summary>
@@ -393,6 +444,18 @@ public sealed class DataErrorTests
             "SELECT k, CAST(x AS DECIMAL(4,2)) AS r FROM a", Tick("a", A(1, "abc", 0L)));
         Expect("error OverflowException: The value does not fit NUMERIC(4,2).", family,
             "SELECT k, CAST(x AS DECIMAL(4,2)) AS r FROM a", Tick("a", A(1, "12345.67", 0L)));
+        // Exponents are not decimal syntax here (docs/skipped.md): a format error, not "does not fit".
+        Expect("error FormatException: Cannot parse UTF-8 input as NUMERIC(4,2).", family,
+            "SELECT k, CAST(x AS DECIMAL(4,2)) AS r FROM a", Tick("a", A(1, "1e1", 0L)));
+        Expect("error FormatException: Cannot parse UTF-8 input as NUMERIC(4,2).", family,
+            "SELECT k, CAST(x AS DECIMAL(4,2)) AS r FROM a", Tick("a", A(1, "1e1000", 0L)));
+        // Past DOUBLE's range is still a number: an overflow, not a format error (#48 review).
+        Expect("error OverflowException: The value does not fit NUMERIC(4,2).", family,
+            "SELECT k, CAST(x AS DECIMAL(4,2)) AS r FROM a", Tick("a", A(1, new string('9', 400), 0L)));
+        Expect("error FormatException: Cannot parse UTF-8 input as NUMERIC(4,2).", family,
+            "SELECT k, CAST(x AS DECIMAL(4,2)) AS r FROM a", Tick("a", A(1, "Infinity", 0L)));
+        Expect("error FormatException: Cannot parse UTF-8 input as NUMERIC(4,2).", family,
+            "SELECT k, CAST(x AS DECIMAL(4,2)) AS r FROM a", Tick("a", A(1, " . ", 0L)));
         Expect("error FormatException", family, "SELECT k, CAST(x AS DATE) AS r FROM a", Tick("a", A(1, "2024-02-30", 0L)));
     }
 

@@ -82,7 +82,7 @@ id      = "sql-sum-all-null-is-zero-compute"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
 find    = "return SumPresence.Present(_summedWeight, any, n) ? sum : null;"
 replace = "return SumPresence.Present(_summedWeight, any, n) || sum == 0 ? sum : null;"
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomQueryPbtTests|FullyQualifiedName~DbspNet.Tests.Sql.WindowAggregateTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests.DoubleSum"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomQueryPbtTests|FullyQualifiedName~DbspNet.Tests.Sql.WindowAggregateTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests.DoubleSumAndAvg"
 expect  = "killed"
 
 # The BIGINT form of the same rule (its sum is exact since docs/design-data-errors.md, PR 1).
@@ -99,7 +99,7 @@ id      = "sql-sum-all-null-is-zero-update"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
 find    = "return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)s.Sum : null;"
 replace = "return (object)s.Sum;"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql|FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests.DoubleSum"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql|FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests.DoubleSumAndAvg"
 expect  = "killed"
 
 [[mutant]]
@@ -113,8 +113,8 @@ expect  = "killed"
 [[mutant]]
 id      = "sql-sum-bigint-unchecked"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
-find    = "s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);"
-replace = "s.Sum = unchecked((long)s.Sum + (Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value));"
+find    = "s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                        SumPresence.Track"
+replace = "s.Sum = unchecked((long)s.Sum + (Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value));\n                        SumPresence.Track"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SumOverflowTests"
 expect  = "killed"
 
@@ -142,7 +142,7 @@ id      = "sql-avg-double-all-null-compute"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
 find    = "return count == 0 ? null : sum / count;"
 replace = "return sum / count;"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WindowFrameAggregateTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WindowFrameAggregateTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests.DoubleSumAndAvg"
 expect  = "killed"
 
 [[mutant]]
@@ -220,8 +220,8 @@ expect  = "killed"
 [[mutant]]
 id      = "typed-sum-long-unchecked"
 file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
-find    = "s.Sum = BigintSum.Add(s.Sum, v.GetValueOrDefault(), w.Value);"
-replace = "s.Sum = unchecked((long)s.Sum + (v.GetValueOrDefault() * w.Value));"
+find    = "s.Sum = BigintSum.Add(s.Sum, v.GetValueOrDefault(), w.Value);\n            SumPresence.Track"
+replace = "s.Sum = unchecked((long)s.Sum + (v.GetValueOrDefault() * w.Value));\n            SumPresence.Track"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SumOverflowTests"
 expect  = "killed"
 

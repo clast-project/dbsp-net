@@ -3955,9 +3955,25 @@ public sealed class Resolver
         return false;
     }
 
-    // Not a SMALLINT / TINYINT cast: it checks its range, which a join key would drop.
+    // Only a cast that can't raise and doesn't change the value compared: nullability alone, a numeric
+    // widening or DATE to TIMESTAMP (the implicit casts of a mixed-type comparison). Any other cast can
+    // fail (text to a number, a narrowing, SMALLINT / TINYINT: a bad row would be silently skipped
+    // instead of raising, docs/design-data-errors.md) or changes the value (TIMESTAMP to DATE
+    // truncates): stripped, the key compared the unconverted value. Such a predicate isn't an
+    // equi-correlation, so it is refused.
     private static ResolvedExpression TryUnwrapCast(ResolvedExpression e) =>
-        e is ResolvedCast { Safe: false, NarrowIntegerBits: 0 } c ? c.Operand : e;
+        e is ResolvedCast { Safe: false, NarrowIntegerBits: 0 } c && IsNonRaisingWidening(c.Operand.Type, c.Type)
+            ? c.Operand
+            : e;
+
+    private static bool IsNonRaisingWidening(SqlType from, SqlType to)
+    {
+        var target = to.WithNullable(false);
+        return from.WithNullable(false).Equals(target)
+            || (from is SqlDateType && to is SqlTimestampType)
+            || (TypeInference.IsNumeric(from) && TypeInference.IsNumeric(to)
+                && TypeInference.CommonNumericType(from, to).WithNullable(false).Equals(target));
+    }
 
     /// <summary>
     /// Walk <paramref name="plan"/> to collect every outer-column index

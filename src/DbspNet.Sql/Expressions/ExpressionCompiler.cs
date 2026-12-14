@@ -1168,7 +1168,10 @@ internal static class SqlCasts
     /// the library's UTF-8 overload decodes (not byte-widens) into a bounded buffer, which is what this
     /// method used to do by hand.
     /// The library reports a number too large for the type as a <see cref="FormatException"/>; a
-    /// well-formed number that fails is rethrown as the <see cref="OverflowException"/> it is.</summary>
+    /// well-formed number that fails is rethrown as the <see cref="OverflowException"/> it is. Well-formed
+    /// is the library's own grammar (<see cref="IsPlainDecimalText"/>), decided without DOUBLE, whose
+    /// range would call a long run of digits malformed. Exponents (<c>1e1</c>) are not in that grammar:
+    /// a format error, where Feldera parses them (docs/skipped.md).</summary>
     public static Clast.DatabaseDecimal.Values.Decimal128 ParseDecimal128Utf8(
         Utf8String s, Clast.DatabaseDecimal.DecimalType type, Clast.DatabaseDecimal.DecimalRounding rounding)
     {
@@ -1176,12 +1179,43 @@ internal static class SqlCasts
         {
             return Clast.DatabaseDecimal.Text.DecimalText.ParseDecimal128(s.Span, type, rounding);
         }
-        catch (FormatException e) when (double.TryParse(
-            s.Span, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && double.IsFinite(number))
+        catch (FormatException e) when (IsPlainDecimalText(s.Span))
         {
             throw new OverflowException(
                 $"The value does not fit NUMERIC({type.Precision},{type.Scale}).", e);
         }
+    }
+
+    /// <summary>[ws] [+|-] digits [. [digits]] [ws], or [+|-] . digits: a number in plain decimal notation,
+    /// of any length. The whitespace is the library's own (any Unicode white space, NBSP too). Only
+    /// called on the error path.</summary>
+    internal static bool IsPlainDecimalText(ReadOnlySpan<byte> utf8)
+    {
+        var text = System.Text.Encoding.UTF8.GetString(utf8).AsSpan().Trim();
+        if (text.Length > 0 && (text[0] == '+' || text[0] == '-'))
+        {
+            text = text[1..];
+        }
+
+        var digits = 0;
+        var point = false;
+        foreach (var b in text)
+        {
+            if (b is >= '0' and <= '9')
+            {
+                digits++;
+            }
+            else if (b == '.' && !point)
+            {
+                point = true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        return digits > 0;
     }
 
     // Number / boolean -> VARCHAR, formatted straight to UTF-8 bytes. The invariant-culture default

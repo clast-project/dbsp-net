@@ -1140,6 +1140,11 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   on the group's result, as Feldera's final cast) and ROUND / FLOOR / CEIL (a carry past the
   precision); docs/design-data-errors.md. The result type is still not widened as Calcite does
   (SUM keeps its argument's precision, as in Feldera).
+- **[P2]** `CAST(text AS DECIMAL)` takes plain decimal notation only (`[+|-]digits[.digits]`):
+  an exponent (`'1e1'`, `'1.5E-3'`) is a `FormatException`, where Feldera's parser
+  (`crates/fxp`) accepts it. A clean error, not a wrong value; the decimal library has no
+  exponent parse. A plain-notation number too large for the type is an `OverflowException`,
+  however many digits it has.
 
 ## Test surface
 

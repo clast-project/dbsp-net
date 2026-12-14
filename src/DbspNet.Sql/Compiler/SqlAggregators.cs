@@ -698,7 +698,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                     continue;
                 }
 
-                sum += (Int128)Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
+                sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);
                 count += w.Value;
             }
 
@@ -765,7 +765,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                     continue;
                 }
 
-                s.Sum += (Int128)Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
+                s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);
                 s.NonNullCount += w.Value;
             }
 

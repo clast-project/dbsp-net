@@ -334,7 +334,7 @@ internal sealed class LinearIntegerAvgAggregator<TIn> : TypedLinearAggregator<TI
         {
             var v = _arg(row);
             if (!v.HasValue) continue;
-            s.Sum += (Int128)v.GetValueOrDefault() * w.Value;
+            s.Sum = BigintSum.Add(s.Sum, v.GetValueOrDefault(), w.Value);
             s.N += w.Value;
         }
     }

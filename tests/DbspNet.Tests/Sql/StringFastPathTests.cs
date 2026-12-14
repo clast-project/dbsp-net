@@ -241,9 +241,10 @@ public class StringFastPathTests
                 s.ToStringDecoded().AsSpan(), type, Clast.DatabaseDecimal.DecimalRounding.HalfUp));
 
             // The library reports a well-formed number too big for the type as malformed; the cast
-            // reports it as the overflow it is (docs/design-data-errors.md).
-            if (slow == "throws:FormatException" && double.TryParse(s.ToStringDecoded(), System.Globalization.NumberStyles.Float,
-                    System.Globalization.CultureInfo.InvariantCulture, out var number) && double.IsFinite(number))
+            // reports it as the overflow it is (docs/design-data-errors.md). Well-formed: plain decimal
+            // notation of any length, padded with white space as the library allows.
+            if (slow == "throws:FormatException" && System.Text.RegularExpressions.Regex.IsMatch(
+                    s.ToStringDecoded(), @"^\s*[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)\s*$"))
             {
                 slow = "throws:OverflowException";
             }

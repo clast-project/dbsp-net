@@ -662,7 +662,7 @@ internal sealed class TypedAvgIntegerAggregator<TIn> : TypedSqlAggregator<TIn>
     public override Type ResultClrType => typeof(double);
 
     private object? Finish(Int128 sum, long count)
-        => _nullable && count == 0 ? null : (object)((double)sum / count);
+        => count == 0 ? null : (object)((double)sum / count);  // signed weights can cancel a non-NULL group too
 
     public override object? Compute(IMultiset<TIn, Z64> rows)
     {
@@ -672,7 +672,7 @@ internal sealed class TypedAvgIntegerAggregator<TIn> : TypedSqlAggregator<TIn>
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
-            sum += (Int128)v.GetValueOrDefault() * w.Value;
+            sum = BigintSum.Add(sum, v.GetValueOrDefault(), w.Value);
             count += w.Value;
         }
 
@@ -686,7 +686,7 @@ internal sealed class TypedAvgIntegerAggregator<TIn> : TypedSqlAggregator<TIn>
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
-            s.Sum += (Int128)v.GetValueOrDefault() * w.Value;
+            s.Sum = BigintSum.Add(s.Sum, v.GetValueOrDefault(), w.Value);
             s.NonNullCount += w.Value;
         }
 
