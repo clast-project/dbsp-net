@@ -326,3 +326,11 @@ find    = "e is ResolvedCast { Safe: false, NarrowIntegerBits: 0 } c && IsNonRai
 replace = "e is ResolvedCast { Safe: false, NarrowIntegerBits: 0 } c"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "dataerrors-correlated-key-drops-the-cast-target-type"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "        return original.WithNullable(false).Equals(key.WithNullable(false));"
+replace = "        return original is not null && key is not null;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedExistsTests"
+expect  = "killed"

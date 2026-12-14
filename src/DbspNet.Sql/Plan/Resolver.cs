@@ -3937,7 +3937,8 @@ public sealed class Resolver
         }
 
         if (TryUnwrapCast(bin.Left) is ResolvedCorrelationRef cl
-            && TryUnwrapCast(bin.Right) is ResolvedColumn cr)
+            && TryUnwrapCast(bin.Right) is ResolvedColumn cr
+            && KeepsTheComparisonType(bin, cl.Type, cr.Type))
         {
             outerIdx = cl.OuterIndex;
             innerIdx = cr.Index;
@@ -3945,7 +3946,8 @@ public sealed class Resolver
         }
 
         if (TryUnwrapCast(bin.Right) is ResolvedCorrelationRef cl2
-            && TryUnwrapCast(bin.Left) is ResolvedColumn cr2)
+            && TryUnwrapCast(bin.Left) is ResolvedColumn cr2
+            && KeepsTheComparisonType(bin, cl2.Type, cr2.Type))
         {
             outerIdx = cl2.OuterIndex;
             innerIdx = cr2.Index;
@@ -3953,6 +3955,16 @@ public sealed class Resolver
         }
 
         return false;
+    }
+
+    // The key is compared at the bare columns' common type (DecorrelateSubqueryPlan); the predicate
+    // compared at its operands' (the cast targets'). They must be the same: CAST(outer.k AS DOUBLE) =
+    // inner.r over BIGINT and REAL compares at DOUBLE, its bare key would round the BIGINT to REAL.
+    private static bool KeepsTheComparisonType(ResolvedBinary predicate, SqlType outerType, SqlType innerType)
+    {
+        var original = TypeInference.CommonComparableType(predicate.Left.Type, predicate.Right.Type);
+        var key = TypeInference.CommonComparableType(outerType, innerType);
+        return original.WithNullable(false).Equals(key.WithNullable(false));
     }
 
     // Only a cast that can't raise and doesn't change the value compared: nullability alone, a numeric
