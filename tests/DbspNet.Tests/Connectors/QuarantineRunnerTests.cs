@@ -516,6 +516,49 @@ public sealed class QuarantineRunnerTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// The WAL records error_view's input, which holds only ingest errors: a late row joins the
+    /// error_view stream after it, so replaying the source pushes regenerates it once and it is never
+    /// recorded. A reopened program holds each late row and each ingest error once, whether it replays
+    /// the whole WAL or a snapshot plus the ticks after it.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Wal_ReplaysALateRow_Once(bool snapshot)
+    {
+        string[] sql = ["CREATE TABLE l (ts BIGINT NOT NULL LATENESS 10, x INT NOT NULL)", "CREATE VIEW v AS SELECT ts, SUM(x) AS s FROM l GROUP BY ts"];
+        var outputs = new HashSet<string>(["v", ErrorView.Name], StringComparer.Ordinal);
+        var wal = new InMemoryTableFileSystem();
+        var snapshots = snapshot ? new InMemoryTableFileSystem() : null;
+        var p = SqlProgram.Compile(sql, outputs, ArrowSqlSnapshotCodecs.Instance);
+        await using (var recorder = await WalRecorder.CreateAsync(p, wal, snapshots))
+        {
+            p.Inputs["l"].Push([(new object?[] { 100L, 1 }, 1)]);
+            await recorder.StepAsync();
+            if (snapshot)
+            {
+                await recorder.WriteSnapshotAsync();
+            }
+
+            // A late row (50 < 100 - 10) and an ingest error (a NULL in NOT NULL x).
+            p.Inputs["l"].Push([(new object?[] { 50L, 7 }, 1), (new object?[] { 95L, null }, 1), (new object?[] { 96L, 2 }, 1)]);
+            await recorder.StepAsync();
+            Assert.Equal(2, Sql.IngestQuarantineTests.Rows(p.Outputs[ErrorView.Name].CurrentView).Count);
+        }
+
+        var again = SqlProgram.Compile(sql, outputs, ArrowSqlSnapshotCodecs.Instance);
+        await using (await WalRecorder.CreateAsync(again, wal, snapshots))
+        {
+            var rows = Sql.IngestQuarantineTests.Rows(again.Outputs[ErrorView.Name].CurrentView);
+            Assert.Equal(2, rows.Count);
+            Assert.All(rows, r => Assert.Equal(1L, r.Weight));
+            Assert.Single(rows, r => r.Message.StartsWith("late_row: ", StringComparison.Ordinal));
+            Assert.Single(rows, r => r.Message.StartsWith("null_in_not_null: ", StringComparison.Ordinal));
+            Assert.True(p.Outputs["v"].CurrentView.Equals(again.Outputs["v"].CurrentView));
+        }
+    }
+
     /// <summary>The runner's log of ingest errors is rate-limited per table as Feldera's is: ten lines,
     /// then silence until a token is earned, then one line saying how many were suppressed.</summary>
     [Fact]
