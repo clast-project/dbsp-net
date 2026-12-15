@@ -939,3 +939,19 @@ find    = "        _chunk.AddExact(key, value, weight);\n        _budget.Added(v
 replace = "        _chunk.AddExact(key, value, weight);\n        _budget.Added(value, key);\n        if (++_entries >= int.MaxValue + (long)_budget.Limit"
 tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "weights-spilling-rows-carries-wide-through-chunks"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedDeltas.cs"
+find    = "            if (ExactWeights.FitsLong(weight))"
+replace = "            if (ExactWeights.FitsLong(weight) || _chunk is not null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-spilling-groups-carries-wide-through-chunks"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedGroups.cs"
+find    = "            if (ExactWeights.FitsLong(weight))"
+replace = "            if (ExactWeights.FitsLong(weight) || _chunk is not null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"

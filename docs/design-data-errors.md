@@ -408,8 +408,14 @@ batch oracle.
   few products sum past `Int128`, which a plain `Int128` sum would wrap) and the net goes in as
   long-sized pieces, at most three: from MIN to MAX is a net of 2^64 − 1, more than two longs hold.
   A spilling store's chunk carries its refused adds into the next
-  chunk, and the store's cross-run sums are exact. At the store's build, a carried rest that no
-  chunk can hold (a product past 2^64) goes in as long-sized pieces, one run each. If the rest is
+  chunk, and the store's cross-run sums are exact. Every add counts toward the chunk's spill budget,
+  including those set aside (`SpillIfFull`). A row whose weight doesn't fit a long (a wide join
+  product) is held exactly beside the chunk, one entry a row, until the delta brings it back in
+  range or the build: carried through the chunks, every freeze rewrote a long's worth of every such
+  row (quadratic, PR #56 review). Blocks hold long weights, so these entries can't spill and the
+  chunk budget doesn't bound them (*decided*, Curt 2026-12-15: no cap; a delta would need many
+  rows whose weights are past ±2^63). At the store's build, a rest that no
+  chunk can hold goes in as long-sized pieces, one run each. If the rest is
   past what the frozen runs could cancel (MAX + runs · 2^63 above, MIN − runs · MAX below: a run can
   hold MIN), it raises the overflow instead
   (`ExactWeights.Piece`). Without that bound the forced-spill suite looped forever.

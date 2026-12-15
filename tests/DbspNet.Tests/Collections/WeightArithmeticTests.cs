@@ -296,23 +296,21 @@ public class WeightArithmeticTests
     public void A_spilling_delta_raises_a_carried_rest_its_runs_cannot_bring_back_in_range()
     {
         // A join product past 2^64 with nothing to cancel it. Every chunk carried it to the next,
-        // forever (found by the forced-spill suite); now it is a clean overflow at Build: the first
-        // chunk takes MAX, and the one run left can't bring 3·MAX back (ExactWeights.Piece).
+        // forever (found by the forced-spill suite); now it is a clean overflow at Build: no run can
+        // bring it back (ExactWeights.Piece).
         var store = new SpillingRows(OneIntColumn(), chunkRows: 2, alwaysBlocked: true, capacity: 2);
         store.AddExact(new StructuralRow(7), (Int128)Max * 4);
         Assert.Throws<OverflowException>(() => store.Build());
 
         // A rest the runs could bring back goes in as long-sized pieces, a run each, and the row's
         // overflow is raised when it is read: runs are summed exactly on read and narrowed there.
-        var three = new SpillingRows(OneIntColumn(), chunkRows: 2, alwaysBlocked: true, capacity: 2);
-        three.AddExact(new StructuralRow(7), (Int128)Max * 3);
-        var pieces = three.Build();
-        Assert.Throws<OverflowException>(() => pieces.WeightOf(new StructuralRow(7)));
-
-        var halves = new SpillingRows(OneIntColumn(), chunkRows: 2, alwaysBlocked: true, capacity: 2);
-        halves.AddExact(new StructuralRow(7), (Int128)Max * 2 - 5);
-        var built = halves.Build();
-        Assert.Throws<OverflowException>(() => built.WeightOf(new StructuralRow(7)));
+        var row = new StructuralRow(7);
+        var some = new SpillingRows(OneIntColumn(), chunkRows: 2, alwaysBlocked: true, capacity: 2);
+        some.Add(row, new Z64(5));
+        some.Add(new StructuralRow(8), new Z64(1)); // two rows fill a chunk: a run
+        some.AddExact(row, (Int128)Max * 2);
+        var pieces = some.Build();
+        Assert.Throws<OverflowException>(() => pieces.WeightOf(row));
     }
 
     [Fact]
@@ -362,6 +360,67 @@ public class WeightArithmeticTests
         var past = positive ? most + 1 : least - 1;
         Assert.Equal(positive ? Max : long.MinValue, ExactWeights.Piece(edge, runs));
         Assert.Throws<OverflowException>(() => ExactWeights.Piece(past, runs));
+    }
+
+    [Fact]
+    public void A_spilling_delta_holds_wide_weights_once_rather_than_in_every_run()
+    {
+        // 200 rows at 2^100 (a join product), then 400 other rows freezing 200 chunks, then the
+        // inverse products: each wide row ends at 5. Carried through the chunks, every freeze wrote a
+        // long's worth of each wide row (200 × 200 entries) and carried the rest on.
+        var store = new SpillingRows(OneIntColumn(), chunkRows: 2, alwaysBlocked: true, capacity: 2);
+        var wide = (Int128)1 << 100;
+        for (var i = 0; i < 200; i++)
+        {
+            store.AddExact(new StructuralRow(i), wide);
+        }
+
+        for (var i = 1000; i < 1400; i++)
+        {
+            store.Add(new StructuralRow(i), new Z64(1));
+        }
+
+        Assert.True(store.Count <= 600, $"{store.Count} entries held for 600 rows");
+        for (var i = 0; i < 200; i++)
+        {
+            store.AddExact(new StructuralRow(i), 5 - wide);
+        }
+
+        var built = store.Build();
+        Assert.Equal(5, built.WeightOf(new StructuralRow(0)).Value);
+        Assert.Equal(5, built.WeightOf(new StructuralRow(199)).Value);
+        Assert.Equal(1, built.WeightOf(new StructuralRow(1000)).Value);
+        Assert.Equal(600, built.Count);
+    }
+
+    [Fact]
+    public void A_spilling_grouped_delta_holds_wide_weights_once_rather_than_in_every_run()
+    {
+        var store = new SpillingGroups(OneIntColumn(), chunkEntries: 2, alwaysBlocked: true);
+        var noValue = new StructuralRow(Array.Empty<object?>());
+        var wide = (Int128)1 << 100;
+        for (var i = 0; i < 200; i++)
+        {
+            store.AddExact(new StructuralRow(i), noValue, wide);
+        }
+
+        for (var i = 1000; i < 1400; i++)
+        {
+            store.Add(new StructuralRow(i), noValue, new Z64(1));
+        }
+
+        Assert.True(store.FrozenRuns <= 200, $"{store.FrozenRuns} runs for 400 rows in two-entry chunks");
+        for (var i = 0; i < 200; i++)
+        {
+            store.AddExact(new StructuralRow(i), noValue, 5 - wide);
+        }
+
+        var built = store.Build();
+        Assert.Equal(600, built.GroupCount);
+        foreach (var (key, group) in built)
+        {
+            Assert.Equal((int)key[0]! < 1000 ? 5 : 1, group.WeightOf(noValue).Value);
+        }
     }
 
     [Fact]
@@ -447,7 +506,8 @@ public class WeightArithmeticTests
             store.AddExact(new StructuralRow(i), weight);
         }
 
-        Assert.True(store.FrozenRuns > 0, "six exact adds never froze a two-row chunk");
+        // A weight past a long is held beside the chunk, not in it (its row has no run to spill to).
+        Assert.Equal(pastLong ? 0 : 3, store.FrozenRuns);
         for (var i = 0; i < 6; i++)
         {
             store.AddExact(new StructuralRow(i), 5 - weight);
@@ -495,7 +555,7 @@ public class WeightArithmeticTests
             store.AddExact(new StructuralRow(i), noValue, weight);
         }
 
-        Assert.True(store.FrozenRuns > 0, "six exact adds never froze a two-entry chunk");
+        Assert.Equal(pastLong ? 0 : 3, store.FrozenRuns);
         for (var i = 0; i < 6; i++)
         {
             store.AddExact(new StructuralRow(i), noValue, 5 - weight);
