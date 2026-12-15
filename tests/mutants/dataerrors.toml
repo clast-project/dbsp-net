@@ -298,8 +298,8 @@ expect  = "killed"
 [[mutant]]
 id      = "dataerrors-structural-avg-sum-wraps-compute"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
-find    = "sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                count = checked(count + w.Value);"
-replace = "sum += (Int128)Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;\n                count = checked(count + w.Value);"
+find    = "sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                countExact += w.Value;"
+replace = "sum += (Int128)Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;\n                countExact += w.Value;"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
 expect  = "killed"
 
@@ -341,24 +341,24 @@ expect  = "killed"
 [[mutant]]
 id      = "dataerrors-count-col-wraps"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
-find    = "                continue;\n            }\n\n            s.Count = checked(s.Count + w.Value);"
-replace = "                continue;\n            }\n\n            s.Count = unchecked(s.Count + w.Value);"
+find    = "                continue;\n            }\n\n            countExact += w.Value;\n        }\n\n        s.Count = checked((long)(s.Count + countExact));"
+replace = "                continue;\n            }\n\n            countExact += w.Value;\n        }\n\n        s.Count = unchecked((long)(s.Count + countExact));"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "dataerrors-avg-integer-count-wraps-compute"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
-find    = "sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                count = checked(count + w.Value);"
-replace = "sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                count = unchecked(count + w.Value);"
+find    = "sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                countExact += w.Value;\n            }\n\n            count = checked((long)(count + countExact));"
+replace = "sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                countExact += w.Value;\n            }\n\n            count = unchecked((long)(count + countExact));"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "dataerrors-avg-integer-count-wraps-update"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
-find    = "s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                s.NonNullCount = checked(s.NonNullCount + w.Value);"
-replace = "s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                s.NonNullCount = unchecked(s.NonNullCount + w.Value);"
+find    = "s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                nonNullCountExact += w.Value;\n            }\n\n            s.NonNullCount = checked((long)(s.NonNullCount + nonNullCountExact));"
+replace = "s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);\n                nonNullCountExact += w.Value;\n            }\n\n            s.NonNullCount = unchecked((long)(s.NonNullCount + nonNullCountExact));"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
 expect  = "killed"
 
@@ -760,4 +760,114 @@ file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
 find    = "frontiers, schema: t.Schema, late: late,\n                        lateRows: buildErrorView);"
 replace = "frontiers, schema: t.Schema, late: late,\n                        lateRows: buildErrorView || true);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestQuarantineTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# #49: weight and count sums, exact then narrowed once (one mutant per accumulator family). Each
+# goes back to a per-row checked sum (order-dependent at ±2^63) or an unchecked one (silent wrap).
+# Killed by DataErrorTests (the reproduction, in each row order), WeightArithmeticTests and the gate.
+
+[[mutant]]
+id      = "weights-structural-count-star-per-row"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "        Int128 countExact = 0; // #49: summed exactly, narrowed once\n        foreach (var (_, w) in delta)\n        {\n            countExact += w.Value;\n        }\n\n        s.Count = checked((long)(s.Count + countExact));"
+replace = "        foreach (var (_, w) in delta)\n        {\n            s.Count = checked(s.Count + w.Value);\n        }\n"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests|FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-typed-count-per-row"
+file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
+find    = "        Int128 countExact = 0; // #49: summed exactly, narrowed once\n        foreach (var (_, w) in delta)\n        {\n            countExact += w.Value;\n        }\n\n        s = checked((long)(s + countExact));"
+replace = "        foreach (var (_, w) in delta)\n        {\n            s = checked(s + w.Value);\n        }\n"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests|FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-linear-count-per-row"
+file    = "src/DbspNet.Sql/Compiler/TypedLinearAggregators.cs"
+find    = "        Int128 nExact = 0; // #49: summed exactly, narrowed once\n        foreach (var (row, w) in delta)\n        {\n            if (_hasValue is null || _hasValue(row)) nExact += w.Value;\n        }\n\n        s.N = checked((long)(s.N + nExact));"
+replace = "        foreach (var (row, w) in delta)\n        {\n            if (_hasValue is null || _hasValue(row)) s.N = checked(s.N + w.Value);\n        }\n"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests|FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-core-count-star-per-row"
+file    = "src/DbspNet.Core/Operators/Stateful/Aggregators/CountAggregator.cs"
+find    = "        Int128 totalExact = 0; // #49: summed exactly, narrowed once\n        foreach (var (_, w) in multiset)\n        {\n            totalExact += w.Value;\n        }\n\n        total = checked((long)(total + totalExact));"
+replace = "        foreach (var (_, w) in multiset)\n        {\n            total = checked(total + w.Value);\n        }\n"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests|FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-sum-row-presence-per-row"
+file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
+find    = "            summed += w;\n            return;"
+replace = "            presence = checked(presence + w);\n            return;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests|FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-window-count-partial-per-row"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = "public override void PartialAdd(PartialSlot acc, StructuralRow row, long weight) => acc.Count += weight;"
+replace = "public override void PartialAdd(PartialSlot acc, StructuralRow row, long weight) => acc.Count = checked((long)acc.Count + weight);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests|FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-group-sum-per-add"
+file    = "src/DbspNet.Core/Collections/ZSet.cs"
+find    = "            sum += Unsafe.As<TWeight, Z64>(ref weight).Value;"
+replace = "            sum = checked((long)sum + Unsafe.As<TWeight, Z64>(ref weight).Value);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests|FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-linear-group-weight-per-row"
+file    = "src/DbspNet.Core/Operators/Stateful/LinearAggregateOp.cs"
+find    = "            Int128 dw = 0; // #49: the group's delta summed exactly; its weight narrowed once\n            foreach (var (_, w) in groupDelta)\n            {\n                dw += w.Value;\n            }\n\n            ref var g = ref CollectionsMarshal.GetValueRefOrAddDefault(_groups, key, out _);\n            g.Weight = checked((long)(g.Weight + dw));"
+replace = "            ref var g = ref CollectionsMarshal.GetValueRefOrAddDefault(_groups, key, out _);\n            foreach (var (_, w) in groupDelta)\n            {\n                g.Weight = checked(g.Weight + w.Value);\n            }\n"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests|FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-integrate-total-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/IntegrateOp.cs"
+find    = "                _totalWeight += weight.Value;"
+replace = "                _totalWeight = unchecked((long)_totalWeight + weight.Value);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests|FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-delta-builder-refuses-eagerly"
+file    = "src/DbspNet.Core/Collections/ZSetBuilder.cs"
+find    = "            Refuse(_store!, key, weight);"
+replace = "            if (key is not null) throw new OverflowException();"
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests|FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-join-product-checked"
+file    = "src/DbspNet.Core/Collections/ZSetBuilder.cs"
+find    = "            AddExact(key, (Int128)x * y);"
+replace = "            Add(key, new Z64(checked(x * y)) is var z ? Unsafe.As<Z64, TWeight>(ref z) : default);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests|FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-run-consolidation-per-add"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "                sums[j] += weight;"
+replace = "                sums[j] = checked((long)sums[j] + weight);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests|FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-lazy-emptiness-raises"
+file    = "src/DbspNet.Core/Operators/Stateful/LazyMergeMultiset.cs"
+find    = "if ((Int128)dw.Value + WeightOfExact(_before, v) != 0) // #49: exact, never raising (order-free)"
+replace = "if (!Z64.IsZero(Z64.Add(dw, _before.WeightOf(v))))"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests|FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
 expect  = "killed"

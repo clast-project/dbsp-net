@@ -12,7 +12,7 @@ namespace DbspNet.Core.Collections;
 /// the single mutation path (<see cref="ZSetBuilder{TKey,TWeight}"/>) drops
 /// them automatically and public operators preserve that invariant.
 /// </summary>
-public sealed class ZSet<TKey, TWeight> : IEquatable<ZSet<TKey, TWeight>>, IMultiset<TKey, TWeight>
+public sealed class ZSet<TKey, TWeight> : IEquatable<ZSet<TKey, TWeight>>, IMultiset<TKey, TWeight>, IExactWeightSum
     where TKey : notnull
     where TWeight : struct, IZRing<TWeight>
 {
@@ -146,14 +146,39 @@ public sealed class ZSet<TKey, TWeight> : IEquatable<ZSet<TKey, TWeight>>, IMult
     /// <c>{r1:+1, r2:-1}</c> has 2 dict entries but sum 0. Linear
     /// aggregators (per the DBSP paper §7.2-7.4 and Feldera's
     /// <c>Aggregator</c> trait contract) suppress emission iff the
-    /// per-group sum of weights is zero.
+    /// per-group sum of weights is zero. A <see cref="Z64"/> sum is exact,
+    /// then narrowed once (#49), so it doesn't depend on the entries' order.
     /// </summary>
     public TWeight SumWeights()
     {
+        if (typeof(TWeight) == typeof(Z64))
+        {
+            var narrowed = ExactWeights.Narrow(SumWeightsExact());
+            return Unsafe.As<Z64, TWeight>(ref narrowed);
+        }
+
         var sum = TWeight.Zero;
         foreach (var (_, w) in Entries())
         {
             sum = TWeight.Add(sum, w);
+        }
+
+        return sum;
+    }
+
+    /// <summary>The exact sum of a <see cref="Z64"/> Z-set's weights (#49).</summary>
+    public Int128 SumWeightsExact()
+    {
+        if (typeof(TWeight) != typeof(Z64))
+        {
+            throw new NotSupportedException($"An exact weight sum needs Z64 weights, not {typeof(TWeight).Name}.");
+        }
+
+        Int128 sum = 0;
+        foreach (var (_, w) in Entries())
+        {
+            var weight = w;
+            sum += Unsafe.As<TWeight, Z64>(ref weight).Value;
         }
 
         return sum;

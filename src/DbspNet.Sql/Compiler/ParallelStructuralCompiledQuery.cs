@@ -269,13 +269,13 @@ public sealed class ParallelProgramOutput
                 _circuit.RunDataParallel((w, _) => totals[w] = _shards[w].TotalWeight);
             }
 
-            long total = 0;
+            Int128 total = 0; // #49: summed exactly, narrowed once
             foreach (var shard in _shards)
             {
                 total += shard.TotalWeight;
             }
 
-            return total;
+            return checked((long)total);
         }
     }
 

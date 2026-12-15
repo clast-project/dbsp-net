@@ -18,7 +18,7 @@ namespace DbspNet.Core.Operators.Stateful.Blocks;
 /// <item>enumeration — decodes the group once (an aggregator that walks the whole group).</item>
 /// </list>
 /// </summary>
-internal sealed class BlockedGroupView : IMultiset<StructuralRow, Z64>, ILazyGroup<StructuralRow>
+internal sealed class BlockedGroupView : IMultiset<StructuralRow, Z64>, ILazyGroup<StructuralRow>, IExactWeightSum
 {
     private readonly StructuralRow _key;
     private readonly List<ZSet<StructuralRow, Z64>> _managed;
@@ -62,7 +62,7 @@ internal sealed class BlockedGroupView : IMultiset<StructuralRow, Z64>, ILazyGro
         {
             foreach (var (value, weight) in decoded)
             {
-                if (!Z64.IsZero(adjust is null ? weight : Z64.Add(weight, adjust(value))))
+                if ((adjust is null ? 0 : (Int128)adjust(value).Value) + weight.Value != 0) // #49: exact, never raising
                 {
                     return true;
                 }
@@ -99,23 +99,27 @@ internal sealed class BlockedGroupView : IMultiset<StructuralRow, Z64>, ILazyGro
 
         bool NonZero(StructuralRow value)
         {
-            var net = WeightOf(value);
-            return !Z64.IsZero(adjust is null ? net : Z64.Add(net, adjust(value)));
+            // #49: exact, never raising: an emptiness test that raised would raise or not by the
+            // order it visits the values in.
+            return WeightOfExact(value) + (adjust is null ? 0 : (Int128)adjust(value).Value) != 0;
         }
     }
 
-    public Z64 WeightOf(StructuralRow key)
+    public Z64 WeightOf(StructuralRow key) => ExactWeights.Narrow(WeightOfExact(key));
+
+    /// <summary>A value's weight across the levels, exactly (#49).</summary>
+    internal Int128 WeightOfExact(StructuralRow key)
     {
         ArgumentNullException.ThrowIfNull(key);
         if (_decoded is { } d)
         {
-            return d.WeightOf(key);
+            return d.WeightOf(key).Value;
         }
 
-        var weight = Z64.Zero;
+        Int128 weight = 0; // #49: a value's weight across the levels, exact, narrowed once
         foreach (var group in _managed)
         {
-            weight = Z64.Add(weight, group.WeightOf(key));
+            weight += group.WeightOf(key).Value;
         }
 
         var hash = key.GetHashCode();
@@ -125,7 +129,7 @@ internal sealed class BlockedGroupView : IMultiset<StructuralRow, Z64>, ILazyGro
             {
                 if (block.ValueHash(i) == hash && block.ValueEquals(i, key) && block.KeyEquals(i, _key))
                 {
-                    weight = Z64.Add(weight, new Z64(block.Weight(i)));
+                    weight += block.Weight(i);
                 }
             }
         }
@@ -133,12 +137,14 @@ internal sealed class BlockedGroupView : IMultiset<StructuralRow, Z64>, ILazyGro
         return weight;
     }
 
-    public Z64 SumWeights()
+    public Z64 SumWeights() => ExactWeights.Narrow(SumWeightsExact());
+
+    public Int128 SumWeightsExact()
     {
-        var sum = Z64.Zero;
+        Int128 sum = 0; // #49: exact across the levels
         foreach (var group in _managed)
         {
-            sum = Z64.Add(sum, group.SumWeights());
+            sum += group.SumWeightsExact();
         }
 
         foreach (var (block, from, to) in _ranges)
@@ -147,7 +153,7 @@ internal sealed class BlockedGroupView : IMultiset<StructuralRow, Z64>, ILazyGro
             {
                 if (block.KeyEquals(i, _key))
                 {
-                    sum = Z64.Add(sum, new Z64(block.Weight(i)));
+                    sum += block.Weight(i);
                 }
             }
         }

@@ -60,7 +60,7 @@ internal sealed class BlockedZSetTrace : IRowTrace<StructuralRow, Z64>
     {
         var sum = new Sum();
         Trace.Probe(key, ref sum);
-        return new Z64(sum.Weight);
+        return ExactWeights.Narrow(sum.Weight);
     }
 
     public void Integrate(ZSet<StructuralRow, Z64> delta)
@@ -139,10 +139,10 @@ internal sealed class BlockedZSetTrace : IRowTrace<StructuralRow, Z64>
         }
     }
 
-    // Sums a row's weight across levels.
+    // Sums a row's weight across levels: exactly, then narrowed once (#49).
     private struct Sum : ITraceVisitor
     {
-        public long Weight;
+        public Int128 Weight;
 
         public void Row(StructuralRow value, Z64 weight) => Weight += weight.Value;
 

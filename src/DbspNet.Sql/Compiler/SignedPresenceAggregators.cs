@@ -32,7 +32,7 @@ namespace DbspNet.Sql.Compiler;
 /// Each non-NULL value's summed weight in a group, with the values whose sum is positive
 /// (optionally in SQL order, for MIN/MAX). A value whose weights cancel is forgotten.
 /// </summary>
-internal sealed class ValueWeights
+internal sealed class ValueWeights : IWeightAdder<object>
 {
     private readonly Dictionary<object, long> _net = new();
     private readonly SortedSet<object>? _present;
@@ -51,17 +51,22 @@ internal sealed class ValueWeights
     /// <summary>The largest present value in SQL order (ordered only); null when none.</summary>
     public object? Max => _present is { Count: > 0 } p ? p.Max : null;
 
-    /// <summary>Add <paramref name="weight"/> to <paramref name="value"/>'s summed weight.</summary>
-    public void Add(object value, long weight)
+    /// <summary>Add <paramref name="weight"/> to <paramref name="value"/>'s summed weight, or return
+    /// false, changing nothing, if the sum would overflow (#49: the fold retries it after the rest).</summary>
+    public bool TryAdd(object value, long weight)
     {
         if (weight == 0)
         {
-            return;
+            return true;
         }
 
         ref var cell = ref CollectionsMarshal.GetValueRefOrAddDefault(_net, value, out _);
         var before = cell;
-        var after = checked(before + weight);
+        if (!ExactWeights.TryAdd(before, weight, out var after))
+        {
+            return false; // the cell existed: a new one is 0, and 0 + weight fits
+        }
+
         if (after == 0)
         {
             _net.Remove(value);
@@ -73,7 +78,7 @@ internal sealed class ValueWeights
 
         if (before > 0 == after > 0)
         {
-            return;
+            return true;
         }
 
         if (after > 0)
@@ -86,6 +91,8 @@ internal sealed class ValueWeights
             PresentCount--;
             _present?.Remove(value);
         }
+
+        return true;
     }
 
     /// <summary>The values whose summed weight is positive, in no particular order.</summary>
@@ -113,25 +120,41 @@ internal sealed class ValueWeights
     public void Fold<TRow>(IMultiset<TRow, Z64> rows, Func<TRow, object?> argExtract)
         where TRow : notnull
     {
+        List<(object, Int128)>? deferred = null;
         foreach (var (row, w) in rows)
         {
-            if (argExtract(row) is { } v)
+            if (argExtract(row) is { } v && !TryAdd(v, w.Value))
             {
-                Add(v, w.Value);
+                (deferred ??= []).Add((v, w.Value));
             }
         }
+
+        Settle(deferred);
     }
 
     /// <summary>Fold every non-NULL row of <paramref name="delta"/> at its weight.</summary>
     public void Fold<TRow>(ZSet<TRow, Z64> delta, Func<TRow, object?> argExtract)
         where TRow : notnull
     {
+        List<(object, Int128)>? deferred = null;
         foreach (var (row, w) in delta)
         {
-            if (argExtract(row) is { } v)
+            if (argExtract(row) is { } v && !TryAdd(v, w.Value))
             {
-                Add(v, w.Value);
+                (deferred ??= []).Add((v, w.Value));
             }
+        }
+
+        Settle(deferred);
+    }
+
+    // #49: a value's weights summed in any order, so its sum overflows only if the total does.
+    private void Settle(List<(object, Int128)>? deferred)
+    {
+        if (deferred is not null)
+        {
+            var self = this;
+            ExactWeights.Settle(deferred, ref self);
         }
     }
 
@@ -337,13 +360,7 @@ internal sealed class TypedMinMaxPerValueAggregator<TIn, T> : TypedSqlAggregator
         {
             var run = new SortedValueCounts<T>();
             Dictionary<T, long>? negative = null;
-            foreach (var (row, w) in rows)
-            {
-                if (_argExtract(row) is { } v)
-                {
-                    NegativeWeights<T>.Add(run, ref negative, v, w.Value);
-                }
-            }
+            NegativeWeights<T>.Fold(run, ref negative, rows, _argExtract);
 
             return Result(run);
         }
@@ -373,13 +390,7 @@ internal sealed class TypedMinMaxPerValueAggregator<TIn, T> : TypedSqlAggregator
         var withNegative = state as NegativeWeights<T>;
         var run = withNegative?.Run ?? state as SortedValueCounts<T> ?? new SortedValueCounts<T>();
         var negative = withNegative?.Negative;
-        foreach (var (row, w) in delta)
-        {
-            if (_argExtract(row) is { } v)
-            {
-                NegativeWeights<T>.Add(run, ref negative, v, w.Value);
-            }
-        }
+        NegativeWeights<T>.Fold(run, ref negative, delta, _argExtract);
 
         if (negative is { Count: > 0 })
         {
@@ -410,37 +421,98 @@ internal sealed class NegativeWeights<T>
     public Dictionary<T, long>? Negative { get; set; }
 
     /// <summary>Add <paramref name="weight"/> to <paramref name="v"/>'s summed weight, in the run
-    /// while it is positive and in <paramref name="negative"/> while it is below zero.</summary>
-    public static void Add(SortedValueCounts<T> run, ref Dictionary<T, long>? negative, T v, long weight)
+    /// while it is positive and in <paramref name="negative"/> while it is below zero, or return
+    /// false, changing nothing, if the sum would overflow (#49).</summary>
+    public static bool TryAdd(SortedValueCounts<T> run, ref Dictionary<T, long>? negative, T v, long weight)
     {
         if (weight == 0)
         {
-            return;
+            return true;
         }
 
         if (negative is not null && negative.TryGetValue(v, out var sum))
         {
-            sum = checked(sum + weight);
+            if (!ExactWeights.TryAdd(sum, weight, out sum))
+            {
+                return false;
+            }
+
             if (sum < 0)
             {
                 negative[v] = sum;
-                return;
+                return true;
             }
 
             negative.Remove(v);
             if (sum > 0)
             {
-                run.AddPositive(v, sum);
+                run.TryAddPositive(v, sum, out _); // v is not in the run: an insert, which fits
             }
 
-            return;
+            return true;
         }
 
-        var after = run.AddPositive(v, weight);
+        if (!run.TryAddPositive(v, weight, out var after))
+        {
+            return false;
+        }
+
         if (after < 0)
         {
             (negative ??= new Dictionary<T, long>())[v] = after;
         }
+
+        return true;
+    }
+
+    /// <summary>Folds <paramref name="rows"/>' non-NULL values at their weights: a value's weights
+    /// summed in any order, so its sum overflows only if the total does (#49).</summary>
+    public static void Fold<TIn>(SortedValueCounts<T> run, ref Dictionary<T, long>? negative, IMultiset<TIn, Z64> rows, Func<TIn, T?> argExtract)
+        where TIn : notnull
+    {
+        List<(T, Int128)>? deferred = null;
+        foreach (var (row, w) in rows)
+        {
+            if (argExtract(row) is { } v && !TryAdd(run, ref negative, v, w.Value))
+            {
+                (deferred ??= []).Add((v, w.Value));
+            }
+        }
+
+        Settle(run, ref negative, deferred);
+    }
+
+    /// <inheritdoc cref="Fold{TIn}(SortedValueCounts{T}, ref Dictionary{T, long}?, IMultiset{TIn, Z64}, Func{TIn, T?})"/>
+    public static void Fold<TIn>(SortedValueCounts<T> run, ref Dictionary<T, long>? negative, ZSet<TIn, Z64> delta, Func<TIn, T?> argExtract)
+        where TIn : notnull
+    {
+        List<(T, Int128)>? deferred = null;
+        foreach (var (row, w) in delta)
+        {
+            if (argExtract(row) is { } v && !TryAdd(run, ref negative, v, w.Value))
+            {
+                (deferred ??= []).Add((v, w.Value));
+            }
+        }
+
+        Settle(run, ref negative, deferred);
+    }
+
+    private static void Settle(SortedValueCounts<T> run, ref Dictionary<T, long>? negative, List<(T, Int128)>? deferred)
+    {
+        if (deferred is not null)
+        {
+            var adder = new Adder(run, negative);
+            ExactWeights.Settle(deferred, ref adder);
+            negative = adder.Negative;
+        }
+    }
+
+    private struct Adder(SortedValueCounts<T> run, Dictionary<T, long>? negative) : IWeightAdder<T>
+    {
+        public Dictionary<T, long>? Negative = negative;
+
+        public bool TryAdd(T key, long weight) => NegativeWeights<T>.TryAdd(run, ref Negative, key, weight);
     }
 }
 
@@ -463,13 +535,16 @@ internal sealed class TypedCountDistinctPerValueAggregator<TIn, T> : TypedSqlAgg
     public override object? Compute(IMultiset<TIn, Z64> rows)
     {
         var table = new DistinctWeightTable<T>(1);
+        List<((T, ulong), Int128)>? deferred = null;
         foreach (var (row, w) in rows)
         {
-            if (_argExtract(row) is { } v)
+            if (_argExtract(row) is { } v && table.TryAdd(v, 1UL, w.Value) != 0)
             {
-                table.Add(v, 1UL, w.Value);
+                (deferred ??= []).Add(((v, 1UL), w.Value));
             }
         }
+
+        table.Settle(deferred);
 
         return table.Distinct[0];
     }
@@ -477,13 +552,16 @@ internal sealed class TypedCountDistinctPerValueAggregator<TIn, T> : TypedSqlAgg
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
     {
         var table = state as DistinctWeightTable<T> ?? new DistinctWeightTable<T>(1);
+        List<((T, ulong), Int128)>? deferred = null;
         foreach (var (row, w) in delta)
         {
-            if (_argExtract(row) is { } v)
+            if (_argExtract(row) is { } v && table.TryAdd(v, 1UL, w.Value) != 0)
             {
-                table.Add(v, 1UL, w.Value);
+                (deferred ??= []).Add(((v, 1UL), w.Value));
             }
         }
+
+        table.Settle(deferred);
 
         state = table.Count == 0 ? null : table;
         return table.Distinct[0];

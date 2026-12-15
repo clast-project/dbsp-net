@@ -32,6 +32,32 @@ internal sealed record Outcome(string? Divergence, string? AgreedError, IReadOnl
     /// engine's <c>error_view</c> held it.</summary>
     public IReadOnlyList<string> QuarantinedCodes { get; init; } = [];
 
+    /// <summary>The run ended in an overflow of a weight the engines hold and SQL never forms (a
+    /// projected join input): every engine raised it, the batch oracle had values (#49, held weights fit).</summary>
+    public bool HeldOverflow { get; init; }
+
+    /// <summary>An engine raised a view row's overflow when the view was read, not at the step: a
+    /// parallel program sums a row's shards on read, and a view held as blocks its runs (#49).</summary>
+    public bool ReadOverflow { get; init; }
+
+    /// <summary>The run ended where only the parallel engines overflowed, at the step or reading a view:
+    /// a worker's part of a view row (its shard's sum) didn't fit, though the row's total did (#49: a
+    /// shard's part is a weight it holds, and must fit).</summary>
+    public bool ShardOverflow { get; init; }
+
+    /// <summary>Ticks where some engines overflowed on a weight they hold and were retired (#49).</summary>
+    public int RetiredTicks { get; init; }
+
+    /// <summary>Ticks where only the batch oracle overflowed, on a weight it forms and the engines
+    /// don't (a projection or join below a filter or union that cancels it): every engine agreed on
+    /// the view, and the serial program's stood for the oracle's (#49).</summary>
+    public int OracleOverflowTicks { get; init; }
+
+    /// <summary>What every engine agreed on, tick by tick: each view's rows, or the step's error at
+    /// the tick that raised it. Two runs of the same program whose pushes differ only in the order of
+    /// their rows must have the same (#49, <see cref="WeightOrder"/>).</summary>
+    public IReadOnlyList<string> Digest { get; init; } = [];
+
     public bool Diverged => Divergence is not null;
 }
 
@@ -55,9 +81,13 @@ internal static class ProgramOracle
     /// <param name="chaos">Checkpoint chaos (Phase 1): instead of the single-query and parallel engines,
     /// run the two checkpointed engines of the plan, each compared with the uninterrupted serial program
     /// after every tick. The plan is fixed by the caller, so a shrunk program keeps its interruptions.</param>
-    public static Outcome Run(RandomProgram program, int workers, ChaosPlan? chaos = null)
+    /// <param name="heldWeights">#49's weight gate: an overflow every engine raises on a weight it
+    /// holds and the batch oracle never forms is agreed, and a parallel program may raise a view row's
+    /// overflow when the view is read rather than at the step (docs/design-data-errors.md).</param>
+    public static Outcome Run(RandomProgram program, int workers, ChaosPlan? chaos = null, bool heldWeights = false)
     {
         var engines = new List<IProgramEngine>();
+        var retired = new List<IProgramEngine>(); // #49: engines that overflowed on a weight they hold
         var refused = new List<string>();
         SignedInputsMode.Enabled = program.Signed;
         try
@@ -78,7 +108,7 @@ internal static class ProgramOracle
             engines.Add(serial);
 
             // (engine, what it must equal: null = the batch oracle)
-            var pairs = new List<(IProgramEngine Engine, IProgramEngine? Reference)> { (serial, null) };
+            List<(IProgramEngine Engine, IProgramEngine? Reference)> pairs = [(serial, null)];
             if (chaos is null)
             {
                 AddOtherEngines(program, workers, statements, viewSet, serial, engines, pairs, refused);
@@ -114,9 +144,13 @@ internal static class ProgramOracle
             }
 
             var rejections = 0;
+            var digest = new List<string>();
             var rejectedCodes = new List<string>();
             var nonEmpty = 0;
             var orderDependent = 0;
+            var oracleOverflows = 0;
+            var retiredTicks = 0;
+            var readOverflow = false;
             for (var t = 0; t < program.Ticks.Count; t++)
             {
                 foreach (var push in program.Ticks[t])
@@ -265,12 +299,81 @@ internal static class ProgramOracle
                     }
                 }
 
+                if (heldWeights)
+                {
+                    // #49: a parallel program sums a view row's weight across its shards when the view
+                    // is read, and a view held as blocks sums a row's runs when it is read, so an
+                    // overflow there raises at the read, not the step: look when an engine or the
+                    // batch oracle overflowed.
+                    if ((failed.Count > 0 && AllOverflow(failed.Select(f => f.Error)))
+                        || (failed.Count == 0 && batchError is not null && AllOverflow([batchError])))
+                    {
+                        foreach (var e in engines.Where(e => !failed.Any(f => f.Label == e.Label)).ToList())
+                        {
+                            try
+                            {
+                                foreach (var v in oracle.Views)
+                                {
+                                    _ = e.View(v);
+                                }
+                            }
+                            catch (Exception ex) when (AllOverflow([ex]))
+                            {
+                                failed.Add((e.Label, ex));
+                                readOverflow = true;
+                            }
+                        }
+                    }
+
+                    // #49: a weight an engine holds must fit, and the engines' plans hold different
+                    // weights (a projected join input, a shard's part of a view row, a view a
+                    // single-query compile inlines), so an engine may overflow where another, and SQL,
+                    // has a value. It is retired, which the digest records, so every row order must
+                    // retire the same engines at the same tick; the others go on being checked.
+                    if (failed.Count > 0 && failed.Count < engines.Count && AllOverflow(failed.Select(f => f.Error)))
+                    {
+                        var gone = failed.Select(f => f.Label).ToHashSet(StringComparer.Ordinal);
+                        digest.Add(FormattableString.Invariant($"tick {t}: overflow in {string.Join(", ", gone.Order(StringComparer.Ordinal))}"));
+                        retired.AddRange(engines.Where(e => gone.Contains(e.Label)));
+                        engines.RemoveAll(e => gone.Contains(e.Label));
+                        pairs = [.. pairs.Where(p => !gone.Contains(p.Engine.Label))
+                            .Select(p => p.Reference is { } r && gone.Contains(r.Label) ? (p.Engine, null) : p)];
+                        retiredTicks++;
+                        failed.Clear();
+                    }
+
+                    // #49: the batch oracle forms weights the engines never do (it projects, or joins,
+                    // before the filter or union that brings them back in range), so it alone may
+                    // overflow. The engines' views then go unchecked against it, but still against
+                    // each other and across row orders.
+                    if (failed.Count == 0 && batchError is not null && AllOverflow([batchError]))
+                    {
+                        oracleOverflows++;
+                        batchError = null;
+                        expected = oracle.Views.ToDictionary(v => v, engines[0].View, StringComparer.Ordinal);
+                    }
+                }
+
                 if (failed.Count > 0 || batchError is not null)
                 {
-                    if (failed.Count == engines.Count && batchError is not null
-                        && AgreedError([batchError, .. failed.Select(f => f.Error)], program.Family.MixedErrors) is { } agreed)
+                    // #49: a weight the engines hold (a projected join input) that SQL never forms.
+                    if (heldWeights && failed.Count == engines.Count && batchError is null
+                        && AllOverflow(failed.Select(f => f.Error))
+                        && AgreedError([.. failed.Select(f => f.Error)], mixed: true) is { } held)
                     {
-                        return new Outcome(null, agreed, refused, rejections) { OrderDependent = orderDependent };
+                        digest.Add(FormattableString.Invariant($"tick {t}: {held} (a held weight)"));
+                        return new Outcome(null, held, refused, rejections)
+                        {
+                            OrderDependent = orderDependent, Digest = digest, HeldOverflow = true, ReadOverflow = readOverflow, OracleOverflowTicks = oracleOverflows, RetiredTicks = retiredTicks,
+                        };
+                    }
+
+                    if (failed.Count == engines.Count && batchError is not null
+                        && AgreedError([batchError, .. failed.Select(f => f.Error)], program.Family.MixedErrors
+                            || (heldWeights && AllOverflow([batchError, .. failed.Select(f => f.Error)]))) is { } agreed)
+                    {
+                        digest.Add(FormattableString.Invariant($"tick {t}: {agreed}"));
+                        return new Outcome(null, agreed, refused, rejections) { OrderDependent = orderDependent, Digest = digest, ReadOverflow = readOverflow, OracleOverflowTicks = oracleOverflows, RetiredTicks = retiredTicks };
                     }
 
                     var sb = new StringBuilder(FormattableString.Invariant($"tick {t}: the step failed in some engines only, or not with one recognized data error\n"));
@@ -289,17 +392,17 @@ internal static class ProgramOracle
                 // error_view: the serial program's rows are the planted ones (table, code, weight and
                 // position, read back from each row), and every other engine's equal the serial
                 // program's (a single-query engine's over the tables it reads).
-                var serialErrors = serial.Errors();
-                var gotErrors = Cells.Canonical(Decode(serial.ErrorRows));
+                var serialErrors = retired.Contains(serial) ? null : serial.Errors();
+                var gotErrors = serialErrors is null ? expectedErrors : Cells.Canonical(Decode(serial.ErrorRows));
                 if (!Cells.Same(expectedErrors, gotErrors))
                 {
                     return Diverge($"tick {t}, error_view: serial program ≠ the planted row errors\n" + Cells.Diff(expectedErrors, gotErrors));
                 }
 
-                foreach (var e in engines.Where(e => !ReferenceEquals(e, serial)))
+                foreach (var e in serialErrors is null ? [] : engines.Where(e => !ReferenceEquals(e, serial)))
                 {
                     var want = new SortedDictionary<string, long>(
-                        serialErrors.Where(kv => e.HasTable(ErrorTable(kv.Key))).ToDictionary(kv => kv.Key, kv => kv.Value),
+                        serialErrors!.Where(kv => e.HasTable(ErrorTable(kv.Key))).ToDictionary(kv => kv.Key, kv => kv.Value),
                         StringComparer.Ordinal);
                     var got = e.Errors();
                     if (!Cells.Same(want, got))
@@ -309,12 +412,27 @@ internal static class ProgramOracle
                 }
 
                 nonEmpty = expected.Values.Count(x => x.Count > 0);
+                foreach (var (v, rows) in expected.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                {
+                    digest.Add(FormattableString.Invariant($"tick {t}, {v}: {string.Join(" ", rows.Select(kv => $"{kv.Key}x{kv.Value}"))}"));
+                }
+
                 foreach (var v in oracle.Views)
                 {
                     foreach (var (engine, reference) in pairs)
                     {
-                        var want = reference is null ? expected[v] : reference.View(v);
-                        var got = engine.View(v);
+                        SortedDictionary<string, long> want, got;
+                        try
+                        {
+                            want = reference is null ? expected[v] : reference.View(v);
+                            got = engine.View(v);
+                        }
+                        catch (Exception ex) when (heldWeights && AllOverflow([ex])
+                            && (IsParallel(engine.Label) || (reference is not null && IsParallel(reference.Label))))
+                        {
+                            return ShardOutcome(t); // as above, raised reading the view
+                        }
+
                         if (!Cells.Same(want, got))
                         {
                             return Diverge(
@@ -329,6 +447,8 @@ internal static class ProgramOracle
             {
                 NonEmptyViews = nonEmpty,
                 OrderDependent = orderDependent,
+                OracleOverflowTicks = oracleOverflows, RetiredTicks = retiredTicks,
+                Digest = digest,
                 RejectedCodes = rejectedCodes,
                 QuarantinedCodes = quarantinedCodes,
                 ChaosEvents = engines.OfType<CheckpointedSerialEngine>().Sum(e => e.Executed)
@@ -336,10 +456,20 @@ internal static class ProgramOracle
             };
 
             Outcome Diverge(string message) => new(message, null, refused, rejections);
+
+            Outcome ShardOutcome(int t)
+            {
+                const string error = "OverflowException: a shard's part of a view row";
+                digest.Add(FormattableString.Invariant($"tick {t}: {error}"));
+                return new Outcome(null, error, refused, rejections)
+                {
+                    OrderDependent = orderDependent, Digest = digest, ShardOverflow = true, OracleOverflowTicks = oracleOverflows, RetiredTicks = retiredTicks,
+                };
+            }
         }
         finally
         {
-            foreach (var e in engines)
+            foreach (var e in engines.Concat(retired))
             {
                 e?.Dispose();
             }
@@ -501,6 +631,12 @@ internal static class ProgramOracle
             ? "mixed: " + string.Join(" | ", roots.Select(e => e.GetType().Name).Distinct().Order(StringComparer.Ordinal))
             : null;
     }
+
+    // #49's gate: two overflows in one step (a SUM's value and a group's weight) may each be the one
+    // an engine, or a worker, meets first.
+    private static bool IsParallel(string label) => label.StartsWith("parallel", StringComparison.Ordinal);
+
+    private static bool AllOverflow(IEnumerable<Exception> errors) => errors.SelectMany(Leaves).All(e => e is OverflowException);
 
     private static bool IsDataError(Exception e) => e is ArithmeticException or FormatException or InputContractException;
 

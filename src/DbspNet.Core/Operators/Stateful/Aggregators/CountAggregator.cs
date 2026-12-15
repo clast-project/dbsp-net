@@ -17,10 +17,13 @@ public sealed class CountStarAggregator<T> : IAggregator<T, long>
     {
         ArgumentNullException.ThrowIfNull(multiset);
         var total = 0L;
+        Int128 totalExact = 0; // #49: summed exactly, narrowed once
         foreach (var (_, w) in multiset)
         {
-            total = checked(total + w.Value);
+            totalExact += w.Value;
         }
+
+        total = checked((long)(total + totalExact));
 
         return Optional<long>.Some(total);
     }

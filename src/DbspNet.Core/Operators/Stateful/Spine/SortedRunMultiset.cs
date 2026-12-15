@@ -23,7 +23,7 @@ namespace DbspNet.Core.Operators.Stateful.Spine;
 /// therefore equivalent to a Z-set's dict-shape emptiness (a fully cancelled
 /// group merges to a length-0 run).
 /// </remarks>
-internal sealed class SortedRunMultiset<T> : IMultiset<T, Z64>
+internal sealed class SortedRunMultiset<T> : IMultiset<T, Z64>, IExactWeightSum
     where T : notnull
 {
     private readonly (T Value, Z64 Weight)[] _run;
@@ -37,12 +37,14 @@ internal sealed class SortedRunMultiset<T> : IMultiset<T, Z64>
 
     public bool IsEmpty => _run.Length == 0;
 
-    public Z64 SumWeights()
+    public Z64 SumWeights() => ExactWeights.Narrow(SumWeightsExact());
+
+    public Int128 SumWeightsExact()
     {
-        var sum = Z64.Zero;
+        Int128 sum = 0; // #49: exact, whatever the run's order
         foreach (var (_, w) in _run)
         {
-            sum = Z64.Add(sum, w);
+            sum += w.Value;
         }
 
         return sum;

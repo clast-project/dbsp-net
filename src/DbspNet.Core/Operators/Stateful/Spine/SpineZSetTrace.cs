@@ -1,5 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Runtime.CompilerServices;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
 
@@ -289,6 +290,30 @@ public sealed class SpineZSetTrace<TKey, TWeight>
     /// </summary>
     public TWeight WeightOf(TKey key)
     {
+        if (typeof(TWeight) == typeof(Z64))
+        {
+            // #49: a key's weights across batches summed exactly, then narrowed once, so a run of
+            // batches whose partial sums cross ±2^63 doesn't fail a weight that fits.
+            Int128 exact = 0;
+            foreach (var level in _levels)
+            {
+                foreach (var batch in level)
+                {
+                    var w = batch.WeightOf(key);
+                    exact += Unsafe.As<TWeight, Z64>(ref w).Value;
+                }
+            }
+
+            if (!_memtable.IsEmpty)
+            {
+                var w = _memtable.WeightOf(key);
+                exact += Unsafe.As<TWeight, Z64>(ref w).Value;
+            }
+
+            var narrowed = ExactWeights.Narrow(exact);
+            return Unsafe.As<Z64, TWeight>(ref narrowed);
+        }
+
         var total = TWeight.Zero;
         foreach (var level in _levels)
         {

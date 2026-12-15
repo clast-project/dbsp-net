@@ -401,7 +401,7 @@ public sealed class LinearAggregateTests : IDisposable
             var key = (long)rng.Next(4_000) * (rng.Next(2) == 0 ? 1 : 1L << 32);
             var mask = (ulong)rng.Next(1, 1 << k);
             var w = (long)rng.Next(-2, 3);
-            table.Add(key, mask, w);
+            Assert.Equal(0UL, table.TryAdd(key, mask, w));
             var ws = oracle.GetValueOrDefault(key) ?? (oracle[key] = new long[k]);
             for (var j = 0; j < k; j++) if ((mask & (1UL << j)) != 0) ws[j] += w;
             if (ws.All(x => x == 0)) oracle.Remove(key);

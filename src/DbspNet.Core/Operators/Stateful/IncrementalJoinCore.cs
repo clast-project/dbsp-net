@@ -57,9 +57,9 @@ internal static class IncrementalJoinCore
                     foreach (var (bv, bw) in bGroup)
                     {
                         var outRow = combine(key, av, bv);
-                        if (residual is null || Passes(residual, outRow, key, av, bv, TWeight.Multiply(aw, bw), errors))
+                        if (residual is null || Passes(residual, outRow, key, av, bv, aw, bw, errors))
                         {
-                            output.Add(outRow, TWeight.Multiply(aw, bw));
+                            output.AddProduct(outRow, aw, bw);
                         }
                     }
                 }
@@ -80,9 +80,9 @@ internal static class IncrementalJoinCore
                     foreach (var (bv, bw) in bGroup)
                     {
                         var outRow = combine(key, av, bv);
-                        if (residual is null || Passes(residual, outRow, key, av, bv, TWeight.Multiply(aw, bw), errors))
+                        if (residual is null || Passes(residual, outRow, key, av, bv, aw, bw, errors))
                         {
-                            output.Add(outRow, TWeight.Multiply(aw, bw));
+                            output.AddProduct(outRow, aw, bw);
                         }
                     }
                 }
@@ -93,7 +93,7 @@ internal static class IncrementalJoinCore
     /// <summary>The residual on one pair; a data error is held in <paramref name="errors"/> (the pair
     /// then counts as rejected) rather than thrown, when there is somewhere to hold it.</summary>
     internal static bool Passes<TKey, TLeft, TRight, TOut, TWeight>(
-        Func<TOut, bool> residual, TOut row, TKey key, TLeft left, TRight right, TWeight weight, DeferredResidualErrors<TWeight>? errors)
+        Func<TOut, bool> residual, TOut row, TKey key, TLeft left, TRight right, TWeight leftWeight, TWeight rightWeight, DeferredResidualErrors<TWeight>? errors)
         where TWeight : struct, IZRing<TWeight>
     {
         if (errors is null)
@@ -107,7 +107,7 @@ internal static class IncrementalJoinCore
         }
         catch (Exception e) when (DeferredResidualErrors<TWeight>.IsDataError(e))
         {
-            errors.Defer((key, left, right), weight, e);
+            errors.Defer((key, left, right), TWeight.Multiply(leftWeight, rightWeight), e);
             return false;
         }
     }

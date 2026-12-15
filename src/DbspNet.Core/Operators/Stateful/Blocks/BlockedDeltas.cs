@@ -191,25 +191,61 @@ internal sealed class SpillingRows : ZSetSpillingStore<StructuralRow, Z64>
         }
     }
 
-    private void FreezeChunk()
+    public override void AddExact(StructuralRow key, Int128 weight)
+    {
+        _chunk.AddExact(key, weight);
+        _budget.Added(key, null);
+    }
+
+    // Freezes the chunk into a run; true if some of its adds were carried into the next chunk.
+    private bool FreezeChunk(bool final = false)
     {
         var m = StepSpillProfile.Enabled ? StepSpillProfile.Begin() : default;
-        FreezeChunkCore();
+        var carried = FreezeChunkCore(final);
         if (StepSpillProfile.Enabled)
         {
             StepSpillProfile.End(StepSpillProfile.ChunkFreeze, m);
         }
+
+        return carried;
     }
 
-    private void FreezeChunkCore()
+    private bool FreezeChunkCore(bool final)
     {
-        var part = _chunk.Build();
+        // #49: a chunk is part of a delta, so an add to a row whose total doesn't fit in this chunk
+        // moves to the next one (the rest of the delta may bring it back in range); the runs' rows
+        // are summed exactly when they are read, and narrowed there.
+        var part = _chunk.BuildCarrying(out var carried);
         _chunk = new ZSetBuilder<StructuralRow, Z64>(_capacity);
-        if (part.IsEmpty)
+        List<(StructuralRow Row, Int128 Remaining)>? pieces = null;
+        foreach (var (row, weight) in carried ?? [])
         {
-            return;
+            if (final && !ExactWeights.FitsLong(weight))
+            {
+                (pieces ??= []).Add((row, weight)); // no chunk can hold it: a piece a round (ExactWeights.Piece)
+                continue;
+            }
+
+            _chunk.AddExact(row, weight);
         }
 
+        if (!part.IsEmpty)
+        {
+            FreezePart(part);
+        }
+
+        foreach (var (row, rest) in pieces ?? [])
+        {
+            var piece = ExactWeights.Piece(rest, _hashes.Count);
+            _chunk.AddExact(row, piece);
+            _chunk.AddExact(row, rest - piece); // refused beside the piece: carried to the next round
+        }
+
+        return carried is not null;
+    }
+
+    private void FreezePart(ZSet<StructuralRow, Z64> part)
+    {
         // The run's hashes, in its order (the trace sorts by the row's own hash, as here), taken before
         // the freeze: a spill inside it makes the blocks file-backed.
         var hashes = new uint[part.Count];
@@ -236,7 +272,12 @@ internal sealed class SpillingRows : ZSetSpillingStore<StructuralRow, Z64>
             return _chunk.Build();
         }
 
-        FreezeChunk();
+        while (FreezeChunk(final: true))
+        {
+            // each round takes a carried add, or a long-sized piece of one (ExactWeights.Piece bounds
+            // the rest by the runs, so the rounds end)
+        }
+
         var trace = _trace;
         var hashes = _hashes;
         _trace = null;
@@ -401,7 +442,7 @@ internal sealed class BlockedRows : ZSetExternalStore<StructuralRow, Z64>
             part.Trace.Probe(key, ref sum);
         }
 
-        weight = new Z64(sum.Weight);
+        weight = ExactWeights.Narrow(sum.Weight);
         if (StepSpillProfile.Enabled)
         {
             StepSpillProfile.End(StepSpillProfile.Probe, m);
@@ -455,7 +496,7 @@ internal sealed class BlockedRows : ZSetExternalStore<StructuralRow, Z64>
             {
                 if (w != 0)
                 {
-                    yield return new(row, new Z64(w));
+                    yield return new(row, ExactWeights.Narrow(w));
                 }
             }
         }
@@ -533,9 +574,10 @@ internal sealed class BlockedRows : ZSetExternalStore<StructuralRow, Z64>
             : ZSet<StructuralRow, Z64>.Empty;
     }
 
+    // A row's weight across the parts: exactly, then narrowed once (#49).
     private struct Sum : ITraceVisitor
     {
-        public long Weight;
+        public Int128 Weight;
         public bool Found;
 
         public void Row(StructuralRow value, Z64 weight)
@@ -626,10 +668,11 @@ internal sealed class BlockedRows : ZSetExternalStore<StructuralRow, Z64>
             return e - p;
         }
 
-        // The entries of hash across the tied runs, decoded and summed by row.
-        public Dictionary<StructuralRow, long> Sum(List<int> tied, uint hash)
+        // The entries of hash across the tied runs, decoded and summed by row: exactly (#49: a delta's
+        // adds to a row can sit in several runs); a reader narrows the sum.
+        public Dictionary<StructuralRow, Int128> Sum(List<int> tied, uint hash)
         {
-            var sums = new Dictionary<StructuralRow, long>();
+            var sums = new Dictionary<StructuralRow, Int128>();
             foreach (var r in tied.ToArray())
             {
                 var c = Cursors[r];

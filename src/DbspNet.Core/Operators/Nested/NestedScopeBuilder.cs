@@ -188,7 +188,7 @@ public sealed class NestedScopeBuilder<TRow>
             {
                 foreach (var (rrow, rw) in matches)
                 {
-                    builder.Add(combine(lrow, rrow), Z64.Multiply(lw, rw));
+                    builder.AddProduct(combine(lrow, rrow), lw, rw);
                 }
             }
         }

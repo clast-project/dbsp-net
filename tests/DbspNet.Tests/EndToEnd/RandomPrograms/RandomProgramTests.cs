@@ -181,6 +181,121 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
         Assert.Empty(expected.Where(e => !planted.Contains(e)).Select(e => $"{IngestErrors.Name(e.Item1)} ({(e.Item2 ? "Arrow" : "object?[]")})"));
     }
 
+    public static TheoryData<string> WeightFamilies()
+    {
+        var data = new TheoryData<string>();
+        foreach (var f in TypeFamily.All)
+        {
+            data.Add(f.Name);
+        }
+
+        return data;
+    }
+
+    /// <summary>
+    /// The weight-arithmetic gate (#49, docs/design-data-errors.md): signed programs whose pushes carry
+    /// heavy rows (<see cref="WeightOrder"/>), so a delta's partial sums cross ±2^63 in some row orders
+    /// and not in others. Each program runs in its generated order and in <see cref="WeightOrder.Orders"/>
+    /// more (each push's rows reversed, then shuffled). In every order every engine, on both compile
+    /// paths, must equal the batch oracle (or raise one recognized data error with it at the same
+    /// tick), and every order must end the same way: the same rows after every tick, or the same
+    /// error at the same tick. A quarter as many programs as the plain oracle nightly; the PR subset in CI.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(WeightFamilies))]
+    public void WeightArithmetic_DoesNotDependOnRowOrder(string family)
+    {
+        var f = TypeFamily.ByName(family);
+        var settings = DbspNetSettings.Current;
+        var count = settings.RandomPrograms is { } n ? Math.Max(1, n / 4) : PrPrograms;
+        var baseSeed = settings.RandomSeed ?? PrSeed;
+        var failures = new ConcurrentBag<(long Seed, string Message)>();
+        int values = 0, errors = 0, held = 0, shard = 0, atRead = 0, oracleOnly = 0, retiredTicks = 0, crossing = 0, positional = 0;
+        var sw = Stopwatch.StartNew();
+
+        Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = Parallelism(settings) }, i =>
+        {
+            var seed = baseSeed + i;
+            var workers = Workers(seed);
+            try
+            {
+                var generated = RandomProgram.Generate(f, seed, signed: true);
+                if (WeightOrder.Positional(generated) || WeightOrder.SumsFloats(generated))
+                {
+                    Interlocked.Increment(ref positional);
+                }
+
+                var program = WeightOrder.Heavy(generated);
+                Interlocked.Add(ref crossing, program.Ticks.SelectMany(t => t).Count(WeightOrder.Crosses));
+                var first = ProgramOracle.Run(program, workers, heldWeights: true);
+                if (first.Diverged)
+                {
+                    failures.Add((seed, "generated order: " + first.Divergence));
+                    return;
+                }
+
+                if (first.AgreedError is null)
+                {
+                    Interlocked.Increment(ref values);
+                }
+                else
+                {
+                    Interlocked.Increment(ref first.HeldOverflow ? ref held : ref first.ShardOverflow ? ref shard : ref errors);
+                }
+
+                Interlocked.Add(ref oracleOnly, first.OracleOverflowTicks);
+                Interlocked.Add(ref retiredTicks, first.RetiredTicks);
+                if (first.ReadOverflow)
+                {
+                    Interlocked.Increment(ref atRead);
+                }
+
+                for (var v = 0; v < WeightOrder.Orders; v++)
+                {
+                    var o = ProgramOracle.Run(WeightOrder.Reorder(program, v), workers, heldWeights: true);
+                    if (o.Diverged)
+                    {
+                        failures.Add((seed, $"order {v}: {o.Divergence}"));
+                        return;
+                    }
+
+                    if (!o.Digest.SequenceEqual(first.Digest))
+                    {
+                        var at = first.Digest.Zip(o.Digest).TakeWhile(p => p.First == p.Second).Count();
+                        failures.Add((seed, $"order {v} ends differently from the generated order:\n"
+                            + $"    generated: {first.Digest.ElementAtOrDefault(at) ?? "(ends)"}\n"
+                            + $"    order {v}:   {o.Digest.ElementAtOrDefault(at) ?? "(ends)"}\n"
+                            + "Program:\n" + program.Describe()));
+                        return;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                failures.Add((seed, $"the program did not run: {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}"));
+            }
+        });
+
+        output.WriteLine($"{family} (signed, heavy weights, {WeightOrder.Orders + 1} orders): {count} programs from seed {baseSeed} in {sw.Elapsed.TotalSeconds:F1} s");
+        output.WriteLine($"  ended in values: {values}, in one agreed error: {errors}, in a held weight's overflow (no SQL value overflows): {held}, in a shard's part's overflow (parallel only): {shard}; "
+            + $"parallel program raised at the view read: {atRead}; ticks only the oracle overflowed (on a weight it alone forms): {oracleOnly}; ticks some engines overflowed on a weight they hold (retired): {retiredTicks}; pushes whose partial sums cross ±2^63: {crossing}; "
+            + $"programs reading row positions or summing doubles (no heavy rows): {positional}");
+        if (failures.IsEmpty)
+        {
+            // The gate must keep reaching both outcomes, and deltas that cross.
+            Assert.True(values > 0 && errors > 0 && crossing > 0, $"{family}: values {values}, errors {errors}, crossing pushes {crossing}");
+            return;
+        }
+
+        var (firstSeed, firstMessage) = failures.OrderBy(x => x.Seed).First();
+        Assert.Fail(
+            $"random program seed {firstSeed} ({family}, signed heavy-weight stream, W={Workers(firstSeed)}) depends on row order or diverged; "
+            + $"{failures.Count} of {count} programs failed (seeds {string.Join(", ", failures.Select(x => x.Seed).Order().Take(10))}).\n"
+            + $"Replay: DBSPNET_RANDOM_SEED={firstSeed} DBSPNET_RANDOM_PROGRAMS=4 dotnet test tests/DbspNet.Tests "
+            + $"--filter \"FullyQualifiedName~{nameof(RandomProgramTests)}.{nameof(WeightArithmetic_DoesNotDependOnRowOrder)}\"\n"
+            + firstMessage);
+    }
+
     /// <summary>
     /// Checkpoint chaos (<see cref="ChaosPlan"/>): the serial and the parallel program, each
     /// checkpointed after one or two ticks the seed picks (in the run or the stream layout), then

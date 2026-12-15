@@ -31,7 +31,7 @@ namespace DbspNet.Core.Operators.Stateful.Spine;
 /// is order-independent (MIN/MAX/SUM/COUNT/AVG and the sketches all fold
 /// commutatively), so this is sound and saves the merge.</para>
 /// </remarks>
-internal sealed class MergeViewMultiset<T> : IMultiset<T, Z64>
+internal sealed class MergeViewMultiset<T> : IMultiset<T, Z64>, IExactWeightSum
     where T : notnull
 {
     private readonly (T Value, Z64 Weight)[] _beforeRun;
@@ -56,7 +56,7 @@ internal sealed class MergeViewMultiset<T> : IMultiset<T, Z64>
             // scans to the end.
             foreach (var (v, bw) in _beforeRun)
             {
-                if (!Z64.IsZero(Z64.Add(bw, _delta.WeightOf(v))))
+                if ((Int128)bw.Value + _delta.WeightOf(v).Value != 0) // #49: exact, never raising (order-free)
                 {
                     return false;
                 }
@@ -76,17 +76,19 @@ internal sealed class MergeViewMultiset<T> : IMultiset<T, Z64>
         }
     }
 
-    public Z64 SumWeights()
+    public Z64 SumWeights() => ExactWeights.Narrow(SumWeightsExact());
+
+    public Int128 SumWeightsExact()
     {
         // sum_v (before_v + delta_v) = sum(before-run) + sum(delta); zero-net
-        // values contribute 0 either way, so no merge is needed.
-        var sum = Z64.Zero;
+        // values contribute 0 either way, so no merge is needed. Exact (#49).
+        Int128 sum = 0;
         foreach (var (_, w) in _beforeRun)
         {
-            sum = Z64.Add(sum, w);
+            sum += w.Value;
         }
 
-        return Z64.Add(sum, _delta.SumWeights());
+        return sum + _delta.SumWeightsExact();
     }
 
     public Z64 WeightOf(T key)

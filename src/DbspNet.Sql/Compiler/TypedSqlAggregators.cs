@@ -110,10 +110,13 @@ internal sealed class TypedCountStarAggregator<TIn> : TypedSqlAggregator<TIn>
     public override object? Compute(IMultiset<TIn, Z64> rows)
     {
         var total = 0L;
+        Int128 totalExact = 0; // #49: summed exactly, narrowed once
         foreach (var (_, w) in rows)
         {
-            total = checked(total + w.Value);
+            totalExact += w.Value;
         }
+
+        total = checked((long)(total + totalExact));
 
         return total;
     }
@@ -121,10 +124,13 @@ internal sealed class TypedCountStarAggregator<TIn> : TypedSqlAggregator<TIn>
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
     {
         var s = state is long prior ? prior : 0L;
+        Int128 countExact = 0; // #49: summed exactly, narrowed once
         foreach (var (_, w) in delta)
         {
-            s = checked(s + w.Value);
+            countExact += w.Value;
         }
+
+        s = checked((long)(s + countExact));
 
         state = s;
         return s;
@@ -307,11 +313,14 @@ internal sealed class TypedAvgDecimalAggregator<TIn> : TypedSqlAggregator<TIn>
     {
         Int256 sum = Int256.Zero;
         long count = 0;
+        Int128 countExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in rows)
         {
             sum += (Int256)_argExtract(row).Mantissa * w.Value;
-            count = checked(count + w.Value);
+            countExact += w.Value;
         }
+
+        count = checked((long)(count + countExact));
 
         // An emptied group: the operator drops it, but may still ask for its value.
         return count == 0 ? null : DecimalRuntime.NarrowToDecimal128(sum / (Int256)count);
@@ -320,11 +329,14 @@ internal sealed class TypedAvgDecimalAggregator<TIn> : TypedSqlAggregator<TIn>
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
     {
         var s = state as AvgState ?? new AvgState();
+        Int128 countExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in delta)
         {
             s.Sum += (Int256)_argExtract(row).Mantissa * w.Value;
-            s.Count = checked(s.Count + w.Value);
+            countExact += w.Value;
         }
+
+        s.Count = checked((long)(s.Count + countExact));
 
         state = s;
         return s.Count == 0 ? null : DecimalRuntime.NarrowToDecimal128(s.Sum / (Int256)s.Count);
@@ -358,11 +370,14 @@ internal sealed class TypedAvgDoubleAggregator<TIn> : TypedSqlAggregator<TIn>
     {
         double sum = 0;
         long count = 0;
+        Int128 countExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in rows)
         {
             sum += _argExtract(row) * w.Value;
-            count = checked(count + w.Value);
+            countExact += w.Value;
         }
+
+        count = checked((long)(count + countExact));
 
         // Guarded by the operator: empty group skips the aggregator.
         return sum / count;
@@ -371,11 +386,14 @@ internal sealed class TypedAvgDoubleAggregator<TIn> : TypedSqlAggregator<TIn>
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
     {
         var s = state as AvgState ?? new AvgState();
+        Int128 countExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in delta)
         {
             s.Sum += _argExtract(row) * w.Value;
-            s.Count = checked(s.Count + w.Value);
+            countExact += w.Value;
         }
+
+        s.Count = checked((long)(s.Count + countExact));
 
         state = s;
         return s.Sum / s.Count;
@@ -418,10 +436,13 @@ internal sealed class TypedCountNullableAggregator<TIn> : TypedSqlAggregator<TIn
     public override object? Compute(IMultiset<TIn, Z64> rows)
     {
         var total = 0L;
+        Int128 totalExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in rows)
         {
-            if (_hasValue(row)) total = checked(total + w.Value);
+            if (_hasValue(row)) totalExact += w.Value;
         }
+
+        total = checked((long)(total + totalExact));
 
         return total;
     }
@@ -429,10 +450,13 @@ internal sealed class TypedCountNullableAggregator<TIn> : TypedSqlAggregator<TIn
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
     {
         var s = state is long prior ? prior : 0L;
+        Int128 countExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in delta)
         {
-            if (_hasValue(row)) s = checked(s + w.Value);
+            if (_hasValue(row)) countExact += w.Value;
         }
+
+        s = checked((long)(s + countExact));
 
         state = s;
         return s;
@@ -473,14 +497,17 @@ internal sealed class TypedSumLongNullableAggregator<TIn> : TypedSqlAggregator<T
         Int128 sum = 0;
         var any = false;
         long n = 0;
+        Int128 nExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in rows)
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             sum = BigintSum.Add(sum, v.GetValueOrDefault(), w.Value);
             any = true;
-            n = checked(n + w.Value);
+            nExact += w.Value;
         }
+
+        n = checked((long)(n + nExact));
 
         return SumPresence.Present(_summedWeight, any, n) ? (object)BigintSum.Result(sum) : null;
     }
@@ -488,13 +515,16 @@ internal sealed class TypedSumLongNullableAggregator<TIn> : TypedSqlAggregator<T
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
     {
         var s = state as SumState ?? new SumState();
+        Int128 summed = 0; // #49: the summed presence, exact over the delta
         foreach (var (row, w) in delta)
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             s.Sum = BigintSum.Add(s.Sum, v.GetValueOrDefault(), w.Value);
-            SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, row, w.Value, after);
+            SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, ref summed, row, w.Value, after);
         }
+
+        SumPresence.Settle(ref s.DistinctNonNullRows, summed);
 
         state = s;
         return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)BigintSum.Result(s.Sum) : null;
@@ -529,14 +559,17 @@ internal sealed class TypedSumDoubleNullableAggregator<TIn> : TypedSqlAggregator
         double sum = 0;
         var any = false;
         long n = 0;
+        Int128 nExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in rows)
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             sum += v.GetValueOrDefault() * w.Value;
             any = true;
-            n = checked(n + w.Value);
+            nExact += w.Value;
         }
+
+        n = checked((long)(n + nExact));
 
         return SumPresence.Present(_summedWeight, any, n) ? (object)sum : null;
     }
@@ -544,13 +577,16 @@ internal sealed class TypedSumDoubleNullableAggregator<TIn> : TypedSqlAggregator
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
     {
         var s = state as SumState ?? new SumState();
+        Int128 summed = 0; // #49: the summed presence, exact over the delta
         foreach (var (row, w) in delta)
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             s.Sum += v.GetValueOrDefault() * w.Value;
-            SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, row, w.Value, after);
+            SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, ref summed, row, w.Value, after);
         }
+
+        SumPresence.Settle(ref s.DistinctNonNullRows, summed);
 
         state = s;
         return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)s.Sum : null;
@@ -604,14 +640,17 @@ internal sealed class TypedSumDecimalNullableAggregator<TIn> : TypedSqlAggregato
         Int256 sum = Int256.Zero;
         var any = false;
         long n = 0;
+        Int128 nExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in rows)
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             sum += (Int256)v.GetValueOrDefault().Mantissa * w.Value;
             any = true;
-            n = checked(n + w.Value);
+            nExact += w.Value;
         }
+
+        n = checked((long)(n + nExact));
 
         return SumPresence.Present(_summedWeight, any, n) ? (object)DecimalRuntime.NarrowSumToDecimal(sum, _precision, _scale) : null;
     }
@@ -619,13 +658,16 @@ internal sealed class TypedSumDecimalNullableAggregator<TIn> : TypedSqlAggregato
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
     {
         var s = state as SumState ?? new SumState();
+        Int128 summed = 0; // #49: the summed presence, exact over the delta
         foreach (var (row, w) in delta)
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             s.Sum += (Int256)v.GetValueOrDefault().Mantissa * w.Value;
-            SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, row, w.Value, after);
+            SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, ref summed, row, w.Value, after);
         }
+
+        SumPresence.Settle(ref s.DistinctNonNullRows, summed);
 
         state = s;
         return SumPresence.Present(_summedWeight, s.DistinctNonNullRows)
@@ -668,13 +710,16 @@ internal sealed class TypedAvgIntegerAggregator<TIn> : TypedSqlAggregator<TIn>
     {
         Int128 sum = 0;
         long count = 0;
+        Int128 countExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in rows)
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             sum = BigintSum.Add(sum, v.GetValueOrDefault(), w.Value);
-            count = checked(count + w.Value);
+            countExact += w.Value;
         }
+
+        count = checked((long)(count + countExact));
 
         return Finish(sum, count);
     }
@@ -682,13 +727,16 @@ internal sealed class TypedAvgIntegerAggregator<TIn> : TypedSqlAggregator<TIn>
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
     {
         var s = state as AvgState ?? new AvgState();
+        Int128 nonNullCountExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in delta)
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             s.Sum = BigintSum.Add(s.Sum, v.GetValueOrDefault(), w.Value);
-            s.NonNullCount = checked(s.NonNullCount + w.Value);
+            nonNullCountExact += w.Value;
         }
+
+        s.NonNullCount = checked((long)(s.NonNullCount + nonNullCountExact));
 
         state = s;
         return Finish(s.Sum, s.NonNullCount);
@@ -718,13 +766,16 @@ internal sealed class TypedAvgDoubleNullableAggregator<TIn> : TypedSqlAggregator
     {
         double sum = 0;
         long count = 0;
+        Int128 countExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in rows)
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             sum += v.GetValueOrDefault() * w.Value;
-            count = checked(count + w.Value);
+            countExact += w.Value;
         }
+
+        count = checked((long)(count + countExact));
 
         return count == 0 ? null : (object)(sum / count);
     }
@@ -732,13 +783,16 @@ internal sealed class TypedAvgDoubleNullableAggregator<TIn> : TypedSqlAggregator
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
     {
         var s = state as AvgState ?? new AvgState();
+        Int128 nonNullCountExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in delta)
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             s.Sum += v.GetValueOrDefault() * w.Value;
-            s.NonNullCount = checked(s.NonNullCount + w.Value);
+            nonNullCountExact += w.Value;
         }
+
+        s.NonNullCount = checked((long)(s.NonNullCount + nonNullCountExact));
 
         state = s;
         return s.NonNullCount == 0 ? null : (object)(s.Sum / s.NonNullCount);
@@ -783,13 +837,16 @@ internal sealed class TypedAvgDecimalNullableAggregator<TIn> : TypedSqlAggregato
     {
         Int256 sum = Int256.Zero;
         long count = 0;
+        Int128 countExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in rows)
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             sum += (Int256)v.GetValueOrDefault().Mantissa * w.Value;
-            count = checked(count + w.Value);
+            countExact += w.Value;
         }
+
+        count = checked((long)(count + countExact));
 
         return count == 0
             ? null
@@ -799,13 +856,16 @@ internal sealed class TypedAvgDecimalNullableAggregator<TIn> : TypedSqlAggregato
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
     {
         var s = state as AvgState ?? new AvgState();
+        Int128 nonNullCountExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in delta)
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
             s.Sum += (Int256)v.GetValueOrDefault().Mantissa * w.Value;
-            s.NonNullCount = checked(s.NonNullCount + w.Value);
+            nonNullCountExact += w.Value;
         }
+
+        s.NonNullCount = checked((long)(s.NonNullCount + nonNullCountExact));
 
         state = s;
         return s.NonNullCount == 0
@@ -1440,12 +1500,15 @@ internal static class SumPresence
 
     public static bool Present(bool summedWeight, long presence) => summedWeight ? presence != 0 : presence > 0;
 
-    public static void Track<TRow>(bool summedWeight, ref long presence, TRow row, long w, IMultiset<TRow, Z64> after)
+    /// <summary>Folds one delta row into the presence: under summed-weight presence into
+    /// <paramref name="summed"/>, the delta's exact sum, which <see cref="Settle"/> adds once the
+    /// delta is folded (#49: a row order can't overflow it); else per distinct row.</summary>
+    public static void Track<TRow>(bool summedWeight, ref long presence, ref Int128 summed, TRow row, long w, IMultiset<TRow, Z64> after)
         where TRow : notnull
     {
         if (summedWeight)
         {
-            presence = checked(presence + w);
+            summed += w;
             return;
         }
 
@@ -1454,4 +1517,7 @@ internal static class SumPresence
         if (beforeW == 0 && afterW != 0) presence++;
         else if (beforeW != 0 && afterW == 0) presence--;
     }
+
+    /// <summary>Adds a delta's summed presence, narrowed once.</summary>
+    public static void Settle(ref long presence, Int128 summed) => presence = checked((long)(presence + summed));
 }

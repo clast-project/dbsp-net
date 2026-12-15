@@ -87,14 +87,14 @@ internal sealed class LinearAggregateOp<TKey, TValue, TOut> : IOperator, ISnapsh
         var builder = new ZSetBuilder<(TKey, TOut), Z64>(_lastOutputSize);
         foreach (var (key, groupDelta) in delta)
         {
-            long dw = 0;
+            Int128 dw = 0; // #49: the group's delta summed exactly; its weight narrowed once
             foreach (var (_, w) in groupDelta)
             {
-                dw = checked(dw + w.Value);
+                dw += w.Value;
             }
 
             ref var g = ref CollectionsMarshal.GetValueRefOrAddDefault(_groups, key, out _);
-            g.Weight = checked(g.Weight + dw);
+            g.Weight = checked((long)(g.Weight + dw));
             _aggregator.Fold(ref g.State, groupDelta);
 
             var hadOld = g.HasLast;
@@ -208,10 +208,7 @@ internal sealed class LinearAggregateOp<TKey, TValue, TOut> : IOperator, ISnapsh
             foreach (var (key, rows) in trace)
             {
                 var g = default(Group);
-                foreach (var (_, w) in rows)
-                {
-                    g.Weight = checked(g.Weight + w.Value);
-                }
+                g.Weight = ExactWeights.Narrow(ExactWeights.Sum(rows)).Value; // #49
 
                 _aggregator.Fold(ref g.State, rows);
                 Restore(key, g);

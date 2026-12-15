@@ -1106,7 +1106,7 @@ internal sealed class BlockedIndexedTrace
     /// statistics once materialized a 65M-row view to count it (§5.24).</summary>
     public int CountRows()
     {
-        Dictionary<StructuralRow, long>? managed = null;
+        Dictionary<StructuralRow, Int128>? managed = null; // #49: exact
         foreach (var level in _managed)
         {
             foreach (var (row, weight) in level.Rows ?? throw new InvalidOperationException("not a Z-set trace"))
@@ -1122,7 +1122,7 @@ internal sealed class BlockedIndexedTrace
         long count = 0;
         foreach (var (row, weight) in StreamRunsCore(Captured([.. _runs])))
         {
-            var total = weight.Value;
+            Int128 total = weight.Value;
             if (managed is not null && managed.Remove(row, out var more))
             {
                 total += more;
@@ -1161,7 +1161,7 @@ internal sealed class BlockedIndexedTrace
             return null;
         }
 
-        Dictionary<StructuralRow, long>? managed = null;
+        Dictionary<StructuralRow, Int128>? managed = null; // #49: exact
         foreach (var trace in traces)
         {
             foreach (var level in trace._managed)
@@ -1181,7 +1181,7 @@ internal sealed class BlockedIndexedTrace
         long count = 0;
         foreach (var (row, weight) in traces[0].StreamRunsCore(Captured([.. traces.SelectMany(t => t._runs)])))
         {
-            var total = weight.Value;
+            Int128 total = weight.Value;
             if (managed is not null && managed.Remove(row, out var more))
             {
                 total += more;
@@ -2338,7 +2338,7 @@ internal sealed class BlockedIndexedTrace
         }
 
         var tied = new List<(ITraceBlock Block, int Index, long Weight)>();
-        Dictionary<StructuralRow, (ITraceBlock Block, int Index, long Weight)>? sums = null;
+        Dictionary<StructuralRow, (ITraceBlock Block, int Index, Int128 Weight)>? sums = null;
         while (true)
         {
             var any = false;
@@ -2381,7 +2381,7 @@ internal sealed class BlockedIndexedTrace
             }
 
             // Entries sharing a value hash: equal rows sum, in first-seen order.
-            sums ??= new Dictionary<StructuralRow, (ITraceBlock, int, long)>();
+            sums ??= new Dictionary<StructuralRow, (ITraceBlock, int, Int128)>();
             sums.Clear();
             foreach (var (block, index, weight) in tied)
             {
@@ -2393,7 +2393,7 @@ internal sealed class BlockedIndexedTrace
             {
                 if (weight != 0)
                 {
-                    output.AddCopy(hash, block, index, weight);
+                    output.AddCopy(hash, block, index, checked((long)weight)); // #49: as Consolidate
                 }
             }
         }
@@ -2466,22 +2466,32 @@ internal sealed class BlockedIndexedTrace
     }
 
     // Sum equal (key, value) entries in place, keeping first-seen order; drop zero weights.
+    // A row's entries in several runs sum exactly and narrow once (#49): its total is a weight the
+    // trace holds, so one that doesn't fit is an overflow, whatever the order of the runs — and a
+    // shard's part of a parallel view's row is such a weight (docs/design-data-errors.md).
     private static void Consolidate(List<(StructuralRow Key, StructuralRow Value, long Weight)> group)
     {
         var at = new Dictionary<(StructuralRow, StructuralRow), int>(group.Count);
+        var sums = new List<Int128>(group.Count);
         var kept = 0;
         for (var i = 0; i < group.Count; i++)
         {
             var (key, value, weight) = group[i];
             if (at.TryGetValue((key, value), out var j))
             {
-                group[j] = (group[j].Key, group[j].Value, group[j].Weight + weight);
+                sums[j] += weight;
             }
             else
             {
                 at[(key, value)] = kept;
+                sums.Add(weight);
                 group[kept++] = group[i];
             }
+        }
+
+        for (var j = 0; j < kept; j++)
+        {
+            group[j] = (group[j].Key, group[j].Value, checked((long)sums[j]));
         }
 
         group.RemoveRange(kept, group.Count - kept);

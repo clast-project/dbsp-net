@@ -48,12 +48,34 @@ internal sealed class SpillingGroups : IndexedZSetSpillingStore<StructuralRow, S
         }
     }
 
-    private void FreezeChunk()
+    public override void AddExact(StructuralRow key, StructuralRow value, Int128 weight)
+    {
+        _chunk.AddExact(key, value, weight);
+        _budget.Added(value, key);
+        _entries++;
+    }
+
+    // Freezes the chunk into a run; true if some of its adds were carried into the next chunk (#49,
+    // as SpillingRows: the runs' entries are summed exactly when they are read).
+    private bool FreezeChunk(bool final = false)
     {
         var m = StepSpillProfile.Enabled ? StepSpillProfile.Begin() : default;
-        var part = _chunk.Build();
+        var part = _chunk.BuildCarrying(out var carried);
         _chunk = new();
         _entries = 0;
+        List<(StructuralRow Key, StructuralRow Value, Int128 Remaining)>? pieces = null;
+        foreach (var (key, value, weight) in carried ?? [])
+        {
+            if (final && !ExactWeights.FitsLong(weight))
+            {
+                (pieces ??= []).Add((key, value, weight)); // no chunk can hold it: a piece a round (ExactWeights.Piece)
+                continue;
+            }
+
+            _chunk.AddExact(key, value, weight);
+            _entries++;
+        }
+
         if (!part.IsEmpty)
         {
             // The run's group-key hashes, in its order (the trace sorts by the key's own hash), taken
@@ -74,10 +96,20 @@ internal sealed class SpillingGroups : IndexedZSetSpillingStore<StructuralRow, S
             _hashes.Insert(0, hashes);
         }
 
+        foreach (var (key, value, rest) in pieces ?? [])
+        {
+            var piece = ExactWeights.Piece(rest, _hashes.Count);
+            _chunk.AddExact(key, value, piece);
+            _chunk.AddExact(key, value, rest - piece); // refused beside the piece: carried to the next round
+            _entries += 2;
+        }
+
         if (StepSpillProfile.Enabled)
         {
             StepSpillProfile.End(StepSpillProfile.ChunkFreeze, m);
         }
+
+        return carried is not null;
     }
 
     public override IndexedZSet<StructuralRow, StructuralRow, Z64> Build()
@@ -87,7 +119,12 @@ internal sealed class SpillingGroups : IndexedZSetSpillingStore<StructuralRow, S
             return _chunk.Build();
         }
 
-        FreezeChunk();
+        while (FreezeChunk(final: true))
+        {
+            // each round takes a carried add, or a long-sized piece of one (ExactWeights.Piece bounds
+            // the rest by the runs, so the rounds end)
+        }
+
         if (_trace is not { } trace || BlockedGroups.Create(trace, [.. _hashes], _format) is not { } built)
         {
             return IndexedZSet<StructuralRow, StructuralRow, Z64>.Empty; // nothing added, or every entry cancelled
@@ -561,7 +598,7 @@ internal sealed class BlockedGroups : IndexedZSetExternalStore<StructuralRow, St
             }
 
             var tied = new List<(ITraceBlock Block, int Index, long Weight)>();
-            Dictionary<StructuralRow, (ITraceBlock Block, int Index, long Weight)>? sums = null;
+            Dictionary<StructuralRow, (ITraceBlock Block, int Index, Int128 Weight)>? sums = null;
             while (true)
             {
                 var any = false;
@@ -604,7 +641,8 @@ internal sealed class BlockedGroups : IndexedZSetExternalStore<StructuralRow, St
                     continue;
                 }
 
-                // Entries sharing a value hash: equal rows sum, in first-seen order.
+                // Entries sharing a value hash: equal rows sum, in first-seen order; exactly, then
+                // narrowed once (#49: a delta's adds to a row can sit in several runs).
                 sums ??= [];
                 sums.Clear();
                 var order = new List<StructuralRow>(tied.Count);
@@ -627,7 +665,7 @@ internal sealed class BlockedGroups : IndexedZSetExternalStore<StructuralRow, St
                     var (block, index, weight) = sums[value];
                     if (weight != 0)
                     {
-                        yield return (block, index, value, weight);
+                        yield return (block, index, value, checked((long)weight));
                     }
                 }
             }

@@ -64,7 +64,7 @@ internal static class SpineJoinProbe
                 {
                     foreach (var (pv, pw) in pGroup)
                     {
-                        builder.Add(combine(key, dv, pv), TWeight.Multiply(dw, pw));
+                        builder.AddProduct(combine(key, dv, pv), dw, pw);
                     }
                 }
             }
@@ -80,7 +80,7 @@ internal static class SpineJoinProbe
             {
                 foreach (var (pv, pw) in pRun)
                 {
-                    builder.Add(combine(key, dv, pv), TWeight.Multiply(dw, pw));
+                    builder.AddProduct(combine(key, dv, pv), dw, pw);
                 }
             }
         }

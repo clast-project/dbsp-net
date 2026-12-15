@@ -596,6 +596,30 @@ public sealed class IndexedZSetBuilder<TKey, TValue, TWeight>
         inner.Add(value, weight);
     }
 
+    /// <summary><see cref="Add"/> with a Z64 weight given exactly (<see cref="ZSetBuilder{TKey,TWeight}.AddExact"/>).</summary>
+    internal void AddExact(TKey key, TValue value, Int128 weight)
+    {
+        if (weight == 0)
+        {
+            return;
+        }
+
+        if (_store is IndexedZSetSpillingStore<TKey, TValue, TWeight> spilling)
+        {
+            spilling.AddExact(key, value, weight);
+            return;
+        }
+
+        var g = Groups;
+        if (!g.TryGetValue(key, out var inner))
+        {
+            inner = new ZSetBuilder<TValue, TWeight>();
+            g.Set(key, inner);
+        }
+
+        inner.AddExact(value, weight);
+    }
+
     /// <summary>
     /// <c>Add(key.Of(source), value, weight)</c>, building the key row only when its group is new
     /// (docs/design-tpcdi-batch1.md §8i): the map is probed with <paramref name="source"/>'s key
@@ -656,7 +680,19 @@ public sealed class IndexedZSetBuilder<TKey, TValue, TWeight>
         public bool Matches(StructuralRow stored) => key.Matches(stored, source);
     }
 
-    public IndexedZSet<TKey, TValue, TWeight> Build()
+    public IndexedZSet<TKey, TValue, TWeight> Build() => BuildCore(null);
+
+    /// <summary><see cref="Build"/>, except that a group's adds whose total doesn't fit in this builder
+    /// are returned rather than raised (<see cref="ZSetBuilder{TKey,TWeight}.BuildCarrying"/>).</summary>
+    internal IndexedZSet<TKey, TValue, TWeight> BuildCarrying(out List<(TKey Key, TValue Value, Int128 Weight)>? carried)
+    {
+        var sink = new List<(TKey Key, TValue Value, Int128 Weight)>();
+        var built = BuildCore(sink);
+        carried = sink.Count == 0 ? null : sink;
+        return built;
+    }
+
+    private IndexedZSet<TKey, TValue, TWeight> BuildCore(List<(TKey Key, TValue Value, Int128 Weight)>? carry)
     {
         if (_store is IndexedZSetSpillingStore<TKey, TValue, TWeight> spilling)
         {
@@ -689,7 +725,20 @@ public sealed class IndexedZSetBuilder<TKey, TValue, TWeight>
 
         foreach (var (k, builder) in raw)
         {
-            var zset = builder.Build();
+            ZSet<TValue, TWeight> zset;
+            if (carry is null)
+            {
+                zset = builder.Build();
+            }
+            else
+            {
+                zset = builder.BuildCarrying(out var carried);
+                foreach (var (value, weight) in carried ?? [])
+                {
+                    carry.Add((k, value, weight));
+                }
+            }
+
             if (!zset.IsEmpty)
             {
                 final.Set(k, zset);

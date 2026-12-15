@@ -260,6 +260,88 @@ public sealed class DataErrorTests
         }
     }
 
+    // ---------------------------------------------------------------- weight and count arithmetic (#49)
+
+    private static readonly string[] CountQueries =
+    [
+        "SELECT COUNT(*) AS r FROM a",
+        "SELECT COUNT(y) AS r FROM a",
+        "SELECT k, COUNT(*) AS r FROM a GROUP BY k",
+        "SELECT k, COUNT(y) AS r FROM a GROUP BY k",
+    ];
+
+    /// <summary>#49's reproduction: a count at MAX gets +1 on one row and −1 on another in one tick. The
+    /// count is MAX, whichever row is visited first: a delta is summed exactly, then narrowed once.</summary>
+    [Theory]
+    [InlineData("edge-text", false)]
+    [InlineData("edge-text", true)]
+    [InlineData("edge-text-feldera", false)]
+    public void SignedInputs_ACountAtMax_GetsPlusOneAndMinusOne_InEitherOrder(string family, bool minusFirst)
+    {
+        (object?[] Row, long Weight)[] tick1 = minusFirst
+            ? [A(1, "c", 7L, w: -1), A(1, "b", 5L, w: 1)]
+            : [A(1, "b", 5L, w: 1), A(1, "c", 7L, w: -1)];
+        foreach (var sql in CountQueries)
+        {
+            var expected = sql.StartsWith("SELECT k", StringComparison.Ordinal) ? "(n1, n9223372036854775807)x1" : "(n9223372036854775807)x1";
+            ExpectUnder(signed: true, typedMayRefuse: false, expected, family, sql,
+                Tick("a", A(1, "a", 3L, w: long.MaxValue)), [("a", tick1)]);
+        }
+    }
+
+    /// <summary>The same in one tick: MAX, +1 and −1 on three rows, in each order.</summary>
+    [Theory]
+    [InlineData("edge-text")]
+    [InlineData("edge-text-feldera")]
+    public void SignedInputs_ACountThatFits_DoesNotDependOnRowOrder_InOneTick(string family)
+    {
+        var rows = new[] { A(1, "a", 3L, w: long.MaxValue), A(1, "b", 5L, w: 1), A(1, "c", 7L, w: -1) };
+        foreach (var order in new[] { new[] { 0, 1, 2 }, [1, 0, 2], [1, 2, 0], [2, 1, 0] })
+        {
+            foreach (var sql in CountQueries)
+            {
+                var expected = sql.StartsWith("SELECT k", StringComparison.Ordinal) ? "(n1, n9223372036854775807)x1" : "(n9223372036854775807)x1";
+                ExpectUnder(signed: true, typedMayRefuse: false, expected, family, sql, Tick("a", [.. order.Select(i => rows[i])]));
+            }
+        }
+    }
+
+    /// <summary>A SUM tracks how many rows it has (an all-NULL or empty group's SUM is NULL): that count is
+    /// summed exactly too. At MAX, +1 on one row and −1 on another leave SUM(y) = 0 in either order.</summary>
+    [Theory]
+    [InlineData("edge-text", false)]
+    [InlineData("edge-text", true)]
+    [InlineData("edge-text-feldera", false)]
+    public void SignedInputs_ASumsRowCountAtMax_GetsPlusOneAndMinusOne_InEitherOrder(string family, bool minusFirst)
+    {
+        (object?[] Row, long Weight)[] tick1 = minusFirst
+            ? [A(1, "c", 0L, w: -1), A(1, "b", 0L, w: 1)]
+            : [A(1, "b", 0L, w: 1), A(1, "c", 0L, w: -1)];
+        foreach (var sql in new[] { "SELECT SUM(y) AS r FROM a", "SELECT k, SUM(y) AS r FROM a GROUP BY k" })
+        {
+            var expected = sql.StartsWith("SELECT k", StringComparison.Ordinal) ? "(n1, n0)x1" : "(n0)x1";
+            ExpectUnder(signed: true, typedMayRefuse: false, expected, family, sql,
+                Tick("a", A(1, "a", 0L, w: long.MaxValue)), [("a", tick1)]);
+        }
+    }
+
+    /// <summary>A count that really is past MAX (MAX, then +1, +1, −1) is one clean overflow, in any order.</summary>
+    [Theory]
+    [InlineData("edge-text", false)]
+    [InlineData("edge-text", true)]
+    [InlineData("edge-text-feldera", false)]
+    public void SignedInputs_ACountPastMax_IsAnOverflow_InEitherOrder(string family, bool minusFirst)
+    {
+        (object?[] Row, long Weight)[] tick1 = minusFirst
+            ? [A(1, "d", 9L, w: -1), A(1, "b", 5L, w: 1), A(1, "c", 7L, w: 1)]
+            : [A(1, "b", 5L, w: 1), A(1, "c", 7L, w: 1), A(1, "d", 9L, w: -1)];
+        foreach (var sql in CountQueries)
+        {
+            ExpectUnder(signed: true, typedMayRefuse: false, Overflow, family, sql,
+                Tick("a", A(1, "a", 3L, w: long.MaxValue)), [("a", tick1)]);
+        }
+    }
+
     /// <summary>Under signed inputs a NOT NULL argument's count cancels only with the group's weight, so
     /// the group has no row (here the empty-input default, NULL): the aggregate's own zero-count result
     /// is never output. A guard: TypedAvgIntegerAggregator returns NULL there anyway (#48 review).</summary>

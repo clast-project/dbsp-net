@@ -55,6 +55,9 @@ internal abstract class ZSetSpillingStore<TKey, TWeight>
 
     public abstract void Add(TKey key, TWeight weight);
 
+    /// <summary>Adds a Z64 weight given exactly (#49: <see cref="ZSetBuilder{TKey,TWeight}.AddExact"/>).</summary>
+    public abstract void AddExact(TKey key, Int128 weight);
+
     /// <summary>The set: managed while nothing has frozen (unless forced), else block backed.</summary>
     public abstract ZSet<TKey, TWeight> Build();
 
@@ -93,6 +96,9 @@ internal abstract class IndexedZSetSpillingStore<TKey, TValue, TWeight>
     where TWeight : struct, IZRing<TWeight>
 {
     public abstract void Add(TKey key, TValue value, TWeight weight);
+
+    /// <summary>Adds a Z64 weight given exactly (#49: <see cref="IndexedZSetBuilder{TKey,TValue,TWeight}.AddExact"/>).</summary>
+    public abstract void AddExact(TKey key, TValue value, Int128 weight);
 
     /// <summary>The set: managed while nothing has frozen (unless forced), else block backed.</summary>
     public abstract IndexedZSet<TKey, TValue, TWeight> Build();

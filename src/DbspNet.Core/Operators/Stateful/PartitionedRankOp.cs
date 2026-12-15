@@ -798,7 +798,16 @@ internal sealed class PartitionedRankOp<TInRow, TOutRow, TKey> : IOperator, ISna
         }
 
         PromoteAll();
-        return _accum.Values.Sum(b => b.Values.Sum());
+        Int128 total = 0; // #49: exact, narrowed once
+        foreach (var bucket in _accum.Values)
+        {
+            foreach (var weight in bucket.Values)
+            {
+                total += weight;
+            }
+        }
+
+        return checked((long)total);
     }
 
     // A fresh object even when empty: the shared ZSet.Empty must never carry checkpoint tracking.
