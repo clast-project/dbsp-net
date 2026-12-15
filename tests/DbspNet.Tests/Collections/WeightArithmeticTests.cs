@@ -433,6 +433,60 @@ public class WeightArithmeticTests
         Assert.Equal(2, only.Value.Value);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_spilling_delta_spills_a_stream_of_exact_adds(bool pastLong)
+    {
+        // Exact adds alone (wide join products) must freeze chunks as plain adds do: one that
+        // doesn't fit a long is set aside rather than counted in the chunk, and counts too.
+        var store = new SpillingRows(OneIntColumn(), chunkRows: 2, alwaysBlocked: true, capacity: 2);
+        Int128 weight = pastLong ? (Int128)Max * 2 : 1L << 40;
+        for (var i = 0; i < 6; i++)
+        {
+            store.AddExact(new StructuralRow(i), weight);
+        }
+
+        Assert.True(store.FrozenRuns > 0, "six exact adds never froze a two-row chunk");
+        for (var i = 0; i < 6; i++)
+        {
+            store.AddExact(new StructuralRow(i), 5 - weight);
+        }
+
+        var built = store.Build();
+        for (var i = 0; i < 6; i++)
+        {
+            Assert.Equal(5, built.WeightOf(new StructuralRow(i)).Value);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_spilling_grouped_delta_spills_a_stream_of_exact_adds(bool pastLong)
+    {
+        var store = new SpillingGroups(OneIntColumn(), chunkEntries: 2, alwaysBlocked: true);
+        var noValue = new StructuralRow(Array.Empty<object?>());
+        Int128 weight = pastLong ? (Int128)Max * 2 : 1L << 40;
+        for (var i = 0; i < 6; i++)
+        {
+            store.AddExact(new StructuralRow(i), noValue, weight);
+        }
+
+        Assert.True(store.FrozenRuns > 0, "six exact adds never froze a two-entry chunk");
+        for (var i = 0; i < 6; i++)
+        {
+            store.AddExact(new StructuralRow(i), noValue, 5 - weight);
+        }
+
+        var built = store.Build();
+        Assert.Equal(6, built.GroupCount);
+        foreach (var (_, group) in built)
+        {
+            Assert.Equal(5, group.WeightOf(noValue).Value);
+        }
+    }
+
     [Fact]
     public void Runs_of_one_row_across_traces_consolidate_exactly()
     {

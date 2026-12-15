@@ -326,6 +326,11 @@ public sealed class ZSetBuilder<TKey, TWeight>
         list.Add((key, weight));
     }
 
+    /// <summary>How many adds this builder holds set aside (#49): entries a spilling store counts
+    /// against its chunk's budget, since <see cref="Count"/> doesn't see them.</summary>
+    internal int RefusedCount =>
+        Volatile.Read(ref s_pending) == 0 || _store is null || !s_refused.TryGetValue(_store, out var list) ? 0 : list.Count;
+
     // The adds refused into store, removed from the table; null if none.
     private static List<(TKey Key, Int128 Weight)>? TakeRefused(object? store)
     {

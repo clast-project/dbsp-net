@@ -48,11 +48,21 @@ internal sealed class SpillingGroups : IndexedZSetSpillingStore<StructuralRow, S
         }
     }
 
+    /// <summary>Chunks frozen into runs so far (tests: a stream of exact adds spills too).</summary>
+    internal int FrozenRuns => _hashes.Count;
+
     public override void AddExact(StructuralRow key, StructuralRow value, Int128 weight)
     {
+        // The same spill check as Add: a stream of exact adds (wide join products) must not grow
+        // the chunk past the budget either.
         _chunk.AddExact(key, value, weight);
         _budget.Added(value, key);
-        _entries++;
+        if (++_entries >= _budget.Limit
+            || (_entries >= MemoryPressure.CriticalStepRows && MemoryPressure.Current == PressureLevel.Critical))
+        {
+            _budget.Freezing(_entries);
+            FreezeChunk();
+        }
     }
 
     // Freezes the chunk into a run; true if some of its adds were carried into the next chunk (#49,

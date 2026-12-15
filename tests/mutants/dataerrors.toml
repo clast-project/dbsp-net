@@ -923,3 +923,19 @@ find    = "                    output.AddProduct(row, weight, new Z64((long)righ
 replace = "                    output.Add(row, ExactWeights.Narrow((Int128)weight.Value * rightSum));"
 tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "weights-spilling-rows-exact-add-never-freezes"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedDeltas.cs"
+find    = "        var entries = _chunk.Count + (ExactWeights.FitsLong(weight) ? 0 : _chunk.RefusedCount - _carriedRefused);"
+replace = "        var entries = _chunk.Count;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-spilling-groups-exact-add-never-freezes"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedGroups.cs"
+find    = "        _chunk.AddExact(key, value, weight);\n        _budget.Added(value, key);\n        if (++_entries >= _budget.Limit"
+replace = "        _chunk.AddExact(key, value, weight);\n        _budget.Added(value, key);\n        if (++_entries >= int.MaxValue + (long)_budget.Limit"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"

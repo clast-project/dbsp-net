@@ -193,11 +193,26 @@ internal sealed class SpillingRows : ZSetSpillingStore<StructuralRow, Z64>
 
     public override void AddExact(StructuralRow key, Int128 weight)
     {
+        // The same spill check as Add: a stream of exact adds (wide join products) must not grow
+        // the chunk past the budget either. One that doesn't fit a long is set aside, not in the
+        // chunk's count, so the adds set aside since the last freeze count too.
         _chunk.AddExact(key, weight);
         _budget.Added(key, null);
+        var entries = _chunk.Count + (ExactWeights.FitsLong(weight) ? 0 : _chunk.RefusedCount - _carriedRefused);
+        if (entries >= _budget.Limit
+            || (entries >= MemoryPressure.CriticalStepRows && MemoryPressure.Current == PressureLevel.Critical))
+        {
+            _budget.Freezing(entries);
+            FreezeChunk();
+        }
     }
 
     // Freezes the chunk into a run; true if some of its adds were carried into the next chunk.
+    private int _carriedRefused;
+
+    /// <summary>Chunks frozen into runs so far (tests: a stream of exact adds spills too).</summary>
+    internal int FrozenRuns => _hashes.Count;
+
     private bool FreezeChunk(bool final = false)
     {
         var m = StepSpillProfile.Enabled ? StepSpillProfile.Begin() : default;
@@ -241,6 +256,9 @@ internal sealed class SpillingRows : ZSetSpillingStore<StructuralRow, Z64>
             _chunk.AddExact(row, rest - piece); // refused beside the piece: carried to the next round
         }
 
+        // The carried adds the new chunk set aside again are not new entries: a freeze can't settle
+        // them, so counting them would freeze on every add after.
+        _carriedRefused = _chunk.RefusedCount;
         return carried is not null;
     }
 
@@ -293,7 +311,13 @@ internal sealed class SpillingRows : ZSetSpillingStore<StructuralRow, Z64>
 
     public override void Reset()
     {
+        if (_chunk.RefusedCount > 0)
+        {
+            _chunk.Reset(); // drops its set-aside adds, so builders stop paying the table lookup
+        }
+
         _chunk = new ZSetBuilder<StructuralRow, Z64>(_capacity);
+        _carriedRefused = 0;
         _trace = null;
         _hashes = [];
         _frozen = 0;
