@@ -178,13 +178,7 @@ internal sealed class SpillingRows : ZSetSpillingStore<StructuralRow, Z64>
         var m = StepSpillProfile.Enabled ? StepSpillProfile.Begin() : default;
         _chunk.Add(key, weight);
         _budget.Added(key, null);
-        if (_chunk.Count >= _budget.Limit
-            || (_chunk.Count >= MemoryPressure.CriticalStepRows && MemoryPressure.Current == PressureLevel.Critical))
-        {
-            _budget.Freezing(_chunk.Count);
-            FreezeChunk();
-        }
-
+        SpillIfFull();
         if (StepSpillProfile.Enabled)
         {
             StepSpillProfile.End(StepSpillProfile.ChunkAdd, m);
@@ -194,11 +188,20 @@ internal sealed class SpillingRows : ZSetSpillingStore<StructuralRow, Z64>
     public override void AddExact(StructuralRow key, Int128 weight)
     {
         // The same spill check as Add: a stream of exact adds (wide join products) must not grow
-        // the chunk past the budget either. One that doesn't fit a long is set aside, not in the
-        // chunk's count, so the adds set aside since the last freeze count too.
+        // the chunk past the budget either.
         _chunk.AddExact(key, weight);
         _budget.Added(key, null);
-        var entries = _chunk.Count + (ExactWeights.FitsLong(weight) ? 0 : _chunk.RefusedCount - _carriedRefused);
+        SpillIfFull();
+    }
+
+    // Freezes the chunk once its entries reach the budget (or the critical-pressure floor). An add
+    // that overflows its key, or an exact one past a long, is set aside rather than counted in the
+    // chunk (#49), so the adds set aside since the last freeze count too; one read of a static
+    // counter while none is. The carried adds a freeze couldn't settle don't: every add after it
+    // would freeze again.
+    private void SpillIfFull()
+    {
+        var entries = _chunk.Count + _chunk.RefusedCount - _carriedRefused;
         if (entries >= _budget.Limit
             || (entries >= MemoryPressure.CriticalStepRows && MemoryPressure.Current == PressureLevel.Critical))
         {
@@ -207,12 +210,12 @@ internal sealed class SpillingRows : ZSetSpillingStore<StructuralRow, Z64>
         }
     }
 
-    // Freezes the chunk into a run; true if some of its adds were carried into the next chunk.
     private int _carriedRefused;
 
     /// <summary>Chunks frozen into runs so far (tests: a stream of exact adds spills too).</summary>
     internal int FrozenRuns => _hashes.Count;
 
+    // Freezes the chunk into a run; true if some of its adds were carried into the next chunk.
     private bool FreezeChunk(bool final = false)
     {
         var m = StepSpillProfile.Enabled ? StepSpillProfile.Begin() : default;

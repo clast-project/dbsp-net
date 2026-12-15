@@ -460,6 +460,28 @@ public class WeightArithmeticTests
         }
     }
 
+    [Fact]
+    public void A_spilling_delta_spills_plain_adds_its_chunk_sets_aside()
+    {
+        // MAX added to one row over and over: every add after the first overflows the row's sum and
+        // is set aside, so the chunk's count stays at one. The set-aside adds count toward the
+        // budget, or the list grows until Build.
+        var row = new StructuralRow(7);
+        var store = new SpillingRows(OneIntColumn(), chunkRows: 2, alwaysBlocked: true, capacity: 2);
+        for (var i = 0; i < 6; i++)
+        {
+            store.Add(row, new Z64(Max));
+        }
+
+        Assert.True(store.FrozenRuns > 0, "six adds set aside never froze a two-row chunk");
+        for (var i = 0; i < 5; i++)
+        {
+            store.Add(row, new Z64(-Max));
+        }
+
+        Assert.Equal(Max, store.Build().WeightOf(row).Value);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

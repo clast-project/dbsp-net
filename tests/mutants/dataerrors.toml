@@ -925,9 +925,9 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
 expect  = "killed"
 
 [[mutant]]
-id      = "weights-spilling-rows-exact-add-never-freezes"
+id      = "weights-spilling-rows-set-aside-adds-uncounted"
 file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedDeltas.cs"
-find    = "        var entries = _chunk.Count + (ExactWeights.FitsLong(weight) ? 0 : _chunk.RefusedCount - _carriedRefused);"
+find    = "        var entries = _chunk.Count + _chunk.RefusedCount - _carriedRefused;"
 replace = "        var entries = _chunk.Count;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
 expect  = "killed"
