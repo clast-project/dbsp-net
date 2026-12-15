@@ -377,15 +377,30 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
 
                 // The left row is the same for every right row: build it once.
                 var row = op.Emit(key, block, index, null, null!);
-                Int128 total = 0; // #49: the products summed exactly, narrowed once
+                // #49: the right weights summed exactly (|sum| ≤ n · 2^63), and their product with the
+                // left weight added through the builder, which sets aside a product that doesn't fit a
+                // long: it may cancel against another level's or term's, so it is not narrowed here.
+                Int128 rightSum = 0;
                 foreach (var (_, rightWeight) in delta)
                 {
-                    total = checked(total + ((Int128)weight.Value * rightWeight.Value));
+                    rightSum += rightWeight.Value;
                 }
 
-                if (total != 0)
+                if (rightSum == 0)
                 {
-                    output.Add(row, ExactWeights.Narrow(total));
+                    return;
+                }
+
+                if (ExactWeights.FitsLong(rightSum))
+                {
+                    output.AddProduct(row, weight, new Z64((long)rightSum));
+                }
+                else
+                {
+                    foreach (var (_, rightWeight) in delta)
+                    {
+                        output.AddProduct(row, weight, rightWeight);
+                    }
                 }
 
                 return;

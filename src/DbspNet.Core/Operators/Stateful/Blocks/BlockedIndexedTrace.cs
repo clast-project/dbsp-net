@@ -1120,9 +1120,9 @@ internal sealed class BlockedIndexedTrace
         }
 
         long count = 0;
-        foreach (var (row, weight) in StreamRunsCore(Captured([.. _runs])))
+        foreach (var (row, weight) in StreamRunsExact(Captured([.. _runs])))
         {
-            Int128 total = weight.Value;
+            var total = weight;
             if (managed is not null && managed.Remove(row, out var more))
             {
                 total += more;
@@ -1179,9 +1179,9 @@ internal sealed class BlockedIndexedTrace
 
         // Replicas of one operator: one layout, one monotone key, so the first trace reads every run.
         long count = 0;
-        foreach (var (row, weight) in traces[0].StreamRunsCore(Captured([.. traces.SelectMany(t => t._runs)])))
+        foreach (var (row, weight) in traces[0].StreamRunsExact(Captured([.. traces.SelectMany(t => t._runs)])))
         {
-            Int128 total = weight.Value;
+            var total = weight;
             if (managed is not null && managed.Remove(row, out var more))
             {
                 total += more;
@@ -1363,6 +1363,17 @@ internal sealed class BlockedIndexedTrace
 
     private IEnumerable<KeyValuePair<StructuralRow, Z64>> StreamRunsCore(Run[] runs)
     {
+        foreach (var (row, weight) in StreamRunsExact(runs))
+        {
+            yield return new KeyValuePair<StructuralRow, Z64>(row, ExactWeights.Narrow(weight));
+        }
+    }
+
+    // A row's weight summed across the runs exactly (#49): a counter adds it to the managed levels'
+    // part before narrowing, since a row's runs and levels can cancel.
+    private IEnumerable<KeyValuePair<StructuralRow, Int128>> StreamRunsExact(Run[] runs)
+    {
+        var sums = new List<Int128>();
         var cursors = runs.Select(r => new Cursor(r)).ToArray();
         var decoded = new (ITraceBlock? Block, StructuralRow[] Rows)[cursors.Length];
         var group = new List<(StructuralRow Key, StructuralRow Value, long Weight)>();
@@ -1416,12 +1427,21 @@ internal sealed class BlockedIndexedTrace
 
             if (sources > 1)
             {
-                Consolidate(group);
+                ConsolidateExact(group, sums);
+                for (var i = 0; i < group.Count; i++)
+                {
+                    if (sums[i] != 0)
+                    {
+                        yield return new KeyValuePair<StructuralRow, Int128>(group[i].Key, sums[i]);
+                    }
+                }
+
+                continue;
             }
 
             foreach (var (row, _, weight) in group)
             {
-                yield return new KeyValuePair<StructuralRow, Z64>(row, new Z64(weight));
+                yield return new KeyValuePair<StructuralRow, Int128>(row, weight);
             }
         }
     }
@@ -2471,8 +2491,21 @@ internal sealed class BlockedIndexedTrace
     // shard's part of a parallel view's row is such a weight (docs/design-data-errors.md).
     private static void Consolidate(List<(StructuralRow Key, StructuralRow Value, long Weight)> group)
     {
-        var at = new Dictionary<(StructuralRow, StructuralRow), int>(group.Count);
         var sums = new List<Int128>(group.Count);
+        ConsolidateExact(group, sums);
+        for (var j = 0; j < group.Count; j++)
+        {
+            group[j] = (group[j].Key, group[j].Value, checked((long)sums[j]));
+        }
+
+        group.RemoveAll(static e => e.Weight == 0);
+    }
+
+    // Equal entries of a group merged, each one's exact sum in sums (zero sums kept).
+    private static void ConsolidateExact(List<(StructuralRow Key, StructuralRow Value, long Weight)> group, List<Int128> sums)
+    {
+        var at = new Dictionary<(StructuralRow, StructuralRow), int>(group.Count);
+        sums.Clear();
         var kept = 0;
         for (var i = 0; i < group.Count; i++)
         {
@@ -2489,13 +2522,7 @@ internal sealed class BlockedIndexedTrace
             }
         }
 
-        for (var j = 0; j < kept; j++)
-        {
-            group[j] = (group[j].Key, group[j].Value, checked((long)sums[j]));
-        }
-
         group.RemoveRange(kept, group.Count - kept);
-        group.RemoveAll(static e => e.Weight == 0);
     }
 
     private sealed class Cursor

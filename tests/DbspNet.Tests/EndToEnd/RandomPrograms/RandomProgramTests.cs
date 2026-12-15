@@ -282,8 +282,9 @@ public sealed class RandomProgramTests(ITestOutputHelper output)
             + $"programs reading row positions or summing doubles (no heavy rows): {positional}");
         if (failures.IsEmpty)
         {
-            // The gate must keep reaching both outcomes, and deltas that cross.
-            Assert.True(values > 0 && errors > 0 && crossing > 0, $"{family}: values {values}, errors {errors}, crossing pushes {crossing}");
+            // The gate must keep reaching both outcomes, and deltas that cross: asked of a run as large
+            // as PR CI's, not of a replay (one program ends in a value or an error, not both).
+            Assert.True(count < PrPrograms || (values > 0 && errors > 0 && crossing > 0), $"{family}: values {values}, errors {errors}, crossing pushes {crossing}");
             return;
         }
 

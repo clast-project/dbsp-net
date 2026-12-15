@@ -1,5 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Numerics;
 using DbspNet.Core.Algebra;
 
 namespace DbspNet.Core.Collections;
@@ -45,18 +46,24 @@ public static class ExactWeights
 
     /// <summary>A spilling store's build, once no more input comes: a row's carried rest that no chunk
     /// can hold goes in as long-sized pieces, one a round (each piece is a run, and the runs are
-    /// summed exactly on read). Each of the <paramref name="runs"/> frozen runs holds at most
-    /// <see cref="long.MaxValue"/> for the row, so a rest past (runs + 1) · MAX cannot come back in
-    /// range: that is the overflow, raised here. Bounding the rest also bounds the rounds.</summary>
+    /// summed exactly on read). Each of the <paramref name="runs"/> frozen runs holds a long for the
+    /// row, and the total must fit one too, so a rest past MAX + runs · 2^63 (or below
+    /// MIN − runs · MAX) cannot come back in range: that is the overflow, raised here. A rest within
+    /// the bound can still overflow; that is raised when the row is read. Each round takes a long's
+    /// worth off the rest, so the rounds end.</summary>
     /// <returns>The piece to add now; the caller carries <paramref name="rest"/> minus it.</returns>
     internal static long Piece(Int128 rest, int runs)
     {
-        if (Int128.Abs(rest) > (Int128)long.MaxValue * (runs + 1))
+        // The runs at their far end (MIN against a positive rest, MAX against a negative one), the
+        // total at its near one: the bounds are asymmetric, as long's range is.
+        var most = long.MaxValue + (Int128)runs * -(Int128)long.MinValue;
+        var least = long.MinValue - (Int128)runs * long.MaxValue;
+        if (rest > most || rest < least)
         {
             throw new OverflowException();
         }
 
-        return rest > 0 ? long.MaxValue : -long.MaxValue;
+        return rest > 0 ? long.MaxValue : long.MinValue;
     }
 
     /// <summary>Whether <paramref name="v"/> fits a long.</summary>
@@ -75,9 +82,10 @@ public static class ExactWeights
     /// For a store of per-key <c>long</c> sums (a delta's weight per row, a value's summed weight in a
     /// group) folded one add at a time, where buffering every add per key would cost on every fold:
     /// an add that would overflow is deferred, the store unchanged, and applied here. A key's
-    /// deferred adds are summed exactly and their net is applied in at most two halves: the key's
-    /// sum now and its total both fit (or the total is a real overflow), so every sum between them
-    /// does, and so does each half's. Whatever the order of the adds, the store ends at the totals.
+    /// deferred adds are summed exactly and their net is applied in long-sized pieces, at most three
+    /// (|net| &lt; 2^64): the key's sum now and its total both fit (or the total is a real overflow),
+    /// so every sum between them does, and a refused piece is a real overflow. Whatever the order of
+    /// the adds, the store ends at the totals.
     /// <paramref name="adder"/> must leave the store unchanged when it refuses an add.
     /// </remarks>
     public static void Settle<TKey, TAdder>(List<(TKey Key, Int128 Weight)> deferred, ref TAdder adder)
@@ -96,49 +104,78 @@ public static class ExactWeights
         where TKey : notnull
         where TAdder : IWeightAdder<TKey>
     {
+        // A deferred add can be a whole join product (|w| ≤ 2^126), so a few of them can sum past
+        // Int128 while their net is small: a key whose sum would wrap is summed as a BigInteger.
         var nets = new Dictionary<TKey, Int128>();
+        Dictionary<TKey, BigInteger>? wide = null;
         var order = new List<TKey>();
         foreach (var (key, weight) in deferred)
         {
+            if (wide is not null && wide.TryGetValue(key, out var big))
+            {
+                wide[key] = big + (BigInteger)weight;
+                continue;
+            }
+
             if (!nets.TryGetValue(key, out var net))
             {
                 order.Add(key);
             }
 
-            nets[key] = net + weight;
+            var sum = net + weight;
+            if (((net ^ sum) & (weight ^ sum)) < 0)
+            {
+                (wide ??= [])[key] = (BigInteger)net + (BigInteger)weight;
+                continue;
+            }
+
+            nets[key] = sum;
         }
 
         deferred.Clear();
         foreach (var key in order)
         {
-            var net = nets[key];
-            if (net == 0)
+            Int128 net;
+            if (wide is not null && wide.TryGetValue(key, out var big))
             {
-                continue;
-            }
-
-            // |sum| ≤ 2^63 and |sum + net| ≤ 2^63 bound |net| by 2^64, so each half is a long.
-            if (Fits(net))
-            {
-                if (!adder.TryAdd(key, (long)net))
+                if (big > (BigInteger)Int128.MaxValue || big < (BigInteger)Int128.MinValue)
                 {
-                    deferred.Add((key, net));
+                    // No long-held sum can bring a net past Int128 back in range: kept, in pieces that
+                    // fit, for later adds to cancel (a carrying store) or as the overflow.
+                    var piece = big.Sign > 0 ? Int128.MaxValue : Int128.MinValue;
+                    while (big > (BigInteger)Int128.MaxValue || big < (BigInteger)Int128.MinValue)
+                    {
+                        deferred.Add((key, piece));
+                        big -= (BigInteger)piece;
+                    }
+
+                    if (!big.IsZero)
+                    {
+                        deferred.Add((key, (Int128)big));
+                    }
+
+                    continue;
                 }
 
-                continue;
+                net = (Int128)big;
+            }
+            else
+            {
+                net = nets[key];
             }
 
-            var half = net / 2;
-            if (!Fits(half) || !adder.TryAdd(key, (long)half))
+            // Every sum between the key's sum now and its total fits when the total does, so each
+            // piece is taken unless the total is a real overflow; |net| < 2^64 then, so at most three.
+            while (net != 0)
             {
-                deferred.Add((key, net));
-                continue;
-            }
+                var piece = net > long.MaxValue ? long.MaxValue : net < long.MinValue ? long.MinValue : (long)net;
+                if (!adder.TryAdd(key, piece))
+                {
+                    deferred.Add((key, net)); // the pieces before it are in
+                    break;
+                }
 
-            var rest = net - half;
-            if (!Fits(rest) || !adder.TryAdd(key, (long)rest))
-            {
-                deferred.Add((key, rest)); // the first half is in
+                net -= piece;
             }
         }
 

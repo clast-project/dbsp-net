@@ -69,6 +69,44 @@ public class WeightArithmeticTests
         Assert.Throws<OverflowException>(() => past.Build());
     }
 
+    [Fact]
+    public void Deferred_join_products_past_int128_are_an_overflow_not_a_wrapped_zero()
+    {
+        // MIN·MIN = 2^126; four of them are 2^128, which an Int128 sum wraps to 0 (an empty set).
+        var builder = new ZSetBuilder<string, Z64>();
+        for (var i = 0; i < 4; i++)
+        {
+            builder.AddProduct("k", new Z64(long.MinValue), new Z64(long.MinValue));
+        }
+
+        Assert.Throws<OverflowException>(() => builder.Build());
+    }
+
+    [Fact]
+    public void Deferred_join_products_whose_sum_passes_int128_still_cancel_exactly()
+    {
+        // 2·MIN·MIN (2^127, past Int128) + 2·MIN·MAX = 2^64; with MIN, then −1, the total is MAX. The
+        // deferred net is 2^64 − 1 against a stored MIN: more than two long halves can carry.
+        var builder = new ZSetBuilder<string, Z64>();
+        builder.AddProduct("k", new Z64(long.MinValue), new Z64(long.MinValue));
+        builder.AddProduct("k", new Z64(long.MinValue), new Z64(long.MinValue));
+        builder.AddProduct("k", new Z64(long.MinValue), new Z64(Max));
+        builder.AddProduct("k", new Z64(long.MinValue), new Z64(Max));
+        builder.Add("k", new Z64(long.MinValue));
+        builder.Add("k", new Z64(-1));
+        Assert.Equal(Max, builder.Build().WeightOf("k").Value);
+    }
+
+    [Fact]
+    public void A_deferred_net_of_almost_2_pow_64_moves_a_key_from_min_to_max()
+    {
+        // (2^32 − 1)(2^32 + 1) = 2^64 − 1: from MIN that is MAX.
+        var builder = new ZSetBuilder<string, Z64>();
+        builder.Add("k", new Z64(long.MinValue));
+        builder.AddProduct("k", new Z64(uint.MaxValue), new Z64((long)uint.MaxValue + 2));
+        Assert.Equal(Max, builder.Build().WeightOf("k").Value);
+    }
+
     [Theory]
     [MemberData(nameof(OrderIndexes))]
     public void Core_count_star_sums_a_group_exactly_in_any_order(int order)
@@ -116,6 +154,44 @@ public class WeightArithmeticTests
             t.Push([(new object?[] { 2 }, 1L)]);
             program.Step();
             Assert.Throws<OverflowException>(() => output.RowCount);
+        }
+        finally
+        {
+            SignedInputsMode.Reset();
+        }
+    }
+
+    [Fact]
+    public void A_parallel_row_count_sums_shard_totals_before_narrowing()
+    {
+        // Row 1 at MAX, then +1 on one row and −1 on another, over many pairs: whenever the +1 lands
+        // on row 1's shard and the −1 on the other, that shard's total alone is past the range,
+        // though the view's isn't. The pair is taken back each time.
+        SignedInputsMode.Enabled = true;
+        try
+        {
+            Assert.True(SqlProgram.TryCompileParallel(
+                ["CREATE TABLE t (k INT)", "CREATE VIEW v AS SELECT k FROM t"],
+                new HashSet<string>(["v"], StringComparer.Ordinal),
+                2,
+                out var program));
+            var t = program!.Table("t");
+            var output = program.Outputs["v"];
+            t.Push([(new object?[] { 1 }, Max)]);
+            program.Step();
+            Assert.Equal(Max, output.RowCount);
+            for (var plus = 2; plus < 8; plus++)
+            {
+                for (var minus = 8; minus < 14; minus++)
+                {
+                    t.Push([(new object?[] { plus }, 1L), (new object?[] { minus }, -1L)]);
+                    program.Step();
+                    Assert.Equal(Max, output.RowCount);
+                    t.Push([(new object?[] { plus }, -1L), (new object?[] { minus }, 1L)]);
+                    program.Step();
+                    Assert.Equal(Max, output.RowCount);
+                }
+            }
         }
         finally
         {
@@ -219,15 +295,20 @@ public class WeightArithmeticTests
     [Fact]
     public void A_spilling_delta_raises_a_carried_rest_its_runs_cannot_bring_back_in_range()
     {
-        // A join product past 2^64 (no two long halves hold it) with nothing to cancel it. Every chunk
-        // carried it to the next, forever (found by the forced-spill suite); now it is a clean
-        // overflow at Build.
+        // A join product past 2^64 with nothing to cancel it. Every chunk carried it to the next,
+        // forever (found by the forced-spill suite); now it is a clean overflow at Build: the first
+        // chunk takes MAX, and the one run left can't bring 3·MAX back (ExactWeights.Piece).
         var store = new SpillingRows(OneIntColumn(), chunkRows: 2, alwaysBlocked: true, capacity: 2);
-        store.AddExact(new StructuralRow(7), (Int128)Max * 3);
+        store.AddExact(new StructuralRow(7), (Int128)Max * 4);
         Assert.Throws<OverflowException>(() => store.Build());
 
-        // Under 2^64 the rest settles as two halves, two runs, and the row's overflow is raised when
-        // it is read: runs are summed exactly on read and narrowed there.
+        // A rest the runs could bring back goes in as long-sized pieces, a run each, and the row's
+        // overflow is raised when it is read: runs are summed exactly on read and narrowed there.
+        var three = new SpillingRows(OneIntColumn(), chunkRows: 2, alwaysBlocked: true, capacity: 2);
+        three.AddExact(new StructuralRow(7), (Int128)Max * 3);
+        var pieces = three.Build();
+        Assert.Throws<OverflowException>(() => pieces.WeightOf(new StructuralRow(7)));
+
         var halves = new SpillingRows(OneIntColumn(), chunkRows: 2, alwaysBlocked: true, capacity: 2);
         halves.AddExact(new StructuralRow(7), (Int128)Max * 2 - 5);
         var built = halves.Build();
@@ -247,6 +328,109 @@ public class WeightArithmeticTests
         var built = store.Build();
         Assert.Equal(Max - 1, built.WeightOf(row).Value);
         Assert.Equal(1, built.WeightOf(new StructuralRow(8)).Value);
+    }
+
+    [Fact]
+    public void A_spilling_delta_lets_min_runs_bring_back_a_rest_past_runs_times_max()
+    {
+        // Three runs hold the row at MIN; a rest of 4·MAX + 3 (= MAX − 3·MIN) brings it to MAX. A
+        // bound of (runs + 1)·MAX, as if a run held at most −MAX, refused it.
+        var row = new StructuralRow(7);
+        var store = new SpillingRows(OneIntColumn(), chunkRows: 2, alwaysBlocked: true, capacity: 2);
+        for (var i = 0; i < 3; i++)
+        {
+            store.Add(row, new Z64(long.MinValue));
+            store.Add(new StructuralRow(8), new Z64(1)); // two rows fill a chunk: a run
+        }
+
+        store.AddExact(row, (Int128)Max * 4 + 3);
+        var built = store.Build();
+        Assert.Equal(Max, built.WeightOf(row).Value);
+        Assert.Equal(3, built.WeightOf(new StructuralRow(8)).Value);
+    }
+
+    [Theory]
+    [InlineData(3, true)] // MAX − 3·MIN = 4·MAX + 3: three runs at MIN bring it to MAX
+    [InlineData(3, false)]
+    public void A_spill_piece_bound_is_as_asymmetric_as_a_long(int runs, bool positive)
+    {
+        // The bound a carried rest must meet: MAX + runs·2^63 above, MIN − runs·MAX below. A store's
+        // build reaches it with slack (its last chunk takes a piece first); this pins the bound.
+        var most = (Int128)Max + (Int128)runs * -(Int128)long.MinValue;
+        var least = (Int128)long.MinValue - (Int128)runs * Max;
+        var edge = positive ? most : least;
+        var past = positive ? most + 1 : least - 1;
+        Assert.Equal(positive ? Max : long.MinValue, ExactWeights.Piece(edge, runs));
+        Assert.Throws<OverflowException>(() => ExactWeights.Piece(past, runs));
+    }
+
+    [Fact]
+    public void A_row_count_across_traces_adds_runs_and_managed_levels_before_narrowing()
+    {
+        // The row is MAX and +1 in two frozen runs and −1 in a level not yet frozen: the runs alone
+        // are past the range, the row isn't.
+        var format = OneIntColumn();
+        var row = new StructuralRow(7);
+        var traces = new[] { Max, 1, -1 }.Select((w, i) =>
+        {
+            BlockedZSetTrace trace;
+            using (TraceBlocksMode.Use(join: true, freezeEntries: i < 2 ? 1 : 1_000_000))
+            {
+                trace = new BlockedZSetTrace(format);
+            }
+
+            trace.Integrate(ZSet.FromEntries<StructuralRow, Z64>([(row, new Z64(w))]));
+            if (i < 2)
+            {
+                trace.Idle(); // freeze into a run
+            }
+
+            return trace.Trace;
+        }).ToList();
+        Assert.Empty(traces[2].RunEntries); // the −1 is still a managed level
+        Assert.Equal(1, BlockedIndexedTrace.CountRowsAcross(traces));
+    }
+
+    [Fact]
+    public void A_blocked_semi_join_adds_a_frozen_entrys_product_before_narrowing()
+    {
+        // A frozen left entry of weight 2^62 against a right delta of +2 is 2^63; the left delta's
+        // 1 − 2^62 against it is 2 − 2^63. The output delta is +2, though the first product alone
+        // doesn't fit.
+        var key = new Schema([new SchemaColumn("k", new SqlIntegerType(false))]);
+        var value = new Schema([new SchemaColumn("a", new SqlIntegerType(false))]);
+        var noValue = new StructuralRow(Array.Empty<object?>());
+        InputHandle<ZSet<(StructuralRow, StructuralRow), Z64>>? left = null, right = null;
+        OutputHandle<ZSet<StructuralRow, Z64>>? output = null;
+        RootCircuit circuit;
+        using (TraceBlocksMode.Use(join: true, freezeEntries: 1, blockEntries: 4))
+        {
+            circuit = RootCircuit.Build(b =>
+            {
+                var (lh, ls) = b.ZSetInput<(StructuralRow, StructuralRow), Z64>();
+                var (rh, rs) = b.ZSetInput<(StructuralRow, StructuralRow), Z64>();
+                (left, right) = (lh, rh);
+                output = b.Output(b.BlockedInnerJoin(
+                    b.GroupProject(ls, r => r.Item1, r => r.Item2),
+                    b.GroupProject(rs, r => r.Item1, r => r.Item2),
+                    TraceBlockFormats.Create(key, value)!,
+                    TraceBlockFormats.Create(key, Schema.Empty)!,
+                    cells => new StructuralRow(cells),
+                    outputMode: BlockedJoinOutput.Left));
+            });
+        }
+
+        var k = new StructuralRow(1);
+        var a = new StructuralRow(5);
+        left!.Push(ZSet.FromEntries<(StructuralRow, StructuralRow), Z64>([((k, a), new Z64(1L << 62))]));
+        circuit.Step();
+        Assert.True(output!.Current.IsEmpty);
+
+        left.Push(ZSet.FromEntries<(StructuralRow, StructuralRow), Z64>([((k, a), new Z64(1 - (1L << 62)))]));
+        right!.Push(ZSet.FromEntries<(StructuralRow, StructuralRow), Z64>([((k, noValue), new Z64(2))]));
+        circuit.Step();
+        var only = Assert.Single(output.Current);
+        Assert.Equal(2, only.Value.Value);
     }
 
     [Fact]

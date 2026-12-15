@@ -98,7 +98,11 @@ internal sealed class IntegrateOp<TRow> : IOperator, ISnapshotable, IIntrospecta
     /// <c>COUNT(*)</c>. The first read sums the whole view; from then on each step adds its delta's
     /// weights, O(|delta|). Read between steps, on the thread that steps the circuit or while it
     /// is parked. An <see cref="OverflowException"/> if the sum doesn't fit a <see cref="long"/>.</summary>
-    public long TotalWeight
+    public long TotalWeight => checked((long)TotalWeightExact);
+
+    /// <summary><see cref="TotalWeight"/> unnarrowed: a parallel view sums its shards' totals
+    /// exactly, since a shard's total can be past the range when the view's isn't (#49).</summary>
+    internal Int128 TotalWeightExact
     {
         get
         {
@@ -114,7 +118,7 @@ internal sealed class IntegrateOp<TRow> : IOperator, ISnapshotable, IIntrospecta
                 _totalTracked = true;
             }
 
-            return checked((long)_totalWeight);
+            return _totalWeight;
         }
     }
 

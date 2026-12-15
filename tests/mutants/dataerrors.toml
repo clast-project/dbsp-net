@@ -871,3 +871,55 @@ find    = "if ((Int128)dw.Value + WeightOfExact(_before, v) != 0) // #49: exact,
 replace = "if (!Z64.IsZero(Z64.Add(dw, _before.WeightOf(v))))"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests|FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
 expect  = "killed"
+
+# PR #56 review: deferred nets past Int128, nets past two halves, asymmetric spill bounds, counts
+# narrowed before managed levels or other shards add in, a semi-join's frozen product narrowed.
+
+[[mutant]]
+id      = "weights-settle-net-wraps-int128"
+file    = "src/DbspNet.Core/Collections/ExactWeights.cs"
+find    = "            if (((net ^ sum) & (weight ^ sum)) < 0)"
+replace = "            if (((net ^ sum) & (weight ^ sum)) < Int128.MinValue)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-settle-one-piece"
+file    = "src/DbspNet.Core/Collections/ExactWeights.cs"
+find    = "                net -= piece;"
+replace = "                net -= piece;\n                if (net != 0) { deferred.Add((key, net)); break; }"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-spill-piece-bound-symmetric"
+file    = "src/DbspNet.Core/Collections/ExactWeights.cs"
+find    = "        var most = long.MaxValue + (Int128)runs * -(Int128)long.MinValue;"
+replace = "        var most = (Int128)long.MaxValue * (runs + 1);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-row-count-narrows-runs"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+count   = 2
+find    = "            var total = weight;"
+replace = "            Int128 total = checked((long)weight);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-parallel-shard-total-narrows"
+file    = "src/DbspNet.Sql/Compiler/ParallelStructuralCompiledQuery.cs"
+find    = "                total += shard.TotalWeightExact;"
+replace = "                total += shard.TotalWeight;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-blocked-semi-join-narrows"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedJoinOp.cs"
+find    = "                    output.AddProduct(row, weight, new Z64((long)rightSum));"
+replace = "                    output.Add(row, ExactWeights.Narrow((Int128)weight.Value * rightSum));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"

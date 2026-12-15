@@ -404,10 +404,14 @@ batch oracle.
   projection maps to one key). `ZSetBuilder` sets an add that would overflow aside and retries it
   at `Build`. This adds no field to the builder: refused adds sit in a static weak table keyed by its
   store, behind one pending counter, because a second field cost up to 3 B/ev. A pass that applies
-  nothing proves the overflow. A spilling store's chunk carries its refused adds into the next
+  nothing proves the overflow. A key's deferred adds are netted exactly (as a `BigInteger` if a
+  few products sum past `Int128`, which a plain `Int128` sum would wrap) and the net goes in as
+  long-sized pieces, at most three: from MIN to MAX is a net of 2^64 − 1, more than two longs hold.
+  A spilling store's chunk carries its refused adds into the next
   chunk, and the store's cross-run sums are exact. At the store's build, a carried rest that no
   chunk can hold (a product past 2^64) goes in as long-sized pieces, one run each. If the rest is
-  past what the frozen runs could cancel ((runs + 1) · MAX), it raises the overflow instead
+  past what the frozen runs could cancel (MAX + runs · 2^63 above, MIN − runs · MAX below: a run can
+  hold MIN), it raises the overflow instead
   (`ExactWeights.Piece`). Without that bound the forced-spill suite looped forever.
   `Z64` and `Z64.Add` are unchanged.
 - **Per-value stores folded row by row** (SUM/MIN/MAX/COUNT(DISTINCT) value counts in the typed
@@ -416,7 +420,11 @@ batch oracle.
   A product that doesn't fit a long is held as an exact add until the key's total is built. In
   `dL ⋈ R + L ⋈ dR` a product can be past the range while the pair's net is not.
 - **The blocked trace's run merges** (`Consolidate`, the giant merge's equal-row sums, and
-  `CountRows`/`CountRowsAcross`) sum a row's runs exactly and narrow once.
+  `CountRows`/`CountRowsAcross`) sum a row's runs exactly and narrow once. The counts add a row's
+  managed levels to its runs' exact sum before testing it, and the parallel `RowCount` sums the
+  shards' exact totals (`IntegrateOp.TotalWeightExact`): a shard's total, unlike a row's part, need
+  not fit alone. A blocked semi-join's hoisted product (a frozen entry against a delta's summed
+  weights) goes through `AddProduct`, not a narrowing.
 - **Emptiness tests** (the lazy merge views' `IsEmpty`, `BlockedGroupView.AnyNonZero`) compare
   exactly and never raise. They stop at the first non-zero value, so a test that raised on a value
   whose weight doesn't fit would raise or not depending on the order it visits values in.
