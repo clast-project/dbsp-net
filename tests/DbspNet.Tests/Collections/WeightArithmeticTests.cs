@@ -486,6 +486,7 @@ public class WeightArithmeticTests
     [Fact]
     public void A_row_count_across_traces_adds_runs_and_managed_levels_before_narrowing()
     {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the levels these assert stay unfrozen: at High or above every insert freezes (§5.28)
         // The row is MAX and +1 in two frozen runs and −1 in a level not yet frozen: the runs alone
         // are past the range, the row isn't.
         var format = OneIntColumn();
@@ -687,6 +688,7 @@ public class WeightArithmeticTests
     [InlineData(false)]
     public void A_blocked_view_count_raises_for_a_row_past_the_range_once_its_parts_are_combined(bool frozen)
     {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the levels these assert stay unfrozen: at High or above every insert freezes (§5.28)
         // The row is MAX (a run, or a managed level) and +1 in a managed level: its weight is past
         // the range, so counting the rows reads it as an overflow. Counted as present, it was a
         // silently wrong count. Statistics still count it; −1 brings it back.
@@ -718,6 +720,7 @@ public class WeightArithmeticTests
     [Fact]
     public void A_blocked_view_counted_before_a_row_passes_the_range_still_steps_and_raises_on_read()
     {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the levels these assert stay unfrozen: at High or above every insert freezes (§5.28)
         // The count is kept at each step once read. A row past the range must not fail the step
         // that keeps it (the next delta may bring it back), and must raise when the count is read,
         // as it does when the count is first read then. Levels not yet merged: a merged run's row
