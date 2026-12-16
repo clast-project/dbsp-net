@@ -118,7 +118,8 @@ behaviour, such as NULL collation and numeric↔string coercion.
 - `SELECT [DISTINCT]`, `WHERE`, `GROUP BY` (on any expression), `HAVING`, and
   derived tables.
 - CTEs: a CTE used twice is built once. `WITH RECURSIVE` is fully incremental:
-  semi-naive on inserts, delete-and-re-derive on deletes.
+  semi-naive on inserts, delete-and-re-derive on deletes, linear or not (a body
+  may join the recursive relation with itself, or read a table twice).
 - Joins: `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS` and comma joins, with `ON`
   (equi, computed-key or non-equi) or `USING`.
 - Set operations: `UNION [ALL]`, `INTERSECT`, `EXCEPT`.

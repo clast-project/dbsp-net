@@ -14,9 +14,10 @@ namespace DbspNet.Sql.Compiler;
 
 /// <summary>
 /// Pure (non-circuit) evaluator for a <see cref="LogicalPlan"/> against a
-/// snapshot of base-table Z-sets. Handles every plan node <b>except</b>
-/// <see cref="RecursiveCtePlan"/> (which compiles to the nested fixpoint
-/// circuit rather than being batch-evaluated). One use:
+/// snapshot of base-table Z-sets. Handles every plan node; a
+/// <see cref="RecursiveCtePlan"/> is evaluated as its least fixpoint by naive
+/// iteration, independently of the nested fixpoint circuit that maintains it.
+/// One use:
 /// <list type="bullet">
 /// <item>Test oracle: a random-query PBT compares the circuit's accumulated
 /// output to what this evaluator produces over the accumulated input, for
@@ -114,9 +115,8 @@ internal static class BatchPlanEvaluator
             case CorrelatedScalarSubqueryJoinPlan csp:
                 return BatchCorrelatedScalarSubqueryJoin(csp, ctx);
 
-            case RecursiveCtePlan:
-                throw new InvalidOperationException(
-                    "RecursiveCtePlan cannot be batch-evaluated directly; it compiles to the nested fixpoint circuit.");
+            case RecursiveCtePlan r:
+                return BatchRecursiveCte(r, ctx);
 
             default:
                 throw new InvalidOperationException($"unsupported plan node: {plan.GetType().Name}");
@@ -1378,6 +1378,33 @@ internal static class BatchPlanEvaluator
 
     /// <summary>Collapse a Z-set to set semantics — weight 1 per distinct
     /// positive-weight row; non-positive-weight rows drop.</summary>
+    /// <summary>
+    /// A recursive CTE as its least fixpoint, by naive iteration: <c>R₀ = ∅</c>,
+    /// <c>Rₙ₊₁ = distinct(base ∪ step(Rₙ))</c>, until <c>Rₙ₊₁ = Rₙ</c>. The circuit
+    /// maintains the same fixpoint incrementally; this shares none of its code,
+    /// so it is that circuit's oracle.
+    /// </summary>
+    private static ZSet<StructuralRow, Z64> BatchRecursiveCte(RecursiveCtePlan plan, BatchEvalContext ctx)
+    {
+        const int MaxIterations = 10_000;
+        var baseRows = Evaluate(plan.BasePlan, ctx);
+        var r = ZSet<StructuralRow, Z64>.Empty;
+        for (var i = 0; i < MaxIterations; i++)
+        {
+            ctx.Bind(plan.SelfRef, r);
+            var next = ToSet(baseRows + Evaluate(plan.RecursivePlan, ctx));
+            if (next.Equals(r))
+            {
+                return r;
+            }
+
+            r = next;
+        }
+
+        throw new InvalidOperationException(
+            $"recursive CTE '{plan.SelfRef.Name}' did not converge after {MaxIterations} iterations");
+    }
+
     private static ZSet<StructuralRow, Z64> ToSet(ZSet<StructuralRow, Z64> z)
     {
         if (z.IsEmpty)
@@ -1505,6 +1532,9 @@ internal sealed class BatchEvalContext
     public ZSet<StructuralRow, Z64> GetTable(string name) =>
         _tables.TryGetValue(name, out var z) ? z : ZSet<StructuralRow, Z64>.Empty;
 
+    /// <summary>Bind <paramref name="cte"/> to <paramref name="value"/>: a recursive CTE's self-reference, per iteration.</summary>
+    public void Bind(CteRef cte, ZSet<StructuralRow, Z64> value) => _ctes[cte] = value;
+
     public ZSet<StructuralRow, Z64> GetCte(CteRef cte)
     {
         if (_ctes.TryGetValue(cte, out var cached))
@@ -1512,14 +1542,7 @@ internal sealed class BatchEvalContext
             return cached;
         }
 
-        // Lazily evaluate this CTE's body. Rejects recursive CTEs, which
-        // compile to the nested fixpoint circuit rather than batch evaluation.
-        if (cte.Plan is RecursiveCtePlan)
-        {
-            throw new InvalidOperationException(
-                $"recursive CTE '{cte.Name}' has no batch binding (it compiles to the nested fixpoint circuit)");
-        }
-
+        // Lazily evaluate this CTE's body (a recursive one as its fixpoint).
         var result = BatchPlanEvaluator.Evaluate(cte.Plan, this);
         _ctes[cte] = result;
         return result;

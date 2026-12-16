@@ -143,6 +143,13 @@ reflect that shape, not a backlog.
   (a weight magnitude &gt; 1) fall outside the set model and keep a from-scratch
   recompute.
   <br/>
+  The body may read the self-reference more than once (non-linear, `tc ⋈ tc`)
+  and a table more than once (`e1 ⋈ e2`, `edges a JOIN edges b`): every read is
+  an occurrence of its own, and the operator takes the change of the body one
+  occurrence at a time (`Δ ⋈ R_old ∪ R_new ⋈ Δ`, `ΔA ⋈ B_old ∪ A_new ⋈ ΔB`), for
+  inserts and for DRED's over-deletion alike. The PBT covers these shapes too,
+  against a naive fixpoint in `BatchPlanEvaluator`.
+  <br/>
   Remaining v1 restrictions on the recursive body:
   - body must be a `UNION ALL` with at least one base case and one recursive branch
   - body may reference only base tables and the self-reference (not other CTEs)
