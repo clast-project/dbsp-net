@@ -264,18 +264,56 @@ public class CorrelatedExistsTests
         Assert.Equal(1, WeightOf(q.Current, "b"));
     }
 
-    [Fact]
-    public void ACorrelationKeyUnderAValueChangingCast_IsRefused()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ACorrelationKeyUnderATruncatingCast_IsKeyedOnTheCastValue(bool negated)
     {
-        // CAST(ts AS DATE) truncates: stripping it to make a key compared the raw timestamp, so an event
-        // at 01:00 on the order's day didn't match (a silently wrong answer). The decorrelator keys on
-        // bare columns, so the predicate is refused (#48 review).
-        var e = Assert.Throws<ResolveException>(() => Compile(
+        // CAST(ts AS DATE) truncates but can't raise. Stripping it to make a key compared the raw
+        // timestamp, so an event at 01:00 on the order's day didn't match (a wrong answer); refusing it
+        // (#48 review) failed TPC-DI's daily_market_pulse at deploy (the nightly tpcdi-gold, 12-15). The
+        // decorrelated subquery projects the cast itself as the key, so the key is the event's day.
+        var q = Compile(
             [
                 "CREATE TABLE orders (cust INT NOT NULL, d DATE NOT NULL)",
                 "CREATE TABLE evts (id INT NOT NULL, ts TIMESTAMP NOT NULL)",
             ],
-            "SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM evts WHERE CAST(evts.ts AS DATE) = orders.d)"));
+            $"SELECT cust FROM orders WHERE {(negated ? "NOT " : "")}EXISTS (SELECT 1 FROM evts WHERE CAST(evts.ts AS DATE) = orders.d)");
+
+        const long MicrosPerDay = 86_400_000_000L;
+        const long OneAm = 3_600_000_000L;
+        q.Table("orders").Insert(1, new Date32(10));
+        q.Table("orders").Insert(2, new Date32(11));
+        q.Table("orders").Insert(3, new Date32(12));
+        q.Table("evts").Insert(7, new Timestamp((10 * MicrosPerDay) + OneAm)); // 01:00 on day 10
+        q.Table("evts").Insert(8, new Timestamp((12 * MicrosPerDay) - 1));     // the last moment of day 11
+        q.Step();
+
+        // Days 10 and 11 have an event, day 12 has none.
+        Assert.Equal(negated ? 0 : 1, WeightOf(q.Current, 1));
+        Assert.Equal(negated ? 0 : 1, WeightOf(q.Current, 2));
+        Assert.Equal(negated ? 1 : 0, WeightOf(q.Current, 3));
+
+        // Incrementally: an event late on day 12 flips order 3, and deleting day 10's flips order 1.
+        q.Table("evts").Insert(9, new Timestamp((12 * MicrosPerDay) + (23 * OneAm)));
+        q.Table("evts").Delete(7, new Timestamp((10 * MicrosPerDay) + OneAm));
+        q.Step();
+        Assert.Equal(negated ? 1 : -1, WeightOf(q.Current, 1));
+        Assert.Equal(0, WeightOf(q.Current, 2));
+        Assert.Equal(negated ? -1 : 1, WeightOf(q.Current, 3));
+    }
+
+    [Fact]
+    public void ACorrelationKeyUnderARaisingCast_IsRefused()
+    {
+        // CAST(text AS INT) can raise: as a projected key it would raise for an inner row the predicate
+        // never reaches, and stripped it would skip a malformed row silently (#48 review).
+        var e = Assert.Throws<ResolveException>(() => Compile(
+            [
+                "CREATE TABLE orders (cust INT NOT NULL, k INT NOT NULL)",
+                "CREATE TABLE evts (id INT NOT NULL, s VARCHAR NOT NULL)",
+            ],
+            "SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM evts WHERE CAST(evts.s AS INT) = orders.k)"));
         Assert.Contains("equi-correlation", e.Message, StringComparison.Ordinal);
     }
 

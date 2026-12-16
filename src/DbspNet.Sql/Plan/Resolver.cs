@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using Clast.DatabaseDecimal.Values;
 using DbspNet.Core.Operators.Stateful;
@@ -3790,12 +3791,12 @@ public sealed class Resolver
         }
 
         var conjuncts = ExpressionRewriter.SplitAnd(filter.Predicate);
-        var matchedOuterIndices = new Dictionary<int, int>(); // outer-index → inner-column-index
+        var matchedOuterIndices = new Dictionary<int, ResolvedExpression>(); // outer-index → inner key
         var remainingConjuncts = new List<ResolvedExpression>();
 
         foreach (var c in conjuncts)
         {
-            if (TryMatchEquiCorrelation(c, out var outerIdx, out var innerIdx))
+            if (TryMatchEquiCorrelation(c, out var outerIdx, out var innerKey))
             {
                 if (matchedOuterIndices.ContainsKey(outerIdx))
                 {
@@ -3803,7 +3804,7 @@ public sealed class Resolver
                         "correlated IN-subquery references the same outer column from multiple equi-predicates");
                 }
 
-                matchedOuterIndices[outerIdx] = innerIdx;
+                matchedOuterIndices[outerIdx] = innerKey;
             }
             else if (ExpressionRewriter.CollectCorrelationIndices(c).Count > 0)
             {
@@ -3848,10 +3849,9 @@ public sealed class Resolver
         for (var i = 0; i < orderedOuter.Count; i++)
         {
             var outerIdx = orderedOuter[i];
-            var innerIdx = matchedOuterIndices[outerIdx];
-            var innerType = filtered.Schema[innerIdx].Type;
+            var projected = matchedOuterIndices[outerIdx];
+            var innerType = projected.Type;
             var common = TypeInference.CommonComparableType(outerSchema[outerIdx].Type, innerType);
-            ResolvedExpression projected = new ResolvedColumn(innerIdx, innerType);
             if (!SameTypeIgnoringNullable(innerType, common))
             {
                 projected = new ResolvedCast(projected, common);
@@ -3927,35 +3927,54 @@ public sealed class Resolver
     /// <c>ResolvedCorrelationRef(i) = ResolvedColumn(j)</c> (in either order).
     /// </summary>
     private static bool TryMatchEquiCorrelation(
-        ResolvedExpression expr, out int outerIdx, out int innerIdx)
+        ResolvedExpression expr, out int outerIdx, [NotNullWhen(true)] out ResolvedExpression? innerKey)
     {
         outerIdx = -1;
-        innerIdx = -1;
+        innerKey = null;
         if (expr is not ResolvedBinary { Operator: BinaryOperator.Equal } bin)
         {
             return false;
         }
 
         if (TryUnwrapCast(bin.Left) is ResolvedCorrelationRef cl
-            && TryUnwrapCast(bin.Right) is ResolvedColumn cr
-            && KeepsTheComparisonType(bin, cl.Type, cr.Type))
+            && InnerKey(bin.Right) is { } kr
+            && KeepsTheComparisonType(bin, cl.Type, kr.Type))
         {
             outerIdx = cl.OuterIndex;
-            innerIdx = cr.Index;
+            innerKey = kr;
             return true;
         }
 
         if (TryUnwrapCast(bin.Right) is ResolvedCorrelationRef cl2
-            && TryUnwrapCast(bin.Left) is ResolvedColumn cr2
-            && KeepsTheComparisonType(bin, cl2.Type, cr2.Type))
+            && InnerKey(bin.Left) is { } kl
+            && KeepsTheComparisonType(bin, cl2.Type, kl.Type))
         {
             outerIdx = cl2.OuterIndex;
-            innerIdx = cr2.Index;
+            innerKey = kl;
             return true;
         }
 
         return false;
     }
+
+    // The inner side of an equi-correlation, as its key: a bare inner column (a non-raising widening
+    // stripped), or a chain of casts over one that can't raise but may change the value, such as
+    // CAST(ts AS DATE). That one is not stripped: the decorrelated subquery projects it as the key
+    // column, so the key is compared as the predicate compared it. Anything else: null (refused).
+    private static ResolvedExpression? InnerKey(ResolvedExpression side)
+    {
+        var key = TryUnwrapCast(side);
+        return IsNonRaisingCastOfColumn(key) ? key : null;
+    }
+
+    private static bool IsNonRaisingCastOfColumn(ResolvedExpression e) => e switch
+    {
+        ResolvedColumn => true,
+        ResolvedCast { Safe: false, NarrowIntegerBits: 0 } c =>
+            (IsNonRaisingWidening(c.Operand.Type, c.Type) || (c.Operand.Type is SqlTimestampType && c.Type is SqlDateType))
+            && IsNonRaisingCastOfColumn(c.Operand),
+        _ => false,
+    };
 
     // The key is compared at the bare columns' common type (DecorrelateSubqueryPlan); the predicate
     // compared at its operands' (the cast targets'). They must be the same: CAST(outer.k AS DOUBLE) =
@@ -3971,8 +3990,8 @@ public sealed class Resolver
     // widening or DATE to TIMESTAMP (the implicit casts of a mixed-type comparison). Any other cast can
     // fail (text to a number, a narrowing, SMALLINT / TINYINT: a bad row would be silently skipped
     // instead of raising, docs/design-data-errors.md) or changes the value (TIMESTAMP to DATE
-    // truncates): stripped, the key compared the unconverted value. Such a predicate isn't an
-    // equi-correlation, so it is refused.
+    // truncates): stripped, the key compared the unconverted value. One that can't raise is kept and
+    // projected as the key (InnerKey); one that can is refused.
     private static ResolvedExpression TryUnwrapCast(ResolvedExpression e) =>
         e is ResolvedCast { Safe: false, NarrowIntegerBits: 0 } c && IsNonRaisingWidening(c.Operand.Type, c.Type)
             ? c.Operand
@@ -4054,11 +4073,11 @@ public sealed class Resolver
         // Split the FilterPlan's predicate at top-level AND. Pull out the
         // equi-correlation conjuncts; the rest stays as the residual filter.
         var conjuncts = ExpressionRewriter.SplitAnd(filter.Predicate);
-        var matched = new Dictionary<int, int>();    // outer-index → inner-column-index in Filter's schema
+        var matched = new Dictionary<int, ResolvedExpression>();    // outer-index → inner key over Filter's schema
         var residual = new List<ResolvedExpression>();
         foreach (var c in conjuncts)
         {
-            if (TryMatchEquiCorrelation(c, out var oIdx, out var iIdx))
+            if (TryMatchEquiCorrelation(c, out var oIdx, out var iKey))
             {
                 if (matched.ContainsKey(oIdx))
                 {
@@ -4066,7 +4085,7 @@ public sealed class Resolver
                         "correlated scalar subquery references the same outer column via multiple equi-predicates");
                 }
 
-                matched[oIdx] = iIdx;
+                matched[oIdx] = iKey;
             }
             else if (ExpressionRewriter.CollectCorrelationIndices(c).Count > 0)
             {
@@ -4107,11 +4126,10 @@ public sealed class Resolver
         for (var i = 0; i < orderedOuter.Count; i++)
         {
             var outerIdx = orderedOuter[i];
-            var innerIdx = matched[outerIdx];
-            var innerType = filter.Input.Schema[innerIdx].Type;
+            var projected = matched[outerIdx];
+            var innerType = projected.Type;
             var common = TypeInference.CommonComparableType(
                 outerSchema[outerIdx].Type, innerType);
-            ResolvedExpression projected = new ResolvedColumn(innerIdx, innerType);
             if (!SameTypeIgnoringNullable(innerType, common))
             {
                 projected = new ResolvedCast(projected, common);

@@ -328,6 +328,14 @@ tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTes
 expect  = "killed"
 
 [[mutant]]
+id      = "dataerrors-correlated-key-refuses-a-truncating-cast"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "(IsNonRaisingWidening(c.Operand.Type, c.Type) || (c.Operand.Type is SqlTimestampType && c.Type is SqlDateType))"
+replace = "IsNonRaisingWidening(c.Operand.Type, c.Type)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedExistsTests"
+expect  = "killed"
+
+[[mutant]]
 id      = "dataerrors-correlated-key-drops-the-cast-target-type"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "        return original.WithNullable(false).Equals(key.WithNullable(false));"
