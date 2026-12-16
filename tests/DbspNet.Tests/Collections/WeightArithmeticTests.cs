@@ -682,6 +682,110 @@ public class WeightArithmeticTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_blocked_view_count_raises_for_a_row_past_the_range_once_its_parts_are_combined(bool frozen)
+    {
+        // The row is MAX (a run, or a managed level) and +1 in a managed level: its weight is past
+        // the range, so counting the rows reads it as an overflow. Counted as present, it was a
+        // silently wrong count. Statistics still count it; −1 brings it back.
+        var format = OneIntColumn();
+        var row = new StructuralRow(7);
+        BlockedZSetTrace trace;
+        using (TraceBlocksMode.Use(join: true, freezeEntries: 1_000_000))
+        {
+            trace = new BlockedZSetTrace(format);
+        }
+
+        trace.Integrate(ZSet.FromEntries<StructuralRow, Z64>([(row, new Z64(Max))]));
+        if (frozen)
+        {
+            trace.Idle(); // freeze into a run
+        }
+
+        trace.Integrate(ZSet.FromEntries<StructuralRow, Z64>([(row, Z64.One)]));
+        Assert.Throws<OverflowException>(() => trace.Trace.CountRows());
+        Assert.Throws<OverflowException>(() => trace.Count);
+        Assert.Equal(1, trace.RetainedRows);
+        Assert.Throws<OverflowException>(() => BlockedIndexedTrace.CountRowsAcross([trace.Trace]));
+
+        trace.Integrate(ZSet.FromEntries<StructuralRow, Z64>([(row, new Z64(-1))]));
+        Assert.Equal(1, trace.Count);
+        Assert.Equal(1, trace.Trace.CountRows());
+    }
+
+    [Fact]
+    public void A_blocked_view_counted_before_a_row_passes_the_range_still_steps_and_raises_on_read()
+    {
+        // The count is kept at each step once read. A row past the range must not fail the step
+        // that keeps it (the next delta may bring it back), and must raise when the count is read,
+        // as it does when the count is first read then. Levels not yet merged: a merged run's row
+        // must fit (the next test).
+        var row = new StructuralRow(7);
+        BlockedZSetTrace trace;
+        using (TraceBlocksMode.Use(join: true, freezeEntries: 1_000_000))
+        {
+            trace = new BlockedZSetTrace(OneIntColumn());
+        }
+
+        trace.Integrate(ZSet.FromEntries<StructuralRow, Z64>([(row, new Z64(Max))]));
+        Assert.Equal(1, trace.Count);
+
+        trace.Integrate(ZSet.FromEntries<StructuralRow, Z64>([(row, Z64.One)]));
+        trace.Integrate(ZSet.FromEntries<StructuralRow, Z64>([(row, Z64.One)]));
+        Assert.Throws<OverflowException>(() => trace.Count);
+        Assert.Equal(1, trace.RetainedRows);
+
+        trace.Integrate(ZSet.FromEntries<StructuralRow, Z64>([(row, new Z64(-2))]));
+        Assert.Equal(1, trace.Count);
+        Assert.Equal(Max, trace.WeightOf(row).Value);
+    }
+
+    [Fact]
+    public void A_blocked_trace_merge_raises_for_a_row_past_the_range_rather_than_wrapping()
+    {
+        // Each tick freezes into a run that merges with the last: MAX and +1 merged wrapped to MIN, a
+        // silently wrong row. A row a merged run holds must fit, so it is the overflow.
+        var row = new StructuralRow(7);
+        BlockedZSetTrace trace;
+        using (TraceBlocksMode.Use(join: true, freezeEntries: 1))
+        {
+            trace = new BlockedZSetTrace(OneIntColumn());
+        }
+
+        trace.Integrate(ZSet.FromEntries<StructuralRow, Z64>([(row, new Z64(Max))]));
+        trace.Integrate(ZSet.FromEntries<StructuralRow, Z64>([(row, new Z64(-1))]));
+        Assert.Equal(Max - 1, trace.WeightOf(row).Value);
+        Assert.Throws<OverflowException>(() =>
+        {
+            trace.Integrate(ZSet.FromEntries<StructuralRow, Z64>([(row, new Z64(2))]));
+            trace.Idle();
+            return trace.WeightOf(row);
+        });
+    }
+
+    [Fact]
+    public void A_blocked_trace_merging_several_runs_sums_a_row_exactly_before_narrowing()
+    {
+        // A spilled delta's three runs hold the row at MAX, +1 and −1; the trace adopts and merges
+        // them at once. The partial sum crosses the range, the row (MAX) doesn't.
+        var row = new StructuralRow(7);
+        var store = new SpillingRows(OneIntColumn(), chunkRows: 2, alwaysBlocked: true, capacity: 2);
+        var filler = 100;
+        foreach (var w in new[] { Max, 1, -1 })
+        {
+            store.Add(row, new Z64(w));
+            store.Add(new StructuralRow(filler++), Z64.One); // two rows fill a chunk: a run
+        }
+
+        var trace = new BlockedZSetTrace(OneIntColumn());
+        trace.Integrate(store.Build());
+        trace.Idle();
+        Assert.Equal(Max, trace.WeightOf(row).Value);
+        Assert.Equal(4, trace.Count);
+    }
+
     [Fact]
     public void Runs_of_one_row_across_traces_consolidate_exactly()
     {

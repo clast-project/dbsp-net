@@ -429,9 +429,16 @@ batch oracle.
   error held against such a pair (`DeferredResidualErrors`) nets its products exactly too, as a
   `BigInteger`: a checked product failed the step on a pair at MAX in both terms that exists in
   neither state (PR #57 review).
-- **The blocked trace's run merges** (`Consolidate`, the giant merge's equal-row sums, and
-  `CountRows`/`CountRowsAcross`) sum a row's runs exactly and narrow once. The counts add a row's
-  managed levels to its runs' exact sum before testing it, and the parallel `RowCount` sums the
+- **The blocked trace's run merges** (`Consolidate`, the giant merge's equal-row sums, the copying
+  and value-hash merges' equal-entry sums, and `CountRows`/`CountRowsAcross`) sum a row's runs
+  exactly and narrow once. The copying merges summed equal entries with a plain `+`, so two runs at
+  MAX and +1 merged to MIN silently (found in the PR #57 review); a partial sum past a long now goes
+  on in `Int128` and the merged row must fit. The counts add a row's managed levels to its runs'
+  exact sum and then narrow it: a count reads every row, so a row past the range is the overflow,
+  as reading it is. A blocked view's count, once read, is kept at each step from an exact probe,
+  with the rows past the range counted beside it: the step never raises for such a row (a later
+  delta may bring it back), and the count raises while any is, whenever it was first read.
+  Statistics (`RetainedRows`) count the rows held and never raise. The parallel `RowCount` sums the
   shards' exact totals (`IntegrateOp.TotalWeightExact`): a shard's total, unlike a row's part, need
   not fit alone. A blocked semi-join's hoisted product (a frozen entry against a delta's summed
   weights) goes through `AddProduct`, not a narrowing.

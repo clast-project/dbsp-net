@@ -1103,8 +1103,17 @@ internal sealed class BlockedIndexedTrace
 
     /// <summary>How many rows of a Z-set trace have a non-zero weight, counted by streaming its runs
     /// (and summing its managed levels, which a freeze bounds) — never materialized: a server's view
-    /// statistics once materialized a 65M-row view to count it (§5.24).</summary>
+    /// statistics once materialized a 65M-row view to count it (§5.24). A count is a read of the
+    /// rows: an <see cref="OverflowException"/> if a row's weight doesn't fit a long (#49).</summary>
     public int CountRows()
+    {
+        var (count, wide) = CountRowsExact();
+        return wide > 0 ? throw new OverflowException() : (int)Math.Min(count, int.MaxValue);
+    }
+
+    /// <summary>As <see cref="CountRows"/>, without narrowing: the rows with a non-zero weight, and how
+    /// many of them don't fit a long (#49: summed exactly, every contribution of a row first).</summary>
+    internal (long Count, long Wide) CountRowsExact()
     {
         Dictionary<StructuralRow, Int128>? managed = null; // #49: exact
         foreach (var level in _managed)
@@ -1119,7 +1128,7 @@ internal sealed class BlockedIndexedTrace
             }
         }
 
-        long count = 0;
+        long count = 0, wide = 0;
         foreach (var (row, weight) in StreamRunsExact(Captured([.. _runs])))
         {
             var total = weight;
@@ -1131,15 +1140,17 @@ internal sealed class BlockedIndexedTrace
             if (total != 0)
             {
                 count++;
+                wide += ExactWeights.FitsLong(total) ? 0 : 1;
             }
         }
 
         if (managed is not null)
         {
             count += managed.Values.Count(static w => w != 0);
+            wide += managed.Values.Count(static w => !ExactWeights.FitsLong(w));
         }
 
-        return (int)Math.Min(count, int.MaxValue);
+        return (count, wide);
     }
 
     /// <summary>
@@ -1187,7 +1198,7 @@ internal sealed class BlockedIndexedTrace
                 total += more;
             }
 
-            if (total != 0)
+            if (IsPresent(total))
             {
                 count++;
             }
@@ -1195,11 +1206,15 @@ internal sealed class BlockedIndexedTrace
 
         if (managed is not null)
         {
-            count += managed.Values.Count(static w => w != 0);
+            count += managed.Values.Count(IsPresent);
         }
 
         return count;
     }
+
+    // A row counted is read: non-zero, and an overflow if its exact total doesn't fit a long (#49).
+    private static bool IsPresent(Int128 total) =>
+        total != 0 && (ExactWeights.FitsLong(total) ? true : throw new OverflowException());
 
     /// <summary>A Z-set trace's net contents (<see cref="IntegrateRows"/>): every row with a non-zero
     /// weight. Not cached: the caller decides how long to hold it.</summary>
@@ -1866,6 +1881,22 @@ internal sealed class BlockedIndexedTrace
         public readonly Dictionary<(StructuralRow, StructuralRow), int> At = [];
         public readonly List<Cursor> Live = [];
         public readonly Dictionary<StructuralRow, int> Sums = [];
+
+        // Equal-entry sums past a long, by the first entry's index (AddEqual); null until one is.
+        public Dictionary<int, Int128>? Wide;
+
+        // The wide sums, cleared for the next hash: none (no allocation) nearly always.
+        public KeyValuePair<int, Int128>[] TakeWide()
+        {
+            if (Wide is not { Count: > 0 } wide)
+            {
+                return [];
+            }
+
+            var taken = wide.ToArray();
+            wide.Clear();
+            return taken;
+        }
         public uint[] ValueHashes = new uint[16];
         public (StructuralRow Value, long Weight)[] Items = new (StructuralRow, long)[16];
 
@@ -2045,13 +2076,19 @@ internal sealed class BlockedIndexedTrace
             if (at.TryGetValue((e.Key, e.Value), out var first))
             {
                 var f = entries[first];
-                entries[first] = (f.Key, f.Value, f.Weight + e.Weight, f.Block, f.Index);
+                entries[first] = (f.Key, f.Value, AddEqual(f.Weight, e.Weight, first, scratch), f.Block, f.Index);
             }
             else
             {
                 at[(e.Key, e.Value)] = kept;
                 entries[kept++] = e;
             }
+        }
+
+        foreach (var (j, sum) in scratch.TakeWide())
+        {
+            var f = entries[j];
+            entries[j] = (f.Key, f.Value, checked((long)sum), f.Block, f.Index);
         }
 
         entries.RemoveRange(kept, entries.Count - kept);
@@ -2194,13 +2231,19 @@ internal sealed class BlockedIndexedTrace
                 if (sums.TryGetValue(value, out var first))
                 {
                     var f = group[first];
-                    group[first] = (f.Key, f.Value, f.Weight + e.Weight, f.Block, f.Index);
+                    group[first] = (f.Key, f.Value, AddEqual(f.Weight, e.Weight, first, scratch), f.Block, f.Index);
                 }
                 else
                 {
                     sums[value] = kept;
                     group[kept++] = (e.Key, value, e.Weight, e.Block, e.Index);
                 }
+            }
+
+            foreach (var (j, sum) in scratch.TakeWide())
+            {
+                var f = group[j];
+                group[j] = (f.Key, f.Value, checked((long)sum), f.Block, f.Index);
             }
 
             for (var j = 0; j < kept; j++)
@@ -2489,6 +2532,26 @@ internal sealed class BlockedIndexedTrace
     // A row's entries in several runs sum exactly and narrow once (#49): its total is a weight the
     // trace holds, so one that doesn't fit is an overflow, whatever the order of the runs — and a
     // shard's part of a parallel view's row is such a weight (docs/design-data-errors.md).
+    // An equal entry's weight added to the first one's, at index first (#49): exact. A partial sum
+    // past a long (MAX, +1, −1 over three runs) goes on in Int128 in the scratch, and the merge
+    // narrows it once every entry is in (MergeScratch.TakeWide): a row a merged run holds must fit.
+    private static long AddEqual(long sum, long weight, int first, MergeScratch scratch)
+    {
+        if (scratch.Wide is { Count: > 0 } wide && wide.TryGetValue(first, out var exact))
+        {
+            wide[first] = exact + weight;
+            return sum;
+        }
+
+        if (ExactWeights.TryAdd(sum, weight, out var next))
+        {
+            return next;
+        }
+
+        (scratch.Wide ??= [])[first] = (Int128)sum + weight;
+        return sum;
+    }
+
     private static void Consolidate(List<(StructuralRow Key, StructuralRow Value, long Weight)> group)
     {
         var sums = new List<Int128>(group.Count);

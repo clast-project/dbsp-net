@@ -21,7 +21,11 @@ namespace DbspNet.Core.Operators.Stateful.Blocks;
 internal sealed class BlockedZSetTrace : IRowTrace<StructuralRow, Z64>
 {
     private readonly WeakReference<ZSet<StructuralRow, Z64>?> _current = new(null);
-    private int _count = -1;
+    // Rows with a non-zero weight (-1 until first read) and, of them, those whose weight doesn't fit a
+    // long (#49): both kept exactly at the step, so a delta can still bring a row back in range;
+    // Count raises while any is out of range, as reading the row would.
+    private long _count = -1;
+    private long _wide;
 
     // The trace keeps each delta as a level; a pooled one is reused next tick, so copy it.
     private readonly bool _cloneDeltas = DeltaPoolMode.Enabled;
@@ -33,10 +37,34 @@ internal sealed class BlockedZSetTrace : IRowTrace<StructuralRow, Z64>
 
     // Counted from the materialized set when one is cached, else streamed: never materialized just
     // to count (a server's statistics did, on a 65M-row view, §5.24).
-    public int Count => _count >= 0 ? _count
-        : _count = _current.TryGetTarget(out var cached) && cached is not null ? cached.Count : Trace.CountRows();
+    public int Count
+    {
+        get
+        {
+            EnsureCounted();
+            return _wide > 0 ? throw new OverflowException() : (int)Math.Min(_count, int.MaxValue);
+        }
+    }
 
-    public long RetainedRows => Count;
+    /// <summary>The rows held, for statistics: never an overflow.</summary>
+    public long RetainedRows
+    {
+        get
+        {
+            EnsureCounted();
+            return _count;
+        }
+    }
+
+    private void EnsureCounted()
+    {
+        if (_count >= 0)
+        {
+            return;
+        }
+
+        (_count, _wide) = _current.TryGetTarget(out var cached) && cached is not null ? (cached.Count, 0) : Trace.CountRowsExact();
+    }
 
     /// <summary>Never: restored blocks are read on first probe, but nothing is promoted.</summary>
     public bool IsCold => false;
@@ -56,11 +84,15 @@ internal sealed class BlockedZSetTrace : IRowTrace<StructuralRow, Z64>
         }
     }
 
-    public Z64 WeightOf(StructuralRow key)
+    public Z64 WeightOf(StructuralRow key) => ExactWeights.Narrow(ExactWeightOf(key));
+
+    // The row's weight summed exactly over the levels and runs, unnarrowed: the step's count upkeep
+    // must not raise for a row a later delta may bring back in range.
+    private Int128 ExactWeightOf(StructuralRow key)
     {
         var sum = new Sum();
         Trace.Probe(key, ref sum);
-        return ExactWeights.Narrow(sum.Weight);
+        return sum.Weight;
     }
 
     public void Integrate(ZSet<StructuralRow, Z64> delta)
@@ -75,7 +107,7 @@ internal sealed class BlockedZSetTrace : IRowTrace<StructuralRow, Z64>
         {
             foreach (var (row, dw) in delta)
             {
-                var before = WeightOf(row).Value;
+                var before = ExactWeightOf(row);
                 var after = before + dw.Value;
                 if (before == 0 && after != 0)
                 {
@@ -85,6 +117,8 @@ internal sealed class BlockedZSetTrace : IRowTrace<StructuralRow, Z64>
                 {
                     _count--;
                 }
+
+                _wide += (ExactWeights.FitsLong(after) ? 0 : 1) - (ExactWeights.FitsLong(before) ? 0 : 1);
             }
         }
 

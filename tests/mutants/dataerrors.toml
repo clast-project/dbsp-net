@@ -979,3 +979,52 @@ find    = "            var product = (BigInteger)Unsafe.As<TWeight, Z64>(ref lef
 replace = "            var product = (BigInteger)checked(Unsafe.As<TWeight, Z64>(ref leftWeight).Value * Unsafe.As<TWeight, Z64>(ref rightWeight).Value);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "weights-trace-count-unnarrowed"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "        return wide > 0 ? throw new OverflowException() : (int)Math.Min(count, int.MaxValue);"
+replace = "        return wide < 0 ? throw new OverflowException() : (int)Math.Min(count, int.MaxValue);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-trace-count-across-unnarrowed"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "        total != 0 && (ExactWeights.FitsLong(total) ? true : throw new OverflowException());"
+replace = "        total != 0 && (total != 0 ? true : throw new OverflowException());"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-zset-trace-count-upkeep-narrows"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedZSetTrace.cs"
+find    = "                var before = ExactWeightOf(row);"
+replace = "                var before = (Int128)WeightOf(row).Value;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-zset-trace-wide-rows-untracked"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedZSetTrace.cs"
+find    = "                _wide += (ExactWeights.FitsLong(after) ? 0 : 1) - (ExactWeights.FitsLong(before) ? 0 : 1);"
+replace = "                _wide += 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-trace-merge-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "AddEqual(f.Weight, e.Weight, first, scratch)"
+replace = "unchecked(f.Weight + e.Weight)"
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-trace-merge-partial-sum-raises"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "        (scratch.Wide ??= [])[first] = (Int128)sum + weight;"
+replace = "        (scratch.Wide ??= [])[first] = checked(sum + weight);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"
