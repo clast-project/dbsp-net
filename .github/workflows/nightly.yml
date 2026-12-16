@@ -216,18 +216,18 @@ jobs:
   # subset; this run takes a new seed each night (the run id), the same on both architectures, so
   # a failure on one only is an architecture difference. A failure is red, is recorded by
   # record-flakes, and prints its seed: DBSPNET_RANDOM_SEED=<seed> DBSPNET_RANDOM_PROGRAMS=1 replays it.
+  # Four shards per arch, split by theory (docs/ci.md): one job ran ~20 min until the data-error gates
+  # (#48, #50, #52) and the weight-order gate (#57) took it to ~63 and past its limit (#53, #54).
+  # Shard 1 runs every theory the others don't name, so a new one always runs somewhere.
   random-programs:
-    name: random-programs (${{ matrix.arch }})
-    runs-on: ${{ matrix.os }}
+    name: random-programs (${{ matrix.arch }}, ${{ matrix.shard }}/4)
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            arch: x64
-          - os: ubuntu-24.04-arm
-            arch: arm64
+        arch: [x64, arm64]
+        shard: [1, 2, 3, 4]
     env:
       DBSPNET_RANDOM_PROGRAMS: "4000"
       DBSPNET_RANDOM_SEED: ${{ github.run_id }}
@@ -247,14 +247,25 @@ jobs:
       - name: Build (Release)
         run: dotnet build tests/DbspNet.Tests -c Release
 
-      # Its own limit (40 min; ~10-15 expected) sits inside the job's 60, as in ci.yml.
+      # Its own limit (40 min; ~13-20 expected per shard on the runners) sits inside the job's 60, as in ci.yml.
       - name: Test (random programs)
         run: |
-          echo "### random programs (${{ matrix.arch }}): seed $DBSPNET_RANDOM_SEED, $DBSPNET_RANDOM_PROGRAMS per family and stream mode (DuckDB reference: the same; checkpoint chaos: a quarter, runners an eighth)" >> "$GITHUB_STEP_SUMMARY"
+          case "${{ matrix.shard }}" in
+            1) theories="FullyQualifiedName!~.DataErrors_&FullyQualifiedName!~.WeightArithmetic_&FullyQualifiedName!~.IngestErrors_&FullyQualifiedName!~.IngestStreams_"
+               what="the engine, DuckDB, runner and checkpoint-chaos oracles" ;;
+            2) theories="FullyQualifiedName~.DataErrors_|FullyQualifiedName~.WeightArithmetic_"
+               what="the data-error and weight-order gates" ;;
+            3) theories="FullyQualifiedName~.IngestErrors_AreRejectedCleanly_"
+               what="ingest errors, rejected" ;;
+            4) theories="FullyQualifiedName~.IngestErrors_AreQuarantined_|FullyQualifiedName~.IngestErrors_ThePrSeed|FullyQualifiedName~.IngestStreams_"
+               what="ingest errors, quarantined" ;;
+            *) echo "::error::no theories for shard ${{ matrix.shard }}"; exit 1 ;;
+          esac
+          echo "### random programs (${{ matrix.arch }}, shard ${{ matrix.shard }}/4: $what): seed $DBSPNET_RANDOM_SEED, $DBSPNET_RANDOM_PROGRAMS per family and stream mode (DuckDB reference: the same; checkpoint chaos: a quarter, runners an eighth)" >> "$GITHUB_STEP_SUMMARY"
           mkdir -p TestResults
           status=0
           timeout --kill-after=1m 40m \
-            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Category=RandomPrograms&Flaky!~#" \
+            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Category=RandomPrograms&Flaky!~#&($theories)" \
             --logger "trx;LogFileName=results.trx" --logger "console;verbosity=detailed" \
             --results-directory TestResults || status=$?
           echo "$status" > TestResults/test-exit-code.txt
@@ -267,7 +278,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: nightly-random-programs-${{ matrix.arch }}
+          name: nightly-random-programs-${{ matrix.arch }}-shard${{ matrix.shard }}
           path: TestResults
           if-no-files-found: warn
 
@@ -632,6 +643,6 @@ jobs:
             [ -d "$d" ] || continue
             d=${d%/}
             label=${d#results/}
-            dirs+=("${label#nightly-}=$d")  # forced, forced-critical, random-programs-<arch>, corruption-<arch>, crash-loops-<arch>-shard<k>, sqllogictest-<arch>, quarantined-<arch>
+            dirs+=("${label#nightly-}=$d")  # forced, forced-critical, random-programs-<arch>-shard<k>, corruption-<arch>, crash-loops-<arch>-shard<k>, sqllogictest-<arch>, quarantined-<arch>
           done
           python3 scripts/ci/report_test_failures.py --file-issues "${dirs[@]}"

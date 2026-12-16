@@ -11,7 +11,7 @@ Three GitHub Actions workflows gate the repository (docs/design-robustness.md, P
 | | `quarantined (x64, arm64)` | the quarantined tests, alone (below) |
 | | `nexmark-bev (x64, arm64)` | the B/ev gate on the newest 10.0.x runtime |
 | | `tpcdi-gold` | TPC-DI SF=3 gold output ([benchmarks-tpcdi-gate.md](benchmarks-tpcdi-gate.md)) |
-| | `random-programs (x64, arm64)` | the random-program oracles at nightly size (below) |
+| | `random-programs (x64, arm64) × 4 shards` | the random-program oracles at nightly size, split by theory across four jobs per arch (below) |
 | | `corruption (x64, arm64)` | the checkpoint corruption sweep at nightly size (below) |
 | | `crash-loops (x64, arm64) × 5 shards` | the real-process crash loops at nightly size, split across five jobs per arch (below) |
 | | `sqllogictest (x64, arm64)` | select4, select5 and the day's rotation of the sqllogictest corpus (below) |
@@ -50,6 +50,16 @@ The tests carry `[Trait("Category", "RandomPrograms")]`.
   is the same on x64 and arm64, so a failure on one only is an architecture difference. The step
   summary records the seed. A failure is red, and `record-flakes` files it like any failed test.
   Triage relabels a real divergence `bug`.
+- **Shards.** The job runs as four shards per arch, `random-programs (<arch>, k/4)`, split by theory
+  with a test filter: 1, every theory the others don't name (the engine, DuckDB, runner and
+  checkpoint-chaos oracles, about 20 minutes on the runners); 2, `DataErrors_*` and
+  `WeightArithmetic_*` (about 17); 3, `IngestErrors_AreRejectedCleanly_*` (about 13); 4,
+  `IngestErrors_AreQuarantined_*` and the ingest facts (about 13). One job of 40 minutes held all
+  of it until the data-error gates (#48, #50, #52) and the weight-order gate (#57) took it to about
+  63 (issues #53, #54). A new theory runs in shard 1 unless a shard names it; if that takes shard 1
+  past about 25 minutes, give it a shard of its own (the matrix, the `/4` and the filter) rather
+  than minutes. Each shard uploads `nightly-random-programs-<arch>-shard<k>`, and an aborted shard
+  files under `Nightly / nightly (random-programs-<arch>) aborted`, one issue per arch.
 - **A failure message** starts with the failing program's seed, family and stream mode, then a
   replay command, then the divergence (tick, view, which two runs differ, the differing rows). It
   ends with the program: its SQL and its change stream, shrunk to the smallest one that still
