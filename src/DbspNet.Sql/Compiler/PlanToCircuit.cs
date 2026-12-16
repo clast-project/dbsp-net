@@ -5178,7 +5178,7 @@ public static partial class PlanToCircuit
     // evaluation loop.
     //
     // Restrictions (v1):
-    //   - body may reference only base tables (ScanPlan) and the self-ref.
+    //   - body may reference only tables and views (ScanPlan) and the self-ref.
     //     Other CTE references are rejected here.
     //   - body may not contain aggregates, subqueries, outer joins, or
     //     nested recursive CTEs. CompileRecursiveBody rejects anything else.
@@ -5188,8 +5188,41 @@ public static partial class PlanToCircuit
         RecursiveCtePlan plan,
         CompileContext ctx) =>
         CompileRecursiveCteFixpoint(
-            builder, plan, ctx.Scans, ctx.TableSchemas, ctx.Codec, ctx.SnapshotCodecs,
+            builder, plan, LoopInputs(builder, plan, ctx), ctx.TableSchemas, ctx.Codec, ctx.SnapshotCodecs,
             RecursiveSpineConfig(ctx.Options));
+
+    /// <summary>
+    /// The streams a recursive CTE's loop imports, by name: the tables and views of
+    /// <paramref name="ctx"/>, and every inlined view the body reads. An inlined view (a
+    /// non-output program view read once) has no stream of its own; it compiles here, in
+    /// front of the loop, and the loop imports it as it imports a table.
+    /// </summary>
+    private static IReadOnlyDictionary<string, Stream<ZSet<StructuralRow, Z64>>> LoopInputs(
+        CircuitBuilder builder,
+        RecursiveCtePlan plan,
+        CompileContext ctx)
+    {
+        Dictionary<string, Stream<ZSet<StructuralRow, Z64>>>? inputs = null;
+        Collect(plan.BasePlan);
+        Collect(plan.RecursivePlan);
+        return inputs ?? ctx.Scans;
+
+        void Collect(LogicalPlan p)
+        {
+            if (p is ScanPlan s && !ctx.Scans.ContainsKey(s.TableName) && Unwrap(s, ctx) is { } view)
+            {
+                inputs ??= new Dictionary<string, Stream<ZSet<StructuralRow, Z64>>>(ctx.Scans, StringComparer.Ordinal);
+                if (!inputs.ContainsKey(s.TableName))
+                {
+                    inputs[s.TableName] = CompilePlan(builder, view, ctx);
+                }
+
+                return;
+            }
+
+            ForEachChild(p, Collect);
+        }
+    }
 
     /// <summary>
     /// Spine import-trace config for a recursive CTE when the query is compiled

@@ -13,8 +13,9 @@ namespace DbspNet.Tests.Operators.Nested;
 /// The semi-naive fixpoint through the Core API, on bodies that read one source
 /// more than once: the self-reference twice (<c>R ⋈ R</c>) and one import twice
 /// (<c>E ⋈ E</c>). Every read is an occurrence of its own; the driver binds the
-/// change to one occurrence at a time. Checked against a batch oracle after every
-/// tick of random insert/delete sequences.
+/// change to one occurrence at a time. And on inputs that are multisets, of which
+/// only the support counts. Checked against a batch oracle after every tick of
+/// random insert/delete sequences.
 /// </summary>
 public class SemiNaiveFixpointOperatorTests
 {
@@ -127,6 +128,138 @@ public class SemiNaiveFixpointOperatorTests
         var ex = Assert.Throws<ArgumentException>(() => Build((scope, edges, self) =>
             (scope.Filter(edges, _ => true), self)));
         Assert.Contains("Import", ex.Message, StringComparison.Ordinal);
+    }
+
+    // reach(a, c) :- edges(a, c).  reach(a, c) :- reach(a, b), hops(b, c).
+    // Both inputs are multisets (a view with duplicate rows); only their support counts.
+    private static (RootCircuit Circuit,
+                    InputHandle<ZSet<(int, int), Z64>> Edges,
+                    InputHandle<ZSet<(int, int), Z64>> Hops,
+                    OutputHandle<ZSet<(int, int), Z64>> Output) BuildReach()
+    {
+        InputHandle<ZSet<(int, int), Z64>>? eh = null;
+        InputHandle<ZSet<(int, int), Z64>>? hh = null;
+        OutputHandle<ZSet<(int, int), Z64>>? oh = null;
+        var circuit = RootCircuit.Build(b =>
+        {
+            var (edgesHandle, edges) = b.ZSetInput<(int, int), Z64>();
+            var (hopsHandle, hops) = b.ZSetInput<(int, int), Z64>();
+            eh = edgesHandle;
+            hh = hopsHandle;
+            oh = b.Output(b.SemiNaiveFixpoint<(int, int)>((scope, self) =>
+            {
+                var e = scope.Import(edges);
+                var h = scope.Import(hops);
+                return (e, scope.Join(self, h, l => l.Item2, r => r.Item1, (l, r) => (l.Item1, r.Item2)));
+            }));
+        });
+
+        return (circuit, eh!, hh!, oh!);
+    }
+
+    private static HashSet<(int, int)> ReachOracle(IEnumerable<(int, int)> edges, IEnumerable<(int, int)> hops)
+    {
+        var h = hops.ToHashSet();
+        var r = edges.ToHashSet();
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            foreach (var (a, b) in r.ToList())
+            {
+                foreach (var (c, d) in h)
+                {
+                    if (b == c && r.Add((a, d)))
+                    {
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        return r;
+    }
+
+    private static ZSet<(int, int), Z64> One((int, int) row, long weight) =>
+        ZSet.FromEntries(new[] { (row, new Z64(weight)) });
+
+    private static void Accumulate(Dictionary<(int, int), long> accumulated, ZSet<(int, int), Z64> delta)
+    {
+        foreach (var (row, w) in delta)
+        {
+            accumulated[row] = accumulated.GetValueOrDefault(row) + w.Value;
+        }
+    }
+
+    [Fact]
+    public void AnInputRowWhoseWeightRises_IsNoInsertion_AndDredPropagatesThroughIt()
+    {
+        var (circuit, edges, hops, output) = BuildReach();
+        var accumulated = new Dictionary<(int, int), long>();
+        edges.Push(One((0, 1), 1));
+        hops.Push(One((1, 2), 1));
+        circuit.Step();
+        Accumulate(accumulated, output.Current);
+        Assert.Equal(new HashSet<(int, int)> { (0, 1), (0, 2) }, accumulated.Where(kv => kv.Value == 1).Select(kv => kv.Key).ToHashSet());
+
+        // Edge (0, 1) goes and hop (1, 2) rises from weight 1 to 2. Taken as an
+        // insertion, the hop would be missing from the inputs before the tick, the
+        // over-deletion would not reach (0, 2) from (0, 1) through it, and (0, 2)
+        // would stay.
+        edges.Push(One((0, 1), -1));
+        hops.Push(One((1, 2), 1));
+        circuit.Step();
+        Accumulate(accumulated, output.Current);
+        Assert.All(accumulated.Values, w => Assert.Equal(0, w));
+    }
+
+    [Fact]
+    public void MultisetInputs_RandomWeightChanges_EqualsBatchEachTick()
+    {
+        // Each op changes a row's count in one input by -2, -1, +1 or +2 (never below 0):
+        // a tick may raise or lower a weight without changing the support, and deltas of
+        // weight 2 are as common as deltas of weight 1.
+        var genOp = Gen.Select(Gen.Int[0, 1], Gen.Int[0, 3], Gen.Int[0, 3], Gen.OneOfConst(-2, -1, 1, 2));
+        var genPlan = genOp.Array[0, 8].Array[1, 8];
+
+        genPlan.Sample(plan =>
+        {
+            var (circuit, edgesInput, hopsInput, output) = BuildReach();
+            var counts = new[] { new Dictionary<(int, int), long>(), new Dictionary<(int, int), long>() };
+            var accumulated = new Dictionary<(int, int), long>();
+            foreach (var tick in plan)
+            {
+                var deltas = new[] { new Dictionary<(int, int), long>(), new Dictionary<(int, int), long>() };
+                foreach (var (input, src, dst, change) in tick)
+                {
+                    var before = counts[input].GetValueOrDefault((src, dst));
+                    var after = Math.Max(0, before + change);
+                    counts[input][(src, dst)] = after;
+                    deltas[input][(src, dst)] = deltas[input].GetValueOrDefault((src, dst)) + (after - before);
+                }
+
+                edgesInput.Push(ZSet.FromEntries(deltas[0].Where(kv => kv.Value != 0).Select(kv => (kv.Key, new Z64(kv.Value)))));
+                hopsInput.Push(ZSet.FromEntries(deltas[1].Where(kv => kv.Value != 0).Select(kv => (kv.Key, new Z64(kv.Value)))));
+                circuit.Step();
+                Accumulate(accumulated, output.Current);
+
+                if (!accumulated.Values.All(v => v is 0 or 1))
+                {
+                    return false;
+                }
+
+                var live = accumulated.Where(kv => kv.Value == 1).Select(kv => kv.Key).ToHashSet();
+                var expected = ReachOracle(
+                    counts[0].Where(kv => kv.Value > 0).Select(kv => kv.Key),
+                    counts[1].Where(kv => kv.Value > 0).Select(kv => kv.Key));
+                if (!live.SetEquals(expected))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }, iter: 1000);
     }
 
     private static void RunInsertDeleteProperty(Body body, Func<IEnumerable<(int, int)>, HashSet<(int, int)>> oracle)

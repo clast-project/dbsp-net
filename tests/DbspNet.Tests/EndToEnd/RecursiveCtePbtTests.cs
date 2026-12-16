@@ -234,6 +234,117 @@ public class RecursiveCtePbtTests
         }, iter: 500);
     }
 
+    // Programs whose recursive view reads a view that is no output and is read
+    // once. The compiler inlines such a view at its reference; in a recursive
+    // body that reference compiles in front of the loop, which imports it as it
+    // imports a table. Before, the body found no stream for it and the compile
+    // failed with a KeyNotFoundException.
+    public static TheoryData<string, string[], string[]> ProgramShapes => new()
+    {
+        // The step reads a join of two tables through a view.
+        {
+            "view-read-once-in-the-step",
+            ["edges", "links"],
+            [
+                "CREATE VIEW hop AS SELECT a.src, b.dst FROM edges a JOIN links b ON a.dst = b.src",
+                "CREATE VIEW reach AS WITH RECURSIVE r AS ( " +
+                "    SELECT src, dst FROM edges " +
+                "    UNION ALL " +
+                "    SELECT r.src, hop.dst FROM r JOIN hop ON r.dst = hop.src) " +
+                "SELECT src, dst FROM r",
+            ]
+        },
+        // The base reads a view of a view, both inlined.
+        {
+            "views-read-once-in-the-base",
+            ["edges", "links"],
+            [
+                "CREATE VIEW loops AS SELECT src, dst FROM links WHERE src <> dst",
+                "CREATE VIEW starts AS SELECT l.src, e.dst FROM loops l JOIN edges e ON l.dst = e.src",
+                "CREATE VIEW reach AS WITH RECURSIVE r AS ( " +
+                "    SELECT src, dst FROM starts " +
+                "    UNION ALL " +
+                "    SELECT r.src, e.dst FROM r JOIN edges e ON r.dst = e.src) " +
+                "SELECT src, dst FROM r",
+            ]
+        },
+    };
+
+    [Theory]
+    [MemberData(nameof(ProgramShapes))]
+    public void ProgramShape_RandomInsertDeleteTicks_EqualsBatchEachTick_Flat(string name, string[] tables, string[] views) =>
+        RunProgramProperty(name, tables, views, TraceFamily.Flat);
+
+    [Theory]
+    [MemberData(nameof(ProgramShapes))]
+    public void ProgramShape_RandomInsertDeleteTicks_EqualsBatchEachTick_Spine(string name, string[] tables, string[] views) =>
+        RunProgramProperty(name, tables, views, TraceFamily.Spine);
+
+    // The last view is the program's only output. The batch side evaluates every
+    // view in order with BatchPlanEvaluator, each reading the ones before it.
+    private static void RunProgramProperty(string name, string[] tables, string[] views, TraceFamily traceFamily)
+    {
+        string[] statements = [.. tables.Select(t => $"CREATE TABLE {t} (src INT NOT NULL, dst INT NOT NULL)"), .. views];
+        var output = SqlProgram.Resolve(statements, new HashSet<string>(StringComparer.Ordinal)).Views[^1].ViewName;
+        var outputs = new HashSet<string>([output], StringComparer.Ordinal);
+        var resolved = SqlProgram.Resolve(statements, outputs);
+
+        var genTable = Gen.Int[0, tables.Length - 1];
+        var genNode = Gen.Int[0, 4];
+        var genIsInsert = Gen.Int[0, 4].Select(n => n < 3); // ~3/5 inserts, 2/5 deletes
+        var genOp = Gen.Select(genTable, genNode, genNode, genIsInsert);
+        var genPlan = genOp.Array[0, 6].Array[1, 8];
+
+        genPlan.Sample(plan =>
+        {
+            var program = SqlProgram.Compile(statements, outputs, options: new CompileOptions { TraceFamily = traceFamily });
+            var contents = tables.ToDictionary(t => t, _ => new HashSet<(int Src, int Dst)>(), StringComparer.Ordinal);
+            foreach (var tick in plan)
+            {
+                foreach (var (t, src, dst, insert) in tick)
+                {
+                    var table = tables[t];
+                    if (insert)
+                    {
+                        if (contents[table].Add((src, dst)))
+                        {
+                            program.Table(table).Insert(src, dst);
+                        }
+                    }
+                    else if (contents[table].Remove((src, dst)))
+                    {
+                        program.Table(table).Delete(src, dst);
+                    }
+                }
+
+                program.Step();
+
+                var states = contents.ToDictionary(
+                    kv => kv.Key,
+                    kv => ZSet.FromEntries(kv.Value.Select(e => (new StructuralRow([e.Src, e.Dst]), Z64.One))),
+                    StringComparer.Ordinal);
+                foreach (var view in resolved.Views)
+                {
+                    states[view.ViewName] = BatchPlanEvaluator.Evaluate(
+                        view.Query, new BatchEvalContext(states, new Dictionary<CteRef, ZSet<StructuralRow, Z64>>()));
+                }
+
+                var actual = program.Outputs[output].CurrentView;
+                if (!actual.Equals(states[output]))
+                {
+                    Console.Error.WriteLine($"{name} ({traceFamily})");
+                    Console.Error.WriteLine("tables: " + string.Join("; ", contents.Select(kv =>
+                        kv.Key + " " + string.Join(" ", kv.Value.Order().Select(e => $"{e.Src}->{e.Dst}")))));
+                    Console.Error.WriteLine("program (circuit): " + actual);
+                    Console.Error.WriteLine("batch   (oracle):  " + states[output]);
+                    return false;
+                }
+            }
+
+            return true;
+        }, iter: 300);
+    }
+
     private static HashSet<(int, int)> BatchTransitiveClosure(IEnumerable<(int Src, int Dst)> edges)
     {
         var e = edges.ToHashSet();

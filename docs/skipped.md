@@ -139,9 +139,11 @@ reflect that shape, not a backlog.
   compiles onto a reusable Core nested-circuit (fixpoint) primitive
   (`SemiNaiveFixpointOperator`); the old `RecursiveCteOp` is gone.
   Correctness is held by a random insert/delete incremental≡batch PBT
-  (`RecursiveCtePbtTests`, flat and spine). Multiset input deltas
-  (a weight magnitude &gt; 1) fall outside the set model and keep a from-scratch
-  recompute.
+  (`RecursiveCtePbtTests`, flat and spine). The body reads its inputs as sets,
+  so a tick changes an input where it changes the input's support: a row of a
+  view with duplicate rows whose weight changes and stays positive is neither
+  inserted nor deleted (before, it counted as inserted and DRED's over-deletion
+  missed what was derived through it).
   <br/>
   The body may read the self-reference more than once (non-linear, `tc ⋈ tc`)
   and a table more than once (`e1 ⋈ e2`, `edges a JOIN edges b`): every read is
@@ -152,7 +154,9 @@ reflect that shape, not a backlog.
   <br/>
   Remaining v1 restrictions on the recursive body:
   - body must be a `UNION ALL` with at least one base case and one recursive branch
-  - body may reference only base tables and the self-reference (not other CTEs)
+  - body may reference only tables, views and the self-reference (not other
+    CTEs); a view the program inlines (no output, read once) compiles in front
+    of the loop, which imports it as it imports a table
   - no aggregates, no subqueries, no outer joins inside the recursive body
   - no nested recursion (recursive CTE inside recursive CTE)
   - set semantics (duplicates collapsed per iteration) — deliberate

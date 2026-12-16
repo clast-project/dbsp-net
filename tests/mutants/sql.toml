@@ -1119,3 +1119,15 @@ find    = "w -= kv.Value.Value;"
 replace = "w -= Math.Abs(kv.Value.Value);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TypedPlanCompilerTests|FullyQualifiedName~RandomProgramFindingsTests.EmptyGlobalAggregate"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Recursive CTEs (Compiler/PlanToCircuit.cs)
+
+# An inlined view read by a recursive body is left without a stream: the compile fails.
+[[mutant]]
+id      = "recursive-body-inlined-view-not-compiled"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "builder, plan, LoopInputs(builder, plan, ctx), ctx.TableSchemas,"
+replace = "builder, plan, ctx.Scans, ctx.TableSchemas,"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RecursiveCtePbtTests.ProgramShape"
+expect  = "killed"
