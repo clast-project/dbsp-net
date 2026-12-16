@@ -971,3 +971,11 @@ find    = "            if (!HoldWide(key, value, weight, spill: false))"
 replace = "            if (final && !ExactWeights.FitsLong(weight)) { (pieces ??= []).Add((key, value, weight)); continue; }\n            if (!HoldWide(key, value, weight, spill: false))"
 tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "weights-residual-error-product-checked"
+file    = "src/DbspNet.Core/Operators/Stateful/DeferredResidualErrors.cs"
+find    = "            var product = (BigInteger)Unsafe.As<TWeight, Z64>(ref leftWeight).Value * Unsafe.As<TWeight, Z64>(ref rightWeight).Value;"
+replace = "            var product = (BigInteger)checked(Unsafe.As<TWeight, Z64>(ref leftWeight).Value * Unsafe.As<TWeight, Z64>(ref rightWeight).Value);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"

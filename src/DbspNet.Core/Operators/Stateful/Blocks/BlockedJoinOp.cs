@@ -166,7 +166,7 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
         }
         catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
         {
-            _residualErrors.Defer(new StructuralRow([.. candidate]), Z64.Multiply(leftWeight, rightWeight), e);
+            _residualErrors.Defer(new StructuralRow([.. candidate]), leftWeight, rightWeight, e);
             return false;
         }
     }

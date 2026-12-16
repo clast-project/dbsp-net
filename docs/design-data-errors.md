@@ -425,7 +425,10 @@ batch oracle.
   and signed aggregates) defer an add that would overflow and settle the deferred adds per key.
 - **Join weight products** (`ZSetBuilder.AddProduct`): a pair's product is exact (`Math.BigMul`).
   A product that doesn't fit a long is held as an exact add until the key's total is built. In
-  `dL ⋈ R + L ⋈ dR` a product can be past the range while the pair's net is not.
+  `dL ⋈ R + L ⋈ dR` a product can be past the range while the pair's net is not. A residual
+  error held against such a pair (`DeferredResidualErrors`) nets its products exactly too, as a
+  `BigInteger`: a checked product failed the step on a pair at MAX in both terms that exists in
+  neither state (PR #57 review).
 - **The blocked trace's run merges** (`Consolidate`, the giant merge's equal-row sums, and
   `CountRows`/`CountRowsAcross`) sum a row's runs exactly and narrow once. The counts add a row's
   managed levels to its runs' exact sum before testing it, and the parallel `RowCount` sums the

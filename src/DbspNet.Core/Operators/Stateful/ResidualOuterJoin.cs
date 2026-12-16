@@ -176,7 +176,7 @@ internal static class ResidualOuterJoin
         }
         catch (Exception e) when (DeferredResidualErrors<TWeight>.IsDataError(e))
         {
-            errors.Defer((key, left, right), TWeight.Multiply(leftWeight, rightWeight), e);
+            errors.Defer((key, left, right), leftWeight, rightWeight, e);
             return false;
         }
     }

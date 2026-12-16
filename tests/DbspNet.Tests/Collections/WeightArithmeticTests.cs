@@ -553,6 +553,59 @@ public class WeightArithmeticTests
     }
 
     [Theory]
+    [InlineData("inner")]
+    [InlineData("left")]
+    [InlineData("blocked")]
+    public void A_residual_error_on_a_pair_at_max_in_both_terms_cancels_rather_than_overflowing(string join)
+    {
+        // The tick deletes a left row of weight MAX and inserts a matching right row of weight MAX:
+        // the pair forms at −MAX·MAX and +MAX·MAX and exists in neither state, so its residual error
+        // must not fail the step. A checked product overflowed while holding the error.
+        static bool Residual(IEnumerable<object?> cells) =>
+            cells.Contains(9) ? throw new OverflowException("residual") : true;
+        var key = new Schema([new SchemaColumn("k", new SqlIntegerType(false))]);
+        var value = new Schema([new SchemaColumn("a", new SqlIntegerType(false))]);
+        InputHandle<ZSet<(StructuralRow, StructuralRow), Z64>>? left = null, right = null;
+        OutputHandle<ZSet<StructuralRow, Z64>>? output = null;
+        RootCircuit circuit;
+        using (TraceBlocksMode.Use(join: join == "blocked", freezeEntries: 1, blockEntries: 4))
+        {
+            circuit = RootCircuit.Build(b =>
+            {
+                var (lh, ls) = b.ZSetInput<(StructuralRow, StructuralRow), Z64>();
+                var (rh, rs) = b.ZSetInput<(StructuralRow, StructuralRow), Z64>();
+                (left, right) = (lh, rh);
+                var l = b.GroupProject(ls, r => r.Item1, r => r.Item2);
+                var r = b.GroupProject(rs, r => r.Item1, r => r.Item2);
+                output = b.Output(join switch
+                {
+                    "inner" => b.IncrementalInnerJoin(
+                        l, r, (_, lv, rv) => new StructuralRow(lv[0], rv[0]), residual: row => Residual([row[0], row[1]])),
+                    "left" => b.ResidualLeftJoin(
+                        l, r, (_, lv, rv) => new StructuralRow(lv[0], rv[0]), (_, lv) => new StructuralRow(lv[0], null),
+                        null, null, null, null, (_, lv, rv) => Residual([lv[0], rv[0]])),
+                    _ => b.BlockedInnerJoin(
+                        l, r, TraceBlockFormats.Create(key, value)!, TraceBlockFormats.Create(key, value)!,
+                        cells => new StructuralRow(cells), residual: cells => Residual(cells)),
+                });
+            });
+        }
+
+        var k = new StructuralRow(1);
+        left!.Push(ZSet.FromEntries<(StructuralRow, StructuralRow), Z64>([((k, new StructuralRow(5)), new Z64(Max))]));
+        circuit.Step();
+
+        left.Push(ZSet.FromEntries<(StructuralRow, StructuralRow), Z64>([((k, new StructuralRow(5)), new Z64(-Max))]));
+        right!.Push(ZSet.FromEntries<(StructuralRow, StructuralRow), Z64>([((k, new StructuralRow(9)), new Z64(Max))]));
+        circuit.Step();
+        Assert.DoesNotContain(output!.Current, e => e.Key.Count > 1 && Equals(e.Key[1], 9));
+
+        // The same pair in the new state is a real error.
+        left.Push(ZSet.FromEntries<(StructuralRow, StructuralRow), Z64>([((k, new StructuralRow(5)), Z64.One)]));
+        Assert.Throws<OverflowException>(() => circuit.Step());
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void A_spilling_delta_spills_a_stream_of_exact_adds(bool pastLong)
