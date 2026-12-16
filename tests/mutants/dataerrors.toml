@@ -955,3 +955,19 @@ find    = "            if (ExactWeights.FitsLong(weight))"
 replace = "            if (ExactWeights.FitsLong(weight) || _chunk is not null)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "weights-spilling-rows-bounds-carried-rest-apart"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedDeltas.cs"
+find    = "            if (!HoldWide(row, weight, spill: false))"
+replace = "            if (final && !ExactWeights.FitsLong(weight)) { (pieces ??= []).Add((row, weight)); continue; }\n            if (!HoldWide(row, weight, spill: false))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-spilling-groups-bounds-carried-rest-apart"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedGroups.cs"
+find    = "            if (!HoldWide(key, value, weight, spill: false))"
+replace = "            if (final && !ExactWeights.FitsLong(weight)) { (pieces ??= []).Add((key, value, weight)); continue; }\n            if (!HoldWide(key, value, weight, spill: false))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
+expect  = "killed"

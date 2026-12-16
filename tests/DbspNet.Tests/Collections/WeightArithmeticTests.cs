@@ -175,20 +175,21 @@ public class WeightArithmeticTests
                 new HashSet<string>(["v"], StringComparer.Ordinal),
                 2,
                 out var program));
-            var t = program!.Table("t");
-            var output = program.Outputs["v"];
+            using var running = program!; // its two worker threads stop only on Dispose
+            var t = running.Table("t");
+            var output = running.Outputs["v"];
             t.Push([(new object?[] { 1 }, Max)]);
-            program.Step();
+            running.Step();
             Assert.Equal(Max, output.RowCount);
             for (var plus = 2; plus < 8; plus++)
             {
                 for (var minus = 8; minus < 14; minus++)
                 {
                     t.Push([(new object?[] { plus }, 1L), (new object?[] { minus }, -1L)]);
-                    program.Step();
+                    running.Step();
                     Assert.Equal(Max, output.RowCount);
                     t.Push([(new object?[] { plus }, -1L), (new object?[] { minus }, 1L)]);
-                    program.Step();
+                    running.Step();
                     Assert.Equal(Max, output.RowCount);
                 }
             }
@@ -360,6 +361,65 @@ public class WeightArithmeticTests
         var past = positive ? most + 1 : least - 1;
         Assert.Equal(positive ? Max : long.MinValue, ExactWeights.Piece(edge, runs));
         Assert.Throws<OverflowException>(() => ExactWeights.Piece(past, runs));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_spilling_delta_cancels_a_carried_rest_against_a_wide_weight_in_either_order(bool exactFirst)
+    {
+        // Four MAX adds to a row (three set aside past the first) and the inverse product −3·MAX: the
+        // row ends at MAX. Adds first, the 3·MAX rest is carried to the build and was bounded apart
+        // from the −3·MAX held wide, so the build raised; exact add first, they always met.
+        var row = new StructuralRow(7);
+        var store = new SpillingRows(OneIntColumn(), chunkRows: 8, alwaysBlocked: true, capacity: 8);
+        if (exactFirst)
+        {
+            store.AddExact(row, -3 * (Int128)Max);
+        }
+
+        for (var i = 0; i < 4; i++)
+        {
+            store.Add(row, new Z64(Max));
+        }
+
+        if (!exactFirst)
+        {
+            store.AddExact(row, -3 * (Int128)Max);
+        }
+
+        Assert.Equal(Max, store.Build().WeightOf(row).Value);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_spilling_grouped_delta_cancels_a_carried_rest_against_a_wide_weight_in_either_order(bool exactFirst)
+    {
+        var key = new StructuralRow(7);
+        var noValue = new StructuralRow(Array.Empty<object?>());
+        var store = new SpillingGroups(OneIntColumn(), chunkEntries: 8, alwaysBlocked: true);
+        if (exactFirst)
+        {
+            store.AddExact(key, noValue, -3 * (Int128)Max);
+        }
+
+        for (var i = 0; i < 4; i++)
+        {
+            store.Add(key, noValue, new Z64(Max));
+        }
+
+        if (!exactFirst)
+        {
+            store.AddExact(key, noValue, -3 * (Int128)Max);
+        }
+
+        var built = store.Build();
+        Assert.Equal(1, built.GroupCount);
+        foreach (var (_, group) in built)
+        {
+            Assert.Equal(Max, group.WeightOf(noValue).Value);
+        }
     }
 
     [Fact]

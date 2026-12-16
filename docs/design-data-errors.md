@@ -414,8 +414,9 @@ batch oracle.
   range or the build: carried through the chunks, every freeze rewrote a long's worth of every such
   row (quadratic, PR #56 review). Blocks hold long weights, so these entries can't spill and the
   chunk budget doesn't bound them (*decided*, Curt 2026-12-15: no cap; a delta would need many
-  rows whose weights are past ±2^63). At the store's build, a rest that no
-  chunk can hold goes in as long-sized pieces, one run each. If the rest is
+  rows whose weights are past ±2^63). At the store's build, a carried rest that no chunk can hold
+  first joins its row's wide entry, so the two are bounded together, whatever order the adds came
+  in (PR #57 review). What remains goes in as long-sized pieces, one run each. If the rest is
   past what the frozen runs could cancel (MAX + runs · 2^63 above, MIN − runs · MAX below: a run can
   hold MIN), it raises the overflow instead
   (`ExactWeights.Piece`). Without that bound the forced-spill suite looped forever.

@@ -129,12 +129,8 @@ internal sealed class SpillingGroups : IndexedZSetSpillingStore<StructuralRow, S
         List<(StructuralRow Key, StructuralRow Value, Int128 Remaining)>? pieces = null;
         foreach (var (key, value, weight) in carried ?? [])
         {
-            if (final && !ExactWeights.FitsLong(weight))
-            {
-                (pieces ??= []).Add((key, value, weight)); // no chunk can hold it: a piece a round (ExactWeights.Piece)
-                continue;
-            }
-
+            // Through the wide weights even at the build, as SpillingRows: a rest meets the entry's
+            // other wide part before the two are bounded.
             if (!HoldWide(key, value, weight, spill: false))
             {
                 _chunk.AddExact(key, value, weight);
@@ -145,7 +141,8 @@ internal sealed class SpillingGroups : IndexedZSetSpillingStore<StructuralRow, S
         var drained = final && _wide is { Count: > 0 };
         if (drained)
         {
-            // No more input can cancel them: a piece a round too, or past Int128, the overflow.
+            // No more input can cancel them (the carried rests among them): a piece a round
+            // (ExactWeights.Piece), or past Int128, the overflow.
             foreach (var ((key, value), held) in _wide!)
             {
                 (pieces ??= []).Add((key, value, held >= (BigInteger)Int128.MinValue && held <= (BigInteger)Int128.MaxValue
