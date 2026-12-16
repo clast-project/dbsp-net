@@ -390,6 +390,11 @@ about finding those failures before users do.
       DECIMAL(18)"), though its declared result type (DECIMAL(21,6) for the generated operands)
       holds it. Ours and Feldera's is exact in the declared type. Only DuckDB failing with that
       message is excused.
+    - `decimal-sum-type`, error only: SUM(DECIMAL(p,s)) is a DECIMAL(p,s), as Feldera's ("results
+      of the same type as the input data"), and since #48 a group's sum that does not fit it raises
+      ("The result does not fit NUMERIC(p,s)"); DuckDB's SUM is a DECIMAL(38,s). Only our side
+      failing with that message is excused. Found by the nightly on #58 (seed 49824533346: nine
+      joined copies of 12345678.1234 in a DECIMAL(12,4)), about 1 in 4000 decimal programs.
   - *Fixed in the engine.* Each has a regression test in `RandomProgramFindingsTests` that checks
     the batch oracle's view against the expected rows, every incremental engine (W=1 and W=3,
     structural and typed) and DuckDB, and fails with its fix undone:

@@ -150,6 +150,9 @@ internal static class DuckDbReference
         new("decimal-multiply-int64", ["decimal"], new Regex(@" \* "),
             "DuckDB multiplies two DECIMALs of at most 18 digits in 64-bit integers and fails when the product overflows them, though its declared result type (here DECIMAL(21,6)) holds it, and asks for a wider cast. Ours (and Feldera's) is exact in the declared type.",
             DuckError: new Regex(@"Overflow in multiplication of DECIMAL\(18\)")),
+        new("decimal-sum-type", ["decimal"], new Regex(@"\bSUM\("),
+            "SUM(DECIMAL(p,s)) is a DECIMAL(p,s), as Feldera's (\"results of the same type as the input data\"), and raises when a group's sum does not fit it; DuckDB's is a DECIMAL(38,s).",
+            OurError: new Regex(@"The result does not fit NUMERIC\(")),
     ];
 
     /// <summary>The session settings DuckDB runs with.</summary>
