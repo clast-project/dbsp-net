@@ -329,6 +329,25 @@ public sealed class HangDetectionTests : IDisposable
         HangWatch.BetweenPasses = null;
         Assert.NotNull(HangWatch.Deadlock(moved));
 
+        // A worker that failed cancelled the abort and went to "done"; its peers, released by the abort,
+        // have not yet left their exchange wait (nightly crash-loops, 12-15: a step fault reported as a
+        // deadlock, which poisoned the run instead of recovering in process). Not a deadlock. Only Failed
+        // says so: a worker that finished (skipped an exchange) while its peers wait is one.
+        var faulted = Fresh();
+        var status = new int[faulted.Length];
+        foreach (var w in faulted)
+        {
+            w.Status = status;
+        }
+
+        faulted[0].EnterWait(WorkerState.AtExchange, one);
+        faulted[1].EnterWait(WorkerState.AtExchange, one);
+        faulted[2].EnterWait(WorkerState.AtDone, other);
+        status[2] = WorkerProgress.Finished;
+        Assert.NotNull(HangWatch.Deadlock(faulted));
+        status[2] = WorkerProgress.Failed;
+        Assert.Null(HangWatch.Deadlock(faulted));
+
         mixed[2].ExitWait();
         Assert.Null(HangWatch.Deadlock(mixed)); // one worker is running: no deadlock yet
 

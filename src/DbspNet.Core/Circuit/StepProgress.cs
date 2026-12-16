@@ -349,6 +349,18 @@ internal static class HangWatch
             }
         }
 
+        // A worker that failed cancelled the abort before it went to "done", and the abort releases every
+        // exchange and phase-sync wait: its peers still recorded there are released and on their way to
+        // "done", not deadlocked (they say so only once their threads run again, which on a loaded machine
+        // can outlast both passes). Read after the passes: a failed worker sets Failed before it waits.
+        foreach (var w in workers)
+        {
+            if (w.Status is { } status && Volatile.Read(ref status[w.Worker]) == WorkerProgress.Failed)
+            {
+                return null;
+            }
+        }
+
         return "every worker is waiting, at rendezvous that are not all the same one (a deadlock)";
     }
 
