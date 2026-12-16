@@ -1068,6 +1068,15 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
       recovery log each error row once. `/stats` gains per-table `ingestErrors`, `lateRows` and the
       last message; the log is rate-limited as Feldera's. 0 B/ev on the good path. The gate runs
       the ingest family under both policies. Details in design-data-errors.md, "Built".
+    - *#49, weight and count arithmetic: built.* Weight and count sums are exact (`Int128`) and
+      narrowed once, so a total that fits doesn't depend on row order and one that doesn't is one
+      clean `OverflowException`. This covers aggregate counts, group and delta sums, the Core totals,
+      delta builders (a refused add is retried at `Build`), join weight products, blocked-run merges
+      and emptiness tests. Rules: a group's weight (its COUNT(\*)) and every weight the plan holds
+      must fit; a parallel or blocked view raises a row's overflow when read. A recorded deviation:
+      Feldera's i64 weights wrap. The gate (`WeightArithmetic_DoesNotDependOnRowOrder`, PR CI +
+      nightly) permutes every push of heavy-weight signed streams. The two-operand key merges and
+      positions are in #55. Details in design-data-errors.md, "Built".
 - **Schema drift at ingest.** Cover these cases at the connector:
   - a column added, removed or retyped upstream;
   - a nullability change;

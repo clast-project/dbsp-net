@@ -1,5 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using DbspNet.Core.Algebra;
 
@@ -17,24 +19,41 @@ namespace DbspNet.Core.Operators.Stateful;
 /// the first one whose pair's weights do not sum to zero: that pair is in the old or the new state,
 /// so the error is real. Errors that are not data errors (<see cref="IsDataError"/>) are not caught.
 /// </para>
+/// <para>
+/// Z64 weights are held exactly (#49): a pair at MAX in both terms has products past a long that
+/// cancel, and a checked product or sum would fail the step on it. A <see cref="BigInteger"/>, as
+/// a few products near 2^126 can sum past Int128 and still cancel; only failing pairs pay for it.
+/// </para>
 /// </summary>
 internal sealed class DeferredResidualErrors<TWeight>
     where TWeight : struct, IZRing<TWeight>
 {
-    private Dictionary<object, (TWeight Weight, ExceptionDispatchInfo Error)>? _pending;
+    private Dictionary<object, (TWeight Weight, BigInteger Exact, ExceptionDispatchInfo Error)>? _pending;
 
     /// <summary>An error a residual raises from the data (as a step error every engine agrees on):
     /// arithmetic (overflow, division by zero) or a bad text conversion.</summary>
     public static bool IsDataError(Exception e) => e is ArithmeticException or FormatException;
 
     /// <summary>Hold <paramref name="error"/>, raised by the residual on <paramref name="pair"/> (a value
-    /// with value equality naming the pair: key, left row and right row) at <paramref name="weight"/>.</summary>
-    public void Defer(object pair, TWeight weight, Exception error)
+    /// with value equality naming the pair: key, left row and right row) at the product of
+    /// <paramref name="leftWeight"/> and <paramref name="rightWeight"/>.</summary>
+    public void Defer(object pair, TWeight leftWeight, TWeight rightWeight, Exception error)
     {
-        _pending ??= new Dictionary<object, (TWeight, ExceptionDispatchInfo)>();
-        _pending[pair] = _pending.TryGetValue(pair, out var held)
-            ? (TWeight.Add(held.Weight, weight), held.Error)
-            : (weight, ExceptionDispatchInfo.Capture(error));
+        _pending ??= new Dictionary<object, (TWeight, BigInteger, ExceptionDispatchInfo)>();
+        var found = _pending.TryGetValue(pair, out var held);
+        if (typeof(TWeight) == typeof(Z64))
+        {
+            var product = (BigInteger)Unsafe.As<TWeight, Z64>(ref leftWeight).Value * Unsafe.As<TWeight, Z64>(ref rightWeight).Value;
+            _pending[pair] = found
+                ? (held.Weight, held.Exact + product, held.Error)
+                : (default, product, ExceptionDispatchInfo.Capture(error));
+            return;
+        }
+
+        var weight = TWeight.Multiply(leftWeight, rightWeight);
+        _pending[pair] = found
+            ? (TWeight.Add(held.Weight, weight), default, held.Error)
+            : (weight, default, ExceptionDispatchInfo.Capture(error));
     }
 
     /// <summary>At the end of the step's terms: rethrow the first held error whose pair has a non-zero
@@ -50,7 +69,7 @@ internal sealed class DeferredResidualErrors<TWeight>
         _pending = null;
         foreach (var (_, held) in pending)
         {
-            if (!TWeight.IsZero(held.Weight))
+            if (typeof(TWeight) == typeof(Z64) ? !held.Exact.IsZero : !TWeight.IsZero(held.Weight))
             {
                 held.Error.Throw();
             }

@@ -57,7 +57,7 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
     private readonly IZSetTraceCodec<StructuralRow, Z64>? _codec;
     private readonly ExchangeCoordinator<long[]> _sizes;
     private readonly ExchangeCoordinator<(List<StructuralRow> Rows, long Population)> _samples;
-    private readonly ExchangeCoordinator<(List<KeyValuePair<StructuralRow, Z64>>? Rows, long[] Nets)> _route;
+    private readonly ExchangeCoordinator<(List<KeyValuePair<StructuralRow, Z64>>? Rows, Int128[] Nets)> _route;
     private readonly int _worker;
     private readonly int _workers;
     private readonly CancellationToken _abort;
@@ -87,7 +87,7 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
         IZSetTraceCodec<StructuralRow, Z64>? codec,
         ExchangeCoordinator<long[]> sizes,
         ExchangeCoordinator<(List<StructuralRow> Rows, long Population)> samples,
-        ExchangeCoordinator<(List<KeyValuePair<StructuralRow, Z64>>? Rows, long[] Nets)> route,
+        ExchangeCoordinator<(List<KeyValuePair<StructuralRow, Z64>>? Rows, Int128[] Nets)> route,
         int worker,
         long minRows,
         CancellationToken abort)
@@ -197,7 +197,9 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
         // (3) Route the delta (and the moved rows) to their ranges; every cell carries the sender's
         // net weight for each destination.
         var buckets = new List<KeyValuePair<StructuralRow, Z64>>?[workers];
-        var nets = new long[workers];
+        // Each destination's net weight, exact (#49): a delta's partial sums can cross ±2^63 when the
+        // range's count after the tick doesn't; that count is narrowed once, when it is stored.
+        var nets = new Int128[workers];
         void Send(StructuralRow row, Z64 weight)
         {
             var r = RangeOf(row);
@@ -224,7 +226,15 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
         }
 
         _route.Wait(_abort);
-        var newCounts = resplit ? new long[workers] : (long[])oldCounts.Clone();
+        var newCounts = new Int128[workers];
+        if (!resplit)
+        {
+            for (var j = 0; j < workers; j++)
+            {
+                newCounts[j] = oldCounts[j];
+            }
+        }
+
         long rows = 0;
         var cells = new List<KeyValuePair<StructuralRow, Z64>>?[workers];
         for (var src = 0; src < workers; src++)
@@ -247,19 +257,29 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
             }
         }
 
+        // Every replica narrows every range's count and every offset, so a count past the range fails
+        // all of them alike (one replica failing alone would leave the rest at the next barrier).
         long newOffset = 0;
-        for (var src = 0; src < _worker; src++)
+        Int128 offset = 0;
+        for (var src = 0; src < workers; src++)
         {
-            newOffset += newCounts[src];
+            _ = checked((long)newCounts[src]);
+            if (src == _worker)
+            {
+                newOffset = checked((long)offset);
+            }
+
+            offset += newCounts[src];
+            _ = checked((long)offset);
         }
 
         if (resplit)
         {
-            _rowsAtSplit = newCounts.Sum();
+            _rowsAtSplit = checked((long)offset);
             oldOffset = newOffset; // the evicted rank is empty: nothing old to shift
         }
 
-        _localRows = newCounts[_worker];
+        _localRows = checked((long)newCounts[_worker]);
         _local.SetOffsets(oldOffset, newOffset);
         _localIn.SetCurrent(gathered.Build());
         _local.Step();

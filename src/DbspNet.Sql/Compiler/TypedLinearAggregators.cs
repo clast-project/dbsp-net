@@ -175,10 +175,13 @@ internal sealed class LinearCountAggregator<TIn> : TypedLinearAggregator<TIn>
     public override void Fold(object state, ZSet<TIn, Z64> delta)
     {
         var s = (LinearLongCell)state;
+        Int128 nExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in delta)
         {
-            if (_hasValue is null || _hasValue(row)) s.N = checked(s.N + w.Value);
+            if (_hasValue is null || _hasValue(row)) nExact += w.Value;
         }
+
+        s.N = checked((long)(s.N + nExact));
     }
 
     public override void ResultInto(object state, object?[] results, int[] slots)
@@ -218,13 +221,16 @@ internal sealed class LinearSumLongAggregator<TIn> : TypedLinearAggregator<TIn>
         // The tick's rows accumulate exactly (BigintSum), so their order doesn't decide whether it
         // overflows; the group's sum after the tick is its SUM, which must fit a BIGINT.
         Int128 sum = s.Sum;
+        Int128 nExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in delta)
         {
             var v = _arg(row);
             if (!v.HasValue) continue;
             sum = BigintSum.Add(sum, v.GetValueOrDefault(), w.Value);
-            s.N = checked(s.N + w.Value);
+            nExact += w.Value;
         }
+
+        s.N = checked((long)(s.N + nExact));
 
         s.Sum = BigintSum.Result(sum);
     }
@@ -274,13 +280,16 @@ internal sealed class LinearDoubleAggregator<TIn> : TypedLinearAggregator<TIn>
     public override void Fold(object state, ZSet<TIn, Z64> delta)
     {
         var s = (LinearDoubleCell)state;
+        Int128 nExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in delta)
         {
             var v = _arg(row);
             if (!v.HasValue) continue;
             s.Sum += v.GetValueOrDefault() * w.Value;
-            s.N = checked(s.N + w.Value);
+            nExact += w.Value;
         }
+
+        s.N = checked((long)(s.N + nExact));
     }
 
     public override void ResultInto(object state, object?[] results, int[] slots)
@@ -330,13 +339,16 @@ internal sealed class LinearIntegerAvgAggregator<TIn> : TypedLinearAggregator<TI
     public override void Fold(object state, ZSet<TIn, Z64> delta)
     {
         var s = (LinearExactCell)state;
+        Int128 nExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in delta)
         {
             var v = _arg(row);
             if (!v.HasValue) continue;
             s.Sum = BigintSum.Add(s.Sum, v.GetValueOrDefault(), w.Value);
-            s.N = checked(s.N + w.Value);
+            nExact += w.Value;
         }
+
+        s.N = checked((long)(s.N + nExact));
     }
 
     public override void ResultInto(object state, object?[] results, int[] slots)
@@ -396,13 +408,16 @@ internal sealed class LinearDecimalAggregator<TIn> : TypedLinearAggregator<TIn>
     public override void Fold(object state, ZSet<TIn, Z64> delta)
     {
         var s = (LinearWideCell)state;
+        Int128 nExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in delta)
         {
             var v = _arg(row);
             if (!v.HasValue) continue;
             s.Sum += (Int256)v.GetValueOrDefault().Mantissa * w.Value;
-            s.N = checked(s.N + w.Value);
+            nExact += w.Value;
         }
+
+        s.N = checked((long)(s.N + nExact));
     }
 
     public override void ResultInto(object state, object?[] results, int[] slots)
@@ -439,7 +454,7 @@ internal sealed class LinearDecimalAggregator<TIn> : TypedLinearAggregator<TIn>
 /// <see cref="DistinctValueTable{T}"/>, which counts positive-weight <i>rows</i> and so
 /// needs the trace to see row-level transitions.
 /// </summary>
-internal sealed class DistinctWeightTable<T>
+internal sealed class DistinctWeightTable<T> : IWeightAdder<(T Key, ulong Member)>
     where T : struct
 {
     private const int MinCapacity = 4;
@@ -473,12 +488,14 @@ internal sealed class DistinctWeightTable<T>
         return h == 0 ? 1 : h;
     }
 
-    /// <summary>Add <paramref name="weight"/> to <paramref name="key"/>'s weight for every member in <paramref name="mask"/>.</summary>
-    public void Add(T key, ulong mask, long weight)
+    /// <summary>Add <paramref name="weight"/> to <paramref name="key"/>'s weight for every member in
+    /// <paramref name="mask"/>. Returns the members whose sum would overflow, which are left unchanged
+    /// (#49: <see cref="Settle"/> retries them after the rest of the delta).</summary>
+    public ulong TryAdd(T key, ulong mask, long weight)
     {
         if (weight == 0 || mask == 0)
         {
-            return;
+            return 0;
         }
 
         var hash = Hash(key);
@@ -497,13 +514,19 @@ internal sealed class DistinctWeightTable<T>
         }
 
         var baseIdx = slot * _k;
+        var refused = 0UL;
         while (mask != 0)
         {
             var j = BitOperations.TrailingZeroCount(mask);
             mask &= mask - 1;
             ref var cell = ref _weights[baseIdx + j];
             var before = cell;
-            var after = checked(before + weight);
+            if (!ExactWeights.TryAdd(before, weight, out var after))
+            {
+                refused |= 1UL << j; // a refused cell is non-zero, so the slot stays
+                continue;
+            }
+
             cell = after;
             if (before > 0 != after > 0)
             {
@@ -515,11 +538,36 @@ internal sealed class DistinctWeightTable<T>
         {
             if (_weights[baseIdx + j] != 0)
             {
-                return;
+                return refused;
             }
         }
 
         RemoveAt(slot);
+        return refused;
+    }
+
+    bool IWeightAdder<(T Key, ulong Member)>.TryAdd((T Key, ulong Member) key, long weight) => TryAdd(key.Key, key.Member, weight) == 0;
+
+    /// <summary>Applies the adds a fold deferred, one member at a time, so each member's sum
+    /// overflows only if its total does (<see cref="ExactWeights.Settle"/>).</summary>
+    public void Settle(List<((T Key, ulong Member), Int128 Weight)>? deferred)
+    {
+        if (deferred is null)
+        {
+            return;
+        }
+
+        var single = new List<((T Key, ulong Member), Int128 Weight)>(deferred.Count);
+        foreach (var ((key, mask), weight) in deferred)
+        {
+            for (var m = mask; m != 0; m &= m - 1)
+            {
+                single.Add(((key, m & (0 - m)), weight));
+            }
+        }
+
+        var self = this;
+        ExactWeights.Settle(single, ref self);
     }
 
     public void Write(IBufferWriter<byte> w)
@@ -544,7 +592,7 @@ internal sealed class DistinctWeightTable<T>
             var key = LinearValueCodec<T>.Read(ref r);
             for (var j = 0; j < _k; j++)
             {
-                Add(key, 1UL << j, LinearStateIo.ReadInt64(ref r));
+                _ = TryAdd(key, 1UL << j, LinearStateIo.ReadInt64(ref r)); // each cell once, from 0: it fits
             }
         }
     }
@@ -671,6 +719,7 @@ internal sealed class LinearCountDistinctAggregator<TIn, T> : TypedLinearAggrega
     public override void Fold(object state, ZSet<TIn, Z64> delta)
     {
         var table = (DistinctWeightTable<T>)state;
+        List<((T, ulong), Int128)>? deferred = null;
         foreach (var (row, w) in delta)
         {
             var v = _base(row);
@@ -685,8 +734,13 @@ internal sealed class LinearCountDistinctAggregator<TIn, T> : TypedLinearAggrega
                 }
             }
 
-            table.Add(v.GetValueOrDefault(), mask, w.Value);
+            if (table.TryAdd(v.GetValueOrDefault(), mask, w.Value) is var refused and not 0)
+            {
+                (deferred ??= []).Add(((v.GetValueOrDefault(), refused), w.Value));
+            }
         }
+
+        table.Settle(deferred);
     }
 
     public override void ResultInto(object state, object?[] results, int[] slots)

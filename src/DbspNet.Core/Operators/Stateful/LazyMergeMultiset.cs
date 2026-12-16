@@ -37,7 +37,7 @@ namespace DbspNet.Core.Operators.Stateful;
 /// a reference to the trace's current inner Z-set and must not be retained past
 /// the trace <c>Integrate</c> that mutates that Z-set in place.</para>
 /// </remarks>
-internal sealed class LazyMergeMultiset<T> : IMultiset<T, Z64>
+internal sealed class LazyMergeMultiset<T> : IMultiset<T, Z64>, IExactWeightSum
     where T : notnull
 {
     private readonly ZSet<T, Z64> _before;
@@ -59,7 +59,7 @@ internal sealed class LazyMergeMultiset<T> : IMultiset<T, Z64>
             // Only a fully-cancelled group scans to the end.
             foreach (var (v, bw) in _before)
             {
-                if (!Z64.IsZero(Z64.Add(bw, _delta.WeightOf(v))))
+                if ((Int128)bw.Value + _delta.WeightOf(v).Value != 0) // #49: exact, never raising (order-free)
                 {
                     return false;
                 }
@@ -81,7 +81,10 @@ internal sealed class LazyMergeMultiset<T> : IMultiset<T, Z64>
 
     public Z64 WeightOf(T key) => Z64.Add(_before.WeightOf(key), _delta.WeightOf(key));
 
-    public Z64 SumWeights() => Z64.Add(_before.SumWeights(), _delta.SumWeights());
+    // #49: the before-group's sum may be past the range where before + delta is not.
+    public Z64 SumWeights() => ExactWeights.Narrow(SumWeightsExact());
+
+    public Int128 SumWeightsExact() => ExactWeights.Sum(_before) + _delta.SumWeightsExact();
 
     public IEnumerator<KeyValuePair<T, Z64>> GetEnumerator()
     {
@@ -121,7 +124,7 @@ internal interface ILazyGroup<T>
 /// — a blocked trace's <c>BlockedGroupView</c>, which answers lookups without decoding
 /// (docs/design-flat-trace-state.md §3.5). Same answers; membership is a non-zero weight.
 /// </summary>
-internal sealed class LazyViewMergeMultiset<T> : IMultiset<T, Z64>
+internal sealed class LazyViewMergeMultiset<T> : IMultiset<T, Z64>, IExactWeightSum
     where T : notnull
 {
     private readonly IMultiset<T, Z64> _before;
@@ -133,6 +136,11 @@ internal sealed class LazyViewMergeMultiset<T> : IMultiset<T, Z64>
         _delta = delta;
     }
 
+    // A before-group's weight of one value, exactly (#49): a blocked group sums its levels. An
+    // emptiness test that raised would raise or not by the order it visits the values in.
+    private static Int128 WeightOfExact(IMultiset<T, Z64> before, T value) =>
+        before is Blocks.BlockedGroupView blocked && value is StructuralRow row ? blocked.WeightOfExact(row) : before.WeightOf(value).Value;
+
     public bool IsEmpty
     {
         get
@@ -141,7 +149,7 @@ internal sealed class LazyViewMergeMultiset<T> : IMultiset<T, Z64>
             // survives unless the delta cancels all of it.
             foreach (var (v, dw) in _delta)
             {
-                if (!Z64.IsZero(Z64.Add(dw, _before.WeightOf(v))))
+                if ((Int128)dw.Value + WeightOfExact(_before, v) != 0) // #49: exact, never raising (order-free)
                 {
                     return false;
                 }
@@ -154,7 +162,7 @@ internal sealed class LazyViewMergeMultiset<T> : IMultiset<T, Z64>
 
             foreach (var (v, bw) in _before)
             {
-                if (!Z64.IsZero(Z64.Add(bw, _delta.WeightOf(v))))
+                if ((Int128)bw.Value + _delta.WeightOf(v).Value != 0) // #49: exact, never raising (order-free)
                 {
                     return false;
                 }
@@ -166,7 +174,10 @@ internal sealed class LazyViewMergeMultiset<T> : IMultiset<T, Z64>
 
     public Z64 WeightOf(T key) => Z64.Add(_before.WeightOf(key), _delta.WeightOf(key));
 
-    public Z64 SumWeights() => Z64.Add(_before.SumWeights(), _delta.SumWeights());
+    // #49: the before-group's sum may be past the range where before + delta is not.
+    public Z64 SumWeights() => ExactWeights.Narrow(SumWeightsExact());
+
+    public Int128 SumWeightsExact() => ExactWeights.Sum(_before) + _delta.SumWeightsExact();
 
     public IEnumerator<KeyValuePair<T, Z64>> GetEnumerator()
     {

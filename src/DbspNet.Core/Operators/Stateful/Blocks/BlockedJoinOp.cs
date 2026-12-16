@@ -158,7 +158,7 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
     // left row, right row) at its weight in this term, and raised after both terms only if the
     // pair's weights do not cancel (DeferredResidualErrors): a pair that exists in neither state
     // must not fail the step.
-    private bool Passes(IReadOnlyList<object?> candidate, Z64 weight)
+    private bool Passes(IReadOnlyList<object?> candidate, Z64 leftWeight, Z64 rightWeight)
     {
         try
         {
@@ -166,7 +166,7 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
         }
         catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
         {
-            _residualErrors.Defer(new StructuralRow([.. candidate]), weight, e);
+            _residualErrors.Defer(new StructuralRow([.. candidate]), leftWeight, rightWeight, e);
             return false;
         }
     }
@@ -301,12 +301,12 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
             op._candidate?.Right(value);
             foreach (var (left, leftWeight) in delta)
             {
-                if (op._residual is not null && !op.Passes(op._candidate!.Left(left), Z64.Multiply(leftWeight, weight)))
+                if (op._residual is not null && !op.Passes(op._candidate!.Left(left), leftWeight, weight))
                 {
                     continue;
                 }
 
-                output.Add(op.Emit(key, left, value, null, 0, null), Z64.Multiply(leftWeight, weight));
+                output.AddProduct(op.Emit(key, left, value, null, 0, null), leftWeight, weight);
             }
         }
 
@@ -332,12 +332,12 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
 
             foreach (var (left, leftWeight) in delta)
             {
-                if (op._residual is not null && !op.Passes(op._candidate!.Left(left), Z64.Multiply(leftWeight, weight)))
+                if (op._residual is not null && !op.Passes(op._candidate!.Left(left), leftWeight, weight))
                 {
                     continue;
                 }
 
-                output.Add(op.Emit(key, left, null, block, index, decoded), Z64.Multiply(leftWeight, weight));
+                output.AddProduct(op.Emit(key, left, null, block, index, decoded), leftWeight, weight);
             }
         }
     }
@@ -356,12 +356,12 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
             op._candidate?.Left(value);
             foreach (var (right, rightWeight) in delta)
             {
-                if (op._residual is not null && !op.Passes(op._candidate!.Right(right), Z64.Multiply(weight, rightWeight)))
+                if (op._residual is not null && !op.Passes(op._candidate!.Right(right), weight, rightWeight))
                 {
                     continue;
                 }
 
-                output.Add(op.Emit(key, value, right, null, 0, null), Z64.Multiply(weight, rightWeight));
+                output.AddProduct(op.Emit(key, value, right, null, 0, null), weight, rightWeight);
             }
         }
 
@@ -377,15 +377,30 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
 
                 // The left row is the same for every right row: build it once.
                 var row = op.Emit(key, block, index, null, null!);
-                var total = Z64.Zero;
+                // #49: the right weights summed exactly (|sum| ≤ n · 2^63), and their product with the
+                // left weight added through the builder, which sets aside a product that doesn't fit a
+                // long: it may cancel against another level's or term's, so it is not narrowed here.
+                Int128 rightSum = 0;
                 foreach (var (_, rightWeight) in delta)
                 {
-                    total = Z64.Add(total, Z64.Multiply(weight, rightWeight));
+                    rightSum += rightWeight.Value;
                 }
 
-                if (!Z64.IsZero(total))
+                if (rightSum == 0)
                 {
-                    output.Add(row, total);
+                    return;
+                }
+
+                if (ExactWeights.FitsLong(rightSum))
+                {
+                    output.AddProduct(row, weight, new Z64((long)rightSum));
+                }
+                else
+                {
+                    foreach (var (_, rightWeight) in delta)
+                    {
+                        output.AddProduct(row, weight, rightWeight);
+                    }
                 }
 
                 return;
@@ -413,7 +428,7 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
             StructuralRow? leftRow = null;
             foreach (var (right, rightWeight) in delta)
             {
-                if (op._residual is not null && !op.Passes(op._candidate!.Right(right), Z64.Multiply(weight, rightWeight)))
+                if (op._residual is not null && !op.Passes(op._candidate!.Right(right), weight, rightWeight))
                 {
                     continue;
                 }
@@ -421,7 +436,7 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
                 var row = op._outputMode == BlockedJoinOutput.Left
                     ? leftRow ??= op.Emit(key, block, index, decoded, right)
                     : op.Emit(key, block, index, decoded, right);
-                output.Add(row, Z64.Multiply(weight, rightWeight));
+                output.AddProduct(row, weight, rightWeight);
             }
         }
     }

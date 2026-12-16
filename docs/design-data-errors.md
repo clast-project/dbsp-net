@@ -4,7 +4,8 @@ Phase 3 of [design-robustness.md](design-robustness.md), "Per-error data policy"
 error: a SQL error, a NULL (only where SQL or Feldera says so), or a row in an error output that
 carries the offending row and the reason. Status: **decided 2026-12-13** (Curt: quarantine for Q1, the rest as written); survey taken
 2026-12-13 (`main` @ `1a33c08`; Feldera `origin/main` @ `44cbd0dd6`). PRs 1 (expressions), 2 (ingest) and
-3 (`error_view`, quarantine by default) **built** ("Built", below).
+3 (`error_view`, quarantine by default) **built**, and #49 (order-independent weight and count
+arithmetic) **built** ("Built", below).
 
 ## How the survey was done
 
@@ -376,6 +377,150 @@ change types, a Changelog Delta sink on `error_view`, the pipeline runner's two 
 weight, the WAL, the log's rate limit), and `DbspNetEngineTests` for `/stats`. Mutants: the
 `quarantine-*`, `error-row-*`, `snapshot-policy-*` and `lateness-*` entries in
 `tests/mutants/dataerrors.toml`.
+
+**#49, weight and count arithmetic.** Under signed inputs a weight can be near 2^63, and the
+partial sums of one delta can cross ±2^63 when the total fits. Before #49, weights and counts were
+summed one row at a time. A checked sum then raised or not depending on the order of the rows. An
+unchecked one (`IntegrateOp`'s total, `RangeRankOp`'s nets, the block weights) wrapped silently when
+the total really didn't fit. Every such sum is now *exact, then narrowed once*, as `BigintSum` does
+for SUM: it adds in `Int128` and converts with a checked cast where the total is stored or returned.
+A total that fits is the same in every row order, and one that doesn't is one clean
+`OverflowException` ("Arithmetic operation resulted in an overflow.") on every engine and in the
+batch oracle.
+
+- **The aggregate counts.** COUNT, AVG, STDDEV and SUM's row counts, the window frames' partial
+  counts and the linear aggregates' `N` (`SqlAggregators`, `TypedSqlAggregators`,
+  `TypedLinearAggregators`, Core `CountStarAggregator`): 38 loops, plus SUM's presence count
+  (`SumPresence.Settle`) and the window `PartialSlot`.
+- **Sums over a group or a delta.** `ZSet.SumWeights` (which the batch oracle's group sums use),
+  the lazy merge views (`LazyMergeMultiset`, `LazyViewMergeMultiset`, `MergeViewMultiset`,
+  `SortedRunMultiset`), `BlockedGroupView` (a value's weight across levels too), the window's
+  growing prefix, `SpineZSetTrace.WeightOf`, `PartitionedRankOp.TotalWeight`,
+  `LinearAggregateOp`'s group weight and the parallel output's `RowCount` (`IExactWeightSum`).
+- **The Core totals** named in the issue: `IntegrateOp`'s total, `RangeRankOp`'s nets (every replica
+  narrows every range, so all replicas fail alike), and the block weights in `BlockedDeltas`,
+  `BlockedGroups` and `BlockedZSetTrace`.
+- **The delta builders** (*decided*: one key repeated in a delta, e.g. distinct rows that a
+  projection maps to one key). `ZSetBuilder` sets an add that would overflow aside and retries it
+  at `Build`. This adds no field to the builder: refused adds sit in a static weak table keyed by its
+  store, behind one pending counter, because a second field cost up to 3 B/ev. A pass that applies
+  nothing proves the overflow. A key's deferred adds are netted exactly (as a `BigInteger` if a
+  few products sum past `Int128`, which a plain `Int128` sum would wrap) and the net goes in as
+  long-sized pieces, at most three: from MIN to MAX is a net of 2^64 − 1, more than two longs hold.
+  A spilling store's chunk carries its refused adds into the next
+  chunk, and the store's cross-run sums are exact. Every add counts toward the chunk's spill budget,
+  including those set aside (`SpillIfFull`). A row whose weight doesn't fit a long (a wide join
+  product) is held exactly beside the chunk, one entry a row, until the delta brings it back in
+  range or the build: carried through the chunks, every freeze rewrote a long's worth of every such
+  row (quadratic, PR #56 review). Blocks hold long weights, so these entries can't spill and the
+  chunk budget doesn't bound them (*decided*, Curt 2026-12-15: no cap; a delta would need many
+  rows whose weights are past ±2^63). At the store's build, a carried rest that no chunk can hold
+  first joins its row's wide entry, so the two are bounded together, whatever order the adds came
+  in (PR #57 review). What remains goes in as long-sized pieces, one run each. If the rest is
+  past what the frozen runs could cancel (MAX + runs · 2^63 above, MIN − runs · MAX below: a run can
+  hold MIN), it raises the overflow instead
+  (`ExactWeights.Piece`). Without that bound the forced-spill suite looped forever.
+  `Z64` and `Z64.Add` are unchanged.
+- **Per-value stores folded row by row** (SUM/MIN/MAX/COUNT(DISTINCT) value counts in the typed
+  and signed aggregates) defer an add that would overflow and settle the deferred adds per key.
+- **Join weight products** (`ZSetBuilder.AddProduct`): a pair's product is exact (`Math.BigMul`).
+  A product that doesn't fit a long is held as an exact add until the key's total is built. In
+  `dL ⋈ R + L ⋈ dR` a product can be past the range while the pair's net is not. A residual
+  error held against such a pair (`DeferredResidualErrors`) nets its products exactly too, as a
+  `BigInteger`: a checked product failed the step on a pair at MAX in both terms that exists in
+  neither state (PR #57 review).
+- **The blocked trace's run merges** (`Consolidate`, the giant merge's equal-row sums, the copying
+  and value-hash merges' equal-entry sums, and `CountRows`/`CountRowsAcross`) sum a row's runs
+  exactly and narrow once. The copying merges summed equal entries with a plain `+`, so two runs at
+  MAX and +1 merged to MIN silently (found in the PR #57 review); a partial sum past a long now goes
+  on in `Int128` and the merged row must fit. The counts add a row's managed levels to its runs'
+  exact sum and then narrow it: a count reads every row, so a row past the range is the overflow,
+  as reading it is. A blocked view's count, once read, is kept at each step from an exact probe,
+  with the rows past the range counted beside it: the step never raises for such a row (a later
+  delta may bring it back), and the count raises while any is, whenever it was first read.
+  Statistics (`RetainedRows`) count the rows held and never raise. The parallel `RowCount` sums the
+  shards' exact totals (`IntegrateOp.TotalWeightExact`): a shard's total, unlike a row's part, need
+  not fit alone. A blocked semi-join's hoisted product (a frozen entry against a delta's summed
+  weights) goes through `AddProduct`, not a narrowing.
+- **Emptiness tests** (the lazy merge views' `IsEmpty`, `BlockedGroupView.AnyNonZero`) compare
+  exactly and never raise. They stop at the first non-zero value, so a test that raised on a value
+  whose weight doesn't fit would raise or not depending on the order it visits values in.
+
+Rules this settles (*decided*, Curt 2026-12-14):
+
+- **A group's weight is its COUNT(\*) and must fit a BIGINT.** A group whose total weight is past
+  ±2^63 is an overflow even when its aggregates fit. The emptiness gates use the narrowed sum, and
+  the snapshot manifest stays at 8.
+- **A weight the plan holds must fit, not only the SQL values.** This includes a projected join
+  input's arrangement, a single-query compile's inlined view, a merged run, and a parallel worker's
+  part of a view row. Distinct rows of a join input can merge, under a projection, into a key whose
+  weight doesn't fit while no output row does. A parallel view row's parts can be past the range
+  on one worker while the row fits. Each is a clean `OverflowException` in the engine that holds
+  it. Holding them exactly would need wider weights (Z64 unchanged).
+- **A parallel program raises a view row's overflow when the view is read.** Its row is summed
+  across the workers' shards on read, and checking at the step would need the cross-shard lookups
+  that once cost ivm-bench's extended TPC-DS ~440 s a tick (`ParallelProgramOutput.RowCount`). A view held as blocks sums a row's runs on read too.
+  Both are clean errors at the read (before #49, the blocked-run merge wrapped silently).
+- **Level merges across ticks** (a trace's pairwise merges) are one add per key: exact then
+  checked, not deferred.
+
+**Deviation from Feldera (recorded).** Feldera's weights are `i64` with plain `+`, which wraps in
+release builds, so a weight sum past 2^63 is silently wrong there. Ours is exact and raises when it
+doesn't fit. This goes beyond Feldera, under this doc's "never a silently wrong value" rule.
+
+**The gate.** `RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder` runs on every type
+family with signed streams, in PR CI on the fixed seed (30 programs a family) and nightly in the
+random-programs job (1,000 a family). `WeightOrder.Heavy` plants rows at ±(2^63 − 1 − r), some with
+an opposite partner, so a push's partial sums cross ±2^63 (counted: "pushes whose partial sums
+cross"). It keeps each base row's weight (per push, per tick and integrated) a long. The program
+runs in its generated order and in three reorders (reversed, shuffled) of every push. Every run
+must pass the usual oracle (every engine ≡ the batch oracle, W=1 ≡ W=N), and its digest (each tick's
+views, or the step's error) must equal the generated order's. For #49 the oracle
+(`ProgramOracle.Run(heldWeights: true)`) accepts the outcomes the rules above allow, and the test
+prints how often each occurs:
+
+- every engine overflows on a held weight while the batch oracle has values;
+- an engine that overflows while the others don't is retired. The digest records which engines,
+  and when, so every order must retire the same ones;
+- the batch oracle alone overflows, on a weight it forms and the engines don't: the engines' views
+  are then checked against each other;
+- a view's overflow raised at the read.
+
+Programs that read row positions (ROW_NUMBER, RANK, LIMIT, OFFSET, FETCH, LAG, LEAD) get no heavy
+rows: the batch oracle expands a row into its multiplicity to number it. Neither do DOUBLE programs
+that sum: at those weights float addition doesn't associate. On 14 nightly-sized seeds (400 programs
+a family each) every family passes. Each regression the gate found while it was being built has a
+direct test:
+- `DataErrorTests`: the reproduction in either order and in one tick, a count past MAX, and SUM's
+  row count;
+- `WeightArithmeticTests`: the builder in all six orders, a join product, Core COUNT, `RowCount`, a
+  lazy merge's emptiness, and cross-trace run consolidation.
+
+Mutants: the `weights-*` entries in `tests/mutants/dataerrors.toml`, one per accumulator family.
+Performance (M4 Pro, .NET 10.0.15):
+- **Allocation.** The Nexmark B/ev gate passes, byte for byte as main's (`Int128` adds don't
+  allocate, and refused adds live in a side table, not a builder field).
+- **Time per event**, against main, alternating, 6 processes an arm, push+step only (`decay`
+  pregen, 2M events), `DOTNET_TieredCompilation_CallCountingDelayMs=0`:
+
+  | Query | main | #49 | Δ |
+  |:--|--:|--:|--:|
+  | q4 | 374 ns | 382 ns | +2.1% |
+  | q9 | 345 ns | 345 ns | +0.1% |
+  | q15 | 197 ns | 199 ns | +1.5% |
+  | q16 | 261 ns | 261 ns | −0.2% |
+
+  With tiered PGO off, q4 is the same in both (438 against 437 ns/ev): the change does no extra
+  work per event, and what remains is a profile-guided JIT decision.
+- **Two code shapes this needed.** The first build cost q4 +9%, in about half its processes. Two
+  changes fixed that. `ZSetBuilder.Add` keeps main's shape, with only the overflow case out of
+  line. `AddProduct` multiplies inline when both weights fit in ±2^31, and calls `Math.BigMul` out
+  of line otherwise.
+
+Left out, in #55: the unchecked two-operand key merges in the TOP-K, rank, offset,
+temporal-filter and window operators (one add per key, so not order-dependent, but they wrap when
+the true value doesn't fit); positions (`pos`, `rowsBefore`) and the gate's positional exclusion;
+Core `AvgAggregator`; the sketches' total counts.
 
 ## Decision
 

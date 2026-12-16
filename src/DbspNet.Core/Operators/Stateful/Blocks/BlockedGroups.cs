@@ -1,5 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
@@ -24,6 +25,10 @@ internal sealed class SpillingGroups : IndexedZSetSpillingStore<StructuralRow, S
     private readonly int _parts;
     private readonly List<uint[]> _hashes = []; // newest first, as the trace's runs
 
+    // An entry's weight too wide for a long, kept exactly beside the chunk (#49, as SpillingRows'):
+    // not carried a long's worth a freeze into every chunk, not counted in the budget.
+    private Dictionary<(StructuralRow Key, StructuralRow Value), BigInteger>? _wide;
+
     /// <param name="chunkBytes">Estimated managed bytes at which a chunk freezes sooner (0: entries only, §5.37).</param>
     /// <param name="parts">Builders filled side by side, this one of them: its runs spill at that share
     /// of the usual floor (§5.41).</param>
@@ -38,6 +43,11 @@ internal sealed class SpillingGroups : IndexedZSetSpillingStore<StructuralRow, S
 
     public override void Add(StructuralRow key, StructuralRow value, Z64 weight)
     {
+        if (_wide is not null && HoldWide(key, value, weight.Value, spill: true))
+        {
+            return;
+        }
+
         _chunk.Add(key, value, weight);
         _budget.Added(value, key);
         if (++_entries >= _budget.Limit
@@ -48,12 +58,100 @@ internal sealed class SpillingGroups : IndexedZSetSpillingStore<StructuralRow, S
         }
     }
 
-    private void FreezeChunk()
+    /// <summary>Chunks frozen into runs so far (tests: a stream of exact adds spills too).</summary>
+    internal int FrozenRuns => _hashes.Count;
+
+    public override void AddExact(StructuralRow key, StructuralRow value, Int128 weight)
+    {
+        // The same spill check as Add: a stream of exact adds (wide join products) must not grow
+        // the chunk past the budget either.
+        if (HoldWide(key, value, weight, spill: true))
+        {
+            return;
+        }
+
+        _chunk.AddExact(key, value, weight);
+        _budget.Added(value, key);
+        if (++_entries >= _budget.Limit
+            || (_entries >= MemoryPressure.CriticalStepRows && MemoryPressure.Current == PressureLevel.Critical))
+        {
+            _budget.Freezing(_entries);
+            FreezeChunk();
+        }
+    }
+
+    // As SpillingRows.HoldWide: false if the entry has no wide weight and this add fits a long.
+    private bool HoldWide(StructuralRow key, StructuralRow value, Int128 weight, bool spill)
+    {
+        if (_wide is null || !_wide.TryGetValue((key, value), out var held))
+        {
+            if (ExactWeights.FitsLong(weight))
+            {
+                return false;
+            }
+
+            (_wide ??= [])[(key, value)] = (BigInteger)weight;
+            return true;
+        }
+
+        var sum = held + (BigInteger)weight;
+        if (sum >= long.MinValue && sum <= long.MaxValue)
+        {
+            _wide.Remove((key, value));
+            if (!sum.IsZero)
+            {
+                _chunk.AddExact(key, value, (long)sum);
+                _budget.Added(value, key);
+                ++_entries;
+                if (spill && (_entries >= _budget.Limit
+                    || (_entries >= MemoryPressure.CriticalStepRows && MemoryPressure.Current == PressureLevel.Critical)))
+                {
+                    _budget.Freezing(_entries);
+                    FreezeChunk();
+                }
+            }
+
+            return true;
+        }
+
+        _wide[(key, value)] = sum;
+        return true;
+    }
+
+    // Freezes the chunk into a run; true if some of its adds were carried into the next chunk (#49,
+    // as SpillingRows: the runs' entries are summed exactly when they are read).
+    private bool FreezeChunk(bool final = false)
     {
         var m = StepSpillProfile.Enabled ? StepSpillProfile.Begin() : default;
-        var part = _chunk.Build();
+        var part = _chunk.BuildCarrying(out var carried);
         _chunk = new();
         _entries = 0;
+        List<(StructuralRow Key, StructuralRow Value, Int128 Remaining)>? pieces = null;
+        foreach (var (key, value, weight) in carried ?? [])
+        {
+            // Through the wide weights even at the build, as SpillingRows: a rest meets the entry's
+            // other wide part before the two are bounded.
+            if (!HoldWide(key, value, weight, spill: false))
+            {
+                _chunk.AddExact(key, value, weight);
+                _entries++;
+            }
+        }
+
+        var drained = final && _wide is { Count: > 0 };
+        if (drained)
+        {
+            // No more input can cancel them (the carried rests among them): a piece a round
+            // (ExactWeights.Piece), or past Int128, the overflow.
+            foreach (var ((key, value), held) in _wide!)
+            {
+                (pieces ??= []).Add((key, value, held >= (BigInteger)Int128.MinValue && held <= (BigInteger)Int128.MaxValue
+                    ? (Int128)held : throw new OverflowException()));
+            }
+
+            _wide = null;
+        }
+
         if (!part.IsEmpty)
         {
             // The run's group-key hashes, in its order (the trace sorts by the key's own hash), taken
@@ -74,20 +172,47 @@ internal sealed class SpillingGroups : IndexedZSetSpillingStore<StructuralRow, S
             _hashes.Insert(0, hashes);
         }
 
+        foreach (var (key, value, rest) in pieces ?? [])
+        {
+            var piece = ExactWeights.Piece(rest, _hashes.Count);
+            _chunk.AddExact(key, value, piece);
+            _chunk.AddExact(key, value, rest - piece); // refused beside the piece: carried to the next round
+            _entries += 2;
+        }
+
         if (StepSpillProfile.Enabled)
         {
             StepSpillProfile.End(StepSpillProfile.ChunkFreeze, m);
         }
+
+        return carried is not null || drained;
     }
 
     public override IndexedZSet<StructuralRow, StructuralRow, Z64> Build()
     {
         if (_trace is null && !_alwaysBlocked)
         {
+            // Nothing froze: the wide weights go back into the one chunk, whose build settles them.
+            foreach (var ((key, value), held) in _wide ?? [])
+            {
+                for (var rest = held; !rest.IsZero;)
+                {
+                    var piece = BigInteger.Clamp(rest, (BigInteger)Int128.MinValue, (BigInteger)Int128.MaxValue);
+                    _chunk.AddExact(key, value, (Int128)piece);
+                    rest -= piece;
+                }
+            }
+
+            _wide = null;
             return _chunk.Build();
         }
 
-        FreezeChunk();
+        while (FreezeChunk(final: true))
+        {
+            // each round takes a carried add, or a long-sized piece of one (ExactWeights.Piece bounds
+            // the rest by the runs, so the rounds end)
+        }
+
         if (_trace is not { } trace || BlockedGroups.Create(trace, [.. _hashes], _format) is not { } built)
         {
             return IndexedZSet<StructuralRow, StructuralRow, Z64>.Empty; // nothing added, or every entry cancelled
@@ -561,7 +686,7 @@ internal sealed class BlockedGroups : IndexedZSetExternalStore<StructuralRow, St
             }
 
             var tied = new List<(ITraceBlock Block, int Index, long Weight)>();
-            Dictionary<StructuralRow, (ITraceBlock Block, int Index, long Weight)>? sums = null;
+            Dictionary<StructuralRow, (ITraceBlock Block, int Index, Int128 Weight)>? sums = null;
             while (true)
             {
                 var any = false;
@@ -604,7 +729,8 @@ internal sealed class BlockedGroups : IndexedZSetExternalStore<StructuralRow, St
                     continue;
                 }
 
-                // Entries sharing a value hash: equal rows sum, in first-seen order.
+                // Entries sharing a value hash: equal rows sum, in first-seen order; exactly, then
+                // narrowed once (#49: a delta's adds to a row can sit in several runs).
                 sums ??= [];
                 sums.Clear();
                 var order = new List<StructuralRow>(tied.Count);
@@ -627,7 +753,7 @@ internal sealed class BlockedGroups : IndexedZSetExternalStore<StructuralRow, St
                     var (block, index, weight) = sums[value];
                     if (weight != 0)
                     {
-                        yield return (block, index, value, weight);
+                        yield return (block, index, value, checked((long)weight));
                     }
                 }
             }

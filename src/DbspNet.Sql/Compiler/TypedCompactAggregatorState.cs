@@ -679,9 +679,10 @@ internal sealed class SortedValueCounts<T>
     /// to <paramref name="v"/>'s summed weight (zero when absent) and return the sum. Only a positive
     /// sum is kept, so <see cref="Min"/> and <see cref="Max"/> are the present extremes; the caller
     /// keeps a negative one elsewhere. Not to be mixed with <see cref="Add"/> / <see cref="Remove"/>,
-    /// which count rows.
+    /// which count rows. False, changing nothing, if the sum would overflow (#49: the caller retries
+    /// it after the rest of the delta).
     /// </summary>
-    public long AddPositive(T v, long weight)
+    public bool TryAddPositive(T v, long weight, out long sum)
     {
         var ci = _chunkCount == 1 ? 0 : ChunkFor(v);
         var c = _chunks[ci];
@@ -693,20 +694,25 @@ internal sealed class SortedValueCounts<T>
                 InsertAt(ci, c, ~idx, v, weight);
             }
 
-            return weight;
+            sum = weight;
+            return true;
         }
 
-        var after = checked(c.Entries[idx].Count + weight);
-        if (after <= 0)
+        if (!ExactWeights.TryAdd(c.Entries[idx].Count, weight, out sum))
+        {
+            return false;
+        }
+
+        if (sum <= 0)
         {
             RemoveAt(ci, c, idx);
         }
         else
         {
-            c.Entries[idx].Count = after;
+            c.Entries[idx].Count = sum;
         }
 
-        return after;
+        return true;
     }
 
     // Merge chunk ci into its smaller neighbour when the two fit in half a chunk,

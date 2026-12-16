@@ -12,10 +12,20 @@
 id      = "zset-builder-keeps-zero-sum"
 file    = "src/DbspNet.Core/Collections/ZSetBuilder.cs"
 find    = '''
-                var total = TWeight.Add(had, weight);
+                if (!TryCombine(had, weight, out var total))
+                {
+                    Refuse(_store!, key, weight);
+                    return;
+                }
+
                 if (TWeight.IsZero(total))'''
 replace = '''
-                var total = TWeight.Add(had, weight);
+                if (!TryCombine(had, weight, out var total))
+                {
+                    Refuse(_store!, key, weight);
+                    return;
+                }
+
                 if (Environment.ProcessorCount < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Collections.ZSetTests|FullyQualifiedName~DbspNet.Tests.Algebra"
 expect  = "killed"
@@ -218,7 +228,7 @@ expect  = "killed"
 [[mutant]]
 id      = "join-weight-not-multiplied"
 file    = "src/DbspNet.Core/Operators/Stateful/IncrementalJoinCore.cs"
-find    = "output.Add(outRow, TWeight.Multiply(aw, bw));"
+find    = "output.AddProduct(outRow, aw, bw);"
 replace = "output.Add(outRow, aw);"
 count   = 2
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalJoinTests|FullyQualifiedName~DbspNet.Tests.Operators.SignedWeightOperatorTests"
@@ -235,7 +245,7 @@ expect  = "killed"
 [[mutant]]
 id      = "deferred-error-raised-when-cancelled"
 file    = "src/DbspNet.Core/Operators/Stateful/DeferredResidualErrors.cs"
-find    = "if (!TWeight.IsZero(held.Weight))"
+find    = "if (typeof(TWeight) == typeof(Z64) ? !held.Exact.IsZero : !TWeight.IsZero(held.Weight))"
 replace = "if (Environment.ProcessorCount > 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalJoinTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.RandomProgramFindingsTests"
 expect  = "killed"
@@ -243,8 +253,8 @@ expect  = "killed"
 [[mutant]]
 id      = "deferred-weights-not-summed"
 file    = "src/DbspNet.Core/Operators/Stateful/DeferredResidualErrors.cs"
-find    = "? (TWeight.Add(held.Weight, weight), held.Error)"
-replace = "? (weight, held.Error)"
+find    = "? (held.Weight, held.Exact + product, held.Error)"
+replace = "? (held.Weight, product, held.Error)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalJoinTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.RandomProgramFindingsTests"
 expect  = "killed"
 
@@ -283,16 +293,16 @@ expect  = "killed"
 [[mutant]]
 id      = "blocked-join-defers-at-unit-weight"
 file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedJoinOp.cs"
-find    = "_residualErrors.Defer(new StructuralRow([.. candidate]), weight, e);"
-replace = "_residualErrors.Defer(new StructuralRow([.. candidate]), Z64.One, e);"
+find    = "_residualErrors.Defer(new StructuralRow([.. candidate]), leftWeight, rightWeight, e);"
+replace = "_residualErrors.Defer(new StructuralRow([.. candidate]), Z64.One, Z64.One, e);"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.RandomProgramFindingsTests|FullyQualifiedName~DbspNet.Tests.Sql.BlockedJoinTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "blocked-join-key-output-ignores-trace-weight"
 file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedJoinOp.cs"
-find    = "total = Z64.Add(total, Z64.Multiply(weight, rightWeight));"
-replace = "total = Z64.Add(total, rightWeight);"
+find    = "output.AddProduct(row, weight, new Z64((long)rightSum));"
+replace = "output.Add(row, new Z64((long)rightSum));"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.BlockedJoinTests|FullyQualifiedName~DbspNet.Tests.Sql.JoinColumnPruningTests|FullyQualifiedName~DbspNet.Tests.Sql.SemiJoinNarrowingTests"
 expect  = "killed"
 

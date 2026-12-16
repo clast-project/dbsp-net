@@ -18,9 +18,9 @@ find    = '''
                 continue;
             }
 
-            total = checked(total + w.Value);'''
+            totalExact += w.Value;'''
 replace = '''
-            total = checked(total + w.Value);'''
+            totalExact += w.Value;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomQueryPbtTests|FullyQualifiedName~DbspNet.Tests.Sql.WindowAggregateTests"
 expect  = "killed"
 
@@ -33,9 +33,9 @@ find    = '''
                 continue;
             }
 
-            s.Count = checked(s.Count + w.Value);'''
+            countExact += w.Value;'''
 replace = '''
-            s.Count = checked(s.Count + w.Value);'''
+            countExact += w.Value;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
 
@@ -52,14 +52,16 @@ id      = "sql-countstar-ignores-retraction"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
 find    = '''
         var s = state as CountState ?? new CountState();
+        Int128 countExact = 0; // #49: summed exactly, narrowed once
         foreach (var (_, w) in delta)
         {
-            s.Count = checked(s.Count + w.Value);'''
+            countExact += w.Value;'''
 replace = '''
         var s = state as CountState ?? new CountState();
+        Int128 countExact = 0; // #49: summed exactly, narrowed once
         foreach (var (_, w) in delta)
         {
-            s.Count += Math.Abs(w.Value);'''
+            countExact += Math.Abs(w.Value);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
 
@@ -150,10 +152,10 @@ id      = "sql-avg-double-update-ignores-retraction"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
 find    = '''
                 s.Sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
-                s.NonNullCount = checked(s.NonNullCount + w.Value);'''
+                nonNullCountExact += w.Value;'''
 replace = '''
                 s.Sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
-                s.NonNullCount += 1;'''
+                nonNullCountExact += 1;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
 
@@ -200,8 +202,8 @@ expect  = "killed"
 [[mutant]]
 id      = "sql-composite-gate-off-partial"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
-find    = "if (p.Total == 0)"
-replace = "if (p.Total == 0 && Environment.ProcessorCount < 0)"
+find    = "if (checked((long)p.Total) == 0)"
+replace = "if (checked((long)p.Total) == 0 && Environment.ProcessorCount < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WindowFrameAggregateTests"
 expect  = "killed"
 
@@ -228,8 +230,8 @@ expect  = "killed"
 [[mutant]]
 id      = "typed-count-nullable-counts-null"
 file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
-find    = "if (_hasValue(row)) s = checked(s + w.Value);"
-replace = "s = checked(s + w.Value);"
+find    = "if (_hasValue(row)) countExact += w.Value;"
+replace = "countExact += w.Value;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
 
@@ -290,8 +292,8 @@ expect  = "killed"
 [[mutant]]
 id      = "linear-count-counts-null"
 file    = "src/DbspNet.Sql/Compiler/TypedLinearAggregators.cs"
-find    = "if (_hasValue is null || _hasValue(row)) s.N = checked(s.N + w.Value);"
-replace = "s.N = checked(s.N + w.Value);"
+find    = "if (_hasValue is null || _hasValue(row)) nExact += w.Value;"
+replace = "nExact += w.Value;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
 
@@ -996,14 +998,14 @@ file    = "src/DbspNet.Sql/Compiler/SignedPresenceAggregators.cs"
 find    = '''
         if (before > 0 == after > 0)
         {
-            return;
+            return true;
         }
 
         if (after > 0)'''
 replace = '''
         if ((before != 0) == (after != 0))
         {
-            return;
+            return true;
         }
 
         if (after != 0)'''
@@ -1014,8 +1016,8 @@ expect  = "killed"
 [[mutant]]
 id      = "sorted-run-keeps-negative"
 file    = "src/DbspNet.Sql/Compiler/TypedCompactAggregatorState.cs"
-find    = "        if (after <= 0)"
-replace = "        if (after == 0)"
+find    = "        if (sum <= 0)"
+replace = "        if (sum == 0)"
 tests   = "FullyQualifiedName~SignedPresenceTests|FullyQualifiedName~CompactAggregatorStateTests.SignedPositiveRun"
 expect  = "killed"
 
@@ -1070,11 +1072,11 @@ file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
 find    = '''
         if (summedWeight)
         {
-            presence = checked(presence + w);'''
+            summed += w;'''
 replace = '''
         if (Environment.ProcessorCount < 0)
         {
-            presence = checked(presence + w);'''
+            summed += w;'''
 tests   = "FullyQualifiedName~SignedPresenceTests"
 expect  = "killed"
 

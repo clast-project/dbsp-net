@@ -55,6 +55,10 @@ public sealed class IntegratedViewHandle<TRow> : IDetachablePort
     /// once first read: the first read sums the view, later ones are O(1).</summary>
     public long TotalWeight => Op.TotalWeight;
 
+    /// <summary><see cref="TotalWeight"/> unnarrowed (#49: a shard's total can be past the range
+    /// when the view's, summed across shards, isn't).</summary>
+    internal Int128 TotalWeightExact => Op.TotalWeightExact;
+
     /// <summary>Whether <see cref="TotalWeight"/> is kept current, so reading it is O(1).</summary>
     internal bool TotalWeightTracked => Op.TotalWeightTracked;
 

@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Collections;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
@@ -151,6 +152,14 @@ internal sealed class SpillingRows : ZSetSpillingStore<StructuralRow, Z64>
     private List<uint[]> _hashes = []; // newest first, as the trace's runs
     private long _frozen;
 
+    // A row's weight too wide for a long (#49: a join product past 2^63, or a carried rest no chunk
+    // holds), kept exactly beside the chunk until the delta brings it back in range or the build. In
+    // a chunk it would be carried into every next one, a long's worth a freeze: with many such rows,
+    // every freeze rewrote all of them (quadratic) for runs no read needs. One entry a row, not
+    // counted in the chunk's budget: blocks hold long weights, so these can't spill. A BigInteger, as
+    // a few products near 2^126 can sum past Int128 and still cancel; only these rows pay for it.
+    private Dictionary<StructuralRow, BigInteger>? _wide;
+
     /// <param name="chunkRows">Managed rows at which a chunk freezes into a run.</param>
     /// <param name="alwaysBlocked">Build block backed even when nothing froze (the forced mode, and a
     /// sum with a block-backed set).</param>
@@ -171,18 +180,16 @@ internal sealed class SpillingRows : ZSetSpillingStore<StructuralRow, Z64>
         _chunk = new ZSetBuilder<StructuralRow, Z64>(_capacity);
     }
 
-    public override int Count => (int)Math.Min(_chunk.Count + _frozen, int.MaxValue);
+    public override int Count => (int)Math.Min(_chunk.Count + _frozen + (_wide?.Count ?? 0), int.MaxValue);
 
     public override void Add(StructuralRow key, Z64 weight)
     {
         var m = StepSpillProfile.Enabled ? StepSpillProfile.Begin() : default;
-        _chunk.Add(key, weight);
-        _budget.Added(key, null);
-        if (_chunk.Count >= _budget.Limit
-            || (_chunk.Count >= MemoryPressure.CriticalStepRows && MemoryPressure.Current == PressureLevel.Critical))
+        if (_wide is null || !HoldWide(key, weight.Value, spill: true))
         {
-            _budget.Freezing(_chunk.Count);
-            FreezeChunk();
+            _chunk.Add(key, weight);
+            _budget.Added(key, null);
+            SpillIfFull();
         }
 
         if (StepSpillProfile.Enabled)
@@ -191,25 +198,144 @@ internal sealed class SpillingRows : ZSetSpillingStore<StructuralRow, Z64>
         }
     }
 
-    private void FreezeChunk()
+    public override void AddExact(StructuralRow key, Int128 weight)
     {
-        var m = StepSpillProfile.Enabled ? StepSpillProfile.Begin() : default;
-        FreezeChunkCore();
-        if (StepSpillProfile.Enabled)
-        {
-            StepSpillProfile.End(StepSpillProfile.ChunkFreeze, m);
-        }
-    }
-
-    private void FreezeChunkCore()
-    {
-        var part = _chunk.Build();
-        _chunk = new ZSetBuilder<StructuralRow, Z64>(_capacity);
-        if (part.IsEmpty)
+        // The same spill check as Add: a stream of exact adds (wide join products) must not grow
+        // the chunk past the budget either.
+        if (HoldWide(key, weight, spill: true))
         {
             return;
         }
 
+        _chunk.AddExact(key, weight);
+        _budget.Added(key, null);
+        SpillIfFull();
+    }
+
+    // Adds weight to the row's wide weight, if it has one, or holds it as one if it doesn't fit a
+    // long; false if neither (the caller adds it to the chunk). A wide weight back in a long's range
+    // goes into the chunk (spilling if that fills it, except mid-freeze).
+    private bool HoldWide(StructuralRow key, Int128 weight, bool spill)
+    {
+        if (_wide is null || !_wide.TryGetValue(key, out var held))
+        {
+            if (ExactWeights.FitsLong(weight))
+            {
+                return false;
+            }
+
+            (_wide ??= [])[key] = (BigInteger)weight;
+            return true;
+        }
+
+        var sum = held + (BigInteger)weight;
+        if (sum >= long.MinValue && sum <= long.MaxValue)
+        {
+            _wide.Remove(key);
+            if (!sum.IsZero)
+            {
+                _chunk.AddExact(key, (long)sum);
+                _budget.Added(key, null);
+                if (spill)
+                {
+                    SpillIfFull();
+                }
+            }
+
+            return true;
+        }
+
+        _wide[key] = sum;
+        return true;
+    }
+
+    // Freezes the chunk once its entries reach the budget (or the critical-pressure floor). An add
+    // that overflows its key, or an exact one past a long, is set aside rather than counted in the
+    // chunk (#49), so the adds set aside since the last freeze count too; one read of a static
+    // counter while none is. The carried adds a freeze couldn't settle don't: every add after it
+    // would freeze again.
+    private void SpillIfFull()
+    {
+        var entries = _chunk.Count + _chunk.RefusedCount - _carriedRefused;
+        if (entries >= _budget.Limit
+            || (entries >= MemoryPressure.CriticalStepRows && MemoryPressure.Current == PressureLevel.Critical))
+        {
+            _budget.Freezing(entries);
+            FreezeChunk();
+        }
+    }
+
+    private int _carriedRefused;
+
+    /// <summary>Chunks frozen into runs so far (tests: a stream of exact adds spills too).</summary>
+    internal int FrozenRuns => _hashes.Count;
+
+    // Freezes the chunk into a run; true if some of its adds were carried into the next chunk.
+    private bool FreezeChunk(bool final = false)
+    {
+        var m = StepSpillProfile.Enabled ? StepSpillProfile.Begin() : default;
+        var carried = FreezeChunkCore(final);
+        if (StepSpillProfile.Enabled)
+        {
+            StepSpillProfile.End(StepSpillProfile.ChunkFreeze, m);
+        }
+
+        return carried;
+    }
+
+    private bool FreezeChunkCore(bool final)
+    {
+        // #49: a chunk is part of a delta, so an add to a row whose total doesn't fit in this chunk
+        // moves to the next one (the rest of the delta may bring it back in range); the runs' rows
+        // are summed exactly when they are read, and narrowed there.
+        var part = _chunk.BuildCarrying(out var carried);
+        _chunk = new ZSetBuilder<StructuralRow, Z64>(_capacity);
+        List<(StructuralRow Row, Int128 Remaining)>? pieces = null;
+        foreach (var (row, weight) in carried ?? [])
+        {
+            // Through the wide weights even at the build: a rest no chunk holds must meet its row's
+            // other wide part (an inverse product) before the two are bounded, or the order the adds
+            // came in decides whether the build raises.
+            if (!HoldWide(row, weight, spill: false))
+            {
+                _chunk.AddExact(row, weight);
+            }
+        }
+
+        var drained = final && _wide is { Count: > 0 };
+        if (drained)
+        {
+            // No more input can cancel them (the carried rests among them): a piece a round
+            // (ExactWeights.Piece), or past Int128 (no runs bring that back), the overflow.
+            foreach (var (row, held) in _wide!)
+            {
+                (pieces ??= []).Add((row, held >= (BigInteger)Int128.MinValue && held <= (BigInteger)Int128.MaxValue
+                    ? (Int128)held : throw new OverflowException()));
+            }
+
+            _wide = null;
+        }
+
+        if (!part.IsEmpty)
+        {
+            FreezePart(part);
+        }
+
+        foreach (var (row, rest) in pieces ?? [])
+        {
+            var piece = ExactWeights.Piece(rest, _hashes.Count);
+            _chunk.AddExact(row, piece);
+            _chunk.AddExact(row, rest - piece); // refused beside the piece: carried to the next round
+        }
+
+        // The carried adds the new chunk set aside again are not new entries: a freeze can't settle
+        // them, so counting them would freeze on every add after.
+        _carriedRefused = _chunk.RefusedCount;
+        return carried is not null || drained;
+    }
+
+    private void FreezePart(ZSet<StructuralRow, Z64> part)
+    {
         // The run's hashes, in its order (the trace sorts by the row's own hash, as here), taken before
         // the freeze: a spill inside it makes the blocks file-backed.
         var hashes = new uint[part.Count];
@@ -233,10 +359,16 @@ internal sealed class SpillingRows : ZSetSpillingStore<StructuralRow, Z64>
     {
         if (_trace is null && !_alwaysBlocked)
         {
+            ReturnWideToChunk();
             return _chunk.Build();
         }
 
-        FreezeChunk();
+        while (FreezeChunk(final: true))
+        {
+            // each round takes a carried add, or a long-sized piece of one (ExactWeights.Piece bounds
+            // the rest by the runs, so the rounds end)
+        }
+
         var trace = _trace;
         var hashes = _hashes;
         _trace = null;
@@ -250,9 +382,33 @@ internal sealed class SpillingRows : ZSetSpillingStore<StructuralRow, Z64>
         return new ZSet<StructuralRow, Z64>(built);
     }
 
+    // Nothing froze: the wide weights go back into the one chunk, whose build settles them exactly
+    // (and raises for a row whose total doesn't fit).
+    private void ReturnWideToChunk()
+    {
+        foreach (var (row, held) in _wide ?? [])
+        {
+            for (var rest = held; !rest.IsZero;)
+            {
+                var piece = BigInteger.Clamp(rest, (BigInteger)Int128.MinValue, (BigInteger)Int128.MaxValue);
+                _chunk.AddExact(row, (Int128)piece);
+                rest -= piece;
+            }
+        }
+
+        _wide = null;
+    }
+
     public override void Reset()
     {
+        if (_chunk.RefusedCount > 0)
+        {
+            _chunk.Reset(); // drops its set-aside adds, so builders stop paying the table lookup
+        }
+
         _chunk = new ZSetBuilder<StructuralRow, Z64>(_capacity);
+        _carriedRefused = 0;
+        _wide = null;
         _trace = null;
         _hashes = [];
         _frozen = 0;
@@ -401,7 +557,7 @@ internal sealed class BlockedRows : ZSetExternalStore<StructuralRow, Z64>
             part.Trace.Probe(key, ref sum);
         }
 
-        weight = new Z64(sum.Weight);
+        weight = ExactWeights.Narrow(sum.Weight);
         if (StepSpillProfile.Enabled)
         {
             StepSpillProfile.End(StepSpillProfile.Probe, m);
@@ -455,7 +611,7 @@ internal sealed class BlockedRows : ZSetExternalStore<StructuralRow, Z64>
             {
                 if (w != 0)
                 {
-                    yield return new(row, new Z64(w));
+                    yield return new(row, ExactWeights.Narrow(w));
                 }
             }
         }
@@ -533,9 +689,10 @@ internal sealed class BlockedRows : ZSetExternalStore<StructuralRow, Z64>
             : ZSet<StructuralRow, Z64>.Empty;
     }
 
+    // A row's weight across the parts: exactly, then narrowed once (#49).
     private struct Sum : ITraceVisitor
     {
-        public long Weight;
+        public Int128 Weight;
         public bool Found;
 
         public void Row(StructuralRow value, Z64 weight)
@@ -626,10 +783,11 @@ internal sealed class BlockedRows : ZSetExternalStore<StructuralRow, Z64>
             return e - p;
         }
 
-        // The entries of hash across the tied runs, decoded and summed by row.
-        public Dictionary<StructuralRow, long> Sum(List<int> tied, uint hash)
+        // The entries of hash across the tied runs, decoded and summed by row: exactly (#49: a delta's
+        // adds to a row can sit in several runs); a reader narrows the sum.
+        public Dictionary<StructuralRow, Int128> Sum(List<int> tied, uint hash)
         {
-            var sums = new Dictionary<StructuralRow, long>();
+            var sums = new Dictionary<StructuralRow, Int128>();
             foreach (var r in tied.ToArray())
             {
                 var c = Cursors[r];

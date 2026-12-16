@@ -265,17 +265,17 @@ public sealed class ParallelProgramOutput
             if (_shards.Count > 1 && _shards.Any(static s => !s.TotalWeightTracked))
             {
                 // Workers are parked between steps; each sums its own shard.
-                var totals = new long[_shards.Count];
-                _circuit.RunDataParallel((w, _) => totals[w] = _shards[w].TotalWeight);
+                var totals = new Int128[_shards.Count];
+                _circuit.RunDataParallel((w, _) => totals[w] = _shards[w].TotalWeightExact);
             }
 
-            long total = 0;
+            Int128 total = 0; // #49: summed exactly, narrowed once (a shard's total may not fit alone)
             foreach (var shard in _shards)
             {
-                total += shard.TotalWeight;
+                total += shard.TotalWeightExact;
             }
 
-            return total;
+            return checked((long)total);
         }
     }
 

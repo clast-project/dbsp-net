@@ -59,9 +59,9 @@ internal static class ResidualOuterJoin
         {
             foreach (var (rv, rw) in right)
             {
-                if (Passes(residual, key, lv, rv, TWeight.Multiply(lw, rw), errors))
+                if (Passes(residual, key, lv, rv, lw, rw, errors))
                 {
-                    output.Add(combine(key, lv, rv), TWeight.Multiply(lw, rw));
+                    output.AddProduct(combine(key, lv, rv), lw, rw);
                 }
             }
         }
@@ -162,7 +162,7 @@ internal static class ResidualOuterJoin
     }
 
     private static bool Passes<TKey, TLeft, TRight, TWeight>(
-        Func<TKey, TLeft, TRight, bool> residual, TKey key, TLeft left, TRight right, TWeight weight, DeferredResidualErrors<TWeight>? errors)
+        Func<TKey, TLeft, TRight, bool> residual, TKey key, TLeft left, TRight right, TWeight leftWeight, TWeight rightWeight, DeferredResidualErrors<TWeight>? errors)
         where TWeight : struct, IZRing<TWeight>
     {
         if (errors is null)
@@ -176,7 +176,7 @@ internal static class ResidualOuterJoin
         }
         catch (Exception e) when (DeferredResidualErrors<TWeight>.IsDataError(e))
         {
-            errors.Defer((key, left, right), weight, e);
+            errors.Defer((key, left, right), leftWeight, rightWeight, e);
             return false;
         }
     }

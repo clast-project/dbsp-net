@@ -1176,7 +1176,7 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
     /// them enumerated. Rows are distinct, so no consolidation is needed. One enumerator is reused;
     /// an enumeration started while it is in use gets its own.
     /// </summary>
-    private sealed class SideView(bool old) : IMultiset<TInRow, Z64>, IEnumerator<KeyValuePair<TInRow, Z64>>
+    private sealed class SideView(bool old) : IMultiset<TInRow, Z64>, IEnumerator<KeyValuePair<TInRow, Z64>>, IExactWeightSum
     {
         private static readonly List<Entry> None = [];
         private List<Entry> _rows = None;
@@ -1221,15 +1221,17 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
             return new Z64(0);
         }
 
-        public Z64 SumWeights()
+        public Z64 SumWeights() => ExactWeights.Narrow(SumWeightsExact());
+
+        public Int128 SumWeightsExact()
         {
-            long sum = 0;
+            Int128 sum = 0; // #49: exact; a wrapped long could read as zero
             foreach (var e in _rows)
             {
                 sum += W(e);
             }
 
-            return new Z64(sum);
+            return sum;
         }
 
         public IEnumerator<KeyValuePair<TInRow, Z64>> GetEnumerator()
@@ -1285,11 +1287,11 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
     /// two things an incremental <see cref="IAggregator{TInRow,TAgg}.Update"/>
     /// reads), so folding a whole partition is linear — unlike rebuilding a fresh
     /// Z-set per row.</summary>
-    private sealed class GrowingMultiset<TRow> : IMultiset<TRow, Z64>
+    private sealed class GrowingMultiset<TRow> : IMultiset<TRow, Z64>, IExactWeightSum
         where TRow : notnull
     {
         private readonly Dictionary<TRow, long> _entries = new();
-        private long _sum;
+        private Int128 _sum; // #49: exact over the partition's prefix, narrowed by SumWeights
 
         public void Add(TRow row, long weight)
         {
@@ -1311,7 +1313,9 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
 
         public Z64 WeightOf(TRow key) => _entries.TryGetValue(key, out var w) ? new Z64(w) : new Z64(0);
 
-        public Z64 SumWeights() => new Z64(_sum);
+        public Z64 SumWeights() => ExactWeights.Narrow(_sum);
+
+        public Int128 SumWeightsExact() => _sum;
 
         public IEnumerator<KeyValuePair<TRow, Z64>> GetEnumerator()
         {

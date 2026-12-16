@@ -91,7 +91,7 @@ internal abstract class SqlAggregator
 /// <summary>One aggregate's partial accumulator (§3.15): a count, or the best value so far.</summary>
 internal sealed class PartialSlot
 {
-    public long Count;
+    public Int128 Count; // #49: exact across the frame's rows and combines, narrowed by PartialResult
     public object? Best;
 
     public PartialSlot Clone() => new() { Count = Count, Best = Best };
@@ -114,15 +114,18 @@ internal sealed class SqlCountStarAggregator : SqlAggregator
 
     public override void PartialCombine(PartialSlot earlier, PartialSlot later) => earlier.Count += later.Count;
 
-    public override object? PartialResult(PartialSlot acc) => acc.Count;
+    public override object? PartialResult(PartialSlot acc) => checked((long)acc.Count);
 
     public override object? Compute(IMultiset<StructuralRow, Z64> rows)
     {
         var total = 0L;
+        Int128 totalExact = 0; // #49: summed exactly, narrowed once
         foreach (var (_, w) in rows)
         {
-            total = checked(total + w.Value);
+            totalExact += w.Value;
         }
+
+        total = checked((long)(total + totalExact));
 
         return total;
     }
@@ -134,10 +137,13 @@ internal sealed class SqlCountStarAggregator : SqlAggregator
         IMultiset<StructuralRow, Z64> after)
     {
         var s = state as CountState ?? new CountState();
+        Int128 countExact = 0; // #49: summed exactly, narrowed once
         foreach (var (_, w) in delta)
         {
-            s.Count = checked(s.Count + w.Value);
+            countExact += w.Value;
         }
+
+        s.Count = checked((long)(s.Count + countExact));
 
         state = s;
         return s.Count;
@@ -169,7 +175,7 @@ internal sealed class SqlCountAggregator : SqlAggregator
 
     public override void PartialCombine(PartialSlot earlier, PartialSlot later) => earlier.Count += later.Count;
 
-    public override object? PartialResult(PartialSlot acc) => acc.Count;
+    public override object? PartialResult(PartialSlot acc) => checked((long)acc.Count);
 
     private sealed class CountState
     {
@@ -179,6 +185,7 @@ internal sealed class SqlCountAggregator : SqlAggregator
     public override object? Compute(IMultiset<StructuralRow, Z64> rows)
     {
         var total = 0L;
+        Int128 totalExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in rows)
         {
             if (_argExtract(row) is null)
@@ -186,8 +193,10 @@ internal sealed class SqlCountAggregator : SqlAggregator
                 continue;
             }
 
-            total = checked(total + w.Value);
+            totalExact += w.Value;
         }
+
+        total = checked((long)(total + totalExact));
 
         return total;
     }
@@ -199,6 +208,7 @@ internal sealed class SqlCountAggregator : SqlAggregator
         IMultiset<StructuralRow, Z64> after)
     {
         var s = state as CountState ?? new CountState();
+        Int128 countExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in delta)
         {
             if (_argExtract(row) is null)
@@ -206,8 +216,10 @@ internal sealed class SqlCountAggregator : SqlAggregator
                 continue;
             }
 
-            s.Count = checked(s.Count + w.Value);
+            countExact += w.Value;
         }
+
+        s.Count = checked((long)(s.Count + countExact));
 
         state = s;
         return s.Count;
@@ -291,6 +303,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
                     Int128 sum = 0;
                     var any = false;
                     long n = 0;
+                    Int128 nExact = 0; // #49: summed exactly, narrowed once
                     foreach (var (row, w) in rows)
                     {
                         var v = _argExtract(row);
@@ -301,8 +314,10 @@ internal sealed class SqlSumAggregator : SqlAggregator
 
                         sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);
                         any = true;
-                        n = checked(n + w.Value);
+                        nExact += w.Value;
                     }
+
+                    n = checked((long)(n + nExact));
 
                     return SumPresence.Present(_summedWeight, any, n) ? BigintSum.Result(sum) : null;
                 }
@@ -312,6 +327,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
                     double sum = 0;
                     var any = false;
                     long n = 0;
+                    Int128 nExact = 0; // #49: summed exactly, narrowed once
                     foreach (var (row, w) in rows)
                     {
                         var v = _argExtract(row);
@@ -322,8 +338,10 @@ internal sealed class SqlSumAggregator : SqlAggregator
 
                         sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
                         any = true;
-                        n = checked(n + w.Value);
+                        nExact += w.Value;
                     }
+
+                    n = checked((long)(n + nExact));
 
                     return SumPresence.Present(_summedWeight, any, n) ? sum : null;
                 }
@@ -333,6 +351,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
                     Int256 sum = Int256.Zero;
                     var any = false;
                     long n = 0;
+                    Int128 nExact = 0; // #49: summed exactly, narrowed once
                     foreach (var (row, w) in rows)
                     {
                         var v = _argExtract(row);
@@ -345,8 +364,10 @@ internal sealed class SqlSumAggregator : SqlAggregator
                         // long weight widens implicitly. No silent wrap.
                         sum += (Int256)((Decimal128)v).Mantissa * w.Value;
                         any = true;
-                        n = checked(n + w.Value);
+                        nExact += w.Value;
                     }
+
+                    n = checked((long)(n + nExact));
 
                     return SumPresence.Present(_summedWeight, any, n) ? (object)NarrowSum(sum) : null;
                 }
@@ -367,6 +388,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
             case SqlBigintType:
                 {
                     var s = state as SumStateLong ?? new SumStateLong();
+                    Int128 summed = 0; // #49: the summed presence, exact over the delta
                     foreach (var (row, w) in delta)
                     {
                         var v = _argExtract(row);
@@ -376,8 +398,10 @@ internal sealed class SqlSumAggregator : SqlAggregator
                         }
 
                         s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);
-                        SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, row, w.Value, after);
+                        SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, ref summed, row, w.Value, after);
                     }
+
+                    SumPresence.Settle(ref s.DistinctNonNullRows, summed);
 
                     state = s;
                     return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)BigintSum.Result(s.Sum) : null;
@@ -386,6 +410,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
             case SqlDoubleType:
                 {
                     var s = state as SumStateDouble ?? new SumStateDouble();
+                    Int128 summed = 0; // #49: the summed presence, exact over the delta
                     foreach (var (row, w) in delta)
                     {
                         var v = _argExtract(row);
@@ -395,8 +420,10 @@ internal sealed class SqlSumAggregator : SqlAggregator
                         }
 
                         s.Sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
-                        SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, row, w.Value, after);
+                        SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, ref summed, row, w.Value, after);
                     }
+
+                    SumPresence.Settle(ref s.DistinctNonNullRows, summed);
 
                     state = s;
                     return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)s.Sum : null;
@@ -405,6 +432,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
             case SqlDecimalType:
                 {
                     var s = state as SumStateDecimal128 ?? new SumStateDecimal128();
+                    Int128 summed = 0; // #49: the summed presence, exact over the delta
                     foreach (var (row, w) in delta)
                     {
                         var v = _argExtract(row);
@@ -414,8 +442,10 @@ internal sealed class SqlSumAggregator : SqlAggregator
                         }
 
                         s.Sum += (Int256)((Decimal128)v).Mantissa * w.Value;
-                        SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, row, w.Value, after);
+                        SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, ref summed, row, w.Value, after);
                     }
+
+                    SumPresence.Settle(ref s.DistinctNonNullRows, summed);
 
                     state = s;
                     return SumPresence.Present(_summedWeight, s.DistinctNonNullRows)
@@ -690,6 +720,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         {
             Int128 sum = 0;
             long count = 0;
+            Int128 countExact = 0; // #49: summed exactly, narrowed once
             foreach (var (row, w) in rows)
             {
                 var v = _argExtract(row);
@@ -699,8 +730,10 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                 }
 
                 sum = BigintSum.Add(sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);
-                count = checked(count + w.Value);
+                countExact += w.Value;
             }
+
+            count = checked((long)(count + countExact));
 
             return FinishInteger(sum, count);
         }
@@ -709,6 +742,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         {
             Int256 sum = Int256.Zero;
             long count = 0;
+            Int128 countExact = 0; // #49: summed exactly, narrowed once
             foreach (var (row, w) in rows)
             {
                 var v = _argExtract(row);
@@ -718,8 +752,10 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                 }
 
                 sum += (Int256)((Decimal128)v).Mantissa * w.Value;
-                count = checked(count + w.Value);
+                countExact += w.Value;
             }
+
+            count = checked((long)(count + countExact));
 
             // Result scale matches input column scale; integer-divide the
             // accumulator by count (truncating) before narrowing back to
@@ -732,6 +768,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         {
             double sum = 0;
             long count = 0;
+            Int128 countExact = 0; // #49: summed exactly, narrowed once
             foreach (var (row, w) in rows)
             {
                 var v = _argExtract(row);
@@ -741,8 +778,10 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                 }
 
                 sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
-                count = checked(count + w.Value);
+                countExact += w.Value;
             }
+
+            count = checked((long)(count + countExact));
 
             return count == 0 ? null : sum / count;
         }
@@ -757,6 +796,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         if (IsInteger)
         {
             var s = state as AvgStateInteger ?? new AvgStateInteger();
+            Int128 nonNullCountExact = 0; // #49: summed exactly, narrowed once
             foreach (var (row, w) in delta)
             {
                 var v = _argExtract(row);
@@ -766,8 +806,10 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                 }
 
                 s.Sum = BigintSum.Add(s.Sum, Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);
-                s.NonNullCount = checked(s.NonNullCount + w.Value);
+                nonNullCountExact += w.Value;
             }
+
+            s.NonNullCount = checked((long)(s.NonNullCount + nonNullCountExact));
 
             state = s;
             return FinishInteger(s.Sum, s.NonNullCount);
@@ -776,6 +818,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         if (_resultType is SqlDecimalType)
         {
             var s = state as AvgStateDecimal128 ?? new AvgStateDecimal128();
+            Int128 nonNullCountExact = 0; // #49: summed exactly, narrowed once
             foreach (var (row, w) in delta)
             {
                 var v = _argExtract(row);
@@ -785,8 +828,10 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                 }
 
                 s.Sum += (Int256)((Decimal128)v).Mantissa * w.Value;
-                s.NonNullCount = checked(s.NonNullCount + w.Value);
+                nonNullCountExact += w.Value;
             }
+
+            s.NonNullCount = checked((long)(s.NonNullCount + nonNullCountExact));
 
             state = s;
             return s.NonNullCount == 0
@@ -796,6 +841,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         else
         {
             var s = state as AvgStateDouble ?? new AvgStateDouble();
+            Int128 nonNullCountExact = 0; // #49: summed exactly, narrowed once
             foreach (var (row, w) in delta)
             {
                 var v = _argExtract(row);
@@ -805,8 +851,10 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                 }
 
                 s.Sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
-                s.NonNullCount = checked(s.NonNullCount + w.Value);
+                nonNullCountExact += w.Value;
             }
+
+            s.NonNullCount = checked((long)(s.NonNullCount + nonNullCountExact));
 
             state = s;
             return s.NonNullCount == 0 ? null : (object)(s.Sum / s.NonNullCount);
@@ -894,6 +942,7 @@ internal sealed class SqlStddevAggregator : SqlAggregator
     {
         double sum = 0, sumSq = 0;
         long n = 0;
+        Int128 nExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in rows)
         {
             var v = _argExtract(row);
@@ -905,8 +954,10 @@ internal sealed class SqlStddevAggregator : SqlAggregator
             var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
             sum += x * w.Value;
             sumSq += x * x * w.Value;
-            n = checked(n + w.Value);
+            nExact += w.Value;
         }
+
+        n = checked((long)(n + nExact));
 
         return Finish(sum, sumSq, n);
     }
@@ -918,6 +969,7 @@ internal sealed class SqlStddevAggregator : SqlAggregator
         IMultiset<StructuralRow, Z64> after)
     {
         var s = state as MomentState ?? new MomentState();
+        Int128 nonNullCountExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in delta)
         {
             var v = _argExtract(row);
@@ -929,8 +981,10 @@ internal sealed class SqlStddevAggregator : SqlAggregator
             var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
             s.Sum += x * w.Value;
             s.SumSq += x * x * w.Value;
-            s.NonNullCount = checked(s.NonNullCount + w.Value);
+            nonNullCountExact += w.Value;
         }
+
+        s.NonNullCount = checked((long)(s.NonNullCount + nonNullCountExact));
 
         state = s;
         return Finish(s.Sum, s.SumSq, s.NonNullCount);
@@ -1259,11 +1313,13 @@ internal sealed class SqlExactQuantileAggregator : SqlAggregator
 internal sealed class CompositeAggregator : IAggregator<StructuralRow, StructuralRow>, IPartialAggregator<StructuralRow, StructuralRow>
 {
     // The partial accumulator (§3.15): one slot accumulator per aggregate, plus the total weight
-    // for the emission gate (None when the multiset's weights sum to zero).
-    private sealed class Partial(PartialSlot[] slots, long total)
+    // for the emission gate (None when the multiset's weights sum to zero). Both exact across the
+    // frame's rows and combines, narrowed when read (#49): a frame's weight is its COUNT(*), which
+    // must fit, as a group's must.
+    private sealed class Partial(PartialSlot[] slots, Int128 total)
     {
         public readonly PartialSlot[] Slots = slots;
-        public long Total = total;
+        public Int128 Total = total;
     }
 
     /// <summary>Whether every aggregate combines exactly, so this composite can be used as an
@@ -1333,7 +1389,7 @@ internal sealed class CompositeAggregator : IAggregator<StructuralRow, Structura
     Optional<StructuralRow> IPartialAggregator<StructuralRow, StructuralRow>.Result(object accumulator)
     {
         var p = (Partial)accumulator;
-        if (p.Total == 0)
+        if (checked((long)p.Total) == 0)
         {
             return Empty();
         }

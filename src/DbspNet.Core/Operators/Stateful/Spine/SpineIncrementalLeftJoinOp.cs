@@ -229,7 +229,7 @@ internal sealed class SpineIncrementalLeftJoinOp<TKey, TLeft, TRight, TOut, TWei
         {
             foreach (var (rv, rw) in right)
             {
-                output.Add(_joinCombine(key, lv, rv), TWeight.Multiply(lw, rw));
+                output.AddProduct(_joinCombine(key, lv, rv), lw, rw);
             }
         }
     }

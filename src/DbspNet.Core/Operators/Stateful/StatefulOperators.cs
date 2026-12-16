@@ -341,7 +341,7 @@ public static class StatefulOperators
         }
 
         var samples = builder.Rendezvous<(List<StructuralRow> Rows, long Population)>()!.Value;
-        var route = builder.Rendezvous<(List<KeyValuePair<StructuralRow, Z64>>? Rows, long[] Nets)>()!.Value;
+        var route = builder.Rendezvous<(List<KeyValuePair<StructuralRow, Z64>>? Rows, Int128[] Nets)>()!.Value;
         var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
         builder.AddRawOperator(new RangeRankOp(
             input, output, partitionOf, order, sortKeyOnly, function, WidenRank, snapshotCodec,

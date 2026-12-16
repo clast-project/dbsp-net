@@ -242,7 +242,7 @@ internal static class BatchPlanEvaluator
 
             foreach (var (rrow, rw) in matches)
             {
-                builder.Add(MergeRows(ctx.Codec, lrow, rrow, leftCount, rightCount), Z64.Multiply(lw, rw));
+                builder.AddProduct(MergeRows(ctx.Codec, lrow, rrow, leftCount, rightCount), lw, rw);
             }
         }
 
@@ -323,7 +323,7 @@ internal static class BatchPlanEvaluator
                     }
 
                     matchedAny = true;
-                    builder.Add(merged, Z64.Multiply(lw, rw));
+                    builder.AddProduct(merged, lw, rw);
                 }
             }
 
@@ -392,7 +392,7 @@ internal static class BatchPlanEvaluator
                     }
 
                     matchedAny = true;
-                    builder.Add(merged, Z64.Multiply(lw, rw));
+                    builder.AddProduct(merged, lw, rw);
                 }
             }
 
@@ -468,7 +468,7 @@ internal static class BatchPlanEvaluator
 
                     matchedAny = true;
                     matchedRightRows.Add(rrow);
-                    builder.Add(merged, Z64.Multiply(lw, rw));
+                    builder.AddProduct(merged, lw, rw);
                 }
             }
 
