@@ -148,13 +148,15 @@ public sealed class DdSketch
             throw new ArgumentOutOfRangeException(nameof(q), q, "Quantile must be in [0, 1].");
         }
 
-        if (_totalCount <= 0)
+        // Narrow first (#65 review): a total past either bound raises, not an empty result.
+        var count = Count;
+        if (count <= 0)
         {
             return null;
         }
 
         // Target rank on a 0-based axis spanning the whole multiset.
-        var rank = q * (double)(checked((long)_totalCount) - 1);
+        var rank = q * (double)(count - 1);
 
         // Smallest to largest: most-negative magnitudes first (negative store in
         // descending key order), then zeros, then the positive store ascending.

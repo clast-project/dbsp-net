@@ -1165,8 +1165,8 @@ expect  = "killed"
 [[mutant]]
 id      = "weights-ddsketch-count-wraps"
 file    = "src/DbspNet.Core/Operators/Stateful/Aggregators/DdSketch.cs"
-find    = "var rank = q * (double)(checked((long)_totalCount) - 1);"
-replace = "var rank = q * (double)(unchecked((long)_totalCount) - 1);"
+find    = "public long Count => checked((long)_totalCount);"
+replace = "public long Count => unchecked((long)_totalCount);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
 expect  = "killed"
 

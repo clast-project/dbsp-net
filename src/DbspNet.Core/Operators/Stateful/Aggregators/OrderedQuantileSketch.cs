@@ -118,7 +118,8 @@ public sealed class OrderedQuantileSketch
             throw new ArgumentOutOfRangeException(nameof(q), q, "Quantile must be in [0, 1].");
         }
 
-        if (_totalCount <= 0)
+        // Narrow first (#65 review): a total past either bound raises, not an empty result.
+        if (Count <= 0)
         {
             return null;
         }

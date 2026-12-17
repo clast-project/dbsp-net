@@ -321,4 +321,24 @@ public class WeightPositionTests
         past.Add(6.0, 1);
         Assert.Throws<OverflowException>(() => past.EstimateQuantile(0.5));
     }
+
+    // #65 review: a total below MIN is past the range too, not an empty sketch.
+    [Fact]
+    public void An_ordered_quantile_sketch_raises_for_a_total_below_the_range()
+    {
+        var sketch = new OrderedQuantileSketch();
+        sketch.Add(5, long.MinValue);
+        sketch.Add(6, -1);
+        Assert.Throws<OverflowException>(() => sketch.EstimateQuantile(0.5, discrete: true));
+        Assert.Throws<OverflowException>(() => sketch.EstimateQuantile(0.5, discrete: false));
+    }
+
+    [Fact]
+    public void A_ddsketch_raises_for_a_total_below_the_range()
+    {
+        var sketch = new DdSketch();
+        sketch.Add(5.0, long.MinValue);
+        sketch.Add(6.0, -1);
+        Assert.Throws<OverflowException>(() => sketch.EstimateQuantile(0.5));
+    }
 }

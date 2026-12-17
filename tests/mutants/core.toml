@@ -426,8 +426,8 @@ expect  = "killed"
 [[mutant]]
 id      = "avg-count-ignores-weight"
 file    = "src/DbspNet.Core/Operators/Stateful/Aggregators/AvgAggregator.cs"
-find    = "count += weight;"
-replace = "count += 1;"
+find    = "exact += weight;"
+replace = "exact += 1;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalAggregateTests|FullyQualifiedName~DbspNet.Tests.Operators.AggregatorWeightAndOrderTests"
 expect  = "killed"
 
@@ -445,7 +445,7 @@ expect  = "killed"
 [[mutant]]
 id      = "topk-offset-ignored"
 file    = "src/DbspNet.Core/Operators/Stateful/TopKOp.cs"
-find    = "var lo = Math.Max(start, _offset);"
+find    = "var lo = Int128.Max(start, _offset);"
 replace = "var lo = start;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OrderByLimitTests"
 expect  = "killed"
@@ -506,10 +506,10 @@ expect  = "killed"
 id      = "rank-duplicate-counts-once"
 file    = "src/DbspNet.Core/Operators/Stateful/PartitionedRankOp.cs"
 find    = '''
-            _rowsBefore += weight;
+            _rowsBefore = ExactWeights.Advance(_rowsBefore, weight);
             return _groupRank;'''
 replace = '''
-            _rowsBefore += 1;
+            _rowsBefore = ExactWeights.Advance(_rowsBefore, 1);
             return _groupRank;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PartitionedRankTests|FullyQualifiedName~DbspNet.Tests.Sql.RankOldSideTests"
 expect  = "killed"
