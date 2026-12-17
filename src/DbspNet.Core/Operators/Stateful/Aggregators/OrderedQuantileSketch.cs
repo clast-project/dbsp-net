@@ -30,8 +30,8 @@ namespace DbspNet.Core.Operators.Stateful.Aggregators;
 /// counts are signed the sketch is fully <b>invertible</b> — a retraction folds
 /// in a negative count and a key that returns to zero is dropped — so unlike a
 /// HyperLogLog there is no need to rebuild on deletes.</para>
-/// <para><b>State size.</b> One <c>(long,long)</c> entry per <i>distinct</i>
-/// value. Unlike <see cref="DdSketch"/> this is not bounded by dynamic range, so
+/// <para><b>State size.</b> One <c>(long,Int128)</c> entry per <i>distinct</i>
+/// value (the count is exact, #55). Unlike <see cref="DdSketch"/> this is not bounded by dynamic range, so
 /// state grows with the number of distinct values — acceptable for the temporal
 /// columns this backs, and the price of exactness.</para>
 /// </remarks>

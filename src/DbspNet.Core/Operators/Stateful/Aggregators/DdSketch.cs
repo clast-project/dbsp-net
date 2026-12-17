@@ -28,7 +28,9 @@ namespace DbspNet.Core.Operators.Stateful.Aggregators;
 /// fully <b>invertible</b> — a retraction folds in a negative count and a
 /// bucket that returns to zero is dropped — so unlike a HyperLogLog there is no
 /// need to rebuild on deletes.</para>
-/// <para><b>State size.</b> One <c>(int,long)</c> entry per occupied bucket.
+/// <para><b>State size.</b> One <c>(int,Int128)</c> entry per occupied bucket
+/// (the count is exact, #55: a bucket's partial sums can pass a long while its
+/// total fits).
 /// The occupied-bucket count is bounded by the data's dynamic range —
 /// <c>log_γ(max/min)</c> — independent of cardinality (≈ a few thousand
 /// buckets even across a 1e±9 magnitude span at the default 1% accuracy). The
