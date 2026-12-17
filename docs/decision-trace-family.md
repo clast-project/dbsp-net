@@ -173,3 +173,88 @@ wearing a spine's clothes, not a spine result.
   one?"). The answer for the bulk batch is neither: it is slow because a sorted batch per delta is
   *inherently* more work than a dictionary insert when each delta is written once and read a few
   times. That is a design property of LSM at this tick granularity, not an implementation defect.
+
+## 7. The one-row incremental step grows with N (issue #5, 2026-12-17)
+
+`docs/benchmarks.md`'s Joined GROUP BY flat-vs-spine table (2026-11-15) showed spine's one-row
+`Step()` growing with N (8.7 → 184 µs, N = 100 → 100k), against a June report that looked flat
+in N. Flat sat at ~4 µs. The question was whether this was a regression or the move from the i9
+to the M4.
+
+**It is neither.** The growth is real and in the code, but it was there in June too. Flat
+escaped it in October, and spine was deliberately left behind.
+
+### 7.1 Measured
+
+`dotnet run -c Release -- spinegroupby [--amounts K] N...` runs this benchmark alone. The same file
+was built at June's commit (3792efb) in a worktree, so both commits ran on the M4. Each cell is the
+median of 7 reps of the docs harness (fresh circuit, 20 warmup steps, median of the next 100),
+with `DOTNET_TieredCompilation=0`; the min–max spread is within 5%.
+
+| N | flat, June | spine, June | flat, HEAD | spine, HEAD |
+|--:|--:|--:|--:|--:|
+| 100 | 2.6 µs | 5.5 µs | 1.2 µs | 2.9 µs |
+| 1k | 5.2 µs | 18.6 µs | 1.2 µs | 8.1 µs |
+| 10k | 23.0 µs | 94.7 µs | 1.3 µs | 35.7 µs |
+| 100k | 36.2 µs | 148.9 µs | 1.3 µs | 58.4 µs |
+| 1M | 35.6 µs | 149.6 µs | 1.3 µs | 53.1 µs |
+
+- **Same shape at both commits.** Spine's step grows to 100k and then levels off. At HEAD it is
+  2.5–2.8× faster than June's code at every N. There is no regression.
+- **The June-vs-November comparison was mostly JIT tiering.** Under default tiering, the
+  120-step harness lands in different tiering states from run to run. One example is spine at
+  N = 10k on HEAD: the median over 7 reps is 184–188 µs, but the fastest rep is 48–77 µs. June's
+  code shows the same noise (129 or 264 µs at N = 10k in two runs). One run per N cannot show a
+  shape. With `DOTNET_TC_CallCountingDelayMs=0` and 2,000 warmup steps, HEAD spine measures
+  22 / 27 / 27–29 µs at N = 10k / 100k / 1M, against 53–54 / 76–78 / 77–78 µs for June's code.
+
+### 7.2 Mechanism
+
+A one-row tick touches one region. `SpineIncrementalAggregateOp` takes its point-probe path for
+single-key ticks: `_trace.GroupFor(key) + groupDelta`. That builds the region's whole value group
+as a hashed Z-set and then copies it again to add the delta. A sampling profile of the spine step
+at N = 1M with distinct amounts gives:
+
+- 95.8% in `SpineIncrementalAggregateOp.Step`;
+- 60% in `SpineIndexedZSetTrace.GroupFor`;
+- 30% in `ZSet.Plus`;
+- 3.4% in the SUM itself.
+
+Compaction and `Integrate` stay below 3.4%.
+
+So each tick costs O(distinct values in the touched group). The benchmark draws `amount` from
+[1, 1000), so a group saturates at 999 distinct values once N/10 ≫ 999. That is the plateau.
+`--amounts 1000000000` removes the cap, and the step becomes linear in N:
+
+| N | flat, June | spine, June | flat, HEAD | spine, HEAD |
+|--:|--:|--:|--:|--:|
+| 10k | 40.5 µs | 174 µs | 1.3 µs | 59 µs |
+| 100k | 395 µs | 1.59 ms | 1.4 µs | 527 µs |
+| 1M | 3.95 ms | 16.2 ms | 1.8 µs | 5.93 ms |
+
+In June both families paid this cost. Flat became O(1) with the trace-free `LinearAggregateOp`
+(812b9be, `design-state-representation.md` §4G). Spine was deliberately excluded from it
+(`TraceFamily != Spine` in `TypedPlanCompiler`, pinned by a test). That exclusion, not anything
+spine-specific that changed since June, is why the ratio went from ~2× to ~50×.
+
+The other suspects are cleared:
+
+- **Spine on the typed path:** it is the faster code (the profile frames are `TypedRow_*`).
+- **The staging memtable:** `SpineStagingCapacity` defaults to 0, so it is off.
+- **`MergeViewMultiset` / merge probe:** used only on ticks that touch more than one key.
+- **LATENESS compaction folding:** the query has no LATENESS.
+
+### 7.3 What this changes
+
+Nothing about §4. Spine still pays O(group) per tick for every aggregate. For SUM/COUNT/AVG,
+routing spine to `LinearAggregateOp` would remove that cost, and the in-memory state is no
+worse: the spine operator already holds per-group caches in memory. It is not a one-line change,
+though:
+
+- it reverses the §4G scope decision and its pin test;
+- it changes the spine aggregate's snapshot layout from spine batches to `lagg.arrows`;
+- it needs a restore path for existing spine snapshots. `LinearAggregateOp`'s fingerprint alias
+  folds only the flat operator's trace layout.
+
+Take it up together with the rest of the spine work if spine ever becomes the default (§4's
+"revisit if").

@@ -725,6 +725,13 @@ if (args.Length > 0 && args[0] == "aggprobe")
     return 0;
 }
 
+// Joined GROUP BY flat-vs-spine incremental step alone (issue #5):
+// `dotnet run -c Release -- spinegroupby [--family flat|spine|both] [--reps R] [--warmup W] [--steps S] [--amounts K] N...`
+if (args.Length > 0 && args[0] == "spinegroupby")
+{
+    return DbspNet.Benchmarks.SpineGroupByBenchmark.Run(args);
+}
+
 // q4 spine merge-probe gate: `dotnet run -- q4spine [totalEvents] [workers] [runs]`
 // End-to-end test of the spine merge-probe on Nexmark q4 at the host core count
 // (docs/design-row-representation.md §8 — the deferred "q4 gate").
@@ -1103,8 +1110,11 @@ static void RunJoinedGroupBySpineBenchmark(StringBuilder output)
         "per-batch bloom + binary search on each probe where the flat trace does " +
         "one dictionary lookup, in exchange for immutable batches that snapshot " +
         "per-file and spill to disk. Operators: `IncrementalJoinOp` + " +
-        "`IncrementalAggregateOp` (flat) vs `SpineIncrementalJoinOp` + " +
-        "`SpineIncrementalAggregateOp`.");
+        "`LinearAggregateOp` (flat) vs `SpineIncrementalJoinOp` + " +
+        "`SpineIncrementalAggregateOp`. The flat SUM keeps no aggregate trace, so its " +
+        "step is O(1). The spine aggregate rebuilds the touched group from its trace on " +
+        "every tick, so the spine step grows with the group's distinct values until they " +
+        "saturate (`amount` has 999 of them). See `docs/decision-trace-family.md` §7.");
     output.AppendLine();
     output.AppendLine("| N          | Flat batch    | Flat incr      | Spine batch   | Spine incr     | Spine incr vs flat |");
     output.AppendLine("|-----------:|--------------:|---------------:|--------------:|---------------:|-------------------:|");
