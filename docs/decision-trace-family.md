@@ -200,7 +200,8 @@ with `DOTNET_TieredCompilation=0`; the min–max spread is within 5%.
 | 1M | 35.6 µs | 149.6 µs | 1.3 µs | 53.1 µs |
 
 - **Same shape at both commits.** Spine's step grows to 100k and then levels off. At HEAD it is
-  2.5–2.8× faster than June's code at every N. There is no regression.
+  2.5–2.8× faster than June's code at every N. There is no regression. Part of that lead is the
+  staging memtable, which is on by default at HEAD and did not exist in June (§7.2).
 - **The June-vs-November comparison was mostly JIT tiering.** Under default tiering, the
   120-step harness lands in different tiering states from run to run. One example is spine at
   N = 10k on HEAD: the median over 7 reps is 184–188 µs, but the fastest rep is 48–77 µs. June's
@@ -240,7 +241,20 @@ spine-specific that changed since June, is why the ratio went from ~2× to ~50×
 The other suspects are cleared:
 
 - **Spine on the typed path:** it is the faster code (the profile frames are `TypedRow_*`).
-- **The staging memtable:** `SpineStagingCapacity` defaults to 0, so it is off.
+- **The staging memtable:** `CompileOptions.SpineStagingCapacity` defaults to 8,192, so it is on
+  in every HEAD run above. An explicit A/B (`--staging 8192` vs `--staging 0`, 7 reps each, two
+  runs, tiering off) shows it changes the constant, not the shape:
+
+  | N | staging 8,192 (default) | staging 0 |
+  |--:|--:|--:|
+  | 10k | 38–39 µs | 56 µs |
+  | 100k | 52–56 µs | 81 µs |
+  | 1M | 50–55 µs | 86 µs |
+  | 1M, distinct amounts | 5.58 ms | 8.69 ms |
+
+  Both arms grow the same way, and both are linear in N once amounts are distinct. The memtable
+  makes the step about 1.5× cheaper. With it off, HEAD is still about 1.7× faster than June's code
+  (86 vs 150 µs at 1M).
 - **`MergeViewMultiset` / merge probe:** used only on ticks that touch more than one key.
 - **LATENESS compaction folding:** the query has no LATENESS.
 

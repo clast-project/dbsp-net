@@ -726,7 +726,7 @@ if (args.Length > 0 && args[0] == "aggprobe")
 }
 
 // Joined GROUP BY flat-vs-spine incremental step alone (issue #5):
-// `dotnet run -c Release -- spinegroupby [--family flat|spine|both] [--reps R] [--warmup W] [--steps S] [--amounts K] N...`
+// `dotnet run -c Release -- spinegroupby [--family flat|spine|both] [--reps R] [--warmup W] [--steps S] [--amounts K] [--staging K] N...`
 if (args.Length > 0 && args[0] == "spinegroupby")
 {
     return DbspNet.Benchmarks.SpineGroupByBenchmark.Run(args);

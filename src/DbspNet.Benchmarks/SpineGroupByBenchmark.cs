@@ -12,7 +12,7 @@ namespace DbspNet.Benchmarks;
 /// <summary>
 /// Standalone runner for the "Joined GROUP BY — flat vs spine" incremental
 /// step (issue #5): <c>spinegroupby [--family flat|spine|both] [--reps R]
-/// [--warmup W] [--steps S] [--amounts K] N...</c>.
+/// [--warmup W] [--steps S] [--amounts K] [--staging K] N...</c>.
 /// </summary>
 /// <remarks>
 /// Two measurements per (N, family). "harness" repeats exactly what
@@ -23,7 +23,9 @@ namespace DbspNet.Benchmarks;
 /// steps, plus the median of each quarter of them to show drift as state
 /// grows. The data generator is the one in <c>RunJoinedGroupBySpineBenchmark</c>;
 /// <c>--amounts K</c> draws <c>amount</c> from [1, K) instead of [1, 1000), which
-/// sets how many distinct values a region's group can hold.
+/// sets how many distinct values a region's group can hold. <c>--staging K</c>
+/// sets <c>CompileOptions.SpineStagingCapacity</c> for the spine arm (the default
+/// is the compile option's own, 8,192; 0 turns the memtable off).
 /// This file deliberately uses only APIs that existed in June 2026 (3792efb)
 /// so the same file builds at both commits.
 /// </remarks>
@@ -47,6 +49,7 @@ internal static class SpineGroupByBenchmark
         var warmup = 2_000;
         var steps = 2_000;
         var amounts = 1_000;
+        int? staging = null;
         var ns = new List<int>();
         for (var i = 1; i < args.Length; i++)
         {
@@ -57,8 +60,21 @@ internal static class SpineGroupByBenchmark
                 case "--warmup": warmup = Parse(args[++i]); break;
                 case "--steps": steps = Parse(args[++i]); break;
                 case "--amounts": amounts = Parse(args[++i]); break;
+                case "--staging": staging = Parse(args[++i]); break;
                 default: ns.Add(Parse(args[i])); break;
             }
+        }
+
+        if (family is not ("flat" or "spine" or "both"))
+        {
+            Console.Error.WriteLine($"spinegroupby: --family must be flat, spine or both, not '{family}'");
+            return 2;
+        }
+
+        if (reps < 1 || steps < 4 || warmup < 0 || amounts < 2)
+        {
+            Console.Error.WriteLine("spinegroupby: needs --reps >= 1, --steps >= 4 (one per quarter), --warmup >= 0, --amounts >= 2");
+            return 2;
         }
 
         if (ns.Count == 0)
@@ -67,7 +83,7 @@ internal static class SpineGroupByBenchmark
         }
 
         Console.WriteLine(
-            $"# spinegroupby family={family} reps={reps} warmup={warmup} steps={steps} amounts={amounts} " +
+            $"# spinegroupby family={family} reps={reps} warmup={warmup} steps={steps} amounts={amounts} staging={staging?.ToString(CultureInfo.InvariantCulture) ?? "(default)"} " +
             $".NET {Environment.Version} {Environment.ProcessorCount}c " +
             $"CallCountingDelayMs={Environment.GetEnvironmentVariable("DOTNET_TC_CallCountingDelayMs") ?? "(default)"}");
         Console.WriteLine("N\tfamily\tharness_med_us\tharness_min\tharness_max\tsteady_med_us\tsteady_p90\tq1\tq2\tq3\tq4");
@@ -77,7 +93,7 @@ internal static class SpineGroupByBenchmark
             var (customers, orders, custCount) = Data(n, amounts);
             foreach (var f in family == "both" ? new[] { "flat", "spine" } : new[] { family })
             {
-                Func<CompiledQuery> compile = f == "spine" ? CompileSpine : CompileFlat;
+                Func<CompiledQuery> compile = f == "spine" ? () => CompileSpine(staging) : CompileFlat;
 
                 var harness = new List<double>();
                 for (var r = 0; r < reps; r++)
@@ -155,8 +171,20 @@ internal static class SpineGroupByBenchmark
 
     private static CompiledQuery CompileFlat() => PlanToCircuit.Compile(Plan());
 
-    private static CompiledQuery CompileSpine() => PlanToCircuit.Compile(
-        Plan(), snapshotCodecs: null, new CompileOptions { TraceFamily = TraceFamily.Spine });
+    private static CompiledQuery CompileSpine(int? staging)
+    {
+        var options = new CompileOptions { TraceFamily = TraceFamily.Spine };
+        if (staging is { } capacity)
+        {
+            // Set by reflection so this file still builds at 3792efb (June), which
+            // predates CompileOptions.SpineStagingCapacity.
+            var property = typeof(CompileOptions).GetProperty("SpineStagingCapacity")
+                ?? throw new InvalidOperationException("--staging needs a build with CompileOptions.SpineStagingCapacity");
+            property.SetValue(options, capacity);
+        }
+
+        return PlanToCircuit.Compile(Plan(), snapshotCodecs: null, options);
+    }
 
     private static LogicalPlan Plan()
     {
