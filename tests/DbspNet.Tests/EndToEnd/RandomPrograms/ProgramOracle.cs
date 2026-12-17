@@ -361,7 +361,7 @@ internal static class ProgramOracle
                         && AllOverflow(failed.Select(f => f.Error))
                         && AgreedError([.. failed.Select(f => f.Error)], mixed: true) is { } held)
                     {
-                        digest.Add(FormattableString.Invariant($"tick {t}: {held} (a held weight)"));
+                        digest.Add(FormattableString.Invariant($"tick {t}: {AnOverflow} (a held weight)"));
                         return new Outcome(null, held, refused, rejections)
                         {
                             OrderDependent = orderDependent, Digest = digest, HeldOverflow = true, ReadOverflow = readOverflow, OracleOverflowTicks = oracleOverflows, RetiredTicks = retiredTicks,
@@ -372,7 +372,7 @@ internal static class ProgramOracle
                         && AgreedError([batchError, .. failed.Select(f => f.Error)], program.Family.MixedErrors
                             || (heldWeights && AllOverflow([batchError, .. failed.Select(f => f.Error)]))) is { } agreed)
                     {
-                        digest.Add(FormattableString.Invariant($"tick {t}: {agreed}"));
+                        digest.Add(FormattableString.Invariant($"tick {t}: {(heldWeights && AllOverflow([batchError, .. failed.Select(f => f.Error)]) ? AnOverflow : agreed)}"));
                         return new Outcome(null, agreed, refused, rejections) { OrderDependent = orderDependent, Digest = digest, ReadOverflow = readOverflow, OracleOverflowTicks = oracleOverflows, RetiredTicks = retiredTicks };
                     }
 
@@ -634,6 +634,13 @@ internal static class ProgramOracle
 
     // #49's gate: two overflows in one step (a SUM's value and a group's weight) may each be the one
     // an engine, or a worker, meets first.
+
+    // An overflow as the row-order digest records it: the type alone. With two overflows in one step,
+    // which one is met first follows the order the rows reach the delta (groups are folded in their
+    // first-seen order), so every engine may agree on one message in one row order and on the other
+    // in the next (nightly on #63, seed 49943292069: a group's COUNT(*) past 2^63 and another's SUM
+    // past NUMERIC(12,4)). Every order must still fail at the same tick with an overflow.
+    private const string AnOverflow = "OverflowException";
     private static bool IsParallel(string label) => label.StartsWith("parallel", StringComparison.Ordinal);
 
     private static bool AllOverflow(IEnumerable<Exception> errors) => errors.SelectMany(Leaves).All(e => e is OverflowException);

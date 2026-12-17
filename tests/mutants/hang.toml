@@ -452,7 +452,7 @@ timeout = 60
 id      = "hang-relief-at-done-not-abandonable"
 file    = "src/DbspNet.Core/Circuit/StepProgress.cs"
 find    = """
-            Volatile.Write(ref status![Worker], Running); // only this worker moves itself off Finished
+            Volatile.Write(ref status![Worker], Running); // only this worker moves itself off Finished / Failed
 """
 replace = """
             if (Environment.ProcessorCount < 0)

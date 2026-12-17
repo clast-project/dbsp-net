@@ -264,19 +264,115 @@ public class CorrelatedExistsTests
         Assert.Equal(1, WeightOf(q.Current, "b"));
     }
 
-    [Fact]
-    public void ACorrelationKeyUnderAValueChangingCast_IsRefused()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ACorrelationKeyUnderATruncatingCast_IsKeyedOnTheCastValue(bool negated)
     {
-        // CAST(ts AS DATE) truncates: stripping it to make a key compared the raw timestamp, so an event
-        // at 01:00 on the order's day didn't match (a silently wrong answer). The decorrelator keys on
-        // bare columns, so the predicate is refused (#48 review).
-        var e = Assert.Throws<ResolveException>(() => Compile(
+        // CAST(ts AS DATE) truncates but can't raise. Stripping it to make a key compared the raw
+        // timestamp, so an event at 01:00 on the order's day didn't match (a wrong answer); refusing it
+        // (#48 review) failed TPC-DI's daily_market_pulse at deploy (the nightly tpcdi-gold, 12-15). The
+        // decorrelated subquery projects the cast itself as the key, so the key is the event's day.
+        var q = Compile(
             [
                 "CREATE TABLE orders (cust INT NOT NULL, d DATE NOT NULL)",
                 "CREATE TABLE evts (id INT NOT NULL, ts TIMESTAMP NOT NULL)",
             ],
-            "SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM evts WHERE CAST(evts.ts AS DATE) = orders.d)"));
+            $"SELECT cust FROM orders WHERE {(negated ? "NOT " : "")}EXISTS (SELECT 1 FROM evts WHERE CAST(evts.ts AS DATE) = orders.d)");
+
+        const long MicrosPerDay = 86_400_000_000L;
+        const long OneAm = 3_600_000_000L;
+        q.Table("orders").Insert(1, new Date32(10));
+        q.Table("orders").Insert(2, new Date32(11));
+        q.Table("orders").Insert(3, new Date32(12));
+        q.Table("evts").Insert(7, new Timestamp((10 * MicrosPerDay) + OneAm)); // 01:00 on day 10
+        q.Table("evts").Insert(8, new Timestamp((12 * MicrosPerDay) - 1));     // the last moment of day 11
+        q.Step();
+
+        // Days 10 and 11 have an event, day 12 has none.
+        Assert.Equal(negated ? 0 : 1, WeightOf(q.Current, 1));
+        Assert.Equal(negated ? 0 : 1, WeightOf(q.Current, 2));
+        Assert.Equal(negated ? 1 : 0, WeightOf(q.Current, 3));
+
+        // Incrementally: an event late on day 12 flips order 3, and deleting day 10's flips order 1.
+        q.Table("evts").Insert(9, new Timestamp((12 * MicrosPerDay) + (23 * OneAm)));
+        q.Table("evts").Delete(7, new Timestamp((10 * MicrosPerDay) + OneAm));
+        q.Step();
+        Assert.Equal(negated ? 1 : -1, WeightOf(q.Current, 1));
+        Assert.Equal(0, WeightOf(q.Current, 2));
+        Assert.Equal(negated ? -1 : 1, WeightOf(q.Current, 3));
+    }
+
+    [Fact]
+    public void ACorrelationKeyUnderALossyCast_IsKeyedOnTheCastValue()
+    {
+        // CAST(BIGINT AS REAL), compared at DOUBLE, rounds 16777217 to 16777216 before it widens. Only
+        // the comparison's own REAL-to-DOUBLE cast may be stripped; stripping the REAL cast too would key
+        // on the BIGINT at DOUBLE and match 16777217.0 instead (#63 review: a guard, not a bug found).
+        var q = Compile(
+            [
+                "CREATE TABLE orders (cust INT NOT NULL, d DOUBLE NOT NULL)",
+                "CREATE TABLE evts (id INT NOT NULL, b BIGINT NOT NULL)",
+            ],
+            "SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM evts WHERE CAST(evts.b AS REAL) = orders.d)");
+        q.Table("orders").Insert(1, 16777217.0);
+        q.Table("orders").Insert(2, 16777216.0);
+        q.Table("evts").Insert(7, 16777217L);
+        q.Step();
+        Assert.Equal(0, WeightOf(q.Current, 1));
+        Assert.Equal(1, WeightOf(q.Current, 2));
+    }
+
+    [Fact]
+    public void AnOuterCorrelationKeyUnderALossyCast_IsRefused_ButOneAtTheComparisonTypeIsNot()
+    {
+        // The outer key is the bare column, cast only to the comparison type: CAST(e.b AS REAL) compared
+        // at DOUBLE can't be that, CAST(e.b AS DOUBLE) is exactly that.
+        string[] ddl =
+        [
+            "CREATE TABLE orders (cust INT NOT NULL, d DOUBLE NOT NULL)",
+            "CREATE TABLE evts (id INT NOT NULL, b BIGINT NOT NULL)",
+        ];
+        var e = Assert.Throws<ResolveException>(() => Compile(ddl,
+            "SELECT id FROM evts WHERE EXISTS (SELECT 1 FROM orders WHERE CAST(evts.b AS REAL) = orders.d)"));
         Assert.Contains("equi-correlation", e.Message, StringComparison.Ordinal);
+
+        var q = Compile(ddl, "SELECT id FROM evts WHERE EXISTS (SELECT 1 FROM orders WHERE CAST(evts.b AS DOUBLE) = orders.d)");
+        q.Table("orders").Insert(1, 9007199254740992.0); // 2^53
+        q.Table("evts").Insert(7, 9007199254740993L);    // 2^53 + 1: DOUBLE rounds it to 2^53
+        q.Table("evts").Insert(8, 16777217L);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 7));
+        Assert.Equal(0, WeightOf(q.Current, 8));
+    }
+
+    private static readonly string[] CastKeyTables =
+    [
+        "CREATE TABLE orders (cust INT NOT NULL, k INT NOT NULL, d DOUBLE NOT NULL)",
+        "CREATE TABLE evts (id INT NOT NULL, s VARCHAR NOT NULL, b BIGINT NOT NULL, m DECIMAL(9,2) NOT NULL)",
+    ];
+
+    [Theory]
+    [InlineData("CAST(evts.s AS INT) = orders.k")]
+    [InlineData("CAST(CAST(evts.b AS DECIMAL(38,37)) AS DOUBLE) = orders.d")] // BIGINT 10 overflows (#63 review)
+    [InlineData("CAST(CAST(evts.m AS DECIMAL(10,5)) AS DOUBLE) = orders.d")] // 7 integer digits into 5
+    public void ACorrelationKeyUnderARaisingCast_IsRefused(string predicate)
+    {
+        // A cast that can raise (text to a number, a decimal with fewer integer digits than its operand)
+        // as a projected key would raise for an inner row the predicate never reaches, and stripped it
+        // would skip a malformed row silently (#48 review).
+        var e = Assert.Throws<ResolveException>(() => Compile(CastKeyTables,
+            $"SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM evts WHERE {predicate})"));
+        Assert.Contains("equi-correlation", e.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("CAST(CAST(evts.b AS DECIMAL(38,0)) AS DOUBLE) = orders.d")]
+    [InlineData("CAST(CAST(evts.m AS DECIMAL(12,5)) AS DOUBLE) = orders.d")]
+    public void ACorrelationKeyUnderAWideningCastChain_Decorrelates(string predicate)
+    {
+        // The same chains with room for every operand value: they can't raise, so they are the key.
+        Compile(CastKeyTables, $"SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM evts WHERE {predicate})");
     }
 
     [Fact]

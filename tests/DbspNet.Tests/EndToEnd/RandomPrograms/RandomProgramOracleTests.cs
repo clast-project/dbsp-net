@@ -429,6 +429,7 @@ public sealed class RandomProgramOracleTests
         ["double-sign"] = Reference("double", "SELECT k, SIGN(x) AS g FROM a", [1, double.NaN, 0.0, 0], [2, -1.5, 0.0, 0]),
         ["double-division-zero"] = Reference("double", "SELECT k, y / x AS e FROM a", [1, -0.0, 0.5, 0]),
         ["decimal-multiply-int64"] = Reference("decimal", "SELECT k, x * y AS g FROM a", [1, Dec("1234567.89", 9, 2), Dec("12345678.1234", 12, 4), 0]),
+        ["decimal-sum-type"] = Reference("decimal", "SELECT k, SUM(y) AS s FROM a GROUP BY k", [1, Dec("1.00", 9, 2), Dec("99999999.9999", 12, 4), 0], [1, Dec("2.00", 9, 2), Dec("99999999.9999", 12, 4), 0]),
         ["null-order"] = Reference("int", "SELECT k, x FROM a ORDER BY x DESC LIMIT 1", [1, null, 0L, 0], [2, 5, 0L, 0]),
     };
 
