@@ -220,11 +220,27 @@ hosts that set that setting below the heap limit. It would be opt-in. I'd leave 
   heap hard limit is above 85% of it. *Differs from Feldera* (no such check). This is issue #2's exact
   failure mode the other way round, and it costs one file read.
 - **Native output inside a cgroup.** A first or truncate write puts a whole view's Arrow buffers in
-  native memory under an explicit limit (§1.2), so no fixed headroom covers it. The proposal: in a
-  cgroup, write output native only when the view's estimated size (its resident-bytes estimate, D4)
-  fits in the cgroup's headroom above the heap limit, and managed otherwise. Managed output that
-  does not fit is then a managed OOM, which fails cleanly (D1), instead of a kill. Outside a cgroup,
-  as today (§3i).
+  native memory under an explicit limit (§1.2), so no fixed headroom covers it. The static gap
+  between `memory.max` and the heap limit is not free memory: the cgroup's usage already includes
+  the heap's commit, other native allocations, thread stacks and page cache. The proposal, in a
+  cgroup:
+  - **decide at write time, from current usage.** Before each native view build, read
+    `memory.current` and `memory.stat`, and take the free room as `memory.max` minus the working set
+    (`memory.current` minus `inactive_file`, the page cache the kernel reclaims first; kubelet's
+    measure);
+  - **write native only with a margin.** The view's estimated size (its resident-bytes estimate,
+    D4) times 1.25, plus 256 MiB, must fit in that free room. Otherwise build it managed. Managed
+    output that does not fit is a managed OOM, which fails cleanly (D1), instead of a kill;
+  - **what the margin is for.** The check is racy: other workers and the heap's commit can grow
+    while the view builds. The margin covers that and the estimate's error. It narrows the window
+    for a kill; it does not close it. The two numbers are knobs, and only a measurement can set
+    them.
+  - **The fix that closes the window** is to stop building a whole view before writing it: stream
+    the batches to the sink, so native output is one batch (≤ 1M rows) at a time. The block sink's
+    `ApplyViewAsync` takes every batch and the entry list at once (it builds the position index from
+    them), so this changes the sink contract. Proposed as a follow-on, not part of this item.
+
+  Outside a cgroup, as today (§3i).
 
 **D3. A managed OOM during a checkpoint poisons.** An `IOException` stays retryable. *Differs from
 Feldera* ("checkpoint failures are not fatal") and from our own ENOSPC rule, because a checkpoint
@@ -335,7 +351,7 @@ Curt, 2026-12-17:
 
 ## 5. Review (PR #70, 2026-12-17)
 
-Copilot's seven comments, each checked against the code:
+Copilot's comments (seven in round 1, one in round 2), each checked against the code:
 
 - **Output is whole-view-sized (accepted).** `ViewArrow.TryBuild` builds every batch before the sink
   sees any, and truncate rebuilds the whole view. §1.2 corrected. D2 gained the native-output rule.
@@ -352,5 +368,9 @@ Copilot's seven comments, each checked against the code:
   barrier. D4 now captures each position in the worker's catch.
 - **A marker does not prove a kill (accepted).** D5's marker is removed in a `finally` on in-process
   failure, and a leftover one reports an incomplete operation, cause unknown.
+- **Native headroom from the static gap (round 2, accepted).** `memory.current` already holds the
+  heap, other native memory and page cache, so the gap between `memory.max` and the heap limit is
+  not free. D2 now decides at write time from the working set, with a margin, and names streaming
+  output to the sink as the follow-on that removes the whole-view build.
 - **A kill must not pass the gate (accepted).** D8 and D9 now fail on any kill under default
   settings. The deliberate-kill test is a recovery test, not acceptance.
