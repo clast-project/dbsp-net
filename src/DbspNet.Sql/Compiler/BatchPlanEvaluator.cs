@@ -822,24 +822,52 @@ internal static class BatchPlanEvaluator
     // a RANK / DENSE_RANK cut keeps or drops a whole tie group, copies included.
     private static ZSet<StructuralRow, Z64> BatchPartitionedTopK(PartitionedTopKPlan plan, BatchEvalContext ctx)
     {
-        var ranked = BatchPartitionedRank(
-            new PartitionedRankPlan(plan.Input, plan.PartitionKeys, plan.SortKeys, plan.Function, plan.Input.Schema),
-            ctx);
+        // The rows whose rank is at most the limit, with their weight in the window. The rank is not
+        // output, so it is never formed: the positions are counted exactly (#55) and no row is
+        // expanded copy by copy, so a row of weight near 2^63 costs what a row of weight 1 does.
+        // ROW_NUMBER keeps the first `limit` positions (a cut can split a row's copies); RANK and
+        // DENSE_RANK keep whole tie groups.
+        var (parts, order, sortKeyOnly) = SortedPartitions(plan.Input, plan.PartitionKeys, plan.SortKeys, ctx);
         var result = new ZSetBuilder<StructuralRow, Z64>();
-        foreach (var (wide, w) in ranked)
+        foreach (var rows in parts.Values)
         {
-            if ((long)wide[wide.Count - 1]! > plan.Limit)
+            rows.Sort((a, b) => order.Compare(a.Row, b.Row));
+            Int128 rowsBefore = 0;
+            Int128 denseRank = 0;
+            StructuralRow? groupKey = null;
+            var groupKept = false;
+            foreach (var (row, weight) in rows)
             {
-                continue;
-            }
+                if (weight <= 0)
+                {
+                    continue;
+                }
 
-            var vs = new object?[wide.Count - 1];
-            for (var i = 0; i < vs.Length; i++)
-            {
-                vs[i] = wide[i];
-            }
+                if (plan.Function == RankFunction.RowNumber)
+                {
+                    var take = Int128.Min(weight, plan.Limit - rowsBefore);
+                    if (take > 0)
+                    {
+                        result.Add(row, new Z64((long)take));
+                    }
+                }
+                else
+                {
+                    if (groupKey is null || sortKeyOnly.Compare(groupKey, row) != 0)
+                    {
+                        denseRank++;
+                        groupKept = (plan.Function == RankFunction.DenseRank ? denseRank : rowsBefore + 1) <= plan.Limit;
+                        groupKey = row;
+                    }
 
-            result.Add(new StructuralRow(vs), w);
+                    if (groupKept)
+                    {
+                        result.Add(row, new Z64(weight));
+                    }
+                }
+
+                rowsBefore += weight;
+            }
         }
 
         return result.Build();
@@ -875,16 +903,17 @@ internal static class BatchPlanEvaluator
         }
 
         rows.Sort((a, b) => order.Compare(a.Row, b.Row));
-        var from = plan.Offset ?? 0;
-        var to = plan.Limit is { } limit ? from + limit : long.MaxValue;
+        // Exact positions (#55): a sum of weights, or OFFSET + LIMIT, can pass 2^63; no LIMIT is no end.
+        Int128 from = plan.Offset ?? 0;
+        var to = plan.Limit is { } limit ? from + limit : Int128.MaxValue;
         var result = new ZSetBuilder<StructuralRow, Z64>();
-        long pos = 0;
+        Int128 pos = 0;
         foreach (var (row, weight) in rows)
         {
-            var keep = Math.Min(pos + weight, to) - Math.Max(pos, from);
+            var keep = Int128.Min(pos + weight, to) - Int128.Max(pos, from);
             if (keep > 0)
             {
-                result.Add(row, new Z64(keep));
+                result.Add(row, new Z64((long)keep));
             }
 
             pos += weight;
@@ -897,29 +926,28 @@ internal static class BatchPlanEvaluator
         return result.Build();
     }
 
-    // Batch rank-in-output — the from-scratch oracle for PartitionedRankOp. Sort
-    // each partition by the total order and assign each row its rank, widened onto
-    // the row. Mirrors PartitionedRankOp.ComputeWindow exactly (multiplicity and
-    // tie semantics included).
-    private static ZSet<StructuralRow, Z64> BatchPartitionedRank(PartitionedRankPlan plan, BatchEvalContext ctx)
+    // A rank's or TOP-K's input split by partition key, each partition's (row, weight) list, with the
+    // total order and the ORDER-BY-keys-only order (tie groups).
+    private static (Dictionary<StructuralRow, List<(StructuralRow Row, long Weight)>> Parts, SortKeyComparer<StructuralRow> Order, SortKeyComparer<StructuralRow> SortKeyOnly) SortedPartitions(
+        LogicalPlan inputPlan, IReadOnlyList<ResolvedExpression> partitionKeys, IReadOnlyList<SortKey> sortKeyPlans, BatchEvalContext ctx)
     {
-        var input = Evaluate(plan.Input, ctx);
+        var input = Evaluate(inputPlan, ctx);
 
-        var partFns = new Func<IReadOnlyList<object?>, object?>[plan.PartitionKeys.Count];
-        for (var i = 0; i < plan.PartitionKeys.Count; i++)
+        var partFns = new Func<IReadOnlyList<object?>, object?>[partitionKeys.Count];
+        for (var i = 0; i < partitionKeys.Count; i++)
         {
-            partFns[i] = ExpressionCompiler.CompileScalar(plan.PartitionKeys[i]);
+            partFns[i] = ExpressionCompiler.CompileScalar(partitionKeys[i]);
         }
 
-        var sortKeys = new Func<StructuralRow, object?>[plan.SortKeys.Count];
-        var sortDescending = new bool[plan.SortKeys.Count];
-        var sortNullsFirst = new bool[plan.SortKeys.Count];
-        for (var i = 0; i < plan.SortKeys.Count; i++)
+        var sortKeys = new Func<StructuralRow, object?>[sortKeyPlans.Count];
+        var sortDescending = new bool[sortKeyPlans.Count];
+        var sortNullsFirst = new bool[sortKeyPlans.Count];
+        for (var i = 0; i < sortKeyPlans.Count; i++)
         {
-            var sortScalar = ExpressionCompiler.CompileScalar(plan.SortKeys[i].Expression);
+            var sortScalar = ExpressionCompiler.CompileScalar(sortKeyPlans[i].Expression);
             sortKeys[i] = row => sortScalar(row);
-            sortDescending[i] = plan.SortKeys[i].Descending;
-            sortNullsFirst[i] = plan.SortKeys[i].NullsFirst;
+            sortDescending[i] = sortKeyPlans[i].Descending;
+            sortNullsFirst[i] = sortKeyPlans[i].NullsFirst;
         }
 
         var order = new SortKeyComparer<StructuralRow>(
@@ -946,6 +974,17 @@ internal static class BatchPlanEvaluator
             lst.Add((row, w.Value));
         }
 
+        return (parts, order, sortKeyOnly);
+    }
+
+    // Batch rank-in-output — the from-scratch oracle for PartitionedRankOp. Sort
+    // each partition by the total order and assign each row its rank, widened onto
+    // the row. Mirrors PartitionedRankOp.ComputeWindow exactly (multiplicity and
+    // tie semantics included).
+    private static ZSet<StructuralRow, Z64> BatchPartitionedRank(PartitionedRankPlan plan, BatchEvalContext ctx)
+    {
+        var (parts, order, sortKeyOnly) = SortedPartitions(plan.Input, plan.PartitionKeys, plan.SortKeys, ctx);
+
         StructuralRow Widen(StructuralRow row, long rank)
         {
             var vs = new object?[row.Count + 1];
@@ -963,9 +1002,11 @@ internal static class BatchPlanEvaluator
         {
             rows.Sort((a, b) => order.Compare(a.Row, b.Row));
 
+            // Exact counts (#55), narrowed with a check where a rank is output: a ROW_NUMBER or RANK
+            // past BIGINT overflows.
             if (plan.Function == RankFunction.RowNumber)
             {
-                long pos = 0;
+                Int128 pos = 0;
                 foreach (var (row, weight) in rows)
                 {
                     if (weight <= 0)
@@ -975,7 +1016,7 @@ internal static class BatchPlanEvaluator
 
                     for (var i = 0L; i < weight; i++)
                     {
-                        result.Add(Widen(row, pos + i + 1), Z64.One);
+                        result.Add(Widen(row, checked((long)(pos + i + 1))), Z64.One);
                     }
 
                     pos += weight;
@@ -985,7 +1026,7 @@ internal static class BatchPlanEvaluator
             }
 
             var dense = plan.Function == RankFunction.DenseRank;
-            long rowsBefore = 0;
+            Int128 rowsBefore = 0;
             long denseRank = 0;
             long groupRank = 0;
             StructuralRow? groupKey = null;
@@ -999,7 +1040,7 @@ internal static class BatchPlanEvaluator
                 if (groupKey is null || sortKeyOnly.Compare(groupKey, row) != 0)
                 {
                     denseRank++;
-                    groupRank = dense ? denseRank : rowsBefore + 1;
+                    groupRank = dense ? denseRank : checked((long)(rowsBefore + 1));
                     groupKey = row;
                 }
 

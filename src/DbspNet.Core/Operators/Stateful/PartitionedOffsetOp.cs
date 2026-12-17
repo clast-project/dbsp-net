@@ -546,7 +546,7 @@ internal sealed class PartitionedOffsetOp<TInRow, TOutRow, TKey> : IOperator, IS
                 }
 
                 bucket.TryGetValue(row, out var current);
-                var next = current + dw.Value;
+                var next = checked(current + dw.Value); // #55: a held weight must fit
                 if (next == 0)
                 {
                     bucket.Remove(row);
@@ -624,7 +624,7 @@ internal sealed class PartitionedOffsetOp<TInRow, TOutRow, TKey> : IOperator, IS
                     r++;
                 }
 
-                yield return (row, weight - dws.GetValueOrDefault(row));
+                yield return (row, checked(weight - dws.GetValueOrDefault(row)));
             }
         }
 

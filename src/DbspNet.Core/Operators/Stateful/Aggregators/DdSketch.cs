@@ -28,7 +28,9 @@ namespace DbspNet.Core.Operators.Stateful.Aggregators;
 /// fully <b>invertible</b> — a retraction folds in a negative count and a
 /// bucket that returns to zero is dropped — so unlike a HyperLogLog there is no
 /// need to rebuild on deletes.</para>
-/// <para><b>State size.</b> One <c>(int,long)</c> entry per occupied bucket.
+/// <para><b>State size.</b> One <c>(int,Int128)</c> entry per occupied bucket
+/// (the count is exact, #55: a bucket's partial sums can pass a long while its
+/// total fits).
 /// The occupied-bucket count is bounded by the data's dynamic range —
 /// <c>log_γ(max/min)</c> — independent of cardinality (≈ a few thousand
 /// buckets even across a 1e±9 magnitude span at the default 1% accuracy). The
@@ -44,10 +46,12 @@ public sealed class DdSketch
     private readonly double _representativeFactor;
 
     // value > 0 keyed on ceil(log_γ value); value < 0 keyed on ceil(log_γ |value|).
-    private readonly Dictionary<int, long> _positive = new();
-    private readonly Dictionary<int, long> _negative = new();
-    private long _zeroCount;
-    private long _totalCount;
+    // Counts are exact (#55): a bucket folds many values in any order, so its partial sums can cross
+    // ±2^63 while its total fits. The total is narrowed where it is read.
+    private readonly Dictionary<int, Int128> _positive = new();
+    private readonly Dictionary<int, Int128> _negative = new();
+    private Int128 _zeroCount;
+    private Int128 _totalCount;
 
     public DdSketch(double alpha = DefaultAlpha)
     {
@@ -72,7 +76,7 @@ public sealed class DdSketch
     public double Alpha { get; }
 
     /// <summary>Total multiplicity folded in (sum of all signed counts).</summary>
-    public long Count => _totalCount;
+    public long Count => checked((long)_totalCount);
 
     /// <summary>Number of occupied buckets — the dominant term in the state size.</summary>
     public int BucketCount => _positive.Count + _negative.Count + (_zeroCount != 0 ? 1 : 0);
@@ -146,24 +150,26 @@ public sealed class DdSketch
             throw new ArgumentOutOfRangeException(nameof(q), q, "Quantile must be in [0, 1].");
         }
 
-        if (_totalCount <= 0)
+        // Narrow first (#65 review): a total past either bound raises, not an empty result.
+        var count = Count;
+        if (count <= 0)
         {
             return null;
         }
 
         // Target rank on a 0-based axis spanning the whole multiset.
-        var rank = q * (_totalCount - 1);
+        var rank = q * (double)(count - 1);
 
         // Smallest to largest: most-negative magnitudes first (negative store in
         // descending key order), then zeros, then the positive store ascending.
-        var cumulative = 0L;
+        Int128 cumulative = 0;
 
         if (_negative.Count > 0)
         {
             foreach (var key in SortedKeys(_negative, ascending: false))
             {
                 cumulative += _negative[key];
-                if (cumulative > rank)
+                if ((double)cumulative > rank)
                 {
                     return -Representative(key);
                 }
@@ -171,7 +177,7 @@ public sealed class DdSketch
         }
 
         cumulative += _zeroCount;
-        if (cumulative > rank)
+        if ((double)cumulative > rank)
         {
             return 0.0;
         }
@@ -181,7 +187,7 @@ public sealed class DdSketch
         {
             cumulative += _positive[key];
             lastKey = key;
-            if (cumulative > rank)
+            if ((double)cumulative > rank)
             {
                 return Representative(key);
             }
@@ -195,7 +201,7 @@ public sealed class DdSketch
 
     private double Representative(int key) => _representativeFactor * Math.Exp(key * _logGamma);
 
-    private static void Bump(Dictionary<int, long> buckets, int key, long count)
+    private static void Bump(Dictionary<int, Int128> buckets, int key, Int128 count)
     {
         // Track the running count; drop the bucket when it returns to zero so a
         // fully-retracted value leaves no trace (keeps state ≡ present multiset).
@@ -217,7 +223,7 @@ public sealed class DdSketch
         }
     }
 
-    private static int[] SortedKeys(Dictionary<int, long> buckets, bool ascending)
+    private static int[] SortedKeys(Dictionary<int, Int128> buckets, bool ascending)
     {
         var keys = new int[buckets.Count];
         buckets.Keys.CopyTo(keys, 0);

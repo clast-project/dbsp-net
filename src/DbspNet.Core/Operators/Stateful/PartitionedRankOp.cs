@@ -423,7 +423,7 @@ internal sealed class PartitionedRankOp<TInRow, TOutRow, TKey> : IOperator, ISna
                 }
 
                 bucket.TryGetValue(row, out var current);
-                var next = current + dw.Value;
+                var next = checked(current + dw.Value); // #55: a held weight must fit
                 if (next == 0)
                 {
                     bucket.Remove(row);
@@ -540,6 +540,9 @@ internal sealed class PartitionedRankOp<TInRow, TOutRow, TKey> : IOperator, ISna
     // group (equal ORDER BY keys, contiguous in the total order) one shared rank. A group starts
     // where a row's ORDER BY keys differ from the previous row's (the caller decides, so the old and
     // new versions can share one comparison when their previous rows are the same).
+    // #55: the count of rows before is held at MAX once it reaches it (ExactWeights.Advance), and a
+    // rank is formed with checked arithmetic, so a RANK or ROW_NUMBER past BIGINT overflows, in any
+    // order, and a count that passes MAX after the last group's rank raises nothing.
     private struct Ranker
     {
         private long _rowsBefore;
@@ -554,17 +557,17 @@ internal sealed class PartitionedRankOp<TInRow, TOutRow, TKey> : IOperator, ISna
             if (function == RankFunction.RowNumber)
             {
                 var start = _rowsBefore;
-                _rowsBefore += weight;
+                _rowsBefore = ExactWeights.Advance(_rowsBefore, weight);
                 return start;
             }
 
             if (startsGroup)
             {
                 _dense++;
-                _groupRank = function == RankFunction.DenseRank ? _dense : _rowsBefore + 1;
+                _groupRank = function == RankFunction.DenseRank ? _dense : checked(_rowsBefore + 1);
             }
 
-            _rowsBefore += weight;
+            _rowsBefore = ExactWeights.Advance(_rowsBefore, weight);
             return _groupRank;
         }
     }
@@ -631,8 +634,8 @@ internal sealed class PartitionedRankOp<TInRow, TOutRow, TKey> : IOperator, ISna
             }
 
             // (Previous is read above before Next moves it on.)
-            var oldRank = was > 0 ? old.Next(_function, row, was, oldStarts) + _offsetOld : 0;
-            var newRank = isNow > 0 ? now.Next(_function, row, isNow, newStarts) + _offsetNew : 0;
+            var oldRank = was > 0 ? checked(old.Next(_function, row, was, oldStarts) + _offsetOld) : 0;
+            var newRank = isNow > 0 ? checked(now.Next(_function, row, isNow, newStarts) + _offsetNew) : 0;
             if (was == isNow && oldRank == newRank)
             {
                 continue;
@@ -641,17 +644,23 @@ internal sealed class PartitionedRankOp<TInRow, TOutRow, TKey> : IOperator, ISna
             if (!ranks)
             {
                 // Positions (oldRank, oldRank + was] become (newRank, newRank + isNow]; the overlap stays.
-                for (var p = oldRank + 1; p <= oldRank + was; p++)
+                // Each loop counts copies below the count, not positions, so a range ending at MAX
+                // stops there instead of wrapping (#65 review); a range past MAX raises here.
+                var oldEnd = checked(oldRank + was);
+                var newEnd = checked(newRank + isNow);
+                for (long copy = 0; copy < was; copy++)
                 {
-                    if (p <= newRank || p > newRank + isNow)
+                    var p = oldRank + copy + 1;
+                    if (p <= newRank || p > newEnd)
                     {
                         builder.Add(_widen(row, p), new Z64(-1));
                     }
                 }
 
-                for (var p = newRank + 1; p <= newRank + isNow; p++)
+                for (long copy = 0; copy < isNow; copy++)
                 {
-                    if (p <= oldRank || p > oldRank + was)
+                    var p = newRank + copy + 1;
+                    if (p <= oldRank || p > oldEnd)
                     {
                         builder.Add(_widen(row, p), new Z64(1));
                     }
@@ -717,12 +726,13 @@ internal sealed class PartitionedRankOp<TInRow, TOutRow, TKey> : IOperator, ISna
 
             var starts = _function != RankFunction.RowNumber
                 && (ranker.Previous is null || _sortKeyOnly.Compare(ranker.Previous, row) != 0);
-            var rank = ranker.Next(_function, row, weight, starts) + offset;
+            var rank = checked(ranker.Next(_function, row, weight, starts) + offset);
             if (_function == RankFunction.RowNumber)
             {
-                for (long k = 1; k <= weight; k++)
+                _ = checked(rank + weight);
+                for (long k = 0; k < weight; k++)
                 {
-                    result[_widen(row, rank + k)] = 1;
+                    result[_widen(row, rank + k + 1)] = 1; // #65 review: k stops below weight, never wraps
                 }
             }
             else

@@ -30,8 +30,8 @@ namespace DbspNet.Core.Operators.Stateful.Aggregators;
 /// counts are signed the sketch is fully <b>invertible</b> — a retraction folds
 /// in a negative count and a key that returns to zero is dropped — so unlike a
 /// HyperLogLog there is no need to rebuild on deletes.</para>
-/// <para><b>State size.</b> One <c>(long,long)</c> entry per <i>distinct</i>
-/// value. Unlike <see cref="DdSketch"/> this is not bounded by dynamic range, so
+/// <para><b>State size.</b> One <c>(long,Int128)</c> entry per <i>distinct</i>
+/// value (the count is exact, #55). Unlike <see cref="DdSketch"/> this is not bounded by dynamic range, so
 /// state grows with the number of distinct values — acceptable for the temporal
 /// columns this backs, and the price of exactness.</para>
 /// </remarks>
@@ -39,11 +39,13 @@ public sealed class OrderedQuantileSketch
 {
     // Signed count per distinct value; a key whose running count returns to zero
     // is removed so the map stays a function of the present multiset.
-    private readonly SortedDictionary<long, long> _counts = new();
-    private long _totalCount;
+    // Counts are exact (#55): a value's count folds many rows in any order, so its partial sums can
+    // cross ±2^63 while its total fits. The total is narrowed where it is read.
+    private readonly SortedDictionary<long, Int128> _counts = new();
+    private Int128 _totalCount;
 
     /// <summary>Total multiplicity folded in (sum of all signed counts).</summary>
-    public long Count => _totalCount;
+    public long Count => checked((long)_totalCount);
 
     /// <summary>Number of distinct values retained — the state size.</summary>
     public int DistinctCount => _counts.Count;
@@ -61,7 +63,9 @@ public sealed class OrderedQuantileSketch
     /// returns to zero is removed so the state stays a function of the present
     /// multiset.
     /// </summary>
-    public void Add(long value, long count)
+    public void Add(long value, long count) => Add(value, (Int128)count);
+
+    private void Add(long value, Int128 count)
     {
         if (count == 0)
         {
@@ -114,7 +118,8 @@ public sealed class OrderedQuantileSketch
             throw new ArgumentOutOfRangeException(nameof(q), q, "Quantile must be in [0, 1].");
         }
 
-        if (_totalCount <= 0)
+        // Narrow first (#65 review): a total past either bound raises, not an empty result.
+        if (Count <= 0)
         {
             return null;
         }
@@ -125,13 +130,13 @@ public sealed class OrderedQuantileSketch
     // PERCENTILE_DISC: the value at 1-based ordinal ceil(q·N) (at least 1).
     private long Discrete(double q)
     {
-        var target = (long)Math.Ceiling(q * _totalCount);
+        var target = (long)Math.Ceiling(q * Count);
         if (target < 1)
         {
             target = 1;
         }
 
-        var cumulative = 0L;
+        Int128 cumulative = 0;
         foreach (var (value, count) in _counts)
         {
             cumulative += count;
@@ -149,7 +154,7 @@ public sealed class OrderedQuantileSketch
     // multiset; interpolate between the values at floor(rank) and ceil(rank).
     private long Continuous(double q)
     {
-        var rank = q * (_totalCount - 1);
+        var rank = q * (Count - 1);
         var lowIndex = (long)Math.Floor(rank);
         var highIndex = (long)Math.Ceiling(rank);
         var frac = rank - lowIndex;
@@ -169,7 +174,7 @@ public sealed class OrderedQuantileSketch
     // The value at a 0-based position in the ascending expanded multiset.
     private long ValueAtIndex(long index)
     {
-        var cumulative = 0L;
+        Int128 cumulative = 0;
         foreach (var (value, count) in _counts)
         {
             cumulative += count;

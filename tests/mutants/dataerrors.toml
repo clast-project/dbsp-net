@@ -1036,3 +1036,152 @@ find    = "        (scratch.Wide ??= [])[first] = (Int128)sum + weight;"
 replace = "        (scratch.Wide ??= [])[first] = checked(sum + weight);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightArithmeticTests"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# #55: held key weights (checked), row positions (exact; a RANK or ROW_NUMBER output narrowed with a
+# check), the window store's partition merges, AVG's count and the quantile sketches' counts. Each
+# goes back to a silent wrap or to a per-add check. Killed by WeightPositionTests and the gate.
+
+[[mutant]]
+id      = "weights-key-merge-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/TopKOp.cs"
+find    = "var next = checked(current + dw.Value); // #55: a held weight must fit"
+replace = "var next = current + dw.Value;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-compact-key-merge-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedTopKCompactOp.cs"
+find    = "var next = checked(p.Weight0 + dw); // #55: a held weight must fit"
+replace = "var next = p.Weight0 + dw;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-rank-cut-position-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedTopKCompactOp.cs"
+find    = "            _dst.Add(new Entry(row, weight));\n            _rowsBefore = ExactWeights.Advance(_rowsBefore, weight);"
+replace = "            _dst.Add(new Entry(row, weight));\n            _rowsBefore += weight;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-row-number-cut-position-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedTopKCompactOp.cs"
+find    = "_rowsBefore = ExactWeights.Advance(_rowsBefore, weight); // #55: held at MAX, exact against the limit"
+replace = "_rowsBefore += weight;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-output-rank-unchecked"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedRankOp.cs"
+find    = "checked(_rowsBefore + 1)"
+replace = "unchecked(_rowsBefore + 1)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-rank-count-raises-after-last-group"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedRankOp.cs"
+find    = "            _rowsBefore = ExactWeights.Advance(_rowsBefore, weight);\n            return _groupRank;"
+replace = "            _rowsBefore = checked(_rowsBefore + weight);\n            return _groupRank;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-limit-window-end-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/TopKOp.cs"
+find    = "(Int128)_offset + lim"
+replace = "(Int128)unchecked(_offset + lim)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-batch-limit-wraps"
+file    = "src/DbspNet.Sql/Compiler/BatchPlanEvaluator.cs"
+find    = "var to = plan.Limit is { } limit ? from + limit : Int128.MaxValue;"
+replace = "var to = plan.Limit is { } limit ? (Int128)unchecked((long)from + limit) : Int128.MaxValue;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-batch-rank-unchecked"
+file    = "src/DbspNet.Sql/Compiler/BatchPlanEvaluator.cs"
+find    = "groupRank = dense ? denseRank : checked((long)(rowsBefore + 1));"
+replace = "groupRank = dense ? denseRank : unchecked((long)(rowsBefore + 1));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-partition-store-merge-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "dst.Add((e.Row, checked((long)sum), e.Value));"
+replace = "dst.Add((e.Row, unchecked((long)sum), e.Value));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-partition-store-add-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "var next = checked(current + weight); // #55: one change per row, a held weight"
+replace = "var next = current + weight;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-partition-store-chunk-merge-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "var w = checked(a.Item2 + share[j].Weight); // #55: one change per row, a held weight"
+replace = "var w = a.Item2 + share[j].Weight;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-trace-run-build-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "run.Add(hash, keys[g], v, checked((long)values[v]));"
+replace = "run.Add(hash, keys[g], v, unchecked((long)values[v]));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-avg-count-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/Aggregators/AvgAggregator.cs"
+find    = "var count = ExactWeights.Narrow(exact).Value;"
+replace = "var count = unchecked((long)exact);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-quantile-count-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/Aggregators/OrderedQuantileSketch.cs"
+find    = "public long Count => checked((long)_totalCount);"
+replace = "public long Count => unchecked((long)_totalCount);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-quantile-value-count-per-add"
+file    = "src/DbspNet.Core/Operators/Stateful/Aggregators/OrderedQuantileSketch.cs"
+find    = "var updated = existing + count;"
+replace = "var updated = (Int128)checked((long)existing + (long)count);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-ddsketch-count-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/Aggregators/DdSketch.cs"
+find    = "public long Count => checked((long)_totalCount);"
+replace = "public long Count => unchecked((long)_totalCount);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
+id      = "weights-ddsketch-bucket-per-add"
+file    = "src/DbspNet.Core/Operators/Stateful/Aggregators/DdSketch.cs"
+find    = "var updated = existing + count;"
+replace = "var updated = (Int128)checked((long)existing + (long)count);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"

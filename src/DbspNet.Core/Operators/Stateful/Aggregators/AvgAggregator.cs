@@ -22,15 +22,17 @@ public sealed class AvgAggregator<T> : IAggregator<T, double>
             return Optional<double>.None;
         }
 
+        // The count is summed exactly and narrowed once (#55): a group's count must fit, in any order.
         var sum = 0.0;
-        var count = 0L;
+        Int128 exact = 0;
         foreach (var (v, w) in multiset)
         {
             var weight = w.Value;
             sum += double.CreateChecked(v) * weight;
-            count += weight;
+            exact += weight;
         }
 
+        var count = ExactWeights.Narrow(exact).Value;
         if (count == 0)
         {
             return Optional<double>.None;

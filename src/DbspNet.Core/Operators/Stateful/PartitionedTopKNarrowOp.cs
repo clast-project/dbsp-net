@@ -135,7 +135,7 @@ internal sealed class PartitionedTopKNarrowOp<TRow, TKey> : IOperator, ISnapshot
 
                 var entry = new OrderRowKey<TRow>(_orderOf(row), row);
                 bucket.TryGetValue(entry, out var current);
-                var next = current + dw.Value;
+                var next = checked(current + dw.Value); // #55: a held weight must fit
                 if (next == 0)
                 {
                     bucket.Remove(entry);
@@ -237,7 +237,7 @@ internal sealed class PartitionedTopKNarrowOp<TRow, TKey> : IOperator, ISnapshot
                     result[entry] = take;
                 }
 
-                pos += weight;
+                pos = ExactWeights.Advance(pos, weight); // #55: held at MAX, exact against the limit
                 if (pos >= _limit)
                 {
                     break;
@@ -276,7 +276,7 @@ internal sealed class PartitionedTopKNarrowOp<TRow, TKey> : IOperator, ISnapshot
             }
 
             result[entry] = weight;
-            rowsBefore += weight;
+            rowsBefore = ExactWeights.Advance(rowsBefore, weight);
         }
 
         return result;

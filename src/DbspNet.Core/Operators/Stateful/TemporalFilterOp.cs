@@ -101,7 +101,7 @@ internal sealed class TemporalFilterOp<TRow> : IOperator, ISnapshotable, IIntros
             foreach (var (row, dw) in delta)
             {
                 _accum.TryGetValue(row, out var current);
-                var next = current + dw.Value;
+                var next = checked(current + dw.Value); // #55: a held weight must fit
                 if (next == 0)
                 {
                     _accum.Remove(row);

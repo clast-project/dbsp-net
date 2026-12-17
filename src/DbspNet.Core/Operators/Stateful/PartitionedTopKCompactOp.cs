@@ -550,7 +550,7 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
                 var c = _order.Compare(row, p.Row0);
                 if (c == 0)
                 {
-                    var next = p.Weight0 + dw;
+                    var next = checked(p.Weight0 + dw); // #55: a held weight must fit
                     if (next == 0)
                     {
                         p = default;
@@ -586,7 +586,7 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
                 var idx = Search(arr, p.Count, row);
                 if (idx >= 0)
                 {
-                    var next = arr[idx].Weight + dw;
+                    var next = checked(arr[idx].Weight + dw);
                     if (next != 0)
                     {
                         arr[idx].Weight = next;
@@ -641,7 +641,7 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
             {
                 var tree = (SortedDictionary<TRow, long>)p.Store;
                 tree.TryGetValue(row, out var current);
-                var next = current + dw;
+                var next = checked(current + dw);
                 if (next == 0)
                 {
                     tree.Remove(row);
@@ -920,7 +920,7 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
                     _dst.Add(new Entry(row, take));
                 }
 
-                _rowsBefore += weight;
+                _rowsBefore = ExactWeights.Advance(_rowsBefore, weight); // #55: held at MAX, exact against the limit
                 return _rowsBefore < _limit;
             }
 
@@ -939,7 +939,7 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
             }
 
             _dst.Add(new Entry(row, weight));
-            _rowsBefore += weight;
+            _rowsBefore = ExactWeights.Advance(_rowsBefore, weight);
             return true;
         }
     }

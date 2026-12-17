@@ -85,7 +85,7 @@ internal sealed class TopKOp<TRow> : IOperator, ISnapshotable, IIntrospectable
             foreach (var (row, dw) in delta)
             {
                 _accum.TryGetValue(row, out var current);
-                var next = current + dw.Value;
+                var next = checked(current + dw.Value); // #55: a held weight must fit
                 if (next == 0)
                 {
                     _accum.Remove(row);
@@ -134,8 +134,10 @@ internal sealed class TopKOp<TRow> : IOperator, ISnapshotable, IIntrospectable
             return result;
         }
 
-        var windowEnd = _limit is { } lim ? _offset + lim : long.MaxValue;
-        long pos = 0;
+        // #55: positions are exact (a sum of weights can pass 2^63, and OFFSET + LIMIT can too); no
+        // LIMIT is no end. A row's part of the window is at most its weight, so it fits.
+        Int128 windowEnd = _limit is { } lim ? (Int128)_offset + lim : Int128.MaxValue;
+        Int128 pos = 0;
         foreach (var (row, weight) in _accum)
         {
             if (weight <= 0)
@@ -147,11 +149,11 @@ internal sealed class TopKOp<TRow> : IOperator, ISnapshotable, IIntrospectable
             var end = pos + weight;
             pos = end;
 
-            var lo = Math.Max(start, _offset);
-            var hi = Math.Min(end, windowEnd);
+            var lo = Int128.Max(start, _offset);
+            var hi = Int128.Min(end, windowEnd);
             if (hi > lo)
             {
-                result[row] = hi - lo;
+                result[row] = (long)(hi - lo);
             }
 
             if (pos >= windowEnd)

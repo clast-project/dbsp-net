@@ -17,15 +17,22 @@ internal static class WeightOrder
     /// <summary>How many row orders the gate runs besides the generated one.</summary>
     public const int Orders = 3;
 
-    // Functions of a row's position among its duplicates: ROW_NUMBER numbers each copy, so a row of
-    // weight 2^63 is 2^63 output rows (the batch oracle, and OFFSET, expand copy by copy), and TOP-K and
-    // rank positions over such weights are the follow-up to #49 (E2), not this gate.
-    private static readonly string[] PositionalWords = ["ROW_NUMBER", "RANK(", "LIMIT", "OFFSET", "FETCH", "LAG(", "LEAD("];
+    // Functions that give each copy of a row its own output row: ROW_NUMBER as a column numbers every
+    // copy, and LAG / LEAD read the copy before or after, so a row of weight 2^63 is 2^63 output rows
+    // (every engine and the batch oracle expand it copy by copy). A rank cut (`WHERE rn <= k`, any rank
+    // function), RANK / DENSE_RANK as a column, and LIMIT / OFFSET / FETCH count positions without
+    // expanding, so they take heavy rows (#55): a position past 2^63 is outside every cut, and a RANK
+    // past BIGINT is an overflow every engine must raise.
+    private static readonly string[] CopyWords = ["LAG(", "LEAD("];
 
-    /// <summary>Whether a view of <paramref name="program"/> reads row positions (<see cref="PositionalWords"/>):
-    /// <see cref="Heavy"/> plants no heavy row in such a program.</summary>
+    private const string RankCut = "WHERE rn <=";
+
+    /// <summary>Whether a view of <paramref name="program"/> outputs a row per copy (ROW_NUMBER as a
+    /// column, <see cref="CopyWords"/>): <see cref="Heavy"/> plants no heavy row in such a program.</summary>
     public static bool Positional(RandomProgram program) =>
-        program.Views.Any(v => PositionalWords.Any(w => v.OracleSql.Contains(w, StringComparison.OrdinalIgnoreCase)));
+        program.Views.Any(v => CopyWords.Any(w => v.OracleSql.Contains(w, StringComparison.OrdinalIgnoreCase))
+            || (v.OracleSql.Contains("ROW_NUMBER", StringComparison.OrdinalIgnoreCase)
+                && !v.OracleSql.Contains(RankCut, StringComparison.OrdinalIgnoreCase)));
 
     private static readonly string[] FloatSums = ["SUM(", "AVG(", "STDDEV", "VAR_"];
 

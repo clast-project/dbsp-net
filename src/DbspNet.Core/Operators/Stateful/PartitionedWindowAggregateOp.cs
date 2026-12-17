@@ -265,7 +265,7 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
                 }
 
                 bucket.TryGetValue(row, out var current);
-                var next = current + dw.Value;
+                var next = checked(current + dw.Value); // #55: a held weight must fit
                 if (next == 0)
                 {
                     bucket.Remove(row);
@@ -1296,7 +1296,7 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
         public void Add(TRow row, long weight)
         {
             _entries.TryGetValue(row, out var current);
-            var next = current + weight;
+            var next = checked(current + weight);
             if (next == 0)
             {
                 _entries.Remove(row);

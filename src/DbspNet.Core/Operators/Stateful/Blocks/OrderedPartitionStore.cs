@@ -524,21 +524,24 @@ internal sealed class OrderedPartitionStore
     {
         var rows = new SortedDictionary<StructuralRow, long>(_rowOrder);
         {
+            // The record's runs and the queued ticks can each hold the row (#55): an add whose partial
+            // sum doesn't fit waits, and the waiting adds are settled exactly.
             var raw = RecordOf(key);
+            List<(StructuralRow Key, Int128 Weight)>? deferred = null;
             foreach (var (row, weight, _) in raw)
             {
-                rows.TryGetValue(row, out var current);
-                if (current + weight == 0)
+                if (!SortedAdder.TryAdd(rows, row, weight))
                 {
-                    rows.Remove(row);
-                }
-                else
-                {
-                    rows[row] = current + weight;
+                    (deferred ??= []).Add((row, weight));
                 }
             }
 
             Done(_raw);
+            if (deferred is not null)
+            {
+                var adder = new SortedAdder(rows);
+                ExactWeights.Settle(deferred, ref adder);
+            }
         }
 
         _small[key] = rows;
@@ -678,6 +681,57 @@ internal sealed class OrderedPartitionStore
     /// <inheritdoc cref="ColdProbes"/>
     internal long FlushedEntries;
 
+    // Sorted entries into dst, equal ones merged (#55): each row's weight summed exactly, then
+    // narrowed with a check (a row's weight in a partition is held, so it must fit); zero sums dropped.
+    private void MergeSorted(List<(StructuralRow Row, long Weight, long Value)> sorted, List<(StructuralRow Row, long Weight, long Value)> dst)
+    {
+        var i = 0;
+        while (i < sorted.Count)
+        {
+            var e = sorted[i];
+            Int128 sum = e.Weight;
+            var j = i + 1;
+            for (; j < sorted.Count && Compare(sorted[j], e) == 0; j++)
+            {
+                sum += sorted[j].Weight;
+                e = (e.Row, e.Weight, sorted[j].Value);
+            }
+
+            if (sum != 0)
+            {
+                dst.Add((e.Row, checked((long)sum), e.Value));
+            }
+
+            i = j;
+        }
+    }
+
+    // A small partition's rows as a store of per-row sums that refuses an add which would overflow.
+    private readonly struct SortedAdder(SortedDictionary<StructuralRow, long> rows) : IWeightAdder<StructuralRow>
+    {
+        public bool TryAdd(StructuralRow key, long weight) => TryAdd(rows, key, weight);
+
+        public static bool TryAdd(SortedDictionary<StructuralRow, long> rows, StructuralRow row, long weight)
+        {
+            rows.TryGetValue(row, out var current);
+            if (!ExactWeights.TryAdd(current, weight, out var next))
+            {
+                return false;
+            }
+
+            if (next == 0)
+            {
+                rows.Remove(row);
+            }
+            else
+            {
+                rows[row] = next;
+            }
+
+            return true;
+        }
+    }
+
     private void ApplySmall(StructuralRow key, List<(StructuralRow Row, long Weight, long Value)> change)
     {
         if (!_small.TryGetValue(key, out var rows))
@@ -688,7 +742,7 @@ internal sealed class OrderedPartitionStore
         foreach (var (row, weight, _) in change)
         {
             rows.TryGetValue(row, out var current);
-            var next = current + weight;
+            var next = checked(current + weight); // #55: one change per row, a held weight
             if (next == 0)
             {
                 if (rows.Remove(row))
@@ -1082,20 +1136,8 @@ internal sealed class OrderedPartitionStore
             var raw = RecordOf(key);
 
             raw.Sort(_compare);
-            foreach (var e in raw)
-            {
-                if (all.Count > 0 && Compare(all[^1], e) == 0)
-                {
-                    all[^1] = (all[^1].Row, all[^1].Weight + e.Weight, e.Value);
-                }
-                else
-                {
-                    all.Add(e);
-                }
-            }
-
+            MergeSorted(raw, all);
             Done(_raw);
-            all.RemoveAll(e => e.Weight == 0);
             if (all.Count > 0 && all.Count <= _promoteAt)
             {
                 var cached = new SortedDictionary<StructuralRow, long>(_rowOrder);
@@ -1282,19 +1324,7 @@ internal sealed class OrderedPartitionStore
 
         change.Sort(_compare);
         var merged = new List<(StructuralRow Row, long Weight, long Value)>(change.Count);
-        foreach (var e in change)
-        {
-            if (merged.Count > 0 && Compare(merged[^1], e) == 0)
-            {
-                merged[^1] = (merged[^1].Row, merged[^1].Weight + e.Weight, e.Value);
-            }
-            else
-            {
-                merged.Add(e);
-            }
-        }
-
-        merged.RemoveAll(e => e.Weight == 0);
+        MergeSorted(change, merged);
         if (merged.Count > 0)
         {
             _large[key] = Cut(merged);
@@ -1343,7 +1373,7 @@ internal sealed class OrderedPartitionStore
                 }
                 else
                 {
-                    var w = a.Item2 + share[j].Weight;
+                    var w = checked(a.Item2 + share[j].Weight); // #55: one change per row, a held weight
                     if (w != 0)
                     {
                         merged.Add((a.Item1, w, a.Item3));
