@@ -348,6 +348,16 @@ public sealed class HangDetectionTests : IDisposable
         status[2] = WorkerProgress.Failed;
         Assert.Null(HangWatch.Deadlock(faulted));
 
+        // Under pressure the failed worker relieves between "done" wait slices: Running while it does,
+        // then back to Failed, not Finished, or the next pass reads the same released peers as a deadlock.
+        Assert.True(faulted[2].Relieve(new DbspNet.Core.Operators.Stateful.Blocks.PressureRelief(), other));
+        Assert.Equal(WorkerProgress.Failed, status[2]);
+        Assert.Null(HangWatch.Deadlock(faulted));
+        status[2] = WorkerProgress.Finished;
+        Assert.True(faulted[2].Relieve(new DbspNet.Core.Operators.Stateful.Blocks.PressureRelief(), other));
+        Assert.Equal(WorkerProgress.Finished, status[2]);
+        Assert.NotNull(HangWatch.Deadlock(faulted));
+
         mixed[2].ExitWait();
         Assert.Null(HangWatch.Deadlock(mixed)); // one worker is running: no deadlock yet
 

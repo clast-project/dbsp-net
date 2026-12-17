@@ -168,10 +168,15 @@ internal sealed class WorkerProgress
         var state = _state;
         var status = Status;
         var finished = state == WorkerState.AtDone && status is not null;
+
+        // At "done" the worker is Finished, or Failed (its CAS to Finished lost to its own failure). It
+        // goes back to that, not to Finished: a Failed worker's peers, released by the abort, may still
+        // read as waiting, and only Failed tells the deadlock rule so (HangWatch.Deadlock).
+        var completed = finished ? Volatile.Read(ref status![Worker]) : Running;
         ExitWait();
         if (finished)
         {
-            Volatile.Write(ref status![Worker], Running); // only this worker moves itself off Finished
+            Volatile.Write(ref status![Worker], Running); // only this worker moves itself off Finished / Failed
         }
 
         StepFaults.InRelief(_circuit, _op);
@@ -179,7 +184,7 @@ internal sealed class WorkerProgress
         var now = status is null
             ? Running
             : finished
-                ? Interlocked.CompareExchange(ref status[Worker], Finished, Running)
+                ? Interlocked.CompareExchange(ref status[Worker], completed, Running)
                 : Volatile.Read(ref status[Worker]);
         if (now == Abandoned)
         {
