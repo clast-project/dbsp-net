@@ -1093,6 +1093,10 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
   budget by spilling or fail cleanly with a "memory budget exceeded" error that names the
   largest operators. It must never be OOM-killed mid-checkpoint. Validate at TPC-DI SF100
   and on the extended TPC-DS cases in issue #2.
+  - **Surveyed (2026-12-17), decisions pending.** Survey, Feldera and proposed decisions in
+    [design-memory-limits.md](design-memory-limits.md). In short: a managed OOM already
+    poisons a step but names nothing; nothing models a container kill; a kill mid-checkpoint
+    is safe on disk but can loop silently; Feldera has no memory error at all.
 - **Hang detection.** Add a watchdog on parallel steps: if an exchange barrier or a
   worker makes no progress for N seconds, dump each worker's current operator and fail
   the step. That routes it into fail-stop.
