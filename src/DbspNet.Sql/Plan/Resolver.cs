@@ -3991,7 +3991,10 @@ public sealed class Resolver
     // fail (text to a number, a narrowing, SMALLINT / TINYINT: a bad row would be silently skipped
     // instead of raising, docs/design-data-errors.md) or changes the value (TIMESTAMP to DATE
     // truncates): stripped, the key compared the unconverted value. One that can't raise is kept and
-    // projected as the key (InnerKey); one that can is refused.
+    // projected as the key (InnerKey); one that can is refused. Only one cast is stripped, and it is
+    // exact: a comparison casts both operands to its comparison type (ResolveBinary), so the outermost
+    // cast targets that type, and the key is cast back to it. A user's cast under it stays: in
+    // CAST(b AS REAL) = d (a DOUBLE) the REAL cast is the inner key, or refuses an outer one (#63 review).
     private static ResolvedExpression TryUnwrapCast(ResolvedExpression e) =>
         e is ResolvedCast { Safe: false, NarrowIntegerBits: 0 } c && IsNonRaisingWidening(c.Operand.Type, c.Type)
             ? c.Operand

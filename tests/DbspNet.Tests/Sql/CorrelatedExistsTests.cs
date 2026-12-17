@@ -303,6 +303,49 @@ public class CorrelatedExistsTests
         Assert.Equal(negated ? -1 : 1, WeightOf(q.Current, 3));
     }
 
+    [Fact]
+    public void ACorrelationKeyUnderALossyCast_IsKeyedOnTheCastValue()
+    {
+        // CAST(BIGINT AS REAL), compared at DOUBLE, rounds 16777217 to 16777216 before it widens. Only
+        // the comparison's own REAL-to-DOUBLE cast may be stripped; stripping the REAL cast too would key
+        // on the BIGINT at DOUBLE and match 16777217.0 instead (#63 review: a guard, not a bug found).
+        var q = Compile(
+            [
+                "CREATE TABLE orders (cust INT NOT NULL, d DOUBLE NOT NULL)",
+                "CREATE TABLE evts (id INT NOT NULL, b BIGINT NOT NULL)",
+            ],
+            "SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM evts WHERE CAST(evts.b AS REAL) = orders.d)");
+        q.Table("orders").Insert(1, 16777217.0);
+        q.Table("orders").Insert(2, 16777216.0);
+        q.Table("evts").Insert(7, 16777217L);
+        q.Step();
+        Assert.Equal(0, WeightOf(q.Current, 1));
+        Assert.Equal(1, WeightOf(q.Current, 2));
+    }
+
+    [Fact]
+    public void AnOuterCorrelationKeyUnderALossyCast_IsRefused_ButOneAtTheComparisonTypeIsNot()
+    {
+        // The outer key is the bare column, cast only to the comparison type: CAST(e.b AS REAL) compared
+        // at DOUBLE can't be that, CAST(e.b AS DOUBLE) is exactly that.
+        string[] ddl =
+        [
+            "CREATE TABLE orders (cust INT NOT NULL, d DOUBLE NOT NULL)",
+            "CREATE TABLE evts (id INT NOT NULL, b BIGINT NOT NULL)",
+        ];
+        var e = Assert.Throws<ResolveException>(() => Compile(ddl,
+            "SELECT id FROM evts WHERE EXISTS (SELECT 1 FROM orders WHERE CAST(evts.b AS REAL) = orders.d)"));
+        Assert.Contains("equi-correlation", e.Message, StringComparison.Ordinal);
+
+        var q = Compile(ddl, "SELECT id FROM evts WHERE EXISTS (SELECT 1 FROM orders WHERE CAST(evts.b AS DOUBLE) = orders.d)");
+        q.Table("orders").Insert(1, 9007199254740992.0); // 2^53
+        q.Table("evts").Insert(7, 9007199254740993L);    // 2^53 + 1: DOUBLE rounds it to 2^53
+        q.Table("evts").Insert(8, 16777217L);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 7));
+        Assert.Equal(0, WeightOf(q.Current, 8));
+    }
+
     private static readonly string[] CastKeyTables =
     [
         "CREATE TABLE orders (cust INT NOT NULL, k INT NOT NULL, d DOUBLE NOT NULL)",
