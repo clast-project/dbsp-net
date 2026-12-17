@@ -444,12 +444,21 @@ public sealed class CrashStepFaultTests(ITestOutputHelper output)
     /// launch restores over a store an in-process recovery wrote to. Every recovery is held to the
     /// restore contract, and the views must equal the uninterrupted run.
     /// </summary>
+    /// <remarks>
+    /// A launch without a kill must recover: its fault tick is drawn no earlier than any tick its
+    /// restore can land on, and every operator steps every tick, so a miss is a recovery bug. The
+    /// one exception is a restore past the fault tick, possible only when an earlier launch drained
+    /// the last tick and the restore lands there, with no step left to fault; that launch is
+    /// skipped. A kill launch recovers only when the kill lands after its fault, which is chance
+    /// (44 to 66% per configuration over 100 seeds), so it is counted and not asserted.
+    /// </remarks>
     [Theory]
     [MemberData(nameof(RunnerConfigNames))]
     public async Task StepFault_RecoversInProcess_AndSurvivesKills(string config)
     {
         var recoveries = 0;
         var attempts = 0;
+        var skipped = 0;
         foreach (var seed in CrashLoopTests.Seeds())
         {
             using var h = new CrashHarness(CrashLoopTests.Config(config), seed);
@@ -460,10 +469,19 @@ public sealed class CrashStepFaultTests(ITestOutputHelper output)
             {
                 attempts++;
                 var ticks = (long)h.Batches * CrashWorkload.TicksPerBatch;
-                var tick = h.Progress.Committed + r.NextInt64(Math.Max(1, ticks - h.Progress.Committed));
+
+                // A restore lands anywhere from the last commit reported to the furthest tick drained
+                // (a journaled batch restores past its commit), and a fault below the restore never
+                // fires: draw from the furthest, but no later than the last tick, the one a launch with
+                // any step left still runs.
+                var from = Math.Min(Math.Max(h.Progress.Committed, h.Progress.Reached), ticks - 1);
+                var tick = from + r.NextInt64(ticks - from);
                 var op = r.Next(1000);
                 var kill = i % 2 == 1;
                 var category = categories[r.Next(categories.Count)];
+
+                // A launch without a kill finishes and resets the store, so a kill launch starts on a
+                // fresh one: here the whole run is left.
                 var left = (double)(h.Batches - (h.Progress.Committed / CrashWorkload.TicksPerBatch)) / h.Batches;
                 var at = r.Next(1, (int)Math.Max(1, counts[CrashLoopTests.Key(category)] * left) + 1);
                 var launch = await h.RunAsync(h.Spec(
@@ -480,6 +498,18 @@ public sealed class CrashStepFaultTests(ITestOutputHelper output)
                 {
                     recoveries++;
                 }
+                else if (!kill)
+                {
+                    if (launch.Restored > tick)
+                    {
+                        skipped++;
+                        h.Note($"(restored past the step fault at tick {tick}: no step left to fault)");
+                    }
+                    else
+                    {
+                        h.Fail($"a launch without a kill did not recover from its step fault at tick {tick}");
+                    }
+                }
 
                 if (launch.Done)
                 {
@@ -492,8 +522,7 @@ public sealed class CrashStepFaultTests(ITestOutputHelper output)
             output.WriteLine(h.Log);
         }
 
-        output.WriteLine($"{recoveries} of {attempts} launches recovered in process");
-        Assert.True(recoveries * 2 >= attempts, $"only {recoveries} of {attempts} launches recovered in process");
+        output.WriteLine($"{recoveries} of {attempts} launches recovered in process ({skipped} restored past the fault)");
     }
 }
 
