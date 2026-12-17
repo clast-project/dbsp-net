@@ -644,17 +644,23 @@ internal sealed class PartitionedRankOp<TInRow, TOutRow, TKey> : IOperator, ISna
             if (!ranks)
             {
                 // Positions (oldRank, oldRank + was] become (newRank, newRank + isNow]; the overlap stays.
-                for (var p = oldRank + 1; p <= checked(oldRank + was); p++)
+                // Each loop counts copies below the count, not positions, so a range ending at MAX
+                // stops there instead of wrapping (#65 review); a range past MAX raises here.
+                var oldEnd = checked(oldRank + was);
+                var newEnd = checked(newRank + isNow);
+                for (long copy = 0; copy < was; copy++)
                 {
-                    if (p <= newRank || p > newRank + isNow)
+                    var p = oldRank + copy + 1;
+                    if (p <= newRank || p > newEnd)
                     {
                         builder.Add(_widen(row, p), new Z64(-1));
                     }
                 }
 
-                for (var p = newRank + 1; p <= checked(newRank + isNow); p++)
+                for (long copy = 0; copy < isNow; copy++)
                 {
-                    if (p <= oldRank || p > oldRank + was)
+                    var p = newRank + copy + 1;
+                    if (p <= oldRank || p > oldEnd)
                     {
                         builder.Add(_widen(row, p), new Z64(1));
                     }
@@ -723,9 +729,10 @@ internal sealed class PartitionedRankOp<TInRow, TOutRow, TKey> : IOperator, ISna
             var rank = checked(ranker.Next(_function, row, weight, starts) + offset);
             if (_function == RankFunction.RowNumber)
             {
-                for (long k = 1; k <= weight; k++)
+                _ = checked(rank + weight);
+                for (long k = 0; k < weight; k++)
                 {
-                    result[_widen(row, checked(rank + k))] = 1;
+                    result[_widen(row, rank + k + 1)] = 1; // #65 review: k stops below weight, never wraps
                 }
             }
             else

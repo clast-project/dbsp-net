@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful;
 using DbspNet.Core.Operators.Stateful.Aggregators;
@@ -320,6 +321,49 @@ public class WeightPositionTests
         past.Add(5.0, Max);
         past.Add(6.0, 1);
         Assert.Throws<OverflowException>(() => past.EstimateQuantile(0.5));
+    }
+
+    // #65 review: a ROW_NUMBER range ending exactly at MAX must stop there, not wrap and loop. A range
+    // rank's offset (RangeRankOp) can put a row there without expanding any rows.
+    [Fact]
+    public async Task A_row_number_range_ending_at_the_maximum_retracts_and_stops()
+    {
+        var input = new Stream<ZSet<long, Z64>>(ZSet<long, Z64>.Empty);
+        var output = new Stream<ZSet<(long Row, long Rank), Z64>>(ZSet<(long, long), Z64>.Empty);
+        var op = new PartitionedRankOp<long, (long Row, long Rank), int>(
+            input, output, _ => 0, Comparer<long>.Default, Comparer<long>.Default,
+            RankFunction.RowNumber, (row, rank) => (row, rank));
+        op.SetOffsets(Max - 1, Max - 1);
+
+        ZSet<long, Z64> Delta(long row, long weight)
+        {
+            var b = new ZSetBuilder<long, Z64>();
+            b.Add(row, new Z64(weight));
+            return b.Build();
+        }
+
+        input.SetCurrent(Delta(7, 1));
+        op.Step();
+        Assert.Equal([((7L, Max), 1L)], output.Current.Select(e => (e.Key, e.Value.Value)));
+
+        input.SetCurrent(Delta(7, -1));
+        await Task.Run(op.Step).WaitAsync(TimeSpan.FromSeconds(30)); // a wrap loops forever
+        Assert.Equal([((7L, Max), -1L)], output.Current.Select(e => (e.Key, e.Value.Value)));
+    }
+
+    // #65 review: at a total of exactly MAX, q·N rounds to 2^63 as a double; the narrowing must land
+    // on the last ordinal (the maximum value), not wrap to the first.
+    [Fact]
+    public void An_ordered_quantile_sketch_with_a_total_of_max_gives_the_maximum_at_one()
+    {
+        var sketch = new OrderedQuantileSketch();
+        sketch.Add(5, Max - 1);
+        sketch.Add(6, 1);
+        Assert.Equal(Max, sketch.Count);
+        Assert.Equal(6, sketch.EstimateQuantile(1.0, discrete: true));
+        Assert.Equal(6, sketch.EstimateQuantile(1.0, discrete: false));
+        Assert.Equal(5, sketch.EstimateQuantile(0.0, discrete: true));
+        Assert.Equal(5, sketch.EstimateQuantile(0.0, discrete: false));
     }
 
     // #65 review: a total below MIN is past the range too, not an empty sketch.
