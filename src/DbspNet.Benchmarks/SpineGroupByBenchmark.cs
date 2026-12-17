@@ -71,9 +71,12 @@ internal static class SpineGroupByBenchmark
             return 2;
         }
 
-        if (reps < 1 || steps < 4 || warmup < 0 || amounts < 2)
+        if (reps < 1 || steps < 4 || warmup < 0 || amounts < 2 || staging < 0)
         {
-            Console.Error.WriteLine("spinegroupby: needs --reps >= 1, --steps >= 4 (one per quarter), --warmup >= 0, --amounts >= 2");
+            Console.Error.WriteLine(
+                "spinegroupby: needs --reps >= 1, --steps >= 4 (one per quarter), --warmup >= 0, --amounts >= 2, " +
+                "--staging >= 0 (0 turns the memtable off; the trace treats every value <= 0 as off, so a " +
+                "negative one would silently rerun the 0 arm)");
             return 2;
         }
 
