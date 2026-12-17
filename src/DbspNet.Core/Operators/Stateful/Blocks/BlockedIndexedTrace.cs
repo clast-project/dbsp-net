@@ -410,11 +410,19 @@ internal sealed class BlockedIndexedTrace
 
         var tHashed = BlockTraceProfile.Now();
         var parts = new (List<ITraceBlock> Blocks, long Entries, long Bytes)[buckets];
-        Parallel.For(0, buckets, b =>
+        try
         {
-            Array.Sort(order, sizes[b], sizes[b + 1] - sizes[b]);
-            parts[b] = BuildRange(order, sizes[b], sizes[b + 1], key, value, weight);
-        });
+            Parallel.For(0, buckets, b =>
+            {
+                Array.Sort(order, sizes[b], sizes[b + 1] - sizes[b]);
+                parts[b] = BuildRange(order, sizes[b], sizes[b + 1], key, value, weight);
+            });
+        }
+        catch (AggregateException e) when (e.InnerExceptions.All(static x => x is OverflowException))
+        {
+            // A row past a long (#65 review) is the clean overflow the data-error policy names.
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(e.InnerExceptions[0]);
+        }
 
         var blocks = new List<ITraceBlock>();
         long entries = 0, bytes = 0;
@@ -676,7 +684,9 @@ internal sealed class BlockedIndexedTrace
 
                 for (var g = 0; g < keys.Count; g++)
                 {
-                    var values = new Dictionary<StructuralRow, long>();
+                    // Summed exactly and narrowed once (#65 review): the run holds the row, so its
+                    // sum must fit (docs/design-data-errors.md, a merged run), whatever the order.
+                    var values = new Dictionary<StructuralRow, Int128>();
                     var arrival = new List<StructuralRow>();
                     foreach (var index in members[g])
                     {
@@ -701,7 +711,7 @@ internal sealed class BlockedIndexedTrace
                     {
                         if (values[v] != 0)
                         {
-                            run.Add(hash, keys[g], v, values[v]);
+                            run.Add(hash, keys[g], v, checked((long)values[v]));
                             entries++;
                         }
                     }

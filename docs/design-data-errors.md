@@ -530,7 +530,16 @@ silently when the true value didn't fit.
   check raises exactly when the held weight doesn't fit. The window store's folds that combine a
   partition's record runs and queued ticks (`Load`, `Read`, promotion) sum exactly first:
   `TryAdd`, then `ExactWeights.Settle` for the adds that crossed, or a sorted pass in `Int128`
-  narrowed once. `BlockedZSetTrace.Integrate`'s count was already exact after #49.
+  narrowed once. `BlockedZSetTrace.Integrate`'s count was already exact after #49. The queued ticks
+  flush as one run (`BlockedIndexedTrace.IntegrateEntries`), whose build summed a row's equal
+  entries with a plain `+`: +MAX then +1 on a recorded −1 held MAX, but the run held MIN, and the
+  error surfaced only when a read or merge summed it with the −1. The build sums in `Int128` and
+  narrows once, so a run's row past a long is the overflow where the run is made (a merged run, the
+  rule above). Found in the PR #65 review.
+- **Ranks at the edge.** `PartitionedRankOp`'s per-copy loops (ROW_NUMBER as a column) counted a
+  position up to an inclusive end, so a range ending exactly at MAX wrapped and never stopped.
+  `RangeRankOp`'s offset reaches that edge without expanding rows. The loops count copies now, with
+  both range ends checked first (PR #65 review).
 - **Positions** (`pos`, `rowsBefore`). A rank cut (the TOP-K operators' `ROW_NUMBER`/`RANK`/
   `DENSE_RANK <= k`) never outputs the position, so a position past 2^63 just means outside the
   cut: the count is held at MAX once it reaches it (`ExactWeights.Advance`), which is exact for a

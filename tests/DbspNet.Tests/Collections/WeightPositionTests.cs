@@ -274,6 +274,39 @@ public class WeightPositionTests
         Assert.Throws<OverflowException>(() => store.Integrate([S(1, 1)]));
     }
 
+    // #65 review: a row queued on two ticks (+MAX, +1) on top of a recorded −1 holds MAX in the cache,
+    // but the flushed run holds MAX + 1 for it. A run's row must fit (a merged run, #49), so that is a
+    // clean overflow when the run is built. Wrapped, the run held MIN and the error came only when a
+    // read or merge summed it with the −1. A run whose sum fits reads back exactly.
+    [Fact]
+    public void A_cold_partitions_queued_changes_sum_exactly_when_flushed()
+    {
+        OrderedPartitionStore Cold() => new(
+            BlockSchema.TryCreate(Schema.Empty, StoreRows)!,
+            row => (long)row[0]!,
+            StructuralRowComparer.Instance,
+            partial: null,
+            promoteAt: 8,
+            chunkRows: 4,
+            coldFormat: BlockSchema.TryCreate(new Schema([new SchemaColumn("k", new SqlIntegerType(false))]), StoreRows));
+
+        // The record's first run is padded with other partitions so the trace doesn't merge it into
+        // the flushed run at once: the overflow is the flushed run's own, not a later merge's.
+        var past = Cold();
+        past.Integrate([S(1, -1), .. Enumerable.Range(1, 20).Select(p => (new StructuralRow(p), new StructuralRow((long)p, p), 1L))]);
+        past.DropCache(); // −1 into the record
+        past.Integrate([S(1, Max)]);
+        past.Integrate([S(1, 1)]);
+        Assert.Throws<OverflowException>(past.DropCache); // the queued +MAX, +1 flush as one run
+
+        var fits = Cold();
+        fits.Integrate([S(1, Max)]);
+        fits.Integrate([S(1, -2)]);
+        fits.Integrate([S(1, 1)]);
+        fits.DropCache(); // MAX − 2 + 1 in one run
+        Assert.Equal([(1L, Max - 1)], fits.All().Select(e => ((long)e.Row[0]!, e.Weight)));
+    }
+
     // ---------------------------------------------------------------------------------------------
     // AVG's count and the quantile sketches' counts
 

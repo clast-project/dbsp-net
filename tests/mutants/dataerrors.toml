@@ -1139,6 +1139,14 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|Full
 expect  = "killed"
 
 [[mutant]]
+id      = "weights-trace-run-build-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "run.Add(hash, keys[g], v, checked((long)values[v]));"
+replace = "run.Add(hash, keys[g], v, unchecked((long)values[v]));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
+expect  = "killed"
+
+[[mutant]]
 id      = "weights-avg-count-wraps"
 file    = "src/DbspNet.Core/Operators/Stateful/Aggregators/AvgAggregator.cs"
 find    = "var count = ExactWeights.Narrow(exact).Value;"
