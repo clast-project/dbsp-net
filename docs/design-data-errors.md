@@ -486,9 +486,11 @@ prints how often each occurs:
   are then checked against each other;
 - a view's overflow raised at the read.
 
-Programs that read row positions (ROW_NUMBER, RANK, LIMIT, OFFSET, FETCH, LAG, LEAD) get no heavy
-rows: the batch oracle expands a row into its multiplicity to number it. Neither do DOUBLE programs
-that sum: at those weights float addition doesn't associate. On 14 nightly-sized seeds (400 programs
+Programs that give each copy of a row its own output row (ROW_NUMBER as a column, LAG, LEAD) get no
+heavy rows: a row of weight 2^63 is 2^63 output rows, which every engine and the batch oracle expand
+copy by copy. Since #55 rank cuts, RANK and DENSE_RANK as columns, and LIMIT / OFFSET / FETCH do get
+them. DOUBLE programs that sum get none either: at those weights float addition doesn't
+associate. On 14 nightly-sized seeds (400 programs
 a family each) every family passes. Each regression the gate found while it was being built has a
 direct test:
 - `DataErrorTests`: the reproduction in either order and in one tick, a count past MAX, and SUM's
@@ -517,10 +519,39 @@ Performance (M4 Pro, .NET 10.0.15):
   line. `AddProduct` multiplies inline when both weights fit in ±2^31, and calls `Math.BigMul` out
   of line otherwise.
 
-Left out, in #55: the unchecked two-operand key merges in the TOP-K, rank, offset,
-temporal-filter and window operators (one add per key, so not order-dependent, but they wrap when
-the true value doesn't fit); positions (`pos`, `rowsBefore`) and the gate's positional exclusion;
-Core `AvgAggregator`; the sketches' total counts.
+**#55, key merges and positions** (the sites #49 surveyed and left out). Each adds two weights, or a
+weight to a position, once per key per tick, so none depended on row order, but each wrapped
+silently when the true value didn't fit.
+
+- **Key merges** (a key's weight held across ticks: `TopKOp`, the three partitioned TOP-K operators,
+  `PartitionedRankOp`, `PartitionedOffsetOp`, `TemporalFilterOp`, `PartitionedWindowAggregateOp` and
+  its growing prefix, and `OrderedPartitionStore`'s small-partition add and chunk merge) are checked
+  adds. A held weight must fit (the rule above), and a tick's change has one entry per row, so the
+  check raises exactly when the held weight doesn't fit. The window store's folds that combine a
+  partition's record runs and queued ticks (`Load`, `Read`, promotion) sum exactly first:
+  `TryAdd`, then `ExactWeights.Settle` for the adds that crossed, or a sorted pass in `Int128`
+  narrowed once. `BlockedZSetTrace.Integrate`'s count was already exact after #49.
+- **Positions** (`pos`, `rowsBefore`). A rank cut (the TOP-K operators' `ROW_NUMBER`/`RANK`/
+  `DENSE_RANK <= k`) never outputs the position, so a position past 2^63 just means outside the
+  cut: the count is held at MAX once it reaches it (`ExactWeights.Advance`), which is exact for a
+  comparison with any long limit. `TopKOp` (LIMIT / OFFSET / FETCH) counts in `Int128`, because
+  OFFSET + LIMIT can pass 2^63 too and no LIMIT means no end: a held position would cut off the rows
+  past MAX. A rank in the output (`PartitionedRankOp`, and `RangeRankOp`'s offsets as before) is
+  formed with checked arithmetic from the held count, so a RANK or ROW_NUMBER past BIGINT is a clean
+  `OverflowException`. A count that passes MAX after the partition's last group raises nothing.
+- **The batch oracle** counts positions in `Int128` (`BatchTopK`, `BatchPartitionedRank`, narrowed
+  with a check where a rank is output). `BatchPartitionedTopK` no longer ranks every copy through
+  `BatchPartitionedRank`: it cuts by position without expanding rows, so a heavy row costs what a
+  row of weight 1 does. That is what lets the gate plant heavy rows in rank-cut programs.
+- **AVG and the sketches.** Core `AvgAggregator` sums its count in `Int128` and narrows it once.
+  `DdSketch` and `OrderedQuantileSketch` keep their bucket, value and total counts in `Int128`: a
+  bucket folds many values in any order, so its partial sums can cross ±2^63 while its total fits.
+  The total is narrowed when it is read (`Count`, a quantile), so a group past the range raises.
+
+Not changed: `PartitionedOffsetOp` (LAG/LEAD) and ROW_NUMBER as a column still expand a row into its
+copies, since each copy is an output row. Their key merges are checked, but a weight near 2^63 is
+out of reach there in practice. Direct tests: `WeightPositionTests` (each site family, both TOP-K
+state modes, the engine and the batch oracle). Mutants: the #55 `weights-*` entries.
 
 ## Decision
 

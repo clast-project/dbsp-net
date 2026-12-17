@@ -66,6 +66,14 @@ public static class ExactWeights
         return rest > 0 ? long.MaxValue : long.MinValue;
     }
 
+    /// <summary>A row position (a count of the copies before it, ≥ 0) moved past <paramref name="weight"/>
+    /// (&gt; 0) more copies, held at <see cref="long.MaxValue"/> once the true position reaches it (#55).
+    /// Exact for any comparison with a long bound (a LIMIT, a rank cut): the true position is at
+    /// least MAX exactly when this is MAX. A rank or row number computed from a held position
+    /// with checked arithmetic overflows exactly when the true one doesn't fit.</summary>
+    public static long Advance(long position, long weight) =>
+        weight > long.MaxValue - position ? long.MaxValue : position + weight;
+
     /// <summary>Whether <paramref name="v"/> fits a long.</summary>
     internal static bool FitsLong(Int128 v) => Fits(v);
 
