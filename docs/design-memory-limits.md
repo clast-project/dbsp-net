@@ -48,13 +48,13 @@ mini**. None of it is advice for another machine.
 | In-step deltas | partly. `STEP_SPILL_ROWS` freezes `SpillingRows`/`SpillingGroups` chunks; rank (D5) and TOP-K slice | Not every operator's output is block-backed: xt82 died in ApplyOps emitting ~2M-row managed outputs over and over. Giant-group block loads are up to 16 MiB each (§5.38). |
 | Exchanges | partly. §5.41 split runs spill | Gather and shard builders are managed and exact-sized; each worker holds its tick's share in flight. |
 | Ingest | not by memory | A source version is one tick. Its Arrow batches are decoded before the push. |
-| Output | views spill as blocks; each write builds Arrow in up to 1M-row batches | Under an **explicit** heap hard limit, output buffers are native (`ViewArrow`, §3i), so they are outside the GC limit but inside a container's. Truncate mode rewrites every view each batch. |
+| Output | nothing: **whole-view-sized** on a view's first write, and on every truncate write | The 1M-row batch size does not bound it. `ViewArrow.TryBuild` builds every batch of the view, plus its entry list, before `ProgramRunner` hands them to the sink (`ApplyViewAsync`). Truncate mode builds the whole view each batch (`ToArrowView`). Later incremental writes are deltas. Under an **explicit** heap hard limit the buffers are native (§3i), so they are outside the GC limit but inside a container's: a whole view's worth of native memory. |
 | Checkpoint | not by pressure | SF3 batch 1's checkpoint churns 8.3 GB (§3f). `ParallelSnapshot.WriteAsync` writes all W workers at once (one `Task.Run` each). `RunStreamWriter` compresses on a task. §5.30 fixed a save that held every spilled body until commit (~67 GB at tick 17). |
 | Restore | `DBSPNET_RESTORE_PARALLEL` (clamp(cores/2, 1, 8) operators at once) | Not by pressure. A restore then replays the journal, re-running ticks. |
 | WAL / journal | one batch | `_pendingTicks` holds the batch's `JournalTick`s until the append at its commit. |
 | Server requests | small | There is no data plane over HTTP: `/deploy` and `/compile` take JSON specs (Kestrel caps bodies at 30 MB by default). Data enters only through connectors. |
 | Caches | budgets | Block cache (`BLOCK_CACHE_MIB`), window write-back (1 GiB), read handles (512). |
-| Native, outside the GC | nothing | Arrow native output (above), ZstdSharp's per-thread contexts, thread stacks, and the page cache from spill writes. The page cache counts toward a cgroup's `memory.current`, but the kernel can reclaim it. |
+| Native, outside the GC | nothing | Arrow native output (above, the only large one). Small ones: ZstdSharp's per-thread contexts (the port is managed code, but its `ZSTD_customMalloc` allocates with `NativeMemory`; §5.39's "almost nothing natively" is about volume) and thread stacks. The page cache from spill writes. The page cache counts toward a cgroup's `memory.current`, but the kernel can reclaim it. |
 
 ### 1.3 What happens at the limit today
 
@@ -86,11 +86,17 @@ Memory runs out in one of three ways:
 **During a checkpoint:**
 
 - **A kill (b) is safe on disk.** The commit protocol (persistence.md, "Commit protocol") writes
-  under a fresh prefix, fsyncs it, writes the manifest, and commits by renaming `current.txt`. The
-  crash loops SIGKILL the child before each file mutation of every category, in both layouts,
-  serial and parallel, and the restart lands on the last commit.
-  - The on-disk state changes only at file mutations. So killing before every mutation covers every
-    on-disk state an OOM kill could leave, wherever between mutations the kill falls.
+  under a fresh prefix, fsyncs it, writes the manifest, and commits by renaming `current.txt`.
+  - *The argument:* the on-disk state changes only at file mutations, so a kill anywhere leaves one
+    of the states that a kill just before some mutation leaves.
+  - *The evidence is narrower:*
+    - The simulated tests (`CrashSafeCheckpointTests`, `ParallelCrashSafeCheckpointTests`) crash
+      before every mutation a checkpoint performs.
+    - The real-process SIGKILL loops (`CrashLoopTests`) sample six seeded mutation points per loop,
+      plus timed kills in the nightly.
+    - Neither enumerates partial writes within a mutation, or every interleaving of a parallel
+      checkpoint's concurrent writers. The protocol is designed for those (temp-then-rename,
+      fsync before the pointer); the tests do not prove it for every one.
   - **The gap is liveness, not corruption.** Suppose the checkpoint (or the restore and replay
     before it) is what crosses the limit. Then every restart restores, replays, checkpoints and is
     killed again. That is a silent crash loop, and nothing tells the operator why.
@@ -211,9 +217,14 @@ hosts that set that setting below the heap limit. It would be opt-in. I'd leave 
 - **Docs:** leave the heap limit to .NET's 75% default in a container; never set `GCHeapHardLimit`
   or `DBSPNET_MEMORY_LIMIT_MIB` near the container's limit.
 - **A startup check:** read the cgroup's `memory.max` on Linux, and **warn** (not fail) if an explicit
-  heap hard limit is above 85% of it, or if native output buffers are on and the headroom is under
-  2 GiB. *Differs from Feldera* (no such check). This is issue #2's exact failure mode the other way
-  round, and it costs one file read.
+  heap hard limit is above 85% of it. *Differs from Feldera* (no such check). This is issue #2's exact
+  failure mode the other way round, and it costs one file read.
+- **Native output inside a cgroup.** A first or truncate write puts a whole view's Arrow buffers in
+  native memory under an explicit limit (§1.2), so no fixed headroom covers it. The proposal: in a
+  cgroup, write output native only when the view's estimated size (its resident-bytes estimate, D4)
+  fits in the cgroup's headroom above the heap limit, and managed otherwise. Managed output that
+  does not fit is then a managed OOM, which fails cleanly (D1), instead of a kill. Outside a cgroup,
+  as today (§3i).
 
 **D3. A managed OOM during a checkpoint poisons.** An `IOException` stays retryable. *Differs from
 Feldera* ("checkpoint failures are not fatal") and from our own ENOSPC rule, because a checkpoint
@@ -223,9 +234,11 @@ mutates in-memory state at points an OOM can reach and we haven't shown those mu
 *Alternative:* audit each mutation (freeze, window flush, body binding, pins) and keep the OOM
 retryable, proven by an OOM injected at each. That is more work for a rare case. I'd poison.
 
-**D4. The report names operators from cheap data, gathered after the step unwinds.** The deltas are
-released by then, so there is room. It lists:
-- each worker's operator in flight (`WorkerProgress`: kind, view, tick);
+**D4. The report names operators from cheap data, and must survive its own allocation.** It lists:
+- each worker's operator in flight (kind, view, tick). This is **captured when the worker catches
+  the fault**, not read afterwards: at W>1, `ParallelCircuit.WorkerLoop` calls `progress.End()` after
+  the done barrier, which resets the operator to -1. A serial step records its position in its own
+  catch the same way;
 - the top 5 operators by **resident bytes**, from a new cheap estimate on `IIntrospectable`: resident
   block bytes plus managed entries × a per-trace average, with spilled bytes listed separately;
 - the heap figures at the failure;
@@ -234,11 +247,28 @@ released by then, so there is room. It lists:
 The same estimate goes into `OperatorStat` and `/stats` (Feldera's `USED_MEMORY_BYTES`). The report
 never uses the heap walker.
 
+**There may be no headroom after the unwind.** `RootCircuit.StepOperatorsCore` releases a consumed
+stream only after its reader steps, so a failed step leaves its deltas rooted through
+`Stream<T>.Current` until the circuit is disposed. The report therefore:
+- first drops the failed step's stream values (the circuit is poisoned, so nothing reads them
+  again), which frees the deltas;
+- builds from fixed-size data: positions captured into preallocated slots, and the top-N kept in
+  arrays sized at compile time;
+- falls back if formatting still throws an OOM. The fallback is a preformatted message with
+  operator indices and the captured numbers, and allocates nothing further. The exception keeps the
+  original OOM inside either way.
+
 **D5. A kill mid-checkpoint: no protocol change, but make it visible.**
-- **A marker:** write `checkpoint-in-progress` (tick, time) before a checkpoint and remove it after
-  the commit. A restore that finds it logs that the previous process died during the checkpoint of
-  tick T (likely an OOM kill) and counts it in `/stats`.
-- **A restore marker** the same way, for a kill during restore.
+- **A marker:** write `checkpoint-in-progress` (tick, time, pid) before a checkpoint, and remove it
+  when the checkpoint ends, **in a `finally`**, whether it committed or failed in process (an
+  `IOException` retried, or an OOM that poisons). A leftover marker then means only that a process
+  ended during a checkpoint.
+- **What it reports: an incomplete operation, cause unknown.** A restore that finds a leftover
+  marker logs "the process (pid P) ended during the checkpoint of tick T; cause unknown". An OOM
+  kill is one possible cause; so are a SIGKILL from an operator, a crash, or a power loss. The count
+  goes in `/stats`. The marker does not claim a kill without independent evidence (none is
+  available in process; a host can match the pid against its container's exit status).
+- **A restore marker** the same way. A failed restore retried in process rewrites it.
 - These are file mutations, so the crash loops cover them.
 - No automatic back-off, as Feldera. *Differs from Feldera* only in diagnosis, which it lacks.
 
@@ -259,10 +289,16 @@ bounded-memory mode. Turning it on by default needs its own A/B and its own deci
 - **Kernel kill (b), Linux CI only:**
   - first, a probe job confirming `systemd-run --scope -p MemoryMax` works on `ubuntu-latest` and
     `ubuntu-24.04-arm`;
-  - then a crash loop whose child runs in a cgroup sized so that its checkpoint is what gets killed.
-    It is held to the recovery contract, and the D5 marker must be reported on restart.
-- **Not used:** `ulimit -v`, which is unfaithful; and on macOS, a parent RSS watchdog. Mid-checkpoint
-  kills are already covered by kills at every file mutation; the cgroup loop adds the memory trigger.
+  - **the gate:** a child in a cgroup with the heap limit left at .NET's default (75% of the cgroup)
+    and a workload too big for it. It must end in completion or a `DbspMemoryBudgetException`,
+    **never a SIGKILL**: a kill fails the test;
+  - **a recovery test, separately:** a child whose heap limit is set above the cgroup (D2's
+    misconfiguration, deliberately), so that the kernel kills it mid-checkpoint. It is held to the
+    recovery contract, and the D5 marker must be reported on restart. This shows a kill does no
+    damage; it does not meet the bar, which forbids the kill.
+- **Not used:** `ulimit -v`, which is unfaithful; and on macOS, a parent RSS watchdog. The simulated
+  tests already crash before every checkpoint mutation (§1.3); the cgroup loop adds the memory
+  trigger.
 - **Unit tests:** the OOM mapping at each site, the report's content, the marker life cycle, and the
   startup check.
 - **Mutants:** in `tests/mutants/memory.toml`.
@@ -275,8 +311,8 @@ bounded-memory mode. Turning it on by default needs its own A/B and its own deci
 - **SF25** at one limit that fits.
 - **In a Linux container, run by you:**
   - TPC-DI SF100 batch 1 under a hard limit, in bounded-memory mode;
-  - SF100 at a limit set low enough to fail, checking for a clean error, or a kill followed by the
-    D5 marker on restart;
+  - SF100 at a limit set low enough to fail. **Passing means a clean `DbspMemoryBudgetException`.**
+    A kill fails the validation, whatever the restart shows. The D5 marker then only diagnoses it;
   - issue #2 SF1 under a container limit.
 - I'd hand you the Docker commands (datagen plus the runs), with every limit labelled as sized for
   this Mac's 64 GiB or derived from the container's own limit.
@@ -294,5 +330,27 @@ Curt, 2026-12-17:
 - **D9: open.** Whether SF100 datagen and the container runs can be done, and the disk budget, are
   to be revisited. The build can proceed without it. Validation then rests on issue #2's cases run
   natively, and on the Linux CI cgroup loop.
-- D2, D4, D5, D6 and D8 were not questioned and stand as proposed. Confirm them when the build
-  starts.
+- D6 was not questioned and stands as proposed. D2, D4, D5 and D8 were not questioned either, but
+  were revised after review (§5). Confirm them when the build starts.
+
+## 5. Review (PR #70, 2026-12-17)
+
+Copilot's seven comments, each checked against the code:
+
+- **Output is whole-view-sized (accepted).** `ViewArrow.TryBuild` builds every batch before the sink
+  sees any, and truncate rebuilds the whole view. §1.2 corrected. D2 gained the native-output rule.
+- **ZstdSharp is not native (rejected in part).** The port is managed code, but its allocator
+  (`ZSTD_customMalloc`) uses `NativeMemory`, so its contexts are native. They are small, which is
+  what §5.39 meant. §1.2 now says that.
+- **Crash-loop coverage was overstated (accepted).** The SIGKILL loops sample six points per loop;
+  only the simulated tests visit every mutation. §1.3 and D8 now separate the argument from the
+  evidence.
+- **The report may have no headroom (accepted).** Consumed streams are released only after a
+  successful operator step, so a failed step keeps its deltas. D4 now drops them first, builds from
+  fixed-size data, and has an allocation-free fallback.
+- **Worker positions are reset before the report (accepted).** `progress.End()` runs after the done
+  barrier. D4 now captures each position in the worker's catch.
+- **A marker does not prove a kill (accepted).** D5's marker is removed in a `finally` on in-process
+  failure, and a leftover one reports an incomplete operation, cause unknown.
+- **A kill must not pass the gate (accepted).** D8 and D9 now fail on any kill under default
+  settings. The deliberate-kill test is a recovery test, not acceptance.
