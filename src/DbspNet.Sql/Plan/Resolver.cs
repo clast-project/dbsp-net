@@ -4003,8 +4003,20 @@ public sealed class Resolver
         return from.WithNullable(false).Equals(target)
             || (from is SqlDateType && to is SqlTimestampType)
             || (TypeInference.IsNumeric(from) && TypeInference.IsNumeric(to)
-                && TypeInference.CommonNumericType(from, to).WithNullable(false).Equals(target));
+                && TypeInference.CommonNumericType(from, to).WithNullable(false).Equals(target)
+                && (to is not SqlDecimalType d || IntegerDigits(from) is { } digits && d.Precision - d.Scale >= digits));
     }
+
+    // The integer digits a value of an exact numeric type can have. The common numeric type takes an
+    // integer as DECIMAL(38,0) and the larger precision and scale apart, so it alone calls BIGINT to
+    // DECIMAL(38,37) or DECIMAL(9,2) to DECIMAL(10,5) a widening: both overflow on a valid value.
+    private static int? IntegerDigits(SqlType t) => t switch
+    {
+        SqlIntegerType => 10, // 2,147,483,647
+        SqlBigintType => 19, // 9,223,372,036,854,775,807
+        SqlDecimalType d => d.Precision - d.Scale,
+        _ => null,
+    };
 
     /// <summary>
     /// Walk <paramref name="plan"/> to collect every outer-column index

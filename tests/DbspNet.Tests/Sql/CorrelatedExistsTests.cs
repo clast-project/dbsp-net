@@ -303,18 +303,33 @@ public class CorrelatedExistsTests
         Assert.Equal(negated ? -1 : 1, WeightOf(q.Current, 3));
     }
 
-    [Fact]
-    public void ACorrelationKeyUnderARaisingCast_IsRefused()
+    private static readonly string[] CastKeyTables =
+    [
+        "CREATE TABLE orders (cust INT NOT NULL, k INT NOT NULL, d DOUBLE NOT NULL)",
+        "CREATE TABLE evts (id INT NOT NULL, s VARCHAR NOT NULL, b BIGINT NOT NULL, m DECIMAL(9,2) NOT NULL)",
+    ];
+
+    [Theory]
+    [InlineData("CAST(evts.s AS INT) = orders.k")]
+    [InlineData("CAST(CAST(evts.b AS DECIMAL(38,37)) AS DOUBLE) = orders.d")] // BIGINT 10 overflows (#63 review)
+    [InlineData("CAST(CAST(evts.m AS DECIMAL(10,5)) AS DOUBLE) = orders.d")] // 7 integer digits into 5
+    public void ACorrelationKeyUnderARaisingCast_IsRefused(string predicate)
     {
-        // CAST(text AS INT) can raise: as a projected key it would raise for an inner row the predicate
-        // never reaches, and stripped it would skip a malformed row silently (#48 review).
-        var e = Assert.Throws<ResolveException>(() => Compile(
-            [
-                "CREATE TABLE orders (cust INT NOT NULL, k INT NOT NULL)",
-                "CREATE TABLE evts (id INT NOT NULL, s VARCHAR NOT NULL)",
-            ],
-            "SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM evts WHERE CAST(evts.s AS INT) = orders.k)"));
+        // A cast that can raise (text to a number, a decimal with fewer integer digits than its operand)
+        // as a projected key would raise for an inner row the predicate never reaches, and stripped it
+        // would skip a malformed row silently (#48 review).
+        var e = Assert.Throws<ResolveException>(() => Compile(CastKeyTables,
+            $"SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM evts WHERE {predicate})"));
         Assert.Contains("equi-correlation", e.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("CAST(CAST(evts.b AS DECIMAL(38,0)) AS DOUBLE) = orders.d")]
+    [InlineData("CAST(CAST(evts.m AS DECIMAL(12,5)) AS DOUBLE) = orders.d")]
+    public void ACorrelationKeyUnderAWideningCastChain_Decorrelates(string predicate)
+    {
+        // The same chains with room for every operand value: they can't raise, so they are the key.
+        Compile(CastKeyTables, $"SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM evts WHERE {predicate})");
     }
 
     [Fact]
