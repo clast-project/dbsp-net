@@ -46,6 +46,12 @@ public class OperatorProfileWorkTests
 
     /// <summary>A real circuit: the pause of a GC forced inside one operator's step is charged to that
     /// operator alone, and its own work excludes it.</summary>
+    /// <remarks>The profiler reads the process-wide <see cref="GC.GetTotalPauseDuration"/>, so a GC from
+    /// another thread (a test running in parallel) is charged to whichever operator was stepping, as
+    /// designed. The test therefore judges only a step in which the forced GC was the sole collection:
+    /// <see cref="GC.CollectionCount"/>(0) counts every generation, so it moved by exactly one. A
+    /// background GC already running cannot end inside the step's later operator, because the blocking
+    /// gen2 forced in the earlier operator waits for it to finish (#51).</remarks>
     [Fact]
     public void AForcedGc_IsChargedToTheOperatorItRanIn()
     {
@@ -62,21 +68,33 @@ public class OperatorProfileWorkTests
             b.Output(b.Apply(collected, x => x + 1));
         });
         c.ProfileOperators = true;
-        for (var i = 0; i < 5; i++)
+        c.Step(); // the first profiled step allocates the profiler's arrays
+
+        const int Attempts = 200;
+        for (var i = 0; i < Attempts; i++)
         {
+            c.ResetOperatorProfile();
             input!.Push(i);
+            var (gcs, gen2s) = (GC.CollectionCount(0), GC.CollectionCount(2));
             c.Step();
+            if (GC.CollectionCount(0) - gcs != 1 || GC.CollectionCount(2) - gen2s != 1)
+            {
+                continue; // another thread's GC landed in this step: its pause says nothing here
+            }
+
+            var profile = c.CollectOperatorProfile();
+            var applies = profile.Where(o => o.Name == "ApplyOp").OrderBy(o => o.Index).ToList();
+            Assert.Equal(2, applies.Count);
+            var (forcing, after) = (applies[0], applies[1]);
+
+            Assert.True(forcing.GcPauseMs > 0, "the forced GC's pause was not charged to the operator that forced it");
+            Assert.Equal(forcing.CumulativeMs - forcing.GcPauseMs, forcing.WorkMs, 6);
+            Assert.True(forcing.WorkMs < forcing.CumulativeMs);
+            Assert.Equal(0, after.GcPauseMs);
+            Assert.Equal(after.CumulativeMs, after.WorkMs, 6);
+            return;
         }
 
-        var profile = c.CollectOperatorProfile();
-        var applies = profile.Where(o => o.Name == "ApplyOp").OrderBy(o => o.Index).ToList();
-        Assert.Equal(2, applies.Count);
-        var (forcing, after) = (applies[0], applies[1]);
-
-        Assert.True(forcing.GcPauseMs > 0, "the forced GCs' pause was not charged to the operator that forced them");
-        Assert.Equal(forcing.CumulativeMs - forcing.GcPauseMs, forcing.WorkMs, 6);
-        Assert.True(forcing.WorkMs < forcing.CumulativeMs);
-        Assert.Equal(0, after.GcPauseMs);
-        Assert.Equal(after.CumulativeMs, after.WorkMs, 6);
+        Assert.Fail($"another thread's GC landed in every one of {Attempts} steps");
     }
 }
