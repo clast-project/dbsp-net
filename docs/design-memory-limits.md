@@ -5,7 +5,7 @@ container memory limit, the engine either stays inside the budget by spilling, o
 with a "memory budget exceeded" error that names the largest operators. It must never be
 OOM-killed mid-checkpoint. Validate at TPC-DI SF100 and on the extended TPC-DS cases of issue #2.
 
-Status: **survey and proposed decisions, awaiting decisions.** Nothing is built. Survey taken
+Status: **decided 2026-12-17, except D9** ("Decision", below). Nothing is built. Survey taken
 2026-12-17 on `main` @ `1610d4a`; Feldera read at `origin/main` @ `78afc9077`.
 
 The survey is read from the code, with the runs already recorded in
@@ -282,10 +282,17 @@ bounded-memory mode. Turning it on by default needs its own A/B and its own deci
   this Mac's 64 GiB or derived from the container's own limit.
 - **SF100 local is optional** (§1.6, mostly disk). It would show (a) only.
 
-## 4. Questions for you
+## 4. Decision
 
-1. D1: a caught OOM only, with no soft trip? (My recommendation.)
-2. D3: poison on an OOM in a checkpoint, or audit the mutations and keep it retryable?
-3. D7: keep default-on spilling out of this item?
-4. D9: are you able to run SF100 datagen and a container run, and is ~380 GiB of free disk the
-   limit we plan around?
+Curt, 2026-12-17:
+
+- **D1: yes.** A caught managed OOM is the budget error, with no soft trip on live bytes.
+- **D3: yes, for now.** A managed OOM in a checkpoint poisons the circuit. This may be
+  reconsidered, in which case the alternative in D3 applies: audit each in-memory mutation and keep
+  the OOM retryable.
+- **D7: yes.** Default-on spilling stays out of this item.
+- **D9: open.** Whether SF100 datagen and the container runs can be done, and the disk budget, are
+  to be revisited. The build can proceed without it. Validation then rests on issue #2's cases run
+  natively, and on the Linux CI cgroup loop.
+- D2, D4, D5, D6 and D8 were not questioned and stand as proposed. Confirm them when the build
+  starts.
