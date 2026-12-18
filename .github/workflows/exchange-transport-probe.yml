@@ -12,6 +12,9 @@
 # because runners are noisy and bimodal (docs/ci.md): the spread across jobs is part of the result,
 # and each architecture draws from more than one CPU model (report --by-cpu splits them). Re-running
 # the workflow adds jobs; artifacts carry the attempt so they don't collide.
+#
+# Kept until step 3's multiprocess backend exists (docs/design-distributed.md §4): then a benchmark of
+# the real transport replaces this standalone one, and this workflow should be removed.
 name: exchange transport probe
 
 on:
@@ -29,6 +32,11 @@ on:
 
 permissions:
   contents: read
+
+# An explicit bash shell runs with -o pipefail, so a failure piped into tee fails its step.
+defaults:
+  run:
+    shell: bash
 
 env:
   DOTNET_NOLOGO: true

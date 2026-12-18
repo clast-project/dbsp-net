@@ -92,13 +92,12 @@ def main(argv):
         for arm in order:
             if arm not in loop[group]:
                 continue
+            # Each run by its own rows and estimate: captures in one group need not be the same size.
             per_job = loop[group][arm]
-            rows = int(per_job[0][0]["rows"])
-            est = int(per_job[0][0]["estimate"])
-            wall = [[float(r["seconds"]) * 1e9 / rows for r in job] for job in per_job]
-            cpu = [[float(r["cpu_seconds"]) * 1e9 / rows for r in job] for job in per_job]
-            alloc = [[int(r["allocated_bytes"]) / rows for r in job] for job in per_job]
-            mbs = [[est / float(r["seconds"]) / 1e6 for r in job] for job in per_job]
+            wall = [[float(r["seconds"]) * 1e9 / int(r["rows"]) for r in job] for job in per_job]
+            cpu = [[float(r["cpu_seconds"]) * 1e9 / int(r["rows"]) for r in job] for job in per_job]
+            alloc = [[int(r["allocated_bytes"]) / int(r["rows"]) for r in job] for job in per_job]
+            mbs = [[int(r["estimate"]) / float(r["seconds"]) / 1e6 for r in job] for job in per_job]
             cells = [
                 spread([statistics.median(j) for j in x], [v for j in x for v in j], fmt)
                 for x, fmt in ((wall, "{:,.1f}"), (mbs, "{:,.0f}"), (cpu, "{:,.0f}"), (alloc, "{:,.0f}"))
@@ -111,9 +110,8 @@ def main(argv):
             print("| codec | encode ns/row | decode ns/row |")
             print("|---|---|---|")
             for variant, per_job in codec[group].items():
-                rows = int(per_job[0][0]["rows"])
-                enc = [[float(r["encode_ns"]) / rows for r in job] for job in per_job]
-                dec = [[float(r["decode_ns"]) / rows for r in job] for job in per_job]
+                enc = [[float(r["encode_ns"]) / int(r["rows"]) for r in job] for job in per_job]
+                dec = [[float(r["decode_ns"]) / int(r["rows"]) for r in job] for job in per_job]
                 e = spread([statistics.median(j) for j in enc], [v for j in enc for v in j])
                 d = spread([statistics.median(j) for j in dec], [v for j in dec for v in j])
                 print(f"| {variant} | {e} | {d} |")
