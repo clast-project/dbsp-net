@@ -1165,10 +1165,16 @@ public static partial class TypedPlanCompiler
                 leftSnapshotCodec, rightSnapshotCodec);
         }
 
-        // Output is partitioned by the join key. Left columns lead the output
-        // schema, so the left key indices are the key's output positions — a
-        // downstream GROUP BY on (those keys ∪ more) needs no re-shuffle.
-        var joinPartition = ctx.Workers > 1 ? leftIndices : null;
+        // Output is partitioned by the join key, as carried by the rows' preserved
+        // side — a downstream GROUP BY on (those keys ∪ more) needs no re-shuffle.
+        // INNER / LEFT: every row carries its left key at the left key indices (left
+        // columns lead the output schema). RIGHT: an unmatched right row has NULL left
+        // keys but sits on the worker its right key hashed to, so claim the right key,
+        // offset past the left columns. FULL: neither side's key columns are non-NULL
+        // on every row, so claim nothing (issue #81).
+        var joinPartition = ctx.Workers > 1
+            ? JoinOutputPartition(plan.JoinType, leftIndices, rightIndices, left.Schema.Count)
+            : null;
         var node = new TypedNode(outputRowType, outputSchema, joined, PartitionKey: joinPartition);
 
         if (plan.Residual is not null && !fuseResidual)
@@ -1183,6 +1189,32 @@ public static partial class TypedPlanCompiler
         }
 
         return node;
+    }
+
+    /// <summary>
+    /// The output-schema columns a parallel join's output is hash-partitioned by:
+    /// the key columns of a side present (non-NULL-padded) on every output row, or
+    /// <see langword="null"/> when no side is (FULL OUTER).
+    /// </summary>
+    private static int[]? JoinOutputPartition(
+        AstJoinType joinType, int[] leftIndices, int[] rightIndices, int leftCount)
+    {
+        switch (joinType)
+        {
+            case AstJoinType.Inner:
+            case AstJoinType.LeftOuter:
+                return leftIndices;
+            case AstJoinType.RightOuter:
+                var outKey = new int[rightIndices.Length];
+                for (var i = 0; i < rightIndices.Length; i++)
+                {
+                    outKey[i] = leftCount + rightIndices[i];
+                }
+
+                return outKey;
+            default:
+                return null;
+        }
     }
 
     /// <summary>
@@ -2086,8 +2118,8 @@ public static partial class TypedPlanCompiler
         // already matches plan.Schema for the agg slots (resolver
         // marks SUM/AVG nullable, we keep that iff arg is nullable);
         // group-key cols carry through with their own nullability
-        // — which is non-null here because the group-key gate
-        // above rejects nullable keys.
+        // — which may be nullable (e.g. a GROUP BY on the NULL-padded
+        // side of an outer join); the flatten copies them as-is.
         var finalSchema = plan.Schema;
         var finalRowType = TypedRowEmitter.EmitRowType(finalSchema);
         if (finalRowType is null) return null;
