@@ -13,6 +13,9 @@ I3.1 and I7.1 measured 2026-12-18 (§6.3): the block encoding with zstd sends 0.
 bytes, the codec costs ~2–3% of batch-1 step, and multiprocess on one host ~2%. I3.2 measured
 2026-12-18 (§6.4): framed TCP beats HTTP/2 (D3(a) lean), and on CI-class cores the transport holds
 while the codec runs up to 3× slower.
+Step 1 began 2026-12-18 with the worker-count audit (§6.5): 370 sites, 96 worker-count checks of which
+88 mean the global count, so `Workers` stays global and seam 1 adds a local count. It found a
+wrong-answer bug in the typed parallel compiler (RIGHT/FULL join then GROUP BY; reported, not fixed).
 It started from an architecture note of 2026-12-14 (journal, `research/dbsp/distributed.md`).
 That note's model is kept as the starting point and revised here: flat logical workers,
 topology-aware execution, exchanges as the data-plane seam, synchronous ticks, abort on
@@ -114,7 +117,7 @@ thread. Each needs a replacement, or an explicit "stays local" ruling.
 | `ProgramRunner` journal | `TickJournal` records tick, connector, source offset and clock; the exactly-once changelog is journal-first. | Decide who owns the journal (D9, D11). |
 | `StreamRelease` | The release planner skips `ParallelBuildContext` and reductions, because walking them reaches other replicas' streams. | A distributed context must stay opaque to the planner in the same way. |
 | Process-wide state | `MemoryPressure` epoch, the spiller, `StepProfiler`, GC settings, `error_view` rows. | Stays per process. Memory budgets become per process (D12); errors and stats are gathered. |
-| Worker-count special cases | About 89 checks of the form `Workers <= 1` / `> 1`: `PlanToCircuit` 52 (+4 in `StarJoin`), `TypedPlanCompiler` 15, `CircuitBuilder` 8, `DbspNetEngine` 4, a few more. | Each must mean the global worker count. A wrong one silently skips an exchange and gives wrong answers, and a single-process test cannot catch it. |
+| Worker-count special cases | 96 checks of the form `Workers <= 1` / `> 1` (audited, §6.5): `PlanToCircuit` 52 (+4 in `StarJoin`), `TypedPlanCompiler` 15, `CircuitBuilder` 8, `ParallelStructuralCompiledQuery` 5, `DbspNetEngine` 4, 8 more; 370 W-dependent sites in all. | 88 checks mean the global worker count, 5 the local one, 3 need a decision. A wrong one silently skips an exchange and gives wrong answers, and a single-process test cannot catch it. |
 
 ### 1.3 Existing safety nets
 
@@ -195,7 +198,14 @@ thread; codec (a), block with zstd below 10 GbE (§6.3).
   trip.
 
 Lean: (b), with whole-bucket handoff as the local fast path, so in-process behaviour is
-unchanged. Investigation: **I4.1** build (b) with the single-process backend only and show
+unchanged. The audit (§6.5) adds cases (b) must name. **A bucket that has already spilled:**
+today a gather unions the sender's spilled runs without decoding and leases the sender's spill
+files. A remote one should go as block bytes and be written into the receiver's own spill (D5(c)),
+with formats matched by id, not by object reference. **Per-source metadata:** `RangeRankOp`'s route
+sends a small `Int128[]` beside each bucket, which fits in `Complete`. **The spill divisor:** the sender
+splits its spill budget across the buckets it holds (`parts`), so the exchange, not the worker count,
+should say how many.
+Investigation: **I4.1** build (b) with the single-process backend only and show
 it is neutral: B/ev (`w1profile`), TPC-DI batch-1 step at W=12, all gates green.
 
 ### D5. Flow control and memory for exchanges in flight
@@ -228,7 +238,10 @@ a memory limit, in-process first (D14(b)).
   sampling.
 
 This affects the checkpoint format, so it should be decided before D11 is built, even if
-elasticity comes much later. Investigation: **I6.1** step and B/ev cost of (b) at P = 256
+elasticity comes much later. Today's formula `((h % W) + W) % W` is written out in four places
+(exchange operators, `ShardedInputHandle`, `ParallelIngestor`, `ParallelReshard`) and they agree
+(§6.5). Whichever option wins should be one function. `PartitionSlicing` assumes that workers
+split by the hash's low bits. Investigation: **I6.1** step and B/ev cost of (b) at P = 256
 or 1024 in-process.
 
 ### D7. Placement
@@ -263,6 +276,11 @@ The `NOW()` clock follows the same path: chosen once per tick at the control pla
 with "go". The journal already records the clock per tick, so replay is unchanged.
 Lean: (c) for step-boundary collectives; mid-tick collectives (`RangeRankOp`) ride the
 exchange contract (D4).
+The audit (§6.5) found more of these than the list above: per-replica LATENESS drop counters, view
+row counts (an exact `Int128` sum), ingest-error counts, operator profiles and worker progress, all
+folded in-process today, and no decision names them. Lean: counters needed every tick ride (c) with
+"done"; diagnostics are gathered on request. Until `RangeRankOp`'s three rendezvous move onto D4,
+a multi-process build refuses range rank; the gather fallback is already correct.
 
 ### D9. Ingest and output
 
@@ -278,7 +296,10 @@ Output:
 - **(b) Each process writes its part,** committed as one Delta transaction.
 
 In every option, the assignment of input to ticks must be the same everywhere and must be
-journaled once. Investigation: **I9.1** ingest share of batch-1 time today, to see
+journaled once. Under (c) one compiler claim breaks: the compiler marks every table scan as
+shard-disjoint and placed by whole-row hash (`PlanToCircuit:189/1036`), and temporal filters
+pass that placement on and re-shard their state by it. Source-aware placement would have to drop the claim (§6.5).
+Investigation: **I9.1** ingest share of batch-1 time today, to see
 whether (a) is good enough for G1/G2.
 
 ### D10. Failure handling and recovery
@@ -296,6 +317,9 @@ Recovery:
   Needs upstream logs or deterministic replay of exchanges.
 - **(c) Replicas or hot standbys.**
 
+The hang watch's deadlock rule assumes it sees every waiter (`HangWatch.Deadlock`), and
+`PressureRelief.WaitRelieving` takes an in-process `Barrier`. Each process should watch its own
+workers behind a wait abstraction, with the cluster rule applied at the control plane (§6.5).
 Lean: (a) first. Never retry a partly run tick: some operators already changed state, and a
 duplicated message double-counts weights.
 
@@ -311,7 +335,11 @@ duplicated message double-counts weights.
 Storage: shared object storage or per-machine disks. Checksums, `CheckpointVerifier` and
 the golden-corpus compatibility policy extend to the multi-part manifest; the format
 version goes up.
-Lean: (a).
+Lean: (a). The audit (§6.5) adds two points. The manifest's `workers` today is `replicas.Count`,
+which becomes the local count once a process builds only its own replicas; it must record the global
+W. And the run sweep spares only runs pinned **in this process** (`RunPins`, matched by store
+identity): with a shared store, a sweep must stay within the process's own worker prefixes, or the
+coordinator must sweep against the union of every process's pins.
 
 ### D12. Memory limits
 
@@ -331,7 +359,12 @@ functions and placement.
   generates its own code.
 
 Lean: (a). Positional matching is deterministic under (a), and the fingerprint turns any
-divergence into a clean startup error instead of a wrong answer.
+divergence into a clean startup error instead of a wrong answer. Same binary and same SQL are not
+enough on their own. The compile-mode switches are thread-static, read on the build thread, and some
+of them change which exchanges get built (`RangeRankMode`, `PartitionedTopKStateMode`,
+`SignedInputsMode`, `IndexFusionMode`), so the fingerprint must cover them (§6.5). One example:
+`RangeRankOp`'s agreement check omits `MinRows`, and processes that disagree on it would hang rather
+than fail.
 
 ### D14. Testing
 
@@ -376,8 +409,10 @@ stays offline), and availability (D10(b)/(c)).
    machines.
 1. **Seams with single-process backends, behaviour unchanged:** an execution context with
    global and local worker counts (seam 1), the exchange contract (D4), explicit collectives
-   including `RangeRankOp`'s (D8), and an audit of the ~89 worker-count checks. Gates:
-   everything in §1.3, B/ev and batch-1 step neutral.
+   including `RangeRankOp`'s (D8), and an audit of the worker-count checks (done, §6.5: 96 checks,
+   370 sites). Seam 1's shape and edit list come from the audit: `Workers` keeps meaning global, the
+   context adds `LocalWorkers`, a global id and a local index, and `CompileContext.Workers` is read
+   from the builder. Gates: everything in §1.3, B/ev and batch-1 step neutral.
 2. **In-process simulation backend (D14(b)):** encoded transport, completion, flow
    control, fencing and abort, all under a seeded fault injector. Distributed ≡ single
    process.
@@ -848,3 +883,608 @@ settings), 4–17× the transport CPU, and 4–38% more wall time with the codec
 D3(b) stays listed for a deployment that can only reach peers over HTTP, which pod-to-pod exchange
 traffic on Kubernetes does not need. If encryption in transit is required, I3.3 should add an
 `SslStream` arm to price TLS on a real link.
+
+### 6.5 Seam 1: worker-count audit (2026-12-18, `main` @ `ac06512`)
+
+Question: every place in `src/` that reads or depends on the worker count, or on all workers sharing
+one address space. Once workers span processes, which count does each mean? §1.2 estimated about 89
+checks of the form `Workers <= 1`; this audit counts the checks, and every other site that uses W.
+
+Method: grep for the carriers of W (`ParallelBuildContext.Workers`/`WorkerId`, `ParallelCircuit.Workers`,
+`replicas.Length`, `CompileContext.Workers`, `ExchangeCoordinator.Workers`, `_shards.Length`,
+`buckets.Length`, `% W`, arrays sized by W, `Rendezvous`, `RunDataParallel`, worker 0), then read
+each candidate and follow values derived from W under other names (`parts`, `_workers`,
+`_shards.Count`, `sizes.Workers`, `replicas.Count`, `oldW`/`newW`, `exchanges`, `fuseLeft` and others).
+About 1,600 grep hits were discarded after reading: `w` as a Z-set weight (most of them), W as a width,
+SQL PARTITION BY partitions, Bloom-filter and calendar `%`, `Environment.ProcessorCount` used to split a
+sort inside one worker, and comments. A site is one code location; repeated lines with one meaning in
+one method count once. The harnesses (`DbspNet.Benchmarks`, `DbspNet.Demo`) are tallied at the end,
+not listed. No behaviour changed; the full test suite passes on the branch (5,340 passed, 1 skipped).
+
+Classes, for a worker count that spans processes:
+- **G** means the global worker count: partitioning (`StableHash % W`), exchange fan-out, "is there an
+  exchange at all", worker-0 designation, the snapshot's recorded W.
+- **L** means the workers in this process: threads, local barriers, per-thread slots, thread-pool sizing.
+- **B** is ambiguous today and needs a decision.
+- **S** assumes shared memory beyond the count. An S site may also have a count aspect, written
+  `S (G)` and so on; it is counted once, under S.
+
+**Counts**
+
+| subsystem | G | L | B | S | sites |
+|---|---|---|---|---|---|
+| Core runtime and exchange (`Core/Circuit`, `Configuration`, `Collections`) | 26 | 28 | 21 | 41 | 116 |
+| SQL compiler (`Sql/**`) | 97 | 11 | 10 | 31 | 149 |
+| Operators (`Core/Operators/**`) | 14 | 2 | 5 | 14 | 35 |
+| Checkpoint and restore (`Persistence/**`) | 28 | 2 | 3 | 5 | 38 |
+| Server and runner (`Server`, `Connectors.*`, `Arrow`) | 12 | 3 | 4 | 13 | 32 |
+| **total** | **177** | **46** | **43** | **104** | **370** |
+
+**The worker-count checks: 96, not 89.** Checks of the form `Workers <= 1`, `> 1` or `== 1`, by file:
+`PlanToCircuit` 52 and `PlanToCircuit.StarJoin` 4 (exactly §1.2's figures), `TypedPlanCompiler` 15,
+`CircuitBuilder` 8, `ParallelStructuralCompiledQuery` 5 (on `_shards.Count` and `_handle.Workers`),
+`DbspNetEngine` 4, `ParallelCircuit` 3 (one explicit, two as `_barrier is null`), `ShardedInputHandle` 2,
+and one each in `ParallelIngestor`, `ProgramRunner` and `StatefulOperators` (`Rendezvous` returning
+null). §1.2's "a few more" is 13.
+
+| meaning | checks | where |
+|---|---|---|
+| G | 88 | all 56 in `PlanToCircuit`, 14 of 15 in `TypedPlanCompiler`, all 8 in `CircuitBuilder`, `DbspNetEngine` 4, `ShardedInputHandle` 2, `ParallelStructuralCompiledQuery:265/296/317`, `StatefulOperators:338` |
+| L | 5 | `ParallelCircuit:105/350/418` (step inline, no thread), `ParallelStructuralCompiledQuery:525/625` (encode on the pool) |
+| B | 3 | `TypedPlanCompiler:227` (concat gather of a disjoint output), `ParallelIngestor:95` (serial path), `ProgramRunner:1306` (report label) |
+
+**Findings**
+
+- **Nearly every check already means the global count, so `Workers` should keep meaning global.** 88
+  of 96 checks decide whether an exchange, broadcast, gather or reshard placement exists. If the
+  execution context keeps one `Workers` that means the global count, and adds a separate
+  `LocalWorkers`, those 88 need no edit, and the edit touches only the 8 that mean something else.
+  The alternative, `Workers` meaning local, would leave all 88 silently wrong: §1.2's failure mode.
+- **The `IndexFusionMode` checks are G, not L.** `PlanToCircuit:3991/4217/4594/5862` and the star join
+  (`StarJoin:215/341`) take a "W ≤ 1" branch that indexes the input with **no exchange operator**. A
+  process hosting one worker of a larger cluster that took it would join or aggregate only its own
+  shard. These look like single-thread optimizations, and each one gives wrong answers if it reads
+  the local count. The W > 1 path has its own fusion inside the exchange sender (`FusesExchange`,
+  3922), so nothing is lost by reading global.
+- **The riskiest sites are G sites that read a local array length.** These compute W from the number
+  of replicas or shards this process holds. Today that number is W. Once `ParallelCircuit.Build`
+  builds only the local replicas, it is the local count, and nothing fails to compile:
+  `ParallelCircuit.Workers` (`_replicas.Length`, :176), `ShardedInputHandle.Workers` and
+  `ShardedOutputHandle.Workers` (`_shards.Length`), `ParallelIngestor._workers` (`circuit.Workers`, :75),
+  the `_shards.Count == 1` view fast paths (`ParallelStructuralCompiledQuery:296/317`),
+  `DisjointOutputGather` (`circuit.Workers`, :47), and `ParallelSnapshot:115/250`, which writes `replicas.Count`
+  into the manifest as the cluster's W and checks a restore against it. Close to these, the exchange
+  operators, `ExchangeBuckets` (`buckets.Length`) and `RangeRankOp` take W from whatever the
+  coordinator was built with (`coordinator.Workers`). Seam 1 should replace each of these with an
+  explicit read of the context's global count.
+- **One `WorkerId` does two jobs.** It is the mailbox coordinate and worker-0 identity (`FirstTick`,
+  `Exchange(_ => 0)`, `ReshardPlacement.Worker0`: global), and also the index into `_status`,
+  `_replicas` and the `StepProfiler` slots (`ParallelCircuit:916`, `StepProgress:175/363`: local). The
+  context needs both a global id and a local index.
+- **The compiler and Core read W separately.** `CompileContext.Workers` (the compiler's checks) and
+  `ParallelBuildContext.Workers` (Core's `Workers <= 1` identity in every `CircuitBuilder` exchange)
+  come from one `int` today. About 25 exchange calls in `PlanToCircuit` are unconditional and rely on
+  Core's check. If the two counts ever differ, the compiler records a partition claim that Core did
+  not build. `CompileContext.Workers` should be derived from the builder's context, not passed beside it.
+- **One shard formula, four copies.** `((h % W) + W) % W` is written out in the exchange operators,
+  `ShardedInputHandle`, `ParallelIngestor` and `ParallelReshard.Bucket`. All four agree today. D6
+  should own it as one function, since every process must apply it identically.
+- **B sites with a lean.** `DBSPNET_WORKERS` (`DbspNetSettings:79`, `DbspNetEngine:86`): global W, with
+  the processes and placement from a cluster spec. Then the checkpoint pin (`DbspNetEngine:157–174`)
+  and the reshard logic stay right as written. The exchange census, the capture and the `WorkerPosition`
+  display: global ids in what is shown or written, local indices for storage. The spill divisor `parts`
+  (`BlockedDeltas`, `BlockedGroups`, `BlockedIndexedTrace.SpillFloorDivisor`): global W while buckets
+  are handed over whole. Under D4(b) it becomes the number of buckets the sender still holds, which the
+  exchange knows, so the exchange should supply it rather than the context. The public `Workers` on
+  compiled queries: global. The remaining B sites are the entry points' `int workers`, which become
+  the context itself.
+
+**The S sites**
+
+104 sites, in 17 concerns:
+
+| concern | sites | decision | proposed handling |
+|---|---|---|---|
+| Exchange mailbox: `Publish`, `Wait`, `Read` peek for sizing, `Take` ownership; the six operators; a broadcast publishes one object to all W cells; `ExchangeIndexJoinOp` sends pairs | `ExchangeCoordinator:53/72/80/98/103`, each op's publish/wait/take block, `BroadcastExchangeOp:70/86`, `ExchangeIndexJoinOp:119` | D4 (+D1, D5, D10) | D4(b) as leaned: `Send`/`Complete(sizes)`, local destinations keep the whole-bucket handoff, sizes travel in completion instead of `Read`, a broadcast goes once per process and is shared locally. |
+| Spilled buckets adopted across workers: a gather unions the **sender's** spilled runs without decoding, recognizes them by `ReferenceEquals` on a format object shared by every replica, and leases the sender's spill files | `ExchangeBuckets:246/338`, `BlockedDeltas:472/583`, `BlockedGroups:277`, `RunFileLease:66` | **none** | Add to D4 as a named case. A remote bucket that has already spilled is sent as block bytes (D3 codec (a)), and the receiver writes them into its **own** spill files (D5(c)), so leases never cross processes. Match formats by id, not by reference: otherwise every remote bucket silently takes the slow decode path. |
+| Positional registries: the i-th exchange or reduction in every replica is one shared object; the build closure's driver-side collections | `ParallelBuildContext:46/76`, `CircuitBuilder:277` (+5), `PlanToCircuit:157/957`, `TypedPlanCompiler:170/185` | D13 | Positional ids become wire ids; D13(a)'s fingerprint covers them. The fingerprint must also cover the compile-mode switches (below). |
+| Raw `Rendezvous` collectives: `RangeRankOp`'s sizes all-gather (one `long[]` to every cell), samples broadcast and route exchange (one `nets` `Int128[]` to every cell) | `CircuitBuilder:347`, `RangeRankOp:158/173/197/234/263/322/379`, `PlanToCircuit:3367` | D8 (mid-tick rides D4) | A typed collectives API on the D4 contract. `nets` becomes per-source completion metadata. Until then, refuse range rank in a multi-process build: the gather fallback (`PlanToCircuit:3391`) is already correct. |
+| Step-boundary reduction: the driver reads every replica's LATENESS max and writes the global max back | `GlobalMaxReduction:39/52`, `ParallelCircuit:386`, `CircuitBuilder:48`, `LatenessOperator:225`, `StatefulOperators:43/66`, `PlanToCircuit:302` | D8(c) | Each process folds its local participants, sends the partial with "done", and applies the result from "go". `IGlobalMaxParticipant` already has that shape; operators do not change. |
+| `NOW()` clock written into every replica | `ParallelCircuit:317`, `ProgramRunner:487`, `PlanToCircuit:329` | D8 | Chosen once at the control plane and sent with "go"; each process applies it to its local replicas. |
+| Counters and stats folded in-process: per-replica LATENESS drop counters, view row counts, operator profiles, worker progress, ingest-error counts | `IngestQuarantine:562`, `PlanToCircuit:209/228/987/1104`, `ParallelStructuralCompiledQuery:265`, `ParallelCircuit:268`, `ProgramRunner:200/1198`, `RunnerProgram:149` | **none** (§1.2 says only "gathered") | Name them in D8: counters needed every tick ride D8(c) with "done" (keeping #49's exact `Int128` sums); diagnostics (profiles, progress) are gathered on request. |
+| Driver "go"/"done" barriers; `Step` from one thread | `ParallelCircuit:117`, `ProgramRunner:493` | D1(b), D2 | Barriers stay local in each process; "go"/"done" gain a remote leg to the control plane. |
+| Data-parallel jobs: arbitrary closures on every worker, a phase barrier that hands shared arrays to every worker | `ParallelCircuit:124/412`, `ParallelIngestor:162`, `DisjointOutputGather:61` | D9 | Legal within one process over local workers. Never across processes: there they become ingest and egest protocol operations. |
+| Ingest into every replica's handle | `ParallelCircuit:642/666`, `ShardedInputHandle:42/76/138`, `ParallelIngestor:79`, `ShardedTableInput` (`ParallelStructuralCompiledQuery:419`), `ArrowExtensions:330`, `RunnerProgram:164`, `PlanToCircuit:218/233/1091`, `TypedPlanCompiler:196/210`, `IngestQuarantine:526` | D9 | The shard function stays global. A handle per global worker is local (hand over) or remote (send to its process). One caveat for D9(c): the compiler claims every scan is shard-disjoint and whole-row placed (`PlanToCircuit:189/1036`). Source-aware placement with no exchange breaks that claim, which temporal filters pass on and re-shard their state by. |
+| Output read from every replica: sharded outputs, view integrals, view traces, disjoint gather | `ShardedOutputHandle:44`, `ParallelCircuit:684`, `PlanToCircuit:220/238/1008/1110`, `ParallelStructuralCompiledQuery:84/233/244/328`, `TypedPlanCompiler:216`, `DisjointOutputGather:47`, `ViewArrow:53`, `ProgramRunner:1096`, `RunnerProgram:184/254` | D9 | Per-process pre-sum, then gather at the control plane (D9 output (a)), or each process writes its part of one Delta commit (D9 output (b)), which keeps the zero-decode block path. |
+| Shared abort token; a hang cancels every waiter | `ParallelBuildContext:68`, `ParallelCircuit:164/563` | D10 | A local token per process, linked to a cluster abort that carries the incarnation. |
+| Hang watch and waits: the deadlock rule assumes it sees every participant; `PressureRelief.WaitRelieving` takes an in-process `Barrier`; `DiscardQueued` drops every replica's queued input | `StepProgress:320`, `PressureRelief:88`, `ParallelStructuralCompiledQuery:466` (`DiscardQueued`) | D10, D4 | `WaitRelieving` takes a wait abstraction, so a remote completion wait keeps relief, progress and fault injection. Each process watches its local workers and reports "waiting on process P since tick T"; the control plane applies the cluster deadlock rule. `DiscardQueued` becomes "drop version v", fenced. |
+| Checkpoint: one caller snapshots every replica, one shared `CheckpointSession`, one `current.txt` swap, `IParallelCheckpointStore` takes the whole circuit | `ParallelSnapshot:80/90/124`, `ParallelCircuit:192`, `ICheckpointStore:42` | D11(a) | Prepare per process (writes `worker-{g}/` for its global ids), commit at the coordinator (manifest naming every part, pointer swap); one session per process, committed on "committed". |
+| Run sweep: `RunPins` is a process-static table matched by store identity; a sweep deletes runs not pinned **in this process** | `RunSweep:40` | **none** | Add to D11: with a shared store, sweep only runs under this process's own worker prefixes, or have each process report its pins with "prepared" and let the coordinator sweep against their union. |
+| Journal and recovery | `ProgramRunner:98/409` | D9, D11, D2; D10(a) | The coordinator owns the journal (it already chooses input-to-tick and the clock); recovery restarts the cluster. |
+| Release planner must not walk into shared registries | `StreamRelease:419` | **none** (seam 1 itself) | Add the execution context, and any transport or collective handle type, to the planner's opaque list. |
+
+**Bug found (reported, not fixed here).** The typed parallel compiler marks every join's output as
+partitioned by the **left** key, RIGHT and FULL OUTER joins included (`TypedPlanCompiler.cs:1171`). An
+unmatched right row has NULL left-key columns but lives on the worker its right key hashed to. A
+following GROUP BY on the left key then skips its exchange (`:2033`), and the NULL group is split
+across workers, so each worker emits a partial row. Reproduced against the Release build, with
+`l(k INT NOT NULL)` holding 1000 and `r(k INT NOT NULL)` holding 0..39:
+
+| query | W=1 | W=4 |
+|---|---|---|
+| `SELECT l.k, COUNT(r.k) FROM l RIGHT JOIN r ON l.k = r.k GROUP BY l.k` | `(NULL,40)` | `(NULL,14) (NULL,8) (NULL,9)×2` |
+| `SELECT l.k, SUM(r.k) FROM l FULL JOIN r ON l.k = r.k GROUP BY l.k` | `(1000,NULL) (NULL,780)` | `(1000,NULL)` and four partial NULL rows |
+
+The structural path (`SqlProgram`, which the server and runner use) gives the correct rows at W=4: it
+claims the right key for RIGHT and nothing for FULL. `TypedPlanCompiler.TryCompileParallel` is public
+but in `src` only the benchmarks call it. The fix: the left key for INNER and LEFT, the right key
+(offset by the left column count) for RIGHT, no claim for FULL. The comment near `:2097` that says
+the aggregate rejects nullable group keys is stale; it accepts them, which is why nothing stops this.
+The W=1 ≡ W=N oracle has no typed RIGHT/FULL-join-then-GROUP-BY case.
+
+**Latent hazards: right today, wrong once processes differ.**
+- `ParallelSnapshot:115/250` and the other G-by-meaning, local-by-source sites above.
+- `RangeRankOp`'s agreement check does not cover `_minRows`, a thread-static compile switch. Processes
+  that disagree take different rendezvous and **hang** instead of throwing.
+- The thread-static compile-mode switches (22 in `DbspNet.Sql` and more in Core, among them `RangeRankMode`, `PartitionedTopKStateMode`,
+  `SignedInputsMode`, `IndexFusionMode`, `StarJoinMode`, `HotKeySplitMode` and others) are read on the
+  build thread. Within one process every replica sees the same value. Across processes they must be
+  in D13's fingerprint, or exchange order diverges silently.
+- The shared-arrangement join (`PlanToCircuit:4452`) builds its right side with no exchange. It is safe
+  only because both parallel entry points pass an empty shareable set (`:139/927`); its W > 1 partition
+  claim (`:4422`) is dead code. Keep that gate keyed on the parallel path, not on a worker count.
+- `GlobalMaxReduction.Reduce` dereferences every slot; a replica that never joined throws a null
+  reference instead of a clear error (D13).
+- `SpineBatchId` is unique per process, not per cluster. It is diagnostic today. If batch ids ever
+  become durable, D11's manifest must qualify them by part.
+- Diagnostic counters (`RangeRankMode.Built`, `StarJoinMode.Built`, `HotKeySplitMode.Built`) count once
+  per local replica, and `HotKeySplitMode.LastHotKey` is last writer wins. Harmless.
+
+**The seam 1 execution context.** What the sites read, collected:
+
+```
+ExecutionShape                      // one per process; today { W, [0..W), 0, 1 }
+  int  GlobalWorkers                // the 88 G checks, % W, fan-out, manifest W, reshard, public Workers
+  IReadOnlyList<int> LocalWorkerIds // global ids hosted here; replica i is LocalWorkerIds[i]
+  int  LocalWorkers                 // threads, barriers, hang watch, StepProfiler, pool sizing, the 5 L checks
+  int  ProcessId, ProcessCount
+  int  OwnerOf(int globalWorker)    // local hand-over or remote send (ingest, exchange, broadcast once per process)
+
+ParallelBuildContext                // one per local replica, replaces (WorkerId, Workers)
+  ExecutionShape Shape
+  int  GlobalWorkerId               // mailbox coordinate, worker 0, FirstTick, census ids, worker-{g} dirs
+  int  LocalIndex                   // _status, _replicas, StepProfiler slots, "first replica built"
+  CancellationToken Abort           // later linked to a cluster abort with incarnation (D10)
+  NextCoordinator / NextReduction   // unchanged; positional ids, checked by D13
+```
+
+Later steps add a transport factory (D4), a collectives API (D8, replacing `Rendezvous`), a coordinator
+role (D2) and an incarnation (D10). Seam 1 does not need them.
+
+Where it is created and passed:
+1. `DbspNetEngine.DeployAsync` creates it **after** the recorded-W pin (`:157–174`), which is decided in
+   global terms, and passes it in place of the bare `workers` at `:203`.
+2. `SqlProgram.TryCompileParallel` → `PlanToCircuit.TryCompileProgramParallel` and
+   `TypedPlanCompiler.TryCompileParallel` take the shape. Each keeps an `int` overload that builds the
+   single-process shape (global = local). `SqlProgram`'s `Rebuild` captures the shape.
+3. `ParallelCircuit.Build(shape, configure)` runs the closure once per **local** worker and makes one
+   `ParallelBuildContext` each (`ParallelCircuit:168`).
+4. `RootCircuit.Build` gives `WorkerProgress` the local index (`RootCircuit:285`) and wraps the context
+   in `CircuitBuilder`. `CircuitBuilder` passes the global id to every exchange operator, and the local
+   index wherever an operator records into `StepProfiler`.
+5. `CompileContext.Workers` reads `builder`'s `Shape.GlobalWorkers` instead of a separate `int`. The
+   closures ask the builder for `LocalIndex == 0` instead of counting invocations (`PlanToCircuit:159/961`).
+6. `ParallelCircuit` exposes the shape. The driver-side readers (`ParallelIngestor`, `ShardedTableInput`,
+   `DisjointOutputGather`, `ParallelProgramOutput`, `ParallelSnapshot`, `ParallelReshard`, `ProgramRunner`)
+   read `GlobalWorkers` or `LocalWorkers` by name instead of `Workers` or an array length.
+
+In one process the shape is `{ W, [0..W), 0, 1 }`, so every read returns what it returns today:
+seam 1 can land behaviour-neutral under §1.3's gates. Its edits are the 8 non-G checks, the
+G-by-meaning sites that read a local length, the split `WorkerId`, and `CompileContext.Workers`. The 88
+G checks are not edited.
+
+**Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
+uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into
+shared-memory internals: `GlobalRankStandIn` (an in-process all-gather through `Rendezvous` and a raw
+`ExchangeCoordinator`, the `RangeRankOp` shape; D4/D8) and `ParallelLatenessBenchmark:111–114`
+(builds a `GlobalMaxReduction` and joins replicas directly; D8). Both must move to whatever replaces
+those APIs, or be dropped.
+
+**Sites**
+
+A note that starts with `check:` marks one of the 96 checks. Line numbers are at `ac06512`.
+
+#### Core runtime and exchange
+
+| site | class | note |
+|---|---|---|
+| `Core/Circuit/CircuitBuilder.cs:42` | G | check: `JoinGlobalMax`: `Workers <= 1` → no reduction. |
+| `Core/Circuit/CircuitBuilder.cs:48` | S (G) | `NextReduction(() => new GlobalMaxReduction(W)).Join(WorkerId, p)`. D8. |
+| `Core/Circuit/CircuitBuilder.cs:214` | G | `FirstTick`: only `WorkerId == 0` emits `first`; must be worker 0 of the cluster, else first-tick rows multiply by process count. |
+| `Core/Circuit/CircuitBuilder.cs:271` | G | check: `Exchange`: `Workers <= 1` → identity, no operator. |
+| `Core/Circuit/CircuitBuilder.cs:277` | S (G) | `NextCoordinator(() => new ExchangeCoordinator<…>(W, label))` (+5 similar 324, 375, 415, 453, 502): one shared mailbox per exchange. D4 + D13. |
+| `Core/Circuit/CircuitBuilder.cs:282` | B | passes `_parallel.WorkerId` into the op (+5 similar 328, 379, 420, 458, 511): one id for mailbox row (global) and profiler slot (local). |
+| `Core/Circuit/CircuitBuilder.cs:305` | G | check: `ExchangeStep`: `Workers <= 1` → plain map/filter. |
+| `Core/Circuit/CircuitBuilder.cs:341` | G | check: `Rendezvous`: `Workers <= 1` → null (operator runs its serial path). |
+| `Core/Circuit/CircuitBuilder.cs:347` | S (G) | `Rendezvous` returns a bare W×W coordinator + id + abort to an operator (RangeRankOp's collectives). D4/D8. |
+| `Core/Circuit/CircuitBuilder.cs:369` | G | check: `BroadcastExchange`: `Workers <= 1` → input unchanged. |
+| `Core/Circuit/CircuitBuilder.cs:409` | G | check: `ExchangeIndex`: `Workers <= 1` → GroupProject. |
+| `Core/Circuit/CircuitBuilder.cs:447` | G | check: `ExchangeIndexStep`: `Workers <= 1` → StepGroupProject. |
+| `Core/Circuit/CircuitBuilder.cs:494` | G | check: `ExchangeIndexJoin`: `Workers <= 1` → two GroupProjects. |
+| `Core/Circuit/ExchangeCapture.cs:85` | B | `from != Source` with `Source = 0` (+37): capture only worker 0's buckets. Cluster worker 0 or each process's first worker. |
+| `Core/Circuit/ExchangeCensus.cs:75` | B | `Measure(coordinator, from, to, …)` → capture keyed by worker ids. |
+| `Core/Circuit/ExchangeCensus.cs:159` | B | `BeginCircuit(…, workers, …)` writes `workers=W` into the census file. |
+| `Core/Circuit/ExchangeCensus.cs:463` | B | `ExchangeCensusMatrix(workers)`: five W×W arrays (+465–469), dest/src totals (+493–497, 541–548). |
+| `Core/Circuit/ExchangeCoordinator.cs:53` | S (G) | `new T[W, W]` mailbox + `new Barrier(W)` (+54): the whole exchange is one shared object. D4/D1. |
+| `Core/Circuit/ExchangeCoordinator.cs:55` | B | `ExchangeCensusMatrix(W)`: census grid W×W (see the B-site leans above). |
+| `Core/Circuit/ExchangeCoordinator.cs:69` | G | `Workers`: every exchange op reads its fan-out from here (`_workers = coordinator.Workers`). |
+| `Core/Circuit/ExchangeCoordinator.cs:72` | S | `Publish(from, to, payload)`: writes an object reference into the shared grid. D4. |
+| `Core/Circuit/ExchangeCoordinator.cs:80` | S | `Wait`: barrier over W threads, plus `StepFaults.InExchange`, `WorkerProgress.EnterWait`, `PressureRelief.WaitRelieving`. D4/D1, D5, D10. |
+| `Core/Circuit/ExchangeCoordinator.cs:98` | S | `Read(from, to)`: peeks another worker's bucket (used for gather sizing). D4. |
+| `Core/Circuit/ExchangeCoordinator.cs:103` | S | `Take(from, to)`: takes ownership of another worker's bucket object and clears the cell. D4 (ownership). |
+| `Core/Circuit/Operators/BroadcastExchangeOp.cs:69` | B | census `Measure(_, _worker, -1, shard)` + `Count(_worker, j)` (+75). |
+| `Core/Circuit/Operators/BroadcastExchangeOp.cs:70` | S (G) | publish the SAME shard object to all W cells (+72); receivers share one list. D4 (+D7: send once per process). |
+| `Core/Circuit/Operators/BroadcastExchangeOp.cs:82` | L | `StepProfiler.Record{Split,Wait,Gather}(_worker, …)` (+91, 122): needs the local index. |
+| `Core/Circuit/Operators/BroadcastExchangeOp.cs:86` | S | `Wait`, then `Read` sizing peek over all W sources (+104), then `Take` column (+110). D4. |
+| `Core/Circuit/Operators/ExchangeBuckets.cs:53` | G | `SplitSpilling`: `workers = buckets.Length`, `% workers` (+58), `external.NewBuilder(0, workers)` (+59): W-way split; `parts = W` sizes each spilling builder's share of the step chunk. |
+| `Core/Circuit/Operators/ExchangeBuckets.cs:90` | G | step split: same pattern (+101, `DeltaSpill.For(format, 0, workers)` +102). |
+| `Core/Circuit/Operators/ExchangeBuckets.cs:142` | G | grouped split: same pattern (+148, `DeltaSpillGroups.For(format, workers)` +149). |
+| `Core/Circuit/Operators/ExchangeBuckets.cs:192` | G | grouped step split: same pattern (+204, +205). |
+| `Core/Circuit/Operators/ExchangeBuckets.cs:246` | S | `GatherGrouped`: adopts other workers' block-backed `BlockedGroups` as a union of their runs (spill files), matched by `ReferenceEquals(g.Format, format)` — needs a format object shared across replicas. D4/D3 (+D5). |
+| `Core/Circuit/Operators/ExchangeBuckets.cs:338` | S | `GatherBlocked`: same for `BlockedRows` (+341 `ReferenceEquals(b.Format, blockFormat)`). D4/D3. |
+| `Core/Circuit/Operators/ExchangeIndexJoinOp.cs:98` | G | two W-sized bucket arrays, `% workers` per side (+99, 103, 110). |
+| `Core/Circuit/Operators/ExchangeIndexJoinOp.cs:119` | S | publish a `DualBucket` per destination (+117 loop), `Wait` (+135), `Take` pairs (+150–152). D4 (paired payload). |
+| `Core/Circuit/Operators/ExchangeIndexJoinOp.cs:122` | B | census `Measure(_, _worker, j, …)` ×2 + `Count` (+123, 124). |
+| `Core/Circuit/Operators/ExchangeIndexJoinOp.cs:131` | L | `StepProfiler.Record*(_worker, …)` (+140, 178). |
+| `Core/Circuit/Operators/ExchangeIndexOp.cs:71` | G | W-sized buckets, `% workers` (+91), `SplitSpilling` (+84). |
+| `Core/Circuit/Operators/ExchangeIndexOp.cs:99` | S | `Publish` loop (+97), `Wait` (+114), `Take` column (+133–135). D4. |
+| `Core/Circuit/Operators/ExchangeIndexOp.cs:102` | B | census `Count/Measure(_worker, j)`. |
+| `Core/Circuit/Operators/ExchangeIndexOp.cs:109` | L | `StepProfiler.Record*(_worker, …)` (+119, 143, 193). |
+| `Core/Circuit/Operators/ExchangeIndexStepOp.cs:68` | G | W-sized buckets, `% workers` (+87). |
+| `Core/Circuit/Operators/ExchangeIndexStepOp.cs:94` | S | `Publish` loop (+92), `Wait` (+109), `Take` column (+123–125). D4. |
+| `Core/Circuit/Operators/ExchangeIndexStepOp.cs:97` | B | census `Count/Measure(_worker, j)`. |
+| `Core/Circuit/Operators/ExchangeIndexStepOp.cs:104` | L | `StepProfiler.Record*(_worker, …)` (+114, 134, 174). |
+| `Core/Circuit/Operators/ExchangeOp.cs:64` | G | W-sized buckets, `% workers` (+79), `SplitSpilling` (+72). |
+| `Core/Circuit/Operators/ExchangeOp.cs:90` | S | `Publish` loop (+88), `Wait` (+105), `Read` sizing peek (+127–129), `Take` column (+134–137). D4. |
+| `Core/Circuit/Operators/ExchangeOp.cs:93` | B | census `Count/Measure(_worker, j)`. |
+| `Core/Circuit/Operators/ExchangeOp.cs:100` | L | `StepProfiler.Record*(_worker, …)` (+110, 163). |
+| `Core/Circuit/Operators/ExchangeStepOp.cs:61` | G | W-sized buckets, `% workers` (+80), `SplitSpilling` step form (+68). |
+| `Core/Circuit/Operators/ExchangeStepOp.cs:91` | S | `Publish` loop (+89), `Wait` (+106), `Read` peek (+126–128), `Take` column (+133–136). D4. |
+| `Core/Circuit/Operators/ExchangeStepOp.cs:94` | B | census `Count/Measure(_worker, j)`. |
+| `Core/Circuit/Operators/ExchangeStepOp.cs:101` | L | `StepProfiler.Record*(_worker, …)` (+111, 162). |
+| `Core/Circuit/ParallelBuildContext.cs:46` | S | `NextReduction`: positional shared registry of step-boundary reductions; the i-th call in every replica gets the same object. D8 + D13. |
+| `Core/Circuit/ParallelBuildContext.cs:59` | B | `WorkerId`: used both as the global mailbox row/column (exchange ops, worker-0 designation) and as a local array index (`WorkerProgress.Worker` → `_status[]`, `_replicas[]`, `StepProfiler` slots). |
+| `Core/Circuit/ParallelBuildContext.cs:62` | G | `Workers`: the W every builder check and every `ExchangeCoordinator(W)` reads. Must be the global count. |
+| `Core/Circuit/ParallelBuildContext.cs:68` | S | `Abort`: one `CancellationToken` shared by all replicas and every coordinator; a faulting worker wakes every waiter. D10. |
+| `Core/Circuit/ParallelBuildContext.cs:76` | S | `NextCoordinator`: positional shared registry; the first replica creates the coordinator, the rest reuse the same object. D4 + D13. |
+| `Core/Circuit/ParallelCircuit.cs:91` | L | `_stepErrors` sized `replicas.Length` (+93 `_status`): per-thread fault slots. |
+| `Core/Circuit/ParallelCircuit.cs:96` | L | `progress.Status = _status`: every worker's progress points at one shared status array for the hang watch (in-process only). |
+| `Core/Circuit/ParallelCircuit.cs:102` | B | `ExchangeCensus.BeginCircuit(replicas.Length, …, replicas[0].Operators)`: census header `workers=W`; global or local (see the B-site leans above). |
+| `Core/Circuit/ParallelCircuit.cs:105` | L | check: `replicas.Length == 1` → no thread, no barrier, inline step. Means "one thread here", so local (a 1-thread process in a W=8 cluster still needs a remote driver). |
+| `Core/Circuit/ParallelCircuit.cs:117` | S (L) | `Barrier(replicas.Length + 1)`: "go"/"done" rendezvous between driver and workers (+446 `Dispatch`, +451/466 SignalAndWait). D1/D2. |
+| `Core/Circuit/ParallelCircuit.cs:124` | S (L) | workers-only `Barrier(W)` + `WorkerPhaseSync` (+125) for `RunDataParallel` phases. D9. |
+| `Core/Circuit/ParallelCircuit.cs:126` | L | one `Thread` per replica (+127–137 loop). Thread count = local workers. |
+| `Core/Circuit/ParallelCircuit.cs:164` | S | the shared `CancellationTokenSource abort` created in `Build` and handed to every ctx. D10. |
+| `Core/Circuit/ParallelCircuit.cs:166` | S (B) | `Build`: loop builds ALL W replicas in this process, `new ParallelBuildContext(w, workers, coordinators, abort, reductions)` (+168). The seam-1 creation point. D2/D7/D13. |
+| `Core/Circuit/ParallelCircuit.cs:176` | B | public `Workers => _replicas.Length`; callers (runner, persistence, server) use it as W. Global or local (see the B-site leans above). |
+| `Core/Circuit/ParallelCircuit.cs:192` | S | `Replicas`: hands every replica to persistence for snapshot/restore. D11. |
+| `Core/Circuit/ParallelCircuit.cs:207` | L | `TickCount`/`LogicalTime` (+214) read replica 0: local replica 0 suffices (all replicas agree). |
+| `Core/Circuit/ParallelCircuit.cs:220` | L | `Progress`: every local worker's position for `/stats`; cluster view needs a gather (D10). |
+| `Core/Circuit/ParallelCircuit.cs:238` | L | `ProfileOperators` setter fans out to every replica (+248 `ResetOperatorProfile`). |
+| `Core/Circuit/ParallelCircuit.cs:268` | S | `CollectOperatorProfile` sums every replica's profile on the caller thread (+265 per-worker form): a stats collective folded in-process. No D-decision. |
+| `Core/Circuit/ParallelCircuit.cs:317` | S | `AdvanceTime`: driver writes the `NOW()` clock into every replica. D8. |
+| `Core/Circuit/ParallelCircuit.cs:350` | L | check: `_barrier is null` (= W==1) → step inline. (implicit check) |
+| `Core/Circuit/ParallelCircuit.cs:365` | L | `StepProfiler.RecordStep(0, …)` at W==1: slot 0 = local index. |
+| `Core/Circuit/ParallelCircuit.cs:380` | L | `ExchangeCensus.EndTick` on the driver reads every coordinator's census (diagnostic, per process). |
+| `Core/Circuit/ParallelCircuit.cs:386` | S | `reduction.Reduce()` for every step-boundary reduction, driver thread, workers parked. D8. |
+| `Core/Circuit/ParallelCircuit.cs:412` | S | `RunDataParallel(Action<int, IPhaseSync>)`: arbitrary closures run on every worker (ingest/egest). D9. |
+| `Core/Circuit/ParallelCircuit.cs:418` | L | check: `_barrier is null` (= W==1) → job inline with `NoopPhaseSync`. (implicit check) |
+| `Core/Circuit/ParallelCircuit.cs:425` | B | `job(0, …)`: worker id handed to a data-parallel job; callers use it to address shards (global) and replicas (local). |
+| `Core/Circuit/ParallelCircuit.cs:436` | B | `Dispatch(worker => job(worker, _phaseSync))`: same id question at W>1. |
+| `Core/Circuit/ParallelCircuit.cs:471` | L | `WaitDone` hang watch: `seen`/`since` sized W, loop over local `_progress`/`_status` (+502–515). |
+| `Core/Circuit/ParallelCircuit.cs:563` | S | `_abort.Cancel()` on a detected hang (+752 on a worker fault): releases every waiter in every coordinator. D10. |
+| `Core/Circuit/ParallelCircuit.cs:573` | L | `_barrier.RemoveParticipants(abandoned.Count)`: local barrier. |
+| `Core/Circuit/ParallelCircuit.cs:584` | L | `StepProfiler.RecordStep(worker, …)`: profiler slot must be the local index. |
+| `Core/Circuit/ParallelCircuit.cs:642` | S (B) | `WorkerInput/WorkerOutput(name, worker)` (+651, +697 range check `[0, replicas.Length)`): host addresses any worker's port directly. D9. Id global or local. |
+| `Core/Circuit/ParallelCircuit.cs:666` | S (G) | `ShardedInput`: array of every replica's input handle, sized W, split `% W`. D9. |
+| `Core/Circuit/ParallelCircuit.cs:684` | S | `ShardedOutput`: array of every replica's output handle. D9. |
+| `Core/Circuit/ParallelCircuit.cs:814` | L | `Dispose`: join every local thread, drop replicas (+848). |
+| `Core/Circuit/ParallelCircuit.cs:916` | L | `WorkerPhaseSync.Sync`: `_replicas[progress.Worker]` — `WorkerProgress.Worker` used as a LOCAL index. |
+| `Core/Circuit/RootCircuit.cs:285` | B | `new WorkerProgress(circuit, parallel?.WorkerId ?? 0)`: the id becomes `WorkerProgress.Worker`, used as local index (status/replicas) and as displayed id (`WorkerPosition`). |
+| `Core/Circuit/ShardedInputHandle.cs:36` | G | `Workers => _shards.Length`: the partition count. |
+| `Core/Circuit/ShardedInputHandle.cs:42` | S | `Discard` reaches into every replica's input handle. D9. |
+| `Core/Circuit/ShardedInputHandle.cs:56` | G | check: `workers == 1` → push whole delta to shard 0. |
+| `Core/Circuit/ShardedInputHandle.cs:76` | S (G) | `Push`: split `% W` (+66–70 W builders) and push into each replica's handle (+85). D9. |
+| `Core/Circuit/ShardedInputHandle.cs:112` | G | check: `workers == 1 \|\| count < threshold` → serial split. |
+| `Core/Circuit/ShardedInputHandle.cs:125` | L | `MaxDegreeOfParallelism = workers` and chunk `count / (workers*4)` (+127): thread-pool sizing borrowed from W; should be local cores/local workers. |
+| `Core/Circuit/ShardedInputHandle.cs:133` | G | `PushRows`: `% workers` target per row. |
+| `Core/Circuit/ShardedInputHandle.cs:138` | S (G) | `Parallel.For(0, workers, …)` builds each bucket and pushes into `_shards[j]` (+152). D9. |
+| `Core/Circuit/ShardedOutputHandle.cs:30` | G | `Workers => _shards.Length`. |
+| `Core/Circuit/ShardedOutputHandle.cs:44` | S | `Current` reads every replica's output and sums them (+50). D9. |
+| `Core/Circuit/StepBoundaryReduction.cs:39` | S (G) | `GlobalMaxReduction(workers)`: participants array sized W, one slot per replica, all in this process. D8. |
+| `Core/Circuit/StepBoundaryReduction.cs:41` | B | `Join(worker, …)`: indexed by `WorkerId`; global if the reduction stays one object per cluster, local if per-process partials (D8(c)). |
+| `Core/Circuit/StepBoundaryReduction.cs:52` | S | `Reduce()`: driver reads every replica's local max and writes the global back, no messages. D8. |
+| `Core/Circuit/StepProfiler.cs:149` | L | `Workers => _stepTicks.Length`. |
+| `Core/Circuit/StepProfiler.cs:155` | L | `Configure(workers)`: six per-worker accumulators (+157–162); process-wide static. |
+| `Core/Circuit/StepProfiler.cs:178` | L | `RecordSplit/Wait/Gather/Step(worker)` (+192, 205, 219, 224–234): index = local slot. |
+| `Core/Circuit/StepProgress.cs:44` | B | `WorkerPosition.Worker` shown in hang dumps and `/stats`: global id is what an operator wants to read; today it equals the local index. |
+| `Core/Circuit/StepProgress.cs:175` | L | `status[Worker]` (+179, 187, 363): `WorkerProgress.Worker` used as index into `ParallelCircuit._status`. Local. |
+| `Core/Circuit/StepProgress.cs:320` | S (L) | `HangWatch.Deadlock(WorkerProgress[])`: deadlock = every worker waits, not all at the same barrier; reads every worker's state directly and assumes it sees all participants. D10. |
+| `Core/Circuit/StepProgress.cs:376` | L | `Dump`: `W={workers.Length}`. |
+| `Core/Circuit/StreamRelease.cs:419` | S | release planner refuses to walk `ParallelBuildContext` / `IStepBoundaryReduction` because they reach other replicas' streams. No D-decision (§1.2 row "StreamRelease"). |
+| `Core/Collections/ZSetExternalStore.cs:33` | G | `NewBuilder(capacity, parts)`: `parts` = W from `ExchangeBuckets` (destinations); each builder freezes at 1/parts of the step chunk. Overrides live in `Operators/Stateful/Blocks` . |
+| `Core/Configuration/DbspNetSettings.cs:79` | B | `Workers` (`DBSPNET_WORKERS`, +434 validation, +526 registry text "A W recorded in a checkpoint wins"): the one knob; global W or this process's thread count. |
+
+#### SQL compiler
+
+| site | class | note |
+|---|---|---|
+| `Sql/Compiler/DisjointOutputGather.cs:47` | S (G) | `_handles = new OutputHandle[circuit.Workers]`, filled with `circuit.WorkerOutput(name, w)` for every replica: the driver holds every worker's output port (+48–50) |
+| `Sql/Compiler/DisjointOutputGather.cs:61` | S (L) | `RunDataParallel` closure: each worker decodes its own shard into `perWorker[worker]`, a driver-owned array, then the driver concatenates (+56–57 sized `_handles.Length`, +81–90 concat loops) |
+| `Sql/Compiler/IngestQuarantine.cs:526` | S (G) | `IngestErrorSink.Push`: the error rows of a quarantined push go into the `error_view` input. In parallel compiles this is a `ShardedInputHandle.Push`/`ShardedTableInput.PushEncoded`, so the driver writes into every replica (wired at TypedPlanCompiler:199 and PlanToCircuit `WireErrorSink`) |
+| `Sql/Compiler/IngestQuarantine.cs:562` | S (G) | `PublishLate` calls each registered `Func<long>` drop counter. In a parallel program those are the LATENESS operators of every replica (registered once per replica by PlanToCircuit's build closure), so the driver reads other workers' operator state directly and sums it |
+| `Sql/Compiler/ParallelIngestor.cs:75` | B | `_workers = circuit.Workers`. One field serves as both the hash modulus (G, :196) and the `RunDataParallel` chunk count (L, :165) |
+| `Sql/Compiler/ParallelIngestor.cs:79` | S (G) | `_handles = new InputHandle[_workers]` from `circuit.WorkerInput(name, w)`: the driver holds every replica's input queue (+80–83). Pushed at :110, :149, :190 |
+| `Sql/Compiler/ParallelIngestor.cs:95` | B | check: `_workers == 1 \|\| n < ParallelThreshold` → serial path |
+| `Sql/Compiler/ParallelIngestor.cs:129` | G | `PushSerial`: one `ZSetBuilder` bucket per worker (`buckets[workers]`, `perBucket = raw.Count/workers + 1`). This is the exchange fan-out of ingest (+132–136, +144–150 push loop) |
+| `Sql/Compiler/ParallelIngestor.cs:162` | S (L) | `RunDataParallel((worker, sync) => …)`: phase 1 writes the shared `encoded/weights/target[n]` arrays, `sync.Sync()` (:175) is a barrier that hands those arrays to every worker, and phase 2 has each worker scan all `n` rows for its own target |
+| `Sql/Compiler/ParallelIngestor.cs:165` | L | chunk bounds `lo/hi = n*worker/workers`: the split of encode work among local threads (+166) |
+| `Sql/Compiler/ParallelIngestor.cs:178` | G | pre-size `(n / workers) + 1`, the expected share of one destination under the global hash |
+| `Sql/Compiler/ParallelIngestor.cs:196` | G | `NonNegativeShard(h) = ((h % _workers) + _workers) % _workers`, i.e. StableHash % W. Callers at :107 (PushOne), :141, :172. Must match `ShardedInputHandle`'s formula (it does: Core ShardedInputHandle.cs:76/133) |
+| `Sql/Compiler/ParallelStructuralCompiledQuery.cs:49` | B | public `ParallelStructuralCompiledQuery.Workers => Circuit.Workers` |
+| `Sql/Compiler/ParallelStructuralCompiledQuery.cs:84` | S (G) | `Current => _output.Current`: a `ShardedOutputHandle` gather (sum over every replica's output, in Core) |
+| `Sql/Compiler/ParallelStructuralCompiledQuery.cs:134` | B | public `ParallelCompiledProgram.Workers => Circuit.Workers` |
+| `Sql/Compiler/ParallelStructuralCompiledQuery.cs:166` | L | `UsesClock` inspects `Circuit.Replicas[0].Operators`. Any one local replica works because the replicas are identical |
+| `Sql/Compiler/ParallelStructuralCompiledQuery.cs:233` | S (G) | `ShardTraces`: a list of every worker's view `BlockedIndexedTrace`, handed to the runner (Connectors.Abstractions/RunnerProgram.cs:262) for view sinks |
+| `Sql/Compiler/ParallelStructuralCompiledQuery.cs:244` | S (G) | `CurrentDelta = _delta.Current`: the `ShardedOutputHandle` gather of the per-tick output delta |
+| `Sql/Compiler/ParallelStructuralCompiledQuery.cs:265` | S (G) | check: `RowCount`: `_shards.Count > 1` check, then `RunDataParallel` warms each shard's total in `totals[_shards.Count]`, and the driver sums every shard's `TotalWeightExact`. This is a sum collective folded in-process (+268–277) |
+| `Sql/Compiler/ParallelStructuralCompiledQuery.cs:296` | G | check: `_shards.Count == 1` → return the single shard integral as the whole view |
+| `Sql/Compiler/ParallelStructuralCompiledQuery.cs:317` | G | check: `EnumerateView`: `_shards.Count == 1` → enumerate the single shard as the whole view |
+| `Sql/Compiler/ParallelStructuralCompiledQuery.cs:328` | S (L) | `FormView`: `decoded[_shards.Count]` plus `Parallel.For(0, _shards.Count, …)` read every worker's integral from the driver (thread-pool threads, workers parked), then the driver sums them (+329–339) |
+| `Sql/Compiler/ParallelStructuralCompiledQuery.cs:419` | S (G) | `ShardedTableInput` pushes into a `ShardedInputHandle`, which splits by `% W` into every replica's queue (+439 PushEncoded, +468 Discard drops every replica's queue, +561/+637 PushRows, +656) |
+| `Sql/Compiler/ParallelStructuralCompiledQuery.cs:525` | L | check: `_handle.Workers == 1 \|\| rowCount < threshold` → serial encode; otherwise `Parallel.ForEach` with `MaxDegreeOfParallelism = _handle.Workers` and chunk `rowCount/(_handle.Workers*4)` (+534, +535). Driver-side encode thread count |
+| `Sql/Compiler/ParallelStructuralCompiledQuery.cs:625` | L | check: same in `PushColumns` (+632, +633) |
+| `Sql/Compiler/ParallelTypedCompiledQuery.cs:61` | B | public `ParallelTypedCompiledQuery.Workers => Circuit.Workers` |
+| `Sql/Compiler/PlanToCircuit.HotKey.cs:119` | G | hot side: `Anywhere` / `OnEveryWorker` placements (broadcast of the hot right group, 116) |
+| `Sql/Compiler/PlanToCircuit.HotKey.cs:132` | G | cold side: `WholeRow(key)` placements matching `HotHash` (180) exchanges |
+| `Sql/Compiler/PlanToCircuit.HotKey.cs:145` | L | `HotKeySplitMode.Built++` and `LastHotKey = hot` (146): process statics written by every local replica. Diagnostic, last writer wins |
+| `Sql/Compiler/PlanToCircuit.StarJoin.cs:215` | G | check: `workers > 1 ? BroadcastExchange(dim) : dim` (alias `workers = ctx.Workers` at 172) |
+| `Sql/Compiler/PlanToCircuit.StarJoin.cs:235` | G | check: dimension file reshard: `OnEveryWorker` at W>1 |
+| `Sql/Compiler/PlanToCircuit.StarJoin.cs:253` | G | check: fact file reshard: `Anywhere` at W>1 (the fact is never exchanged; linear given the replicated dimensions) |
+| `Sql/Compiler/PlanToCircuit.StarJoin.cs:263` | L | `StarJoinMode.Built` incremented per local replica (diagnostic) |
+| `Sql/Compiler/PlanToCircuit.StarJoin.cs:341` | G | check: star-join eligibility: at W>1 only if `ShouldBroadcastRight`, at W=1 the same size test without the worker count |
+| `Sql/Compiler/PlanToCircuit.cs:121` | B | `TryCompileParallel(plan, int workers…)`, `ThrowIfLessThan(workers,1)`. One int is used both as the replica count to build and as the fan-out/partition count (+103,107,114 overload plumbing) |
+| `Sql/Compiler/PlanToCircuit.cs:139` | G | `emptyShareable`: arrangement sharing is off on the parallel path (the shared right side, 4467–4471, has **no exchange**). It is keyed on the path, not on W, so it is correct for any process of a cluster |
+| `Sql/Compiler/PlanToCircuit.cs:157` | S (B) | `ParallelCircuit.Build(workers, closure)`: the closure runs W times in one process and the replicas share driver-side collections (`inputSchemas`, `appendOnly`, `late`, `lateNames`, `replica`) |
+| `Sql/Compiler/PlanToCircuit.cs:159` | L | `first = replica++ == 0`: the late-port names are registered from the first replica built. This is "first local replica", not global worker 0 (port names are identical on every replica) |
+| `Sql/Compiler/PlanToCircuit.cs:169` | G | `new CompileContext(…, workers, …)`: the compiler's W, the source of all 56 checks |
+| `Sql/Compiler/PlanToCircuit.cs:189` | G | scan stream claimed `ShardDisjoint` + `WholeRowStreams`: true only because ShardedInput hashes `OfWholeRow % W` over all workers (see the D9 caveat above) |
+| `Sql/Compiler/PlanToCircuit.cs:209` | S | `late.AddRange(replicaLate)`: the driver collects every replica's LATENESS sources (feeds 228) |
+| `Sql/Compiler/PlanToCircuit.cs:211` | G | `circuit.PartitionFingerprint = StablePartitionHash.Fingerprint`: the snapshot partition fingerprint, which must be identical cluster-wide |
+| `Sql/Compiler/PlanToCircuit.cs:218` | S (G) | `ShardedInput(error_view, OfWholeRow)`: splits a pushed Z-set `% W` and writes into every replica's input handle |
+| `Sql/Compiler/PlanToCircuit.cs:220` | S | `ShardedOutput` error_view / late ports (+222–226): the driver unions every replica's output |
+| `Sql/Compiler/PlanToCircuit.cs:228` | S | `WireErrorSink(…, late)` registers each replica's `Dropped` counter (`Func<long>`) in one driver-side `IngestErrorSink` (`RegisterLate` adds one counter per replica) |
+| `Sql/Compiler/PlanToCircuit.cs:233` | S (G) | `ShardedInput(table, OfWholeRow(row, schema))` for every table: ingest splits `% W` into the replica handles |
+| `Sql/Compiler/PlanToCircuit.cs:238` | S | `ShardedOutput(ParallelResultPort)`: the query result is the driver's union over replicas |
+| `Sql/Compiler/PlanToCircuit.cs:302` | S (G) | `builder.EnforceLateness` / `EnforceLatenessWithLate` (295) on a parallel builder joins `GlobalMaxReduction` (Core CircuitBuilder:42–48). The per-replica `frontiers` (166, 967) stay equal only through the driver fold |
+| `Sql/Compiler/PlanToCircuit.cs:305` | G | `IdenticalBlobReshardFile("frontier.bin")`: asserts that every worker's frontier blob is byte-identical, i.e. that the global max was applied everywhere |
+| `Sql/Compiler/PlanToCircuit.cs:329` | S | `RegisterTemporalFrontiers` reads `builder.LogicalClock`. Correct only because `ParallelCircuit.AdvanceTime` writes the same clock into every replica (+3040, 3046 in CompileTemporalFilter) |
+| `Sql/Compiler/PlanToCircuit.cs:851` | B | `TryCompileProgramParallel(…, int workers…)`, `ThrowIfLessThan` (+832,836,843 overloads). Same as 121 |
+| `Sql/Compiler/PlanToCircuit.cs:927` | G | `emptyShareable` on the program path; same as 139 |
+| `Sql/Compiler/PlanToCircuit.cs:957` | S (B) | `ParallelCircuit.Build(workers, closure)`; same as 157, plus the shared `reshard`, `viewShards`, `outputSchemas` |
+| `Sql/Compiler/PlanToCircuit.cs:961` | L | `reshard.Active = replica++ == 0`: placements are recorded while the first replica is built. Plan-derived, so any process's first local replica gives the same specs |
+| `Sql/Compiler/PlanToCircuit.cs:987` | S | `late.AddRange(replicaLate)`; feeds 1104 |
+| `Sql/Compiler/PlanToCircuit.cs:1004` | L | `new List<IntegratedViewHandle>(workers)` per output view, capacity W (+1072): the shard list is filled in build order |
+| `Sql/Compiler/PlanToCircuit.cs:1008` | S | `shardList.Add(integrated.View)` (+1076): the driver holds a direct handle to every replica's integrated view |
+| `Sql/Compiler/PlanToCircuit.cs:1024` | G | `new CompileContext(…, workers, …)` per view |
+| `Sql/Compiler/PlanToCircuit.cs:1036` | G | table scans claimed `ShardDisjoint` + `WholeRowStreams`; same as 189 |
+| `Sql/Compiler/PlanToCircuit.cs:1081` | G | `PartitionFingerprint`; same as 211 |
+| `Sql/Compiler/PlanToCircuit.cs:1091` | S (G) | `ShardedInput(table, OfWholeRow)` for every table (+1098 error_view) |
+| `Sql/Compiler/PlanToCircuit.cs:1104` | S | `WireErrorSink(…, late)`: the driver reads every replica's drop counters |
+| `Sql/Compiler/PlanToCircuit.cs:1110` | S | `new ParallelProgramOutput(schema, ShardedOutput, viewShards[name], circuit)`: CurrentView, the counts and `ShardTraces` read every replica's integral directly |
+| `Sql/Compiler/PlanToCircuit.cs:1193` | G | `ElidedAggregatePlacement`: a `Gathered` upstream gives `OnWorker0`, global worker 0 |
+| `Sql/Compiler/PlanToCircuit.cs:1490` | G | check: `ShouldBroadcastRight`: `Workers <= 1` means no broadcast. Picks broadcast versus hash join (used by inner, left and star joins). The size gate is costed for shared memory; a cluster may want its own threshold |
+| `Sql/Compiler/PlanToCircuit.cs:1587` | G | `CompileContext.Workers = workers` (decl. 1624; ctor default `workers = 1` at 1576 makes every serial compile W=1) |
+| `Sql/Compiler/PlanToCircuit.cs:1645` | G | `GetPartition`/`SetPartition` (1638): `PartitionInfo` means "co-located on one worker under `hash % W`"; only consulted at W>1 |
+| `Sql/Compiler/PlanToCircuit.cs:2966` | G | check: DISTINCT: whole-row `CompileExchangedInput` at W>1 |
+| `Sql/Compiler/PlanToCircuit.cs:2973` | G | check: DISTINCT reshard `WholeRow(schema)` at W>1 |
+| `Sql/Compiler/PlanToCircuit.cs:3018` | G | check: temporal filter over a program view: whole-row re-exchange first |
+| `Sql/Compiler/PlanToCircuit.cs:3061` | G | check: temporal filter: pass its partition through, record its reshard placement |
+| `Sql/Compiler/PlanToCircuit.cs:3127` | G | `TemporalFilterPlacement`: `Gathered` gives `OnWorker0` |
+| `Sql/Compiler/PlanToCircuit.cs:3150` | G | check: global TOP-K: `GatherToWorkerZero` |
+| `Sql/Compiler/PlanToCircuit.cs:3160` | G | check: TOP-K reshard `OnWorker0` |
+| `Sql/Compiler/PlanToCircuit.cs:3172` | G | `GatherToWorkerZero = Exchange(input, static _ => 0)`: every row goes to worker 0 (Core does `0 % W`), which must be global worker 0 |
+| `Sql/Compiler/PlanToCircuit.cs:3186` | G | check: `MarkGathered`: claims the `Gathered` partition (all rows on worker 0) |
+| `Sql/Compiler/PlanToCircuit.cs:3220` | G | check: partitioned TOP-K: `exchanges` flag defers compiling the input into the exchange sender |
+| `Sql/Compiler/PlanToCircuit.cs:3267` | G | check: partitioned TOP-K: exchange by `OfWholeRow(PartitionOf(row))` plus `Hash` reshard |
+| `Sql/Compiler/PlanToCircuit.cs:3274` | G | check: partitioned TOP-K, no PARTITION BY: gather plus `OnWorker0` (3277) |
+| `Sql/Compiler/PlanToCircuit.cs:3367` | S (G) | check: global ROW_NUMBER/RANK, W>1: `builder.RangeRank`, which takes three raw `Rendezvous` collectives per instance (sizes all-gather, samples gather, routing) and returns null without a parallel build. Reshard `ToWorker0` + `DroppedReshardFile` splitters (3375–3377) |
+| `Sql/Compiler/PlanToCircuit.cs:3378` | L | `Interlocked.Increment(ref RangeRankMode.Built)`: a process-static diagnostic, incremented once per **local** replica (so W× per compile today) |
+| `Sql/Compiler/PlanToCircuit.cs:3384` | G | check: partitioned rank: exchange by partition key plus `Hash` reshard |
+| `Sql/Compiler/PlanToCircuit.cs:3391` | G | check: unpartitioned rank (range rank off or DENSE_RANK): gather plus `OnWorker0` |
+| `Sql/Compiler/PlanToCircuit.cs:3442` | G | check: window aggregate: exchange by PARTITION BY |
+| `Sql/Compiler/PlanToCircuit.cs:3449` | G | check: window aggregate, no PARTITION BY: gather plus `OnWorker0` |
+| `Sql/Compiler/PlanToCircuit.cs:3611` | G | check: LAG/LEAD (`CompileWindowOffset`): exchange by PARTITION BY |
+| `Sql/Compiler/PlanToCircuit.cs:3618` | G | check: LAG/LEAD, no PARTITION BY: gather plus `OnWorker0` |
+| `Sql/Compiler/PlanToCircuit.cs:3781` | G | check: linear chain: propagate the partition claim through filters-only chains |
+| `Sql/Compiler/PlanToCircuit.cs:3922` | G | check: `FusesExchange`: run the Filter/Project chain inside the exchange sender (bounded-memory §5.55). W>1 only, because the exchange is what gets fused |
+| `Sql/Compiler/PlanToCircuit.cs:3991` | G | check: `Debug.Assert(ctx.Workers <= 1)` in `CompileIndexInput`: index fusion that skips the exchange |
+| `Sql/Compiler/PlanToCircuit.cs:4217` | G | check: inner join `fuseIndexing = W<=1 && IndexFusionMode`: index directly, with no exchange operator (see the IndexFusionMode finding above) |
+| `Sql/Compiler/PlanToCircuit.cs:4263` | G | check: inner join `exchanges = W>1`: `IndexSide` picks `ExchangeIndexFused` or the local `MapFilterGroupProject` |
+| `Sql/Compiler/PlanToCircuit.cs:4343` | G | check: cross join with a provably one-row right side: broadcast it |
+| `Sql/Compiler/PlanToCircuit.cs:4361` | G | check: `CoalesceJoinExchange`: one `ExchangeIndexJoin` (paired buckets, one barrier) instead of two |
+| `Sql/Compiler/PlanToCircuit.cs:4401` | G | check: inner join leftReshard: null / `Anywhere` / `WholeRow(key)` |
+| `Sql/Compiler/PlanToCircuit.cs:4403` | G | check: inner join rightReshard: null / `OnEveryWorker` / `WholeRow(key)` |
+| `Sql/Compiler/PlanToCircuit.cs:4411` | G | check: inner join output partition claim (left key, or inherited under broadcast) |
+| `Sql/Compiler/PlanToCircuit.cs:4422` | G | check: shared-arrangement join output claim. **Dead at W>1** (sharing is empty on both parallel paths) |
+| `Sql/Compiler/PlanToCircuit.cs:4590` | G | check: LEFT join hot-key split (bounded-memory §5.49) only at W>1: `CompileHotSplitLeftJoin` (HotKey.cs) emits broadcast plus hashed exchanges unconditionally |
+| `Sql/Compiler/PlanToCircuit.cs:4594` | G | check: LEFT join `fuseLeft` when `W<=1 \|\| broadcastRight`: the preserved side is indexed in place with no exchange |
+| `Sql/Compiler/PlanToCircuit.cs:4634` | G | check: LEFT join: the input partition inherited by a broadcast output |
+| `Sql/Compiler/PlanToCircuit.cs:4698` | G | check: LEFT join leftReshard |
+| `Sql/Compiler/PlanToCircuit.cs:4700` | G | check: LEFT join rightReshard |
+| `Sql/Compiler/PlanToCircuit.cs:4729` | G | check: LEFT join output partition claim |
+| `Sql/Compiler/PlanToCircuit.cs:4826` | G | check: outer join with residual: matched leftReshard |
+| `Sql/Compiler/PlanToCircuit.cs:4827` | G | check: outer join with residual: matched rightReshard |
+| `Sql/Compiler/PlanToCircuit.cs:4832` | G | check: outer join with residual: `matchedPlace` hash for the anti-join state |
+| `Sql/Compiler/PlanToCircuit.cs:4960` | G | check: `UnmatchedPreservedRows`: Distinct reshard `WholeRow(sideSchema)` |
+| `Sql/Compiler/PlanToCircuit.cs:5056` | G | check: RIGHT join leftReshard (swapped sides) |
+| `Sql/Compiler/PlanToCircuit.cs:5057` | G | check: RIGHT join rightReshard |
+| `Sql/Compiler/PlanToCircuit.cs:5070` | G | check: RIGHT join output partition claim |
+| `Sql/Compiler/PlanToCircuit.cs:5143` | G | check: FULL join leftReshard |
+| `Sql/Compiler/PlanToCircuit.cs:5144` | G | check: FULL join rightReshard |
+| `Sql/Compiler/PlanToCircuit.cs:5446` | G | check: semi/anti join `keyPlace` reshard for the Distinct and the join |
+| `Sql/Compiler/PlanToCircuit.cs:5505` | G | check: semi-join output partition claim on bare probes |
+| `Sql/Compiler/PlanToCircuit.cs:5862` | G | check: aggregate `W<=1 && IndexFusionMode`: index fusion with no exchange |
+| `Sql/Compiler/PlanToCircuit.cs:5877` | G | check: aggregate `inputPartition` (default at W<=1) |
+| `Sql/Compiler/PlanToCircuit.cs:5936` | G | check: aggregate `needsExchange = W>1 && !IsKeySubset(…)` (exchange elision) |
+| `Sql/Compiler/PlanToCircuit.cs:5973` | G | check: aggregate reshard: `WholeRow(groupKey)` or the elided placement |
+| `Sql/Compiler/PlanToCircuit.cs:6022` | G | check: aggregate output partition claim (Iota or elided) |
+| `Sql/Compiler/PlanToCircuit.cs:6069` | G | check: `WithEmptySetRow`: gather a GROUP-BY-less aggregate to worker 0 |
+| `Sql/Compiler/PlanToCircuit.cs:6074` | G | `builder.FirstTick(1L, 0L)`: Core emits `first` only where `WorkerId == 0` (CircuitBuilder:214), so the empty-set row exists once. WorkerId must be the global id |
+| `Sql/Compiler/ReshardSpec.cs:25` | G | `ReshardPlacement` kinds: `Hash` (StableHash % W), `Worker0` (:28/:41), `Replicated` "on every worker" (:31/:45), `Gather` to worker 0 (:39/:43). Worker 0 and "every worker" are cluster-wide notions; `ParallelReshard` (Persistence) applies them |
+| `Sql/Compiler/SqlProgram.cs:91` | B | `TryCompileParallel(…, int workers, …)` passes `workers` to `PlanToCircuit.TryCompileProgramParallel` (parameter at :80) |
+| `Sql/Compiler/SqlProgram.cs:99` | G | `Rebuild` closure captures `workers` and recompiles at the same W for recovery. The persisted hash partition requires the same global W |
+| `Sql/Compiler/TypedPlanCompiler.cs:158` | G | `TryCompileParallel(plan, int workers, …)` entry, `ThrowIfLessThan(workers, 1)` (:164) |
+| `Sql/Compiler/TypedPlanCompiler.cs:170` | L | `meta` dictionary shared by all replicas' build closures, plus `topNode` taken from the last replica built (:190). This is a per-process build registry, built on one thread |
+| `Sql/Compiler/TypedPlanCompiler.cs:185` | B | `ParallelCircuit.Build(workers, builder => …)`. Today W = the number of replicas built here |
+| `Sql/Compiler/TypedPlanCompiler.cs:187` | G | `new CompileContext(builder, meta, workers, …)` → `ctx.Workers` drives every exchange-insertion decision below |
+| `Sql/Compiler/TypedPlanCompiler.cs:194` | G | `circuit.PartitionFingerprint = StablePartitionHash.Fingerprint`: snapshot partition fingerprint. Every process must agree on it (D11/D13) |
+| `Sql/Compiler/TypedPlanCompiler.cs:196` | S (G) | `error_view`: `circuit.ShardedInput(ErrorView.Name, OfWholeRow)` + `circuit.ShardedOutput(":out")`. The driver splits error rows into every replica and gathers them back (+197–202, +237) |
+| `Sql/Compiler/TypedPlanCompiler.cs:210` | S (G) | one `ParallelIngestor` per table, built over the whole `ParallelCircuit` (`BuildParallelIngestor` :4686). See ParallelIngestor rows |
+| `Sql/Compiler/TypedPlanCompiler.cs:216` | S (G) | `InvokeShardedOutput` + `BuildShardedCurrentZSetGetter` (:217, :4717): the query result is the sum over every replica's output |
+| `Sql/Compiler/TypedPlanCompiler.cs:227` | B | check: `workers > 1 && topNode.ShardDisjoint` → use `DisjointOutputGather` (per-worker decode + concat) instead of the summing gather |
+| `Sql/Compiler/TypedPlanCompiler.cs:466` | G | `CompileContext.Workers` carrier. The serial constructors pin it to 1 (+483, +497) |
+| `Sql/Compiler/TypedPlanCompiler.cs:1171` | G | check: `joinPartition = ctx.Workers > 1 ? leftIndices : null`: join output claims a partition by the left key (the bug above) |
+| `Sql/Compiler/TypedPlanCompiler.cs:1363` | G | check: scalar-subquery join: `ctx.Workers > 1` → refuse (it would need a broadcast) |
+| `Sql/Compiler/TypedPlanCompiler.cs:1437` | G | check: EXCEPT/Difference: `ctx.Workers > 1` → refuse |
+| `Sql/Compiler/TypedPlanCompiler.cs:1468` | G | check: DISTINCT: `ctx.Workers > 1` → whole-row exchange |
+| `Sql/Compiler/TypedPlanCompiler.cs:1494` | G | check: global TOP-K: `ctx.Workers > 1` → refuse |
+| `Sql/Compiler/TypedPlanCompiler.cs:1600` | G | check: partitioned TOP-K: `ctx.Workers > 1 && PartitionKeys.Count > 0` → exchange by the PARTITION BY key |
+| `Sql/Compiler/TypedPlanCompiler.cs:1609` | G | check: partitioned TOP-K without PARTITION BY: `ctx.Workers > 1` → refuse |
+| `Sql/Compiler/TypedPlanCompiler.cs:1725` | G | check: window aggregate: `ctx.Workers > 1` → exchange by the partition key |
+| `Sql/Compiler/TypedPlanCompiler.cs:1745` | G | check: window aggregate: `ctx.Workers > 1` → record the output partition key |
+| `Sql/Compiler/TypedPlanCompiler.cs:1833` | G | check: LAG/LEAD: `ctx.Workers > 1` → exchange by the partition key |
+| `Sql/Compiler/TypedPlanCompiler.cs:1850` | G | check: LAG/LEAD: `ctx.Workers > 1` → record the output partition key |
+| `Sql/Compiler/TypedPlanCompiler.cs:2033` | G | check: aggregate: `needsExchange = ctx.Workers > 1 && !(inherited partition ⊆ group key)`: exchange elision |
+| `Sql/Compiler/TypedPlanCompiler.cs:2105` | G | check: aggregate: `outPartition = ctx.Workers > 1 ? iota : null` |
+| `Sql/Compiler/TypedPlanCompiler.cs:2113` | G | check: global aggregate with no GROUP BY: `ctx.Workers > 1` → exchange everything to worker 0 (constant-0 partition, +2115–2119). The empty-set row then relies on Core `FirstTick` firing on WorkerId 0 only |
+
+#### Operators
+
+| site | class | note |
+|---|---|---|
+| `Core/Operators/Stateful/Blocks/BlockedDeltas.cs:37` | B | `DeltaSpill.Rows(format, capacity, parts)`: chunk = step chunk / `parts`, and `parts` is W from `ExchangeBuckets.cs:59` (`external.NewBuilder(0, workers)`). (+ `:48` `Store`, `:66` `For(…, parts)`, `:622` `NewBuilder(capacity, parts)` override.) |
+| `Core/Operators/Stateful/Blocks/BlockedDeltas.cs:351` | B | `SpillFloorDivisor = _parts` (set at `:171`): a split bucket's runs spill at 1/W of the usual floor; read in `DbspNet.Persistence/Blocks/RunSpiller.cs:129`. |
+| `Core/Operators/Stateful/Blocks/BlockedDeltas.cs:472` | S (G) | `BlockedRows.Union`: an exchange gather (`ExchangeBuckets.cs:356`) sums the blocked buckets that *other workers* built as the union of their runs (bounded-memory §5.35). Those runs live in the senders' spill files. |
+| `Core/Operators/Stateful/Blocks/BlockedDeltas.cs:583` | S | The enumerator takes a `RunFileLease` hold because "an exchange gathers a bucket it has already taken from the mailbox": the receiver keeps the sender's spill files alive (`RunFileLease.cs:66` locks so the hold and release can happen on any worker's thread). |
+| `Core/Operators/Stateful/Blocks/BlockedGroups.cs:169` | B | `SpillFloorDivisor = _parts` for indexed buckets (`SpillingGroups`, `:37`). |
+| `Core/Operators/Stateful/Blocks/BlockedGroups.cs:277` | S (G) | `BlockedGroups.Union`: the exchange-index gather (`ExchangeBuckets.cs:315`) unions other workers' blocked index buckets by their runs (bounded-memory §5.41). |
+| `Core/Operators/Stateful/Blocks/BlockedGroups.cs:870` | B | `DeltaSpillGroups.For(format, parts)`: chunk = step chunk / `parts`, and `parts` is W from `ExchangeBuckets.cs:149,205`. |
+| `Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs:239` | B | `SpillFloorDivisor` property, which carries W/`parts` to the spiller. Same decision as the four rows above. |
+| `Core/Operators/Stateful/Blocks/MemoryPressure.cs:61` | L | Process-wide pressure level and `_epoch` (`Current` `:82`, `Epoch` `:86`), shared by every worker of the process; one GC heap. Stays per process (D12). |
+| `Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs:808` | L | The write-back budget is checked against `LiveCacheBytes()` (`:75`), which sums every live store in the process (`static Live`, `:64`), so it reads other workers' `_cacheBytes`. Process-shared on purpose; stays per process (D12). |
+| `Core/Operators/Stateful/Blocks/PartitionSlicing.cs:33` | G | `Range` slices by the hash's top bits, "not the low ones workers split by": assumes the global partition function uses the low bits (`hash % W`). Affects performance only. |
+| `Core/Operators/Stateful/Blocks/PartitionSlicing.cs:36` | G | `Of` mixes the hash because "workers already split by hash % W". Same implicit tie to D6; performance only. |
+| `Core/Operators/Stateful/Blocks/PressureRelief.cs:88` | S (L) | `WaitRelieving(Barrier …)`: a worker parked at an exchange barrier spills its own traces and reports to `WorkerProgress` (hang watch). The barrier is an in-process `System.Threading.Barrier`. |
+| `Core/Operators/Stateful/LatenessOperator.cs:225` | S | `IGlobalMaxParticipant.TryGetLocalMax` / `AdoptGlobalMax` (`:231`): the driver reads every replica's `_maxSeen` between steps and writes the global max back into each one. Pairs with `GlobalMaxReduction` in Circuit/. |
+| `Core/Operators/Stateful/RangeRankOp.cs:109` | G | `_workers = sizes.Workers` (field `:62`): the number of ranges. Must be the global W, so the coordinator must carry the global count. |
+| `Core/Operators/Stateful/RangeRankOp.cs:158` | S (G) | Rendezvous 1 (sizes all-gather): the same `mine` `long[]` reference is published to all W destinations (loop `:156`). |
+| `Core/Operators/Stateful/RangeRankOp.cs:173` | S (G) | After `_sizes.Wait` (`:170`), peeks every source's array with `Read(src, _worker)` and checks that all replicas agree on the split state (`s[2]`, `s[3]`). |
+| `Core/Operators/Stateful/RangeRankOp.cs:187` | G | `oldOffset` = sum of the counts of workers `src < _worker`: range r belongs to worker r, so ranks follow the global worker-id order. |
+| `Core/Operators/Stateful/RangeRankOp.cs:197` | S (G) | Rendezvous 2 (samples gather, re-split only): `Publish(Sample(delta))`, then `_samples.Wait` (`:198`). |
+| `Core/Operators/Stateful/RangeRankOp.cs:208` | G | `buckets` (and `nets`, `:211`) sized W: route fan-out, one range per worker. |
+| `Core/Operators/Stateful/RangeRankOp.cs:234` | S (G) | Rendezvous 3 (route): each destination gets its bucket plus **the same `nets` `Int128[]` reference**; `_route.Wait` at `:249`. |
+| `Core/Operators/Stateful/RangeRankOp.cs:263` | S (G) | `_route.Take(src, _worker)` takes ownership of the sender's `List`; each sender's `nets` is folded into `newCounts` (`:250`), so every replica learns every range's count. |
+| `Core/Operators/Stateful/RangeRankOp.cs:285` | G | Every replica narrows all W counts and offsets, so an overflow fails all of them alike (a replica that fails alone hangs the others at the next barrier). Needs all W nets. |
+| `Core/Operators/Stateful/RangeRankOp.cs:322` | S (G) | `Publish(sample)`: the same sample list reference is broadcast to all W destinations (loop `:320`). |
+| `Core/Operators/Stateful/RangeRankOp.cs:340` | G | The reservoir RNG is seeded with `HashCode.Combine(_worker, _rowsAtSplit)`. Worker identity only; any value is correct. |
+| `Core/Operators/Stateful/RangeRankOp.cs:379` | S (G) | `ChooseSplitters` peeks every source's sample with `_samples.Read(src, _worker)`; every replica must compute the same splitters. |
+| `Core/Operators/Stateful/RangeRankOp.cs:397` | G | W − 1 weighted quantiles (`next < _workers`, `next * total / _workers`, `:403`): one range per global worker. |
+| `Core/Operators/Stateful/RangeRankOp.cs:424` | G | `RangeOf`: the range index is the owning worker id; with no splitters every row goes to range 0 = **worker 0** (worker-0 designation). |
+| `Core/Operators/Stateful/RangeRankOp.cs:459` | G | W is written into the checkpoint `range.meta`. |
+| `Core/Operators/Stateful/RangeRankOp.cs:480` | G | A missing meta file (after a re-shard) means "every row is on worker 0, one range": relies on the re-shard placing rows on global worker 0. |
+| `Core/Operators/Stateful/RangeRankOp.cs:495` | G | Load refuses a checkpoint whose W differs from `_workers`. |
+| `Core/Operators/Stateful/StatefulOperators.cs:43` | S | `EnforceLateness` → `builder.JoinGlobalMax(op)`: registers the operator in the step-boundary reduction the driver folds in-process. |
+| `Core/Operators/Stateful/StatefulOperators.cs:66` | S | Same, for `EnforceLatenessWithLate` (program path / `error_view`). |
+| `Core/Operators/Stateful/StatefulOperators.cs:338` | G | check: `builder.Rendezvous(...) is not { } sizes` → `null` = "not parallel or W ≤ 1": the caller gathers instead. **An indirect `Workers <= 1` check.** |
+| `Core/Operators/Stateful/StatefulOperators.cs:348` | G | `sizes.Worker` (the replica's worker id, used as the range owner) and `sizes.Abort` (the shared abort token) passed to `RangeRankOp`. |
+
+#### Checkpoint and restore
+
+| site | class | note |
+|---|---|---|
+| `Persistence/Blocks/ViewArrow.cs:53` | S (B) | `TryBuild(schema, shards)`: one trace per worker, all read by the driver to build one Arrow output. D9. |
+| `Persistence/CheckpointVerifier.cs:214` | G | `worker_manifests.Count != manifest.Workers`. |
+| `Persistence/CheckpointVerifier.cs:223` | G | Count of `worker-*` dirs vs `manifest.Workers`. |
+| `Persistence/CheckpointVerifier.cs:229` | G | Verify loop over `manifest.Workers` worker dirs. |
+| `Persistence/ParallelReshard.cs:67` | G | `EnsurePartitionHash` before reshard. |
+| `Persistence/ParallelReshard.cs:68` | G | `oldW = manifest.Workers`, `newW = program.Workers` (+:69); newW must be global. |
+| `Persistence/ParallelReshard.cs:70` | G | `oldW == newW` → nothing to do (W equality check). |
+| `Persistence/ParallelReshard.cs:77` | L | `program.Circuit.Replicas[0]` used only as plan/codec/placement descriptor; any local replica would do (needs ≥1 local replica). |
+| `Persistence/ParallelReshard.cs:79` | G | Read+tick-check every OLD worker's manifest (+:127 `oldFiles = new SnapshotFiles[oldW]`, :214 parses `worker-{w}` from paths). Offline; reads all parts from one store. |
+| `Persistence/ParallelReshard.cs:133` | G | `newFiles` sized newW; per-new-worker manifests cloned from worker 0's (+:156–165, `workerChecksums = new string[newW]`). |
+| `Persistence/ParallelReshard.cs:179` | G | Rewritten `parallel.json` with `newW` + fingerprint. |
+| `Persistence/ParallelReshard.cs:199` | G | `Bucket(hash, workers) = ((hash % W)+W)%W` — same formula as ExchangeOp/ShardedInputHandle/ParallelIngestor (checked, consistent). |
+| `Persistence/ParallelReshard.cs:238` | G | `CheckFilesCovered` loops old workers. |
+| `Persistence/ParallelReshard.cs:269` | G | `NewBuckets(newW, …)` + loops over old/new workers in each file kind (+:272,310,334,337,369,423,426,455). |
+| `Persistence/ParallelReshard.cs:387` | G | `IdenticalBlobReshardFile`: asserts every old worker holds identical bytes (LATENESS global maxSeen, i.e. D8 result replicated) and copies to every new worker. |
+| `Persistence/ParallelReshard.cs:481` | G | `Skip`: Replicated state must have equal entry counts on every worker; keeps worker 0's. |
+| `Persistence/ParallelReshard.cs:509` | G | `Targets` Hash: self-check `Bucket(hash, oldW) == w`, target `Bucket(hash, newW)`. |
+| `Persistence/ParallelReshard.cs:522` | G | `Worker0` / `Gather` placement → new worker 0 (cluster-global worker 0). |
+| `Persistence/ParallelReshard.cs:534` | G | `Replicated` → `Enumerable.Range(0, newW)`. |
+| `Persistence/ParallelReshard.cs:539` | G | `Linear` → `Bucket(entry.GetHashCode(), newW)` (any placement is correct for linear state). |
+| `Persistence/ParallelSnapshot.cs:80` | S (B) | `WriteAsync` takes the whole `ParallelCircuit` and snapshots every replica from one process (`circuit.Replicas`). D11. |
+| `Persistence/ParallelSnapshot.cs:90` | S (L) | One `Runs.CheckpointSession` shared by all W replicas' concurrent writes; `Commit()` at :125 restarts every replica's change tracking. D11. |
+| `Persistence/ParallelSnapshot.cs:91` | B | Task array sized `replicas.Count`, each writes `WorkerDir(snapName, w)` (+:92–98): loop is local, but `w` names the directory and must be the global worker id. |
+| `Persistence/ParallelSnapshot.cs:115` | G | `parallel.json` `workers` = `replicas.Count` — records the LOCAL count as W; must be global W. |
+| `Persistence/ParallelSnapshot.cs:116` | G | `circuit.PartitionFingerprint` written to the manifest; global (D6/D13). |
+| `Persistence/ParallelSnapshot.cs:124` | S | One `current.txt` pointer swap commits "all W workers" (comment :123); single writer. D11. |
+| `Persistence/ParallelSnapshot.cs:176` | G | `RecordedWorkersAsync` returns `manifest.Workers` (1 for serial); deploy pins/reshards on it. |
+| `Persistence/ParallelSnapshot.cs:236` | G | Serial-snapshot refusal message quotes `circuit.Workers`. |
+| `Persistence/ParallelSnapshot.cs:248` | G | `EnsurePartitionHash(current, circuit.PartitionFingerprint)`. |
+| `Persistence/ParallelSnapshot.cs:250` | G | `manifest.Workers != replicas.Count` — compares recorded global W to the LOCAL replica count; must compare to global W. |
+| `Persistence/ParallelSnapshot.cs:259` | B | Validate loop over `replicas.Count`, `WorkerDir(current, w)`, `WorkerChecksum(current, w)` (+:260–271): local loop, global `w` in names. |
+| `Persistence/ParallelSnapshot.cs:283` | L | `perReplica = DefaultRestoreParallelism / replicas.Count` — share of this process's decode parallelism; must stay local. |
+| `Persistence/ParallelSnapshot.cs:284` | B | Restore tasks sized `replicas.Count` reading `WorkerDir(current, w)` (+:285–292): as :91. |
+| `Persistence/ParallelSnapshot.cs:344` | G | `WorkerDir` = `snap/worker-{w}`: on-disk name = global worker id. |
+| `Persistence/ParallelSnapshot.cs:355` | G | Manifest record field `workers` (W). Format must also name each process's part (D11). |
+| `Persistence/ParallelSnapshot.cs:363` | G | `WorkerChecksum(w)` indexes `worker_manifests` by global w. |
+| `Persistence/Runs/RunSweep.cs:40` | S (L) | Sweep spares runs pinned via `RunPins.In(fs)` — a process-static `ConditionalWeakTable` keyed by store identity, covering all replicas' lazy cold sources. D11 (no specific clause). |
+| `Persistence/Snapshot.cs:487` | G | Serial restore refuses a parallel snapshot, quoting `p.Workers`. |
+
+#### Server and runner
+
+| site | class | note |
+|---|---|---|
+| `Arrow/ArrowExtensions.cs:330` | S | Sharded `PushArrow` → `ShardedTableInput.PushColumnBlocks` (+:397 public overload); decode closures run on pool threads, rows split across replicas by whole-row hash. D9. |
+| `Connectors.Abstractions/ICheckpointStore.cs:42` | S | `IParallelCheckpointStore.SaveAsync/TryRestoreAsync(ParallelCircuit)` (+:46; impl :131/:139; called via RunnerProgram.cs:157,160 and ProgramRunner.cs:359,637). D11. |
+| `Connectors.Abstractions/ICheckpointStore.cs:114` | G | `RecordedWorkersAsync`. |
+| `Connectors.Abstractions/ICheckpointStore.cs:120` | G | `ReshardAsync(program)` to program's W. |
+| `Connectors.Abstractions/ProgramRunner.cs:98` | S | One `TickJournal` (tick, connector, offset, clock) written by the driver (+:140, :644–687). D9/D11/D2. |
+| `Connectors.Abstractions/ProgramRunner.cs:191` | G | `Workers => ParallelProgram?.Workers ?? 1`; reported W. |
+| `Connectors.Abstractions/ProgramRunner.cs:200` | S (B) | `Progress` = `parallel.Circuit.Progress`: driver reads every replica's position (read by DbspNetEngine.cs:490). D10. |
+| `Connectors.Abstractions/ProgramRunner.cs:409` | S | `RecoverAsync`: dispose all replicas, recompile, restore, replay. D10. |
+| `Connectors.Abstractions/ProgramRunner.cs:487` | S | `AdvanceClock` writes `NOW()` into every replica (+:888, :932; RunnerProgram.cs:180). D8. |
+| `Connectors.Abstractions/ProgramRunner.cs:493` | S | `Step()` drives all replicas from one thread (+:540, :807, :908; RunnerProgram.cs:174). D1/D2. |
+| `Connectors.Abstractions/ProgramRunner.cs:1096` | S | Full write from `output.ViewTraces` = every replica's view trace (→ ViewArrow.cs:53). D9. |
+| `Connectors.Abstractions/ProgramRunner.cs:1198` | S (B) | Profile report gets `Workers` + `CollectOperatorProfilePerWorker()` (every replica's operator stats; RunnerProgram.cs:197; consumed by `AppendWorkerBalance` :1444–1540). |
+| `Connectors.Abstractions/ProgramRunner.cs:1306` | B | check: `workers > 1` → "operator times are summed over workers" (W-check). |
+| `Connectors.Abstractions/RunnerProgram.cs:149` | S (L) | `IngestErrors => program.ErrorSink`: one sink fed by all replicas' ingest. Process-wide state, gathered. |
+| `Connectors.Abstractions/RunnerProgram.cs:151` | L | `Dispose` releases this process's worker threads. |
+| `Connectors.Abstractions/RunnerProgram.cs:164` | S | `ShardedInput`: driver pushes Arrow into `ShardedTableInput`, which splits into every replica's handle (+:224; callers ProgramRunner.cs:522,766,776). D9. |
+| `Connectors.Abstractions/RunnerProgram.cs:184` | S | `ViewRowCounts` → `ParallelProgramOutput.RowCount`; first read runs a job on the workers (caller DbspNetEngine.cs:484 /stats). D9. |
+| `Connectors.Abstractions/RunnerProgram.cs:254` | S | `ParallelOutput`: `CurrentView` = sum of W replica integrals, `LastDelta` gathered, `EnumerateView`, `ViewTraces` (+:258,260,262; callers ProgramRunner.cs:593,1029,1035,1053,1124). D9. |
+| `Server/DbspNetEngine.cs:86` | B | `_workers` from ctor / `DbspNetSettings.Validate().Workers` (:65, `DBSPNET_WORKERS`); copied at :157. The configured W — cluster total or this process? |
+| `Server/DbspNetEngine.cs:161` | G | `recorded != workers` (checkpoint pins W). |
+| `Server/DbspNetEngine.cs:163` | G | check: `recorded > 1 && workers > 1` → reshard, else pin to recorded (W-check, 2 comparisons). |
+| `Server/DbspNetEngine.cs:173` | G | `workers = recorded`. |
+| `Server/DbspNetEngine.cs:182` | G | check: `workers > 1 && _broadcastMaxRows > 0` → read input row counts (W-check). |
+| `Server/DbspNetEngine.cs:185` | G | check: `workers > 1` → choose broadcast joins (W-check). |
+| `Server/DbspNetEngine.cs:201` | G | check: `workers > 1` → `TryCompileParallel` (W-check: "do we need exchanges at all"). |
+| `Server/DbspNetEngine.cs:203` | B | `TryCompileParallel(…, workers, …)`: one int serves as partition modulus AND replicas built in this process. Seam-1 creation point. |
+| `Server/DbspNetEngine.cs:268` | G | `checkpoint.ReshardAsync(parallel)` + log `parallel.Workers` (:270). |
+| `Server/DbspNetEngine.cs:311` | L | Dispose previous program's W worker threads. |
+| `Server/DbspNetEngine.cs:316` | G | `runner.Workers` → `DeployResult.Workers`. |
+| `Server/DbspNetEngine.cs:491` | L | `ParallelCircuit.AbandonedWorkers` — process-wide static counter. |
+| `Server/ProgramSpec.cs:62` | G | `DeployResult.Workers` ("replica count the program runs on"). |
+| `Server/ProgramSpec.cs:92` | B | `EngineStats.Progress` (one `WorkerPosition` per worker) + `AbandonedWorkers` (L). |
