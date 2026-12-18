@@ -92,6 +92,11 @@ internal static class ExchangeCodecBenchmark
 
         var dir = args[1];
         var runs = args.Length > 2 ? int.Parse(args[2], CultureInfo.InvariantCulture) : 5;
+        if (runs < 1)
+        {
+            Console.Error.WriteLine($"exchangecodec: runs must be at least 1, not {runs}");
+            return 2;
+        }
         var outDir = args.Length > 3 ? args[3] : dir;
         Directory.CreateDirectory(outDir);
 

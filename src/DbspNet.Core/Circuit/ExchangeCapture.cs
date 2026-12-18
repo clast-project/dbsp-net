@@ -68,7 +68,8 @@ internal static class ExchangeCapture
     internal static Func<object, BinaryWriter, bool>? CellWriter { get; set; }
 
     private static readonly object Gate = new();
-    private static readonly Dictionary<int, FileStream> Files = [];
+    // A circuit's capture file; null once a write to it failed (the capture of that circuit stops).
+    private static readonly Dictionary<int, FileStream?> Files = [];
 
     [ThreadStatic]
     private static MemoryStream? t_buffer;
@@ -153,7 +154,7 @@ internal static class ExchangeCapture
     {
         lock (Gate)
         {
-            if (Files.Remove(circuit, out var f))
+            if (Files.Remove(circuit, out var f) && f is not null)
             {
                 try
                 {
@@ -184,9 +185,9 @@ internal static class ExchangeCapture
     {
         lock (Gate)
         {
-            try
+            if (!Files.TryGetValue(circuit, out var f))
             {
-                if (!Files.TryGetValue(circuit, out var f))
+                try
                 {
                     System.IO.Directory.CreateDirectory(Directory!);
                     f = new FileStream(
@@ -196,15 +197,44 @@ internal static class ExchangeCapture
                     Span<byte> version = stackalloc byte[4];
                     System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(version, 2);
                     f.Write(version);
-                    Files[circuit] = f;
+                }
+                catch (Exception e) when (IsFileError(e))
+                {
+                    Fail(circuit, f);
+                    return;
                 }
 
+                Files[circuit] = f;
+            }
+
+            if (f is null)
+            {
+                return;
+            }
+
+            try
+            {
                 f.Write(record);
             }
             catch (Exception e) when (IsFileError(e))
             {
-                // A diagnostic never fails the run it measures (as Configuration.DiagnosticFile).
+                // A record half written would misread every record after it: the capture of this
+                // circuit stops here (a diagnostic never fails the run it measures).
+                Fail(circuit, f);
             }
+        }
+    }
+
+    // Under Gate: close the circuit's file, best effort, and write no more to it.
+    private static void Fail(int circuit, FileStream? f)
+    {
+        Files[circuit] = null;
+        try
+        {
+            f?.Dispose();
+        }
+        catch (Exception e) when (IsFileError(e))
+        {
         }
     }
 
