@@ -107,6 +107,7 @@ run_case() {
   read -r -a launcher <<< "${LAUNCHER[$lname]}"
   [[ $heap != default ]] && env+=(DOTNET_GCHeapHardLimit=$heap)
   local log=$LOGDIR/$RANDOM.log rc ook
+  LAST_LOG=$log
   section "$lname / $case"
   # An unwrapped scope is gone by the time we look, so count kills in its parent slice
   # (memory.events is hierarchical): system.slice for system scopes, app.slice for --user ones.
@@ -139,6 +140,13 @@ for lname in "${!LAUNCHER[@]}"; do
   wrapped=no
   [[ $lname == *OOMPolicy* ]] && wrapped=yes
   run_case "$lname" "2: info" info "avail ≈ 75% of cap" default $wrapped
+  # The remaining cases allocate without bound. If the child doesn't see the cap, they would take
+  # the runner down instead of reporting, so skip them for this launcher.
+  seen=$(sed -n 's/^probe: .*\/memory.max = //p' "$LAST_LOG")
+  if [[ $seen != $((CAP_MIB << 20)) ]]; then
+    echo "| \`$lname\` | 3–5 skipped | | | | | | ${seen:-?} | child's memory.max is not ${CAP_MIB} MiB |" | tee -a "$SUMMARY"
+    continue
+  fi
   run_case "$lname" "3: managed" managed "exit 3 (OOM exception)" default $wrapped
   run_case "$lname" "4: native" native "exit 137 + oom_kill" default $wrapped
   run_case "$lname" "5: managed, heap limit > cap" managed "exit 137 + oom_kill" "$HARD_LIMIT_HEX" $wrapped
