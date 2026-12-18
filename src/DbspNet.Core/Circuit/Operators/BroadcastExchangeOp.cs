@@ -66,7 +66,7 @@ internal sealed class BroadcastExchangeOp<TRow, TWeight> : IOperator
             ExchangeBuckets.Add(ref shard, kv);
         }
 
-        var census = ExchangeCensus.Enabled ? ExchangeCensus.Measure(shard) : default;
+        var census = ExchangeCensus.Enabled ? ExchangeCensus.Measure(_coordinator, _worker, -1, shard) : default;
         for (var j = 0; j < workers; j++)
         {
             _coordinator.Publish(_worker, j, shard!);

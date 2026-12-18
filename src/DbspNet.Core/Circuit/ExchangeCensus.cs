@@ -68,6 +68,23 @@ internal static class ExchangeCensus
         return (bucket.Count, bytes);
     }
 
+    /// <summary><see cref="Measure{TKey,TWeight}(IReadOnlyList{KeyValuePair{TKey,TWeight}})"/> of the bucket
+    /// worker <paramref name="from"/> publishes to <paramref name="to"/> (-1: to every worker) in
+    /// <paramref name="coordinator"/>, saving it when <c>DBSPNET_EXCHANGE_CAPTURE</c> is set
+    /// (<see cref="ExchangeCapture"/>). <paramref name="part"/> tells a fused join's two sides apart.</summary>
+    internal static (long Rows, long Bytes) Measure<TKey, TWeight>(
+        IExchangeCoordinator coordinator, int from, int to, IReadOnlyList<KeyValuePair<TKey, TWeight>>? bucket, int part = 0)
+        where TWeight : struct
+    {
+        var measured = Measure(bucket);
+        if (ExchangeCapture.Enabled)
+        {
+            ExchangeCapture.Save(coordinator, from, to, part, bucket, measured.Bytes);
+        }
+
+        return measured;
+    }
+
     /// <summary>Rows and estimated bytes of a list of rows (no weights), as <c>RangeRankOp</c>'s
     /// sample sends.</summary>
     internal static (long Rows, long Bytes) MeasureRows(List<StructuralRow>? rows)
@@ -142,6 +159,14 @@ internal static class ExchangeCensus
     internal static void BeginCircuit(int circuit, int workers, IReadOnlyList<IExchangeCoordinator> coordinators, IReadOnlyList<IOperator> operators)
     {
         Append(FormattableString.Invariant($"circuit,{circuit},workers={workers},exchanges={coordinators.Count}"));
+        foreach (var c in coordinators)
+        {
+            if (c.Census is { } m)
+            {
+                m.Circuit = circuit;
+            }
+        }
+
         lock (Gate)
         {
             Active[circuit] = (coordinators, operators);
@@ -184,6 +209,10 @@ internal static class ExchangeCensus
         }
 
         Append(lines.ToString().TrimEnd('\n'));
+        if (ExchangeCapture.Enabled)
+        {
+            ExchangeCapture.EndTick(circuit, tick);
+        }
     }
 
     /// <summary>At dispose (or process exit), before the replicas drop their operators: the exchange
@@ -200,6 +229,11 @@ internal static class ExchangeCensus
             }
 
             (coordinators, operators) = entry;
+        }
+
+        if (ExchangeCapture.Enabled)
+        {
+            ExchangeCapture.EndCircuit(circuit);
         }
 
         var lines = new StringBuilder();
@@ -434,6 +468,9 @@ internal sealed class ExchangeCensusMatrix(int workers)
     private readonly bool[,] _unknownTotal = new bool[workers, workers];
     private readonly bool[,] _unknownTick = new bool[workers, workers];
     private bool _moved;
+
+    /// <summary>The census's number for the circuit this exchange belongs to (set at build).</summary>
+    internal int Circuit { get; set; }
 
     internal void Add(int from, int to, (long Rows, long Bytes) measured)
     {

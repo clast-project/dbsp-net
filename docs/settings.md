@@ -138,6 +138,7 @@ that writes a file never fails the batch it measures.
 | `DBSPNET_OUTPUT_TRACE` | off | Append per-view output-write phase times to this file. |
 | `DBSPNET_TRACE_BLOCKS_PROFILE` | off | Blocked-trace freeze, merge, probe and encode time (a harness prints it). |
 | `DBSPNET_EXCHANGE_CENSUS` | off | Append each exchange's rows and estimated bytes per tick (with its source-by-destination bytes), whole-run totals and the exchange dependency graph to this file (docs/design-distributed.md, I0.1 and I0.2). |
+| `DBSPNET_EXCHANGE_CAPTURE` | off | Save the rows worker 0 sends through every exchange, bucket by bucket, to files in this directory, for codec and transport benchmarks (needs DBSPNET_EXCHANGE_CENSUS; docs/design-distributed.md, I3.1). |
 
 ## Not settings
 

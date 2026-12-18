@@ -277,6 +277,9 @@ public sealed record DbspNetSettings
     /// <summary><c>DBSPNET_EXCHANGE_CENSUS</c>: append per-tick exchange volume to this file.</summary>
     public string? ExchangeCensus { get; init; }
 
+    /// <summary><c>DBSPNET_EXCHANGE_CAPTURE</c>: save worker 0's exchange buckets to this directory (needs the census).</summary>
+    public string? ExchangeCapture { get; init; }
+
     // ---- Resolution -----------------------------------------------------------------------
 
     private static readonly object Gate = new();
@@ -451,6 +454,7 @@ public sealed record DbspNetSettings
         NotEmpty("PROFILE_FILE", ProfileFile);
         NotEmpty("OUTPUT_TRACE", OutputTrace);
         NotEmpty("EXCHANGE_CENSUS", ExchangeCensus);
+        NotEmpty("EXCHANGE_CAPTURE", ExchangeCapture);
         if (CheckpointInterval is { } interval)
         {
             try
@@ -466,6 +470,11 @@ public sealed record DbspNetSettings
 
     private void CheckCombinations(List<string> problems)
     {
+        if (ExchangeCapture is not null && ExchangeCensus is null)
+        {
+            problems.Add("DBSPNET_EXCHANGE_CAPTURE needs DBSPNET_EXCHANGE_CENSUS: its buckets are named by the census's exchange ids and ticks");
+        }
+
         if (Spill && BlockCacheMib <= 0)
         {
             problems.Add("DBSPNET_SPILL=on needs DBSPNET_BLOCK_CACHE_MIB > 0: spilled runs free memory only through the block cache");
@@ -624,6 +633,7 @@ public sealed record DbspNetSettings
         D("OUTPUT_TRACE", "Append per-view output-write phase times to this file.", (s, v) => s with { OutputTrace = v }),
         D("TRACE_BLOCKS_PROFILE", "Blocked-trace freeze, merge, probe and encode time (a harness prints it).", (s, v) => s with { TraceBlocksProfile = Bool(v) }),
         D("EXCHANGE_CENSUS", "Append each exchange's rows and estimated bytes per tick (with its source-by-destination bytes), whole-run totals and the exchange dependency graph to this file (docs/design-distributed.md, I0.1 and I0.2).", (s, v) => s with { ExchangeCensus = v }),
+        D("EXCHANGE_CAPTURE", "Save the rows worker 0 sends through every exchange, bucket by bucket, to files in this directory, for codec and transport benchmarks (needs DBSPNET_EXCHANGE_CENSUS; docs/design-distributed.md, I3.1).", (s, v) => s with { ExchangeCapture = v }),
     ];
 
     private static readonly Dictionary<string, Setting> Known = Registry.ToDictionary(s => s.Name, StringComparer.Ordinal);

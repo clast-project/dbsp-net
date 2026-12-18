@@ -94,7 +94,7 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
             _coordinator.Publish(_worker, j, buckets[j]!);
             if (ExchangeCensus.Enabled)
             {
-                _coordinator.Count(_worker, j, ExchangeCensus.Measure(buckets[j]));
+                _coordinator.Count(_worker, j, ExchangeCensus.Measure(_coordinator, _worker, j, buckets[j]));
             }
         }
 

@@ -159,6 +159,11 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
             if (ExchangeCensus.Enabled)
             {
                 _sizes.Count(_worker, j, (1, mine.Length * sizeof(long)));
+                if (ExchangeCapture.Enabled)
+                {
+                    // No rows, only raw longs: saved as such, so re-pricing does not compress them.
+                    ExchangeCapture.Save<StructuralRow, Z64>(_sizes, _worker, j, 0, null, mine.Length * sizeof(long), raw: mine.Length * sizeof(long));
+                }
             }
         }
 
@@ -229,8 +234,15 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
             _route.Publish(_worker, j, (buckets[j], nets));
             if (ExchangeCensus.Enabled)
             {
+                // The nets go to every destination, rows or not: the capture keeps their bytes beside the rows.
                 var (sent, bytes) = ExchangeCensus.Measure(buckets[j]);
-                _route.Count(_worker, j, (sent, bytes < 0 ? -1 : bytes + (nets.Length * 16)));
+                var netBytes = nets.Length * 16L;
+                var estimate = bytes < 0 ? -1 : bytes + netBytes;
+                _route.Count(_worker, j, (sent, estimate));
+                if (ExchangeCapture.Enabled)
+                {
+                    ExchangeCapture.Save(_route, _worker, j, 0, buckets[j], estimate, raw: netBytes);
+                }
             }
         }
 
@@ -311,6 +323,11 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
             if (ExchangeCensus.Enabled)
             {
                 var (rows, bytes) = ExchangeCensus.MeasureRows(sample.Rows);
+                if (ExchangeCapture.Enabled && j == 0)
+                {
+                    // The same sample goes to every worker: saved once, as a broadcast.
+                    ExchangeCapture.SaveRows(_samples, _worker, -1, sample.Rows, bytes < 0 ? -1 : bytes + sizeof(long), raw: sizeof(long));
+                }
                 _samples.Count(_worker, j, (rows, bytes < 0 ? -1 : bytes + sizeof(long)));
             }
         }

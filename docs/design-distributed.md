@@ -8,7 +8,9 @@ between them.
 Status: **goal decided (Q1, 2026-12-17: G1 capacity and G2 throughput on bulk loads); no other
 decision taken, nothing built.** Survey taken 2026-12-17 on `main` @ `e61ea47`. I0.1 and I0.2
 measured 2026-12-17 (§6): on bulk loads the network cost is bandwidth, not latency, and D1(b) needs
-no asynchronous dataflow (D1(c)).
+no asynchronous dataflow (D1(c)). I3.1 and I7.1 measured 2026-12-18 (§6.3): the block encoding with
+zstd sends 0.31× the estimated bytes, the codec costs ~2–3% of batch-1 step, and multiprocess on one
+host ~2%.
 It started from an architecture note of 2026-12-14 (journal, `research/dbsp/distributed.md`).
 That note's model is kept as the starting point and revised here: flat logical workers,
 topology-aware execution, exchanges as the data-plane seam, synchronous ticks, abort on
@@ -171,7 +173,7 @@ Codec:
 - **(c) A new wire format.**
 
 Investigation: **I3.1** encode/decode throughput of (a) and (b) on payloads captured by
-I0.1; **I3.2** loopback throughput of (a) and (b) transports on the M4 and on a CI runner.
+I0.1 (done, §6.3: (a) with zstd, a third of the estimated bytes); **I3.2** loopback throughput of (a) and (b) transports on the M4 and on a CI runner.
 
 ### D4. Exchange contract (seam 2)
 
@@ -233,7 +235,8 @@ must not change results or add a tick.
 Investigations:
 - **I7.1 Encoding and loopback tax, standalone.** A microbenchmark: encode payloads
   captured by I0.1, send them over loopback, decode, and compare with handing over the
-  object. Runs on today's code; it bounds the tax before anything is built.
+  object. Runs on today's code; it bounds the tax before anything is built. Done, §6.3:
+  ~2% of batch-1 step at P=2, nearly all of it the codec.
 - **I7.2 The same circuit across processes.** On the M4, 2 processes × 6 workers versus
   1 × 12 on batch 1. Needs the multiprocess backend (§4 step 3): today's
   `ParallelCircuit.Build` puts every replica and mailbox in one address space, and two
@@ -358,8 +361,9 @@ stays offline), and availability (D10(b)/(c)).
 
 ## 4. Sequence
 
-0. **Investigations first, no refactor:** I0.1 (done, §6.1), I0.2 (done, §6.2), I0.3 (bar), I3.1 and I7.1 run on
-   today's code with instrumentation or a standalone benchmark. I7.2 waits for step 3.
+0. **Investigations first, no refactor:** I0.1 (done, §6.1), I0.2 (done, §6.2), I0.3 (bar), I3.1 and I7.1
+   (done, §6.3) run on today's code with instrumentation or a standalone benchmark. I3.2 on a CI
+   runner and I7.2 (which waits for step 3) remain.
 1. **Seams with single-process backends, behaviour unchanged:** an execution context with
    global and local worker counts (seam 1), the exchange contract (D4), explicit collectives
    including `RangeRankOp`'s (D8), and an audit of the ~89 worker-count checks. Gates:
@@ -541,3 +545,163 @@ Batch 3 matches batch 2 to within a few points.
   more compact than the estimate (dictionary-coded strings, compression, I3.1), or placing those
   exchanges so more of their rows stay in process (D6/D7), moves the result more than any change to
   the progress model.
+
+### 6.3 I3.1 and I7.1: real encodings, codec speed and the loopback tax (2026-12-18, M4 Pro, 14 cores)
+
+Instrument: `DBSPNET_EXCHANGE_CAPTURE=<directory>` ([settings.md](settings.md)), beside the census
+and only with it. It saves every bucket worker 0 publishes, in every exchange and tick, with the
+census's estimate for that bucket: whole buckets at real sizes, about 1/W of the traffic. Each
+`RangeRankOp` sample is saved once, as a broadcast. Some bytes go raw, beside the rows or with
+none: a route's nets (16 bytes per worker, to every destination, rows or not), the sizes all-gather
+(32 bytes) and a sample's population count. The capture records their bytes, and the benchmark adds
+them uncompressed to every codec's size. A capture directory holds one circuit's file (exchange ids restart per circuit).
+`DbspNet.Benchmarks exchangecodec <capture dir> [runs] [out dir]` reads the capture, types each
+exchange's columns from its cells, and runs every bucket through each codec on one thread, checking
+that every row and weight decodes unchanged. It writes `sizes.csv` (bytes per tick, exchange and
+codec) and `timing.csv`. `scripts/exchange-census/scale.py <census> <sizes.csv> <codec> <out>`
+multiplies each exchange's bytes in each tick of a census by its measured ratio (encoded over
+estimate) in that tick, and `critical_path.py` prices the result as in §6.2. Ratios are per tick
+because they vary: one exchange ranges from 3.6× the estimate under zstd in one incremental tick to
+18.6× in another, as small buckets are mostly header. The census may come from a separate run of the
+same workload; the script checks that the ticks line up. Here 99.998% of the census's bytes are
+priced by their own tick's ratio and the rest by the exchange's whole-run ratio.
+
+Codecs, each raw, with LZ4 (fast mode) and with zstd level 1, compressing the whole message as one
+unit as run files do (`BlockCompression`; a message under 256 bytes, or one a codec does not shrink,
+goes raw):
+- **block**: the flat trace block (`BlockWriter`): an Arrow IPC record-batch message written by hand,
+  with the row's columns, `__weight` and `__hash`, decoded by the direct header read (`TraceBlock`).
+- **arrow**: the run codec (`ArrowZSetTraceCodec`): the same columns through Apache.Arrow's builders,
+  `ArrowStreamWriter` and `ArrowStreamReader`.
+
+The schema message is not counted: a connection would send each exchange's schema once. Apache.Arrow's
+own per-buffer IPC compression is not tested (we do not ship its compression package).
+
+Workload: TPC-DI SF=3 batches 1–3, W=12 (`tpcdigate write <scratch.json> <data> 12`, `main` @
+`97a376d` plus this change). Output digests match the pinned baseline with the capture on and in a
+second, census-only run, which gives the step times priced below (the capture slows the step it
+records). The capture holds 1,093 buckets with rows, 2.34 M rows and 251 MiB of estimate, 112.5 B/row
+against 112.3 B/row for the whole run's traffic, plus 5,462 buckets of raw bytes alone (route nets and sizes all-gathers, 0.6 MB).
+Every exchange that moved bytes appears in it.
+
+**Bytes per row** (all captured buckets, raw bytes included; the census estimate is 112.8 B/row):
+
+| codec | B/row | × estimate | trade history tick | daily market | watch history | batches 2–3 |
+|---|---|---|---|---|---|---|
+| block | 117.7 | 1.044 | 1.022 | 1.041 | 1.127 | 1.112 |
+| block + LZ4 | 51.0 | 0.452 | 0.448 | 0.368 | 0.449 | 0.478 |
+| block + zstd | 34.7 | 0.308 | 0.273 | 0.302 | 0.338 | 0.432 |
+| arrow | 118.3 | 1.049 | 1.023 | 1.042 | 1.128 | 1.226 |
+| arrow + LZ4 | 50.9 | 0.452 | | | | |
+| arrow + zstd | 34.8 | 0.309 | | | | |
+
+- **The estimate was close for raw encodings.** Block is 4% over it: 4 bytes of `__hash` a row, plus
+  Arrow's message header and 8-byte buffer alignment per bucket. That overhead swamps small buckets:
+  a one-row bucket is 10× the estimate as a block and 21× through Apache.Arrow, whose header is
+  larger. It barely touches the large ones (1.01–1.03× on the biggest exchange-ticks).
+- **Compression shrinks the traffic to a third.** zstd 0.31×, LZ4 0.45×. The largest exchange-ticks
+  compress best: trade history's two biggest `exchange-index-step`s, 153 and 217 B/row, go to 0.185×
+  and 0.128× under zstd. By kind, zstd gives 0.24–0.34× on every exchange kind with real volume, and
+  0.69× on `RangeRankOp`'s routes, whose nets are random 16-byte sums that do not compress. In
+  batches 2–3 the nets are a large share of the bytes, so compression does less there (zstd 0.43×).
+- Block and arrow write the same columns; their sizes differ only by Apache.Arrow's padding and
+  header, under 1% on batch 1.
+
+**Speed on one core** (median of 7 runs, all buckets; min–max in brackets; MB/s are 10^6 estimate
+bytes, so rates compare with the link directly):
+
+| codec | encode ns/row | decode ns/row | encode MB/s | decode MB/s | encode B/row allocated | decode B/row allocated |
+|---|---|---|---|---|---|---|
+| block | 141 [140–141] | 103 [100–142] | 798 | 1,096 | 240 | 509 |
+| block + LZ4 | 211 [210–212] | 120 [120–175] | 533 | 934 | 173 | 626 |
+| block + zstd | 245 [244–246] | 158 [157–176] | 460 | 712 | 157 | 626 |
+| arrow | 188 [188–260] | 124 [110–190] | 597 | 904 | 303 | 726 |
+| arrow + LZ4 | 313 [311–334] | 137 [128–151] | 359 | 823 | 236 | 844 |
+| arrow + zstd | 293 [292–308] | 223 [221–247] | 384 | 505 | 220 | 844 |
+
+Allocation is counted per thread and repeats to the byte across runs (one Apache.Arrow arm varies by
+a few KB in 2 GB). Wall times repeat within a few percent for block; the Apache.Arrow arms are noisier.
+Three full runs of the benchmark (two on an earlier capture of the same run) agreed to within 2% on
+every block median.
+
+- **Block is the faster encoder and decoder of the two**: Apache.Arrow takes 20–48% longer to encode
+  and allocates more on both sides.
+- **One core is slower than a 10 GbE link** (1,250 MB/s): block encodes 798 MB/s and decodes
+  1,096 MB/s. But each worker encodes its own buckets, so a process's encoding scales with its
+  workers: at P=2 six workers encode raw blocks at ~4.8 GB/s, or zstd at ~2.8 GB/s of estimate (850
+  MB/s of compressed output). **The codec is not the bottleneck; it is CPU taken from the step**,
+  priced below.
+- **Decode is a third row hashing.** A decoded row hashes its cells in its constructor: 34 ns of
+  block's 102 ns. The block already carries each row's hash (`__hash`, the same `StructuralRowHash`),
+  and the row has a constructor that takes it: adopting the shipped hash costs 3 ns. A wire decoder
+  should do that.
+- **Bucket size matters.** Buckets under 1 K rows encode at 159 ns/row (block) and decode at 180;
+  1 K–64 K rows at 80 and 94; the nine buckets of 64 K rows and more at 249 and 106. The large ones'
+  slow encode is not explained here; one guess is the message array, which lands on the large object
+  heap (a wire encoder would write into pooled chunks). Not investigated.
+
+**Loopback against handing over the object (I7.1)**: one TCP connection on 127.0.0.1 (Nagle off),
+one sender thread encoding and writing length-prefixed frames, one receiver thread reading, decoding
+and reading every row's hash (a gather inserts each row into a hash builder); in memory, the sender
+passes each bucket's reference through a channel and the receiver reads its rows' cached hashes. All
+2.34 M rows, median of 7 runs:
+
+| arm | seconds [min–max] | ns/row | estimate MB/s |
+|---|---|---|---|
+| in-memory handover | 0.014 [0.014–0.019] | 6.1 | 18,303 |
+| loopback, bytes only (pre-encoded blocks) | 0.042 [0.040–0.048] | 18.0 | 6,254 |
+| loopback, block | 0.468 [0.428–0.482] | 200 | 563 |
+| loopback, block + LZ4 | 0.548 [0.543–0.602] | 234 | 481 |
+| loopback, block + zstd | 0.627 [0.626–0.682] | 268 | 420 |
+| loopback, arrow | 0.702 [0.683–0.722] | 299 | 376 |
+
+- **The transport is cheap; the codec is the tax.** Loopback moves 6 GB/s of estimate through one
+  connection, 12 ns/row above handing the object over (route nets are left out of this arm). Encoding and decoding add ~240 ns/row of CPU
+  (block). The single pipeline's 200 ns/row is its slower stage, the receiver.
+- **Multiprocess on one host costs ~2% of batch 1 at P=2.** Batch 1 sends 972 MiB across the boundary
+  of two six-worker processes, about 9.1 M rows. At ~254 ns/row (block encode, decode and loopback)
+  that is 2.3 core-seconds, 0.19 s over 12 workers if spread evenly: 1.9% of the 10.06 s step
+  (1.7% adopting the shipped hash). Under 3% even at the largest exchanges' 1.3× skew. Local delivery
+  within a process stays an object handover (D7), so P=1 pays nothing.
+
+**Re-priced §6.2** (census-only run: batch 1 20 ticks, 10.06 s step; D1(b) `all` at L=25 µs, P=2; the
+I0.2 estimate re-measured on this run first). Link is the scaled `critical_path.py` result. Codec is
+the CPU to encode and decode the bytes that cross the boundary, at the medians above, over 12
+workers, added in full (no overlap with the transfer or with compute):
+
+| codec | ratio | 1 GbE link | 10 GbE link | codec CPU | total at 1 GbE | total at 10 GbE |
+|---|---|---|---|---|---|---|
+| estimate (I0.2) | 1.000 | 41.2% | 4.2% | — | 41.2% | 4.2% |
+| block | 1.044 | 43.1% | 4.4% | 1.8% | 44.9% | 6.2% |
+| block + LZ4 | 0.452 | 17.0% | 1.8% | 2.5% | 19.5% | 4.3% |
+| block + zstd | 0.308 | 11.8% | 1.3% | 3.0% | 14.8% | 4.3% |
+
+At P=3 and P=4 the link share is lower, as before (zstd at 1 GbE: 10.8% and 9.4%); codec CPU grows
+with the bytes that cross (P=4: 1,457 MiB, 2.7% raw to 4.5% zstd). Latency 250 µs adds the same
+~1.4 points under D1(b) as in §6.2. Batches 2–3 move under 3 MiB and are latency-bound: their D1(b)
+cost barely changes, and only their link floor moves (zstd at 1 GbE: 4.3% and 4.7%, from 5.7% and
+5.9% on the estimate).
+
+What this means:
+- **D3 codec: the block encoding, with zstd level 1 on the wire for anything slower than 10 GbE, and
+  a per-exchange choice (or LZ4) above that.** Block beats the Apache.Arrow path on speed and
+  allocation for the same bytes, and needs no new format (D3(a) over (b); (c) is not needed for
+  size: compression gets to a third). At 10 GbE raw blocks cost 6.2% against 4.3% compressed, so
+  compression still wins, narrowly; LZ4 and zstd tie there, LZ4 spending less CPU and zstd fewer
+  bytes. Small buckets should skip compression (as `BlockCompression` already does under 256 bytes)
+  and would gain from a leaner header than one Arrow message per bucket: in batches 2–3 the headers
+  are why block is 1.11× and Arrow 1.23× the estimate. The decoder should adopt the shipped
+  `__hash`.
+- **D3 transport: plain framed TCP (D3(a)) is enough.** One loopback connection moves 6 GB/s, far
+  above any link here, and on one host the whole multiprocess tax is the codec's ~2%. Nothing here
+  calls for the shared-memory fast path (D3(c)) yet; it would save the ~12 ns/row transport and,
+  only with an encoding that need not be decoded, the codec.
+- **"10 GbE is the floor" softens to "10 GbE is comfortable, 1 GbE is possible".** With zstd,
+  batch 1 at 1 GbE costs 15% of today's step at P=2, not 41%; at 10 GbE about 4%. As in §6.2 these
+  are against the one-process step: with compute spread over two machines the link share roughly
+  doubles (zstd: ~27% at 1 GbE, ~5.6% at 10 GbE; raw blocks at 10 GbE ~10.6%), while codec CPU
+  shrinks with compute. So 1 GbE stays a poor fit for G2 throughput, but no longer rules a cluster
+  out, and at 10 GbE the network is a small cost either way.
+- **I7.1's bound for I7.2**: two processes of six workers on the M4 should cost about 2% of batch-1
+  step over one process of twelve, plus whatever the multiprocess backend adds in coordination. A
+  larger gap there points at the backend, not at the bytes.
