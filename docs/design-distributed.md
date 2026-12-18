@@ -5,8 +5,10 @@ machines. This document comes before any decision: it records what the code assu
 lists reasonable options for each decision, and names the investigation that should choose
 between them.
 
-Status: **nothing decided, nothing built.** Survey taken 2026-12-17 on `main` @ `e61ea47`.
-I0.1 measured 2026-12-17 (§6).
+Status: **goal decided (Q1, 2026-12-17: G1 capacity and G2 throughput on bulk loads); no other
+decision taken, nothing built.** Survey taken 2026-12-17 on `main` @ `e61ea47`. I0.1 and I0.2
+measured 2026-12-17 (§6): on bulk loads the network cost is bandwidth, not latency, and D1(b) needs
+no asynchronous dataflow (D1(c)).
 It started from an architecture note of 2026-12-14 (journal, `research/dbsp/distributed.md`).
 That note's model is kept as the starting point and revised here: flat logical workers,
 topology-aware execution, exchanges as the data-plane seam, synchronous ticks, abort on
@@ -42,8 +44,8 @@ sit on a tick's critical path depends on the progress model (D1):
   another add up along the critical path.
 
 So a program with 20 exchanges pays somewhere between its longest chain of dependent
-exchanges and 20 round trips per tick, depending on the model. Whether lockstep can serve
-G3 at all is what I0.2 measures; it should not be assumed either way.
+exchanges and 20 round trips per tick, depending on the model. Q1 (§5) has since taken G3 out
+of scope: the goal is G1 and G2 on bulk loads, and I0.2 (§6.2) prices both models for those.
 
 **Investigations**
 - **I0.1 Exchange volume and count per tick.** Count bytes and rows each exchange sends to
@@ -134,7 +136,8 @@ Where there is a current lean it is marked as a lean, to be tested, not a decisi
 
 Lean: (b). It costs little more than (a) and removes the per-exchange round trip to the
 driver.
-Investigation: I0.2 decides whether (c) is ever needed for the chosen goal.
+Investigation: I0.2 decides whether (c) is ever needed for the chosen goal. Result (§6.2): not
+for G1/G2; (b) adds 3.5–4.9% of batch-1 step at 10 GbE, (a) 5.8% in a rack and 19.8% across zones.
 
 ### D2. Control plane: who drives ticks
 
@@ -355,7 +358,7 @@ stays offline), and availability (D10(b)/(c)).
 
 ## 4. Sequence
 
-0. **Investigations first, no refactor:** I0.1 (done, §6.1), I0.2–I0.3 (goal and bar), I3.1 and I7.1 run on
+0. **Investigations first, no refactor:** I0.1 (done, §6.1), I0.2 (done, §6.2), I0.3 (bar), I3.1 and I7.1 run on
    today's code with instrumentation or a standalone benchmark. I7.2 waits for step 3.
 1. **Seams with single-process backends, behaviour unchanged:** an execution context with
    global and local worker counts (seam 1), the exchange contract (D4), explicit collectives
@@ -373,7 +376,10 @@ stays offline), and availability (D10(b)/(c)).
 
 ## 5. Open questions
 
-- **Q1 Goal.** Which of G1–G4, and which workload and bar (I0.3)?
+- **Q1 Goal. Decided 2026-12-17:** G1 capacity plus G2 throughput on bulk loads (large ticks,
+  such as TPC-DI batch 1 at SF10 and up). G3 (fine ticks, Nexmark) and G4 (availability) are not
+  targets: a design may leave them slow or unsupported, though it should not rule them out for
+  good. The workload and bar are still open (I0.3).
 - **Q2 Feldera.** Compare designs with Feldera at the end as a check for missed failure
   modes, or not at all?
 - **Q3 Deployment.** Kubernetes, plain VMs, or both? This ties to the Phase 4b deployment
@@ -441,25 +447,89 @@ built on `main` @ `ea30ada` plus the instrument):
 | q4 | 3.86 M | ~2.6 ms | 4 (`exchange-index-step`) | ~18.8 K | 93% |
 | q9 | 4.85 M | ~2.1 ms | 3 | ~11.2 K | 81% |
 
-### 6.2 What this says for I0.2 (first cut)
+### 6.2 I0.2: what a network adds to a tick's critical path (2026-12-17, M4 Pro, 14 cores)
 
-Without the dependency graph between exchanges yet, using exchange counts as an upper bound
-on the critical path (D1(a), one round trip per exchange):
+Instrument: the I0.1 census now also writes, once per circuit at dispose, the exchange dependency
+graph (`graph` lines: for each exchange, the exchanges nearest upstream of it through the operator
+graph), and each `tick` line ends with that tick's source-by-destination bytes. The graph comes from
+the stream-release scan (an operator reads the streams its fields reach; a stream's producer is the
+operator that wrote it on the first tick), forward edges only, so feedback through a delay is not a
+dependency within the tick. `RangeRankOp`'s rendezvous run in order inside one operator, each after
+the last. `scripts/exchange-census/critical_path.py <census> <stderr with DBSPNET_TICK_TIMES=on>
+[P ...] [--skip=ids]` pairs census ticks with `TICK` lines in order (a `TICK` number that does not
+grow starts a new batch) and prices each tick.
 
-| workload | tick | exchanges | 50 µs RTT (same rack) | 500 µs RTT (cross-zone) |
-|---|---|---|---|---|
-| TPC-DI batch 1 | 8 ms–3.5 s (10.3 s) | 387 in all | 0.2% | 1.9% |
-| TPC-DI batch 2 | 3–42 ms (109 ms) | 187 in all, max 44 | 9% (worst tick 31%) | 86% (worst tick 310%) |
-| Nexmark q4 | ~2.6 ms | 4 | ~8% | ~75% |
-| Nexmark q9 | ~2.1 ms | 3 | ~7% | ~70% |
+**Link model.** Per exchange per tick: one-way latency L, plus the bytes the busiest process sends
+or receives across the process boundary in that exchange, over bandwidth B (one full-duplex link
+per process; the 12 workers split evenly over P processes). Sender skew is not added: it is already
+inside today's step time, where every exchange waits for its slowest worker. Bytes are I0.1's
+uncompressed estimate. The cost is added to the step as if nothing overlapped it, so it is an upper
+bound on what the network adds, and an exact count of what sits on the chain.
 
-- G1 and G2 on bulk batches are bandwidth-bound, not latency-bound, and the bandwidth is
-  modest at SF=3.
-- Percentages are of step time, summed over the batch; the worst tick is a 7 ms tick with 44
-  exchanges.
-- Fine ticks are less hopeless than §0 assumed: Nexmark needs only 3–4 exchanges per tick,
-  not 20. Within a rack, lockstep costs under 10% on these queries; across zones it does not
-  work. TPC-DI's incremental ticks have many more exchanges, which is where skipping the
-  already-local ones, cheaper `RangeRankOp` collectives and D1(b)'s overlap would count most.
-- Still to do for I0.2: the dependency depth of each program's exchanges (the D1(b) critical
-  path), and bytes for the typed path.
+- **D1(b)**, end markers per source: a tick pays the longest chain through the dependency graph.
+  `moved`: only exchanges that moved data cost anything. `all`: every exchange that ran pays at
+  least L for its end markers (a receiver cannot know an exchange is empty until it hears from every
+  source). `all` is the honest D1(b) number; `moved` is what eliding empty exchanges would reach.
+  D1(b) needs a worker to publish an exchange and go on with operators that do not depend on it,
+  waiting only where the result is read. Today each exchange is one operator that publishes and
+  waits, so the split into send and receive is part of the D4 refactor.
+- **D1(a)**, central barrier per exchange: every exchange that ran costs a round trip to the driver
+  (2L) plus its transfer, one after another, since each worker steps its operators in order.
+
+**TPC-DI SF=3, batches 1–3, W=12** (gold gate, `tpcdigate write <scratch.json> <data> 12`, on
+`main` @ `e8427db` plus this change; output digests match the pinned baseline):
+
+The program has 161 exchanges, all mapped to operators (no opaque operators). 155 run every tick;
+the six `range-rank-samples` run only when a range rank re-splits. **The static depth is 41**: the
+longest chain of exchanges that every tick passes through, whether or not they move data. That chain
+is dominated by dim_customer's 22 windows (`MAX(..) OVER (PARTITION BY customer_id, x_grp)`, one
+exchange each, #13–#34), which feed one another in a line. Those are the 22 exchanges the
+window-exchange probe found skippable by the subset rule ([xview-census](xview-census/README.md));
+skipping them gives a static depth of 19. Also leaving out the exchanges that never sent a byte
+off-worker gives 17, and without `RangeRankOp`'s collectives too, 15.
+
+Share of step time, summed over each batch (batch 1: 20 ticks, 9.95 s step; batches 2 and 3:
+9 ticks, ~99 ms step), at P=2. P=3 and P=4 are within a few points of P=2 (the busiest process
+carries slightly less at higher P: batch 1 at 1 GbE is 34% at P=2, 31% at P=3, 27% at P=4).
+
+| | L | B | D1(b) moved | D1(b) all | D1(a) | D1(b) all, window chain skipped |
+|---|---|---|---|---|---|---|
+| batch 1 | 25 µs | 1 GbE | 34.0% | 34.1% | 43.8% | 33.8% |
+| batch 1 | 25 µs | 10 GbE | 3.4% | 3.5% | 5.8% | 3.5% |
+| batch 1 | 250 µs | 1 GbE | 34.3% | 35.4% | 57.9% | 35.1% |
+| batch 1 | 250 µs | 10 GbE | 3.7% | 4.9% | 19.8% | 4.6% |
+| batch 2 | 25 µs | 10 GbE | 2.6% | 9.4% | 71% | 4.4% |
+| batch 2 | 250 µs | 10 GbE | 23% | 93% | 705% | 72% |
+
+Batch 3 matches batch 2 to within a point.
+
+- **Batch 1 is bandwidth-bound.** At P=2 the busiest process moves 4.2 s worth of bytes at 1 GbE
+  (0.42 s at 10 GbE), and about 80% of that lies on the critical path: the big ticks are a few
+  heavy exchanges in a line, so independent exchanges overlap little. Latency barely registers
+  under D1(b): 25 µs → 250 µs adds 1.4 points at 10 GbE. The big ticks are 1–6% at 25 µs and 10 GbE
+  (trade history: 205 ms on a 3.66 s tick); the worst shares are 3–10 ms ticks where 41 × L is
+  most of the tick.
+- **10 GbE is the floor for G2; 1 GbE is not enough.** At 1 GbE the network adds 27–34% of
+  today's step even before scaling; at 10 GbE it adds 3–5%. These shares are against today's
+  one-process W=12 step. Spread over P machines with all their cores, compute shrinks while bytes do
+  not, so at P=2 the 10 GbE share would be roughly twice as large (~7%) if compute scaled perfectly.
+  Bytes and compute both grow about linearly with scale factor, so the share should hold at SF10.
+- **D1(a) is acceptable for bulk loads inside a rack, D1(b) everywhere.** On batch 1, D1(a) costs
+  5.8% at 25 µs and 10 GbE against D1(b)'s 3.5%, but 19.8% at 250 µs, where D1(b) stays at 4.9%.
+  On incremental batches D1(a) costs 155 round trips per tick (7.8 ms at 25 µs), more than half the
+  step. The lean towards D1(b) stands: it costs a send/receive split in the exchange contract (D4),
+  and the cost of D1(a) grows with exchange count, which grows with the program.
+- **D1(c) is not needed for G1/G2.** Under D1(b) the latency term on batch 1 is under 1.5% of step
+  even at 250 µs, far below I0.2's 10% bar. The remaining cost is bandwidth, which an asynchronous
+  scheduler would not remove.
+- **What the critical path asks of the compiler.** The static depth of 41, not the exchange count,
+  sets the latency floor under D1(b), and more than half of it is one view's window chain. Skipping
+  partition-preserving exchanges at compile time halves the depth (41 → 19) and the incremental
+  batches' D1(b) cost (9.4% → 4.4% at 25 µs). In process this was 0.6% of step and was closed; with
+  a network it is the largest single latency lever. It matters for G3-like ticks, which are not a
+  target, so it is not urgent, but it belongs with the seams of step 1 if it comes cheaply.
+- **For G1/G2 the lever is bytes.** Batch 1's network cost is the volume of the few largest
+  exchanges, on the trade history, daily market and watch history ticks. An encoding
+  more compact than the estimate (dictionary-coded strings, compression, I3.1), or placing those
+  exchanges so more of their rows stay in process (D6/D7), moves the result more than any change to
+  the progress model.

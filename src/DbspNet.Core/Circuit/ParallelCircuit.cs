@@ -45,6 +45,9 @@ public sealed class ParallelCircuit : IDisposable
     private readonly WorkerProgress[] _progress;
     private readonly int[] _status;
     private readonly IReadOnlyList<IExchangeCoordinator> _coordinators;
+
+    /// <summary>The build's exchanges, by id (tests).</summary>
+    internal IReadOnlyList<IExchangeCoordinator> Coordinators => _coordinators;
     private readonly IStepBoundaryReduction[] _reductions;
     private readonly CancellationTokenSource _abort;
     private readonly Thread[]? _threads;
@@ -96,7 +99,7 @@ public sealed class ParallelCircuit : IDisposable
         if (ExchangeCensus.Enabled)
         {
             _census = ExchangeCensus.NextCircuit();
-            ExchangeCensus.BeginCircuit(_census, replicas.Length, coordinators);
+            ExchangeCensus.BeginCircuit(_census, replicas.Length, coordinators, replicas[0].Operators);
         }
 
         if (replicas.Length == 1)
@@ -801,7 +804,7 @@ public sealed class ParallelCircuit : IDisposable
 
         if (ExchangeCensus.Enabled)
         {
-            ExchangeCensus.EndCircuit(_census, _coordinators);
+            ExchangeCensus.EndCircuit(_census);
         }
 
         if (_barrier is not null)

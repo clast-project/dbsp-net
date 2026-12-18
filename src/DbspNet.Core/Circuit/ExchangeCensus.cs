@@ -21,9 +21,11 @@ namespace DbspNet.Core.Circuit;
 /// <para><b>Bytes are an estimate</b> of a compact encoding: fixed widths, strings as length plus
 /// UTF-8 bytes, a null bitmap per row, and the weight. A key type the estimator does not know
 /// (typed-path rows) reports bytes as -1 and rows still count.</para>
-/// <para>Output: a <c>circuit</c> line per parallel circuit, one <c>tick</c> line per exchange that
-/// moved rows in a tick, and at dispose one <c>matrix</c> line per exchange with whole-run
-/// source-by-destination bytes, from which the traffic of any process placement can be computed.</para>
+/// <para>Output: a <c>circuit</c> line per parallel circuit; one <c>tick</c> line per exchange that
+/// moved rows in a tick, ending with that tick's source-by-destination bytes; and at dispose the
+/// exchange dependency graph (<c>graph</c> lines, I0.2) and one <c>matrix</c> line per exchange with
+/// whole-run source-by-destination bytes. From these the traffic of any process placement, per tick or
+/// for the whole run, and the chain of exchanges on a tick's critical path can be computed.</para>
 /// </remarks>
 internal static class ExchangeCensus
 {
@@ -131,17 +133,18 @@ internal static class ExchangeCensus
 
     // Circuits built and not yet ended: one process-exit handler writes their matrices if the host
     // exits without disposing them. An ended circuit leaves, so the census never keeps it alive.
-    private static readonly Dictionary<int, IReadOnlyList<IExchangeCoordinator>> Active = [];
+    private static readonly Dictionary<int, (IReadOnlyList<IExchangeCoordinator> Coordinators, IReadOnlyList<IOperator> Operators)> Active = [];
     private static bool _exitHooked;
 
-    /// <summary>Record the circuit's shape once, at build, and make sure its matrices are written even
-    /// if the host exits without disposing it.</summary>
-    internal static void BeginCircuit(int circuit, int workers, IReadOnlyList<IExchangeCoordinator> coordinators)
+    /// <summary>Record the circuit's shape once, at build, and make sure its matrices and dependency
+    /// graph are written even if the host exits without disposing it. <paramref name="operators"/> is
+    /// one replica's operator list (every replica has the same shape), read at the end.</summary>
+    internal static void BeginCircuit(int circuit, int workers, IReadOnlyList<IExchangeCoordinator> coordinators, IReadOnlyList<IOperator> operators)
     {
         Append(FormattableString.Invariant($"circuit,{circuit},workers={workers},exchanges={coordinators.Count}"));
         lock (Gate)
         {
-            Active[circuit] = coordinators;
+            Active[circuit] = (coordinators, operators);
             if (!_exitHooked)
             {
                 _exitHooked = true;
@@ -152,15 +155,15 @@ internal static class ExchangeCensus
 
     private static void EndAll()
     {
-        KeyValuePair<int, IReadOnlyList<IExchangeCoordinator>>[] open;
+        int[] open;
         lock (Gate)
         {
-            open = [.. Active];
+            open = [.. Active.Keys];
         }
 
-        foreach (var (circuit, coordinators) in open)
+        foreach (var circuit in open)
         {
-            EndCircuit(circuit, coordinators);
+            EndCircuit(circuit);
         }
     }
 
@@ -183,18 +186,33 @@ internal static class ExchangeCensus
         }
     }
 
-    /// <summary>At dispose: one whole-run source-by-destination line per exchange that moved rows.</summary>
-    internal static void EndCircuit(int circuit, IReadOnlyList<IExchangeCoordinator> coordinators)
+    /// <summary>At dispose (or process exit), before the replicas drop their operators: the exchange
+    /// dependency graph, and one whole-run source-by-destination line per exchange that moved rows.</summary>
+    internal static void EndCircuit(int circuit)
     {
+        IReadOnlyList<IExchangeCoordinator> coordinators;
+        IReadOnlyList<IOperator> operators;
         lock (Gate)
         {
-            if (!Active.Remove(circuit))
+            if (!Active.Remove(circuit, out var entry))
             {
                 return;
             }
+
+            (coordinators, operators) = entry;
         }
 
         var lines = new StringBuilder();
+        try
+        {
+            Graph(circuit, operators, coordinators, lines);
+        }
+        catch (InvalidOperationException e)
+        {
+            // A diagnostic never fails the run it measures (the operator list changed under the scan).
+            lines.Clear().Append(CultureInfo.InvariantCulture, $"graphinfo,{circuit},error={e.GetType().Name}\n");
+        }
+
         foreach (var c in coordinators)
         {
             if (c.Census is { } m && m.Matrix() is { } matrix)
@@ -209,6 +227,178 @@ internal static class ExchangeCensus
         }
     }
 
+    /// <summary>
+    /// The exchange dependency graph (docs/design-distributed.md, I0.2): for each exchange, the
+    /// exchanges nearest upstream of it through the operator graph, whose output it waits for within a
+    /// tick. Edges come from the stream-release scan: an operator reads the streams its fields reach, and
+    /// each stream's producer is the operator that wrote it on the first tick (so the graph needs
+    /// stream release on and one tick stepped). Only forward edges count; a stream read before it is
+    /// written is last tick's value (feedback through a delay), not a dependency within the tick.
+    /// Exchanges in one operator (<c>RangeRankOp</c>'s rendezvous) run in id order, each after the last.
+    /// </summary>
+    internal static void Graph(int circuit, IReadOnlyList<IOperator> operators, IReadOnlyList<IExchangeCoordinator> coordinators, StringBuilder lines)
+    {
+        var n = operators.Count;
+        var readers = StreamRelease.ScanReaders(operators, recordDiagnostics: false);
+
+        // Producer → readers, forward only.
+        var preds = new List<int>?[n];
+        var producers = 0;
+        foreach (var (stream, refs) in readers.ByStream)
+        {
+            var p = stream.Producer;
+            if (p < 0 || p >= n)
+            {
+                continue;
+            }
+
+            producers++;
+            foreach (var r in refs)
+            {
+                if (r > p)
+                {
+                    (preds[r] ??= []).Add(p);
+                }
+            }
+        }
+
+        // Which operator holds each exchange.
+        var opOf = new int[coordinators.Count];
+        Array.Fill(opOf, -1);
+        var held = new List<IExchangeCoordinator>?[n];
+        for (var i = 0; i < n; i++)
+        {
+            var found = new List<IExchangeCoordinator>();
+            FindCoordinators(operators[i], 0, operators, found, new HashSet<object>(ReferenceEqualityComparer.Instance));
+            if (found.Count > 0)
+            {
+                found.Sort((a, b) => a.Id.CompareTo(b.Id));
+                held[i] = found;
+                foreach (var c in found)
+                {
+                    if (c.Id >= 0 && c.Id < opOf.Length && opOf[c.Id] < 0)
+                    {
+                        opOf[c.Id] = i;
+                    }
+                }
+            }
+        }
+
+        // Nearest exchanges upstream of each operator's output, in step (topological) order.
+        var outOf = new HashSet<int>[n];
+        var feeds = new SortedSet<int>?[coordinators.Count];
+        for (var i = 0; i < n; i++)
+        {
+            var up = new HashSet<int>();
+            foreach (var p in preds[i] ?? [])
+            {
+                up.UnionWith(outOf[p]);
+            }
+
+            if (held[i] is { } mine)
+            {
+                var previous = -1;
+                foreach (var c in mine)
+                {
+                    if (c.Id < 0 || c.Id >= feeds.Length || opOf[c.Id] != i)
+                    {
+                        continue;
+                    }
+
+                    feeds[c.Id] = previous < 0 ? new SortedSet<int>(up) : new SortedSet<int> { previous };
+                    previous = c.Id;
+                }
+
+                outOf[i] = previous < 0 ? up : [previous];
+            }
+            else
+            {
+                outOf[i] = up;
+            }
+        }
+
+        var unmapped = opOf.Count(o => o < 0);
+        lines.Append(CultureInfo.InvariantCulture,
+            $"graphinfo,{circuit},operators={n},streams_with_producer={producers},opaque={readers.Opaque.Count},unmapped={unmapped},release={(StreamRelease.Enabled ? "on" : "off")}\n");
+        foreach (var c in coordinators)
+        {
+            var id = c.Id;
+            var op = id >= 0 && id < opOf.Length ? opOf[id] : -1;
+            var from = op >= 0 && feeds[id] is { } f ? string.Join(' ', f) : string.Empty;
+            lines.Append(CultureInfo.InvariantCulture, $"graph,{circuit},{id},{c.Label},{op},{from}\n");
+        }
+    }
+
+    // The exchanges an operator holds: its fields, through wrappers and closures, never into another
+    // operator, a stream or a Z-set's rows. Shallow: exchanges sit in an operator's own fields.
+    private static void FindCoordinators(object o, int depth, IReadOnlyList<IOperator> operators, List<IExchangeCoordinator> found, HashSet<object> seen)
+    {
+        if (o is IExchangeCoordinator c)
+        {
+            if (!found.Contains(c))
+            {
+                found.Add(c);
+            }
+
+            return;
+        }
+
+        if (depth > 4 || o is IReleasableStream || o is RootCircuit || o is string || !seen.Add(o)
+            || (depth > 0 && o is IOperator))
+        {
+            return;
+        }
+
+        var t = o.GetType();
+        if (t.IsPrimitive || t.IsEnum || (t.Namespace ?? string.Empty).StartsWith("DbspNet.Core.Collections", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (o is Delegate d)
+        {
+            foreach (var inner in d.GetInvocationList())
+            {
+                if (inner.Target is { } target)
+                {
+                    FindCoordinators(target, depth + 1, operators, found, seen);
+                }
+            }
+
+            return;
+        }
+
+        if (o is System.Collections.ICollection { Count: <= 64 } small && o is not Array { Rank: > 1 })
+        {
+            foreach (var e in small)
+            {
+                if (e is not null)
+                {
+                    FindCoordinators(e, depth + 1, operators, found, seen);
+                }
+            }
+
+            return;
+        }
+
+        if (o is System.Collections.ICollection || !(t.Assembly.GetName().Name ?? string.Empty).StartsWith("DbspNet", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        for (var ty = t; ty is not null && ty != typeof(object); ty = ty.BaseType)
+        {
+            foreach (var field in ty.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly))
+            {
+                if (!field.FieldType.IsPointer && !field.FieldType.IsPrimitive && field.GetValue(o) is { } v)
+                {
+                    FindCoordinators(v, depth + 1, operators, found, seen);
+                }
+            }
+        }
+    }
+
     private static void Append(string text)
     {
         lock (Gate)
@@ -217,10 +407,13 @@ internal static class ExchangeCensus
             {
                 _headerWritten = true;
                 text =
-                    "# exchange census (docs/design-distributed.md, I0.1); bytes are estimates, -1 = unknown\n" +
+                    "# exchange census (docs/design-distributed.md, I0.1 and I0.2); bytes are estimates, -1 = unknown\n" +
                     "# circuit,<circuit>,workers=<W>,exchanges=<n>\n" +
                     "# tick,<circuit>,<tick>,<exchange>,<label>,rows,bytes,local_rows,local_bytes,max_dest_bytes,max_src_bytes,max_cell_bytes\n" +
+                    "#   ,<this tick's bytes from src 0 to dst 0..W-1, -1 = unknown>;<src 1 ...>;... (appended to each tick line)\n" +
                     "# matrix,<circuit>,<exchange>,<label>,<bytes from src 0 to dst 0..W-1, -1 = unknown>;<src 1 ...>;...\n" +
+                    "# graphinfo,<circuit>,operators=<n>,streams_with_producer=<n>,opaque=<n>,unmapped=<n>,release=<on|off>\n" +
+                    "# graph,<circuit>,<exchange>,<label>,<operator index>,<exchanges feeding it, space-separated>\n" +
                     text;
             }
 
@@ -254,7 +447,7 @@ internal sealed class ExchangeCensusMatrix(int workers)
         }
     }
 
-    /// <summary>Summarize and clear this tick; null if nothing moved.</summary>
+    /// <summary>Summarize and clear this tick, with its source-by-destination bytes; null if nothing moved.</summary>
     internal string? EndTick()
     {
         long rows = 0, bytes = 0, localRows = 0, localBytes = 0, maxCell = 0;
@@ -286,31 +479,26 @@ internal sealed class ExchangeCensusMatrix(int workers)
             }
         }
 
+        // A tick can carry bytes and no rows (RangeRankOp's route sends its nets either way).
+        string? line = null;
+        if (rows != 0 || bytes != 0 || unknown)
+        {
+            _moved = true;
+            line = (unknown
+                ? FormattableString.Invariant($"{rows},-1,{localRows},-1,-1,-1,-1,")
+                : FormattableString.Invariant($"{rows},{bytes},{localRows},{localBytes},{dest.Max()},{src.Max()},{maxCell},"))
+                + Cells(_bytes, _unknownTick);
+        }
+
         Array.Clear(_rows);
         Array.Clear(_bytes);
         Array.Clear(_unknownTick);
-
-        // A tick can carry bytes and no rows (RangeRankOp's route sends its nets either way).
-        if (rows == 0 && bytes == 0 && !unknown)
-        {
-            return null;
-        }
-
-        _moved = true;
-        return unknown
-            ? FormattableString.Invariant($"{rows},-1,{localRows},-1,-1,-1,-1")
-            : FormattableString.Invariant($"{rows},{bytes},{localRows},{localBytes},{dest.Max()},{src.Max()},{maxCell}");
+        return line;
     }
 
-    /// <summary>Whole-run bytes, rows separated by ';', -1 for a cell that ever carried rows of
-    /// unknown size; null if nothing moved.</summary>
-    internal string? Matrix()
+    // Source-by-destination bytes: rows separated by ';', cells by ' ', -1 for unknown.
+    private string Cells(long[,] bytes, bool[,] unknown)
     {
-        if (!_moved)
-        {
-            return null;
-        }
-
         var sb = new StringBuilder();
         for (var f = 0; f < workers; f++)
         {
@@ -326,10 +514,17 @@ internal sealed class ExchangeCensusMatrix(int workers)
                     sb.Append(' ');
                 }
 
-                sb.Append(_unknownTotal[f, t] ? "-1" : _total[f, t].ToString(CultureInfo.InvariantCulture));
+                sb.Append(unknown[f, t] ? "-1" : bytes[f, t].ToString(CultureInfo.InvariantCulture));
             }
         }
 
         return sb.ToString();
+    }
+
+    /// <summary>Whole-run bytes, rows separated by ';', -1 for a cell that ever carried rows of
+    /// unknown size; null if nothing moved.</summary>
+    internal string? Matrix()
+    {
+        return _moved ? Cells(_total, _unknownTotal) : null;
     }
 }

@@ -108,7 +108,10 @@ internal static class StreamRelease
     }
 
     /// <summary>Scan every operator's fields for the streams it reads.</summary>
-    public static Readers ScanReaders(IReadOnlyList<IOperator> operators)
+    /// <param name="operators">The circuit's operators, in step order.</param>
+    /// <param name="recordDiagnostics">Set <see cref="OpaqueOperators"/> and <see cref="PlanTime"/>;
+    /// off for a scan outside the release plan (the exchange census's graph).</param>
+    public static Readers ScanReaders(IReadOnlyList<IOperator> operators, bool recordDiagnostics = true)
     {
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var readers = new Dictionary<IReleasableStream, List<int>>(ReferenceEqualityComparer.Instance);
@@ -130,8 +133,12 @@ internal static class StreamRelease
             }
         }
 
-        OpaqueOperators = opaque.Count;
-        PlanTime = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+        if (recordDiagnostics)
+        {
+            OpaqueOperators = opaque.Count;
+            PlanTime = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+        }
+
         return new Readers(readers, opaque);
     }
 
