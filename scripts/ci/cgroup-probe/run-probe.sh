@@ -141,10 +141,12 @@ for lname in "${!LAUNCHER[@]}"; do
   [[ $lname == *OOMPolicy* ]] && wrapped=yes
   run_case "$lname" "2: info" info "avail ≈ 75% of cap" default $wrapped
   # The remaining cases allocate without bound. If the child doesn't see the cap, they would take
-  # the runner down instead of reporting, so skip them for this launcher.
+  # the runner down instead of reporting; without the swap cap they'd spill into the runner's swap
+  # and not show what D8 needs (MemorySwapMax=0). Either way, skip them for this launcher.
   seen=$(sed -n 's/^probe: .*\/memory.max = //p' "$LAST_LOG")
-  if [[ $seen != $((CAP_MIB << 20)) ]]; then
-    echo "| \`$lname\` | 3–5 skipped | | | | | | ${seen:-?} | child's memory.max is not ${CAP_MIB} MiB |" | tee -a "$SUMMARY"
+  swapseen=$(sed -n 's/^probe: .*\/memory.swap.max = //p' "$LAST_LOG")
+  if [[ $seen != $((CAP_MIB << 20)) || $swapseen != 0 ]]; then
+    echo "| \`$lname\` | 3–5 skipped | | | | | | ${seen:-?} | child sees memory.max=${seen:-?}, memory.swap.max=${swapseen:-?}; want $((CAP_MIB << 20)) and 0 |" | tee -a "$SUMMARY"
     continue
   fi
   run_case "$lname" "3: managed" managed "exit 3 (OOM exception)" default $wrapped
