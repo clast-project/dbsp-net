@@ -5,12 +5,14 @@ machines. This document comes before any decision: it records what the code assu
 lists reasonable options for each decision, and names the investigation that should choose
 between them.
 
-Status: **goal decided (Q1, 2026-12-17: G1 capacity and G2 throughput on bulk loads); no other
-decision taken, nothing built.** Survey taken 2026-12-17 on `main` @ `e61ea47`. I0.1 and I0.2
-measured 2026-12-17 (§6): on bulk loads the network cost is bandwidth, not latency, and D1(b) needs
-no asynchronous dataflow (D1(c)). I3.1 and I7.1 measured 2026-12-18 (§6.3): the block encoding with
-zstd sends 0.31× the estimated bytes, the codec costs ~2–3% of batch-1 step, and multiprocess on one
-host ~2%.
+Status: **goal decided (Q1, 2026-12-17: G1 capacity and G2 throughput on bulk loads); bars and
+deployment target decided (I0.3, Q3, Q4, 2026-12-18); no design decision taken, nothing built.**
+Survey taken 2026-12-17 on `main` @ `e61ea47`. I0.1 and I0.2 measured 2026-12-17 (§6): on bulk
+loads the network cost is bandwidth, not latency, and D1(b) needs no asynchronous dataflow (D1(c)).
+I3.1 and I7.1 measured 2026-12-18 (§6.3): the block encoding with zstd sends 0.31× the estimated
+bytes, the codec costs ~2–3% of batch-1 step, and multiprocess on one host ~2%. I3.2 measured
+2026-12-18 (§6.4): framed TCP beats HTTP/2 (D3(a) lean), and on CI-class cores the transport holds
+while the codec runs up to 3× slower.
 It started from an architecture note of 2026-12-14 (journal, `research/dbsp/distributed.md`).
 That note's model is kept as the starting point and revised here: flat logical workers,
 topology-aware execution, exchanges as the data-plane seam, synchronous ticks, abort on
@@ -177,7 +179,10 @@ Codec:
 - **(c) A new wire format.**
 
 Investigation: **I3.1** encode/decode throughput of (a) and (b) on payloads captured by
-I0.1 (done, §6.3: (a) with zstd, a third of the estimated bytes); **I3.2** loopback throughput of (a) and (b) transports on the M4 and on a CI runner.
+I0.1 (done, §6.3: (a) with zstd, a third of the estimated bytes); **I3.2** loopback throughput of (a) and (b) transports on the M4 and on CI runners (done, §6.4: (a); one HTTP/2 stream is 1.6–5× slower and costs 4–17× the transport CPU); **I3.3** the same over a real link, Azure VMs then AKS pods (planned, §4 step 3).
+
+Lean: transport (a), framed TCP, with encoding and decoding on the workers, never on a connection's
+thread; codec (a), block with zstd below 10 GbE (§6.3).
 
 ### D4. Exchange contract (seam 2)
 
@@ -365,9 +370,10 @@ stays offline), and availability (D10(b)/(c)).
 
 ## 4. Sequence
 
-0. **Investigations first, no refactor:** I0.1 (done, §6.1), I0.2 (done, §6.2), I0.3 (bar), I3.1 and I7.1
-   (done, §6.3) run on today's code with instrumentation or a standalone benchmark. I3.2 on a CI
-   runner and I7.2 (which waits for step 3) remain.
+0. **Investigations first, no refactor:** I0.1 (done, §6.1), I0.2 (done, §6.2), I0.3 (decided, §0),
+   I3.1 and I7.1 (done, §6.3) and I3.2 (done, §6.4) run on today's code with instrumentation or a
+   standalone benchmark. I7.2 waits for step 3; I3.3 (real link) runs before step 3 goes to two
+   machines.
 1. **Seams with single-process backends, behaviour unchanged:** an execution context with
    global and local worker counts (seam 1), the exchange contract (D4), explicit collectives
    including `RangeRankOp`'s (D8), and an audit of the ~89 worker-count checks. Gates:
@@ -718,3 +724,127 @@ What this means:
 - **I7.1's bound for I7.2**: two processes of six workers on the M4 should cost about 2% of batch-1
   step over one process of twelve, plus whatever the multiprocess backend adds in coordination. A
   larger gap there points at the backend, not at the bytes.
+
+### 6.4 I3.2: framed TCP against HTTP/2, on the M4 and on CI runners (2026-12-18)
+
+Questions: is plain framed TCP (D3(a)) enough against HTTP/2 streams (D3(b)) in throughput per
+connection, CPU per row and allocation? And do the M4's I7.1 numbers (§6.3) hold on GitHub's hosted
+runners?
+
+Instrument: `DbspNet.Benchmarks exchangecodec` (as in §6.3) gains HTTP/2 arms beside the unchanged TCP
+arms. The TCP arm's frames go as the body of one long-lived HTTP/2 request, the shape a
+client-streaming call would use: HttpClient sends, Kestrel receives, decodes and reads every row's
+hash, over cleartext h2c with prior knowledge. One set runs at default settings. A **tuned** set
+raises Kestrel's receive windows to 32 MiB (defaults 1 MiB per connection, 768 KiB per stream) and
+its largest frame to 1 MiB (default 16 KiB). The connection is open before the clock starts, as in
+the TCP arm. Every arm now also reports the process's CPU time (user plus system, both ends, GC
+threads included) and every thread's allocated bytes over its own clock. `--loopback-only` skips the
+codec timing.
+
+Why plain HTTP/2 and not gRPC: .NET's gRPC runs on these same two HTTP/2 implementations (Kestrel
+on the server, `SocketsHttpHandler` on the client). It adds a 5-byte prefix per message and
+marshalling: with a protobuf `bytes` field, one more copy of each payload on each side. So plain
+HTTP/2 is the floor of D3(b)'s cost in .NET. It also needs no new package: ASP.NET Core already
+comes into the benchmarks through DbspNet.Server, and nothing changes in the engine.
+
+CI: `.github/workflows/exchange-transport-probe.yml`, on `ubuntu-latest` (x64) and
+`ubuntu-24.04-arm` (arm64), 4 vCPU and 16 GiB each, three jobs per architecture per workflow run, two
+runs: 6 jobs per architecture. Each job restores the TPC-DI SF3 input from the nightly tpcdi-gold
+job's cache (the same key and path; restore-only, and a PR run can read `main`'s cache on either
+architecture). It captures its own payload from the gold run at W=12 with the census and capture on
+(workstation GC for the capture: peak RSS 12.0–12.7 GiB) and checks the output digests against
+`tpcdi-gold.json`: all 12 matched. Then 7 runs of every arm, with ServerGC and call counting off
+(`DOTNET_TC_CallCountingDelayMs=0`). The M4 reference is two invocations of 7 runs on one capture
+under the same settings. `scripts/exchange-census/transport_report.py [--by-cpu] <dirs>` gives the
+median of job medians with the range of job medians.
+
+**The runners are not one machine.** Each label drew several CPU models: arm64 Neoverse-N2 (4 jobs)
+and Neoverse-V3 (2); x64 AMD EPYC 9V74 (2), Intel Xeon 6975P-C (2), AMD EPYC 9V45 (1) and Intel Xeon
+Platinum 8370C (1). The model explains most of the spread between jobs, so the tables give the
+per-architecture median and, in brackets, the range of job medians. Within one model, jobs agree
+to within a few percent.
+
+**Transport alone** (pre-encoded blocks, nothing decoded; GB/s of estimate bytes through one
+connection; CPU ns per row, both ends):
+
+| host | TCP ns/row | TCP GB/s | TCP CPU | HTTP/2 ns/row | HTTP/2 GB/s | HTTP/2 CPU | tuned ns/row | tuned GB/s | tuned CPU |
+|---|---|---|---|---|---|---|---|---|---|
+| M4 | 17.8 | 6.3 | 29 | 70.8 | 1.59 | 517 | 71.8 | 1.57 | 491 |
+| x64 | 41.8 [37–45] | 2.7 | 102 | 128 [106–158] | 0.90 [0.71–1.06] | 469 | 97 [81–119] | 1.18 [0.95–1.39] | 373 |
+| arm64 | 35.7 [32–46] | 3.2 | 89 | 186 [90–204] | 0.61 [0.55–1.25] | 688 | 167 [66–182] | 0.68 [0.62–1.71] | 616 |
+
+(The arm64 lows are the Neoverse-V3, which runs HTTP/2 twice as fast as the N2 and TCP a little
+slower.) Allocation is the same in every arm, 118–122 B/row: the receive buffers.
+
+**With the codec** (one sender thread encoding, one receiver decoding; wall ns per row, then CPU ns
+per row):
+
+| host | TCP block | HTTP/2 block | tuned block | TCP block+zstd | HTTP/2 block+zstd | tuned block+zstd |
+|---|---|---|---|---|---|---|
+| M4 | 203 / 484 | 294 / 829 | 218 / 749 | 271 / 439 | 328 / 597 | 281 / 584 |
+| x64 | 450 [333–545] / 957 | 676 [511–787] / 1,421 | 553 [428–664] / 1,363 | 563 [424–692] / 1,115 | 726 [544–869] / 1,386 | 638 [515–761] / 1,371 |
+| arm64 | 374 [267–395] / 803 | 662 [416–727] / 1,521 | 518 [316–556] / 1,350 | 491 [376–524] / 1,011 | 662 [475–694] / 1,290 | 581 [407–599] / 1,262 |
+
+Allocation: block 866 B/row over TCP, 868 over HTTP/2 and 880 tuned; zstd 817 against 818–837.
+Block+LZ4 falls between the two in every column (`transport_report.py` prints it).
+
+- **HTTP/2 moves bytes 1.6–5× slower per connection and spends 4–17× the CPU doing it.** On the M4
+  one stream carries 1.6 GB/s against TCP's 6.3. On the CI cores it carries 0.55–1.25 GB/s at
+  default settings, below a 10 GbE link's 1.25 GB/s on all six CPU models, and 0.63–1.58 GB/s tuned,
+  still below it on three; TCP carries 2.4–3.5 GB/s. Transport CPU is 29 ns/row (M4) and ~90–100
+  (CI) for TCP, and 370–690 for HTTP/2. Part of that is
+  thread-pool spin-waiting between Kestrel's and HttpClient's asynchronous hops: on the M4, with
+  spinning off (`DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0`, one 3-run check) HTTP/2's bare-bytes
+  CPU fell from ~540 to ~370 ns/row, still 13× TCP's.
+- **With the codec in the pipe the gap narrows, and it depends on the windows.** Tuned HTTP/2 costs
+  7% more wall than TCP for raw blocks on the M4, 23% on x64 and 38% on arm64 (zstd: 4%, 13%, 18%).
+  At default windows it is 45–77% more (zstd: 21–35%). Tuning barely moves bare bytes, so the default windows'
+  cost is not framing. They stop the sender from running far ahead of a slower receiver, which a TCP
+  connection's socket buffers allow. Tuned HTTP/2 adds 145–550 ns/row of CPU to the codec arms.
+- **Allocation does not separate them.** Allocation is the codec's (≈820–880 B/row, mostly decoded
+  rows); HTTP/2 adds 1–3%.
+
+**CI against the M4** (§6.3's numbers on the CI cores; single core, ns per row):
+
+| | M4 | x64 | arm64 |
+|---|---|---|---|
+| loopback transport above handover | 12 | 32 | 27 |
+| one TCP connection, GB/s | 6.3 | 2.7 [2.5–3.0] | 3.2 [2.4–3.5] |
+| block encode / decode | 144 / 104 | 294 [218–336] / 262 [201–319] | 238 [150–256] / 280 [212–288] |
+| block+zstd encode / decode | 250 / 171 | 452 [335–533] / 351 [269–442] | 406 [288–420] / 372 [297–384] |
+| row hash: from cells / adopted | 34 / 3.2 | 49–86 / 4.9–8.1 | 62–79 / 5.7–7.3 |
+
+- **The shape holds; the speeds do not.** The transport is still small next to the codec: 27–32
+  ns/row against encode plus decode of ~520–560. A connection still carries more than twice a 10
+  GbE link. But a CI core encodes up to 2.3× slower than an M4 core (the Neoverse-V3 matches it)
+  and decodes 1.9–3.1× slower. Decode
+  suffers most: it allocates ~510 B/row, and four ServerGC heaps collect it. The codec ranking is
+  unchanged: block is faster than block+LZ4, which is faster than block+zstd; Apache.Arrow trails block by
+  20–50%. Adopting the shipped `__hash` saves more on CI (45–80 ns/row) than on the M4 (31).
+- **The codec's share of a step probably grows on such cores.** §6.3 put multiprocess on one host
+  at 1.9% of batch-1 step at P=2, using 254 ns/row of encode, decode and transport. On CI cores that
+  is ~550–590 ns/row, 2.2× the M4. The step slows too. The capture runs (W=12, census and capture on,
+  workstation GC) took 50–83 s for batch 1 on 4 vCPU against 12.8 s on the M4's 14 cores: 1.1–1.9× the
+  M4's core-seconds. The settings differ, so this is only a rough guide: on cores like these the
+  codec would cost ~1.2–2× its M4 share, about 2.5–4% of step rather than 2%, and the 10 GbE totals
+  of §6.3 would rise by a point or two. I7.2 and step 3 measure the real thing.
+
+What changes in §6.3's conclusions: nothing in the choices, two things in the numbers. "One loopback
+connection ~6 GB/s, transport ~12 ns/row" is an M4 number; on the CI cores it is 2.7–3.2 GB/s and
+~30 ns/row. That is still more than twice 10 GbE, so one connection per process pair stays enough
+there. At 25 GbE and above a pair might need more than one; I3.3 should check that on Azure's NICs.
+The codec's share of step is M4-optimistic by up to 2×. One point is sharper than §6.3 put it: a
+single encode-and-send pipeline runs at 200–420 MB/s on the CI cores (550 on the M4), below a 10 GbE
+link. So encoding and decoding must run on the workers, each on its own buckets, and never on a
+connection's send or receive thread. A connection thread should only move bytes.
+
+**D3 transport lean: framed TCP (D3(a)).** HTTP/2 would give stream multiplexing, flow control and
+TLS. Framing over one TCP connection is a few lines (the benchmark's 12-byte header). The flow
+control D5 needs is per (exchange, destination) and must count against the memory budget, which
+HTTP/2's per-stream windows do not do; at their defaults they also throttled the pipeline here. TLS
+is available over TCP (`SslStream`), or from a service mesh on Kubernetes (Q3). Against that, HTTP/2
+costs 1.6–5× the per-connection throughput (below 10 GbE line rate on every CI-class core at default
+settings), 4–17× the transport CPU, and 4–38% more wall time with the codec once tuned. gRPC would add its marshalling on top.
+D3(b) stays listed for a deployment that can only reach peers over HTTP, which pod-to-pod exchange
+traffic on Kubernetes does not need. If encryption in transit is required, I3.3 should add an
+`SslStream` arm to price TLS on a real link.
