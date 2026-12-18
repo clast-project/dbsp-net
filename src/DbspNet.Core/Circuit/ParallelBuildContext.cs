@@ -78,7 +78,9 @@ internal sealed class ParallelBuildContext
         var index = _nextExchange++;
         if (index == _coordinators.Count)
         {
-            _coordinators.Add(factory());
+            var created = factory();
+            created.Id = index;
+            _coordinators.Add(created);
         }
 
         return (ExchangeCoordinator<T>)_coordinators[index];

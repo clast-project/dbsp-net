@@ -6,6 +6,7 @@ lists reasonable options for each decision, and names the investigation that sho
 between them.
 
 Status: **nothing decided, nothing built.** Survey taken 2026-12-17 on `main` @ `e61ea47`.
+I0.1 measured 2026-12-17 (§6).
 It started from an architecture note of 2026-12-14 (journal, `research/dbsp/distributed.md`).
 That note's model is kept as the starting point and revised here: flat logical workers,
 topology-aware execution, exchanges as the data-plane seam, synchronous ticks, abort on
@@ -354,7 +355,7 @@ stays offline), and availability (D10(b)/(c)).
 
 ## 4. Sequence
 
-0. **Investigations first, no refactor:** I0.1–I0.3 (goal and bar), I3.1 and I7.1 run on
+0. **Investigations first, no refactor:** I0.1 (done, §6.1), I0.2–I0.3 (goal and bar), I3.1 and I7.1 run on
    today's code with instrumentation or a standalone benchmark. I7.2 waits for step 3.
 1. **Seams with single-process backends, behaviour unchanged:** an execution context with
    global and local worker counts (seam 1), the exchange contract (D4), explicit collectives
@@ -379,3 +380,86 @@ stays offline), and availability (D10(b)/(c)).
   decision and to D2.
 - **Q4 Hardware.** Multi-machine measurements need machines beyond the M4 and the CI
   runners. Which ones?
+
+## 6. Results
+
+### 6.1 I0.1: exchange volume and count per tick (2026-12-17, M4 Pro, 14 cores)
+
+Instrument: `DBSPNET_EXCHANGE_CENSUS=<file>` ([settings.md](settings.md)). Each exchange records the
+rows it sends from every source worker to every destination, and an estimate of their encoded
+bytes: fixed widths, strings as length plus UTF-8 bytes, a null bitmap per row, the weight, no
+compression. The driver writes one line per exchange per tick, and at exit a whole-run
+source-by-destination matrix per exchange, from which the traffic of any process placement can be
+computed (`scripts/exchange-census/report.py <file> <batch tick ranges> [P ...]` summarizes a
+file). Rows on the typed path have no byte estimate (reported as -1); rows still count.
+`RangeRankOp`'s three rendezvous are counted too (`range-rank-*`). Ingest sharding is not an
+exchange and is not counted. Output digests with the census on match the pinned gold baseline.
+
+**TPC-DI SF=3, batches 1–3, W=12** (the gold gate: `tpcdigate write <scratch.json> <data> 12`,
+built on `main` @ `ea30ada` plus the instrument):
+
+| | batch 1 (bulk, 20 ticks) | batch 2 (9 ticks) | batch 3 (9 ticks) |
+|---|---|---|---|
+| step time | 10.3 s (13.0 s drain) | 109 ms (3–42 ms/tick) | similar |
+| rows through exchanges | 29.0 M | 15.7 K | 16.3 K |
+| bytes sent (estimate) | 3,110 MiB | 2.7 MiB | 2.7 MiB |
+| of which leaves its worker | 1,778 MiB (57%) | 2.0 MiB | 2.0 MiB |
+| exchanges per tick, median / max | 15 / 54 | 17 / 44 | 17 / 44 |
+
+- **Batch 1 is the whole network bill.** 155 of the program's 161 exchanges move rows. The
+  busiest tick (`batch1_trade_history`) sends 1.1 GiB off-worker during a 3.5 s step, about
+  317 MiB/s summed over all workers. Over the whole batch the average is ~170 MiB/s.
+- **Placement matters.** Of the whole run's 3.1 GiB, the share that crosses a process boundary
+  with the 12 workers split evenly over P processes: P=2 974 MiB (31%), P=3 1,297 MiB (42%),
+  P=4 1,461 MiB (47%), P=6 1,621 MiB (52%), P=12 1,782 MiB (57%). At P=2 the busiest tick
+  needs on the order of 175 MiB/s (~1.5 Gbit/s) between the two processes, which fits 10 GbE
+  with room to spare and is roughly the limit of 1 GbE. These are at SF=3; batch 1 grows about
+  linearly with scale factor.
+- **Skew is low.** In the largest exchanges the busiest destination gets 1.0–1.3× the mean.
+  The largest single destination load in one exchange-tick is 36 MiB.
+- **Exchange kinds.** By off-worker bytes in batch 1: `exchange-index-step` 1,305 MiB,
+  `exchange-index` 247 MiB, `exchange-step` 127 MiB, `exchange` 94 MiB; broadcasts and the
+  `RangeRankOp` collectives under 4 MiB together.
+- **Many exchanges are already local.** 47 exchanges (35% of bytes sent in batch 1) keep
+  ≥90% of their rows on the sending worker, most of them 100%: their input is already
+  partitioned on the exchange key. In process this costs little (the closed window-exchange
+  probe put 22 such exchanges at 0.6% of step). Over a network a fully local exchange still
+  costs a synchronization hop under D1(a) or (b), so finding and skipping partition-preserving
+  exchanges at compile time is worth more distributed than it was in process.
+- **The incremental batches are latency, not bandwidth.** Batches 2 and 3 move under 3 MiB
+  each, with a median of 17 exchanges per 3–42 ms tick, up to 44.
+- **`RangeRankOp`'s collectives run every tick.** The program has 6 range-partitioned ranks,
+  and each sends its sizes all-gather and its routing exchange on every tick, even when no
+  rows move. That is 12 of the median 17 exchanges in an incremental tick. Any latency work
+  on fine ticks should start there.
+
+**Nexmark, 1 M events in 10 K-event ticks, W=14** (`NEXMARK_QUERIES="q4 q9" … nexmark 1000000
+10000 1 14`; typed path, so rows only):
+
+| query | events/s at W=14 | tick | exchanges per tick | rows per tick | leaves its worker |
+|---|---|---|---|---|---|
+| q4 | 3.86 M | ~2.6 ms | 4 (`exchange-index-step`) | ~18.8 K | 93% |
+| q9 | 4.85 M | ~2.1 ms | 3 | ~11.2 K | 81% |
+
+### 6.2 What this says for I0.2 (first cut)
+
+Without the dependency graph between exchanges yet, using exchange counts as an upper bound
+on the critical path (D1(a), one round trip per exchange):
+
+| workload | tick | exchanges | 50 µs RTT (same rack) | 500 µs RTT (cross-zone) |
+|---|---|---|---|---|
+| TPC-DI batch 1 | 8 ms–3.5 s (10.3 s) | 387 in all | 0.2% | 1.9% |
+| TPC-DI batch 2 | 3–42 ms (109 ms) | 187 in all, max 44 | 9% (worst tick 31%) | 86% (worst tick 310%) |
+| Nexmark q4 | ~2.6 ms | 4 | ~8% | ~75% |
+| Nexmark q9 | ~2.1 ms | 3 | ~7% | ~70% |
+
+- G1 and G2 on bulk batches are bandwidth-bound, not latency-bound, and the bandwidth is
+  modest at SF=3.
+- Percentages are of step time, summed over the batch; the worst tick is a 7 ms tick with 44
+  exchanges.
+- Fine ticks are less hopeless than §0 assumed: Nexmark needs only 3–4 exchanges per tick,
+  not 20. Within a rack, lockstep costs under 10% on these queries; across zones it does not
+  work. TPC-DI's incremental ticks have many more exchanges, which is where skipping the
+  already-local ones, cheaper `RangeRankOp` collectives and D1(b)'s overlap would count most.
+- Still to do for I0.2: the dependency depth of each program's exchanges (the D1(b) critical
+  path), and bytes for the typed path.

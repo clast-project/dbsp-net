@@ -11,6 +11,14 @@ namespace DbspNet.Core.Circuit;
 /// </summary>
 internal interface IExchangeCoordinator : IDisposable
 {
+    /// <summary>Position in the build's coordinator registry (the census names exchanges by it).</summary>
+    int Id { get; set; }
+
+    /// <summary>The kind of exchange or rendezvous, for the census.</summary>
+    string Label { get; }
+
+    /// <summary>This exchange's volume census; null unless <c>DBSPNET_EXCHANGE_CENSUS</c> is set.</summary>
+    ExchangeCensusMatrix? Census { get; }
 }
 
 /// <summary>
@@ -38,12 +46,24 @@ internal sealed class ExchangeCoordinator<T> : IExchangeCoordinator
     private readonly T[,] _mailbox;
     private readonly Barrier _barrier;
 
-    internal ExchangeCoordinator(int workers)
+    internal ExchangeCoordinator(int workers, string label = "exchange")
     {
         Workers = workers;
+        Label = label;
         _mailbox = new T[workers, workers];
         _barrier = new Barrier(workers);
+        Census = ExchangeCensus.Enabled ? new ExchangeCensusMatrix(workers) : null;
     }
+
+    public int Id { get; set; } = -1;
+
+    public string Label { get; }
+
+    public ExchangeCensusMatrix? Census { get; }
+
+    /// <summary>Census: worker <paramref name="from"/> sends <paramref name="measured"/> to
+    /// <paramref name="to"/> this tick. Callers check <see cref="ExchangeCensus.Enabled"/> first.</summary>
+    internal void Count(int from, int to, (long Rows, long Bytes) measured) => Census?.Add(from, to, measured);
 
     /// <summary>Number of workers <c>W</c> — the grid is <c>W×W</c>.</summary>
     internal int Workers { get; }

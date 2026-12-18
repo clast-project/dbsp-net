@@ -117,6 +117,12 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
         for (var j = 0; j < workers; j++)
         {
             _coordinator.Publish(_worker, j, new DualBucket(leftBuckets[j], rightBuckets[j]));
+            if (ExchangeCensus.Enabled)
+            {
+                var (lr, lb) = ExchangeCensus.Measure(leftBuckets[j]);
+                var (rr, rb) = ExchangeCensus.Measure(rightBuckets[j]);
+                _coordinator.Count(_worker, j, (lr + rr, lb < 0 || rb < 0 ? -1 : lb + rb));
+            }
         }
 
         if (profile)

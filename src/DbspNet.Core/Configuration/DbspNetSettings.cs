@@ -274,6 +274,9 @@ public sealed record DbspNetSettings
     /// <summary><c>DBSPNET_TRACE_BLOCKS_PROFILE</c>: blocked-trace freeze, merge, probe and encode time.</summary>
     public bool TraceBlocksProfile { get; init; }
 
+    /// <summary><c>DBSPNET_EXCHANGE_CENSUS</c>: append per-tick exchange volume to this file.</summary>
+    public string? ExchangeCensus { get; init; }
+
     // ---- Resolution -----------------------------------------------------------------------
 
     private static readonly object Gate = new();
@@ -447,6 +450,7 @@ public sealed record DbspNetSettings
         NotEmpty("BLOCK_SPILL_DIR", BlockSpillDir);
         NotEmpty("PROFILE_FILE", ProfileFile);
         NotEmpty("OUTPUT_TRACE", OutputTrace);
+        NotEmpty("EXCHANGE_CENSUS", ExchangeCensus);
         if (CheckpointInterval is { } interval)
         {
             try
@@ -619,6 +623,7 @@ public sealed record DbspNetSettings
         D("STEP_SPILL_PROFILE", "In-step spill phase times and allocation per operator (docs/design-bounded-memory.md §5.16).", (s, v) => s with { StepSpillProfile = Bool(v) }),
         D("OUTPUT_TRACE", "Append per-view output-write phase times to this file.", (s, v) => s with { OutputTrace = v }),
         D("TRACE_BLOCKS_PROFILE", "Blocked-trace freeze, merge, probe and encode time (a harness prints it).", (s, v) => s with { TraceBlocksProfile = Bool(v) }),
+        D("EXCHANGE_CENSUS", "Append each exchange's rows and estimated bytes per tick, and its source-by-destination totals, to this file (docs/design-distributed.md, I0.1).", (s, v) => s with { ExchangeCensus = v }),
     ];
 
     private static readonly Dictionary<string, Setting> Known = Registry.ToDictionary(s => s.Name, StringComparer.Ordinal);
