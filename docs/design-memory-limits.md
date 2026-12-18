@@ -518,11 +518,20 @@ compiles a fresh one and restores from disk. What outlives the program:
 
 ### 6.3 Not in PR 1
 
-- **Output writes.** An OOM while building a view's output (`WriteOutputsAsync`) is not mapped. It
-  leaves state unchanged and retries, as before. D2 says a managed output that does not fit "fails
-  cleanly (D1)"; whether that write should raise the budget error, and whether it should poison
-  (D1 says the error poisons, but a write changes no state), is for PR 2, with D2's write-time
-  decision.
+- **Output writes.** An OOM while building a view's output (`WriteOutputsAsync`) is not mapped in
+  PR 1. It leaves state unchanged and retries, as before. **Decided (Curt, 2026-12-18), built in
+  PR 2 with D2's write-time decision:** it becomes the budget error **without poisoning**, under its
+  own phase (`OutputWrite`). Its report names the view being written and its estimated size, plus the
+  largest operators. Its message says the engine's state is intact and the write is retried in place,
+  that a retry under the same limit will likely fail again (a first or truncate write is
+  whole-view-sized), and that the way forward is a larger limit, or streaming output once #71 lands.
+  It does not send the operator to `/recover`. So a budget error poisons in a step, checkpoint or
+  restore, and not in an output write; a caller tells them apart by `Phase`.
+  - *Why not poison:* the write changed no state, and recovery would not help. Recovery resets the
+    outputs, so the next write is whole-view-sized again and fails the same way, after a restore and
+    a replay.
+  - *Why not leave it unmapped:* the bar asks for a clean error naming what is large, and D2 promises
+    that an output which does not fit "fails cleanly (D1)".
 - **A crash-child test under `GCHeapHardLimit`.** A real OOM is not reliably inside a step: the
   child's own pushes allocate too. PR 3's matrix decides how to place it. PR 1's tests inject the OOM
   at each site instead (`MemoryBudgetTests`).
