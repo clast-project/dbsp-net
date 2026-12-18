@@ -799,7 +799,7 @@ public sealed class ParallelCircuit : IDisposable
 
         _disposed = true;
 
-        if (ExchangeCensus.Enabled && _fault is null)
+        if (ExchangeCensus.Enabled)
         {
             ExchangeCensus.EndCircuit(_census, _coordinators);
         }

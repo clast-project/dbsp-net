@@ -129,14 +129,39 @@ internal static class ExchangeCensus
         _ => CellBytes?.Invoke(cell) ?? -1,
     };
 
-    private static readonly HashSet<int> Ended = [];
+    // Circuits built and not yet ended: one process-exit handler writes their matrices if the host
+    // exits without disposing them. An ended circuit leaves, so the census never keeps it alive.
+    private static readonly Dictionary<int, IReadOnlyList<IExchangeCoordinator>> Active = [];
+    private static bool _exitHooked;
 
     /// <summary>Record the circuit's shape once, at build, and make sure its matrices are written even
     /// if the host exits without disposing it.</summary>
     internal static void BeginCircuit(int circuit, int workers, IReadOnlyList<IExchangeCoordinator> coordinators)
     {
         Append(FormattableString.Invariant($"circuit,{circuit},workers={workers},exchanges={coordinators.Count}"));
-        AppDomain.CurrentDomain.ProcessExit += (_, _) => EndCircuit(circuit, coordinators);
+        lock (Gate)
+        {
+            Active[circuit] = coordinators;
+            if (!_exitHooked)
+            {
+                _exitHooked = true;
+                AppDomain.CurrentDomain.ProcessExit += (_, _) => EndAll();
+            }
+        }
+    }
+
+    private static void EndAll()
+    {
+        KeyValuePair<int, IReadOnlyList<IExchangeCoordinator>>[] open;
+        lock (Gate)
+        {
+            open = [.. Active];
+        }
+
+        foreach (var (circuit, coordinators) in open)
+        {
+            EndCircuit(circuit, coordinators);
+        }
     }
 
     /// <summary>Driver thread only, every worker parked: write one line per exchange that moved rows
@@ -163,7 +188,7 @@ internal static class ExchangeCensus
     {
         lock (Gate)
         {
-            if (!Ended.Add(circuit))
+            if (!Active.Remove(circuit))
             {
                 return;
             }
@@ -188,25 +213,19 @@ internal static class ExchangeCensus
     {
         lock (Gate)
         {
-            try
+            if (!_headerWritten)
             {
-                if (!_headerWritten)
-                {
-                    _headerWritten = true;
-                    text =
-                        "# exchange census (docs/design-distributed.md, I0.1); bytes are estimates, -1 = unknown\n" +
-                        "# circuit,<circuit>,workers=<W>,exchanges=<n>\n" +
-                        "# tick,<circuit>,<tick>,<exchange>,<label>,rows,bytes,local_rows,local_bytes,max_dest_bytes,max_src_bytes,max_cell_bytes\n" +
-                        "# matrix,<circuit>,<exchange>,<label>,<bytes from src 0 to dst 0..W-1>;<src 1 ...>;...\n" +
-                        text;
-                }
+                _headerWritten = true;
+                text =
+                    "# exchange census (docs/design-distributed.md, I0.1); bytes are estimates, -1 = unknown\n" +
+                    "# circuit,<circuit>,workers=<W>,exchanges=<n>\n" +
+                    "# tick,<circuit>,<tick>,<exchange>,<label>,rows,bytes,local_rows,local_bytes,max_dest_bytes,max_src_bytes,max_cell_bytes\n" +
+                    "# matrix,<circuit>,<exchange>,<label>,<bytes from src 0 to dst 0..W-1, -1 = unknown>;<src 1 ...>;...\n" +
+                    text;
+            }
 
-                System.IO.File.AppendAllText(File!, text + "\n");
-            }
-            catch (IOException)
-            {
-                // A diagnostic that writes a file never fails the batch it measures (docs/settings.md).
-            }
+            // A write that fails is dropped: a diagnostic never fails the batch it measures.
+            Configuration.DiagnosticFile.Append(File!, text + "\n");
         }
     }
 }
@@ -218,14 +237,16 @@ internal sealed class ExchangeCensusMatrix(int workers)
     private readonly long[,] _rows = new long[workers, workers];
     private readonly long[,] _bytes = new long[workers, workers];
     private readonly long[,] _total = new long[workers, workers];
-    private bool _unknown;
+    private readonly bool[,] _unknownTotal = new bool[workers, workers];
+    private readonly bool[,] _unknownTick = new bool[workers, workers];
+    private bool _moved;
 
     internal void Add(int from, int to, (long Rows, long Bytes) measured)
     {
         _rows[from, to] += measured.Rows;
         if (measured.Bytes < 0)
         {
-            _unknown = true;
+            _unknownTick[from, to] = true;
         }
         else
         {
@@ -237,6 +258,7 @@ internal sealed class ExchangeCensusMatrix(int workers)
     internal string? EndTick()
     {
         long rows = 0, bytes = 0, localRows = 0, localBytes = 0, maxCell = 0;
+        var unknown = false;
         var dest = new long[workers];
         var src = new long[workers];
         for (var f = 0; f < workers; f++)
@@ -250,6 +272,12 @@ internal sealed class ExchangeCensusMatrix(int workers)
                 src[f] += b;
                 maxCell = Math.Max(maxCell, b);
                 _total[f, t] += b;
+                if (_unknownTick[f, t])
+                {
+                    unknown = true;
+                    _unknownTotal[f, t] = true;
+                }
+
                 if (f == t)
                 {
                     localRows += _rows[f, t];
@@ -260,23 +288,30 @@ internal sealed class ExchangeCensusMatrix(int workers)
 
         Array.Clear(_rows);
         Array.Clear(_bytes);
-        if (rows == 0)
+        Array.Clear(_unknownTick);
+
+        // A tick can carry bytes and no rows (RangeRankOp's route sends its nets either way).
+        if (rows == 0 && bytes == 0 && !unknown)
         {
             return null;
         }
 
-        var unknown = _unknown;
-        _unknown = false;
+        _moved = true;
         return unknown
             ? FormattableString.Invariant($"{rows},-1,{localRows},-1,-1,-1,-1")
             : FormattableString.Invariant($"{rows},{bytes},{localRows},{localBytes},{dest.Max()},{src.Max()},{maxCell}");
     }
 
-    /// <summary>Whole-run bytes, rows separated by ';'; null if nothing moved.</summary>
+    /// <summary>Whole-run bytes, rows separated by ';', -1 for a cell that ever carried rows of
+    /// unknown size; null if nothing moved.</summary>
     internal string? Matrix()
     {
+        if (!_moved)
+        {
+            return null;
+        }
+
         var sb = new StringBuilder();
-        var any = false;
         for (var f = 0; f < workers; f++)
         {
             if (f > 0)
@@ -291,11 +326,10 @@ internal sealed class ExchangeCensusMatrix(int workers)
                     sb.Append(' ');
                 }
 
-                any |= _total[f, t] != 0;
-                sb.Append(_total[f, t].ToString(CultureInfo.InvariantCulture));
+                sb.Append(_unknownTotal[f, t] ? "-1" : _total[f, t].ToString(CultureInfo.InvariantCulture));
             }
         }
 
-        return any ? sb.ToString() : null;
+        return sb.ToString();
     }
 }

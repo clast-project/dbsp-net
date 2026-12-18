@@ -52,4 +52,38 @@ public class ExchangeCensusTests
         Assert.Null(m.EndTick());
         Assert.Equal("10 30;0 5", m.Matrix());
     }
+
+    [Fact]
+    public void Matrix_ATickWithBytesAndNoRows_IsKept()
+    {
+        // RangeRankOp's route sends its nets array even when no rows move.
+        var m = new ExchangeCensusMatrix(2);
+        m.Add(0, 1, (0, 32));
+
+        Assert.Equal("0,32,0,0,32,32,32", m.EndTick());
+        Assert.Equal("0 32;0 0", m.Matrix());
+    }
+
+    [Fact]
+    public void Matrix_UnknownBytes_StayUnknownInTheTickAndTheWholeRun()
+    {
+        var m = new ExchangeCensusMatrix(2);
+        m.Add(0, 1, (3, -1));
+        m.Add(1, 0, (1, 8));
+
+        Assert.Equal("4,-1,0,-1,-1,-1,-1", m.EndTick());
+
+        m.Add(0, 1, (1, 16)); // a later known measurement does not make the cell known
+        Assert.NotNull(m.EndTick());
+        Assert.Equal("0 -1;8 0", m.Matrix());
+    }
+
+    [Fact]
+    public void Matrix_NothingMoved_WritesNoMatrix()
+    {
+        var m = new ExchangeCensusMatrix(2);
+
+        Assert.Null(m.EndTick());
+        Assert.Null(m.Matrix());
+    }
 }
