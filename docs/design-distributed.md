@@ -1,0 +1,348 @@
+# Distributed execution: survey, options and investigations
+
+How to take DbspNet from W workers in one process to W workers across processes and
+machines. This document comes before any decision: it records what the code assumes today,
+lists reasonable options for each decision, and names the investigation that should choose
+between them.
+
+Status: **nothing decided, nothing built.** Survey taken 2026-12-17 on `main` @ `e61ea47`.
+It started from an architecture note of 2026-12-14 (journal, `research/dbsp/distributed.md`).
+That note's model is kept as the starting point and revised here: flat logical workers,
+topology-aware execution, exchanges as the data-plane seam, synchronous ticks, abort on
+failure.
+
+**How options are chosen.** Options come from first principles, our own measurements and
+public literature: the DBSP paper, Spark, Flink's barrier snapshots (Chandy–Lamport),
+Naiad/timely dataflow, FoundationDB's deterministic simulation. We do not read other
+engines' source for this design. That rule is for architecture. Black-box benchmarking
+against Feldera (ivm-bench, Nexmark) carries on as before. Whether to compare designs
+with Feldera at the very end, as a check for missed failure modes, is open question Q2 (§5).
+
+## 0. What distribution is for
+
+The goal decides most of the options below, so it comes first.
+
+| goal | what it means | example workload | fits synchronous ticks? |
+|---|---|---|---|
+| G1 capacity | state or working set larger than one machine's memory and disk bandwidth | TPC-DI SF100, extended TPC-DS (issue #2) | yes |
+| G2 throughput on large ticks | more cores than one machine, on ticks of millions of rows | TPC-DI batch 1 at SF10+ | yes, if exchange volume per tick is moderate |
+| G3 throughput on fine ticks | many small ticks per second | Nexmark | probably not, see below |
+| G4 availability | survive losing a machine without a long outage | any | separate: needs replication or fast recovery |
+
+What we already know about G3: our in-process scaling ceiling at fine ticks is barrier
+coordination, not computation ([design-row-representation.md](design-row-representation.md) §15). An
+in-process barrier costs microseconds. A network round trip costs tens to hundreds of
+microseconds, and every exchange in a tick is a round trip. A program with 20 exchanges
+pays that 20 times per tick. A lockstep design is unlikely to make fine ticks faster, and
+G3 would need option D1(c).
+
+**Investigations**
+- **I0.1 Exchange volume and count per tick.** Count bytes and rows each exchange sends to
+  each destination per tick, and exchanges per tick, on TPC-DI batches 1–3 (SF3, W=12) and
+  a Nexmark query. The existing exchanges already count rows for sizing (`gatherRows`), and
+  the codecs exist, so this is instrumentation only. It gives the network bill for G1/G2.
+- **I0.2 Latency budget.** From I0.1: exchanges per tick × an assumed RTT (50 µs same rack,
+  500 µs cross-zone) against today's step time. If the barrier term alone exceeds ~10% of
+  step on the target workload, the lockstep model needs rethinking for that workload.
+- **I0.3 Target and bar.** Pick the workload and success bar, e.g. "TPC-DI SF100 batch 1
+  completes on N machines that each have less memory than the working set", or "batch 1
+  at SF10 on 2 machines is ≥1.6× one machine".
+
+## 1. What we have
+
+### 1.1 Execution model
+
+`ParallelCircuit.Build(W, configure)` runs the same construction closure W times, one
+replica per worker, each on its own thread (SPMD). Operator state is per replica. Workers
+meet at three kinds of rendezvous:
+
+- the driver's "go"/"done" barriers around each tick, and around data-parallel jobs;
+- each exchange's barrier, inside a tick;
+- `IPhaseSync.Sync` inside a data-parallel job (ingest and egest phases).
+
+Keys are placed by `partition(key) % W`. Partition hashes are `StableHash`/
+`StablePartitionHash`, which are the same in every process. A snapshot records
+`PartitionFingerprint`, and restore refuses a mismatch. Changing W is offline:
+`ParallelReshard` rewrites a snapshot.
+
+At W == 1 `ParallelCircuit` spawns no thread and builds no exchanges. That is a
+single-process shortcut: a process hosting one worker of a larger cluster still has to
+exchange.
+
+### 1.2 Where shared memory does the work
+
+Every item below works today because all replicas share one address space and one driver
+thread. Each needs a replacement, or an explicit "stays local" ruling.
+
+| coupling | what it does today | what distribution needs |
+|---|---|---|
+| `ExchangeCoordinator<T>` | W×W mailbox of object references plus one `Barrier`. `Publish` writes a row, `Wait` rendezvouses, `Read` peeks (used for sizing in `ExchangeOp`, `ExchangeStepOp`, `BroadcastExchangeOp`), `Take` clears the cell so a bucket dies at once (bounded-memory §4: 4.2 GB). | Delivery with explicit per-source completion; sizes carried in the completion message instead of a peek; ownership rules for received batches. |
+| Six exchange operators | `ExchangeOp`, `ExchangeStepOp`, `ExchangeIndexOp`, `ExchangeIndexStepOp`, `ExchangeIndexJoinOp` (sends a pair of buckets), `BroadcastExchangeOp`. | One contract covering all six, including paired payloads and broadcast. |
+| Raw `Rendezvous<T>()` | `CircuitBuilder.Rendezvous` hands an operator a bare coordinator. `RangeRankOp` uses three per instance: a sizes all-gather, a samples gather, and a routing exchange (bounded-memory §5.50). Also `GlobalRankStandIn` in benchmarks. | These are collectives with arbitrary payloads (`List<StructuralRow>`, `Int128[]`). They need the same codec and completion rules, or a dedicated collectives API. |
+| Work done while parked in `Wait` | `ExchangeCoordinator.Wait` runs `PressureRelief.WaitRelieving` (spills while blocked), reports to `WorkerProgress` (hang watch), and is a `StepFaults` injection point. | A remote wait must keep all three: relieve memory pressure, report "waiting on process P", and be injectable. |
+| Positional matching | `NextCoordinator`/`NextReduction` match the i-th exchange in every replica by build order. | Same order in every process (same binary, same plan), checked rather than assumed: see D13. |
+| `GlobalMaxReduction` (`IStepBoundaryReduction`) | The driver reads every replica's local max between "done" and "go", then writes the global max back. No barrier, no messages. | Collect, combine and apply across processes, at the same tick boundary everywhere, or processes disagree on what LATENESS may drop. |
+| `AdvanceTime` | The driver writes the `NOW()` clock into every replica. The journal records the clock per tick. | One clock value per tick for the whole cluster, chosen in one place. |
+| `RunDataParallel` + `IPhaseSync` | Ingest (`ParallelIngestor`) and egest (`DisjointOutputGather`) run arbitrary closures on the workers. | Closures are not remote commands: ingest and egest become explicit protocol operations (D9). |
+| `ShardedInputHandle` / `ShardedOutputHandle` | Split a pushed Z-set by `partition % W` into local replica handles; union replica outputs. | Named remote ports, or partitioned sources and sinks (D9). |
+| Shared abort token | One `CancellationTokenSource`. A faulting worker cancels it and every waiter wakes. | A cluster-wide abort message, with incarnation fencing so stale messages are ignored (D10). |
+| Poison and recovery | `ParallelCircuit` and `ProgramRunner` poison on a mid-tick fault. `RecoverAsync` rebuilds from the last checkpoint and replays the journal. | The same, cluster-wide: one process's fault poisons all of them, and recovery is coordinated (D10). |
+| Hang watch | Deadlock detection is always on; abandoned workers are leaked and counted (`AbandonedWorkers`). | Remote waits have to fit the watch: a peer that never answers looks the same as a deadlock. |
+| `ParallelSnapshot` | All W replicas at one tick, committed together with one manifest; checksums; `CheckpointVerifier`. | A two-phase commit across processes, and a manifest that names every process's part (D11). |
+| `ProgramRunner` journal | `TickJournal` records tick, connector, source offset and clock; the exactly-once changelog is journal-first. | Decide who owns the journal (D9, D11). |
+| `StreamRelease` | The release planner skips `ParallelBuildContext` and reductions, because walking them reaches other replicas' streams. | A distributed context must stay opaque to the planner in the same way. |
+| Process-wide state | `MemoryPressure` epoch, the spiller, `StepProfiler`, GC settings, `error_view` rows. | Stays per process. Memory budgets become per process (D12); errors and stats are gathered. |
+| Worker-count special cases | About 89 checks of the form `Workers <= 1` / `> 1`: `PlanToCircuit` 52 (+4 in `StarJoin`), `TypedPlanCompiler` 15, `CircuitBuilder` 8, `DbspNetEngine` 4, a few more. | Each must mean the global worker count. A wrong one silently skips an exchange and gives wrong answers, and a single-process test cannot catch it. |
+
+### 1.3 Existing safety nets
+
+The robustness work gives this project gates it can lean on: the W=1 ≡ W=N oracle, the
+TPC-DI gold gate, the B/ev gate, crash loops, mutation testing, chaos, and the hang and
+step-fault injection points. A behaviour-preserving refactor of the seams can be
+checked by those gates as they are.
+
+## 2. Decisions, options and investigations
+
+Each decision lists options, what favours each, and the investigation that should choose.
+Where there is a current lean it is marked as a lean, to be tested, not a decision.
+
+### D1. Progress model
+
+- **(a) Lockstep ticks from one driver.** Today's model, stretched over a network: the
+  driver says "go", each exchange is a cluster-wide rendezvous, the driver collects "done".
+  Simplest; every tick boundary is a consistent cut for free.
+- **(b) Lockstep ticks, decentralized exchange completion.** Tick start and end are still
+  global, but exchanges complete by per-source end markers, so no central barrier inside
+  a tick. A worker starts on an exchange's output as soon as its own inputs are complete,
+  not when every worker has finished sending.
+- **(c) Asynchronous dataflow with progress tracking** (Naiad/timely): no global tick
+  barrier; operators run when their input frontier allows. Best for G3; a large rewrite of
+  the scheduler, and checkpointing needs aligned barriers (Flink-style).
+
+Lean: (b). It costs little more than (a) and removes the per-exchange central round trip.
+Investigation: I0.2 decides whether (c) is ever needed for the chosen goal.
+
+### D2. Control plane: who drives ticks
+
+- **(a) A dedicated coordinator process.** Holds membership, starts ticks, folds
+  collectives, owns the journal and the checkpoint commit. Workers are passive. The
+  cluster presents the single-engine API (Phase 4a) through the coordinator.
+- **(b) One worker process also acts as leader.** Fewer processes; the leader's crash
+  takes out both a worker and the control plane.
+- **(c) Peer-to-peer.** An external system (Kubernetes, etcd) handles membership; peers
+  agree on ticks among themselves. Most moving parts; best availability.
+
+Ties to Phase 4a: under (a) and (b), hosts see one engine and the engine API stays
+single-engine. Under (c), every process exposes the API and hosts orchestrate.
+Investigation: sketch the Phase 4a engine API calls (step, checkpoint, recover, stats)
+against (a) and (c) before 4a freezes it.
+
+### D3. Transport and codec
+
+Transport:
+- **(a) One TCP connection per process pair**, framed, all exchanges multiplexed over it.
+- **(b) gRPC or HTTP/2 streams.** Ready-made framing, flow control and TLS; extra
+  copying and a dependency.
+- **(c) Same-host processes:** shared memory or Unix sockets as a fast path, later.
+- **(d) A broker** (Kafka and the like): durable, decoupled. Duplicates the journal and
+  adds a hop per exchange; listed for completeness.
+
+Codec:
+- **(a) The existing block/span encodings** from flat trace state and checkpoints.
+- **(b) Arrow IPC** (`DbspNet.Arrow` exists): columnar, standard, but rows are not
+  stored columnar in the engine.
+- **(c) A new wire format.**
+
+Investigation: **I3.1** encode/decode throughput of (a) and (b) on payloads captured by
+I0.1; **I3.2** loopback throughput of (a) and (b) transports on the M4 and on a CI runner.
+
+### D4. Exchange contract (seam 2)
+
+- **(a) Abstract today's `Publish/Wait/Read/Take`.** Smallest change; freezes mailbox
+  assumptions (whole-bucket publish, peek for sizing).
+- **(b) Batches with explicit completion.** Sender: `Send(dest, batch)` any number of
+  times, then `Complete(sizes)`. Receiver: consume batches until every source has
+  completed. Local delivery hands over the object; remote delivery encodes.
+- **(c) Pull-based.** Receivers request from senders; simple flow control, an extra round
+  trip.
+
+Lean: (b), with whole-bucket handoff as the local fast path, so in-process behaviour is
+unchanged. Investigation: **I4.1** build (b) with the single-process backend only and show
+it is neutral: B/ev (`w1profile`), TPC-DI batch-1 step at W=12, all gates green.
+
+### D5. Flow control and memory for exchanges in flight
+
+- **(a) TCP backpressure plus a receive pump** that runs independently of workers, so all
+  workers sending at once can't deadlock.
+- **(b) Credit-based flow control** per (exchange, destination).
+- **(c) Receive into spillable buffers** counted by the memory budget (bounded memory),
+  combined with either of the above.
+
+Investigation: **I5.1** a skew test where one destination receives most of a tick, under
+a memory limit, in-process first (D14(b)).
+
+### D6. Partitioning and ownership
+
+- **(a) `StableHash(key) % W`**, today. Changing W rehashes everything.
+- **(b) Fixed virtual partitions,** P ≫ W, mapped to workers by a table. Moving work
+  moves whole partitions, and per-partition snapshots make that cheap. Costs an
+  indirection per row and more, smaller state structures.
+- **(c) Range partitioning,** already used by `RangeRankOp`; skew-adaptive, needs
+  sampling.
+
+This affects the checkpoint format, so it should be decided before D11 is built, even if
+elasticity comes much later. Investigation: **I6.1** step and B/ev cost of (b) at P = 256
+or 1024 in-process.
+
+### D7. Placement
+
+- **(a) One process per machine, many workers each.** Most local traffic; one GC per
+  machine.
+- **(b) One worker per process.** Simplest model, everything remote, more GC heaps.
+- **(c) Mixed,** chosen per deployment.
+
+Process-level optimizations apply under (a) and (c): local delivery without encoding,
+combining collectives within a process first, sending a broadcast once per process. They
+must not change results or add a tick.
+Investigation: **I7.1** on the M4, 2 processes × 6 workers versus 1 × 12 on batch 1: the
+pure serialization and loopback tax.
+
+### D8. Collectives and the clock
+
+Collectives: `GlobalMaxReduction`, the `RangeRankOp` rendezvous, and any future ones.
+- **(a) Fold at the coordinator** between ticks, as the driver does now.
+- **(b) All-reduce among processes.**
+- **(c) Piggyback** on tick-completion messages: each process sends its partial with
+  "done"; the coordinator sends the result with the next "go".
+
+The `NOW()` clock follows the same path: chosen once per tick at the control plane and sent
+with "go". The journal already records the clock per tick, so replay is unchanged.
+Lean: (c) for step-boundary collectives; mid-tick collectives (`RangeRankOp`) ride the
+exchange contract (D4).
+
+### D9. Ingest and output
+
+Ingest:
+- **(a) Central:** the coordinator reads sources and ships shards.
+- **(b) Partitioned:** each process reads assigned files or partitions (Delta and Parquet
+  split naturally), then an exchange moves rows to owners.
+- **(c) Source-aware placement:** align partitions with the source layout to skip the
+  exchange.
+
+Output:
+- **(a) Gather at the coordinator** and write once.
+- **(b) Each process writes its part,** committed as one Delta transaction.
+
+In every option, the assignment of input to ticks must be the same everywhere and must be
+journaled once. Investigation: **I9.1** ingest share of batch-1 time today, to see
+whether (a) is good enough for G1/G2.
+
+### D10. Failure handling and recovery
+
+Detection: TCP errors plus heartbeats with a timeout, joined with the hang watch so a
+silent peer becomes a named state ("waiting on process P since tick T").
+
+Fencing: every message carries an incarnation number; a restarted cluster ignores
+anything from an earlier incarnation.
+
+Recovery:
+- **(a) Restart everything** from the last committed checkpoint and replay the journal.
+  This is `RecoverAsync` today, cluster-wide.
+- **(b) Recover only the failed process** from its checkpoint part plus replayed inputs.
+  Needs upstream logs or deterministic replay of exchanges.
+- **(c) Replicas or hot standbys.**
+
+Lean: (a) first. Never retry a partly run tick: some operators already changed state, and a
+duplicated message double-counts weights.
+
+### D11. Checkpoints
+
+- **(a) Two-phase at a tick boundary.** Prepare: each process writes its part. Commit: the
+  coordinator writes one manifest naming all parts. Synchronous ticks make the boundary
+  quiescent, so no in-flight messages need recording.
+- **(b) Asynchronous barrier snapshots** (Chandy–Lamport, as in Flink): needed only under
+  D1(c).
+- **(c) Independent per-process checkpoints with message logs.**
+
+Storage: shared object storage or per-machine disks. Checksums, `CheckpointVerifier` and
+the golden-corpus compatibility policy extend to the multi-part manifest; the format
+version goes up.
+Lean: (a).
+
+### D12. Memory limits
+
+Budgets become per process (see [design-memory-limits.md](design-memory-limits.md)).
+Received exchange buffers count against the budget (D5). A budget error in one process
+poisons the cluster (D10). Nothing to decide yet beyond keeping memory-limits free of
+single-process assumptions.
+
+### D13. Plan agreement
+
+All processes must agree on the plan, the order of exchanges, payload schemas, partition
+functions and placement.
+- **(a) Each process compiles the same SQL with the same binary,** then all exchange a
+  fingerprint (plan, exchange list, `PartitionFingerprint`, binary version) at startup and
+  refuse to run on a mismatch.
+- **(b) The coordinator compiles and ships a serialized plan.** Each worker still
+  generates its own code.
+
+Lean: (a). Positional matching is deterministic under (a), and the fingerprint turns any
+divergence into a clean startup error instead of a wrong answer.
+
+### D14. Testing
+
+- **(a) Several processes on one host** over loopback, in CI.
+- **(b) In-process simulation:** several "process groups" in one process, joined by a
+  transport that really encodes, with injected delays, reordering, drops and crashes, and
+  a seed. Deterministic simulation in the FoundationDB style. Every bug reproduces from
+  a seed.
+- **(c) Real multi-machine runs** for performance only.
+
+Oracles: distributed ≡ single-process on the existing oracles; crash loops extended to
+kill processes; mutation testing over the new code. The worker-count special cases (§1.2)
+get a specific test: one worker per process, so every exchange is remote.
+Lean: (b) as the main correctness tool, (a) in CI, (c) for measurements.
+
+### D15. Out of scope at first
+
+Recursive queries (the parallel compiler rejects recursive CTEs today; distributed
+fixpoint needs a global completion test), elasticity (live state migration; `ParallelReshard`
+stays offline), and availability (D10(b)/(c)).
+
+## 3. Interactions with work in progress
+
+- **Memory limits (Phase 3):** let the fail-stop wiring land first, so cluster abort can
+  reuse it. Keep the budget design per process.
+- **Hang detection (merged):** the D4 refactor moves the code the watch hooks into; the
+  hang tests check that it still works.
+- **Phase 4a, the engine API:** decide D2 before the API is frozen. Building distribution
+  first is not needed.
+- **Settings:** new `DBSPNET_*` settings go through the settings census like the rest.
+
+## 4. Sequence
+
+0. **Investigations first, no refactor:** I0.1–I0.3 (goal and bar), I3.1, I7.1 can run on
+   today's code with instrumentation.
+1. **Seams with single-process backends, behaviour unchanged:** an execution context with
+   global and local worker counts (seam 1), the exchange contract (D4), explicit collectives
+   including `RangeRankOp`'s (D8), and an audit of the ~89 worker-count checks. Gates:
+   everything in §1.3, B/ev and batch-1 step neutral.
+2. **In-process simulation backend (D14(b)):** encoded transport, completion, flow
+   control, fencing and abort, all under a seeded fault injector. Distributed ≡ single
+   process.
+3. **Multiprocess over TCP**, fixed membership, on one host, then two machines. Measure
+   against the bar from I0.3.
+4. **Control plane and engine API** (D2), together with Phase 4a.
+5. **Checkpoint and recovery** (D10(a), D11(a)).
+6. **Later:** partitioned ingest and output, virtual partitions and elasticity,
+   availability, recursion.
+
+## 5. Open questions
+
+- **Q1 Goal.** Which of G1–G4, and which workload and bar (I0.3)?
+- **Q2 Feldera.** Compare designs with Feldera at the end as a check for missed failure
+  modes, or not at all?
+- **Q3 Deployment.** Kubernetes, plain VMs, or both? This ties to the Phase 4b deployment
+  decision and to D2.
+- **Q4 Hardware.** Multi-machine measurements need machines beyond the M4 and the CI
+  runners. Which ones?

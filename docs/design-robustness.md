@@ -1212,6 +1212,10 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
   Make it async and cancellable. Exceptions should form a small typed hierarchy
   (`DbspCompileException`, `DbspDataException`, `DbspResourceException`,
   `DbspPoisonedException`). Version the API and treat it as public.
+
+  Decide how a distributed cluster appears behind this API before freezing it: as one
+  engine fronted by a coordinator, or as one engine per process
+  ([design-distributed.md](design-distributed.md), D2).
 - **Lifecycle.**
   - Real pause/resume.
   - Graceful shutdown that finishes or aborts the current step, then takes a final
