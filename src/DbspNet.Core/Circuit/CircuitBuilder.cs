@@ -275,7 +275,7 @@ public sealed class CircuitBuilder
 
         var workers = _parallel.Workers;
         var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TKey, TWeight>>>(workers));
+            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TKey, TWeight>>>(workers, "exchange"));
         // The shuffle keeps the rows' layout, so the output spills in-step as its input does (§5.27).
         var output = new Stream<ZSet<TKey, TWeight>>(ZSet<TKey, TWeight>.Empty) { DeltaFormat = input.DeltaFormat };
         _root.AddOperator(new ExchangeOp<TKey, TWeight>(
@@ -322,7 +322,7 @@ public sealed class CircuitBuilder
 
         var workers = _parallel.Workers;
         var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TKey, TWeight>>>(workers));
+            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TKey, TWeight>>>(workers, "exchange-step"));
         var output = new Stream<ZSet<TKey, TWeight>>(ZSet<TKey, TWeight>.Empty);
         _root.AddOperator(new ExchangeStepOp<TIn, TKey, TWeight>(
             input, output, step, partition, coordinator, _parallel.WorkerId, _parallel.Abort));
@@ -336,7 +336,7 @@ public sealed class CircuitBuilder
     /// W ≤ 1. Like <see cref="Exchange{TKey,TWeight}"/>, every replica must ask at the same point
     /// of its build.
     /// </summary>
-    internal (ExchangeCoordinator<T> Coordinator, int Worker, CancellationToken Abort)? Rendezvous<T>()
+    internal (ExchangeCoordinator<T> Coordinator, int Worker, CancellationToken Abort)? Rendezvous<T>(string label = "rendezvous")
     {
         if (_parallel is null || _parallel.Workers <= 1)
         {
@@ -344,7 +344,7 @@ public sealed class CircuitBuilder
         }
 
         var workers = _parallel.Workers;
-        return (_parallel.NextCoordinator(() => new ExchangeCoordinator<T>(workers)), _parallel.WorkerId, _parallel.Abort);
+        return (_parallel.NextCoordinator(() => new ExchangeCoordinator<T>(workers, label)), _parallel.WorkerId, _parallel.Abort);
     }
 
     /// <summary>
@@ -373,7 +373,7 @@ public sealed class CircuitBuilder
 
         var workers = _parallel.Workers;
         var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(workers));
+            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(workers, "broadcast"));
         var output = new Stream<ZSet<TRow, TWeight>>(ZSet<TRow, TWeight>.Empty);
         _root.AddOperator(new BroadcastExchangeOp<TRow, TWeight>(
             input, output, coordinator, _parallel.WorkerId, _parallel.Abort));
@@ -413,7 +413,7 @@ public sealed class CircuitBuilder
 
         var workers = _parallel.Workers;
         var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(workers));
+            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(workers, "exchange-index"));
         var output = new Stream<IndexedZSet<TKey, TRow, TWeight>>(
             IndexedZSet<TKey, TRow, TWeight>.Empty);
         _root.AddOperator(new ExchangeIndexOp<TKey, TRow, TWeight>(
@@ -451,7 +451,7 @@ public sealed class CircuitBuilder
 
         var workers = _parallel.Workers;
         var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(workers));
+            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(workers, "exchange-index-step"));
         var output = new Stream<IndexedZSet<TKey, TRow, TWeight>>(
             IndexedZSet<TKey, TRow, TWeight>.Empty);
         _root.AddOperator(new ExchangeIndexStepOp<TKey, TIn, TRow, TWeight>(
@@ -500,7 +500,7 @@ public sealed class CircuitBuilder
 
         var workers = _parallel.Workers;
         var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight>.DualBucket>(workers));
+            () => new ExchangeCoordinator<ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight>.DualBucket>(workers, "exchange-index-join"));
         var leftOutput = new Stream<IndexedZSet<TKey, TLeftRow, TWeight>>(
             IndexedZSet<TKey, TLeftRow, TWeight>.Empty);
         var rightOutput = new Stream<IndexedZSet<TKey, TRightRow, TWeight>>(

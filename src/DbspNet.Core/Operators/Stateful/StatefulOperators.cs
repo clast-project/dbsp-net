@@ -335,13 +335,13 @@ public static class StatefulOperators
     {
         ArgumentNullException.ThrowIfNull(builder);
         if (function == RankFunction.DenseRank
-            || builder.Rendezvous<long[]>() is not { } sizes)
+            || builder.Rendezvous<long[]>("range-rank-sizes") is not { } sizes)
         {
             return null;
         }
 
-        var samples = builder.Rendezvous<(List<StructuralRow> Rows, long Population)>()!.Value;
-        var route = builder.Rendezvous<(List<KeyValuePair<StructuralRow, Z64>>? Rows, Int128[] Nets)>()!.Value;
+        var samples = builder.Rendezvous<(List<StructuralRow> Rows, long Population)>("range-rank-samples")!.Value;
+        var route = builder.Rendezvous<(List<KeyValuePair<StructuralRow, Z64>>? Rows, Int128[] Nets)>("range-rank-route")!.Value;
         var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
         builder.AddRawOperator(new RangeRankOp(
             input, output, partitionOf, order, sortKeyOnly, function, WidenRank, snapshotCodec,

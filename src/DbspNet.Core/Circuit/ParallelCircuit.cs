@@ -62,6 +62,9 @@ public sealed class ParallelCircuit : IDisposable
     private long _finalTime;
     private bool _disposed;
 
+    // The exchange census's id for this circuit (docs/design-distributed.md, I0.1); 0 when it is off.
+    private readonly int _census;
+
     // A worker's status in the current dispatch (docs/design-robustness.md, Phase 3, "Hang detection"):
     // the worker moves it from Running when its job ends, the hang watch to Abandoned when it gives up on
     // the worker. Whichever moves it first wins, so an abandoned worker never touches the driver again.
@@ -90,6 +93,11 @@ public sealed class ParallelCircuit : IDisposable
             progress.Status = _status; // a worker in pressure relief at "done" can be abandoned
         }
         _stepJob = StepJob;
+        if (ExchangeCensus.Enabled)
+        {
+            _census = ExchangeCensus.NextCircuit();
+            ExchangeCensus.BeginCircuit(_census, replicas.Length, coordinators);
+        }
 
         if (replicas.Length == 1)
         {
@@ -363,6 +371,11 @@ public sealed class ParallelCircuit : IDisposable
         // A mid-tick fault means the replicas have diverged (some operators ran,
         // some did not); the run is unrecoverable.
         ThrowOnFailures("One or more workers threw while stepping the parallel circuit.");
+
+        if (ExchangeCensus.Enabled)
+        {
+            ExchangeCensus.EndTick(_census, _replicas[0].TickCount, _coordinators);
+        }
 
         // Every worker is parked between "done" and the next "go": combine the replicas' step-boundary
         // scalars (a LATENESS column's global max) here, on the driver, with no extra rendezvous. Empty
@@ -785,6 +798,11 @@ public sealed class ParallelCircuit : IDisposable
         }
 
         _disposed = true;
+
+        if (ExchangeCensus.Enabled && _fault is null)
+        {
+            ExchangeCensus.EndCircuit(_census, _coordinators);
+        }
 
         if (_barrier is not null)
         {

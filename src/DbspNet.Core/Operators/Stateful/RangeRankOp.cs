@@ -156,6 +156,10 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
         for (var j = 0; j < workers; j++)
         {
             _sizes.Publish(_worker, j, mine);
+            if (ExchangeCensus.Enabled)
+            {
+                _sizes.Count(_worker, j, (1, mine.Length * sizeof(long)));
+            }
         }
 
         _sizes.Wait(_abort);
@@ -223,6 +227,11 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
         for (var j = 0; j < workers; j++)
         {
             _route.Publish(_worker, j, (buckets[j], nets));
+            if (ExchangeCensus.Enabled)
+            {
+                var (sent, bytes) = ExchangeCensus.Measure(buckets[j]);
+                _route.Count(_worker, j, (sent, bytes < 0 ? -1 : bytes + (nets.Length * 16)));
+            }
         }
 
         _route.Wait(_abort);
@@ -299,6 +308,11 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
         for (var j = 0; j < _workers; j++)
         {
             _samples.Publish(_worker, j, sample);
+            if (ExchangeCensus.Enabled)
+            {
+                var (rows, bytes) = ExchangeCensus.MeasureRows(sample.Rows);
+                _samples.Count(_worker, j, (rows, bytes < 0 ? -1 : bytes + sizeof(long)));
+            }
         }
     }
 

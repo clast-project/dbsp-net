@@ -89,6 +89,10 @@ internal sealed class ExchangeStepOp<TIn, TKey, TWeight> : IOperator
         for (var j = 0; j < workers; j++)
         {
             _coordinator.Publish(_worker, j, buckets[j]!);
+            if (ExchangeCensus.Enabled)
+            {
+                _coordinator.Count(_worker, j, ExchangeCensus.Measure(buckets[j]));
+            }
         }
 
         if (profile)
