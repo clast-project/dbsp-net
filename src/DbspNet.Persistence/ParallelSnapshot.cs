@@ -63,6 +63,31 @@ public static class ParallelSnapshot
         int retainCount = 1,
         CancellationToken cancellationToken = default)
     {
+        try
+        {
+            return await WriteCoreAsync(circuit, fs, metadata, retainCount, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OutOfMemoryException oom) when (circuit is not null)
+        {
+            // Out of memory: the budget error, which poisons the circuit (docs/design-memory-limits.md, D1;
+            // D3 for a checkpoint: what it changed in memory is not shown atomic). An IOException stays
+            // retryable.
+            if (circuit.BudgetExceeded(DbspNet.Core.Circuit.MemoryBudgetPhase.Checkpoint, oom) is { } budget)
+            {
+                throw budget;
+            }
+
+            throw;
+        }
+    }
+
+    private static async ValueTask<int> WriteCoreAsync(
+        ParallelCircuit circuit,
+        ITableFileSystem fs,
+        IReadOnlyDictionary<string, string>? metadata,
+        int retainCount = 1,
+        CancellationToken cancellationToken = default)
+    {
         using var gcMode = CheckpointGcMode.Enter();
         ArgumentNullException.ThrowIfNull(circuit);
         ArgumentNullException.ThrowIfNull(fs);
@@ -204,6 +229,29 @@ public static class ParallelSnapshot
     /// plan/schema fingerprint mismatch.
     /// </exception>
     public static async ValueTask<int> ReadAsync(
+        ParallelCircuit circuit,
+        ITableFileSystem fs,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            return await ReadCoreAsync(circuit, fs, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OutOfMemoryException oom) when (circuit is not null)
+        {
+            // Out of memory: the budget error, which poisons the circuit (docs/design-memory-limits.md, D1;
+            // D3 for a checkpoint: what it changed in memory is not shown atomic). An IOException stays
+            // retryable.
+            if (circuit.BudgetExceeded(DbspNet.Core.Circuit.MemoryBudgetPhase.Restore, oom) is { } budget)
+            {
+                throw budget;
+            }
+
+            throw;
+        }
+    }
+
+    private static async ValueTask<int> ReadCoreAsync(
         ParallelCircuit circuit,
         ITableFileSystem fs,
         CancellationToken cancellationToken = default)

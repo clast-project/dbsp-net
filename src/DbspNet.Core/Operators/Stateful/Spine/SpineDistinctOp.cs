@@ -173,6 +173,9 @@ internal sealed class SpineDistinctOp<TKey, TWeight> : IOperator, ISnapshotable,
 
     public long RetainedRows => _trace.KeyCount;
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory => MemoryEstimate.Managed(_trace.BatchEntries);
+
     public long LastOutputRows => _output.LastCount;
 
     public long? GcFrontier => Metric.Frontier(_frontier);

@@ -232,6 +232,35 @@ public sealed class ProgramRunner
 
     private void Poison(Exception e) => _fault ??= e;
 
+    // docs/design-memory-limits.md, D1: an out-of-memory the circuit did not map itself (an ingest push,
+    // the runner's own work around a step, checkpoint or restore) becomes the budget error, which poisons
+    // the program; either way the runner is poisoned with what it returns.
+    private Exception PoisonWith(Exception e, DbspNet.Core.Circuit.MemoryBudgetPhase phase)
+    {
+        var fault = e;
+        if (e is OutOfMemoryException oom)
+        {
+            try
+            {
+                fault = _program.BudgetExceeded(phase, oom) ?? e;
+            }
+#pragma warning disable CA1031 // the original stays the fault if the report cannot be built
+            catch (Exception)
+#pragma warning restore CA1031
+            {
+            }
+        }
+
+        Poison(fault);
+        return fault;
+    }
+
+    /// <summary>
+    /// The stateful operators' resident-bytes estimates, largest first (docs/design-memory-limits.md, D4):
+    /// summed over a parallel program's workers, from counts, never a heap walk. Read between batches.
+    /// </summary>
+    public IReadOnlyList<DbspNet.Core.Circuit.OperatorMemory> OperatorMemory() => _program.CollectMemory();
+
     /// <summary>
     /// Wire connectors to a compiled program: validate each input source against the
     /// program's declared table schema, and bind each output connector to its view's
@@ -344,7 +373,11 @@ public sealed class ProgramRunner
         catch (Exception e)
         {
             // A restore that failed part-way has loaded some operators and replayed some ticks.
-            Poison(e);
+            if (PoisonWith(e, DbspNet.Core.Circuit.MemoryBudgetPhase.Restore) is var fault && !ReferenceEquals(fault, e))
+            {
+                throw fault;
+            }
+
             throw;
         }
     }
@@ -462,7 +495,12 @@ public sealed class ProgramRunner
         }
         catch (Exception e)
         {
-            _fault = e;
+            _fault = null;
+            if (PoisonWith(e, DbspNet.Core.Circuit.MemoryBudgetPhase.Restore) is var fault && !ReferenceEquals(fault, e))
+            {
+                throw fault;
+            }
+
             throw;
         }
     }
@@ -631,19 +669,33 @@ public sealed class ProgramRunner
             }
         }
 
-        var offsets = _inputs
-            .Select(b => new SourceCheckpoint(b.Connector.Name, b.Cursor.Serialize()))
-            .ToList();
-        await _program.SaveCheckpointAsync(_checkpoint, offsets, cancellationToken).ConfigureAwait(false);
-        _checkpointedTick = _program.TickCount;
-
-        // The snapshot covers every tick so far, journaled or not; drop what it supersedes.
-        _pendingTicks.Clear();
-        _batchesSinceSnapshot = 0;
-        _sinceSnapshot.Restart();
-        if (_journal is not null)
+        try
         {
-            await _journal.TruncateThroughAsync(_checkpointedTick, cancellationToken).ConfigureAwait(false);
+            var offsets = _inputs
+                .Select(b => new SourceCheckpoint(b.Connector.Name, b.Cursor.Serialize()))
+                .ToList();
+            await _program.SaveCheckpointAsync(_checkpoint, offsets, cancellationToken).ConfigureAwait(false);
+            _checkpointedTick = _program.TickCount;
+
+            // The snapshot covers every tick so far, journaled or not; drop what it supersedes.
+            _pendingTicks.Clear();
+            _batchesSinceSnapshot = 0;
+            _sinceSnapshot.Restart();
+            if (_journal is not null)
+            {
+                await _journal.TruncateThroughAsync(_checkpointedTick, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (DbspNet.Core.Circuit.DbspMemoryBudgetException e)
+        {
+            // docs/design-memory-limits.md, D3: out of memory in a checkpoint poisons (the store poisoned
+            // the program already). An IOException is not caught here, and stays retryable.
+            Poison(e);
+            throw;
+        }
+        catch (OutOfMemoryException e)
+        {
+            throw PoisonWith(e, DbspNet.Core.Circuit.MemoryBudgetPhase.Checkpoint);
         }
     }
 
@@ -836,7 +888,12 @@ public sealed class ProgramRunner
                 }
                 catch (Exception e) when (touched)
                 {
-                    Poison(e);
+                    // A serial program's push runs here, outside any step: its out-of-memory is mapped here.
+                    if (PoisonWith(e, DbspNet.Core.Circuit.MemoryBudgetPhase.Ingest) is var fault && !ReferenceEquals(fault, e))
+                    {
+                        throw fault;
+                    }
+
                     throw;
                 }
                 finally
@@ -911,7 +968,11 @@ public sealed class ProgramRunner
         }
         catch (Exception e)
         {
-            Poison(e);
+            if (PoisonWith(e, DbspNet.Core.Circuit.MemoryBudgetPhase.Step) is var fault && !ReferenceEquals(fault, e))
+            {
+                throw fault;
+            }
+
             throw;
         }
     }

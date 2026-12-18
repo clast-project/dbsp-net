@@ -464,6 +464,9 @@ public sealed class DbspNetEngine
         }
     }
 
+    /// <summary>Operators <see cref="GetStats"/> lists by resident bytes.</summary>
+    internal const int StatsTopOperators = 10;
+
     /// <summary>Point-in-time stats — for polling / observability.</summary>
     public EngineStats GetStats()
     {
@@ -493,7 +496,11 @@ public sealed class DbspNetEngine
                 // Counters, safe to read during a batch; not from a program a recovery is building.
                 IngestErrors: _recovery is not { IsCompleted: false }
                     ? _runner?.IngestErrorStats().Select(s => new TableIngestStat(s.Table, s.IngestErrors, s.LateRows, s.LastError)).ToList()
-                    : null);
+                    : null,
+
+                // The largest operators by resident bytes (docs/design-memory-limits.md, D4): between batches
+                // only, as the outputs, since the estimate reads the state the step changes.
+                Memory: readable && !batchRunning ? _runner?.OperatorMemory().Take(StatsTopOperators).ToList() : null);
         }
     }
 

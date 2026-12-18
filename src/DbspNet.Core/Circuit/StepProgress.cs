@@ -120,6 +120,9 @@ internal sealed class WorkerProgress
         Volatile.Write(ref _version, _version + 2);
     }
 
+    /// <summary>The operator in flight now (-1: none), as the worker's own thread last wrote it.</summary>
+    internal int OperatorIndex => _op;
+
     /// <summary>Operator <paramref name="op"/> is about to step.</summary>
     internal void Operator(int op)
     {
@@ -254,7 +257,7 @@ internal sealed class WorkerProgress
         return new WorkerPosition(Worker, stepping ? ticks + 1 : ticks, op, name, view, state, seconds);
     }
 
-    private static string OperatorKind(IOperator op)
+    internal static string OperatorKind(IOperator op)
     {
         if (op is IIntrospectable m)
         {

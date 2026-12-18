@@ -163,6 +163,9 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
         }
     }
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory => _store is { } store ? store.Memory : MemoryEstimate.Managed(RetainedRows);
+
     public long LastOutputRows => _output.LastCount;
 
     public long? GcFrontier => null;

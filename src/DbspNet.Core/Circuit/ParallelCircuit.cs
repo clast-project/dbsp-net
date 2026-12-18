@@ -60,6 +60,9 @@ public sealed class ParallelCircuit : IDisposable
     private volatile bool _stopping;
     private Exception? _fault;
     private DbspHangException? _hang;
+
+    // The memory-budget report's slots, allocated with the circuit (docs/design-memory-limits.md, D4).
+    private readonly MemoryBudgetReport _budgetReport;
     private int _abandoned;
     private long _finalTick;
     private long _finalTime;
@@ -89,6 +92,7 @@ public sealed class ParallelCircuit : IDisposable
         _reductions = reductions;
         _abort = abort;
         _stepErrors = new Exception?[replicas.Length];
+        _budgetReport = new MemoryBudgetReport(replicas.Length);
         _progress = replicas.Select(r => r.Progress).ToArray();
         _status = new int[replicas.Length];
         foreach (var progress in _progress)
@@ -357,6 +361,15 @@ public sealed class ParallelCircuit : IDisposable
             }
             catch (Exception e)
             {
+                // Out of memory: the budget error (docs/design-memory-limits.md, D1). The replica recorded
+                // where it failed in its own catch.
+                if (e is OutOfMemoryException oom
+                    && MemoryBudget.Exceeded(MemoryBudgetPhase.Step, oom, _replicas, _budgetReport) is { } budget)
+                {
+                    _fault = budget;
+                    throw budget;
+                }
+
                 _fault = e;
                 throw;
             }
@@ -373,7 +386,7 @@ public sealed class ParallelCircuit : IDisposable
 
         // A mid-tick fault means the replicas have diverged (some operators ran,
         // some did not); the run is unrecoverable.
-        ThrowOnFailures("One or more workers threw while stepping the parallel circuit.");
+        ThrowOnFailures("One or more workers threw while stepping the parallel circuit.", MemoryBudgetPhase.Step);
 
         if (ExchangeCensus.Enabled)
         {
@@ -426,6 +439,14 @@ public sealed class ParallelCircuit : IDisposable
             }
             catch (Exception e)
             {
+                _replicas[0].CaptureFaultSite(e);
+                if (e is OutOfMemoryException oom
+                    && MemoryBudget.Exceeded(MemoryBudgetPhase.DataParallelJob, oom, _replicas, _budgetReport) is { } budget)
+                {
+                    _fault = budget;
+                    throw budget;
+                }
+
                 _fault = e;
                 throw;
             }
@@ -434,7 +455,7 @@ public sealed class ParallelCircuit : IDisposable
         }
 
         Dispatch(worker => job(worker, _phaseSync!));
-        ThrowOnFailures("One or more workers threw while running a data-parallel job.");
+        ThrowOnFailures("One or more workers threw while running a data-parallel job.", MemoryBudgetPhase.DataParallelJob);
     }
 
     /// <summary>
@@ -585,14 +606,22 @@ public sealed class ParallelCircuit : IDisposable
         }
     }
 
-    /// <summary>Poison the run and rethrow if the last dispatch recorded any fault.</summary>
-    private void ThrowOnFailures(string message)
+    /// <summary>Poison the run and rethrow if the last dispatch recorded any fault. A worker out of
+    /// memory (and no hang) makes the fault one <see cref="DbspMemoryBudgetException"/> over every worker
+    /// (docs/design-memory-limits.md, D1), whose report names what the others' faults were.</summary>
+    private void ThrowOnFailures(string message, MemoryBudgetPhase phase)
     {
         var failures = CollectFailures();
         if (_hang is { } hang)
         {
             // The hang is the root; the cancellations it caused are not.
             failures = [hang, .. failures?.Where(e => e is not OperationCanceledException) ?? []];
+        }
+        else if (failures is not null && FirstOutOfMemory(failures) is { } oom
+            && MemoryBudget.Exceeded(phase, oom, _replicas, _budgetReport) is { } budget)
+        {
+            _fault = budget;
+            throw budget;
         }
 
         if (failures is not null)
@@ -601,6 +630,39 @@ public sealed class ParallelCircuit : IDisposable
             _fault = fault;
             throw fault;
         }
+    }
+
+    private static OutOfMemoryException? FirstOutOfMemory(List<Exception> failures)
+    {
+        foreach (var e in failures)
+        {
+            if (e is OutOfMemoryException oom)
+            {
+                return oom;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// A checkpoint or restore of this circuit ran out of memory: poison it with the budget error, and
+    /// return that for the caller to throw (docs/design-memory-limits.md, D1, D3). Null when even the
+    /// exception could not be allocated: the caller rethrows the original, which poisons it instead.
+    /// </summary>
+    internal DbspMemoryBudgetException? BudgetExceeded(MemoryBudgetPhase phase, OutOfMemoryException oom)
+    {
+        var budget = MemoryBudget.Exceeded(phase, oom, _replicas, _budgetReport);
+        Interlocked.CompareExchange(ref _fault, (Exception?)budget ?? oom, null);
+        return budget;
+    }
+
+    /// <summary>The stateful operators' resident-bytes estimates summed over the workers, largest first
+    /// (docs/design-memory-limits.md, D4). Read between steps only.</summary>
+    public IReadOnlyList<OperatorMemory> CollectMemory()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return MemoryBudget.Collect(_replicas);
     }
 
     /// <summary>
@@ -742,6 +804,9 @@ public sealed class ParallelCircuit : IDisposable
                     AbandonedReturned(replica);
                     return;
                 }
+
+                // Where it failed, before progress.End() below resets it (docs/design-memory-limits.md, D4).
+                replica.CaptureFaultSite(ex);
 
                 // Record, then trip the abort so any peers parked on an exchange
                 // (or this job's inter-phase) barrier are released — they would

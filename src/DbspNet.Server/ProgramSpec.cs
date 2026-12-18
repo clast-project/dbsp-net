@@ -86,11 +86,14 @@ public sealed record OutputStat(string View, long Rows, string Status = "success
 /// <param name="IngestErrors">Per source table: its ingest errors (row errors plus rejected batches), its
 /// LATENESS-dropped rows and its last error message, since deploy or the last recovery
 /// (docs/design-data-errors.md, "Counters").</param>
+/// <param name="Memory">The largest stateful operators by an estimate of their resident bytes, summed over
+/// the workers, with their spilled bytes apart (docs/design-memory-limits.md, D4). Between batches only.</param>
 public sealed record EngineStats(
     bool Deployed, bool BatchRunning, long TickCount, IReadOnlyList<OutputStat> Outputs,
     bool Poisoned = false, string? Fault = null,
     IReadOnlyList<DbspNet.Core.Circuit.WorkerPosition>? Progress = null, long AbandonedWorkers = 0,
-    IReadOnlyList<TableIngestStat>? IngestErrors = null);
+    IReadOnlyList<TableIngestStat>? IngestErrors = null,
+    IReadOnlyList<DbspNet.Core.Circuit.OperatorMemory>? Memory = null);
 
 /// <summary>One source table's ingest errors in <see cref="EngineStats"/>.</summary>
 public sealed record TableIngestStat(string Table, long IngestErrors, long LateRows, string? LastError);

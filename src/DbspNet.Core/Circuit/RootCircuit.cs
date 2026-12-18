@@ -256,13 +256,19 @@ public sealed class RootCircuit
         {
             if (_operators[i] is IIntrospectable m)
             {
+                var memory = m.Memory;
                 stats.Add(new OperatorStat(
-                    i, m.MetricName, m.RetainedRows, m.LastOutputRows, m.GcFrontier, m.GcDroppedTotal));
+                    i, m.MetricName, m.RetainedRows, m.LastOutputRows, m.GcFrontier, m.GcDroppedTotal,
+                    memory.ResidentBytes, memory.SpilledBytes, OperatorLabel(i)));
             }
         }
 
         return stats;
     }
+
+    /// <summary>The stateful operators' resident-bytes estimates, largest first (docs/design-memory-limits.md,
+    /// D4): cheap, from counts, never a heap walk. Read between steps.</summary>
+    public IReadOnlyList<OperatorMemory> CollectMemory() => MemoryBudget.Collect(_self);
 
     /// <summary>
     /// Build a circuit by running <paramref name="configure"/> against a
@@ -283,6 +289,8 @@ public sealed class RootCircuit
         ArgumentNullException.ThrowIfNull(configure);
         var circuit = new RootCircuit();
         circuit.Progress = new WorkerProgress(circuit, parallel?.WorkerId ?? 0);
+        circuit.IsReplica = parallel is not null;
+        circuit._self = [circuit];
         configure(new CircuitBuilder(circuit, parallel));
         return circuit;
     }
@@ -323,7 +331,18 @@ public sealed class RootCircuit
             {
                 // Fail-stop (docs/design-robustness.md, Phase 3): the operators before the fault have
                 // stepped and the rest have not, and the tick's input is consumed. No later step or
-                // checkpoint may run on that state.
+                // checkpoint may run on that state. Where it failed is recorded first (D4).
+                CaptureFaultSite(e);
+
+                // Out of memory: the budget error, with its report (docs/design-memory-limits.md, D1). A
+                // parallel replica's is built by its ParallelCircuit, over every worker.
+                if (!IsReplica && e is OutOfMemoryException oom
+                    && MemoryBudget.Exceeded(MemoryBudgetPhase.Step, oom, _self, _budgetReport) is { } budget)
+                {
+                    _fault = budget;
+                    throw budget;
+                }
+
                 _fault = e;
                 throw;
             }
@@ -344,6 +363,85 @@ public sealed class RootCircuit
     }
 
     private Exception? _fault;
+
+    // The memory-budget report's slots (docs/design-memory-limits.md, D4), allocated with the circuit, and
+    // this circuit as the one-replica list the report reads.
+    private readonly MemoryBudgetReport _budgetReport = new(1);
+    private RootCircuit[] _self = [];
+
+    /// <summary>A replica of a <see cref="ParallelCircuit"/>, which builds the memory-budget report over
+    /// all its workers.</summary>
+    internal bool IsReplica { get; private set; }
+
+    /// <summary>Where this circuit was when a step, checkpoint or restore of it faulted (D4).</summary>
+    internal FaultSite FaultSite { get; } = new();
+
+    /// <summary>Record where this circuit's step is, as its own thread last wrote it, for a fault's report:
+    /// before anything resets the position.</summary>
+    internal void CaptureFaultSite(Exception fault)
+    {
+        var op = Progress.OperatorIndex;
+        FaultSite.Capture(op, op >= 0 ? TickCount + 1 : TickCount, fault);
+    }
+
+    /// <summary>
+    /// A checkpoint, restore or ingest of this (serial) circuit ran out of memory: poison it with the budget
+    /// error, and return that for the caller to throw (docs/design-memory-limits.md, D1, D3). Null when even
+    /// the exception could not be allocated: the caller rethrows the original, and the circuit is poisoned
+    /// with that.
+    /// </summary>
+    internal DbspMemoryBudgetException? BudgetExceeded(MemoryBudgetPhase phase, OutOfMemoryException oom)
+    {
+        var budget = MemoryBudget.Exceeded(phase, oom, _self, _budgetReport);
+        Interlocked.CompareExchange(ref _fault, (Exception?)budget ?? oom, null);
+        return budget;
+    }
+
+    /// <summary>Poison this circuit with <paramref name="fault"/> (the first fault wins).</summary>
+    internal void Poison(Exception fault) => Interlocked.CompareExchange(ref _fault, fault, null);
+
+    // The first tick in flight, if it is one: a failed first tick's streams are released through its
+    // readers, as no plan exists yet. Cleared when the tick completes.
+    private StreamRelease.FirstTick? _firstTickInFlight;
+
+    /// <summary>
+    /// After a failed step (docs/design-memory-limits.md, D4): drop every forward stream's value, so the
+    /// failed step's deltas are no longer rooted through <see cref="Stream{T}.Current"/>. The circuit is
+    /// poisoned, so nothing reads them again. Allocates nothing. With stream release off there is no plan,
+    /// and the values stay.
+    /// </summary>
+    internal void DropStepValues()
+    {
+        try
+        {
+            if (_release is { } plan)
+            {
+                foreach (var streams in plan)
+                {
+                    foreach (var stream in streams)
+                    {
+                        stream.Release();
+                    }
+                }
+            }
+            else if (_firstTickInFlight is { } first)
+            {
+                foreach (var stream in first.Readers.ByStream.Keys)
+                {
+                    // Not an input's or output's handle stream, which a host reads.
+                    if (!stream.Pinned)
+                    {
+                        stream.Release();
+                    }
+                }
+            }
+        }
+#pragma warning disable CA1031 // best effort: the report still follows
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+        }
+    }
 
     /// <summary>Where this circuit is in its step (docs/design-robustness.md, Phase 3, "Hang
     /// detection"): written at each operator boundary, read by the hang watch and <c>/stats</c>.</summary>
@@ -456,6 +554,7 @@ public sealed class RootCircuit
         first?.QueueInputs();
         var outerFirst = StreamRelease.CurrentFirstTick;
         StreamRelease.CurrentFirstTick = first;
+        _firstTickInFlight = first;
         try
         {
             for (var i = 0; i < _operators.Count; i++)
@@ -491,6 +590,7 @@ public sealed class RootCircuit
             StreamRelease.CurrentFirstTick = outerFirst;
         }
 
+        _firstTickInFlight = null;
         if (first is not null)
         {
             StreamRelease.ReleasedInFirstTick = first.Released;

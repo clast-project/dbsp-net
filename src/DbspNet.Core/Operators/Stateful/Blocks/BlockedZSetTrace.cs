@@ -56,6 +56,8 @@ internal sealed class BlockedZSetTrace : IRowTrace<StructuralRow, Z64>
         }
     }
 
+    public MemoryEstimate Memory => Trace.Memory;
+
     private void EnsureCounted()
     {
         if (_count >= 0)

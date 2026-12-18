@@ -119,7 +119,7 @@ internal sealed class TraceBlock : ITraceBlock
     internal BlockStamp Stamp => _stamp;
 
     /// <summary>The block's bytes as held in memory: the message and the offsets.</summary>
-    internal long ResidentBytes => _bytes.Length + ((long)_offsets.Length * 4) + ((long)(_valueHashes?.Length ?? 0) * 4);
+    public long ResidentBytes => _bytes.Length + ((long)_offsets.Length * 4) + ((long)(_valueHashes?.Length ?? 0) * 4);
 
     private void Touch()
     {

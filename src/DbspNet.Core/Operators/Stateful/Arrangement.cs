@@ -77,6 +77,9 @@ internal sealed class ArrangeOp<TKey, TValue, TWeight>
 
     public long RetainedRows => _trace.Current.GroupCount;
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory => MemoryEstimate.Managed(_trace.Current.GroupCount);
+
     // The arrangement has no output stream — it is read by reference, not piped.
     public long LastOutputRows => 0;
 

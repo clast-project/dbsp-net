@@ -41,6 +41,8 @@ internal sealed class BlockedGroupTrace : IGroupTrace<StructuralRow, StructuralR
 
     public int GroupCount => Trace.GroupCount;
 
+    public MemoryEstimate Memory => Trace.Memory;
+
     public void Idle() => Trace.Freeze();
 
     public ValueTask SaveAsync(

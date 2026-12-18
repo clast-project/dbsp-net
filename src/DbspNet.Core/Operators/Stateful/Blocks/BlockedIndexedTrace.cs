@@ -838,6 +838,37 @@ internal sealed class BlockedIndexedTrace
     /// <summary>Entries in managed levels, waiting to freeze (the residency census).</summary>
     internal long ManagedEntries => _managedEntries;
 
+    /// <summary>
+    /// The trace's resident-bytes estimate (docs/design-memory-limits.md, D4): its runs' blocks, in memory
+    /// or spilled, plus its managed entries at the average encoded bytes per entry of those blocks
+    /// (<see cref="Circuit.MemoryEstimate.DefaultEntryBytes"/> when it has none). O(blocks), allocates
+    /// nothing; read between steps, or with the circuit's workers parked.
+    /// </summary>
+    internal Circuit.MemoryEstimate Memory
+    {
+        get
+        {
+            long resident = 0, spilled = 0, entries = 0;
+            var runs = _runs;
+            for (var r = 0; r < runs.Count; r++)
+            {
+                var run = runs[r];
+                entries += run.Entries;
+                var blocks = run.Blocks;
+                for (var b = 0; b < blocks.Length; b++)
+                {
+                    resident += blocks[b].ResidentBytes;
+                    spilled += blocks[b].SpilledBytes;
+                }
+            }
+
+            var perEntry = entries > 0 && resident + spilled > 0
+                ? Math.Max(1, (resident + spilled) / entries)
+                : Circuit.MemoryEstimate.DefaultEntryBytes;
+            return new Circuit.MemoryEstimate(resident, _managedEntries, _managedEntries * perEntry, spilled, entries);
+        }
+    }
+
     /// <summary>Runs, newest first (checkpoints).</summary>
     internal IReadOnlyList<Run> Runs => _runs;
 

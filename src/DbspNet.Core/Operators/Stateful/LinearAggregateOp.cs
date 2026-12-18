@@ -260,6 +260,9 @@ internal sealed class LinearAggregateOp<TKey, TValue, TOut> : IOperator, ISnapsh
 
     public long RetainedRows => _groups.Count;
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory => MemoryEstimate.Managed(_groups.Count);
+
     public long LastOutputRows => _output.LastCount;
 
     public long? GcFrontier => Metric.Frontier(_frontier);

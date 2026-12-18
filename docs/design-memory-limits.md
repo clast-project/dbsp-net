@@ -5,8 +5,11 @@ container memory limit, the engine either stays inside the budget by spilling, o
 with a "memory budget exceeded" error that names the largest operators. It must never be
 OOM-killed mid-checkpoint. Validate at TPC-DI SF100 and on the extended TPC-DS cases of issue #2.
 
-Status: **decided 2026-12-17, except D9** ("Decision", below). Nothing is built. Survey taken
-2026-12-17 on `main` @ `1610d4a`; Feldera read at `origin/main` @ `78afc9077`.
+Status: **decided, except D9** ("Decision", below: D1, D3, D7 on 2026-12-17; D2's residual window
+accepted and D4, D5, D8 confirmed on 2026-12-18). **PR 1 built (2026-12-18): D1, D3, D4** (§6). PR 2
+(D2, D5) and PR 3 (D8) are to come. Survey taken 2026-12-17 on `main` @ `1610d4a`; Feldera read at
+`origin/main` @ `78afc9077`. §1 describes the code before the build, with corrections the build made
+marked as such.
 
 The survey is read from the code, with the runs already recorded in
 [design-bounded-memory.md](design-bounded-memory.md) (xt runs, §3c–§5.59) as the run evidence. No
@@ -69,7 +72,8 @@ Memory runs out in one of three ways:
   - The message is opaque: a stack. The one exception is a block load, which rethrows as
     `InsufficientMemoryException` with the block's size and the heap figures (§5.37/§5.38). Nothing
     names an operator. A parallel step's `AggregateException` holds the OOM of whichever workers
-    hit it.
+    hit it. *(Since PR 1: a `DbspMemoryBudgetException` with the D4 report, one per step at any W;
+    §6.)*
   - Recovery recompiles and replays, so it will usually fail the same way.
   - An OOM inside a static constructor leaves that type broken for the life of the process, so
     in-process recovery after a real OOM is not fully trustworthy. The monitor's sentinel finalizer
@@ -103,13 +107,15 @@ Memory runs out in one of three ways:
   - No test runs under a real memory cap.
 - **A managed OOM (a) thrown mid-checkpoint does not poison.** `CheckpointAsync` has no catch, and
   the next commit retries, as Feldera does ("checkpoint failures are not fatal"). That retry rule
-  is tested for `IOException` at file-mutation points (ENOSPC) only.
+  is tested for `IOException` at file-mutation points (ENOSPC) only. *(Since PR 1 it poisons, per
+  D3; an `IOException` still retries. §6 records what a poisoned checkpoint leaves.)*
   - A checkpoint also mutates in-memory state: it freezes managed levels, flushes window write-back
     into records, binds spilled bodies to the checkpoint's copies at commit, and pins runs. An OOM
     can strike between any two allocations, not only at I/O. Whether each of those mutations is
     atomic under an arbitrary throw is **unverified**.
-- **During a restore,** a managed OOM poisons (a restore that fails part-way already does), and
-  `RecoverAsync` retries it. A kill during restore loops like a kill during a checkpoint.
+- **During a restore,** a managed OOM poisons the runner (a restore that fails part-way already
+  does), and `RecoverAsync` retries it. It did not poison the circuit itself; since PR 1 it does. A
+  kill during restore loops like a kill during a checkpoint.
 
 ### 1.4 Getting into fail-stop, and naming operators
 
@@ -120,8 +126,12 @@ Memory runs out in one of three ways:
     barrier wait slices (`WaitRelieving`), the two places pressure already acts.
 - **What we can name today:**
   - **`WorkerProgress`** (hang detection): each worker's operator in flight (kind and view). Free.
-  - **`CollectStats` / `OperatorStat`**: retained **rows** per stateful operator, not bytes. Cheap
-    to read.
+  - **`CollectStats` / `OperatorStat`**: retained **rows** per stateful operator, not bytes. ~~Cheap
+    to read.~~ **Corrected by the build:** not for every operator. A blocked trace's `GroupCount`
+    materializes the trace, a blocked Z-set trace counts its rows by streaming every block, and a
+    spine trace merges its batches to count. None can run at an OOM. The D4 estimate therefore reads
+    counts the state already keeps (each run's entries, each block's byte length, a spine's batch
+    sizes) and never `RetainedRows`.
   - **The per-operator profiler** (`DBSPNET_PROFILE`): wall time and bytes allocated per operator.
     Only when profiling is on.
   - **`CollectStateFootprint`** (`DBSPNET_STATE_ATTRIBUTION`): bytes by operator, view and role. It
@@ -129,7 +139,7 @@ Memory runs out in one of three ways:
     at an OOM**.
   - **Blocks** know their byte lengths (`ResidentBytes` on block-backed deltas, `FlushedBytes`, the
     cache's accounting), and traces know their managed entry counts. Nothing rolls these up per
-    operator yet.
+    operator yet. *(Since PR 1: `IIntrospectable.Memory`, §6.)*
 
 ### 1.5 Testing without Docker
 
@@ -402,6 +412,13 @@ Curt, 2026-12-17:
 - D6 was not questioned and stands as proposed. D2, D4, D5 and D8 were not questioned either, but
   were revised after review (§5). Confirm them when the build starts.
 
+Curt, 2026-12-18:
+
+- **D2: the residual kernel-kill window is accepted** until the output-streaming follow-on (#71)
+  lands. The write-time margin narrows the window; it does not close it.
+- **D4, D5 and D8: confirmed as written.**
+- Every decision but D9 is now settled. D9 stays open, and the build does not wait for it.
+
 ## 5. Review (PR #70, 2026-12-17)
 
 Copilot's comments (seven in round 1, one in round 2), each checked against the code:
@@ -427,3 +444,86 @@ Copilot's comments (seven in round 1, one in round 2), each checked against the 
   output to the sink as the follow-on that removes the whole-view build.
 - **A kill must not pass the gate (accepted).** D8 and D9 now fail on any kill under default
   settings. The deliberate-kill test is a recovery test, not acceptance.
+
+## 6. Build
+
+The build is three PRs: **PR 1**, D1, D3 and D4 (built 2026-12-18); **PR 2**, D2 and D5; **PR 3**, D8's
+crash-child matrix, the Linux cgroup gate and the mutants.
+
+### 6.1 PR 1: the budget error, poison, the report
+
+**Where an OOM becomes `DbspMemoryBudgetException`** (`OutOfMemoryException`, and
+`InsufficientMemoryException`, which derives from it):
+
+| site | phase | how it poisons |
+|---|---|---|
+| `RootCircuit.Step` (a serial circuit) | Step | its catch sets the fault, as for any step fault |
+| `ParallelCircuit.Step` and `RunDataParallel`, W=1 (inline) | Step / DataParallelJob | the same catch |
+| `ParallelCircuit` W>1: `WorkerLoop`'s catch records each worker's position; `ThrowOnFailures` maps | Step / DataParallelJob | one budget error for the step (not an `AggregateException`), unless a hang is the root |
+| `Snapshot.WriteAsync`, `ParallelSnapshot.WriteAsync` (every checkpoint store goes through them) | Checkpoint | poisons the circuit (D3); `ProgramRunner.CheckpointAsync` poisons the runner |
+| `Snapshot.ReadAsync`, `ParallelSnapshot.ReadAsync` | Restore | poisons the circuit; `RestoreAsync`/`RecoverAsync` poison the runner |
+| `ProgramRunner`: a serial push (outside any step), input-less steps' accumulation, the runner's own checkpoint and restore work | Ingest / Step / Checkpoint / Restore | `PoisonWith`: an OOM the circuit did not map is mapped here |
+
+A replica's own `Step` does not map: its `ParallelCircuit` does, over every worker. An `IOException`
+in a checkpoint is not caught, and stays retryable (tested beside the OOM case).
+
+**The report** (D4). Each circuit allocates its slots when it is built: one position per worker, and
+the top five operators in arrays of fixed size. At the failure:
+
+1. each worker's position (operator, tick, whether it ran out of memory, failed otherwise, or was
+   stopped by the abort) is captured in its own catch, before `progress.End()` resets it. A checkpoint
+   or restore records which operator's save or load threw.
+2. the heap figures are read: the last collection's `GCMemoryInfo`, the pressure monitor's limit
+   (kept since PR 1 so it can be read without allocating), its last and peak use, level changes,
+   pushes and the entries they froze.
+3. every replica's forward stream values are dropped: the release plan's streams, or on a failed
+   first tick its readers' streams except handles. That frees the failed step's deltas. With stream
+   release off there is no plan, and they stay.
+4. the top five operators are summed over the workers from `IIntrospectable.Memory` (below).
+5. the message is formatted. If that runs out of memory, the fallback writes the phase, indices and
+   numbers into a buffer allocated with the first circuit; only the returned string is allocated, and
+   if even that fails, a constant. The original OOM is the inner exception either way.
+
+If even the exception cannot be allocated, the original OOM is rethrown and poisons instead.
+
+**The resident-bytes estimate.** `MemoryEstimate`: blocks in memory, plus managed entries times a
+per-trace average, with spilled bytes apart. The per-trace average is the trace's own blocks' encoded
+bytes per entry; a trace with no blocks uses 128 bytes per entry. That default is for ranking
+operators, not a measurement, and encoded bytes understate managed objects, so the managed term is
+low. A block reports its bytes in memory and, for a file block whose body is not loaded, its encoded
+length as spilled. The estimate is O(runs + blocks) and allocates nothing (tested). It is in
+`OperatorStat` (`ResidentBytes`, `SpilledBytes`, `View`), in `RootCircuit.CollectMemory` /
+`ParallelCircuit.CollectMemory` / `ProgramRunner.OperatorMemory`, and in `/stats` as `memory`: the
+top ten, between batches only (it reads state the step changes).
+
+**D6's text** is in every budget error's message, and so in the 409 that refuses the next batch (it
+embeds the fault's message): the same settings will likely fail again; raise the limit or turn on
+spilling first; after a real OOM a process restart is the safe recovery.
+
+### 6.2 What a poisoned checkpoint leaves (D3)
+
+`CheckpointAsync` had no catch, so the question was which in-memory changes a checkpoint makes before
+it fails. Poisoning makes their atomicity moot in process: the program is discarded, and recovery
+compiles a fresh one and restores from disk. What outlives the program:
+
+- **On disk:** the failed checkpoint's files are under a fresh prefix that no pointer names, so they
+  are orphans the next commit prunes, exactly as after an `IOException`.
+- **An OOM after the pointer moved** (the commit is on disk, but `CheckpointSession.Commit` has not
+  rebound the spilled bodies, and the runner has not truncated its journal): recovery restores the
+  committed snapshot, and the journal's older ticks are skipped (`ReadAfterAsync(tick)`). That is
+  consistent.
+- **Process-wide state:** the GC latency mode is restored by its scope. A pending cleanup task is keyed
+  by the store and awaited by the next checkpoint. The discarded program's block-cache entries and
+  spill leases are left as after any recovery; PR 1 does not change that, and did not examine it.
+
+### 6.3 Not in PR 1
+
+- **Output writes.** An OOM while building a view's output (`WriteOutputsAsync`) is not mapped. It
+  leaves state unchanged and retries, as before. D2 says a managed output that does not fit "fails
+  cleanly (D1)"; whether that write should raise the budget error, and whether it should poison
+  (D1 says the error poisons, but a write changes no state), is for PR 2, with D2's write-time
+  decision.
+- **A crash-child test under `GCHeapHardLimit`.** A real OOM is not reliably inside a step: the
+  child's own pushes allocate too. PR 3's matrix decides how to place it. PR 1's tests inject the OOM
+  at each site instead (`MemoryBudgetTests`).
+

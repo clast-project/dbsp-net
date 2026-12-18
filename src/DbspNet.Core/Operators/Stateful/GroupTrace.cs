@@ -38,6 +38,9 @@ internal interface IGroupTrace<TKey, TValue, TWeight>
 
     int GroupCount { get; }
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4): cheap, allocates nothing.</summary>
+    MemoryEstimate Memory { get; }
+
     /// <summary>A tick that brought this operator nothing (a blocked trace freezes then).</summary>
     void Idle();
 
@@ -68,6 +71,8 @@ internal sealed class ManagedGroupTrace<TKey, TValue, TWeight> : IGroupTrace<TKe
     public bool IsLazy => _trace.Current.IsCold;
 
     public int GroupCount => _trace.Current.GroupCount;
+
+    public MemoryEstimate Memory => MemoryEstimate.Managed(_trace.Current.GroupCount);
 
     public void Idle()
     {

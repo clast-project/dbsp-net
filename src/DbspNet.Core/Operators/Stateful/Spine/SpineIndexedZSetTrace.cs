@@ -644,6 +644,26 @@ public sealed class SpineIndexedZSetTrace<TKey, TValue, TWeight>
         }
     }
 
+    /// <summary>Entries across every batch of every level, without merging them (docs/design-memory-limits.md,
+    /// D4): an upper bound on the state, cheap enough for a memory report.</summary>
+    internal long BatchEntries
+    {
+        get
+        {
+            long n = 0;
+            for (var l = 0; l < _levels.Count; l++)
+            {
+                var level = _levels[l];
+                for (var b = 0; b < level.Count; b++)
+                {
+                    n += level[b].GroupCount;
+                }
+            }
+
+            return n;
+        }
+    }
+
     /// <summary>Number of levels currently allocated.</summary>
     public int LevelCount => _levels.Count;
 

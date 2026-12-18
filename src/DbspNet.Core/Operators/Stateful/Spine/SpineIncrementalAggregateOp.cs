@@ -358,6 +358,9 @@ internal sealed class SpineIncrementalAggregateOp<TKey, TValue, TOut> : IOperato
 
     public long RetainedRows => _trace.GroupCount;
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory => MemoryEstimate.Managed(_trace.BatchEntries);
+
     public long LastOutputRows => _output.LastCount;
 
     public long? GcFrontier => Metric.Frontier(_frontier);

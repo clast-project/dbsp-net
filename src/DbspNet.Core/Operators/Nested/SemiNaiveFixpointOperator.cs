@@ -98,6 +98,9 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
 
     public long RetainedRows => _r.Count;
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory => MemoryEstimate.Managed(_r.Count);
+
     public long LastOutputRows => _output.LastCount;
 
     public long? GcFrontier => null;

@@ -22,6 +22,9 @@ internal interface IRowTrace<TKey, TWeight>
     /// <summary>Rows held in memory (metrics).</summary>
     long RetainedRows { get; }
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4): cheap, allocates nothing.</summary>
+    MemoryEstimate Memory { get; }
+
     /// <summary>True while rows remain unread from a lazy restore.</summary>
     bool IsCold { get; }
 
@@ -63,6 +66,8 @@ internal sealed class ManagedRowTrace<TKey, TWeight> : IRowTrace<TKey, TWeight>
     public int Count => Trace.Count;
 
     public long RetainedRows => Trace.State.Count;
+
+    public MemoryEstimate Memory => MemoryEstimate.Managed(Trace.State.Count);
 
     public bool IsCold => Trace.IsCold;
 

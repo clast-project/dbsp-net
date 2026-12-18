@@ -27,6 +27,14 @@ internal interface ITraceBlock
     /// <summary>Whether the block's bytes are in memory (a file block may not have read them yet).</summary>
     bool Resident => true;
 
+    /// <summary>The block's bytes in memory now (docs/design-memory-limits.md, D4): its body's, or 0 for
+    /// a file block whose body is not loaded. A count, never a read.</summary>
+    long ResidentBytes => 0;
+
+    /// <summary>The block's bytes on disk and not in memory now: a file block's encoded length while its
+    /// body is not loaded, else 0.</summary>
+    long SpilledBytes => 0;
+
     /// <summary>Entries in the block.</summary>
     int Count { get; }
 
