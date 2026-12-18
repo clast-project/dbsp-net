@@ -31,19 +31,30 @@ The goal decides most of the options below, so it comes first.
 
 What we already know about G3: our in-process scaling ceiling at fine ticks is barrier
 coordination, not computation ([design-row-representation.md](design-row-representation.md) §15). An
-in-process barrier costs microseconds. A network round trip costs tens to hundreds of
-microseconds, and every exchange in a tick is a round trip. A program with 20 exchanges
-pays that 20 times per tick. A lockstep design is unlikely to make fine ticks faster, and
-G3 would need option D1(c).
+in-process barrier costs microseconds; a network hop costs tens to hundreds. How many hops
+sit on a tick's critical path depends on the progress model (D1):
+
+- **D1(a), central barrier per exchange:** each exchange costs a round trip to the driver
+  (two one-way hops) plus waiting for the slowest sender.
+- **D1(b), end markers per source:** each exchange costs one one-way hop (payload, then the
+  end marker) plus sender skew. Independent exchanges overlap; only exchanges that feed one
+  another add up along the critical path.
+
+So a program with 20 exchanges pays somewhere between its longest chain of dependent
+exchanges and 20 round trips per tick, depending on the model. Whether lockstep can serve
+G3 at all is what I0.2 measures; it should not be assumed either way.
 
 **Investigations**
 - **I0.1 Exchange volume and count per tick.** Count bytes and rows each exchange sends to
   each destination per tick, and exchanges per tick, on TPC-DI batches 1–3 (SF3, W=12) and
   a Nexmark query. The existing exchanges already count rows for sizing (`gatherRows`), and
   the codecs exist, so this is instrumentation only. It gives the network bill for G1/G2.
-- **I0.2 Latency budget.** From I0.1: exchanges per tick × an assumed RTT (50 µs same rack,
-  500 µs cross-zone) against today's step time. If the barrier term alone exceeds ~10% of
-  step on the target workload, the lockstep model needs rethinking for that workload.
+- **I0.2 Latency budget, per progress model.** From I0.1, and from the exchange dependency
+  graph of each program: for D1(a), exchanges per tick × an assumed RTT; for D1(b), the
+  longest chain of dependent exchanges × an assumed one-way latency. Use 25 µs one-way
+  (same rack) and 250 µs (cross-zone), against today's step time. If the D1(b) term alone
+  exceeds ~10% of step on the target workload, lockstep needs rethinking for that
+  workload, and D1(c) comes into play.
 - **I0.3 Target and bar.** Pick the workload and success bar, e.g. "TPC-DI SF100 batch 1
   completes on N machines that each have less memory than the working set", or "batch 1
   at SF10 on 2 machines is ≥1.6× one machine".
@@ -117,9 +128,11 @@ Where there is a current lean it is marked as a lean, to be tested, not a decisi
   not when every worker has finished sending.
 - **(c) Asynchronous dataflow with progress tracking** (Naiad/timely): no global tick
   barrier; operators run when their input frontier allows. Best for G3; a large rewrite of
-  the scheduler, and checkpointing needs aligned barriers (Flink-style).
+  the scheduler, and checkpoints need a consistent-cut protocol, since no tick boundary
+  is quiescent: aligned barriers, recording in-flight messages, or message logs (D11).
 
-Lean: (b). It costs little more than (a) and removes the per-exchange central round trip.
+Lean: (b). It costs little more than (a) and removes the per-exchange round trip to the
+driver.
 Investigation: I0.2 decides whether (c) is ever needed for the chosen goal.
 
 ### D2. Control plane: who drives ticks
@@ -172,11 +185,20 @@ it is neutral: B/ev (`w1profile`), TPC-DI batch-1 step at W=12, all gates green.
 
 ### D5. Flow control and memory for exchanges in flight
 
-- **(a) TCP backpressure plus a receive pump** that runs independently of workers, so all
-  workers sending at once can't deadlock.
-- **(b) Credit-based flow control** per (exchange, destination).
-- **(c) Receive into spillable buffers** counted by the memory budget (bounded memory),
-  combined with either of the above.
+**Requirement, whatever the option: receiving always makes progress.** An independent
+receive pump is not enough on its own. If its queues are bounded and full while every
+worker is blocked sending, the pumps stop draining and the cycle of waits is back. If its
+queues are unbounded, it can exhaust memory. At the memory limit, the receiver must still
+be able to accept or drain every incoming contribution, by spilling it or by never having
+been sent more than it reserved room for. If neither is possible, the tick fails with a
+budget error (D12) rather than hanging.
+
+- **(a) TCP backpressure plus an independent receive pump,** whose queues spill to disk
+  at the budget limit, so a full queue never stops the pump.
+- **(b) Credit-based flow control** per (exchange, destination): a sender sends only
+  what the receiver has reserved memory or spill space for.
+- **(c) Receive into spillable buffers** counted by the memory budget (bounded memory);
+  this is how (a) meets the requirement, and it combines with (b).
 
 Investigation: **I5.1** a skew test where one destination receives most of a tick, under
 a memory limit, in-process first (D14(b)).
@@ -204,8 +226,14 @@ or 1024 in-process.
 Process-level optimizations apply under (a) and (c): local delivery without encoding,
 combining collectives within a process first, sending a broadcast once per process. They
 must not change results or add a tick.
-Investigation: **I7.1** on the M4, 2 processes × 6 workers versus 1 × 12 on batch 1: the
-pure serialization and loopback tax.
+Investigations:
+- **I7.1 Encoding and loopback tax, standalone.** A microbenchmark: encode payloads
+  captured by I0.1, send them over loopback, decode, and compare with handing over the
+  object. Runs on today's code; it bounds the tax before anything is built.
+- **I7.2 The same circuit across processes.** On the M4, 2 processes × 6 workers versus
+  1 × 12 on batch 1. Needs the multiprocess backend (§4 step 3): today's
+  `ParallelCircuit.Build` puts every replica and mailbox in one address space, and two
+  independent six-worker circuits would not compute the twelve-worker workload.
 
 ### D8. Collectives and the clock
 
@@ -293,9 +321,14 @@ divergence into a clean startup error instead of a wrong answer.
 
 - **(a) Several processes on one host** over loopback, in CI.
 - **(b) In-process simulation:** several "process groups" in one process, joined by a
-  transport that really encodes, with injected delays, reordering, drops and crashes, and
-  a seed. Deterministic simulation in the FoundationDB style. Every bug reproduces from
-  a seed.
+  transport that really encodes, with injected delays, reordering, drops and crashes, all
+  drawn from a seed. A seed reproduces the **fault schedule**, not the whole run: worker
+  threads, the hang watch's wall-clock sampling and `MemoryPressure` changes (driven by
+  the GC) stay nondeterministic. Full FoundationDB-style determinism, where every bug
+  reproduces from a seed, would additionally need a deterministic scheduler for worker
+  threads, virtual time for the hang watch and timeouts, and pressure events injected
+  rather than observed. That is a possible later extension; the first version promises
+  only seeded fault injection.
 - **(c) Real multi-machine runs** for performance only.
 
 Oracles: distributed ≡ single-process on the existing oracles; crash loops extended to
@@ -321,8 +354,8 @@ stays offline), and availability (D10(b)/(c)).
 
 ## 4. Sequence
 
-0. **Investigations first, no refactor:** I0.1–I0.3 (goal and bar), I3.1, I7.1 can run on
-   today's code with instrumentation.
+0. **Investigations first, no refactor:** I0.1–I0.3 (goal and bar), I3.1 and I7.1 run on
+   today's code with instrumentation or a standalone benchmark. I7.2 waits for step 3.
 1. **Seams with single-process backends, behaviour unchanged:** an execution context with
    global and local worker counts (seam 1), the exchange contract (D4), explicit collectives
    including `RangeRankOp`'s (D8), and an audit of the ~89 worker-count checks. Gates:
@@ -330,7 +363,7 @@ stays offline), and availability (D10(b)/(c)).
 2. **In-process simulation backend (D14(b)):** encoded transport, completion, flow
    control, fencing and abort, all under a seeded fault injector. Distributed ≡ single
    process.
-3. **Multiprocess over TCP**, fixed membership, on one host, then two machines. Measure
+3. **Multiprocess over TCP**, fixed membership, on one host (I7.2), then two machines. Measure
    against the bar from I0.3.
 4. **Control plane and engine API** (D2), together with Phase 4a.
 5. **Checkpoint and recovery** (D10(a), D11(a)).
