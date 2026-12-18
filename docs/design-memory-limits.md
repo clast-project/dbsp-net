@@ -146,8 +146,11 @@ few hundred MiB to a few GiB.
 
 #### Probe (2026-12-17)
 
-**The cgroup cap works on both hosted Linux runners.** Run:
-<https://github.com/clast-project/dbsp-net/actions/runs/50215464861> (PR #73,
+**The cgroup cap works on both hosted Linux runners.** Run of record:
+<https://github.com/clast-project/dbsp-net/actions/runs/50217008127>; the first run,
+<https://github.com/clast-project/dbsp-net/actions/runs/50215464861>, agreed but read the unwrapped
+`--user` kill count from the wrong slice (PR #73 review), so it showed kills only by exit status and
+the kernel log (PR #73,
 `.github/workflows/cgroup-probe.yml`, `scripts/ci/cgroup-probe/`). Every case below came out as
 expected, on every launcher tried, on both arches.
 
@@ -171,8 +174,8 @@ Per case, the same on both arches and on all four launchers:
 |---|---|---|
 | 2. `info`: what the child sees | available ≈ 75% of the cap | `TotalAvailableMemoryBytes` = 384 MiB (exactly 75% of 512 MiB), no `GCHeapHardLimit` set. `/proc/self/cgroup` names the scope, and its `memory.max` reads 536870912. |
 | 3. managed arrays past the cap, default heap limit | `OutOfMemoryException`, exit 3 | `OutOfMemoryException` after 376 MiB held, exit 3. Scope `memory.peak` 385 MiB, `oom_kill 0`. |
-| 4. native (`NativeMemory.Alloc`, every page touched) | SIGKILL, 137, `oom_kill` | exit 137, `memory.events` `oom 1`, `oom_kill 1`, `memory.peak` = 512 MiB. Kernel log: `CONSTRAINT_MEMCG`, `oom_memcg=<the scope>`. |
-| 5. managed, `DOTNET_GCHeapHardLimit=0x40000000` (above the cap; D2's misconfiguration) | SIGKILL, not an exception | available = 1024 MiB; exit 137, `oom_kill 1`, no exception printed. |
+| 4. native (`NativeMemory.Alloc`, every page touched) | SIGKILL, 137, `oom_kill` | exit 137 and one `oom_kill`: in the scope's `memory.events` when wrapped (with `oom 1`, `memory.peak` = 512 MiB), as a +1 in the parent slice's otherwise. Kernel log: `CONSTRAINT_MEMCG`, `oom_memcg=<the scope>`. |
+| 5. managed, `DOTNET_GCHeapHardLimit=0x40000000` (above the cap; D2's misconfiguration) | SIGKILL, not an exception | available = 1024 MiB; exit 137, one `oom_kill` (counted as in case 4), no exception printed. |
 
 What D8 can take from it:
 
@@ -181,10 +184,13 @@ What D8 can take from it:
   so the child runs as the runner user, as the crash loops' children do. `MemorySwapMax=0` matters:
   both images have swap on.
 - **A kill is visible two ways.** The scope's exit status is 137 when `systemd-run` execs the child
-  directly. For the `oom_kill` count, the scope is gone once the child dies, so read `memory.events`
-  from a shell inside the scope that outlives the child, with `-p OOMPolicy=continue` so systemd
-  doesn't stop the scope on the kill (`scripts/ci/cgroup-probe/wrap.sh`). The gate's "never a
-  SIGKILL" should check both.
+  directly. The `oom_kill` count needs care, because the scope is gone once the child dies. Either
+  read the parent slice's `memory.events` before and after (it is hierarchical: `system.slice`, or
+  `app.slice` under `user@<uid>.service` for `--user`), or read the scope's own from a shell inside
+  it that outlives the child, with `-p OOMPolicy=continue` so systemd doesn't stop the scope on the
+  kill (`scripts/ci/cgroup-probe/wrap.sh`). The slice delta counts any concurrent kill in the slice,
+  so the in-scope read is the exact one. The gate's "never a SIGKILL" should check both the exit
+  status and a count.
 - **The 25% headroom held only for a trivial process.** Case 3 peaked at 385 of 512 MiB. The
   engine's native share (thread stacks, Arrow buffers, page cache) is larger, and whether it fits is
   what the gate measures.
