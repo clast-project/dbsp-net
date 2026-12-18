@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Summarize `DbspNet.Benchmarks exchangecodec` results across jobs (docs/design-distributed.md §6.4).
 
-Usage: transport_report.py <dir> [<dir> ...]
+Usage: transport_report.py [--by-cpu] <dir> [<dir> ...]
 
 Each <dir> is one result directory (holding loopback.csv and, unless --loopback-only was given,
 timing.csv), or a directory of them (the probe workflow's downloaded artifacts). Results are grouped
 by the arch in a directory's runner.txt (the probe writes one), or else by the <dir> argument's name,
-so local runs can be put beside CI's: `transport_report.py results m4`.
+so local runs can be put beside CI's: `transport_report.py results m4`. With --by-cpu, CI groups are
+split further by the CPU model in runner.txt (hosted runners of one label draw several models).
 
 For each group and arm: the median over jobs of each job's median, the spread of job medians
 (min-max), and the min-max over every run of every job. Wall ns/row and estimate MB/s come from
@@ -28,13 +29,16 @@ def result_dirs(root: Path):
         yield d.parent
 
 
-def group_of(result: Path, arg: Path) -> str:
+def group_of(result: Path, arg: Path, by_cpu: bool) -> str:
     runner = result / "runner.txt"
-    if runner.exists():
-        for token in runner.read_text().split():
-            if token.startswith("arch="):
-                return token[len("arch="):]
-    return arg.name
+    if not runner.exists():
+        return arg.name
+    text = runner.read_text()
+    arch = next((t[len("arch="):] for t in text.split() if t.startswith("arch=")), arg.name)
+    if by_cpu:
+        model = next((line.split(":", 1)[1].strip() for line in text.splitlines() if line.startswith("Model name")), "?")
+        return f"{arch} {model}"
+    return arch
 
 
 def spread(job_medians, all_runs, fmt="{:,.1f}"):
@@ -45,6 +49,8 @@ def spread(job_medians, all_runs, fmt="{:,.1f}"):
 
 
 def main(argv):
+    by_cpu = "--by-cpu" in argv
+    argv = [a for a in argv if a != "--by-cpu"]
     if not argv:
         print(__doc__, file=sys.stderr)
         return 2
@@ -56,7 +62,7 @@ def main(argv):
     order = []
     for arg in map(Path, argv):
         for result in result_dirs(arg):
-            group = group_of(result, arg)
+            group = group_of(result, arg, by_cpu)
             jobs[group] += 1
             runs = defaultdict(list)
             with open(result / "loopback.csv", newline="") as f:
@@ -76,7 +82,7 @@ def main(argv):
                 for variant, rows in per.items():
                     codec[group][variant].append(rows)
 
-    for group in loop:
+    for group in sorted(loop):
         print(f"## {group}: {jobs[group]} job(s)")
         print()
         print("median of job medians [min–max of job medians] (min–max of all runs)")

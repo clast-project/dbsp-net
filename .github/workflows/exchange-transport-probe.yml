@@ -9,7 +9,9 @@
 # capture on (as in §6.3), from the input the nightly tpcdi-gold job caches (restored here, never
 # saved: a miss fails the job instead of regenerating, so run the nightly first). The capture stays
 # in runner temp; the output digests must match the pinned baseline. Several jobs per architecture,
-# because runners are noisy and bimodal (docs/ci.md): the spread across jobs is part of the result.
+# because runners are noisy and bimodal (docs/ci.md): the spread across jobs is part of the result,
+# and each architecture draws from more than one CPU model (report --by-cpu splits them). Re-running
+# the workflow adds jobs; artifacts carry the attempt so they don't collide.
 name: exchange transport probe
 
 on:
@@ -107,7 +109,7 @@ jobs:
       - name: Runner
         run: |
           {
-            echo "runner=${{ matrix.os }} arch=${{ matrix.arch }} job=${{ matrix.job }}"
+            echo "runner=${{ matrix.os }} arch=${{ matrix.arch }} job=${{ matrix.job }} attempt=${{ github.run_attempt }}"
             echo "nproc=$(nproc)"
             lscpu | grep -E 'Model name|Vendor ID|^CPU\(s\)|Thread|MHz' || true
             awk '/MemTotal/ { printf "mem=%.1f GiB\n", $2 / 1048576 }' /proc/meminfo
@@ -135,7 +137,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: transport-probe-${{ matrix.arch }}-${{ matrix.job }}
+          name: transport-probe-${{ matrix.arch }}-${{ matrix.job }}-attempt${{ github.run_attempt }}
           path: out
           if-no-files-found: warn
 
@@ -154,4 +156,6 @@ jobs:
           pattern: transport-probe-*
 
       - name: Report
-        run: python3 scripts/exchange-census/transport_report.py results | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          python3 scripts/exchange-census/transport_report.py results | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 scripts/exchange-census/transport_report.py --by-cpu results | tee -a "$GITHUB_STEP_SUMMARY"
