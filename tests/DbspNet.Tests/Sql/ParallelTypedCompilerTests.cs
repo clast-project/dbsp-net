@@ -739,4 +739,117 @@ public class ParallelTypedCompilerTests
                 tbl("t").Delete(1, 1);         // empties the cold group
             });
     }
+
+    /// <summary>
+    /// Issue #81: a RIGHT or FULL OUTER join's unmatched right rows have NULL left-key
+    /// columns but live on the worker their <i>right</i> key hashed to. Claiming a
+    /// left-key partition let a following GROUP BY on the left key skip its exchange,
+    /// so the NULL group was split across workers (one partial row per worker).
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void RightJoinThenGroupByLeftKey_NullGroupNotSplit(int workers) =>
+        AssertOuterJoinGroupBy(
+            "SELECT l.k, COUNT(r.k) FROM l RIGHT JOIN r ON l.k = r.k GROUP BY l.k",
+            workers,
+            new Dictionary<string, long> { ["<null>|40"] = 1 },
+            new Dictionary<string, long> { ["<null>|29"] = 1, ["5|1"] = 1 });
+
+    /// <inheritdoc cref="RightJoinThenGroupByLeftKey_NullGroupNotSplit"/>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void FullJoinThenGroupByLeftKey_NullGroupNotSplit(int workers) =>
+        AssertOuterJoinGroupBy(
+            "SELECT l.k, SUM(r.k) FROM l FULL JOIN r ON l.k = r.k GROUP BY l.k",
+            workers,
+            new Dictionary<string, long> { ["1000|<null>"] = 1, ["<null>|780"] = 1 },
+            new Dictionary<string, long> { ["1000|<null>"] = 1, ["<null>|430"] = 1, ["5|5"] = 1 });
+
+    /// <summary>
+    /// The RIGHT join's output claims the right key (offset past the left columns), so a
+    /// GROUP BY on the right key elides its exchange; every row, padded or not, carries
+    /// that key and sits on the worker it hashed to.
+    /// </summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(4)]
+    public void RightJoinThenGroupByRightKey_MatchesSingle(int workers) =>
+        AssertPlanParallelMatchesSingle(
+            PlanOptimizer.Optimize(CompilePlan(
+                ["CREATE TABLE l (k INT NOT NULL)", "CREATE TABLE r (k INT NOT NULL)"],
+                "SELECT r.k, COUNT(l.k), COUNT(*) FROM l RIGHT JOIN r ON l.k = r.k GROUP BY r.k")),
+            workers,
+            tbl =>
+            {
+                tbl("l").Insert(1000);
+                tbl("l").Insert(3);
+                tbl("l").Insert(3);
+                for (var i = 0; i < 40; i++)
+                {
+                    tbl("r").Insert(i);
+                }
+            },
+            tbl =>
+            {
+                tbl("r").Delete(3);
+                tbl("r").Insert(3);
+                tbl("r").Insert(7);
+                tbl("l").Insert(7);
+                tbl("l").Delete(1000);
+            });
+
+    private static void AssertOuterJoinGroupBy(
+        string query, int workers, Dictionary<string, long> afterTick1, Dictionary<string, long> afterTick2)
+    {
+        var plan = PlanOptimizer.Optimize(CompilePlan(
+            ["CREATE TABLE l (k INT NOT NULL)", "CREATE TABLE r (k INT NOT NULL)"],
+            query));
+
+        Assert.True(TypedPlanCompiler.TryCompile(plan, out var single), "single compile failed");
+        Assert.True(TypedPlanCompiler.TryCompileParallel(plan, workers, out var parallel), "parallel compile failed");
+
+        using (parallel)
+        {
+            var ticks = new Action<Func<string, TypedTableInput>>[]
+            {
+                tbl =>
+                {
+                    tbl("l").Insert(1000);
+                    for (var i = 0; i < 40; i++)
+                    {
+                        tbl("r").Insert(i);
+                    }
+                },
+                tbl =>
+                {
+                    // Retract ten unmatched right rows and match one more (r.k = 5).
+                    for (var i = 30; i < 40; i++)
+                    {
+                        tbl("r").Delete(i);
+                    }
+
+                    tbl("l").Insert(5);
+                },
+            };
+            var expected = new[] { afterTick1, afterTick2 };
+
+            // Current is the step's output delta: integrate it to compare the view.
+            var singleView = new List<(object?[] Values, long Weight)>();
+            var parallelView = new List<(object?[] Values, long Weight)>();
+            for (var t = 0; t < ticks.Length; t++)
+            {
+                ticks[t](single!.Table);
+                ticks[t](parallel!.Table);
+                single.Step();
+                parallel.Step();
+                singleView.AddRange(single.Current);
+                parallelView.AddRange(parallel.Current);
+
+                Assert.Equal(expected[t], Materialize(singleView));
+                Assert.Equal(expected[t], Materialize(parallelView));
+            }
+        }
+    }
 }
