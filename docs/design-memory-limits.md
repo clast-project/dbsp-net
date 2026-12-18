@@ -135,7 +135,7 @@ Memory runs out in one of three ways:
 
 | cap | GitHub Linux runners | GitHub macOS runners | models |
 |---|---|---|---|
-| **cgroup v2 `memory.max`**, via `sudo systemd-run --scope -p MemoryMax=… -p MemorySwapMax=0 -- dotnet …` | expected to work: hosted runners run systemd with passwordless sudo, and the crash loops already use `sudo -n` for the tmpfs. **Unverified: needs a probe job.** | none (no cgroups) | **(b), faithfully**: a container limit is a cgroup. .NET reads it too, so (a) appears at 75% unless the heap limit is set higher. |
+| **cgroup v2 `memory.max`**, via `sudo systemd-run --scope -p MemoryMax=… -p MemorySwapMax=0 -- dotnet …` | expected to work: hosted runners run systemd with passwordless sudo, and the crash loops already use `sudo -n` for the tmpfs. **Verified on both arches (Probe, below).** | none (no cgroups) | **(b), faithfully**: a container limit is a cgroup. .NET reads it too, so (a) appears at 75% unless the heap limit is set higher. |
 | `DOTNET_GCHeapHardLimit` on a child process | yes | yes | **(a) only**. Native memory is outside it, and the process is never killed. |
 | `ulimit -v` (RLIMIT_AS) | enforced, but .NET reserves a large address range (regions) at startup, so it fails at start or needs `GCRegionRange`. A failed mmap surfaces as a managed OOM. | not enforced | neither. Unfaithful; don't use. |
 | A parent RSS watchdog that SIGKILLs the child over a cap (the crash harness already has `KilledByParent`) | yes | yes | (b) approximately, with sampling lag |
@@ -143,6 +143,53 @@ Memory runs out in one of three ways:
 A crash-loop-style child (`dotnet DbspNet.Tests.dll crash-child <spec>`) under a cgroup scope is
 the faithful test. The runner memory (16 GiB on public Linux runners) leaves room for a scope of a
 few hundred MiB to a few GiB.
+
+#### Probe (2026-12-17)
+
+**The cgroup cap works on both hosted Linux runners.** Run:
+<https://github.com/clast-project/dbsp-net/actions/runs/50215464861> (PR #73,
+`.github/workflows/cgroup-probe.yml`, `scripts/ci/cgroup-probe/`). Every case below came out as
+expected, on every launcher tried, on both arches.
+
+The child is a trivial console app, not the engine. Cap `MemoryMax=512M`, `MemorySwapMax=0`, and
+the heap limit in case 5 (1 GiB) are **probe-sized**, chosen to fail fast on a 16 GiB runner. They
+are not advice.
+
+| | `ubuntu-latest` (x64) | `ubuntu-24.04-arm` (arm64) |
+|---|---|---|
+| image | ubuntu-26.04 (20261207.648) | ubuntu-24.04-arm (20261207.648) |
+| systemd | 259 (259.9-0ubuntu0.1) | 255 (255.4-1ubuntu8.19) |
+| `stat -fc %T /sys/fs/cgroup` | `cgroup2fs` | `cgroup2fs` |
+| swap | **on**: 3 GiB `/swapfile`; the scope's `memory.swap.max` read 0 | same |
+| memory controller in `system.slice` | yes | yes |
+| .NET | runtime 10.0.16, workstation GC | same |
+| launchers that work | `sudo systemd-run --scope`; with `--uid/--gid` (child runs as `runner`); with `-p OOMPolicy=continue`; `systemd-run --user --scope` (the runner has a user manager, no linger needed) | same, all four |
+
+Per case, the same on both arches and on all four launchers:
+
+| case | expected | result |
+|---|---|---|
+| 2. `info`: what the child sees | available ≈ 75% of the cap | `TotalAvailableMemoryBytes` = 384 MiB (exactly 75% of 512 MiB), no `GCHeapHardLimit` set. `/proc/self/cgroup` names the scope, and its `memory.max` reads 536870912. |
+| 3. managed arrays past the cap, default heap limit | `OutOfMemoryException`, exit 3 | `OutOfMemoryException` after 376 MiB held, exit 3. Scope `memory.peak` 385 MiB, `oom_kill 0`. |
+| 4. native (`NativeMemory.Alloc`, every page touched) | SIGKILL, 137, `oom_kill` | exit 137, `memory.events` `oom 1`, `oom_kill 1`, `memory.peak` = 512 MiB. Kernel log: `CONSTRAINT_MEMCG`, `oom_memcg=<the scope>`. |
+| 5. managed, `DOTNET_GCHeapHardLimit=0x40000000` (above the cap; D2's misconfiguration) | SIGKILL, not an exception | available = 1024 MiB; exit 137, `oom_kill 1`, no exception printed. |
+
+What D8 can take from it:
+
+- **The gate can be built on `systemd-run --scope`** on both arches. Use
+  `sudo -n systemd-run --scope --uid=$(id -u) --gid=$(id -g) -p MemoryMax=… -p MemorySwapMax=0 --`,
+  so the child runs as the runner user, as the crash loops' children do. `MemorySwapMax=0` matters:
+  both images have swap on.
+- **A kill is visible two ways.** The scope's exit status is 137 when `systemd-run` execs the child
+  directly. For the `oom_kill` count, the scope is gone once the child dies, so read `memory.events`
+  from a shell inside the scope that outlives the child, with `-p OOMPolicy=continue` so systemd
+  doesn't stop the scope on the kill (`scripts/ci/cgroup-probe/wrap.sh`). The gate's "never a
+  SIGKILL" should check both.
+- **The 25% headroom held only for a trivial process.** Case 3 peaked at 385 of 512 MiB. The
+  engine's native share (thread stacks, Arrow buffers, page cache) is larger, and whether it fits is
+  what the gate measures.
+- **The two images differ** (26.04 with systemd 259 on x64, 24.04 with 255 on arm64), so
+  `ubuntu-latest` has moved ahead of the arm label. Nothing here depended on it.
 
 ### 1.6 What SF100 and issue #2 need that this machine can't give
 
@@ -304,7 +351,7 @@ bounded-memory mode. Turning it on by default needs its own A/B and its own deci
     recovered under a larger limit to the oracle".
 - **Kernel kill (b), Linux CI only:**
   - first, a probe job confirming `systemd-run --scope -p MemoryMax` works on `ubuntu-latest` and
-    `ubuntu-24.04-arm`;
+    `ubuntu-24.04-arm` (done 2026-12-17: it does; §1.5, "Probe");
   - **the gate:** a child in a cgroup with the heap limit left at .NET's default (75% of the cgroup)
     and a workload too big for it. It must end in completion or a `DbspMemoryBudgetException`,
     **never a SIGKILL**: a kill fails the test;
