@@ -113,11 +113,11 @@ file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
 find    = """
                 catch (Exception e) when (touched)
                 {
-                    // A serial program's push runs here"""
+                    // Out of memory not mapped by the circuit"""
 replace = """
                 catch (Exception e) when (touched && Environment.ProcessorCount < 0)
                 {
-                    // A serial program's push runs here"""
+                    // Out of memory not mapped by the circuit"""
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests|FullyQualifiedName~DbspNet.Tests.Connectors.StepFaultInjectionTests"
 expect  = "killed"
 

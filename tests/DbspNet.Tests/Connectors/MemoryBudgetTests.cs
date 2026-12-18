@@ -357,6 +357,35 @@ public sealed class MemoryBudgetTests : IDisposable
     }
 
     /// <summary>
+    /// An out-of-memory the circuit could not map (here its report failed to allocate once) reaches the
+    /// runner, which maps it with the phase it was in: a step's is Step, not the ingest that preceded it.
+    /// </summary>
+    [Fact]
+    public async Task Runner_MapsAnUnmappedStepOutOfMemory_AsTheStep()
+    {
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>(Versions().Take(2));
+        var p = SqlProgram.Compile(ProgramSql, Views);
+        var r = await ProgramRunner.CreateAsync(p, [new FakeInputConnector("t", TwoInts(), versions)], []);
+        await r.RunBatchAsync();
+        versions.Add(Versions()[2]);
+        var fired = OomOnce(tick: 2, op: -2, only: _ => true);
+        var reports = 0;
+        MemoryBudget.Raised = _ =>
+        {
+            if (Interlocked.Increment(ref reports) == 1)
+            {
+                throw new OutOfMemoryException("injected: the circuit's report ran out of memory");
+            }
+        };
+        var e = await Assert.ThrowsAsync<DbspMemoryBudgetException>(async () => await r.RunBatchAsync());
+        Assert.True(fired());
+        Assert.Equal(2, reports);
+        Assert.Equal(MemoryBudgetPhase.Step, e.Phase);
+        Assert.Contains("Memory budget exceeded during a step", e.Message, StringComparison.Ordinal);
+        Assert.True(r.Poisoned);
+    }
+
+    /// <summary>
     /// An out-of-memory wrapped in an <see cref="AggregateException"/> (a <c>Parallel.For</c> inside an
     /// operator) is still the budget error, serial and parallel.
     /// </summary>

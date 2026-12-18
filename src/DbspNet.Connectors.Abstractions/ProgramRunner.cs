@@ -888,8 +888,11 @@ public sealed class ProgramRunner
                 }
                 catch (Exception e) when (touched)
                 {
-                    // A serial program's push runs here, outside any step: its out-of-memory is mapped here.
-                    if (PoisonWith(e, DbspNet.Core.Circuit.MemoryBudgetPhase.Ingest) is var fault && !ReferenceEquals(fault, e))
+                    // Out of memory not mapped by the circuit: a serial program's push (outside any step) is the
+                    // ingest's; once stepping, the step's (one whose report the circuit could not allocate) or the
+                    // accumulation after it, labelled Step as StepPoisoning labels the same work.
+                    var phase = stepping ? DbspNet.Core.Circuit.MemoryBudgetPhase.Step : DbspNet.Core.Circuit.MemoryBudgetPhase.Ingest;
+                    if (PoisonWith(e, phase) is var fault && !ReferenceEquals(fault, e))
                     {
                         throw fault;
                     }
