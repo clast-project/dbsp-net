@@ -60,9 +60,13 @@ of scope: the goal is G1 and G2 on bulk loads, and I0.2 (§6.2) prices both mode
   (same rack) and 250 µs (cross-zone), against today's step time. If the D1(b) term alone
   exceeds ~10% of step on the target workload, lockstep needs rethinking for that
   workload, and D1(c) comes into play.
-- **I0.3 Target and bar.** Pick the workload and success bar, e.g. "TPC-DI SF100 batch 1
-  completes on N machines that each have less memory than the working set", or "batch 1
-  at SF10 on 2 machines is ≥1.6× one machine".
+- **I0.3 Target and bar. Decided 2026-12-18:**
+  - **G2 bar:** TPC-DI SF10 batch 1 at 2 processes × 6 workers runs within 5% of 1 process × 12
+    workers on the M4. Later, on two machines joined by 10 GbE, ≥1.6× one machine.
+  - **G1 bar:** TPC-DI SF100 batch 1 completes on N machines that each have less memory than the
+    working set.
+
+  Step 3 (§4) measures against these: the one-host G2 bar first, then the two-machine one.
 
 ## 1. What we have
 
@@ -372,7 +376,13 @@ stays offline), and availability (D10(b)/(c)).
    control, fencing and abort, all under a seeded fault injector. Distributed ≡ single
    process.
 3. **Multiprocess over TCP**, fixed membership, on one host (I7.2), then two machines. Measure
-   against the bar from I0.3.
+   against the bars from I0.3 (§0): first the one-host G2 bar (SF10 batch 1, 2 × 6 within 5% of
+   1 × 12 on the M4), then ≥1.6× one machine on two machines at 10 GbE, and the G1 bar (SF100
+   batch 1 on machines each smaller than the working set). Before the two-machine part, **I3.3
+   real link** (planned): run the `exchangecodec` loopback arms across a real network, first between
+   two Azure VMs and then between two AKS pods, to check I0.2's assumptions (25 µs one way, 10 GbE)
+   and to price container networking against the VM-to-VM link. That needs the arms split into a
+   sender process and a receiver process on different hosts; today both ends share one process.
 4. **Control plane and engine API** (D2), together with Phase 4a.
 5. **Checkpoint and recovery** (D10(a), D11(a)).
 6. **Later:** partitioned ingest and output, virtual partitions and elasticity,
@@ -383,13 +393,16 @@ stays offline), and availability (D10(b)/(c)).
 - **Q1 Goal. Decided 2026-12-17:** G1 capacity plus G2 throughput on bulk loads (large ticks,
   such as TPC-DI batch 1 at SF10 and up). G3 (fine ticks, Nexmark) and G4 (availability) are not
   targets: a design may leave them slow or unsupported, though it should not rule them out for
-  good. The workload and bar are still open (I0.3).
+  good. The workload and bar were decided on 2026-12-18 (I0.3, §0): for G2, TPC-DI SF10 batch 1,
+  2 × 6 within 5% of 1 × 12 on the M4, then ≥1.6× one machine on two machines at 10 GbE; for G1,
+  TPC-DI SF100 batch 1 completing on N machines that each have less memory than the working set.
 - **Q2 Feldera.** Compare designs with Feldera at the end as a check for missed failure
   modes, or not at all?
-- **Q3 Deployment.** Kubernetes, plain VMs, or both? This ties to the Phase 4b deployment
-  decision and to D2.
-- **Q4 Hardware.** Multi-machine measurements need machines beyond the M4 and the CI
-  runners. Which ones?
+- **Q3 Deployment. Decided 2026-12-18:** the eventual target is Kubernetes on Azure, in a variety of
+  configurations. It ties to the Phase 4b deployment decision and to D2, but nothing before step 3
+  depends on it: step 3's first bar is one host.
+- **Q4 Hardware. Decided 2026-12-18:** Azure (VMs, then AKS pods), as for Q3; not needed before
+  step 3. The first use is I3.3 (§4), before step 3 goes to two machines.
 
 ## 6. Results
 

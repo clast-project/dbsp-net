@@ -21,7 +21,7 @@ if (args.Length > 0 && args[0] == "bevgate")
 // SF=3 batches 1-3 through DbspNetEngine, each output view's digest against a pinned baseline;
 // see docs/benchmarks-tpcdi-gate.md.
 // Exchange codecs and loopback over captured buckets (docs/design-distributed.md, I3.1 and I7.1):
-// `exchangecodec <DBSPNET_EXCHANGE_CAPTURE dir> [runs] [outDir]`.
+// `exchangecodec <DBSPNET_EXCHANGE_CAPTURE dir> [runs] [outDir] [--loopback-only]`.
 if (args.Length > 0 && args[0] == "exchangecodec")
 {
     return DbspNet.Benchmarks.ExchangeCodecBenchmark.Run(args);
