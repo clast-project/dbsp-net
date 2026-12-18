@@ -238,7 +238,7 @@ hosts that set that setting below the heap limit. It would be opt-in. I'd leave 
   - **The fix that closes the window** is to stop building a whole view before writing it: stream
     the batches to the sink, so native output is one batch (≤ 1M rows) at a time. The block sink's
     `ApplyViewAsync` takes every batch and the entry list at once (it builds the position index from
-    them), so this changes the sink contract. Proposed as a follow-on, not part of this item.
+    them), so this changes the sink contract. Proposed as a follow-on, not part of this item: #71.
 
   Outside a cgroup, as today (§3i).
 
