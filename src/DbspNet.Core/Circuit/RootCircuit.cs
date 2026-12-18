@@ -530,12 +530,17 @@ public sealed class RootCircuit
 
             try
             {
+                // Name the producer of what this operator writes, as the unprofiled loop does: a first
+                // tick stepped profiled would otherwise record every stream as written outside a step
+                // (the exchange census's dependency graph and the release plan read the producers).
+                StreamRelease.CurrentOp = i;
                 Progress.Operator(i);
                 StepFaults.BeforeOperator(this, i);
                 _operators[i].Step();
             }
             finally
             {
+                StreamRelease.CurrentOp = -1;
                 StepProfiler.CurrentOperator = outerSink;
                 if (AllocCensus.Enabled)
                 {

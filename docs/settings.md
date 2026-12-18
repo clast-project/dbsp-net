@@ -137,7 +137,7 @@ that writes a file never fails the batch it measures.
 | `DBSPNET_STEP_SPILL_PROFILE` | off | In-step spill phase times and allocation per operator (docs/design-bounded-memory.md §5.16). |
 | `DBSPNET_OUTPUT_TRACE` | off | Append per-view output-write phase times to this file. |
 | `DBSPNET_TRACE_BLOCKS_PROFILE` | off | Blocked-trace freeze, merge, probe and encode time (a harness prints it). |
-| `DBSPNET_EXCHANGE_CENSUS` | off | Append each exchange's rows and estimated bytes per tick, and its source-by-destination totals, to this file (docs/design-distributed.md, I0.1). |
+| `DBSPNET_EXCHANGE_CENSUS` | off | Append each exchange's rows and estimated bytes per tick (with its source-by-destination bytes), whole-run totals and the exchange dependency graph to this file (docs/design-distributed.md, I0.1 and I0.2). |
 
 ## Not settings
 

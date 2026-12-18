@@ -1,5 +1,7 @@
 """Summarize a DBSPNET_EXCHANGE_CENSUS file (docs/design-distributed.md, I0.1).
 
+parse() is shared with critical_path.py (I0.2).
+
 Usage: report.py <census file> <batch tick ranges, e.g. 1-20,21-29,30-38> [P ...]
 
 Each parallel circuit in the file is reported on its own, with its own worker count: exchange ids
@@ -22,9 +24,18 @@ def parse(path):
         if f[0] == 'circuit':
             circuits[int(f[1])] = {'workers': int(f[2].split('=')[1]), 'ticks': [], 'matrices': {}}
         elif f[0] == 'tick':
-            circuits[int(f[1])]['ticks'].append(dict(
-                tick=int(f[2]), ex=int(f[3]), label=f[4], rows=int(f[5]), bytes=int(f[6]),
-                lrows=int(f[7]), lbytes=int(f[8]), maxdst=int(f[9])))
+            t = dict(tick=int(f[2]), ex=int(f[3]), label=f[4], rows=int(f[5]), bytes=int(f[6]),
+                     lrows=int(f[7]), lbytes=int(f[8]), maxdst=int(f[9]))
+            if len(f) > 12:  # this tick's source-by-destination bytes (I0.2 and later)
+                t['matrix'] = [[int(x) for x in row.split(' ')] for row in f[12].split(';')]
+            circuits[int(f[1])]['ticks'].append(t)
+        elif f[0] == 'step':  # every tick, in order (since I0.2 review)
+            circuits[int(f[1])].setdefault('steps', []).append(int(f[2]))
+        elif f[0] == 'graphinfo':
+            circuits[int(f[1])]['graphinfo'] = ','.join(f[2:])
+        elif f[0] == 'graph':
+            feeds = [int(x) for x in f[5].split(' ')] if f[5] else []
+            circuits[int(f[1])].setdefault('graph', {})[int(f[2])] = (f[3], int(f[4]), feeds)
         elif f[0] == 'matrix':
             matrix = [[int(x) for x in row.split(' ')] for row in f[4].split(';')]
             circuits[int(f[1])]['matrices'][int(f[2])] = (f[3], matrix)
