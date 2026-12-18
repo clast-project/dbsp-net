@@ -29,6 +29,8 @@ def parse(path):
             if len(f) > 12:  # this tick's source-by-destination bytes (I0.2 and later)
                 t['matrix'] = [[int(x) for x in row.split(' ')] for row in f[12].split(';')]
             circuits[int(f[1])]['ticks'].append(t)
+        elif f[0] == 'step':  # every tick, in order (since I0.2 review)
+            circuits[int(f[1])].setdefault('steps', []).append(int(f[2]))
         elif f[0] == 'graphinfo':
             circuits[int(f[1])]['graphinfo'] = ','.join(f[2:])
         elif f[0] == 'graph':

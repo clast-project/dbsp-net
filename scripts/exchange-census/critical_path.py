@@ -2,16 +2,21 @@
 
 Usage: critical_path.py <census file> <tick-times file> [P ...] [--skip=A-B,C,...]
 
-<census file> is a DBSPNET_EXCHANGE_CENSUS file with the dependency graph and per-tick matrices
-(written since I0.2). <tick-times file> is the same run's stderr with DBSPNET_TICK_TIMES=on: its
-TICK lines pair, in order, with the census's ticks, and a TICK number that does not grow starts a
-new batch. P values are process counts (default 2 3 4), the circuit's workers split evenly.
+<census file> is a DBSPNET_EXCHANGE_CENSUS file with the dependency graph, per-tick matrices and
+step lines (written since I0.2). <tick-times file> is the same run's stderr with
+DBSPNET_TICK_TIMES=on: its TICK lines pair, in order, with the census's step lines (whatever the
+tick numbers, e.g. after a restore), and a TICK number that does not grow starts a new batch. The
+script refuses to price what it cannot: a graph that may miss edges (stream release off, opaque or
+unmapped operators, no producers), unknown bytes (typed-path rows), or tick counts that differ. P values are process counts (default 2 3 4), the circuit's workers split evenly.
 --skip names exchange ids to treat as elided (they cost nothing and send nothing), to price a
 compile-time change such as skipping exchanges whose input is already partitioned on the key.
 
 Link model, per exchange per tick: one-way latency L, plus the bytes the busiest process sends or
 receives across the process boundary in that exchange, over bandwidth B (each process has one
-full-duplex link). Sender skew is not added: it is already inside today's step time.
+full-duplex link). Sender skew is not added: it is already inside today's step time. Independent
+exchanges share their processes' links, so a D1(b) tick costs at least its link load, L plus the
+whole tick's bytes through the busiest process's link over B: the D1(b) figures are the larger of
+that floor and the longest chain. Transfers are not overlapped with compute.
 
 - D1(b), end markers per source: an exchange waits only for the exchanges feeding it, so the tick
   pays the longest chain through the dependency graph. Two variants: `moved`, where only exchanges
@@ -50,8 +55,8 @@ def tick_times(path):
     return out
 
 
-def busiest_process_bytes(matrix, per):
-    """Bytes the busiest process sends or receives across the process boundary; None if unknown."""
+def process_bytes(matrix, per):
+    """Bytes each process sends and receives across the process boundary; None if any is unknown."""
     W = len(matrix)
     procs = W // per
     send, recv = [0] * procs, [0] * procs
@@ -64,7 +69,7 @@ def busiest_process_bytes(matrix, per):
                 return None
             send[s // per] += v
             recv[d // per] += v
-    return max(max(send), max(recv))
+    return send, recv
 
 
 def longest(order, feeds, weight):
@@ -139,6 +144,11 @@ def main():
         sys.exit(f'expected one parallel circuit with ticks and a graph, found {len(circuits)}')
     c = circuits[0]
     W, graph = c['workers'], c['graph']
+    info = dict(kv.split('=', 1) for kv in (c.get('graphinfo') or '').split(',') if '=' in kv)
+    if (info.get('release') != 'on' or info.get('opaque') != '0' or info.get('unmapped') != '0'
+            or int(info.get('streams_with_producer', '0')) == 0):
+        sys.exit(f'the dependency graph may be missing edges ({c.get("graphinfo")}): it needs stream '
+                 'release on, no opaque or unmapped operators, and a stepped circuit; not pricing it')
     if skipped:
         print(f'treating {len(skipped & set(graph))} exchanges as elided: {sorted(skipped & set(graph))}')
         c['ticks'] = [t for t in c['ticks'] if t['ex'] not in skipped]
@@ -157,13 +167,19 @@ def main():
     by_tick = collections.defaultdict(dict)
     for t in c['ticks']:
         by_tick[t['tick']][t['ex']] = t
-    ntick = max(by_tick) if by_tick else 0
-    if ntick != len(steps):
-        print(f'WARNING: census has {ntick} ticks, tick-times file {len(steps)}; pairing by order up to the shorter')
+    census_ticks = c.get('steps', [])
+    if len(census_ticks) != len(steps):
+        sys.exit(f'census has {len(census_ticks)} step lines, tick-times file {len(steps)} TICK lines: '
+                 'cannot pair them (a census from before step lines, or not the same run)')
+    unknown = [(n, e) for n in census_ticks for e, t in by_tick.get(n, {}).items()
+               if 'matrix' not in t or any(v < 0 for row in t['matrix'] for v in row)]
+    if unknown:
+        sys.exit(f'{len(unknown)} exchange-ticks have unknown bytes (typed-path rows) or no per-tick matrix; '
+                 'their transfer cannot be priced')
 
     rows = []  # per tick: batch, step_ms, depth_moved, {(L, bw, P): (b_moved, b_all, a)}
-    for i, (batch, n, step_ms) in enumerate(steps, 1):
-        moved = by_tick.get(i, {})
+    for census_tick, (batch, n, step_ms) in zip(census_ticks, steps):
+        moved = by_tick.get(census_tick, {})
         ran = runs_always | {e for e in moved}
         depth_moved = static_depth(order, feeds, set(moved))
         costs = {}
@@ -171,21 +187,25 @@ def main():
             if W % P:
                 continue
             per = W // P
-            xfer = {}
+            xfer, send, recv = {}, [0] * P, [0] * P
             for e, t in moved.items():
-                b = busiest_process_bytes(t['matrix'], per) if 'matrix' in t else None
-                xfer[e] = b
+                s_e, r_e = process_bytes(t['matrix'], per)
+                xfer[e] = max(max(s_e), max(r_e))
+                send = [a + b for a, b in zip(send, s_e)]
+                recv = [a + b for a, b in zip(recv, r_e)]
+            link_bytes = max(max(send), max(recv))
             for L in LATENCIES_US:
                 for bw_name, bw in BANDWIDTHS:
-                    transfer = {e: (b or 0) / bw * 1e3 for e, b in xfer.items()}  # ms
+                    transfer = {e: b / bw * 1e3 for e, b in xfer.items()}  # ms
                     lat = L / 1e3
+                    floor = lat + link_bytes / bw * 1e3 if link_bytes else 0.0
                     w_moved = {e: lat + transfer[e] for e in moved}
                     w_all = {e: lat + transfer.get(e, 0.0) for e in ran}
-                    b_moved = longest(order, feeds, w_moved)[0]
-                    b_all = longest(order, feeds, w_all)[0]
-                    b_skip = longest(order, feeds, {e: w for e, w in w_all.items() if e not in local})[0]
+                    b_moved = max(longest(order, feeds, w_moved)[0], floor)
+                    b_all = max(longest(order, feeds, w_all)[0], floor)
+                    b_skip = max(longest(order, feeds, {e: w for e, w in w_all.items() if e not in local})[0], floor)
                     a = sum(2 * lat + transfer.get(e, 0.0) for e in ran)
-                    costs[(L, bw_name, P)] = (b_moved, b_all, a, sum(transfer.values()), b_skip)
+                    costs[(L, bw_name, P)] = (b_moved, b_all, a, sum(transfer.values()), b_skip, floor)
         rows.append((batch, n, step_ms, depth_moved, len(moved), costs))
 
     for batch in sorted({r[0] for r in rows}):
@@ -200,12 +220,13 @@ def main():
               f'{"worst tick b-all":>16} {"worst tick a":>12} | xfer sum')
         for key in br[0][5]:
             L, bw_name, P = key
-            tot = [sum(r[5][key][k] for r in br) for k in range(5)]
+            tot = [sum(r[5][key][k] for r in br) for k in range(6)]
             worst_b = max((r[5][key][1] / max(r[2], 1) for r in br), default=0)
             worst_a = max((r[5][key][2] / max(r[2], 1) for r in br), default=0)
             cells = ' '.join(f'{t:8.1f} ms {100 * t / max(step, 1):5.1f}%' for t in tot[:3])
             print(f'  {L:>4}µs {bw_name:>6} {P:>2} | {cells} | {100 * worst_b:15.1f}% {100 * worst_a:11.1f}% | {tot[3]:8.1f} ms'
-                  f' | b-all, local skipped {tot[4]:7.1f} ms {100 * tot[4] / max(step, 1):5.1f}%')
+                  f' | b-all, local skipped {tot[4]:7.1f} ms {100 * tot[4] / max(step, 1):5.1f}%'
+                  f' | link floor {tot[5]:7.1f} ms {100 * tot[5] / max(step, 1):5.1f}%')
         if batch == 1:
             print('  per tick (L=25µs, 10GbE, P=2): tick step_ms moved depth  D1(b)-all ms  D1(a) ms')
             key = (25, '10GbE', 2)

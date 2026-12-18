@@ -87,8 +87,10 @@ public class ExchangeCensusTests
         Assert.Null(m.Matrix());
     }
 
-    [Fact]
-    public void Graph_LinksEachExchangeToTheNearestExchangesFeedingIt()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // a first step taken profiled still names each stream's producer
+    public void Graph_LinksEachExchangeToTheNearestExchangesFeedingIt(bool profiled)
     {
         // e0 → map → e1 ┐
         // in            ├→ combine → e3
@@ -102,6 +104,7 @@ public class ExchangeCensusTests
             var e3 = b.Exchange(b.Apply(e1, e2, static (x, y) => x.Plus(y)), static k => (int)(k >> 3));
             b.Output(e3, name: "out");
         });
+        pc.ProfileOperators = profiled;
         pc.Step();
 
         var lines = new System.Text.StringBuilder();

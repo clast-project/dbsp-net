@@ -21,7 +21,7 @@ namespace DbspNet.Core.Circuit;
 /// <para><b>Bytes are an estimate</b> of a compact encoding: fixed widths, strings as length plus
 /// UTF-8 bytes, a null bitmap per row, and the weight. A key type the estimator does not know
 /// (typed-path rows) reports bytes as -1 and rows still count.</para>
-/// <para>Output: a <c>circuit</c> line per parallel circuit; one <c>tick</c> line per exchange that
+/// <para>Output: a <c>circuit</c> line per parallel circuit; a <c>step</c> line every tick; one <c>tick</c> line per exchange that
 /// moved rows in a tick, ending with that tick's source-by-destination bytes; and at dispose the
 /// exchange dependency graph (<c>graph</c> lines, I0.2) and one <c>matrix</c> line per exchange with
 /// whole-run source-by-destination bytes. From these the traffic of any process placement, per tick or
@@ -171,19 +171,19 @@ internal static class ExchangeCensus
     /// in <paramref name="tick"/>, fold the tick into the whole-run matrices, and clear it.</summary>
     internal static void EndTick(int circuit, long tick, IReadOnlyList<IExchangeCoordinator> coordinators)
     {
-        StringBuilder? lines = null;
+        // A step line every tick, even when nothing moved: the analyzer pairs ticks with other
+        // per-tick output (DBSPNET_TICK_TIMES) in order, whatever the tick numbers (a restored
+        // circuit's start past 1).
+        var lines = new StringBuilder(FormattableString.Invariant($"step,{circuit},{tick}\n"));
         foreach (var c in coordinators)
         {
             if (c.Census is { } m && m.EndTick() is { } line)
             {
-                (lines ??= new StringBuilder()).Append(CultureInfo.InvariantCulture, $"tick,{circuit},{tick},{c.Id},{c.Label},{line}\n");
+                lines.Append(CultureInfo.InvariantCulture, $"tick,{circuit},{tick},{c.Id},{c.Label},{line}\n");
             }
         }
 
-        if (lines is not null)
-        {
-            Append(lines.ToString().TrimEnd('\n'));
-        }
+        Append(lines.ToString().TrimEnd('\n'));
     }
 
     /// <summary>At dispose (or process exit), before the replicas drop their operators: the exchange
@@ -409,6 +409,7 @@ internal static class ExchangeCensus
                 text =
                     "# exchange census (docs/design-distributed.md, I0.1 and I0.2); bytes are estimates, -1 = unknown\n" +
                     "# circuit,<circuit>,workers=<W>,exchanges=<n>\n" +
+                    "# step,<circuit>,<tick> (every tick)\n" +
                     "# tick,<circuit>,<tick>,<exchange>,<label>,rows,bytes,local_rows,local_bytes,max_dest_bytes,max_src_bytes,max_cell_bytes\n" +
                     "#   ,<this tick's bytes from src 0 to dst 0..W-1, -1 = unknown>;<src 1 ...>;... (appended to each tick line)\n" +
                     "# matrix,<circuit>,<exchange>,<label>,<bytes from src 0 to dst 0..W-1, -1 = unknown>;<src 1 ...>;...\n" +
