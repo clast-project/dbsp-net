@@ -155,9 +155,10 @@ internal sealed class MemoryBudgetReport
     /// <summary>Operators the report lists.</summary>
     internal const int Top = 5;
 
-    /// <summary>The message when even the fallback's string cannot be allocated: a literal, so no allocation.</summary>
+    /// <summary>The message when even the fallback's string cannot be allocated: a literal, so no allocation,
+    /// with the same recovery advice as every budget error (D6).</summary>
     internal const string OutOfMemoryMessage =
-        "Memory budget exceeded (out of memory while reporting it). The circuit is poisoned; recover it, or restart the process.";
+        "Memory budget exceeded (out of memory while reporting it). " + DbspMemoryBudgetException.RecoveryAdvice;
 
     // The fallback message's writer and buffer, allocated when the first circuit is built (not at the failure).
     private static readonly FallbackWriter Fallback = new();
@@ -461,7 +462,9 @@ internal sealed class MemoryBudgetReport
     {
         lock (FallbackGate)
         {
-            var w = Fallback.Reset();
+            // The details fill what the advice leaves: D6's advice is in every budget error's message, so it
+            // is written last into space reserved for it, however many workers there are.
+            var w = Fallback.Reset(reserve: DbspMemoryBudgetException.RecoveryAdvice.Length + Truncated.Length + 1);
             w.Put("Memory budget exceeded during ").Put(What)
                 .Put(" (the full report ran out of memory too; operator indices and byte counts only). Workers:");
             for (var i = 0; i < _posOp.Length; i++)
@@ -477,8 +480,14 @@ internal sealed class MemoryBudgetReport
 
             w.Put(" Heap ").Put(_heapSize).Put(" B, fragmented ").Put(_fragmented).Put(" B, committed ").Put(_committed)
                 .Put(" B; pressure limit ").Put(_limit).Put(" B, peak used ").Put(_peakUsed).Put(" B, ")
-                .Put(_levelChanges).Put(" level changes, ").Put(_pushes).Put(" pushes. ")
-                .Put(DbspMemoryBudgetException.RecoveryAdvice);
+                .Put(_levelChanges).Put(" level changes, ").Put(_pushes).Put(" pushes.");
+            w.Unreserve();
+            if (w.Overflowed)
+            {
+                w.Put(Truncated);
+            }
+
+            w.Put(' ').Put(DbspMemoryBudgetException.RecoveryAdvice);
             try
             {
                 return new string(w.Buffer, 0, w.Length);
@@ -492,23 +501,38 @@ internal sealed class MemoryBudgetReport
 
     // Writes into the fixed buffer, dropping what does not fit; allocates nothing. One instance, used
     // under FallbackGate.
-    private sealed class FallbackWriter
+    private const string Truncated = " (truncated)";
+
+    // Writes into the fixed buffer up to a limit, dropping what does not fit (and noting that it did);
+    // allocates nothing. Reset reserves room at the end for what must always fit; Unreserve releases it.
+    // One instance, used under FallbackGate.
+    internal sealed class FallbackWriter
     {
-        private readonly char[] _buffer = new char[4096];
+        internal const int Capacity = 4096;
+
+        private readonly char[] _buffer = new char[Capacity];
+        private int _limit = Capacity;
 
         public int Length { get; private set; }
 
+        public bool Overflowed { get; private set; }
+
         public char[] Buffer => _buffer;
 
-        public FallbackWriter Reset()
+        public FallbackWriter Reset(int reserve)
         {
             Length = 0;
+            Overflowed = false;
+            _limit = Math.Max(0, Capacity - reserve);
             return this;
         }
 
+        public void Unreserve() => _limit = Capacity;
+
         public FallbackWriter Put(string s)
         {
-            var n = Math.Min(s.Length, _buffer.Length - Length);
+            var n = Math.Min(s.Length, _limit - Length);
+            Overflowed |= n < s.Length;
             s.AsSpan(0, n).CopyTo(_buffer.AsSpan(Length));
             Length += n;
             return this;
@@ -516,9 +540,13 @@ internal sealed class MemoryBudgetReport
 
         public FallbackWriter Put(char c)
         {
-            if (Length < _buffer.Length)
+            if (Length < _limit)
             {
                 _buffer[Length++] = c;
+            }
+            else
+            {
+                Overflowed = true;
             }
 
             return this;
@@ -526,9 +554,13 @@ internal sealed class MemoryBudgetReport
 
         public FallbackWriter Put(long v)
         {
-            if (v.TryFormat(_buffer.AsSpan(Length), out var written, default, CultureInfo.InvariantCulture))
+            if (v.TryFormat(_buffer.AsSpan(Length, _limit - Length), out var written, default, CultureInfo.InvariantCulture))
             {
                 Length += written;
+            }
+            else
+            {
+                Overflowed = true;
             }
 
             return this;
@@ -584,6 +616,15 @@ internal static class MemoryBudget
     /// and poisons even when another task's exception (an <see cref="System.IO.IOException"/>, which alone
     /// would leave a checkpoint retryable) is the one the await surfaced. Returns when none did.
     /// </summary>
+    /// <summary>One task's <see cref="RethrowOutOfMemory(IReadOnlyList{Task})"/>, allocating nothing to ask.</summary>
+    internal static void RethrowOutOfMemory(Task task)
+    {
+        if (task.IsFaulted && FindOutOfMemory(task.Exception) is { } oom)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(oom).Throw();
+        }
+    }
+
     internal static void RethrowOutOfMemory(IReadOnlyList<Task> tasks)
     {
         for (var i = 0; i < tasks.Count; i++)

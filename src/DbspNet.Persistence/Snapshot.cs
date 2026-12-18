@@ -738,10 +738,10 @@ public static class Snapshot
                 });
             await loads.ConfigureAwait(false);
         }
-        catch (Exception) when (loads is not null && MemoryBudgetJoin.AnyOutOfMemory([loads]))
+        catch (Exception) when (loads is not null && MemoryBudgetJoin.AnyOutOfMemory(loads))
         {
             // The await rethrows one load's exception; an out-of-memory in another must still be mapped.
-            MemoryBudgetJoin.RethrowOutOfMemory([loads]);
+            MemoryBudgetJoin.RethrowOutOfMemory(loads);
             throw;
         }
         catch (AggregateException ex) when (ex.InnerExceptions.Count > 0)

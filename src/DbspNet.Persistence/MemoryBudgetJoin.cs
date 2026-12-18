@@ -22,4 +22,10 @@ internal static class MemoryBudgetJoin
     }
 
     public static void RethrowOutOfMemory(IReadOnlyList<Task> tasks) => MemoryBudget.RethrowOutOfMemory(tasks);
+
+    // One task: no array to allocate while an out-of-memory is being handled.
+    public static bool AnyOutOfMemory(Task task) =>
+        task.IsFaulted && MemoryBudget.FindOutOfMemory(task.Exception) is not null;
+
+    public static void RethrowOutOfMemory(Task task) => MemoryBudget.RethrowOutOfMemory(task);
 }

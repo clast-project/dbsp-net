@@ -531,6 +531,25 @@ public sealed class MemoryBudgetTests : IDisposable
     }
 
     /// <summary>
+    /// D6's advice is in every budget error's message: in the fallback even when the details overflow its
+    /// fixed buffer (they are cut, and marked so), and in the constant used when even that string cannot be
+    /// allocated.
+    /// </summary>
+    [Fact]
+    public void FallbackMessage_KeepsTheRecoveryAdvice_EvenWhenTheDetailsOverflow()
+    {
+        var report = new MemoryBudgetReport(workers: 1000);
+        report.ReadHeap();
+        var message = report.FormatFallback();
+        Assert.True(message.Length <= 4096, $"length {message.Length}");
+        Assert.Contains(" (truncated) ", message, StringComparison.Ordinal);
+        Assert.EndsWith(DbspMemoryBudgetException.RecoveryAdvice, message, StringComparison.Ordinal);
+        Assert.Contains(" w0 ", message, StringComparison.Ordinal);
+
+        Assert.EndsWith(DbspMemoryBudgetException.RecoveryAdvice, MemoryBudgetReport.OutOfMemoryMessage, StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// The resident-bytes estimate (D4) is cheap and in <see cref="OperatorStat"/> and
     /// <see cref="RootCircuit.CollectMemory"/>: each stateful operator of a stepped program reports entries
     /// and bytes, largest first, and reading it allocates nothing.
