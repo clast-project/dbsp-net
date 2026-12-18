@@ -19,11 +19,12 @@ namespace DbspNet.Core.Circuit;
 /// every exchange and every tick, at about 1/W of the traffic: a sample that keeps real bucket sizes
 /// for compression without writing the whole run. It only reads the rows it saves.</para>
 /// <para><b>Format</b> (little-endian, one file per circuit, <c>capture-&lt;pid&gt;-&lt;circuit&gt;.bin</c>):
-/// the magic <c>DBXC</c> and a version (int32 1), then records. <c>'S'</c>: a tick ended (int64 tick),
+/// the magic <c>DBXC</c> and a version (int32 2), then records. <c>'S'</c>: a tick ended (int64 tick),
 /// so every bucket record belongs to the next <c>'S'</c>. <c>'B'</c>: a bucket — int32 exchange, string
 /// label, int32 source, int32 destination (-1 for a broadcast, sent to all), int32 part (0, or 1 for
-/// the right side of a fused join exchange), int64 census estimate (-1 unknown), int32 entries, then
-/// per entry the key as a cell and the weight as int64. A cell is a tag byte and its payload (see
+/// the right side of a fused join exchange), int64 census estimate (-1 unknown), int64 bytes sent
+/// beside the rows uncompressed and not saved (<c>RangeRankOp</c>'s route nets; counted in the
+/// estimate), int32 entries, then per entry the key as a cell and the weight as int64. A cell is a tag byte and its payload (see
 /// <see cref="CellTag"/>); a row is its count and its cells. A bucket holding a cell no writer knows
 /// becomes <c>'U'</c>: int32 exchange, string label, string the type's name.</para>
 /// </remarks>
@@ -72,12 +73,15 @@ internal static class ExchangeCapture
     [ThreadStatic]
     private static MemoryStream? t_buffer;
 
-    /// <summary>Save one bucket <paramref name="from"/> publishes, if it is the sampled worker's.</summary>
+    /// <summary>Save one bucket <paramref name="from"/> publishes, if it is the sampled worker's.
+    /// <paramref name="raw"/> bytes go beside the rows (in the estimate, not saved); a bucket with no
+    /// rows is saved only if there are some.</summary>
     internal static void Save<TKey, TWeight>(
-        IExchangeCoordinator coordinator, int from, int to, int part, IReadOnlyList<KeyValuePair<TKey, TWeight>>? bucket, long estimate)
+        IExchangeCoordinator coordinator, int from, int to, int part, IReadOnlyList<KeyValuePair<TKey, TWeight>>? bucket, long estimate,
+        long raw = 0)
         where TWeight : struct
     {
-        if (from != Source || bucket is null || bucket.Count == 0 || coordinator.Census is not { } census)
+        if (from != Source || ((bucket is null || bucket.Count == 0) && raw == 0) || coordinator.Census is not { } census)
         {
             return;
         }
@@ -92,9 +96,17 @@ internal static class ExchangeCapture
         w.Write(to);
         w.Write(part);
         w.Write(estimate);
-        w.Write(bucket.Count);
-        foreach (var kv in bucket)
+        w.Write(raw);
+
+        // The entries actually written, patched in after: a grouped bucket's Count is the rows its
+        // split added, before consolidation, not the entries it enumerates.
+        w.Flush();
+        var countAt = (int)buffer.Position;
+        w.Write(0);
+        var entries = 0;
+        foreach (var kv in bucket ?? [])
         {
+            entries++;
             if (!WriteCell(w, kv.Key, out var unknown))
             {
                 Unknown(census.Circuit, coordinator, unknown!);
@@ -106,6 +118,7 @@ internal static class ExchangeCapture
         }
 
         w.Flush();
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(buffer.GetBuffer().AsSpan(countAt), entries);
         Write(census.Circuit, buffer.GetBuffer().AsSpan(0, (int)buffer.Length));
     }
 
@@ -142,7 +155,14 @@ internal static class ExchangeCapture
         {
             if (Files.Remove(circuit, out var f))
             {
-                f.Dispose();
+                try
+                {
+                    f.Dispose();
+                }
+                catch (Exception e) when (IsFileError(e))
+                {
+                    // Best effort: the last flush can fail (a full disk); dispose goes on.
+                }
             }
         }
     }
@@ -174,22 +194,22 @@ internal static class ExchangeCapture
                         FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 20);
                     f.Write("DBXC"u8);
                     Span<byte> version = stackalloc byte[4];
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(version, 1);
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(version, 2);
                     f.Write(version);
                     Files[circuit] = f;
                 }
 
                 f.Write(record);
             }
-            catch (IOException)
+            catch (Exception e) when (IsFileError(e))
             {
-                // A diagnostic never fails the run it measures.
-            }
-            catch (UnauthorizedAccessException)
-            {
+                // A diagnostic never fails the run it measures (as Configuration.DiagnosticFile).
             }
         }
     }
+
+    private static bool IsFileError(Exception e) =>
+        e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException;
 
     private static bool WriteCell<T>(BinaryWriter w, T cell, out string? unknown)
     {

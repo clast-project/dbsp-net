@@ -229,8 +229,15 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
             _route.Publish(_worker, j, (buckets[j], nets));
             if (ExchangeCensus.Enabled)
             {
-                var (sent, bytes) = ExchangeCensus.Measure(_route, _worker, j, buckets[j]);
-                _route.Count(_worker, j, (sent, bytes < 0 ? -1 : bytes + (nets.Length * 16)));
+                // The nets go to every destination, rows or not: the capture keeps their bytes beside the rows.
+                var (sent, bytes) = ExchangeCensus.Measure(buckets[j]);
+                var netBytes = nets.Length * 16L;
+                var estimate = bytes < 0 ? -1 : bytes + netBytes;
+                _route.Count(_worker, j, (sent, estimate));
+                if (ExchangeCapture.Enabled)
+                {
+                    ExchangeCapture.Save(_route, _worker, j, 0, buckets[j], estimate, raw: netBytes);
+                }
             }
         }
 

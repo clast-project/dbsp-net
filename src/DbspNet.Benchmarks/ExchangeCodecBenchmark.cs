@@ -34,14 +34,17 @@ namespace DbspNet.Benchmarks;
 /// same columns through Apache.Arrow's builders, <see cref="ArrowStreamWriter"/> and
 /// <see cref="ArrowStreamReader"/>. Each raw, LZ4 and zstd level 1 (<see cref="BlockCompression"/>,
 /// the whole message as one unit, as run files store it). A bucket's schema message is not counted:
-/// a connection sends each exchange's schema once.</para>
+/// a connection sends each exchange's schema once. Bytes a bucket carries beside its rows
+/// (<c>RangeRankOp</c>'s route nets, 16 per worker, to every destination) are in the estimate and are
+/// added uncompressed to every codec's size; a bucket of nets alone has no rows to encode.</para>
+/// <para>The capture directory must hold one capture file: exchange ids restart in each circuit.</para>
 /// <para>Rows are typed from their cells (the capture does not record SQL types): a DECIMAL as
 /// DECIMAL(38,0), which has the same 16-byte layout as any precision.</para>
 /// </remarks>
 internal static class ExchangeCodecBenchmark
 {
     private sealed record Bucket(
-        int Ordinal, long Tick, int Exchange, string Label, int From, int To, int Part, long Estimate, StructuralRow[] Rows, long[] Weights)
+        int Ordinal, long Tick, int Exchange, string Label, int From, int To, int Part, long Estimate, long Raw, StructuralRow[] Rows, long[] Weights)
     {
         public Shape? Shape { get; set; }
 
@@ -100,7 +103,9 @@ internal static class ExchangeCodecBenchmark
 
         var skipped = AssignShapes(buckets);
         var usable = buckets.Where(b => b.Shape is not null).ToList();
-        Console.WriteLine($"{usable.Count:N0} buckets have a block layout; {skipped.Count} exchange shapes do not: {string.Join(", ", skipped)}");
+        var rawOnly = buckets.Where(b => b.Rows.Length == 0).ToList();
+        Console.WriteLine($"{usable.Count:N0} buckets have a block layout; {rawOnly.Count:N0} carry only raw bytes ({rawOnly.Sum(b => b.Raw):N0}); " +
+            $"{skipped.Count} exchange shapes have no block layout: {string.Join(", ", skipped)}");
 
         // Sizes (deterministic) and a lossless check, once per variant.
         var sizes = new long[Variants.Length][];
@@ -111,15 +116,15 @@ internal static class ExchangeCodecBenchmark
             {
                 var b = usable[i];
                 var (stored, raw) = Encode(Variants[v], b);
-                sizes[v][i] = stored.Length;
+                sizes[v][i] = stored.Length + b.Raw;
                 var (rows, weights) = Decode(Variants[v], b.Shape!, stored, raw);
                 Check(Variants[v], b, rows, weights);
             }
         }
 
         // The two families write the same Arrow message; check that once.
-        WriteSizes(Path.Combine(outDir, "sizes.csv"), usable, sizes);
-        SummarizeSizes(usable, sizes);
+        WriteSizes(Path.Combine(outDir, "sizes.csv"), usable, sizes, rawOnly);
+        SummarizeSizes(usable, sizes, rawOnly);
 
         // Timing: every variant, every run, all buckets, one core.
         var timing = new StringBuilder("run,variant,class,buckets,rows,estimate,wire,encode_ns,decode_ns,encode_alloc,decode_alloc\n");
@@ -213,13 +218,19 @@ internal static class ExchangeCodecBenchmark
         var buckets = new List<Bucket>();
         var unknown = 0;
         long wrapped = 0;
-        foreach (var file in Directory.GetFiles(dir, "capture-*.bin").Order(StringComparer.Ordinal))
+        var files = Directory.GetFiles(dir, "capture-*.bin");
+        if (files.Length != 1)
+        {
+            throw new InvalidDataException($"{dir} holds {files.Length} capture files; give one circuit's capture alone (exchange ids restart in each circuit)");
+        }
+
+        foreach (var file in files)
         {
             using var stream = new BufferedStream(File.OpenRead(file), 1 << 20);
             using var r = new BinaryReader(stream, Encoding.UTF8);
-            if (Encoding.ASCII.GetString(r.ReadBytes(4)) != "DBXC" || r.ReadInt32() != 1)
+            if (Encoding.ASCII.GetString(r.ReadBytes(4)) != "DBXC" || r.ReadInt32() != 2)
             {
-                throw new InvalidDataException($"{file}: not an exchange capture (version 1)");
+                throw new InvalidDataException($"{file}: not an exchange capture (version 2)");
             }
 
             var pending = new List<Bucket>();
@@ -252,6 +263,7 @@ internal static class ExchangeCodecBenchmark
                         var to = r.ReadInt32();
                         var part = r.ReadInt32();
                         var estimate = r.ReadInt64();
+                        var raw = r.ReadInt64();
                         var n = r.ReadInt32();
                         var rows = new StructuralRow[n];
                         var weights = new long[n];
@@ -271,7 +283,7 @@ internal static class ExchangeCodecBenchmark
                             weights[i] = r.ReadInt64();
                         }
 
-                        pending.Add(new Bucket(-1, -1, exchange, label, from, to, part, estimate, rows, weights));
+                        pending.Add(new Bucket(-1, -1, exchange, label, from, to, part, estimate, raw, rows, weights));
                         break;
                     default:
                         throw new InvalidDataException($"{file}: unknown record '{kind}' at {stream.Position - 1}");
@@ -324,7 +336,7 @@ internal static class ExchangeCodecBenchmark
     private static List<string> AssignShapes(List<Bucket> buckets)
     {
         var skipped = new List<string>();
-        foreach (var group in buckets.GroupBy(b => (b.Exchange, b.Part)))
+        foreach (var group in buckets.Where(b => b.Rows.Length > 0).GroupBy(b => (b.Exchange, b.Part)))
         {
             var width = group.First().Rows[0].Count;
             var types = new SqlType?[width];
@@ -523,15 +535,19 @@ internal static class ExchangeCodecBenchmark
 
     // ---- Reports ----------------------------------------------------------------------------
 
-    private static void WriteSizes(string path, List<Bucket> usable, long[][] sizes)
+    // A raw-only bucket (index -1) has its raw bytes as every codec's size.
+    private static long Size(long[][] sizes, int v, (Bucket B, int I) x) => x.I < 0 ? x.B.Raw : sizes[v][x.I];
+
+    private static void WriteSizes(string path, List<Bucket> usable, long[][] sizes, List<Bucket> rawOnly)
     {
         var sb = new StringBuilder("ordinal,tick,exchange,label,buckets,rows,estimate," + string.Join(',', Variants.Select(v => v.Name)) + "\n");
-        foreach (var g in usable.Select((b, i) => (b, i)).GroupBy(x => (x.b.Ordinal, x.b.Tick, x.b.Exchange, x.b.Label)).OrderBy(g => g.Key.Ordinal).ThenBy(g => g.Key.Exchange))
+        var all = usable.Select((b, i) => (B: b, I: i)).Concat(rawOnly.Select(b => (B: b, I: -1)));
+        foreach (var g in all.GroupBy(x => (x.B.Ordinal, x.B.Tick, x.B.Exchange, x.B.Label)).OrderBy(g => g.Key.Ordinal).ThenBy(g => g.Key.Exchange))
         {
-            sb.Append(CultureInfo.InvariantCulture, $"{g.Key.Ordinal},{g.Key.Tick},{g.Key.Exchange},{g.Key.Label},{g.Count()},{g.Sum(x => x.b.Rows.Length)},{g.Sum(x => x.b.Estimate)}");
+            sb.Append(CultureInfo.InvariantCulture, $"{g.Key.Ordinal},{g.Key.Tick},{g.Key.Exchange},{g.Key.Label},{g.Count()},{g.Sum(x => x.B.Rows.Length)},{g.Sum(x => x.B.Estimate)}");
             for (var v = 0; v < Variants.Length; v++)
             {
-                sb.Append(CultureInfo.InvariantCulture, $",{g.Sum(x => sizes[v][x.i])}");
+                sb.Append(CultureInfo.InvariantCulture, $",{g.Sum(x => Size(sizes, v, x))}");
             }
 
             sb.Append('\n');
@@ -540,21 +556,21 @@ internal static class ExchangeCodecBenchmark
         File.WriteAllText(path, sb.ToString());
     }
 
-    private static void SummarizeSizes(List<Bucket> usable, long[][] sizes)
+    private static void SummarizeSizes(List<Bucket> usable, long[][] sizes, List<Bucket> rawOnly)
     {
         var rows = usable.Sum(b => (long)b.Rows.Length);
-        var est = usable.Sum(b => b.Estimate);
+        var rawBytes = rawOnly.Sum(b => b.Raw);
+        var est = usable.Sum(b => b.Estimate) + rawBytes;
         Console.WriteLine();
         Console.WriteLine($"sizes: {usable.Count:N0} buckets, {rows:N0} rows, estimate {est / 1048576.0:N1} MiB ({(double)est / rows:N1} B/row)");
         Console.WriteLine("variant      MiB      B/row   x estimate");
         for (var v = 0; v < Variants.Length; v++)
         {
-            var bytes = sizes[v].Sum();
+            var bytes = sizes[v].Sum() + rawBytes;
             Console.WriteLine($"{Variants[v].Name,-11} {bytes / 1048576.0,8:N1} {(double)bytes / rows,8:N1} {(double)bytes / est,8:N3}");
         }
 
-        var same = Enumerable.Range(0, usable.Count).All(i => sizes[0][i] == sizes[3][i]);
-        Console.WriteLine($"block and arrow messages the same size for every bucket: {same}");
+        Console.WriteLine($"(includes {rawBytes:N0} bytes of buckets with no rows, sent raw)");
     }
 
     private static void SummarizeTiming(
