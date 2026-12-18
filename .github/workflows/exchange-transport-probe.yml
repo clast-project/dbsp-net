@@ -1,0 +1,169 @@
+# Probe for docs/design-distributed.md I3.2 (§6.4): framed TCP against one HTTP/2 stream on loopback,
+# and the I3.1 codec timing, on GitHub's hosted runners, x64 and arm64. Results are recorded in the
+# design doc. Not part of ci.yml or nightly.yml, and gates nothing but its own digest check.
+#
+# Dispatch-only, except that a PR changing the probe or the benchmark runs it: a workflow_dispatch
+# workflow can't be dispatched until it is on main (cgroup-probe.yml is the precedent).
+#
+# Each job captures its own payload: the TPC-DI SF3 gold run at W=12 with the exchange census and
+# capture on (as in §6.3), from the input the nightly tpcdi-gold job caches (restored here, never
+# saved: a miss fails the job instead of regenerating, so run the nightly first). The capture stays
+# in runner temp; the output digests must match the pinned baseline. Several jobs per architecture,
+# because runners are noisy and bimodal (docs/ci.md): the spread across jobs is part of the result,
+# and each architecture draws from more than one CPU model (report --by-cpu splits them). Re-running
+# the workflow adds jobs; artifacts carry the attempt so they don't collide.
+#
+# Kept until step 3's multiprocess backend exists (docs/design-distributed.md §4): then a benchmark of
+# the real transport replaces this standalone one, and this workflow should be removed.
+name: exchange transport probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Runs of every arm in each job
+        default: "7"
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/exchange-transport-probe.yml
+      - src/DbspNet.Benchmarks/ExchangeCodecBenchmark.cs
+      - scripts/exchange-census/transport_report.py
+
+permissions:
+  contents: read
+
+# An explicit bash shell runs with -o pipefail, so a failure piped into tee fails its step.
+defaults:
+  run:
+    shell: bash
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+  NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+
+jobs:
+  probe:
+    name: transport probe (${{ matrix.arch }}, job ${{ matrix.job }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        job: [1, 2, 3]
+        include:
+          - os: ubuntu-latest
+            arch: x64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read the pinned ivm-bench commit
+        id: pin
+        run: echo "commit=$(jq -r .ivmBenchCommit src/DbspNet.Benchmarks/Baselines/tpcdi-gold.json)" >> "$GITHUB_OUTPUT"
+
+      # The same key and path as nightly.yml's tpcdi-gold job (the path is part of the cache's
+      # version), so this restores the cache that job saved on main.
+      - name: Restore the TPC-DI input
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/tpcdi-sf3
+          key: tpcdi-sf3-${{ steps.pin.outputs.commit }}-${{ hashFiles('scripts/tpcdi-gold/regen-data.sh') }}
+          fail-on-cache-miss: true
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-${{ matrix.arch }}-
+
+      - name: Build (Release)
+        run: dotnet build src/DbspNet.Benchmarks -c Release
+
+      # Workstation GC for the capture only: it is data generation, and the smaller heap keeps a
+      # W=12 run on a 16 GiB runner clear of the memory limit. GC mode does not change what flows
+      # through the exchanges; the digest check below confirms the run.
+      - name: Capture the exchanges (TPC-DI SF3 batches 1-3, W=12)
+        env:
+          DBSPNET_EXCHANGE_CENSUS: ${{ runner.temp }}/census.txt
+          DBSPNET_EXCHANGE_CAPTURE: ${{ runner.temp }}/capture
+          DOTNET_gcServer: "0"
+        run: |
+          mkdir -p "$RUNNER_TEMP/capture"
+          /usr/bin/time -v -o capture-time.txt \
+            dotnet src/DbspNet.Benchmarks/bin/Release/net10.0/DbspNet.Benchmarks.dll \
+            tpcdigate write "$RUNNER_TEMP/scratch.json" "$RUNNER_TEMP/tpcdi-sf3" 12
+          grep -E 'Elapsed|Maximum resident' capture-time.txt
+          ls -l "$RUNNER_TEMP/capture"
+
+      - name: Check the digests against the pinned baseline
+        run: |
+          baseline=src/DbspNet.Benchmarks/Baselines/tpcdi-gold.json
+          if ! diff <(jq -S '{inputs, batches}' "$baseline") <(jq -S '{inputs, batches}' "$RUNNER_TEMP/scratch.json") > digest-diff.txt; then
+            echo "::error::capture run's digests differ from $baseline"
+            head -50 digest-diff.txt
+            exit 1
+          fi
+          echo "digests match $baseline"
+
+      - name: Runner
+        run: |
+          {
+            echo "runner=${{ matrix.os }} arch=${{ matrix.arch }} job=${{ matrix.job }} attempt=${{ github.run_attempt }}"
+            echo "nproc=$(nproc)"
+            lscpu | grep -E 'Model name|Vendor ID|^CPU\(s\)|Thread|MHz' || true
+            awk '/MemTotal/ { printf "mem=%.1f GiB\n", $2 / 1048576 }' /proc/meminfo
+            dotnet --version
+          } | tee runner.txt
+
+      # ServerGC comes from the project; call counting off as in every local A/B (§6.3).
+      - name: Run exchangecodec
+        env:
+          DOTNET_TC_CallCountingDelayMs: "0"
+        run: |
+          mkdir -p out
+          dotnet src/DbspNet.Benchmarks/bin/Release/net10.0/DbspNet.Benchmarks.dll \
+            exchangecodec "$RUNNER_TEMP/capture" "${{ inputs.runs || '7' }}" out | tee out/exchangecodec.txt
+          cp runner.txt capture-time.txt out/
+          {
+            echo "### ${{ matrix.arch }} job ${{ matrix.job }}"
+            echo '```'
+            cat runner.txt
+            sed -n '/^loopback (I7.1/,$p' out/exchangecodec.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: transport-probe-${{ matrix.arch }}-${{ matrix.job }}-attempt${{ github.run_attempt }}
+          path: out
+          if-no-files-found: warn
+
+  # Medians and spread across jobs, per architecture.
+  report:
+    needs: probe
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: results
+          pattern: transport-probe-*
+
+      - name: Report
+        run: |
+          python3 scripts/exchange-census/transport_report.py results | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 scripts/exchange-census/transport_report.py --by-cpu results | tee -a "$GITHUB_STEP_SUMMARY"

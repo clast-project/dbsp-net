@@ -7,6 +7,13 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using Apache.Arrow.Ipc;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.DependencyInjection;
 using Clast.DatabaseDecimal.Values;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
@@ -21,13 +28,16 @@ namespace DbspNet.Benchmarks;
 /// <summary>
 /// I3.1 and I7.1 (docs/design-distributed.md §6.3): what real codecs send for the rows exchanges
 /// carry, how fast they encode and decode on one core, and what a loopback TCP round trip costs
-/// against handing the bucket over in memory. Input: the buckets <c>DBSPNET_EXCHANGE_CAPTURE</c>
+/// against handing the bucket over in memory. I3.2 (§6.4): the same loopback over one HTTP/2 stream
+/// (Kestrel and HttpClient, cleartext h2c), the stand-in for D3(b). Input: the buckets <c>DBSPNET_EXCHANGE_CAPTURE</c>
 /// saved (worker 0's, every exchange, every tick).
 /// </summary>
 /// <remarks>
-/// <para>Usage: <c>exchangecodec &lt;captureDir&gt; [runs=5] [outDir=captureDir]</c>. Writes
-/// <c>sizes.csv</c> (bytes per tick, exchange and codec; deterministic), <c>timing.csv</c> (every run)
-/// and prints a summary.</para>
+/// <para>Usage: <c>exchangecodec &lt;captureDir&gt; [runs=5] [outDir=captureDir] [--loopback-only]</c>.
+/// Writes <c>sizes.csv</c> (bytes per tick, exchange and codec; deterministic), <c>timing.csv</c>
+/// (every run), <c>loopback.csv</c> (every loopback run: wall, process CPU and allocated bytes) and
+/// prints a summary. <c>--loopback-only</c> skips the codec timing and the hash share (sizes and the
+/// lossless check still run).</para>
 /// <para>Codecs. <c>block</c>: the flat trace block (<see cref="BlockWriter"/>, an Arrow IPC record-batch
 /// message written by hand: row columns, <c>__weight</c>, <c>__hash</c>), decoded by the direct header
 /// read (<see cref="TraceBlock"/>). <c>arrow</c>: the run codec (<see cref="ArrowZSetTraceCodec"/>), the
@@ -86,9 +96,12 @@ internal static class ExchangeCodecBenchmark
     {
         if (args.Length < 2)
         {
-            Console.Error.WriteLine("usage: exchangecodec <captureDir> [runs=5] [outDir=captureDir]");
+            Console.Error.WriteLine("usage: exchangecodec <captureDir> [runs=5] [outDir=captureDir] [--loopback-only]");
             return 2;
         }
+
+        var loopbackOnly = args.Contains("--loopback-only");
+        args = [.. args.Where(a => a != "--loopback-only")];
 
         var dir = args[1];
         var runs = args.Length > 2 ? int.Parse(args[2], CultureInfo.InvariantCulture) : 5;
@@ -130,6 +143,12 @@ internal static class ExchangeCodecBenchmark
         // The two families write the same Arrow message; check that once.
         WriteSizes(Path.Combine(outDir, "sizes.csv"), usable, sizes, rawOnly);
         SummarizeSizes(usable, sizes, rawOnly);
+
+        if (loopbackOnly)
+        {
+            Loopback(usable, runs, outDir);
+            return 0;
+        }
 
         // Timing: every variant, every run, all buckets, one core.
         var timing = new StringBuilder("run,variant,class,buckets,rows,estimate,wire,encode_ns,decode_ns,encode_alloc,decode_alloc\n");
@@ -663,7 +682,7 @@ internal static class ExchangeCodecBenchmark
     {
         var rows = usable.Sum(b => (long)b.Rows.Length);
         var est = usable.Sum(b => b.Estimate);
-        var arms = new List<(string Name, Func<double> Run)>
+        var arms = new List<(string Name, Func<Measured> Run)>
         {
             ("in-memory handover", () => InMemory(usable)),
             ("loopback bytes only (pre-encoded block)", () => Tcp(usable, Variants[0], preEncoded: true)),
@@ -673,35 +692,91 @@ internal static class ExchangeCodecBenchmark
             arms.Add(($"loopback {v.Name}", () => Tcp(usable, v, preEncoded: false)));
         }
 
+        // I3.2: the same frames over one HTTP/2 stream instead of a bare TCP connection.
+        // Default settings, then Kestrel's flow-control windows and frame size raised (Http2Window).
+        foreach (var tuned in new[] { false, true })
+        {
+            var prefix = tuned ? "http2 tuned" : "http2";
+            arms.Add(($"{prefix} bytes only (pre-encoded block)", () => Http2(usable, Variants[0], preEncoded: true, tuned)));
+            foreach (var v in Variants.Where(v => v.Family == Family.Block))
+            {
+                arms.Add(($"{prefix} {v.Name}", () => Http2(usable, v, preEncoded: false, tuned)));
+            }
+        }
+
         Console.WriteLine();
-        Console.WriteLine($"loopback (I7.1): one TCP connection on 127.0.0.1, one sender and one receiver thread, {usable.Count:N0} buckets, {rows:N0} rows, estimate {est / 1048576.0:N1} MiB");
+        Console.WriteLine($"loopback (I7.1, I3.2): one connection on 127.0.0.1 (TCP, or one HTTP/2 stream over h2c), one sender and one receiver, {usable.Count:N0} buckets, {rows:N0} rows, estimate {est / 1048576.0:N1} MiB");
         Console.WriteLine("The receiver reads every row's hash (a gather inserts each row into a hash builder; a decoded row hashes afresh).");
-        Console.WriteLine("arm                                         s median [min-max]     ns/row   est MB/s");
-        var csv = new StringBuilder("run,arm,seconds\n");
+        Console.WriteLine("CPU is the whole process's user+system time while the clock runs (both ends, GC included); allocation is every thread's.");
+        Console.WriteLine($"http2 tuned: Kestrel's connection and stream windows {Http2Window / 1048576} MiB, frames up to {Http2Frame / 1024} KiB (defaults: 1 MiB, 768 KiB, 16 KiB).");
+        Console.WriteLine("arm                                         s median [min-max]     ns/row   est MB/s  cpu ns/row  alloc B/row");
+        var csv = new StringBuilder("run,arm,rows,estimate,seconds,cpu_seconds,allocated_bytes\n");
         foreach (var (name, run) in arms)
         {
             var times = new double[runs];
+            var cpu = new double[runs];
+            var alloc = new long[runs];
             for (var r = 0; r < runs; r++)
             {
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
-                times[r] = run();
-                csv.Append(CultureInfo.InvariantCulture, $"{r},{name},{times[r]:F4}\n");
+                (times[r], cpu[r], alloc[r]) = run();
+                csv.Append(CultureInfo.InvariantCulture, $"{r},{name},{rows},{est},{times[r]:F4},{cpu[r]:F4},{alloc[r]}\n");
             }
 
             Array.Sort(times);
+            Array.Sort(cpu);
+            Array.Sort(alloc);
             var med = times[runs / 2];
-            Console.WriteLine($"{name,-43} {med,6:N3} [{times[0]:N3}-{times[^1]:N3}]  {med * 1e9 / rows,8:N1} {est / med / 1e6,9:N0}");
+            Console.WriteLine($"{name,-43} {med,6:N3} [{times[0]:N3}-{times[^1]:N3}]  {med * 1e9 / rows,8:N1} {est / med / 1e6,9:N0}" +
+                $"  {cpu[runs / 2] * 1e9 / rows,10:N1}  {(double)alloc[runs / 2] / rows,11:N1}");
         }
 
         File.WriteAllText(Path.Combine(outDir, "loopback.csv"), csv.ToString());
     }
 
-    private static double InMemory(List<Bucket> usable)
+    /// <summary>Wall seconds, process CPU seconds and bytes allocated (every thread) over one arm's
+    /// clock: set-up before the clock starts (pre-encoding, listening, connecting) is left out.</summary>
+    private readonly record struct Measured(double Seconds, double Cpu, long Alloc);
+
+    private readonly struct Meter
+    {
+        private readonly long _start;
+        private readonly double _cpu;
+        private readonly long _alloc;
+
+        private Meter(long start, double cpu, long alloc)
+        {
+            _start = start;
+            _cpu = cpu;
+            _alloc = alloc;
+        }
+
+        public static Meter Start()
+        {
+            var cpu = ProcessCpuSeconds();
+            var alloc = GC.GetTotalAllocatedBytes(precise: true);
+            return new Meter(Stopwatch.GetTimestamp(), cpu, alloc);
+        }
+
+        public Measured Stop()
+        {
+            var seconds = Stopwatch.GetElapsedTime(_start).TotalSeconds;
+            return new Measured(seconds, ProcessCpuSeconds() - _cpu, GC.GetTotalAllocatedBytes(precise: true) - _alloc);
+        }
+
+        private static double ProcessCpuSeconds()
+        {
+            using var p = Process.GetCurrentProcess();
+            return p.TotalProcessorTime.TotalSeconds;
+        }
+    }
+
+    private static Measured InMemory(List<Bucket> usable)
     {
         var channel = System.Threading.Channels.Channel.CreateUnbounded<Bucket?>(new() { SingleReader = true, SingleWriter = true });
         long sink = 0;
-        var sw = Stopwatch.StartNew();
+        var meter = Meter.Start();
         var receiver = Task.Run(async () =>
         {
             while (await channel.Reader.ReadAsync().ConfigureAwait(false) is { } b)
@@ -719,11 +794,12 @@ internal static class ExchangeCodecBenchmark
 
         channel.Writer.TryWrite(null);
         receiver.GetAwaiter().GetResult();
+        var measured = meter.Stop();
         GC.KeepAlive(sink);
-        return sw.Elapsed.TotalSeconds;
+        return measured;
     }
 
-    private static double Tcp(List<Bucket> usable, Variant variant, bool preEncoded)
+    private static Measured Tcp(List<Bucket> usable, Variant variant, bool preEncoded)
     {
         // Pre-encoded: the transport alone, every bucket's bytes ready before the clock starts.
         var ready = preEncoded ? usable.Select(b => Encode(variant, b)).ToArray() : null;
@@ -737,7 +813,7 @@ internal static class ExchangeCodecBenchmark
         server.NoDelay = true;
 
         long sink = 0;
-        var sw = Stopwatch.StartNew();
+        var meter = Meter.Start();
         var receiver = new Thread(() =>
         {
             var input = server.GetStream();
@@ -786,9 +862,140 @@ internal static class ExchangeCodecBenchmark
         output.Write(frame);
         output.Flush();
         receiver.Join();
-        var seconds = sw.Elapsed.TotalSeconds;
+        var measured = meter.Stop();
         GC.KeepAlive(sink);
         listener.Stop();
-        return seconds;
+        return measured;
+    }
+
+    // ---- I3.2 HTTP/2 ------------------------------------------------------------------------
+
+    /// <summary>
+    /// The TCP arm's frames, sent as the body of one HTTP/2 request (one long-lived stream, as a
+    /// client-streaming call would use): HttpClient sends, Kestrel receives and decodes. Cleartext
+    /// h2c with prior knowledge, no TLS (the TCP arm has none either); default window and frame sizes,
+    /// or, tuned, Kestrel's receive windows and largest frame raised. The connection is opened before
+    /// the clock starts, by a request the server answers at once.
+    /// </summary>
+    private const int Http2Window = 32 << 20;
+    private const int Http2Frame = 1 << 20;
+
+    private static Measured Http2(List<Bucket> usable, Variant variant, bool preEncoded, bool tuned)
+    {
+        var ready = preEncoded ? usable.Select(b => Encode(variant, b)).ToArray() : null;
+        long sink = 0;
+        var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
+        builder.WebHost.UseKestrelCore().ConfigureKestrel(o =>
+        {
+            o.Listen(IPAddress.Loopback, 0, l => l.Protocols = HttpProtocols.Http2);
+            o.Limits.MaxRequestBodySize = null;
+            o.Limits.MinRequestBodyDataRate = null;
+            if (tuned)
+            {
+                o.Limits.Http2.InitialConnectionWindowSize = Http2Window;
+                o.Limits.Http2.InitialStreamWindowSize = Http2Window;
+                o.Limits.Http2.MaxFrameSize = Http2Frame;
+            }
+        });
+        using var app = builder.Build();
+        app.Run(async ctx =>
+        {
+            if (ctx.Request.Method != HttpMethods.Post)
+            {
+                return;
+            }
+
+            var input = ctx.Request.Body;
+            var header = new byte[12];
+            while (true)
+            {
+                await input.ReadExactlyAsync(header).ConfigureAwait(false);
+                var length = BinaryPrimitives.ReadInt32LittleEndian(header);
+                if (length < 0)
+                {
+                    break;
+                }
+
+                var raw = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4));
+                var b = usable[BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(8))];
+                var stored = new byte[length];
+                await input.ReadExactlyAsync(stored).ConfigureAwait(false);
+                if (preEncoded)
+                {
+                    sink += stored.Length;
+                    continue;
+                }
+
+                var (rows, _) = Decode(variant, b.Shape!, stored, raw);
+                foreach (var row in rows)
+                {
+                    sink += row.GetHashCode();
+                }
+            }
+        });
+        app.StartAsync().GetAwaiter().GetResult();
+        try
+        {
+            var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+            using var handler = new SocketsHttpHandler();
+            using var http = new HttpClient(handler)
+            {
+                BaseAddress = new Uri(address),
+                DefaultRequestVersion = HttpVersion.Version20,
+                DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact,
+                Timeout = Timeout.InfiniteTimeSpan,
+            };
+            using (var warm = http.GetAsync("/").GetAwaiter().GetResult())
+            {
+                warm.EnsureSuccessStatusCode();
+            }
+
+            var meter = Meter.Start();
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+                Content = new FramesContent(usable, variant, ready),
+            };
+            using var response = http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult();
+            response.EnsureSuccessStatusCode();
+            var measured = meter.Stop();
+            GC.KeepAlive(sink);
+            return measured;
+        }
+        finally
+        {
+            app.StopAsync().GetAwaiter().GetResult();
+        }
+    }
+
+    /// <summary>A request body of the TCP arm's frames (a 12-byte header: stored length, raw length,
+    /// bucket index; then the stored bytes), through the same 64 KiB buffer, ending with length -1.</summary>
+    private sealed class FramesContent(List<Bucket> usable, Variant variant, (byte[] Stored, int Raw)[]? ready) : HttpContent
+    {
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            var output = new BufferedStream(stream, 1 << 16);
+            var frame = new byte[12];
+            for (var i = 0; i < usable.Count; i++)
+            {
+                var (stored, raw) = ready?[i] ?? Encode(variant, usable[i]);
+                BinaryPrimitives.WriteInt32LittleEndian(frame, stored.Length);
+                BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(4), raw);
+                BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(8), i);
+                await output.WriteAsync(frame).ConfigureAwait(false);
+                await output.WriteAsync(stored).ConfigureAwait(false);
+            }
+
+            BinaryPrimitives.WriteInt32LittleEndian(frame, -1);
+            await output.WriteAsync(frame).ConfigureAwait(false);
+            await output.FlushAsync().ConfigureAwait(false);
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = -1;
+            return false;
+        }
     }
 }
