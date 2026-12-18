@@ -139,9 +139,13 @@ def main():
             skipped |= set(range(int(lo), int(hi or lo) + 1))
     procs = [int(p) for p in sys.argv[3:] if not p.startswith('--')] or [2, 3, 4]
     steps = tick_times(times)
-    circuits = [c for _, c in sorted(parse(census).items()) if c['ticks'] and c.get('graph')]
+    if any(p < 2 for p in procs):
+        sys.exit('P must be at least 2: one process has no network boundary to price')
+    # A circuit whose exchanges never moved data has step lines and a graph but no tick lines; its
+    # latency-only cost is still priced.
+    circuits = [c for _, c in sorted(parse(census).items()) if c.get('steps') and c.get('graph')]
     if len(circuits) != 1:
-        sys.exit(f'expected one parallel circuit with ticks and a graph, found {len(circuits)}')
+        sys.exit(f'expected one parallel circuit with step lines and a graph, found {len(circuits)}')
     c = circuits[0]
     W, graph = c['workers'], c['graph']
     info = dict(kv.split('=', 1) for kv in (c.get('graphinfo') or '').split(',') if '=' in kv)
