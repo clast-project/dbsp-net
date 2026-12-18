@@ -23,8 +23,8 @@ namespace DbspNet.Core.Circuit;
 /// so every bucket record belongs to the next <c>'S'</c>. <c>'B'</c>: a bucket — int32 exchange, string
 /// label, int32 source, int32 destination (-1 for a broadcast, sent to all), int32 part (0, or 1 for
 /// the right side of a fused join exchange), int64 census estimate (-1 unknown), int64 bytes sent
-/// beside the rows uncompressed and not saved (<c>RangeRankOp</c>'s route nets; counted in the
-/// estimate), int32 entries, then per entry the key as a cell and the weight as int64. A cell is a tag byte and its payload (see
+/// beside the rows uncompressed and not saved (<c>RangeRankOp</c>'s route nets, its sizes all-gather
+/// and its samples' population; counted in the estimate), int32 entries, then per entry the key as a cell and the weight as int64. A cell is a tag byte and its payload (see
 /// <see cref="CellTag"/>); a row is its count and its cells. A bucket holding a cell no writer knows
 /// becomes <c>'U'</c>: int32 exchange, string label, string the type's name.</para>
 /// </remarks>
@@ -123,21 +123,17 @@ internal static class ExchangeCapture
         Write(census.Circuit, buffer.GetBuffer().AsSpan(0, (int)buffer.Length));
     }
 
-    /// <summary>Save a list of rows with no weights (<c>RangeRankOp</c>'s samples), each as weight 1.</summary>
-    internal static void SaveRows(IExchangeCoordinator coordinator, int from, int to, List<StructuralRow>? rows, long estimate)
+    /// <summary>Save a list of rows with no weights (<c>RangeRankOp</c>'s samples), each as weight 1,
+    /// with <paramref name="raw"/> bytes sent beside them.</summary>
+    internal static void SaveRows(IExchangeCoordinator coordinator, int from, int to, List<StructuralRow>? rows, long estimate, long raw)
     {
-        if (rows is null)
-        {
-            return;
-        }
-
-        var bucket = new List<KeyValuePair<StructuralRow, long>>(rows.Count);
-        foreach (var r in rows)
+        var bucket = new List<KeyValuePair<StructuralRow, long>>(rows?.Count ?? 0);
+        foreach (var r in rows ?? [])
         {
             bucket.Add(new(r, 1));
         }
 
-        Save(coordinator, from, to, 0, bucket, estimate);
+        Save(coordinator, from, to, 0, bucket, estimate, raw);
     }
 
     /// <summary>Driver thread, every worker parked: mark the end of <paramref name="tick"/>.</summary>

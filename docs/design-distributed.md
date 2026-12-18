@@ -551,16 +551,20 @@ Batch 3 matches batch 2 to within a few points.
 Instrument: `DBSPNET_EXCHANGE_CAPTURE=<directory>` ([settings.md](settings.md)), beside the census
 and only with it. It saves every bucket worker 0 publishes, in every exchange and tick, with the
 census's estimate for that bucket: whole buckets at real sizes, about 1/W of the traffic. Each
-`RangeRankOp` sample is saved once, as a broadcast; the sizes all-gather (32 bytes) is not saved.
-A `RangeRankOp` route sends its nets (16 bytes per worker) to every destination, rows or not; the
-capture records their bytes beside the rows, and the benchmark adds them uncompressed to every
-codec's size. A capture directory holds one circuit's file (exchange ids restart per circuit).
+`RangeRankOp` sample is saved once, as a broadcast. Some bytes go raw, beside the rows or with
+none: a route's nets (16 bytes per worker, to every destination, rows or not), the sizes all-gather
+(32 bytes) and a sample's population count. The capture records their bytes, and the benchmark adds
+them uncompressed to every codec's size. A capture directory holds one circuit's file (exchange ids restart per circuit).
 `DbspNet.Benchmarks exchangecodec <capture dir> [runs] [out dir]` reads the capture, types each
 exchange's columns from its cells, and runs every bucket through each codec on one thread, checking
 that every row and weight decodes unchanged. It writes `sizes.csv` (bytes per tick, exchange and
 codec) and `timing.csv`. `scripts/exchange-census/scale.py <census> <sizes.csv> <codec> <out>`
-multiplies every byte figure of each exchange in a census by that exchange's measured ratio (encoded
-over estimate, whole run), and `critical_path.py` prices the result as in §6.2.
+multiplies each exchange's bytes in each tick of a census by its measured ratio (encoded over
+estimate) in that tick, and `critical_path.py` prices the result as in §6.2. Ratios are per tick
+because they vary: one exchange ranges from 3.6× the estimate under zstd in one incremental tick to
+18.6× in another, as small buckets are mostly header. The census may come from a separate run of the
+same workload; the script checks that the ticks line up. Here 99.998% of the census's bytes are
+priced by their own tick's ratio and the rest by the exchange's whole-run ratio.
 
 Codecs, each raw, with LZ4 (fast mode) and with zstd level 1, compressing the whole message as one
 unit as run files do (`BlockCompression`; a message under 256 bytes, or one a codec does not shrink,
@@ -577,17 +581,17 @@ Workload: TPC-DI SF=3 batches 1–3, W=12 (`tpcdigate write <scratch.json> <data
 `97a376d` plus this change). Output digests match the pinned baseline with the capture on and in a
 second, census-only run, which gives the step times priced below (the capture slows the step it
 records). The capture holds 1,093 buckets with rows, 2.34 M rows and 251 MiB of estimate, 112.5 B/row
-against 112.3 B/row for the whole run's traffic, plus 2,726 route buckets of nets alone (0.5 MB).
+against 112.3 B/row for the whole run's traffic, plus 5,462 buckets of raw bytes alone (route nets and sizes all-gathers, 0.6 MB).
 Every exchange that moved bytes appears in it.
 
-**Bytes per row** (all captured buckets, route nets included; the census estimate is 112.7 B/row):
+**Bytes per row** (all captured buckets, raw bytes included; the census estimate is 112.8 B/row):
 
 | codec | B/row | × estimate | trade history tick | daily market | watch history | batches 2–3 |
 |---|---|---|---|---|---|---|
-| block | 117.7 | 1.044 | 1.022 | 1.041 | 1.127 | 1.115 |
-| block + LZ4 | 50.9 | 0.452 | 0.448 | 0.368 | 0.449 | 0.463 |
-| block + zstd | 34.7 | 0.308 | 0.273 | 0.302 | 0.338 | 0.414 |
-| arrow | 118.2 | 1.049 | 1.023 | 1.042 | 1.128 | 1.233 |
+| block | 117.7 | 1.044 | 1.022 | 1.041 | 1.127 | 1.112 |
+| block + LZ4 | 51.0 | 0.452 | 0.448 | 0.368 | 0.449 | 0.478 |
+| block + zstd | 34.7 | 0.308 | 0.273 | 0.302 | 0.338 | 0.432 |
+| arrow | 118.3 | 1.049 | 1.023 | 1.042 | 1.128 | 1.226 |
 | arrow + LZ4 | 50.9 | 0.452 | | | | |
 | arrow + zstd | 34.8 | 0.309 | | | | |
 
@@ -599,7 +603,7 @@ Every exchange that moved bytes appears in it.
   compress best: trade history's two biggest `exchange-index-step`s, 153 and 217 B/row, go to 0.185×
   and 0.128× under zstd. By kind, zstd gives 0.24–0.34× on every exchange kind with real volume, and
   0.69× on `RangeRankOp`'s routes, whose nets are random 16-byte sums that do not compress. In
-  batches 2–3 the nets are a large share of the bytes, so compression does less there (zstd 0.41×).
+  batches 2–3 the nets are a large share of the bytes, so compression does less there (zstd 0.43×).
 - Block and arrow write the same columns; their sizes differ only by Apache.Arrow's padding and
   header, under 1% on batch 1.
 
@@ -674,8 +678,9 @@ workers, added in full (no overlap with the transfer or with compute):
 
 At P=3 and P=4 the link share is lower, as before (zstd at 1 GbE: 10.8% and 9.4%); codec CPU grows
 with the bytes that cross (P=4: 1,457 MiB, 2.7% raw to 4.5% zstd). Latency 250 µs adds the same
-~1.4 points under D1(b) as in §6.2. Batches 2–3 move under 3 MiB, are latency-bound and barely
-change.
+~1.4 points under D1(b) as in §6.2. Batches 2–3 move under 3 MiB and are latency-bound: their D1(b)
+cost barely changes, and only their link floor moves (zstd at 1 GbE: 4.3% and 4.7%, from 5.7% and
+5.9% on the estimate).
 
 What this means:
 - **D3 codec: the block encoding, with zstd level 1 on the wire for anything slower than 10 GbE, and
@@ -685,7 +690,7 @@ What this means:
   compression still wins, narrowly; LZ4 and zstd tie there, LZ4 spending less CPU and zstd fewer
   bytes. Small buckets should skip compression (as `BlockCompression` already does under 256 bytes)
   and would gain from a leaner header than one Arrow message per bucket: in batches 2–3 the headers
-  are why block is 1.12× and Arrow 1.23× the estimate. The decoder should adopt the shipped
+  are why block is 1.11× and Arrow 1.23× the estimate. The decoder should adopt the shipped
   `__hash`.
 - **D3 transport: plain framed TCP (D3(a)) is enough.** One loopback connection moves 6 GB/s, far
   above any link here, and on one host the whole multiprocess tax is the codec's ~2%. Nothing here
