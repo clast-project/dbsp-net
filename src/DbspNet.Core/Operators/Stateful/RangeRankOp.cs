@@ -229,7 +229,7 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
             _route.Publish(_worker, j, (buckets[j], nets));
             if (ExchangeCensus.Enabled)
             {
-                var (sent, bytes) = ExchangeCensus.Measure(buckets[j]);
+                var (sent, bytes) = ExchangeCensus.Measure(_route, _worker, j, buckets[j]);
                 _route.Count(_worker, j, (sent, bytes < 0 ? -1 : bytes + (nets.Length * 16)));
             }
         }
@@ -311,6 +311,11 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
             if (ExchangeCensus.Enabled)
             {
                 var (rows, bytes) = ExchangeCensus.MeasureRows(sample.Rows);
+                if (ExchangeCapture.Enabled && j == 0)
+                {
+                    // The same sample goes to every worker: saved once, as a broadcast.
+                    ExchangeCapture.SaveRows(_samples, _worker, -1, sample.Rows, bytes < 0 ? -1 : bytes + sizeof(long));
+                }
                 _samples.Count(_worker, j, (rows, bytes < 0 ? -1 : bytes + sizeof(long)));
             }
         }

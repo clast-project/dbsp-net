@@ -20,6 +20,13 @@ if (args.Length > 0 && args[0] == "bevgate")
 // TPC-DI gold-output gate (nightly): `dotnet run -c Release -- tpcdigate check|write [baseline] [dataRoot] [workers]`
 // SF=3 batches 1-3 through DbspNetEngine, each output view's digest against a pinned baseline;
 // see docs/benchmarks-tpcdi-gate.md.
+// Exchange codecs and loopback over captured buckets (docs/design-distributed.md, I3.1 and I7.1):
+// `exchangecodec <DBSPNET_EXCHANGE_CAPTURE dir> [runs] [outDir]`.
+if (args.Length > 0 && args[0] == "exchangecodec")
+{
+    return DbspNet.Benchmarks.ExchangeCodecBenchmark.Run(args);
+}
+
 if (args.Length > 0 && args[0] == "tpcdigate")
 {
     return DbspNet.Benchmarks.TpcdiGate.Run(args);

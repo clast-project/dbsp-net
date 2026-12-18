@@ -119,8 +119,8 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
             _coordinator.Publish(_worker, j, new DualBucket(leftBuckets[j], rightBuckets[j]));
             if (ExchangeCensus.Enabled)
             {
-                var (lr, lb) = ExchangeCensus.Measure(leftBuckets[j]);
-                var (rr, rb) = ExchangeCensus.Measure(rightBuckets[j]);
+                var (lr, lb) = ExchangeCensus.Measure(_coordinator, _worker, j, leftBuckets[j], part: 0);
+                var (rr, rb) = ExchangeCensus.Measure(_coordinator, _worker, j, rightBuckets[j], part: 1);
                 _coordinator.Count(_worker, j, (lr + rr, lb < 0 || rb < 0 ? -1 : lb + rb));
             }
         }
