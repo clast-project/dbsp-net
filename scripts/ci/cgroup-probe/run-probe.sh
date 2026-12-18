@@ -108,8 +108,11 @@ run_case() {
   [[ $heap != default ]] && env+=(DOTNET_GCHeapHardLimit=$heap)
   local log=$LOGDIR/$RANDOM.log rc ook
   section "$lname / $case"
-  local before_sys before_user
-  before_sys=$(oom_kills system.slice)
+  # An unwrapped scope is gone by the time we look, so count kills in its parent slice
+  # (memory.events is hierarchical): system.slice for system scopes, app.slice for --user ones.
+  local slice=system.slice
+  [[ $lname == *--user* ]] && slice=user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice
+  local before; before=$(oom_kills "$slice")
   if [[ $wrapped == yes ]]; then
     timeout 180 "${launcher[@]}" bash "$WRAP" env "${env[@]}" "$DOTNET" "$DLL" "$mode" > "$log" 2>&1; rc=$?
   else
@@ -120,16 +123,16 @@ run_case() {
   endsection
   ook=$(sed -n 's/^wrap: memory.events: oom_kill //p' "$log")
   if [[ -z $ook ]]; then
-    # Unwrapped: the scope is gone; system.slice's memory.events is hierarchical.
-    local after_sys; after_sys=$(oom_kills system.slice)
-    ook="system.slice Δ $((after_sys - before_sys))"
+    local after; after=$(oom_kills "$slice")
+    ook="${slice##*/} Δ $((after - before))"
   fi
   local avail mm last
   avail=$(sed -n 's/^probe: TotalAvailableMemoryBytes=[0-9]* (\([0-9]*\) MiB)/\1/p' "$log")
   mm=$(sed -n 's/^probe: .*\/memory.max = //p' "$log")
   last=$(grep '^probe:' "$log" | tail -1 | cut -c8-110)
   last=${last//|/\\|}
-  echo "| \`$lname\` | $case$( [[ $wrapped == yes ]] && echo ' (wrapped)') | $heap | $expect | $rc | $ook | ${avail:-?} | ${mm:-?} | \`$last\` |" >> "$SUMMARY"
+  # Also to the log: gh can't read a step summary.
+  echo "| \`$lname\` | $case$( [[ $wrapped == yes ]] && echo ' (wrapped)') | $heap | $expect | $rc | $ook | ${avail:-?} | ${mm:-?} | \`$last\` |" | tee -a "$SUMMARY"
 }
 
 for lname in "${!LAUNCHER[@]}"; do
