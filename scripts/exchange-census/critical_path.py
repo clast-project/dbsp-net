@@ -120,10 +120,11 @@ def longest_chain(order, feeds, nodes):
     return chain[::-1]
 
 
-def never_off_worker(matrices):
-    """Exchanges whose whole-run matrix has known bytes only on the diagonal: in this run every row
-    stayed on its worker (input already partitioned on the key), so a compile-time proof could skip them."""
-    local = set()
+def never_off_worker(graph, matrices):
+    """Exchanges that never sent a byte off-worker in this run: no whole-run matrix (they never moved
+    anything), or one with known bytes only on the diagonal (input already partitioned on the key).
+    A compile-time proof could skip them."""
+    local = {e for e in graph if e not in matrices}
     for e, (_, m) in matrices.items():
         if all(v == 0 for s, row in enumerate(m) for d, v in enumerate(row) if s != d):
             local.add(e)
@@ -163,11 +164,14 @@ def main():
           f'D1(a) count: {len(runs_always)} per tick')
     chain = longest_chain(order, feeds, runs_always)
     print('  one longest chain: ' + ' '.join(f'#{e}:{graph[e][0]}' for e in chain))
-    local = never_off_worker(c['matrices']) & runs_always
+    local = never_off_worker(graph, c['matrices']) & runs_always
     skip = runs_always - local
     print(f'  {len(local)} of them never sent a byte off-worker; without those, static depth '
           f'{static_depth(order, feeds, skip)}, D1(a) count {len(skip)}')
 
+    # Tick and step lines carry the same census tick number (both written by ExchangeCensus.EndTick for
+    # one tick), so by_tick is keyed alike even when a restored circuit starts past 1; only the census
+    # ticks and the stderr TICK lines are paired by order.
     by_tick = collections.defaultdict(dict)
     for t in c['ticks']:
         by_tick[t['tick']][t['ex']] = t
