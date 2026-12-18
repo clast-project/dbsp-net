@@ -137,12 +137,9 @@ internal sealed class FaultSite
 
         Operator = op;
         Tick = tick;
-        Kind = fault switch
-        {
-            OutOfMemoryException => OutOfMemory,
-            OperationCanceledException => Released,
-            _ => OtherFault,
-        };
+        Kind = MemoryBudget.FindOutOfMemory(fault) is not null ? OutOfMemory
+            : fault is OperationCanceledException ? Released
+            : OtherFault;
     }
 }
 
@@ -544,6 +541,59 @@ internal static class MemoryBudget
 {
     /// <summary>Tests: called with each budget error before it is thrown; null: nothing.</summary>
     internal static volatile Action<DbspMemoryBudgetException>? Raised;
+
+    /// <summary>
+    /// The out-of-memory in <paramref name="e"/>: itself, or one wrapped in an <see cref="AggregateException"/>
+    /// (a <c>Parallel.For</c> inside an operator, a join of concurrent saves) or as another exception's inner
+    /// (a type initializer that ran out of memory). Not inside a budget error (already mapped), a poisoned
+    /// refusal or a hang. Allocates nothing.
+    /// </summary>
+    internal static OutOfMemoryException? FindOutOfMemory(Exception? e) => Find(e, 0);
+
+    private static OutOfMemoryException? Find(Exception? e, int depth)
+    {
+        if (e is null || depth > 8 || e is DbspMemoryBudgetException or DbspPoisonedException or DbspHangException)
+        {
+            return null;
+        }
+
+        if (e is OutOfMemoryException oom)
+        {
+            return oom;
+        }
+
+        if (e is AggregateException aggregate)
+        {
+            var inner = aggregate.InnerExceptions;
+            for (var i = 0; i < inner.Count; i++)
+            {
+                if (Find(inner[i], depth + 1) is { } found)
+                {
+                    return found;
+                }
+            }
+
+            return null;
+        }
+
+        return Find(e.InnerException, depth + 1);
+    }
+
+    /// <summary>
+    /// After a join of concurrent tasks failed: rethrow an out-of-memory any of them hit, so it is mapped
+    /// and poisons even when another task's exception (an <see cref="System.IO.IOException"/>, which alone
+    /// would leave a checkpoint retryable) is the one the await surfaced. Returns when none did.
+    /// </summary>
+    internal static void RethrowOutOfMemory(IReadOnlyList<Task> tasks)
+    {
+        for (var i = 0; i < tasks.Count; i++)
+        {
+            if (tasks[i].IsFaulted && FindOutOfMemory(tasks[i].Exception) is { } oom)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(oom).Throw();
+            }
+        }
+    }
 
     /// <summary>Every stateful operator's estimate summed over <paramref name="replicas"/>, largest
     /// resident first (allocates: for <c>/stats</c>, not a failure).</summary>

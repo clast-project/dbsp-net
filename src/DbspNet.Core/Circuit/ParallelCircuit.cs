@@ -363,7 +363,7 @@ public sealed class ParallelCircuit : IDisposable
             {
                 // Out of memory: the budget error (docs/design-memory-limits.md, D1). The replica recorded
                 // where it failed in its own catch.
-                if (e is OutOfMemoryException oom
+                if (MemoryBudget.FindOutOfMemory(e) is { } oom
                     && MemoryBudget.Exceeded(MemoryBudgetPhase.Step, oom, _replicas, _budgetReport) is { } budget)
                 {
                     _fault = budget;
@@ -440,7 +440,7 @@ public sealed class ParallelCircuit : IDisposable
             catch (Exception e)
             {
                 _replicas[0].CaptureFaultSite(e);
-                if (e is OutOfMemoryException oom
+                if (MemoryBudget.FindOutOfMemory(e) is { } oom
                     && MemoryBudget.Exceeded(MemoryBudgetPhase.DataParallelJob, oom, _replicas, _budgetReport) is { } budget)
                 {
                     _fault = budget;
@@ -611,17 +611,27 @@ public sealed class ParallelCircuit : IDisposable
     /// (docs/design-memory-limits.md, D1), whose report names what the others' faults were.</summary>
     private void ThrowOnFailures(string message, MemoryBudgetPhase phase)
     {
+        // Poison first, from the preallocated error slots, before anything here allocates: under a real
+        // out-of-memory the list, the report or the aggregate below may fail to allocate, and the
+        // partly stepped circuit must be poisoned regardless (docs/design-memory-limits.md, D1).
+        var oom = PoisonFromSlots();
+        if (oom is not null && _hang is null)
+        {
+            if (MemoryBudget.Exceeded(phase, oom, _replicas, _budgetReport) is { } budget)
+            {
+                _fault = budget;
+                throw budget;
+            }
+
+            // Even the budget error could not be allocated: the circuit is poisoned with the original.
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(oom).Throw();
+        }
+
         var failures = CollectFailures();
         if (_hang is { } hang)
         {
             // The hang is the root; the cancellations it caused are not.
             failures = [hang, .. failures?.Where(e => e is not OperationCanceledException) ?? []];
-        }
-        else if (failures is not null && FirstOutOfMemory(failures) is { } oom
-            && MemoryBudget.Exceeded(phase, oom, _replicas, _budgetReport) is { } budget)
-        {
-            _fault = budget;
-            throw budget;
         }
 
         if (failures is not null)
@@ -632,17 +642,43 @@ public sealed class ParallelCircuit : IDisposable
         }
     }
 
-    private static OutOfMemoryException? FirstOutOfMemory(List<Exception> failures)
+    // Poison with the dispatch's root fault, reading only the preallocated slots: the hang if any, else a
+    // worker's out-of-memory, else its first fault that is not a cancellation, else a cancellation. Returns
+    // the out-of-memory, if a worker hit one. Allocates nothing.
+    private OutOfMemoryException? PoisonFromSlots()
     {
-        foreach (var e in failures)
+        OutOfMemoryException? oom = null;
+        Exception? root = null;
+        Exception? cancelled = null;
+        for (var w = 0; w < _stepErrors.Length; w++)
         {
-            if (e is OutOfMemoryException oom)
+            var error = _stepErrors[w];
+            if (error is null)
             {
-                return oom;
+                continue;
+            }
+
+            if (oom is null && MemoryBudget.FindOutOfMemory(error) is { } found)
+            {
+                oom = found;
+            }
+
+            if (error is OperationCanceledException)
+            {
+                cancelled ??= error;
+            }
+            else
+            {
+                root ??= error;
             }
         }
 
-        return null;
+        if (((Exception?)_hang ?? oom ?? root ?? cancelled) is { } fault)
+        {
+            Interlocked.CompareExchange(ref _fault, fault, null);
+        }
+
+        return oom;
     }
 
     /// <summary>

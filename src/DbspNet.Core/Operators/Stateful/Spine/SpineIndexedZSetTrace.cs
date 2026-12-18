@@ -3,6 +3,8 @@
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
 
+using DbspNet.Core.Circuit;
+
 namespace DbspNet.Core.Operators.Stateful.Spine;
 
 /// <summary>
@@ -644,23 +646,37 @@ public sealed class SpineIndexedZSetTrace<TKey, TValue, TWeight>
         }
     }
 
-    /// <summary>Entries across every batch of every level, without merging them (docs/design-memory-limits.md,
-    /// D4): an upper bound on the state, cheap enough for a memory report.</summary>
-    internal long BatchEntries
+    /// <summary>
+    /// The trace's memory estimate, without merging (docs/design-memory-limits.md, D4): the staging memtable
+    /// and the resident batches as managed entries; spilled batches apart, as their entries times the
+    /// default entry size (a spilled batch keeps only its bloom filter and count in memory, and does not
+    /// record its file's length).
+    /// </summary>
+    internal MemoryEstimate Memory
     {
         get
         {
-            long n = 0;
+            long resident = _memtable.GroupCount;
+            long spilled = 0;
             for (var l = 0; l < _levels.Count; l++)
             {
                 var level = _levels[l];
                 for (var b = 0; b < level.Count; b++)
                 {
-                    n += level[b].GroupCount;
+                    var batch = level[b];
+                    if (batch is SpilledSpineIndexedBatch<TKey, TValue, TWeight>)
+                    {
+                        spilled += batch.GroupCount;
+                    }
+                    else
+                    {
+                        resident += batch.GroupCount;
+                    }
                 }
             }
 
-            return n;
+            return MemoryEstimate.Managed(resident)
+                + new MemoryEstimate(0, 0, 0, spilled * MemoryEstimate.DefaultEntryBytes, 0);
         }
     }
 

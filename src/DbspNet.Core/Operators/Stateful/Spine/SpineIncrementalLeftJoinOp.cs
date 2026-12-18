@@ -209,7 +209,7 @@ internal sealed class SpineIncrementalLeftJoinOp<TKey, TLeft, TRight, TOut, TWei
     public long RetainedRows => _leftTrace.GroupCount + _rightTrace.GroupCount;
 
     /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
-    public MemoryEstimate Memory => MemoryEstimate.Managed(_leftTrace.BatchEntries + _rightTrace.BatchEntries);
+    public MemoryEstimate Memory => _leftTrace.Memory + _rightTrace.Memory;
 
     public long LastOutputRows => _output.LastCount;
 

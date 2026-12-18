@@ -83,8 +83,9 @@ public static class Snapshot
         {
             return await WriteCoreAsync(circuit, fs, metadata, retainCount, cancellationToken).ConfigureAwait(false);
         }
-        catch (OutOfMemoryException oom) when (circuit is not null)
+        catch (Exception e) when (circuit is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)
         {
+            var oom = DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e)!;
             // Out of memory: the budget error, which poisons the circuit (docs/design-memory-limits.md, D1;
             // D3 for a checkpoint: what it changed in memory is not shown atomic). An IOException stays
             // retryable.
@@ -200,7 +201,7 @@ public static class Snapshot
             {
                 await s.SaveAsync(ctx, cancellationToken).ConfigureAwait(false);
             }
-            catch (OutOfMemoryException e)
+            catch (Exception e) when (DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)
             {
                 // Which operator's save ran out of memory, for the budget report (docs/design-memory-limits.md, D4).
                 circuit.FaultSite.Capture(i, circuit.TickCount, e);
@@ -498,8 +499,9 @@ public static class Snapshot
         {
             return await ReadCoreAsync(circuit, fs, parallelism, cancellationToken).ConfigureAwait(false);
         }
-        catch (OutOfMemoryException oom) when (circuit is not null)
+        catch (Exception e) when (circuit is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)
         {
+            var oom = DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e)!;
             // Out of memory: the budget error, which poisons the circuit (docs/design-memory-limits.md, D1;
             // D3 for a checkpoint: what it changed in memory is not shown atomic). An IOException stays
             // retryable.
@@ -690,7 +692,7 @@ public static class Snapshot
         {
             await s.LoadAsync(ctx, cancellationToken).ConfigureAwait(false);
         }
-        catch (OutOfMemoryException e)
+        catch (Exception e) when (DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)
         {
             circuit.FaultSite.Capture(i, circuit.TickCount, e);
             throw;
@@ -712,9 +714,10 @@ public static class Snapshot
         int parallelism,
         CancellationToken cancellationToken)
     {
+        Task? loads = null;
         try
         {
-            await Parallel.ForEachAsync(
+            loads = Parallel.ForEachAsync(
                 manifest.SnapshottedIndices,
                 new ParallelOptions
                 {
@@ -732,7 +735,14 @@ public static class Snapshot
                         RestoreProfile.Enqueue((current, i, circuit.Operators[i].GetType().Name,
                             System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds));
                     }
-                }).ConfigureAwait(false);
+                });
+            await loads.ConfigureAwait(false);
+        }
+        catch (Exception) when (loads is not null && MemoryBudgetJoin.AnyOutOfMemory([loads]))
+        {
+            // The await rethrows one load's exception; an out-of-memory in another must still be mapped.
+            MemoryBudgetJoin.RethrowOutOfMemory([loads]);
+            throw;
         }
         catch (AggregateException ex) when (ex.InnerExceptions.Count > 0)
         {

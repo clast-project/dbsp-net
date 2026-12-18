@@ -238,7 +238,7 @@ public sealed class ProgramRunner
     private Exception PoisonWith(Exception e, DbspNet.Core.Circuit.MemoryBudgetPhase phase)
     {
         var fault = e;
-        if (e is OutOfMemoryException oom)
+        if (DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is { } oom)
         {
             try
             {
@@ -693,7 +693,7 @@ public sealed class ProgramRunner
             Poison(e);
             throw;
         }
-        catch (OutOfMemoryException e)
+        catch (Exception e) when (DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)
         {
             throw PoisonWith(e, DbspNet.Core.Circuit.MemoryBudgetPhase.Checkpoint);
         }

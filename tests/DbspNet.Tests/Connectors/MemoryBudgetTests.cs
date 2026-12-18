@@ -270,7 +270,7 @@ public sealed class MemoryBudgetTests : IDisposable
 
             // An IOException in an operator's save: the checkpoint fails, nothing is poisoned, a retry commits.
             versions.Add(Versions()[1]);
-            fs.FailWrite = () => new IOException("No space left on device (injected)", 28);
+            fs.FailWrite = _ => new IOException("No space left on device (injected)", 28);
             await Assert.ThrowsAsync<IOException>(async () => await r.RunBatchAsync());
             Assert.False(r.Poisoned);
             fs.FailWrite = null;
@@ -278,7 +278,7 @@ public sealed class MemoryBudgetTests : IDisposable
 
             // An out-of-memory there: the budget error, and everything is poisoned.
             versions.Add(Versions()[2]);
-            fs.FailWrite = () => new OutOfMemoryException("injected: out of memory in a save");
+            fs.FailWrite = _ => new OutOfMemoryException("injected: out of memory in a save");
             var e = await Assert.ThrowsAsync<DbspMemoryBudgetException>(async () => await r.RunBatchAsync());
             Assert.Equal(MemoryBudgetPhase.Checkpoint, e.Phase);
             Assert.IsType<OutOfMemoryException>(e.InnerException);
@@ -334,7 +334,7 @@ public sealed class MemoryBudgetTests : IDisposable
         var r = await Runner();
         try
         {
-            fs.FailRead = () => new OutOfMemoryException("injected: out of memory in a load");
+            fs.FailRead = _ => new OutOfMemoryException("injected: out of memory in a load");
             var e = await Assert.ThrowsAsync<DbspMemoryBudgetException>(async () => await r.RestoreAsync());
             Assert.Equal(MemoryBudgetPhase.Restore, e.Phase);
             Assert.IsType<OutOfMemoryException>(e.InnerException);
@@ -353,6 +353,135 @@ public sealed class MemoryBudgetTests : IDisposable
         finally
         {
             r.ParallelProgram?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// An out-of-memory wrapped in an <see cref="AggregateException"/> (a <c>Parallel.For</c> inside an
+    /// operator) is still the budget error, serial and parallel.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task Step_NestedOutOfMemory_IsTheBudgetError(int workers)
+    {
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>(Versions().Take(2));
+        CompiledProgram? serial = null;
+        ParallelCompiledProgram? parallel = null;
+        ProgramRunner r;
+        if (workers == 0)
+        {
+            serial = SqlProgram.Compile(ProgramSql, Views);
+            r = await ProgramRunner.CreateAsync(serial, [new FakeInputConnector("t", TwoInts(), versions)], []);
+        }
+        else
+        {
+            Assert.True(SqlProgram.TryCompileParallel(ProgramSql, Views, workers, out parallel));
+            r = await ProgramRunner.CreateAsync(parallel!, [new FakeInputConnector("t", TwoInts(), versions)], []);
+        }
+
+        try
+        {
+            await r.RunBatchAsync();
+            versions.Add(Versions()[2]);
+            var fired = 0;
+            StepFaults.Hook = (c, i, at) =>
+            {
+                if (at == StepFaultPoint.BeforeOperator && i == c.Operators.Count - 2 && Interlocked.Exchange(ref fired, 1) == 0)
+                {
+                    throw new AggregateException(new OutOfMemoryException("injected: out of memory in a Parallel.For"));
+                }
+            };
+            var e = await Assert.ThrowsAsync<DbspMemoryBudgetException>(async () => await r.RunBatchAsync());
+            Assert.IsType<OutOfMemoryException>(e.InnerException);
+            Assert.Contains(", out of memory in operator ", e.Message, StringComparison.Ordinal);
+            Assert.Same(e, serial?.Circuit.Fault ?? parallel!.Circuit.Fault);
+            Assert.True(r.Poisoned);
+        }
+        finally
+        {
+            parallel?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Concurrent workers: one save (or load) fails with an IOException, another runs out of memory. The
+    /// await surfaces the first worker's exception, but the out-of-memory is what must count: the budget
+    /// error, poisoned, not a retryable IOException.
+    /// </summary>
+    [Fact]
+    public async Task ParallelCheckpointAndRestore_IOExceptionBesideOutOfMemory_IsTheBudgetError()
+    {
+        var fs = new FaultingFileSystem(new InMemoryTableFileSystem());
+        var store = new SnapshotCheckpointStore(fs);
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>(Versions().Take(1));
+        static Exception? Mixed(string path) =>
+            path.Contains("/worker-0/", StringComparison.Ordinal) ? new IOException("injected: disk error on worker 0")
+            : path.Contains("/worker-1/", StringComparison.Ordinal) ? new OutOfMemoryException("injected: out of memory on worker 1")
+            : null;
+
+        async Task<ProgramRunner> Runner()
+        {
+            Assert.True(SqlProgram.TryCompileParallel(ProgramSql, Views, 2, out var pp, ArrowSqlSnapshotCodecs.Instance));
+            return await ProgramRunner.CreateAsync(pp!, [new FakeInputConnector("t", TwoInts(), versions)], [], store, CheckpointPolicy.EveryBatch);
+        }
+
+        var r = await Runner();
+        try
+        {
+            await r.RunBatchAsync();
+            versions.Add(Versions()[1]);
+            fs.FailWrite = Mixed;
+            var e = await Assert.ThrowsAsync<DbspMemoryBudgetException>(async () => await r.RunBatchAsync());
+            Assert.Equal(MemoryBudgetPhase.Checkpoint, e.Phase);
+            Assert.True(r.Poisoned);
+            fs.FailWrite = null;
+        }
+        finally
+        {
+            r.ParallelProgram?.Dispose();
+        }
+
+        r = await Runner();
+        try
+        {
+            fs.FailRead = Mixed;
+            var e = await Assert.ThrowsAsync<DbspMemoryBudgetException>(async () => await r.RestoreAsync());
+            Assert.Equal(MemoryBudgetPhase.Restore, e.Phase);
+            Assert.True(r.Poisoned);
+            fs.FailRead = null;
+            await r.RecoverAsync();
+        }
+        finally
+        {
+            r.ParallelProgram?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// If the report itself cannot be allocated, a parallel step is still poisoned, with the original
+    /// out-of-memory: the circuit records the fault from its preallocated slots before it builds anything.
+    /// </summary>
+    [Fact]
+    public void ParallelStep_ReportCannotBeAllocated_StillPoisonsWithTheOriginal()
+    {
+        Assert.True(SqlProgram.TryCompileParallel(ProgramSql, Views, 2, out var p));
+        try
+        {
+            p!.Inputs["t"].Push(Versions()[0]);
+            p.Step();
+            var victim = p.Circuit.Replicas[1];
+            OomOnce(tick: 1, op: -2, only: c => ReferenceEquals(c, victim));
+            MemoryBudget.Raised = _ => throw new OutOfMemoryException("injected: the report ran out of memory");
+            p.Inputs["t"].Push(Versions()[1]);
+            var e = Assert.Throws<OutOfMemoryException>(() => p.Step());
+            Assert.Equal("injected: out of memory", e.Message);
+            Assert.Same(e, p.Circuit.Fault);
+            Assert.Throws<DbspPoisonedException>(() => p.Step());
+        }
+        finally
+        {
+            p?.Dispose();
         }
     }
 
@@ -518,23 +647,24 @@ public sealed class MemoryBudgetTests : IDisposable
 
     /// <summary>
     /// A store that, while armed, fails the operator files' writes or reads (paths under an <c>op-</c>
-    /// directory) with the exception the test gives: inside an operator's save or load.
+    /// directory) with the exception the test gives for the path (none: no fault): inside an operator's
+    /// save or load.
     /// </summary>
     private sealed class FaultingFileSystem(ITableFileSystem inner) : ITableFileSystem
     {
-        public Func<Exception>? FailWrite { get; set; }
+        public Func<string, Exception?>? FailWrite { get; set; }
 
-        public Func<Exception>? FailRead { get; set; }
+        public Func<string, Exception?>? FailRead { get; set; }
 
         private static bool OperatorFile(string path) => path.Contains("/op-", StringComparison.Ordinal);
 
         public ValueTask<ISequentialFile> CreateAsync(string path, bool overwrite = false, CancellationToken cancellationToken = default) =>
-            OperatorFile(path) && FailWrite is { } fail ? throw fail() : inner.CreateAsync(path, overwrite, cancellationToken);
+            OperatorFile(path) && FailWrite?.Invoke(path) is { } fail ? throw fail : inner.CreateAsync(path, overwrite, cancellationToken);
 
         public IAsyncEnumerable<TableFileInfo> ListAsync(string prefix, CancellationToken cancellationToken = default) => inner.ListAsync(prefix, cancellationToken);
 
         public ValueTask<IRandomAccessFile> OpenReadAsync(string path, CancellationToken cancellationToken = default) =>
-            OperatorFile(path) && FailRead is { } fail ? throw fail() : inner.OpenReadAsync(path, cancellationToken);
+            OperatorFile(path) && FailRead?.Invoke(path) is { } fail ? throw fail : inner.OpenReadAsync(path, cancellationToken);
 
         public ValueTask<bool> RenameAsync(string sourcePath, string targetPath, CancellationToken cancellationToken = default) => inner.RenameAsync(sourcePath, targetPath, cancellationToken);
 
@@ -543,9 +673,9 @@ public sealed class MemoryBudgetTests : IDisposable
         public ValueTask<bool> ExistsAsync(string path, CancellationToken cancellationToken = default) => inner.ExistsAsync(path, cancellationToken);
 
         public ValueTask<byte[]> ReadAllBytesAsync(string path, CancellationToken cancellationToken = default) =>
-            OperatorFile(path) && FailRead is { } fail ? throw fail() : inner.ReadAllBytesAsync(path, cancellationToken);
+            OperatorFile(path) && FailRead?.Invoke(path) is { } fail ? throw fail : inner.ReadAllBytesAsync(path, cancellationToken);
 
         public ValueTask WriteAllBytesAsync(string path, ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default) =>
-            OperatorFile(path) && FailWrite is { } fail ? throw fail() : inner.WriteAllBytesAsync(path, data, cancellationToken);
+            OperatorFile(path) && FailWrite?.Invoke(path) is { } fail ? throw fail : inner.WriteAllBytesAsync(path, data, cancellationToken);
     }
 }

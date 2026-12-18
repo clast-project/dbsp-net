@@ -92,7 +92,7 @@ internal sealed class SpineArrangeOp<TKey, TValue, TWeight>
     public long RetainedRows => _trace.GroupCount;
 
     /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
-    public MemoryEstimate Memory => MemoryEstimate.Managed(_trace.BatchEntries);
+    public MemoryEstimate Memory => _trace.Memory;
 
     public long LastOutputRows => 0;
 

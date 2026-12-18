@@ -336,7 +336,7 @@ public sealed class RootCircuit
 
                 // Out of memory: the budget error, with its report (docs/design-memory-limits.md, D1). A
                 // parallel replica's is built by its ParallelCircuit, over every worker.
-                if (!IsReplica && e is OutOfMemoryException oom
+                if (!IsReplica && MemoryBudget.FindOutOfMemory(e) is { } oom
                     && MemoryBudget.Exceeded(MemoryBudgetPhase.Step, oom, _self, _budgetReport) is { } budget)
                 {
                     _fault = budget;

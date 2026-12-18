@@ -158,6 +158,79 @@ public class SpineSpillTests
             $"too many live spill files ({liveFiles.Count}) — compaction inputs not being deleted");
     }
 
+    /// <summary>
+    /// docs/design-memory-limits.md, D4: a spine's memory estimate counts its staging memtable (below the
+    /// flush threshold every row is there, and no batch exists yet), plain and indexed.
+    /// </summary>
+    [Fact]
+    public void MemoryEstimate_CountsTheStagingMemtable()
+    {
+        var plain = new SpineZSetTrace<int, Z64>(TieredCompactionStrategy.Default, stagingCapacity: 8192);
+        var keys = new ZSetBuilder<int, Z64>();
+        for (var k = 0; k < 100; k++)
+        {
+            keys.Add(k, new Z64(1));
+        }
+
+        plain.Integrate(keys.Build());
+        Assert.Equal(0, plain.BatchCount);
+        Assert.Equal(100, plain.Memory.ManagedEntries);
+        Assert.True(plain.Memory.ResidentBytes > 0);
+        Assert.Equal(0, plain.Memory.SpilledBytes);
+
+        var indexed = new SpineIndexedZSetTrace<int, int, Z64>(TieredCompactionStrategy.Default, stagingCapacity: 8192);
+        var groups = new IndexedZSetBuilder<int, int, Z64>();
+        for (var k = 0; k < 40; k++)
+        {
+            groups.Add(k, k, new Z64(1));
+            groups.Add(k, k + 1, new Z64(1));
+        }
+
+        indexed.Integrate(groups.Build());
+        Assert.Equal(0, indexed.BatchCount);
+        Assert.Equal(40, indexed.Memory.ManagedEntries);
+        Assert.True(indexed.Memory.ResidentBytes > 0);
+    }
+
+    /// <summary>
+    /// D4: a spilled batch's entries are spilled bytes, not resident ones. With every batch spilling, the
+    /// estimate has spilled bytes and fewer resident entries than a spine that keeps them all in memory.
+    /// </summary>
+    [Fact]
+    public void MemoryEstimate_SpilledBatchesAreSpilledNotResident()
+    {
+        SpineZSetTrace<int, Z64> Fill(int minSpillLevel)
+        {
+            var spill = new SpineSpillConfig<int, Z64>
+            {
+                FileSystem = new InMemoryTableFileSystem(),
+                Prefix = "spill",
+                Codec = new JsonIntZSetCodec(),
+                MinSpillLevel = minSpillLevel,
+            };
+            var trace = new SpineZSetTrace<int, Z64>(TieredCompactionStrategy.Default, spillConfig: spill, stagingCapacity: 0);
+            for (var t = 0; t < 64; t++)
+            {
+                var b = new ZSetBuilder<int, Z64>();
+                for (var k = 0; k < 8; k++)
+                {
+                    b.Add((t * 8) + k, new Z64(1));
+                }
+
+                trace.Integrate(b.Build());
+            }
+
+            return trace;
+        }
+
+        var resident = Fill(minSpillLevel: 1000).Memory;
+        var spilled = Fill(minSpillLevel: 0).Memory;
+        Assert.Equal(0, resident.SpilledBytes);
+        Assert.Equal(512, resident.ManagedEntries);
+        Assert.True(spilled.SpilledBytes > 0, "batches at a spill level should count as spilled");
+        Assert.True(spilled.ManagedEntries < resident.ManagedEntries);
+    }
+
     private static ZSet<int, Z64> RandomDelta(Random rng)
     {
         var n = rng.Next(4);

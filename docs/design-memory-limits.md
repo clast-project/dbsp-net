@@ -467,6 +467,21 @@ crash-child matrix, the Linux cgroup gate and the mutants.
 A replica's own `Step` does not map: its `ParallelCircuit` does, over every worker. An `IOException`
 in a checkpoint is not caught, and stays retryable (tested beside the OOM case).
 
+Three rules hold at every site (added in review):
+
+- **An OOM may be wrapped.** It counts when it is inside an `AggregateException` (a `Parallel.For`
+  inside an operator) or is another exception's inner exception, as well as when it is thrown
+  directly. A budget error, a poisoned refusal or a hang is never searched. `MemoryBudget.FindOutOfMemory`
+  is the one test, and it allocates nothing.
+- **A join of concurrent work checks every task.** An `await` of `Task.WhenAll` or
+  `Parallel.ForEachAsync` rethrows only one task's exception. If a worker's save hit an `IOException`
+  and another's an OOM, the OOM is what surfaces, so the checkpoint poisons rather than staying
+  retryable.
+- **A parallel step poisons before it allocates.** `ThrowOnFailures` sets the fault from the
+  preallocated per-worker error slots first. Only then does it build the report or the
+  `AggregateException`, so a step that cannot allocate either is still poisoned, with the original
+  OOM.
+
 **The report** (D4). Each circuit allocates its slots when it is built: one position per worker, and
 the top five operators in arrays of fixed size. At the failure:
 
@@ -491,7 +506,9 @@ per-trace average, with spilled bytes apart. The per-trace average is the trace'
 bytes per entry; a trace with no blocks uses 128 bytes per entry. That default is for ranking
 operators, not a measurement, and encoded bytes understate managed objects, so the managed term is
 low. A block reports its bytes in memory and, for a file block whose body is not loaded, its encoded
-length as spilled. The estimate is O(runs + blocks) and allocates nothing (tested). It is in
+length as spilled. A spine trace counts its staging memtable and its resident batches as managed
+entries. A spilled spine batch keeps only its bloom filter and count in memory and does not record its
+file's length, so it counts as spilled bytes: its entries times the default. The estimate is O(runs + blocks) and allocates nothing (tested). It is in
 `OperatorStat` (`ResidentBytes`, `SpilledBytes`, `View`), in `RootCircuit.CollectMemory` /
 `ParallelCircuit.CollectMemory` / `ProgramRunner.OperatorMemory`, and in `/stats` as `memory`: the
 top ten, between batches only (it reads state the step changes).

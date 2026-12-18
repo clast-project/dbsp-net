@@ -67,8 +67,9 @@ public static class ParallelSnapshot
         {
             return await WriteCoreAsync(circuit, fs, metadata, retainCount, cancellationToken).ConfigureAwait(false);
         }
-        catch (OutOfMemoryException oom) when (circuit is not null)
+        catch (Exception e) when (circuit is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)
         {
+            var oom = DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e)!;
             // Out of memory: the budget error, which poisons the circuit (docs/design-memory-limits.md, D1;
             // D3 for a checkpoint: what it changed in memory is not shown atomic). An IOException stays
             // retryable.
@@ -124,7 +125,18 @@ public static class ParallelSnapshot
                 cancellationToken);
         }
 
-        var counts = await Task.WhenAll(tasks).ConfigureAwait(false);
+        (int Count, ulong ManifestChecksum)[] counts;
+        try
+        {
+            counts = await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        catch (Exception) when (MemoryBudgetJoin.AnyOutOfMemory(tasks))
+        {
+            // The await rethrows one worker's exception; an out-of-memory in another must still be mapped,
+            // and poison (docs/design-memory-limits.md, D1/D3), not hide behind a retryable IOException.
+            MemoryBudgetJoin.RethrowOutOfMemory(tasks);
+            throw;
+        }
 
         if (durable is not null)
         {
@@ -237,8 +249,9 @@ public static class ParallelSnapshot
         {
             return await ReadCoreAsync(circuit, fs, cancellationToken).ConfigureAwait(false);
         }
-        catch (OutOfMemoryException oom) when (circuit is not null)
+        catch (Exception e) when (circuit is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)
         {
+            var oom = DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e)!;
             // Out of memory: the budget error, which poisons the circuit (docs/design-memory-limits.md, D1;
             // D3 for a checkpoint: what it changed in memory is not shown atomic). An IOException stays
             // retryable.
@@ -341,7 +354,19 @@ public static class ParallelSnapshot
                 cancellationToken);
         }
 
-        var counts = await Task.WhenAll(tasks).ConfigureAwait(false);
+        int[] counts;
+        try
+        {
+            counts = await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        catch (Exception) when (MemoryBudgetJoin.AnyOutOfMemory(tasks))
+        {
+            // The await rethrows one worker's exception; an out-of-memory in another must still be mapped,
+            // and poison (docs/design-memory-limits.md, D1/D3), not hide behind a retryable IOException.
+            MemoryBudgetJoin.RethrowOutOfMemory(tasks);
+            throw;
+        }
+
         var total = 0;
         foreach (var c in counts)
         {

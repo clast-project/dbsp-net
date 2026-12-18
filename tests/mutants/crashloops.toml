@@ -66,12 +66,12 @@ expect  = "killed"
 id      = "crash-checkpoint-tick-recorded-before-write"
 file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
 find    = """
-        await _program.SaveCheckpointAsync(_checkpoint, offsets, cancellationToken).ConfigureAwait(false);
-        _checkpointedTick = _program.TickCount;
+            await _program.SaveCheckpointAsync(_checkpoint, offsets, cancellationToken).ConfigureAwait(false);
+            _checkpointedTick = _program.TickCount;
 """
 replace = """
-        _checkpointedTick = _program.TickCount;
-        await _program.SaveCheckpointAsync(_checkpoint, offsets, cancellationToken).ConfigureAwait(false);
+            _checkpointedTick = _program.TickCount;
+            await _program.SaveCheckpointAsync(_checkpoint, offsets, cancellationToken).ConfigureAwait(false);
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops"
 expect  = "killed"
