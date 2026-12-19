@@ -816,6 +816,10 @@ public sealed class HangDetectionTests : IDisposable
             await Append(0);
             engine.Resume();
             await engine.WaitAsync();
+
+            // A worker goes back to Idle just after the "done" barrier the step returns through, so the batch can
+            // end with one still at AtDone for a moment (x64 CI, 2026-12-19).
+            HangHarness.WaitUntil(() => engine.GetStats().Progress!.All(x => x.State == WorkerState.Idle), "the workers to go idle");
             var stats = engine.GetStats();
             Assert.Equal(2, stats.Progress!.Count);
             Assert.All(stats.Progress, x => Assert.Equal(WorkerState.Idle, x.State));
