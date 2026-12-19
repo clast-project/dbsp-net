@@ -721,3 +721,9 @@ fix is mutated, except where noted.
   settings, with no test seam, as before.
 - *`ViewBatches` built outside the protected region.* It is now built inside, so its own allocation
   failing frees the buffers too. No test can inject that.
+
+**Review round 3 (Copilot on fa2bb42; summary only).** Marker diagnostics went to stderr unguarded in two
+places: logging a failed marker write, and the leftover line. A stderr that is closed or full (redirected to
+a full disk) would then fail the checkpoint or restore they describe. All marker lines now go through
+`OperationMarkers.Log`, which never throws, though an out-of-memory still propagates
+(`MarkerLogging_StderrFailing_FailsNeitherCheckpointNorRestore`; both sites mutated, both killed).

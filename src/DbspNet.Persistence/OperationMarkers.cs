@@ -26,6 +26,37 @@ public static class OperationMarkers
     /// <summary>The restore marker's key.</summary>
     public const string Restore = "restore-in-progress";
 
+    private static readonly AsyncLocal<TextWriter?> LogOverride = new();
+
+    /// <summary>
+    /// Write a marker diagnostic line to stderr. Never throws: a marker is diagnosis only, and stderr that is
+    /// closed or full must not fail the checkpoint or restore it describes. An out-of-memory still propagates.
+    /// </summary>
+    internal static void Log(string line)
+    {
+        try
+        {
+            (LogOverride.Value ?? Console.Error).WriteLine(line);
+        }
+        catch (Exception e) when (e is IOException or ObjectDisposedException or UnauthorizedAccessException or NotSupportedException)
+        {
+        }
+    }
+
+    /// <summary>Write marker diagnostics to <paramref name="writer"/> in the current async context until
+    /// disposed (tests).</summary>
+    internal static IDisposable UseLog(TextWriter writer)
+    {
+        var previous = LogOverride.Value;
+        LogOverride.Value = writer;
+        return new Undo(() => LogOverride.Value = previous);
+    }
+
+    private sealed class Undo(Action undo) : IDisposable
+    {
+        public void Dispose() => undo();
+    }
+
     /// <summary>
     /// Write the marker <paramref name="key"/> for an operation at <paramref name="tick"/>, by this process. Best
     /// effort: a marker is diagnosis only, so a store it cannot be written to (read-only, full) does not fail the
@@ -43,7 +74,7 @@ public static class OperationMarkers
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            Console.Error.WriteLine($"dbspnet: could not write the marker '{key}' ({e.GetType().Name}: {e.Message}); going ahead without it");
+            Log($"dbspnet: could not write the marker '{key}' ({e.GetType().Name}: {e.Message}); going ahead without it");
             return false;
         }
     }
@@ -64,15 +95,7 @@ public static class OperationMarkers
         catch (Exception e)
 #pragma warning restore CA1031
         {
-            try
-            {
-                Console.Error.WriteLine($"dbspnet: could not remove the marker '{key}' ({e.GetType().Name}: {e.Message}); the next restore will report it");
-            }
-#pragma warning disable CA1031 // not even the log line
-            catch (Exception)
-#pragma warning restore CA1031
-            {
-            }
+            Log($"dbspnet: could not remove the marker '{key}' ({e.GetType().Name}: {e.Message}); the next restore will report it");
         }
     }
 

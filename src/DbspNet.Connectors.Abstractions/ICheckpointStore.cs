@@ -187,7 +187,7 @@ public sealed class SnapshotCheckpointStore : ICheckpointStore, IParallelCheckpo
                 }
             }
 
-            Console.Error.WriteLine("dbspnet: " + message);
+            OperationMarkers.Log("dbspnet: " + message);
             LastLeftoverMarker = message;
             Interlocked.Increment(ref _leftoverMarkers);
             await OperationMarkers.RemoveAsync(_fs, key).ConfigureAwait(false);

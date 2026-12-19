@@ -1189,11 +1189,50 @@ public sealed class MemoryBudgetTests : IDisposable
         Assert.DoesNotContain(verified.Notes, n => n.Contains("marker", StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// D5: marker diagnostics never fail what they describe. With stderr failing (closed, or redirected to a
+    /// full disk), a checkpoint whose marker cannot be written still commits, and a restore that finds a leftover
+    /// marker still restores, counts it and removes it.
+    /// </summary>
+    [Fact]
+    public async Task MarkerLogging_StderrFailing_FailsNeitherCheckpointNorRestore()
+    {
+        using var log = OperationMarkers.UseLog(new FailingWriter());
+        var inner = new InMemoryTableFileSystem();
+        var fs = new FaultingFileSystem(inner) { FailMarkerWrite = new IOException("injected: read-only marker") };
+        var store = new SnapshotCheckpointStore(fs);
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>(Versions().Take(2));
+        var p = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r = await ProgramRunner.CreateAsync(p, [new FakeInputConnector("t", TwoInts(), versions)], [], store, CheckpointPolicy.EveryBatch);
+        Assert.Equal(2, await r.RunBatchAsync());
+        Assert.False(r.Poisoned);
+
+        fs.FailMarkerWrite = null;
+        await inner.WriteAllBytesAsync(OperationMarkers.Checkpoint, System.Text.Encoding.UTF8.GetBytes("{\"Tick\":7,\"Time\":\"2026-12-18T00:00:00Z\",\"Pid\":4242}"));
+        var p2 = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r2 = await ProgramRunner.CreateAsync(p2, [new FakeInputConnector("t", TwoInts(), versions)], [], store, CheckpointPolicy.EveryBatch);
+        Assert.Equal(2, await r2.RestoreAsync());
+        Assert.Equal(1, store.LeftoverMarkers);
+        Assert.False(await inner.ExistsAsync(OperationMarkers.Checkpoint));
+    }
+
+    private sealed class FailingWriter : TextWriter
+    {
+        public override System.Text.Encoding Encoding => System.Text.Encoding.UTF8;
+
+        public override void Write(char value) => throw new IOException("injected: no space left on device (stderr)");
+
+        public override void WriteLine(string? value) => throw new IOException("injected: no space left on device (stderr)");
+    }
+
     private sealed class FaultingFileSystem(ITableFileSystem inner) : ITableFileSystem
     {
         public Func<string, Exception?>? FailWrite { get; set; }
 
         public Func<string, Exception?>? FailRead { get; set; }
+
+        /// <summary>Thrown by every write of a D5 marker.</summary>
+        public Exception? FailMarkerWrite { get; set; }
 
         /// <summary>Thrown by every read of a D5 marker.</summary>
         public Exception? FailMarkerRead { get; set; }
@@ -1237,6 +1276,7 @@ public sealed class MemoryBudgetTests : IDisposable
             : OperatorFile(path) && FailRead?.Invoke(path) is { } fail ? throw fail : inner.ReadAllBytesAsync(path, cancellationToken);
 
         public ValueTask WriteAllBytesAsync(string path, ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default) =>
-            OperatorFile(path) && FailWrite?.Invoke(path) is { } fail ? throw fail : inner.WriteAllBytesAsync(path, data, cancellationToken);
+            Marker(path) && FailMarkerWrite is { } failMarker ? throw failMarker
+            : OperatorFile(path) && FailWrite?.Invoke(path) is { } fail ? throw fail : inner.WriteAllBytesAsync(path, data, cancellationToken);
     }
 }
