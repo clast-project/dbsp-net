@@ -101,6 +101,9 @@ public sealed class CgroupMemoryLimitTests(ITestOutputHelper output)
     /// child. The restart, with the heap limit back at the default, restores, reports the D5 marker for the
     /// checkpoint of tick 8 once (cause unknown), and finishes to the oracle; the next start reports nothing.
     /// </summary>
+    /// <remarks>Nine batches, so the restart takes the next snapshot (batch 8): the killed first snapshot leaves an
+    /// uncommitted directory that only a later snapshot's commit prunes (journal commits do not), and verify
+    /// refuses a store with one and nothing committed.</remarks>
     [Fact]
     public async Task Recovery_HeapLimitAboveTheCgroup_KernelKillsTheCheckpoint_RestartReportsTheMarkerOnce_ToTheOracle()
     {
@@ -109,7 +112,7 @@ public sealed class CgroupMemoryLimitTests(ITestOutputHelper output)
             return;
         }
 
-        using var h = new CrashHarness(KillStream, CrashLoopTests.PrSeed, batches: 5, memory: "checkpoint:200000:0:4", cgroupMiB: CgroupMiB);
+        using var h = new CrashHarness(KillStream, CrashLoopTests.PrSeed, batches: 9, memory: "checkpoint:200000:0:4", cgroupMiB: CgroupMiB);
         var killed = await h.RunAsync(h.Spec(s => s with { HeapLimitMiB = MisconfiguredHeapMiB, BallastBatch = 3, ExpectKill = true }));
         output.WriteLine(string.Create(CultureInfo.InvariantCulture, $"killed: exit {killed.ExitCode}, oom_kill {killed.OomKills}, memory.peak {killed.CgroupPeak >> 20} MiB, {killed.Lines.FirstOrDefault(l => l.StartsWith("ballast ", StringComparison.Ordinal))}"));
         Assert.True(killed.Killed, h.Log);
