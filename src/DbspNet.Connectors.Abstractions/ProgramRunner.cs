@@ -1020,9 +1020,9 @@ public sealed class ProgramRunner
     /// <summary>Whether the last full write from a view's blocks used native buffers (tests; D2).</summary>
     internal bool? LastViewBuildNative { get; private set; }
 
-    /// <summary>Each view's last full write from blocks: its resident-bytes estimate, the build's weight expansion,
+    /// <summary>Each view's last full write from blocks: its bytes (resident and spilled), the build's weight expansion,
     /// the estimate the native decision was given, and the decision (tests; D2).</summary>
-    internal Dictionary<string, (long Resident, double Expansion, long Estimate, bool Native)> ViewBuildEstimates { get; } = new(StringComparer.Ordinal);
+    internal Dictionary<string, (long Bytes, double Expansion, long Estimate, bool Native)> ViewBuildEstimates { get; } = new(StringComparer.Ordinal);
 
     /// <summary>Called with the view's name just before an incremental write calls its sink (tests).</summary>
     internal Action<string>? BeforeSinkCall { get; set; }
@@ -1080,7 +1080,7 @@ public sealed class ProgramRunner
             long bytes = 0;
             try
             {
-                bytes = output.ResidentBytes;
+                bytes = output.ViewBytes;
             }
 #pragma warning disable CA1031 // the report names the view without its size rather than fail
             catch (Exception)
@@ -1294,15 +1294,16 @@ public sealed class ProgramRunner
             var ba0 = OutputTrace is null ? 0 : GC.GetTotalAllocatedBytes(precise: true);
             // Native or managed for this view (docs/design-memory-limits.md, D2): in a cgroup, native only if the
             // view's estimate fits the cgroup's free room with a margin.
-            // The estimate counts each stored entry once; the build writes an entry of weight w as w rows.
-            var resident = output.ResidentBytes;
+            // The estimate counts each stored entry once; the build writes an entry of weight w as w rows. It counts
+            // spilled blocks too: the build loads every one, so a spilled view is no smaller to write.
+            var viewBytes = output.ViewBytes;
             if (DbspNet.Persistence.Blocks.ViewArrow.TryBuild(
                 ArrowSchemaBridge.ToArrow(output.Schema), traces,
                 native: expansion =>
                 {
-                    var estimate = (long)Math.Min(4e18, resident * expansion);
+                    var estimate = (long)Math.Min(4e18, viewBytes * expansion);
                     var decided = DbspNet.Persistence.Blocks.ViewArrow.NativeFor(estimate);
-                    ViewBuildEstimates[connector.ViewName] = (resident, expansion, estimate, decided);
+                    ViewBuildEstimates[connector.ViewName] = (viewBytes, expansion, estimate, decided);
                     return decided;
                 }) is { } built)
             {

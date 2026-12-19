@@ -115,7 +115,8 @@ public sealed class MemoryBudgetTests : IDisposable
         Assert.NotEmpty(e.TopOperators);
         Assert.True(e.TopOperators.Count <= 5);
         Assert.Equal(e.TopOperators.OrderByDescending(o => o.ResidentBytes).Select(o => o.Index), e.TopOperators.Select(o => o.Index));
-        Assert.Contains(e.TopOperators, o => o.Entries > 0 && o.ResidentBytes > 0);
+        // Held somewhere: under forced spilling (the nightly bounded-memory lanes) every block may be spilled (#88).
+        Assert.Contains(e.TopOperators, o => o.Entries > 0 && o.ResidentBytes + o.SpilledBytes > 0);
         Assert.Contains("Largest operators by resident bytes", e.Message, StringComparison.Ordinal);
         Assert.Contains("Heap at the last collection:", e.Message, StringComparison.Ordinal);
         Assert.Contains("Memory pressure: limit", e.Message, StringComparison.Ordinal);
@@ -684,7 +685,7 @@ public sealed class MemoryBudgetTests : IDisposable
         }
 
         var stats = p.Circuit.CollectStats();
-        Assert.Contains(stats, s => s.ResidentBytes > 0);
+        Assert.Contains(stats, s => s.ResidentBytes + s.SpilledBytes > 0); // all may be spilled under forced spilling (#87)
         Assert.All(stats, s => Assert.True(s.ResidentBytes >= 0 && s.SpilledBytes >= 0));
         var memory = p.Circuit.CollectMemory();
         Assert.Equal(stats.Count, memory.Count);
@@ -746,7 +747,7 @@ public sealed class MemoryBudgetTests : IDisposable
             Assert.NotEmpty(memory!);
             Assert.True(memory!.Count <= DbspNet.Server.DbspNetEngine.StatsTopOperators);
             Assert.Equal(memory.OrderByDescending(m => m.ResidentBytes).Select(m => m.Index), memory.Select(m => m.Index));
-            Assert.Contains(memory, m => m.ResidentBytes > 0);
+            Assert.Contains(memory, m => m.ResidentBytes + m.SpilledBytes > 0);
 
             await Append(1);
             var tick = engine.GetStats().TickCount;

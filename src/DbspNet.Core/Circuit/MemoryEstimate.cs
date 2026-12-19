@@ -5,7 +5,7 @@ namespace DbspNet.Core.Circuit;
 /// <summary>
 /// An operator's (or a trace's) cheap resident-bytes estimate (docs/design-memory-limits.md, D4): the
 /// bytes of its blocks that are in memory, plus its managed entries times a per-trace average, with the
-/// bytes of its blocks that are only on disk (spilled) apart. Read from counts the state already keeps:
+/// bytes its spilled blocks would take once loaded (uncompressed, not their size on disk) apart. Read from counts the state already keeps:
 /// O(runs and blocks), never O(rows), allocating nothing, so a memory-budget report can read it after an
 /// out-of-memory. Never the heap walker (<see cref="RootCircuit.CollectStateFootprint"/>).
 /// </summary>
@@ -15,7 +15,8 @@ namespace DbspNet.Core.Circuit;
 /// <param name="ManagedBytes">The managed entries' estimated bytes: <paramref name="ManagedEntries"/> times
 /// the trace's average (its own blocks' encoded bytes per entry, or <see cref="DefaultEntryBytes"/>
 /// when it has none; a few stores keep their own estimate).</param>
-/// <param name="SpilledBytes">Bytes of the state's blocks that are on disk and not in memory.</param>
+/// <param name="SpilledBytes">Bytes the state's blocks not in memory would take once loaded: uncompressed,
+/// not their size on disk.</param>
 /// <param name="BlockEntries">Entries held in blocks, resident or spilled.</param>
 internal readonly record struct MemoryEstimate(
     long BlockBytes, long ManagedEntries, long ManagedBytes, long SpilledBytes, long BlockEntries)
@@ -29,6 +30,10 @@ internal readonly record struct MemoryEstimate(
 
     /// <summary>The estimate of resident bytes: blocks in memory plus the managed entries' bytes.</summary>
     public long ResidentBytes => BlockBytes + ManagedBytes;
+
+    /// <summary>Every byte held, in memory or spilled: <see cref="ResidentBytes"/> plus <see cref="SpilledBytes"/>.
+    /// What reading the whole state back (a full view write) costs, wherever its blocks are now.</summary>
+    public long TotalBytes => ResidentBytes + SpilledBytes;
 
     /// <summary>Entries held, in memory or spilled: managed, and in blocks or spilled batches.</summary>
     public long Entries => ManagedEntries + BlockEntries;

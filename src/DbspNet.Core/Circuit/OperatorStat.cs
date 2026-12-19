@@ -25,7 +25,7 @@ namespace DbspNet.Core.Circuit;
 /// <param name="ResidentBytes">An estimate of the bytes the operator's state holds in memory
 /// (docs/design-memory-limits.md, D4): its blocks in memory, plus its managed entries times a per-trace
 /// average. Read from counts, never by walking the heap.</param>
-/// <param name="SpilledBytes">Bytes of the operator's state on disk and not in memory.</param>
+/// <param name="SpilledBytes">Bytes of the operator's state not in memory, at the size it loads at (uncompressed).</param>
 /// <param name="View">The view the operator was built for, or null.</param>
 public readonly record struct OperatorStat(
     int Index,
