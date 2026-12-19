@@ -1335,8 +1335,9 @@ Where the ~485 ms went (batch-2 drain, fresh process unless stated):
   (3 runs, a hint) the drain is unchanged and the write drops to ~2.6 s. Batch 2 still JITs
   614–877 ms (summed over threads) under R2R — most likely Expression-compiled delegates, which
   R2R cannot precompile. Shipping it needs a RID in both server Dockerfiles (they publish with none).
-- **Profiling trap:** `DBSPNET_PROFILE`'s `StepProfiled` path skips the release plan, so the
-  per-operator profile never shows the scan; and `RangeRank` time there is mostly exchange-barrier
+- **Profiling trap:** `DBSPNET_PROFILE`'s `StepProfiled` path skipped the release plan (fixed by
+  issue #77: profiled and unprofiled steps now share one loop), so the per-operator profile never
+  showed the scan; and `RangeRank` time there is mostly exchange-barrier
   wait. In a fresh process the window and rank operators look 5–20× slower, but with JIT-warm code
   (in-process restart) they match the no-restart run.
 - Lever 2 (a cache of open run files and recent blocks) is superseded: block-held traces read a

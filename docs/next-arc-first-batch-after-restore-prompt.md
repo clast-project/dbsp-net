@@ -104,8 +104,8 @@ re-measured and apportioned"; raw data in `docs/fresh-restart-w12-20261115.txt`)
 - Update issue #8 with the numbers. Close it only on the 2× result.
 
 **Landmines.**
-- `DBSPNET_PROFILE`'s `StepProfiled` path skips the stream-release plan, so the per-operator
-  profile never shows the scan. In a fresh process, per-op times are JIT-inflated, and `RangeRank`
+- `DBSPNET_PROFILE`'s `StepProfiled` path skipped the stream-release plan, so the per-operator
+  profile never showed the scan (fixed by issue #77: one loop for both). In a fresh process, per-op times are JIT-inflated, and `RangeRank`
   time is mostly barrier wait. Under Server GC, per-op CPU includes GC pauses. Use the new
   GC-subtracted columns (`b84c7ae`) or allocation.
 - `Sql.dll` incremental builds are flaky. Clean rebuild (`--no-incremental`) before the suite, and

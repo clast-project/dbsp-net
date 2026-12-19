@@ -323,4 +323,106 @@ public class StreamReleaseTests
 
         Assert.Equal([5, 5, 5], reader.Seen.Cast<int>());
     }
+
+    // Issue #77: a profiled step ran its own loop, which never released a stream, never learned the
+    // release plan, and never ran high pressure's push.
+    // Which streams hold a value after each operator of each tick, with each tick stepped profiled
+    // (true) or not; the readers' sightings ride along, so a release too early would show too.
+    private static List<string> ReleaseTimeline(bool[] profiled)
+    {
+        InputHandle<object> handle = null!;
+        Stream<object> input = null!;
+        var p1 = new Producer();
+        var p2 = new Producer();
+        var readers = new List<FieldReader>();
+        var circuit = RootCircuit.Build(b =>
+        {
+            (handle, input) = b.Input<object>(0, (_, y) => y);
+            b.AddRawOperator(p1);
+            foreach (var r in new[] { new FieldReader(input), new FieldReader(p1.Out), new FieldReader(p1.Out) })
+            {
+                readers.Add(r);
+                b.AddRawOperator(r);
+            }
+
+            b.AddRawOperator(p2);
+            readers.Add(new FieldReader(p2.Out));
+            b.AddRawOperator(readers[^1]);
+        });
+
+        var timeline = new List<string>();
+        var outer = RootCircuit.AfterOperatorStep;
+        RootCircuit.AfterOperatorStep = (c, i) =>
+        {
+            outer?.Invoke(c, i);
+            if (ReferenceEquals(c, circuit))
+            {
+                timeline.Add($"{i}: in={input.Current is not null} p1={p1.Out.Current is not null} p2={p2.Out.Current is not null}");
+            }
+        };
+
+        try
+        {
+            for (var t = 0; t < profiled.Length; t++)
+            {
+                circuit.ProfileOperators = profiled[t];
+                handle.Push(10 + t);
+                circuit.Step();
+                timeline.Add($"tick {t}: in={input.Current is not null} p1={p1.Out.Current is not null} p2={p2.Out.Current is not null}");
+            }
+        }
+        finally
+        {
+            RootCircuit.AfterOperatorStep = outer;
+        }
+
+        foreach (var r in readers)
+        {
+            timeline.Add(string.Join(",", r.Seen));
+        }
+
+        return timeline;
+    }
+
+    [Theory]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, true)]
+    [InlineData(false, true, false)]
+    public void A_profiled_step_releases_what_an_unprofiled_one_does(bool t0, bool t1, bool t2)
+    {
+        if (!StreamRelease.Enabled)
+        {
+            return; // DBSPNET_STREAM_RELEASE=0
+        }
+
+        var expected = ReleaseTimeline([false, false, false]);
+        Assert.Contains("tick 0: in=False p1=False p2=False", expected); // the first tick releases too
+        Assert.Equal(expected, ReleaseTimeline([t0, t1, t2]));
+    }
+
+    // Records the pressure relief in place while it steps.
+    private sealed class ReliefWatcher : IOperator
+    {
+        public readonly List<object?> Seen = [];
+
+        public void Step() => Seen.Add(DbspNet.Core.Operators.Stateful.Blocks.PressureRelief.Current);
+    }
+
+    [Fact]
+    public void A_profiled_step_runs_with_its_pressure_relief_and_still_profiles()
+    {
+        var watcher = new ReliefWatcher();
+        var circuit = Build(new Producer(), watcher);
+        circuit.Step();
+        circuit.ProfileOperators = true;
+        circuit.Step();
+        circuit.Step();
+
+        // Traces list themselves only with a relief in place, and high pressure pushes only through it.
+        Assert.Equal([circuit.Relief, circuit.Relief, circuit.Relief], watcher.Seen);
+        Assert.Null(DbspNet.Core.Operators.Stateful.Blocks.PressureRelief.Current);
+        var profile = circuit.CollectOperatorProfile();
+        Assert.Equal(2, profile.Count);
+    }
 }
