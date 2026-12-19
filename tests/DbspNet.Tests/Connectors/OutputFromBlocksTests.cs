@@ -176,7 +176,8 @@ public sealed class OutputFromBlocksTests : IDisposable
             Assert.Equal(native, runner.LastViewBuildNative);
 
             // The decision is given the estimate times the build's weight expansion: the bag's rows have
-            // multiplicities above one, and each copy is a row of the output.
+            // multiplicities above one, and each copy is a row of the output. The expansion is byte-weighted:
+            // each row's Arrow bytes (s: a 4-byte offset and its UTF-8 bytes; k: 4) times its count.
             var (resident, expansion, estimate, _) = runner.ViewBuildEstimates["bag"];
             bagResident = resident;
             bagEstimate = estimate;
@@ -185,13 +186,18 @@ public sealed class OutputFromBlocksTests : IDisposable
             if (workers == 1)
             {
                 var bag = runner.Program!.Outputs["bag"].CurrentView;
+                double once = 0, weighted = 0;
                 long copies = 0;
-                foreach (var (_, w) in bag)
+                foreach (var (row, w) in bag)
                 {
+                    var bytes = 8 + (row[0] is { } s ? System.Text.Encoding.UTF8.GetByteCount(s.ToString()!) : 0);
+                    once += bytes;
+                    weighted += bytes * w.Value;
                     copies += w.Value;
                 }
 
-                Assert.Equal((double)copies / bag.Count, expansion, 9);
+                Assert.Equal(weighted / once, expansion, 9);
+                Assert.NotEqual((double)copies / bag.Count, expansion, 9);
             }
 
             foreach (var o in outputs)

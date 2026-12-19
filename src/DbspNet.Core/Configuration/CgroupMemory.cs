@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Globalization;
+using System.Text;
 
 namespace DbspNet.Core.Configuration;
 
@@ -27,13 +28,14 @@ public static class CgroupMemory
 
     private static readonly Lazy<string?> ProcessDirectory = new(FindProcessDirectory);
 
-    private static readonly Lazy<string?> Warning = new(() => ExplicitLimitWarning(Directory, ExplicitHeapLimitBytes()));
+    private static readonly Lazy<string?> Warning = new(() => ExplicitLimitWarning(Directory, ExplicitHeapLimitBytes(), PressureLimitBytes()));
 
     /// <summary>
-    /// D2's startup check, computed once per process: a warning when an explicit heap limit
-    /// (<c>GCHeapHardLimit</c>, <c>GCHeapHardLimitPercent</c> or <c>DBSPNET_MEMORY_LIMIT_MIB</c>) is above 85%
-    /// of the cgroup's <c>memory.max</c>, where a kernel OOM kill can strike before a managed out-of-memory
-    /// does; null otherwise (no cgroup, an unlimited one, or no explicit limit). <c>DbspNet.Server</c> logs
+    /// D2's startup check, computed once per process: a warning when an explicit heap hard limit
+    /// (<c>GCHeapHardLimit</c>, <c>GCHeapHardLimitPercent</c>) is above 85% of the cgroup's <c>memory.max</c>,
+    /// where a kernel OOM kill can strike before a managed out-of-memory does, and another, worded for what
+    /// it is, when the memory-pressure threshold <c>DBSPNET_MEMORY_LIMIT_MIB</c> is (it caps nothing: spilling
+    /// and the pressure monitor act only above it); null otherwise (no cgroup, an unlimited one, or neither set). <c>DbspNet.Server</c> logs
     /// it at startup and reports it in <c>/stats</c>.
     /// </summary>
     public static string? StartupWarning => Warning.Value;
@@ -56,24 +58,39 @@ public static class CgroupMemory
     }
 
     /// <summary>
-    /// The warning for an explicit limit of <paramref name="explicitLimitBytes"/> in the cgroup at
-    /// <paramref name="directory"/>, or null: one file read (<c>memory.max</c>).
+    /// The warning for an explicit heap hard limit of <paramref name="heapLimitBytes"/> and a memory-pressure
+    /// threshold of <paramref name="pressureLimitBytes"/> in the cgroup at <paramref name="directory"/>, or null:
+    /// one file read (<c>memory.max</c>).
     /// </summary>
-    internal static string? ExplicitLimitWarning(string? directory, long? explicitLimitBytes)
+    internal static string? ExplicitLimitWarning(string? directory, long? heapLimitBytes, long? pressureLimitBytes = null)
     {
-        if (directory is null || explicitLimitBytes is not { } limit || ReadMax(directory) is not { } max)
+        if (directory is null || (heapLimitBytes is null && pressureLimitBytes is null) || ReadMax(directory) is not { } max)
         {
             return null;
         }
 
-        if (limit <= max * WarnShare)
-        {
-            return null;
-        }
+        var heap = heapLimitBytes is { } limit && limit > max * WarnShare ? HeapWarning(limit, max, directory) : null;
+        var pressure = pressureLimitBytes is { } threshold && threshold > max * WarnShare ? PressureWarning(threshold, max, directory) : null;
+        return heap is null ? pressure : pressure is null ? heap : heap + " " + pressure;
+    }
 
+    private static string PressureWarning(long threshold, long max, string directory) =>
+        string.Format(
+            CultureInfo.InvariantCulture,
+            "warning: the memory-pressure threshold ({0} MiB, from DBSPNET_MEMORY_LIMIT_MIB) is above {1}% of the container's "
+            + "memory limit ({2} MiB, memory.max of {3}). It caps nothing: spilling and the pressure monitor act only once the heap "
+            + "passes it, so the process can reach the container's limit, where the kernel kills it with no message, before they "
+            + "do. Set it lower (docs/design-memory-limits.md, D2).",
+            Mib(threshold),
+            (int)Math.Round(WarnShare * 100),
+            Mib(max),
+            directory);
+
+    private static string HeapWarning(long limit, long max, string directory)
+    {
         return string.Format(
             CultureInfo.InvariantCulture,
-            "warning: the explicit heap limit ({0} MiB, from GCHeapHardLimit, GCHeapHardLimitPercent or DBSPNET_MEMORY_LIMIT_MIB) "
+            "warning: the explicit heap limit ({0} MiB, from GCHeapHardLimit or GCHeapHardLimitPercent) "
             + "is above {1}% of the container's memory limit ({2} MiB, memory.max of {3}). Memory outside "
             + "the heap (native output buffers, thread stacks, page cache) then reaches the container's limit first, and the kernel "
             + "kills the process with no message instead of a managed out-of-memory naming operators. Leave the heap limit to .NET's "
@@ -176,6 +193,33 @@ public static class CgroupMemory
         return null;
     }
 
+    // A mountinfo field with its octal escapes (\040 space, \011 tab, \012 newline, \134 backslash) decoded.
+    internal static string Unescape(string field)
+    {
+        if (!field.Contains('\\', StringComparison.Ordinal))
+        {
+            return field;
+        }
+
+        var text = new StringBuilder(field.Length);
+        for (var i = 0; i < field.Length; i++)
+        {
+            if (field[i] == '\\' && i + 3 < field.Length && IsOctal(field[i + 1]) && IsOctal(field[i + 2]) && IsOctal(field[i + 3]))
+            {
+                text.Append((char)(((field[i + 1] - '0') << 6) | ((field[i + 2] - '0') << 3) | (field[i + 3] - '0')));
+                i += 3;
+            }
+            else
+            {
+                text.Append(field[i]);
+            }
+        }
+
+        return text.ToString();
+
+        static bool IsOctal(char c) => c is >= '0' and <= '7';
+    }
+
     private static long? ParseLong(string text) =>
         long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n : null;
 
@@ -236,7 +280,7 @@ public static class CgroupMemory
             var fields = line[..dash].Split(' ');
             if (fields.Length >= 5)
             {
-                mounts.Add((fields[3], fields[4]));
+                mounts.Add((Unescape(fields[3]), Unescape(fields[4])));
             }
         }
 
@@ -285,24 +329,13 @@ public static class CgroupMemory
             || AppContext.GetData("GCHeapHardLimitPercent") is not null || AppContext.GetData("System.GC.HeapHardLimitPercent") is not null;
     }
 
-    // The largest explicit limit: the GC's (its available memory is the hard limit when one is set) and
-    // DBSPNET_MEMORY_LIMIT_MIB. Null when neither is set.
-    private static long? ExplicitHeapLimitBytes()
-    {
-        long? limit = null;
-        if (HeapHardLimitSet() && GC.GetGCMemoryInfo().TotalAvailableMemoryBytes is > 0 and var available)
-        {
-            limit = available;
-        }
+    // An explicit GC heap hard limit (its available memory is the hard limit when one is set); null when none.
+    private static long? ExplicitHeapLimitBytes() =>
+        HeapHardLimitSet() && GC.GetGCMemoryInfo().TotalAvailableMemoryBytes is > 0 and var available ? available : null;
 
-        if (DbspNetSettings.Current.MemoryLimitMib > 0)
-        {
-            var mib = DbspNetSettings.Current.MemoryLimitMib << 20;
-            limit = Math.Max(limit ?? 0, mib);
-        }
-
-        return limit;
-    }
+    // DBSPNET_MEMORY_LIMIT_MIB, the memory-pressure threshold; null when unset.
+    private static long? PressureLimitBytes() =>
+        DbspNetSettings.Current.MemoryLimitMib > 0 ? DbspNetSettings.Current.MemoryLimitMib << 20 : null;
 
     private static long Mib(long bytes) => bytes >> 20;
 }

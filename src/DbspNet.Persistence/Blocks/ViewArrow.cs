@@ -52,14 +52,17 @@ internal static class ViewArrow
     /// layout, or a row's count is negative on some worker (the workers' integrals must then be
     /// summed, which takes rows).
     /// </summary>
-    /// <param name="native">Native buffers or managed, given the build's weight expansion (output rows per
-    /// stored entry, at least 1: an entry of weight w is w rows); null: <see cref="Native"/>.</param>
+    /// <param name="native">Native buffers or managed, given the build's weight expansion: the output's bytes
+    /// over the stored entries' (each entry's Arrow bytes, its string lengths included, an entry of weight w
+    /// counting w times), at least 1; null: <see cref="Native"/>.</param>
     public static ViewBatches? TryBuild(
         Schema schema, IReadOnlyList<BlockedIndexedTrace> shards, int batchRows = 0, Func<double, bool>? native = null)
     {
         var blocks = new List<TraceBlock>();
         var indexes = new List<int>();
-        long stored = 0;
+        // Each entry's Arrow bytes, once (stored) and weighted (expanded): byte-weighted, so a wide row of a
+        // large weight counts for what it writes (docs/design-memory-limits.md §6.4).
+        double stored = 0, expanded = 0;
         foreach (var shard in shards)
         {
             if (shard.StreamEntries() is not { } entries)
@@ -74,7 +77,9 @@ internal static class ViewArrow
                     return null;
                 }
 
-                stored++;
+                var bytes = (double)RowBytes(body, index);
+                stored += bytes;
+                expanded += bytes * weight;
                 for (var k = 0; k < weight; k++)
                 {
                     blocks.Add(body);
@@ -88,7 +93,7 @@ internal static class ViewArrow
         blocks.Clear();
         indexes.Clear();
         var batches = new List<RecordBatch>();
-        var memory = new NativeBuffers(native is null ? Native : native(stored == 0 ? 1.0 : Math.Max(1.0, (double)all.Count / stored)));
+        var memory = new NativeBuffers(native is null ? Native : native(stored == 0 ? 1.0 : Math.Max(1.0, expanded / stored)));
         try
         {
             for (var from = 0; from < all.Count; from += batchRows)
@@ -108,6 +113,8 @@ internal static class ViewArrow
 
                 batches.Add(new RecordBatch(schema, arrays, to - from));
             }
+
+            return new ViewBatches(batches, all, memory);
         }
         catch
         {
@@ -116,8 +123,6 @@ internal static class ViewArrow
             memory.Dispose();
             throw;
         }
-
-        return new ViewBatches(batches, all, memory);
     }
 
     /// <summary>
@@ -354,6 +359,27 @@ internal static class ViewArrow
             run(block, first, end - i, i - from);
             i = end;
         }
+    }
+
+    // Entry i's bytes in the Arrow output: each column's fixed width (a string's offset, a boolean as a byte),
+    // plus its strings' lengths. Validity bits are left out.
+    private static long RowBytes(TraceBlock block, int i)
+    {
+        long bytes = 0;
+        var kinds = block.Schema.KeyKinds;
+        for (var c = 0; c < kinds.Length; c++)
+        {
+            bytes += kinds[c] switch
+            {
+                CellKind.Utf8 => 4 + (Offset(block, c, i + 1) - Offset(block, c, i)),
+                CellKind.Int64 or CellKind.Float64 or CellKind.Time64 or CellKind.Timestamp => 8,
+                CellKind.Decimal128 => 16,
+                CellKind.Bool => 1,
+                _ => 4,
+            };
+        }
+
+        return bytes;
     }
 
     // A string column's int32 offset i (i = Count: its heap length).

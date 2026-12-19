@@ -50,6 +50,21 @@ public sealed class CgroupMemoryTests : IDisposable
         Assert.Contains("above 85% of the container's memory limit", warning, StringComparison.Ordinal);
         Assert.Contains("kills the process", warning, StringComparison.Ordinal);
 
+        Assert.DoesNotContain("DBSPNET_MEMORY_LIMIT_MIB", warning, StringComparison.Ordinal);
+
+        // DBSPNET_MEMORY_LIMIT_MIB is a pressure threshold, not a heap cap: its own warning, worded as such,
+        // at the same edge, beside the heap's or alone.
+        Assert.Null(CgroupMemory.ExplicitLimitWarning(_dir, null, 850 * Mib));
+        var pressure = CgroupMemory.ExplicitLimitWarning(_dir, null, (850 * Mib) + 1);
+        Assert.NotNull(pressure);
+        Assert.Contains("memory-pressure threshold (850 MiB, from DBSPNET_MEMORY_LIMIT_MIB)", pressure, StringComparison.Ordinal);
+        Assert.Contains("caps nothing", pressure, StringComparison.Ordinal);
+        Assert.DoesNotContain("heap limit", pressure, StringComparison.Ordinal);
+        var both = CgroupMemory.ExplicitLimitWarning(_dir, (900 * Mib), (950 * Mib));
+        Assert.Contains("explicit heap limit (900 MiB", both, StringComparison.Ordinal);
+        Assert.Contains("memory-pressure threshold (950 MiB", both, StringComparison.Ordinal);
+        Assert.Equal(warning, CgroupMemory.ExplicitLimitWarning(_dir, (850 * Mib) + 1, 100 * Mib));
+
         // No explicit limit, no warning.
         Assert.Null(CgroupMemory.ExplicitLimitWarning(_dir, null));
     }
@@ -139,5 +154,11 @@ public sealed class CgroupMemoryTests : IDisposable
         Assert.Null(CgroupMemory.ResolveDirectory(["0::/system.slice/docker-abc"], [Mount("/system.slice/docker-ab", "/sys/fs/cgroup")]));
         Assert.Equal(Path.Combine("/sys/fs/cgroup", "a"), CgroupMemory.ResolveDirectory(["0::/a"], [v1]));
         Assert.Null(CgroupMemory.ResolveDirectory(["1:memory:/a"], [Mount("/", "/sys/fs/cgroup")]));
+
+        // mountinfo escapes a space, tab, newline or backslash in its fields as octal.
+        Assert.Equal(Path.Combine("/mnt/my cgroup", "x"),
+            CgroupMemory.ResolveDirectory(["0::/my slice/x"], [Mount(@"/my\040slice", @"/mnt/my\040cgroup")]));
+        Assert.Equal(@"a\b c", CgroupMemory.Unescape(@"a\134b\040c"));
+        Assert.Equal(@"\04", CgroupMemory.Unescape(@"\04"));
     }
 }

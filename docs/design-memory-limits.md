@@ -573,12 +573,14 @@ names, where the markers live, and that a W>1 output decode's out-of-memory pois
 
 **D2, the startup check** (`CgroupMemory`, in `DbspNet.Core.Configuration`).
 
-- The process's cgroup is the `0::` line of `/proc/self/cgroup`, under `/sys/fs/cgroup`; in a container
-  with a cgroup namespace that is the mount root. Only that cgroup is read, not its ancestors: a limit
+- The process's cgroup is the `0::` line of `/proc/self/cgroup`, resolved against the cgroup2 mount in
+  `/proc/self/mountinfo` (its root stripped, its octal escapes decoded; review rounds 1 and 2). Only that cgroup is read, not its ancestors: a limit
   set only on a parent slice is not seen. cgroup v1 is not read. Linux only.
 - An **explicit** limit is `GCHeapHardLimit` or `GCHeapHardLimitPercent` (as `DOTNET_`/`COMPlus_`
   variables or runtimeconfig, the same test `ViewArrow` used, now `CgroupMemory.HeapHardLimitSet`), whose
-  value is the GC's `TotalAvailableMemoryBytes`, and `DBSPNET_MEMORY_LIMIT_MIB`; the larger is checked.
+  value is the GC's `TotalAvailableMemoryBytes`. `DBSPNET_MEMORY_LIMIT_MIB` is checked too, against
+  the same edge, but warned about in its own words: it is the memory-pressure threshold, and caps nothing
+  (review round 2).
 - Above 85% of a numeric `memory.max` it warns; at or below, with `max`, without a cgroup or without an
   explicit limit it says nothing. 85% is fixed, not a knob. Computed once per process.
 - **Where it surfaces:** one `dbspnet: warning: …` line on stderr when the server starts, and `/stats`
@@ -705,3 +707,17 @@ fix is mutated, except where noted.
   cgroup2 mount in `/proc/self/mountinfo`, stripping the mount's root (field 4). This covers a container
   that shares the host's cgroup namespace but mounts only its own subtree. A path under no cgroup2 mount
   is unknown, and nothing is decided from it (`ResolveDirectory_IsThePathUnderTheCgroup2MountsRoot`).
+
+**Review round 2 (Copilot on 14c4c09).** Four findings, all real.
+
+- *The expansion was an average count, not bytes.* It is now byte-weighted: each stored entry's Arrow
+  bytes (fixed widths plus its string lengths, read from the block's offsets) weighted by its count, over
+  the same unweighted. A wide row of a large weight counts for what it writes. The test checks the bag
+  view's expansion against the one computed from its rows, and that it differs from the plain average.
+- *Decode mountinfo's octal escapes* (`\040` and the like) in its root and mount-point fields.
+- *`DBSPNET_MEMORY_LIMIT_MIB` is not a heap limit.* It now has its own warning, which says it is the
+  pressure threshold and caps nothing. The heap warning names only `GCHeapHardLimit`/`Percent`. Hand
+  mutants are killed, except the startup wiring: the warning is a process-wide `Lazy` read from the real
+  settings, with no test seam, as before.
+- *`ViewBatches` built outside the protected region.* It is now built inside, so its own allocation
+  failing frees the buffers too. No test can inject that.

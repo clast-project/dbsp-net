@@ -453,8 +453,8 @@ Phase 2; `tests/DbspNet.Tests/Persistence/CrashLoops`):
   working set (`memory.current` less `inactive_file`); else managed, where a view that does not fit
   is a managed out-of-memory, the budget error above, rather than a kernel kill. The check is racy
   and narrows the window for a kill; streaming output to the sink (#71) is what closes it. At
-  startup the server warns (stderr, and `/stats` `memoryLimitWarning`) when an explicit heap limit
-  is above 85% of `memory.max`.
+  startup the server warns (stderr, and `/stats` `memoryLimitWarning`) when an explicit heap limit,
+  or the `DBSPNET_MEMORY_LIMIT_MIB` pressure threshold, is above 85% of `memory.max`.
 - **Checkpoint and restore markers** (D5). The checkpoint store writes `checkpoint-in-progress`
   (tick, time, pid) at its root, beside `current.txt`, before a checkpoint, and removes it in a
   `finally` whether the checkpoint committed or failed in process; a restore does the same with
