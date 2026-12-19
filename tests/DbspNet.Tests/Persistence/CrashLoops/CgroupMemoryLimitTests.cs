@@ -86,7 +86,9 @@ public sealed class CgroupMemoryLimitTests(ITestOutputHelper output)
             if (launch.Budget is { } b)
             {
                 Assert.Contains("poisoned=True", b, StringComparison.Ordinal);
-                Assert.Contains("inner=OutOfMemoryException", b, StringComparison.Ordinal);
+                // In bounded mode a block read that runs out of memory rethrows as InsufficientMemoryException
+                // (an OutOfMemoryException) naming the block (design-bounded-memory.md §5.37); seen on x64 CI.
+                Assert.Matches(@"inner=(OutOfMemoryException|InsufficientMemoryException) ", b);
                 Assert.Contains("Largest operators by resident bytes", launch.BudgetMessage, StringComparison.Ordinal);
             }
         }
