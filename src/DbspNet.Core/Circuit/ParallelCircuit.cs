@@ -688,7 +688,8 @@ public sealed class ParallelCircuit : IDisposable
     /// </summary>
     internal DbspMemoryBudgetException? BudgetExceeded(MemoryBudgetPhase phase, OutOfMemoryException oom)
     {
-        var budget = MemoryBudget.Exceeded(phase, oom, _replicas, _budgetReport);
+        // After a hang a worker may be abandoned and still running: no report touches the replicas then.
+        var budget = _hang is null ? MemoryBudget.Exceeded(phase, oom, _replicas, _budgetReport) : null;
         Interlocked.CompareExchange(ref _fault, (Exception?)budget ?? oom, null);
         return budget;
     }

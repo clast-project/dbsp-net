@@ -474,13 +474,18 @@ Three rules hold at every site (added in review):
   directly. A budget error, a poisoned refusal or a hang is never searched. `MemoryBudget.FindOutOfMemory`
   is the one test, and it allocates nothing.
 - **A join of concurrent work checks every task.** An `await` of `Task.WhenAll` or
-  `Parallel.ForEachAsync` rethrows only one task's exception. If a worker's save hit an `IOException`
+  `Parallel.ForEachAsync` rethrows only one task's exception. The tasks are inspected in the catch's
+  body, not its filter: reading `Task.Exception` allocates, and an exception in a filter is swallowed. If a worker's save hit an `IOException`
   and another's an OOM, the OOM is what surfaces, so the checkpoint poisons rather than staying
   retryable.
 - **A parallel step poisons before it allocates.** `ThrowOnFailures` sets the fault from the
   preallocated per-worker error slots first. Only then does it build the report or the
   `AggregateException`, so a step that cannot allocate either is still poisoned, with the original
   OOM.
+- **A hang wins.** A hung step's failure also holds its other workers' faults, and one may be an OOM.
+  `FindOutOfMemory` finds no OOM in a tree that holds a hang, and a parallel circuit that has hung
+  builds no report. An abandoned worker may still be running in its replica, so the report must not
+  read or release that replica's state.
 - **The report is best effort.** Building it never throws: if anything fails, an OOM or any other
   exception, the caller poisons with the original OOM and rethrows it.
 

@@ -738,18 +738,23 @@ public static class Snapshot
                 });
             await loads.ConfigureAwait(false);
         }
-        catch (Exception) when (loads is not null && MemoryBudgetJoin.AnyOutOfMemory(loads))
+        catch (Exception ex)
         {
             // The await rethrows one load's exception; an out-of-memory in another must still be mapped.
-            MemoryBudgetJoin.RethrowOutOfMemory(loads);
-            throw;
-        }
-        catch (AggregateException ex) when (ex.InnerExceptions.Count > 0)
-        {
+            // Inspected in the body, not a filter: an out-of-memory while inspecting must propagate too.
+            if (loads is not null)
+            {
+                MemoryBudgetJoin.RethrowOutOfMemory(loads);
+            }
+
             // A failing load must surface exactly as it does on the sequential path — callers
             // catch InvalidDataException / NotSupportedException from ReadAsync, not a wrapper.
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo
-                .Capture(ex.InnerExceptions[0]).Throw();
+            if (ex is AggregateException { InnerExceptions.Count: > 0 } aggregate)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(aggregate.InnerExceptions[0]).Throw();
+            }
+
+            throw;
         }
     }
 

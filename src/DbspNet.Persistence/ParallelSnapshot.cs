@@ -130,10 +130,11 @@ public static class ParallelSnapshot
         {
             counts = await Task.WhenAll(tasks).ConfigureAwait(false);
         }
-        catch (Exception) when (MemoryBudgetJoin.AnyOutOfMemory(tasks))
+        catch (Exception)
         {
             // The await rethrows one worker's exception; an out-of-memory in another must still be mapped,
             // and poison (docs/design-memory-limits.md, D1/D3), not hide behind a retryable IOException.
+            // Inspected in the body, not a filter: an out-of-memory while inspecting must propagate too.
             MemoryBudgetJoin.RethrowOutOfMemory(tasks);
             throw;
         }
@@ -359,10 +360,11 @@ public static class ParallelSnapshot
         {
             counts = await Task.WhenAll(tasks).ConfigureAwait(false);
         }
-        catch (Exception) when (MemoryBudgetJoin.AnyOutOfMemory(tasks))
+        catch (Exception)
         {
             // The await rethrows one worker's exception; an out-of-memory in another must still be mapped,
             // and poison (docs/design-memory-limits.md, D1/D3), not hide behind a retryable IOException.
+            // Inspected in the body, not a filter: an out-of-memory while inspecting must propagate too.
             MemoryBudgetJoin.RethrowOutOfMemory(tasks);
             throw;
         }

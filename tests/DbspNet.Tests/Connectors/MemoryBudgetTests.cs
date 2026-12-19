@@ -357,6 +357,50 @@ public sealed class MemoryBudgetTests : IDisposable
     }
 
     /// <summary>
+    /// A hang wins over an out-of-memory in the same failure (a hung step's aggregate also holds its other
+    /// workers' faults): no out-of-memory is found in it, at any depth, so the runner does not map it. An
+    /// IOException beside an out-of-memory is no such tree (control).
+    /// </summary>
+    [Fact]
+    public void FindOutOfMemory_AHangAnywhereInTheTreeWins()
+    {
+        var oom = new OutOfMemoryException("injected");
+        var hang = new DbspHangException("injected hang");
+        Assert.Null(MemoryBudget.FindOutOfMemory(new AggregateException(hang, oom)));
+        Assert.Null(MemoryBudget.FindOutOfMemory(new AggregateException(oom, hang)));
+        Assert.Null(MemoryBudget.FindOutOfMemory(new AggregateException(new AggregateException(oom), new InvalidOperationException("x", hang))));
+        Assert.Same(oom, MemoryBudget.FindOutOfMemory(new AggregateException(new IOException("disk"), oom)));
+        Assert.Same(oom, MemoryBudget.FindOutOfMemory(new InvalidOperationException("x", new AggregateException(oom))));
+    }
+
+    /// <summary>
+    /// After a hang (a worker may be abandoned and still running) a parallel circuit builds no report for an
+    /// out-of-memory: it does not touch the replicas, and is poisoned with what it was given.
+    /// </summary>
+    [Fact]
+    public void ParallelBudgetExceeded_AfterAHang_BuildsNoReport()
+    {
+        Assert.True(SqlProgram.TryCompileParallel(ProgramSql, Views, 2, out var p));
+        try
+        {
+            p!.Inputs["t"].Push(Versions()[0]);
+            p.Step();
+            typeof(ParallelCircuit).GetField("_hang", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(p.Circuit, new DbspHangException("injected hang"));
+            var reports = 0;
+            MemoryBudget.Raised = _ => Interlocked.Increment(ref reports);
+            var oom = new OutOfMemoryException("injected");
+            Assert.Null(p.Circuit.BudgetExceeded(MemoryBudgetPhase.Step, oom));
+            Assert.Equal(0, reports);
+            Assert.Same(oom, p.Circuit.Fault);
+        }
+        finally
+        {
+            p?.Dispose();
+        }
+    }
+
+    /// <summary>
     /// The report is best effort: if building it throws anything at all (here the hook, standing in for a
     /// bad operator label or estimate), the step is still poisoned with the original out-of-memory, serial
     /// and parallel at W=1 and W=2.

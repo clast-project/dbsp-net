@@ -580,7 +580,39 @@ internal static class MemoryBudget
     /// (a type initializer that ran out of memory). Not inside a budget error (already mapped), a poisoned
     /// refusal or a hang. Allocates nothing.
     /// </summary>
-    internal static OutOfMemoryException? FindOutOfMemory(Exception? e) => Find(e, 0);
+    /// <remarks>A hang anywhere in the tree wins: a hung step's aggregate also holds its other workers'
+    /// failures, an out-of-memory among them, but a report would read (and release the streams of) replicas
+    /// an abandoned worker may still be running in. So a tree holding a hang has no out-of-memory to map.</remarks>
+    internal static OutOfMemoryException? FindOutOfMemory(Exception? e) => HasHang(e, 0) ? null : Find(e, 0);
+
+    private static bool HasHang(Exception? e, int depth)
+    {
+        if (e is null || depth > 8)
+        {
+            return false;
+        }
+
+        if (e is DbspHangException)
+        {
+            return true;
+        }
+
+        if (e is AggregateException aggregate)
+        {
+            var inner = aggregate.InnerExceptions;
+            for (var i = 0; i < inner.Count; i++)
+            {
+                if (HasHang(inner[i], depth + 1))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        return HasHang(e.InnerException, depth + 1);
+    }
 
     private static OutOfMemoryException? Find(Exception? e, int depth)
     {
@@ -614,9 +646,11 @@ internal static class MemoryBudget
     /// <summary>
     /// After a join of concurrent tasks failed: rethrow an out-of-memory any of them hit, so it is mapped
     /// and poisons even when another task's exception (an <see cref="System.IO.IOException"/>, which alone
-    /// would leave a checkpoint retryable) is the one the await surfaced. Returns when none did.
+    /// would leave a checkpoint retryable) is the one the await surfaced. Returns when none did. Call it in a
+    /// catch's body, never its filter: reading <see cref="Task.Exception"/> allocates, and an out-of-memory
+    /// in a filter is swallowed (the filter is just false), where in the body it propagates and is mapped.
     /// </summary>
-    /// <summary>One task's <see cref="RethrowOutOfMemory(IReadOnlyList{Task})"/>, allocating nothing to ask.</summary>
+    /// <summary>One task's <see cref="RethrowOutOfMemory(IReadOnlyList{Task})"/>.</summary>
     internal static void RethrowOutOfMemory(Task task)
     {
         if (task.IsFaulted && FindOutOfMemory(task.Exception) is { } oom)
