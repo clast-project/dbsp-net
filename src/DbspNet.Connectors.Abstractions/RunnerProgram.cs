@@ -75,6 +75,13 @@ internal abstract class RunnerProgram
     /// <summary>The data-parallel program, or null.</summary>
     public virtual ParallelCompiledProgram? ParallelProgram => null;
 
+    /// <summary>An out-of-memory outside the circuit's own mapping: poison the program with the budget error
+    /// and return it (null: even that could not be allocated; docs/design-memory-limits.md, D1).</summary>
+    public abstract DbspMemoryBudgetException? BudgetExceeded(MemoryBudgetPhase phase, OutOfMemoryException oom);
+
+    /// <summary>The stateful operators' resident-bytes estimates, largest first (D4).</summary>
+    public abstract IReadOnlyList<OperatorMemory> CollectMemory();
+
     /// <summary>Release the program's threads (a parallel program's workers); a no-op when serial.</summary>
     public virtual void Dispose()
     {
@@ -94,6 +101,11 @@ internal abstract class RunnerProgram
         internal override IngestErrorSink IngestErrors => program.ErrorSink;
 
         public override long TickCount => program.Circuit.TickCount;
+
+        public override DbspMemoryBudgetException? BudgetExceeded(MemoryBudgetPhase phase, OutOfMemoryException oom) =>
+            program.Circuit.BudgetExceeded(phase, oom);
+
+        public override IReadOnlyList<OperatorMemory> CollectMemory() => program.Circuit.CollectMemory();
 
         public override ValueTask SaveCheckpointAsync(
             object store, IReadOnlyList<SourceCheckpoint> offsets, CancellationToken cancellationToken) =>
@@ -151,6 +163,11 @@ internal abstract class RunnerProgram
         public override void Dispose() => program.Dispose();
 
         public override long TickCount => program.Circuit.TickCount;
+
+        public override DbspMemoryBudgetException? BudgetExceeded(MemoryBudgetPhase phase, OutOfMemoryException oom) =>
+            program.Circuit.BudgetExceeded(phase, oom);
+
+        public override IReadOnlyList<OperatorMemory> CollectMemory() => program.Circuit.CollectMemory();
 
         public override ValueTask SaveCheckpointAsync(
             object store, IReadOnlyList<SourceCheckpoint> offsets, CancellationToken cancellationToken) =>

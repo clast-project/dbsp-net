@@ -184,6 +184,9 @@ internal sealed class IncrementalJoinOp<TKey, TLeft, TRight, TOut, TWeight> : IO
 
     public long RetainedRows => _leftTrace.Current.GroupCount + _rightTrace.Current.GroupCount;
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory => MemoryEstimate.Managed((long)_leftTrace.Current.GroupCount + _rightTrace.Current.GroupCount);
+
     public long LastOutputRows => _output.LastCount;
 
     public long? GcFrontier => Metric.Frontier(_frontier);

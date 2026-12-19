@@ -427,6 +427,16 @@ Phase 2; `tests/DbspNet.Tests/Persistence/CrashLoops`):
   every worker (or the serial circuit) is, during a step too (`/stats` leaves the output row counts
   out while a batch runs, so reading it never touches the workers), and a process restart recovers to the
   last commit.
+- **Out of memory is a failed step** (docs/design-memory-limits.md, D1, D3, D4). An
+  `OutOfMemoryException` (or a block load's `InsufficientMemoryException`) in a step, a checkpoint or
+  a restore is rethrown as `DbspMemoryBudgetException`, with the original inside. It poisons like any
+  step fault, and so does one in a checkpoint, unlike an `IOException` there, which stays retryable.
+  Its message is the report: each worker's tick and operator in flight (or the operator being saved
+  or loaded), the five largest operators by an estimate of their resident bytes (blocks in memory,
+  plus managed entries times a per-trace average, spilled bytes apart), the heap at the last
+  collection and the memory-pressure history. It says that recovery under the same memory settings
+  will likely fail again, and that a process restart is the safe recovery after a real out-of-memory.
+  The same estimate is in `OperatorStat` and in `/stats` `memory` (the top ten, between batches).
 - **A failed output write is retried in place.** The engine's state is intact, so the runner does
   not poison; until a `WriteOutputsAsync` succeeds, a commit or checkpoint is refused (the sinks are
   behind, and outputs are written before the batch's commit): an Incremental sink whose write threw is sent the whole view by the next write, and

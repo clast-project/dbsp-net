@@ -557,6 +557,9 @@ internal sealed class BlockedJoinOp : IOperator, ISnapshotable, IIntrospectable,
 
     public long RetainedRows => RetainedKeyCount;
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory => _left.Memory + _right.Memory;
+
     public long LastOutputRows => _output.LastCount;
 
     public long? GcFrontier => Metric.Frontier(_frontier);

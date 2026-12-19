@@ -144,6 +144,9 @@ internal sealed class DistinctOp<TKey, TWeight> : IOperator, ISnapshotable, IInt
 
     public long RetainedRows => _trace.RetainedRows;
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory => _trace.Memory;
+
     public long LastOutputRows => _output.LastCount;
 
     public long? GcFrontier => Metric.Frontier(_frontier);

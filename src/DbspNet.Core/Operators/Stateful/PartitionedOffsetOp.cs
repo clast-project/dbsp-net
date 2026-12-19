@@ -495,6 +495,9 @@ internal sealed class PartitionedOffsetOp<TInRow, TOutRow, TKey> : IOperator, IS
 
     public long LastOutputRows => _output.LastCount;
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory => _store is { } store ? store.Memory : MemoryEstimate.Managed(RetainedRows);
+
     public long? GcFrontier => null;
 
     public long GcDroppedTotal => 0;

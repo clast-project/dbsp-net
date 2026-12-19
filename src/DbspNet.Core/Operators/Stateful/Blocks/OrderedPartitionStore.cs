@@ -315,6 +315,42 @@ internal sealed class OrderedPartitionStore
     /// <summary>Large partitions (tests).</summary>
     internal int LargePartitions => _large.Count + _unloaded.Values.Sum(p => p.Count);
 
+    /// <summary>
+    /// The store's resident-bytes estimate (docs/design-memory-limits.md, D4): the cold record's trace and
+    /// the write-back cache's own byte estimate, or the small partitions at the default per entry when
+    /// there is no record, plus the large partitions' chunk blocks. Allocates nothing.
+    /// </summary>
+    internal Circuit.MemoryEstimate Memory
+    {
+        get
+        {
+            var m = _cold is { } cold
+                ? cold.Memory + Circuit.MemoryEstimate.ManagedBytesOf(0, _cacheBytes)
+                : Circuit.MemoryEstimate.Managed(_smallRows);
+            foreach (var chunks in _large.Values)
+            {
+                for (var i = 0; i < chunks.Count; i++)
+                {
+                    m += Circuit.MemoryEstimate.Of(chunks[i].Block);
+                }
+            }
+
+            foreach (var parts in _unloaded.Values)
+            {
+                for (var i = 0; i < parts.Count; i++)
+                {
+                    var part = parts[i];
+                    for (var j = 0; j < part.Count; j++)
+                    {
+                        m += Circuit.MemoryEstimate.Of(part[j].Block);
+                    }
+                }
+            }
+
+            return m;
+        }
+    }
+
     /// <summary>Rows held.</summary>
     public long Entries
     {

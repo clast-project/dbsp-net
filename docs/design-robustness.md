@@ -1097,6 +1097,11 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
     [design-memory-limits.md](design-memory-limits.md). In short: a managed OOM already
     poisons a step but names nothing; nothing models a container kill; a kill mid-checkpoint
     is safe on disk but can loop silently; Feldera has no memory error at all.
+  - **PR 1 built (2026-12-18): D1, D3, D4.** An out-of-memory in a step, a checkpoint or a restore is
+    `DbspMemoryBudgetException`, with a report naming each worker's operator in flight and the largest
+    operators by a cheap resident-bytes estimate (also in `OperatorStat` and `/stats`); it poisons
+    like any step fault, a checkpoint's included. Sites and choices in design-memory-limits.md §6.
+    PR 2 (D2 cgroup checks, D5 markers) and PR 3 (D8 crash-child matrix, cgroup gate) are to come.
 - **Hang detection.** Add a watchdog on parallel steps: if an exchange barrier or a
   worker makes no progress for N seconds, dump each worker's current operator and fail
   the step. That routes it into fail-stop.

@@ -63,6 +63,32 @@ public static class ParallelSnapshot
         int retainCount = 1,
         CancellationToken cancellationToken = default)
     {
+        try
+        {
+            return await WriteCoreAsync(circuit, fs, metadata, retainCount, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (circuit is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)
+        {
+            var oom = DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e)!;
+            // Out of memory: the budget error, which poisons the circuit (docs/design-memory-limits.md, D1;
+            // D3 for a checkpoint: what it changed in memory is not shown atomic). An IOException stays
+            // retryable.
+            if (circuit.BudgetExceeded(DbspNet.Core.Circuit.MemoryBudgetPhase.Checkpoint, oom) is { } budget)
+            {
+                throw budget;
+            }
+
+            throw;
+        }
+    }
+
+    private static async ValueTask<int> WriteCoreAsync(
+        ParallelCircuit circuit,
+        ITableFileSystem fs,
+        IReadOnlyDictionary<string, string>? metadata,
+        int retainCount = 1,
+        CancellationToken cancellationToken = default)
+    {
         using var gcMode = CheckpointGcMode.Enter();
         ArgumentNullException.ThrowIfNull(circuit);
         ArgumentNullException.ThrowIfNull(fs);
@@ -99,7 +125,19 @@ public static class ParallelSnapshot
                 cancellationToken);
         }
 
-        var counts = await Task.WhenAll(tasks).ConfigureAwait(false);
+        (int Count, ulong ManifestChecksum)[] counts;
+        try
+        {
+            counts = await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // The await rethrows one worker's exception; an out-of-memory in another must still be mapped,
+            // and poison (docs/design-memory-limits.md, D1/D3), not hide behind a retryable IOException.
+            // Inspected in the body, not a filter: an out-of-memory while inspecting must propagate too.
+            MemoryBudgetJoin.RethrowOutOfMemory(tasks);
+            throw;
+        }
 
         if (durable is not null)
         {
@@ -208,6 +246,30 @@ public static class ParallelSnapshot
         ITableFileSystem fs,
         CancellationToken cancellationToken = default)
     {
+        try
+        {
+            return await ReadCoreAsync(circuit, fs, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (circuit is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)
+        {
+            var oom = DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e)!;
+            // Out of memory: the budget error, which poisons the circuit (docs/design-memory-limits.md, D1;
+            // D3 for a checkpoint: what it changed in memory is not shown atomic). An IOException stays
+            // retryable.
+            if (circuit.BudgetExceeded(DbspNet.Core.Circuit.MemoryBudgetPhase.Restore, oom) is { } budget)
+            {
+                throw budget;
+            }
+
+            throw;
+        }
+    }
+
+    private static async ValueTask<int> ReadCoreAsync(
+        ParallelCircuit circuit,
+        ITableFileSystem fs,
+        CancellationToken cancellationToken = default)
+    {
         using var gcMode = CheckpointGcMode.Enter();
         ArgumentNullException.ThrowIfNull(circuit);
         ArgumentNullException.ThrowIfNull(fs);
@@ -293,7 +355,20 @@ public static class ParallelSnapshot
                 cancellationToken);
         }
 
-        var counts = await Task.WhenAll(tasks).ConfigureAwait(false);
+        int[] counts;
+        try
+        {
+            counts = await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // The await rethrows one worker's exception; an out-of-memory in another must still be mapped,
+            // and poison (docs/design-memory-limits.md, D1/D3), not hide behind a retryable IOException.
+            // Inspected in the body, not a filter: an out-of-memory while inspecting must propagate too.
+            MemoryBudgetJoin.RethrowOutOfMemory(tasks);
+            throw;
+        }
+
         var total = 0;
         foreach (var c in counts)
         {

@@ -50,14 +50,12 @@ find    = """
             }
             catch (Exception e)
             {
-                _fault = e;
 """
 replace = """
                 _replicas[0].Step();
             }
             catch (Exception e) when (Environment.ProcessorCount < 0)
             {
-                _fault = e;
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
 expect  = "killed"
@@ -113,14 +111,13 @@ expect  = "killed"
 id      = "failstop-runner-push-step-not-poisoned"
 file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
 find    = """
-                    Poison(e);
-"""
+                catch (Exception e) when (touched)
+                {
+                    // Out of memory not mapped by the circuit"""
 replace = """
-                    if (Environment.ProcessorCount < 0)
-                    {
-                        Poison(e);
-                    }
-"""
+                catch (Exception e) when (touched && Environment.ProcessorCount < 0)
+                {
+                    // Out of memory not mapped by the circuit"""
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests|FullyQualifiedName~DbspNet.Tests.Connectors.StepFaultInjectionTests"
 expect  = "killed"
 
@@ -132,15 +129,13 @@ find    = """
         }
         catch (Exception e)
         {
-            Poison(e);
-"""
+            if (PoisonWith(e, DbspNet.Core.Circuit.MemoryBudgetPhase.Step)"""
 replace = """
             AccumulateChangelogs();
         }
         catch (Exception e) when (Environment.ProcessorCount < 0)
         {
-            Poison(e);
-"""
+            if (PoisonWith(e, DbspNet.Core.Circuit.MemoryBudgetPhase.Step)"""
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests|FullyQualifiedName~DbspNet.Tests.Connectors.StepFaultInjectionTests"
 expect  = "killed"
 
@@ -148,15 +143,14 @@ expect  = "killed"
 id      = "failstop-runner-failed-restore-not-poisoned"
 file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
 find    = """
+        catch (Exception e)
+        {
             // A restore that failed part-way has loaded some operators and replayed some ticks.
-            Poison(e);
 """
 replace = """
+        catch (Exception e) when (Environment.ProcessorCount < 0)
+        {
             // A restore that failed part-way has loaded some operators and replayed some ticks.
-            if (Environment.ProcessorCount < 0)
-            {
-                Poison(e);
-            }
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
 expect  = "killed"
@@ -395,14 +389,12 @@ find    = """
             }
             catch (Exception e)
             {
-                _fault = e;
 """
 replace = """
                 job(0, NoopPhaseSync.Instance);
             }
             catch (Exception e) when (Environment.ProcessorCount < 0)
             {
-                _fault = e;
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ParallelCircuitTests|FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
 expect  = "killed"

@@ -445,6 +445,21 @@ internal sealed class StarLeftJoinOp : IOperator, ISnapshotable, IIntrospectable
 
     public long RetainedRows => _fact.GroupCount + _members.Sum(m => (long)m.RightTrace.GroupCount);
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory
+    {
+        get
+        {
+            var m = _fact.Memory;
+            for (var i = 0; i < _members.Length; i++)
+            {
+                m += _members[i].RightTrace.Memory;
+            }
+
+            return m;
+        }
+    }
+
     public long LastOutputRows => _output.LastCount;
 
     public long? GcFrontier => null;

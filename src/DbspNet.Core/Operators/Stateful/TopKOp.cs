@@ -71,6 +71,9 @@ internal sealed class TopKOp<TRow> : IOperator, ISnapshotable, IIntrospectable
 
     public long RetainedRows => _accum.Count;
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory => MemoryEstimate.Managed(_accum.Count);
+
     public long LastOutputRows => _output.LastCount;
 
     public long? GcFrontier => null;

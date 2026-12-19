@@ -135,6 +135,9 @@ internal sealed class PartitionedTopKOp<TRow, TKey> : IOperator, ISnapshotable, 
         }
     }
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory => MemoryEstimate.Managed(RetainedRows);
+
     public long LastOutputRows => _output.LastCount;
 
     public long? GcFrontier => null;

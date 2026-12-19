@@ -128,6 +128,9 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
 
     public long RetainedRows => _local.RetainedRows;
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory => _local.Memory;
+
     public long LastOutputRows => _output.LastCount;
 
     public long? GcFrontier => null;

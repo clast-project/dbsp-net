@@ -22,13 +22,21 @@ namespace DbspNet.Core.Circuit;
 /// watermark reaches it).</param>
 /// <param name="GcDroppedTotal">Cumulative count of state rows / keys the
 /// operator has garbage-collected since it was created.</param>
+/// <param name="ResidentBytes">An estimate of the bytes the operator's state holds in memory
+/// (docs/design-memory-limits.md, D4): its blocks in memory, plus its managed entries times a per-trace
+/// average. Read from counts, never by walking the heap.</param>
+/// <param name="SpilledBytes">Bytes of the operator's state on disk and not in memory.</param>
+/// <param name="View">The view the operator was built for, or null.</param>
 public readonly record struct OperatorStat(
     int Index,
     string Name,
     long RetainedRows,
     long LastOutputRows,
     long? GcFrontier,
-    long GcDroppedTotal)
+    long GcDroppedTotal,
+    long ResidentBytes = 0,
+    long SpilledBytes = 0,
+    string? View = null)
 {
     public override string ToString()
     {
@@ -36,7 +44,7 @@ public readonly record struct OperatorStat(
             ? f.ToString(System.Globalization.CultureInfo.InvariantCulture)
             : "—";
         return System.FormattableString.Invariant(
-            $"[{Index}] {Name}: state={RetainedRows} out={LastOutputRows} frontier={frontier} gc={GcDroppedTotal}");
+            $"[{Index}] {Name}{(View is null ? "" : $" <{View}>")}: state={RetainedRows} out={LastOutputRows} frontier={frontier} gc={GcDroppedTotal} resident={ResidentBytes} spilled={SpilledBytes}");
     }
 }
 
@@ -124,6 +132,14 @@ internal interface IIntrospectable
 
     /// <summary>Cumulative state rows / keys garbage-collected since creation.</summary>
     long GcDroppedTotal { get; }
+
+    /// <summary>
+    /// The state's resident-bytes estimate (docs/design-memory-limits.md, D4). Unlike
+    /// <see cref="RetainedRows"/>, which may count a blocked trace's rows by decoding it, this must stay
+    /// cheap and allocate nothing: a memory-budget report reads it after an out-of-memory. Read between
+    /// steps, or with the circuit's workers parked.
+    /// </summary>
+    MemoryEstimate Memory { get; }
 }
 
 /// <summary>One exchange sub-phase's cost in an <see cref="OperatorProfile"/>: wall time, bytes allocated on

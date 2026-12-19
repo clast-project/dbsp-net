@@ -86,6 +86,14 @@ internal static class MemoryPressure
     /// epoch pushes its managed levels at its next operator boundary.</summary>
     public static int Epoch => Volatile.Read(ref _epoch);
 
+    // The GC's available bytes at the last collection (the monitor's read), for a reader that must not allocate.
+    private static long _lastAvailable;
+
+    /// <summary>The limit as of the last collection, without reading the GC's memory info (which
+    /// allocates): <c>DBSPNET_MEMORY_LIMIT_MIB</c>, or the available bytes the monitor last read (0 before
+    /// its first read, or with it off). For a memory-budget report (docs/design-memory-limits.md, D4).</summary>
+    internal static long LimitBytesNoAlloc => LimitSetting > 0 ? LimitSetting : Interlocked.Read(ref _lastAvailable);
+
     /// <summary>The limit pressure is measured against, in bytes.</summary>
     public static long LimitBytes => LimitSetting > 0 ? LimitSetting : GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
 
@@ -149,6 +157,7 @@ internal static class MemoryPressure
             PeakUsedBytes = used;
         }
 
+        Interlocked.Exchange(ref _lastAvailable, info.TotalAvailableMemoryBytes);
         var limit = LimitSetting > 0 ? LimitSetting : info.TotalAvailableMemoryBytes;
         var previous = (PressureLevel)_level;
         var next = Next(previous, Raw(used, limit, Levels));

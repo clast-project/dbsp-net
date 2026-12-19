@@ -139,6 +139,9 @@ internal sealed class IntegrateOp<TRow> : IOperator, ISnapshotable, IIntrospecta
 
     public long RetainedRows => _view.RetainedRows;
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory => _view.Memory;
+
     public long LastOutputRows => _output.LastCount;
 
     public long? GcFrontier => null;

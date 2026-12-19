@@ -955,6 +955,10 @@ internal sealed class LazyTraceBlock : ITraceBlock
 
     bool ITraceBlock.Resident => Volatile.Read(ref _loaded) is not null;
 
+    long ITraceBlock.ResidentBytes => Volatile.Read(ref _loaded) is { } body ? body.ResidentBytes : 0;
+
+    long ITraceBlock.SpilledBytes => Volatile.Read(ref _loaded) is null ? _index.Length : 0;
+
     public uint FirstHash => _index.FirstHash;
 
     public uint LastHash => _index.LastHash;

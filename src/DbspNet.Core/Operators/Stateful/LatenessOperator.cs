@@ -98,6 +98,9 @@ internal sealed class LatenessOperator<TRow> : IOperator, ISnapshotable, IIntros
 
     public long RetainedRows => 0;
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory => default;
+
     public long LastOutputRows => _output.LastCount;
 
     public long? GcFrontier => Metric.Frontier(_frontier);

@@ -97,6 +97,9 @@ internal sealed class IncrementalJoinSharedRightOp<TKey, TLeft, TRight, TOut, TW
     // operator only retains the left side.
     public long RetainedRows => _leftTrace.Current.GroupCount;
 
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory => MemoryEstimate.Managed(_leftTrace.Current.GroupCount);
+
     public long LastOutputRows => _output.LastCount;
 
     public long? GcFrontier => null;

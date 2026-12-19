@@ -79,6 +79,32 @@ public static class Snapshot
         int retainCount = 1,
         CancellationToken cancellationToken = default)
     {
+        try
+        {
+            return await WriteCoreAsync(circuit, fs, metadata, retainCount, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (circuit is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)
+        {
+            var oom = DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e)!;
+            // Out of memory: the budget error, which poisons the circuit (docs/design-memory-limits.md, D1;
+            // D3 for a checkpoint: what it changed in memory is not shown atomic). An IOException stays
+            // retryable.
+            if (circuit.BudgetExceeded(DbspNet.Core.Circuit.MemoryBudgetPhase.Checkpoint, oom) is { } budget)
+            {
+                throw budget;
+            }
+
+            throw;
+        }
+    }
+
+    private static async ValueTask<int> WriteCoreAsync(
+        RootCircuit circuit,
+        ITableFileSystem fs,
+        IReadOnlyDictionary<string, string>? metadata,
+        int retainCount = 1,
+        CancellationToken cancellationToken = default)
+    {
         using var gcMode = CheckpointGcMode.Enter();
         ArgumentNullException.ThrowIfNull(circuit);
         ArgumentNullException.ThrowIfNull(fs);
@@ -171,7 +197,17 @@ public static class Snapshot
             var ctx = new TableFileSystemSnapshotContext(fs, dir + "/op-" + i, session, files);
             var t0 = ProfileSave ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             var a0 = ProfileSave ? GC.GetTotalAllocatedBytes(precise: false) : 0;
-            await s.SaveAsync(ctx, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await s.SaveAsync(ctx, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception e) when (DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)
+            {
+                // Which operator's save ran out of memory, for the budget report (docs/design-memory-limits.md, D4).
+                circuit.FaultSite.Capture(i, circuit.TickCount, e);
+                throw;
+            }
+
             if (ProfileSave)
             {
                 SaveProfile.Enqueue((dir, i, circuit.Operators[i].GetType().Name,
@@ -459,6 +495,31 @@ public static class Snapshot
         int parallelism,
         CancellationToken cancellationToken = default)
     {
+        try
+        {
+            return await ReadCoreAsync(circuit, fs, parallelism, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (circuit is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)
+        {
+            var oom = DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e)!;
+            // Out of memory: the budget error, which poisons the circuit (docs/design-memory-limits.md, D1;
+            // D3 for a checkpoint: what it changed in memory is not shown atomic). An IOException stays
+            // retryable.
+            if (circuit.BudgetExceeded(DbspNet.Core.Circuit.MemoryBudgetPhase.Restore, oom) is { } budget)
+            {
+                throw budget;
+            }
+
+            throw;
+        }
+    }
+
+    private static async ValueTask<int> ReadCoreAsync(
+        RootCircuit circuit,
+        ITableFileSystem fs,
+        int parallelism,
+        CancellationToken cancellationToken = default)
+    {
         using var gcMode = CheckpointGcMode.Enter();
         ArgumentNullException.ThrowIfNull(circuit);
         ArgumentNullException.ThrowIfNull(fs);
@@ -589,7 +650,7 @@ public static class Snapshot
                 {
                     var t0 = ProfileSave ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     var a0 = ProfileSave ? GC.GetAllocatedBytesForCurrentThread() : 0;
-                    await s.LoadAsync(ctx, cancellationToken).ConfigureAwait(false);
+                    await LoadOneAsync(circuit, i, s, ctx, cancellationToken).ConfigureAwait(false);
                     if (ProfileSave)
                     {
                         RestoreProfile.Enqueue((dir, i, circuit.Operators[i].GetType().Name,
@@ -600,7 +661,7 @@ public static class Snapshot
                 else
                 {
                     var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                    await s.LoadAsync(ctx, cancellationToken).ConfigureAwait(false);
+                    await LoadOneAsync(circuit, i, s, ctx, cancellationToken).ConfigureAwait(false);
                     var ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0
                         / System.Diagnostics.Stopwatch.Frequency;
                     profile.Add((i, circuit.Operators[i].GetType().Name, ms));
@@ -622,6 +683,22 @@ public static class Snapshot
         return restored;
     }
 
+    // One operator's load, recording which one ran out of memory for the budget report
+    // (docs/design-memory-limits.md, D4); concurrent loads keep the first.
+    private static async ValueTask LoadOneAsync(
+        RootCircuit circuit, int i, ISnapshotable s, TableFileSystemSnapshotContext ctx, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await s.LoadAsync(ctx, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)
+        {
+            circuit.FaultSite.Capture(i, circuit.TickCount, e);
+            throw;
+        }
+    }
+
     private static ISnapshotable Snapshottable(RootCircuit circuit, int i) =>
         circuit.Operators[i] as ISnapshotable
         ?? throw new InvalidDataException(
@@ -637,9 +714,10 @@ public static class Snapshot
         int parallelism,
         CancellationToken cancellationToken)
     {
+        Task? loads = null;
         try
         {
-            await Parallel.ForEachAsync(
+            loads = Parallel.ForEachAsync(
                 manifest.SnapshottedIndices,
                 new ParallelOptions
                 {
@@ -651,20 +729,32 @@ public static class Snapshot
                     var s = Snapshottable(circuit, i);
                     var ctx = new TableFileSystemSnapshotContext(fs, current + "/op-" + i, files: files);
                     var t0 = ProfileSave ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                    await s.LoadAsync(ctx, ct).ConfigureAwait(false);
+                    await LoadOneAsync(circuit, i, s, ctx, ct).ConfigureAwait(false);
                     if (ProfileSave)
                     {
                         RestoreProfile.Enqueue((current, i, circuit.Operators[i].GetType().Name,
                             System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds));
                     }
-                }).ConfigureAwait(false);
+                });
+            await loads.ConfigureAwait(false);
         }
-        catch (AggregateException ex) when (ex.InnerExceptions.Count > 0)
+        catch (Exception ex)
         {
+            // The await rethrows one load's exception; an out-of-memory in another must still be mapped.
+            // Inspected in the body, not a filter: an out-of-memory while inspecting must propagate too.
+            if (loads is not null)
+            {
+                MemoryBudgetJoin.RethrowOutOfMemory(loads);
+            }
+
             // A failing load must surface exactly as it does on the sequential path — callers
             // catch InvalidDataException / NotSupportedException from ReadAsync, not a wrapper.
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo
-                .Capture(ex.InnerExceptions[0]).Throw();
+            if (ex is AggregateException { InnerExceptions.Count: > 0 } aggregate)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(aggregate.InnerExceptions[0]).Throw();
+            }
+
+            throw;
         }
     }
 
