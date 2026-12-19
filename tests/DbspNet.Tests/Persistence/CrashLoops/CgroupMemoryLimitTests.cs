@@ -101,9 +101,9 @@ public sealed class CgroupMemoryLimitTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// The recovery test: a heap limit of 4 GiB in the 1 GiB cgroup. After the fourth journaled batch the child
-    /// fills its cgroup to within 32 MiB of the limit with managed arrays (<see cref="CrashSpec.BallastBatch"/>),
-    /// so the snapshot that follows, the state's first, is what the kernel kills. D2's warning fires in that
+    /// The recovery test: a heap limit of 4 GiB in the 1 GiB cgroup. In the fourth batch's snapshot, the state's
+    /// first, after its D5 marker is written, the child fills its cgroup with managed arrays
+    /// (<see cref="CrashSpec.BallastBatch"/>) until the kernel kills it there. D2's warning fires in that
     /// child. The restart, with the heap limit back at the default, restores, reports the D5 marker for the
     /// checkpoint of tick 8 once (cause unknown), and finishes to the oracle; the next start reports nothing.
     /// </summary>
@@ -124,6 +124,8 @@ public sealed class CgroupMemoryLimitTests(ITestOutputHelper output)
         Assert.True(killed.Killed, h.Log);
         Assert.True(killed.OomKills >= 1, h.Log);
         Assert.Contains(killed.Lines, l => l.StartsWith("ballast ", StringComparison.Ordinal));
+        Assert.Contains(killed.Lines, l => l.StartsWith("ballast-at ", StringComparison.Ordinal));
+        Assert.DoesNotContain(killed.Lines, l => l.StartsWith("error ", StringComparison.Ordinal));
         Assert.Equal([2L, 4L, 6L], killed.Committed); // journaled; the snapshot at tick 8 never committed
         Assert.Contains(string.Create(CultureInfo.InvariantCulture, $"explicit heap limit ({MisconfiguredHeapMiB} MiB"), killed.StartupWarning, StringComparison.Ordinal);
 

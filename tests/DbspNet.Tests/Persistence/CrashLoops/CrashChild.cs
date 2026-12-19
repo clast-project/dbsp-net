@@ -142,11 +142,12 @@ internal sealed record CrashSpec
     /// (<c>budget …</c>) and exits <see cref="CrashChild.ExitBudget"/>. Otherwise one is an unexpected error.</summary>
     public bool ExpectBudget { get; init; }
 
-    /// <summary>Before committing batch <see cref="BallastBatch"/> (0-based; -1: never), fill the child's
-    /// cgroup with managed arrays until its free room (<c>memory.max</c> less the working set) is at most
-    /// <see cref="BallastFreeMiB"/>, so that the checkpoint's own allocations reach the cgroup's limit (the
-    /// deliberate-kill recovery test, docs/design-memory-limits.md §6.5). Needs a heap limit above the cgroup,
-    /// or the GC refuses the ballast first.</summary>
+    /// <summary>In the checkpoint of batch <see cref="BallastBatch"/> (0-based; -1: never), at its first
+    /// checkpoint file mutation after the D5 marker, fill the child's cgroup with managed arrays until its free
+    /// room (<c>memory.max</c> less the working set) is at most <see cref="BallastFreeMiB"/>, then keep
+    /// allocating until the kernel kills it there (the deliberate-kill recovery test,
+    /// docs/design-memory-limits.md §6.5). Needs a heap limit above the cgroup, or the GC refuses the ballast
+    /// first.</summary>
     public int BallastBatch { get; init; } = -1;
 
     public int BallastFreeMiB { get; init; } = 32;
@@ -386,9 +387,15 @@ internal static class CrashChild
             }
 
             Mem(spec, $"drained {runner.TickCount}");
-            if (b == spec.BallastBatch && !FillBallast(spec))
+            if (b == spec.BallastBatch)
             {
-                return ExitUnexpected;
+                if (DbspNet.Core.Configuration.CgroupMemory.FreeRoom(DbspNet.Core.Configuration.CgroupMemory.Directory) is null)
+                {
+                    Out("error ballast the child is in no limited cgroup");
+                    return ExitUnexpected;
+                }
+
+                Volatile.Write(ref _ballastArmed, true);
             }
 
             var readOnlyAtCommit = readOnly && !spec.Delta;
@@ -652,24 +659,46 @@ internal static class CrashChild
         return ExitBudget;
     }
 
-    // Held until the process ends (the kernel kills it in the checkpoint that follows).
+    // Held until the process ends: the kernel kills it in the checkpoint.
     private static readonly List<byte[]> Ballast = [];
 
+    private static bool _ballastArmed;
+
     /// <summary>
-    /// <see cref="CrashSpec.BallastBatch"/>: after a full collection, allocate managed arrays, touching every
-    /// page, until the cgroup's free room is at most <see cref="CrashSpec.BallastFreeMiB"/>. Each array is at
-    /// most half the room above the target, so the fill itself approaches the limit without reaching it. Only
-    /// the checkpoint runs after it. False (reported) outside a limited cgroup.
+    /// <see cref="CrashSpec.BallastBatch"/>, at a checkpoint file mutation after the marker: after a full
+    /// collection, allocate managed arrays, touching every page, until the cgroup's free room is at most
+    /// <see cref="CrashSpec.BallastFreeMiB"/> (each array at most half the room above the target), report it,
+    /// then go on allocating until the kernel kills the process. Placed inside the checkpoint because a fill
+    /// before it left the kill to the GC's timing: once in five CI runs the snapshot fit in memory the GC had
+    /// freed, and the kill landed batches later. Returns only if no kill came (the test then fails).
     /// </summary>
-    private static bool FillBallast(CrashSpec spec)
+    internal static void BallastInCheckpoint(CrashSpec spec, string at)
     {
-        var dir = DbspNet.Core.Configuration.CgroupMemory.Directory;
-        if (DbspNet.Core.Configuration.CgroupMemory.FreeRoom(dir) is null)
+        if (!Volatile.Read(ref _ballastArmed) || at.Contains(DbspNet.Persistence.OperationMarkers.Checkpoint, StringComparison.Ordinal))
         {
-            Out("error ballast the child is in no limited cgroup");
-            return false;
+            return;
         }
 
+        Volatile.Write(ref _ballastArmed, false);
+        Out("ballast-at " + Path.GetFileName(at));
+        FillBallast(spec);
+        for (long more = 0; more < 8L << 30; more += 8 << 20)
+        {
+            var chunk = new byte[8 << 20];
+            for (var i = 0; i < chunk.Length; i += 4096)
+            {
+                chunk[i] = 1;
+            }
+
+            Ballast.Add(chunk);
+        }
+
+        Out("error ballast 8 GiB past the fill and no kill");
+    }
+
+    private static void FillBallast(CrashSpec spec)
+    {
+        var dir = DbspNet.Core.Configuration.CgroupMemory.Directory;
         GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
         var target = (long)spec.BallastFreeMiB << 20;
         long held = 0, free;
@@ -686,7 +715,6 @@ internal static class CrashChild
         }
 
         Out(string.Create(CultureInfo.InvariantCulture, $"ballast {held >> 20} MiB free {free >> 20} MiB"));
-        return true;
     }
 
     /// <summary>Memory specs: the GC's view after a phase, for sizing (docs/design-memory-limits.md §6.5).</summary>
@@ -798,6 +826,11 @@ internal static class CrashChild
         public void OnMutation(LocalFileOp op, string fullPath)
         {
             var category = Classify(fullPath);
+            if (category == MutationCategory.Checkpoint)
+            {
+                BallastInCheckpoint(spec, fullPath);
+            }
+
             var inCategory = Interlocked.Increment(ref _counts[(int)category]);
             var all = Interlocked.Increment(ref _all);
             long? n = spec.Op is { } only && only != op ? null

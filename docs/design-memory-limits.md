@@ -804,12 +804,15 @@ committed" until then. That is as after an `IOException` (§6.2), not new. The f
   warning. At least one must reach 70% of the cap in `memory.peak`, or the gate pressed nothing.
 - *The recovery test.* A 4 GiB heap limit in the 1 GiB scope (D2's misconfiguration). 200,000 rows over four
   journaled batches, then small ones to batch 9 (the restart's snapshot at batch 8 prunes the killed one's
-  uncommitted directory, which verify otherwise refuses); before the snapshot at tick 8 the child fills the scope with managed arrays, touching every
-  page, until its free room (D2's measure: `memory.max` less `memory.current` less `inactive_file`) is at most
-  32 MiB, then commits. Only the snapshot runs after that, and it needs far more, so the kernel kills it there.
+  uncommitted directory, which verify otherwise refuses); inside the snapshot at tick 8, at its first file mutation after the D5 marker (the crash child's
+  mutation hook), the child fills the scope with managed arrays, touching every page, until its free room (D2's
+  measure: `memory.max` less `memory.current` less `inactive_file`) is at most 32 MiB, then keeps allocating
+  until the kernel kills it, there.
   *Why a ballast:* under a limit above the cgroup the GC lets garbage pile up toward its own limit, so by sizing
-  alone the kill lands in whichever step first crosses the cap. The kill is still the kernel's, caused by the
-  checkpoint's own allocations. Held to: exit 137 and `oom_kill` ≥ 1; ticks 2, 4 and 6 committed (journaled),
+  alone the kill lands in whichever step first crosses the cap. *Why inside the checkpoint:* the first version
+  filled before the snapshot and left the last few MiB to the snapshot's own allocations. Once in five CI runs
+  (run 50490319622, arm64) the snapshot fit in memory the GC had already freed, and the kill landed batches
+  later. The kill is still the kernel's, of a process in the middle of a checkpoint, which is all D5 needs. Held to: exit 137 and `oom_kill` ≥ 1; ticks 2, 4 and 6 committed (journaled),
   tick 8 not; the restart, with the default heap limit, reports "ended during the checkpoint of tick 8 …; cause
   unknown" once, never "out of memory", and finishes to the oracle; the start after it reports nothing.
 - *D2's startup warning* fires in the misconfigured child and in no gate child (each child prints it).
