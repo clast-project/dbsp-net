@@ -812,23 +812,22 @@ committed" until then. That is as after an `IOException` (§6.2), not new. The f
   unknown" once, never "out of memory", and finishes to the oracle; the start after it reports nothing.
 - *D2's startup warning* fires in the misconfigured child and in no gate child (each child prints it).
 
-**Run of record** (PR #85 CI, run 50454466658 at 8de4910, 2026-12-19; GitHub-hosted runners, 16 GiB, 1 GiB
+**Run of record** (PR #85 CI, run 50455983999 at e42ef97, 2026-12-19; GitHub-hosted runners, 16 GiB, 1 GiB
 scope). Outcome, `oom_kill`, `memory.peak`, the child's wall time:
 
 | case | x64 | arm64 |
 |---|---|---|
-| skewed step, W=1 | budget Step, 0, 923 MiB, 54 s | budget Step, 0, 923 MiB, 34 s |
-| skewed step, W=2 | budget Step, 0, 928 MiB, 54 s | budget Step, 0, 927 MiB, 39 s |
-| 600k rows, one snapshot | done, 0, 865 MiB, 45 s | done, 0, 902 MiB, 32 s |
-| 600k rows, commit (in the 1 GiB scope then) | done, 0, 1024 MiB, 29 s | budget Checkpoint, 0, 1000 MiB, 18 s |
-| 600k rows, restore | budget Restore, 0, 762 MiB, 7 s | not run (its commit had failed) |
-| gate in all | 3 min 9 s | 2 min 3 s |
-| recovery test (kill) | exit 137, `oom_kill` 1, 1024 MiB, ballast 658 MiB; recovered; 42 s | exit 137, `oom_kill` 1, 1024 MiB, ballast 692 MiB; recovered; 26 s |
+| skewed step, W=1 | budget Step, 0, 922 MiB, 40 s | budget Step, 0, 922 MiB, 33 s |
+| skewed step, W=2 | budget Step, 0, 925 MiB, 41 s | budget Step, 0, 925 MiB, 37 s |
+| 600k rows, one snapshot | done, 0, 875 MiB, 34 s | done, 0, 901 MiB, 30 s |
+| 600k rows, restore (setup commit in 4 GiB peaked 1623 / 1455 MiB) | budget Restore, 0, 761 MiB, 6 s | budget Restore, 0, 771 MiB, 4.5 s |
+| gate in all | 2 min 22 s | 2 min 3 s |
+| recovery test (kill) | exit 137, `oom_kill` 1, 1024 MiB, ballast 678 MiB; recovered; 27 s | exit 137, `oom_kill` 1, 1024 MiB, ballast 678 MiB; recovered; 24 s |
 
-No launch was killed except the planned one. `memory.peak` counts page cache, so a commit reaching the cap is
-reclaimable file pages, not a near-kill. The managed matrix passed on both arches at the macOS-measured limits
-(x64 is the first measurement there), and the Test step's time stayed within main's own spread (348–693 s per job
-over its last three runs, against 580–606 s here).
+No launch was killed except the planned one. The managed matrix passed on both arches at the macOS-measured limits
+(x64's first measurement), and the Test step's time stayed within main's own spread (348–693 s per job over its
+last three runs, against 580–606 s on this PR). The mutation job (x64, with the cgroup tests on): 40 of 40 killed,
+14 minutes.
 
 Three things the first CI runs found, fixed before this one:
 
@@ -837,9 +836,9 @@ Three things the first CI runs found, fixed before this one:
 - *A gate budget error wrapped `InsufficientMemoryException`*: a block read that runs out of memory in bounded
   mode rethrows as that `OutOfMemoryException` subtype, naming the block (design-bounded-memory.md §5.37). The gate
   takes either.
-- *arm64's restore case never restored*, because its commit in 1 GiB ended in a budget error (allowed, but then
-  the restore phase went untested). The commit is setup, so it now runs in a 4 GiB scope and the restore always
-  runs in the 1 GiB one. *(The table is from the run before that change; the next run's restore rows go here.)*
+- *arm64's restore case once never restored*: its commit in 1 GiB ended in a Checkpoint budget error (allowed: no
+  kill, `memory.peak` 1000 MiB), so the restore phase went untested; x64's commit in 1 GiB finished, at 1024 MiB of
+  page cache. The commit is setup, so it now runs in a 4 GiB scope and the restore always runs in the 1 GiB one.
 
 **Mutants** (`tests/mutants/memory.toml`, 40): PR 1 and PR 2's sites, listed in the file's header. 39 are killed
 by the injected-fault unit tests or the managed crash children; locally (macOS, 2026-12-19) every one of them by its
