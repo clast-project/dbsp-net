@@ -70,6 +70,15 @@ internal static class MemoryPressure
     /// <summary>Called on each level change (host logging); runs on the finalizer thread.</summary>
     internal static Action<PressureLevel, PressureLevel, long, long>? Changed { get; set; }
 
+    /// <summary>Measurements the sentinel has taken (diagnostics, tests).</summary>
+    internal static long Samples;
+
+    /// <summary>Makes the next sentinel. Created here, by the explicit static constructor's initializers and
+    /// so before the first sentinel exists: a field on <c>Sentinel</c> itself would be <c>beforefieldinit</c>,
+    /// first created by the finalizer's read, outside <see cref="Rearm"/>'s catches. A test may swap it to
+    /// inject an allocation failure into the real finalizer (<c>sentinel-oom-child</c>).</summary>
+    internal static Func<object> SentinelFactory = static () => new Sentinel();
+
     static MemoryPressure()
     {
         if (Monitoring)
@@ -218,8 +227,6 @@ internal static class MemoryPressure
     // Dies in the next collection; its finalizer measures and arms the next one.
     private sealed class Sentinel
     {
-        private static readonly Func<object> Make = () => new Sentinel();
-
         ~Sentinel()
         {
             if (Environment.HasShutdownStarted)
@@ -229,6 +236,7 @@ internal static class MemoryPressure
 
             try
             {
+                Samples++;
                 Update();
             }
             catch
@@ -236,7 +244,7 @@ internal static class MemoryPressure
                 // Never let a measurement fault stop the monitor.
             }
 
-            _ = Rearm(this, Make);
+            _ = Rearm(this, SentinelFactory);
         }
     }
 

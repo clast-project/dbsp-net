@@ -31,6 +31,12 @@ internal static class Program
             return await DbspNet.Tests.Persistence.CrashLoops.CrashChild.MainAsync(spec);
         }
 
+        // The real pressure sentinel with a failing re-arm (#92, MemoryPressureTests).
+        if (args is ["sentinel-oom-child"])
+        {
+            return DbspNet.Tests.Persistence.SentinelOomChild.Run();
+        }
+
         await Console.Error.WriteLineAsync("usage: write-checkpoint-corpus <corpus root> [--force]");
         return 2;
     }

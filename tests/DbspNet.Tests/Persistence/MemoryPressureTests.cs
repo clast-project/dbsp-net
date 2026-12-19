@@ -88,6 +88,33 @@ public class MemoryPressureTests
         static void Arm() => _ = new FailingSentinel();
     }
 
+    // #92 through the production finalizer: a child whose real sentinel cannot allocate its successor exits
+    // cleanly and keeps measuring (SentinelOomChild). The child's own process: the monitor is process-wide,
+    // and a regression aborts the process.
+    [Fact]
+    public async Task The_real_sentinel_survives_a_failing_rearm_in_a_child_process()
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo(CrashLoops.CrashHarness.DotnetHost)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        psi.ArgumentList.Add(typeof(MemoryPressureTests).Assembly.Location);
+        psi.ArgumentList.Add("sentinel-oom-child");
+        foreach (var key in psi.Environment.Keys.Where(k => k.StartsWith("DBSPNET_", StringComparison.Ordinal)).ToList())
+        {
+            psi.Environment.Remove(key); // the forced lanes pin the level, which turns the monitor off
+        }
+
+        using var child = System.Diagnostics.Process.Start(psi)!;
+        var stdout = child.StandardOutput.ReadToEndAsync();
+        var stderr = child.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        await child.WaitForExitAsync(timeout.Token);
+        Assert.True(child.ExitCode == 0, $"exit {child.ExitCode}: {await stdout} {await stderr}");
+    }
+
     private sealed class FailingSentinel
     {
         internal static int Finalized;
