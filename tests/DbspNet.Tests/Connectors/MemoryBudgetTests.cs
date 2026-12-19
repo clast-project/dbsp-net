@@ -60,10 +60,10 @@ public sealed class MemoryBudgetTests : IDisposable
         return () => Volatile.Read(ref fired) == 1;
     }
 
-    private static Dictionary<string, ZSet<StructuralRow, Z64>> Oracle()
+    private static Dictionary<string, ZSet<StructuralRow, Z64>> Oracle(int through = int.MaxValue)
     {
         var p = SqlProgram.Compile(ProgramSql, Views);
-        foreach (var v in Versions())
+        foreach (var v in Versions().Take(through))
         {
             p.Inputs["t"].Push(v);
             p.Step();
@@ -72,9 +72,9 @@ public sealed class MemoryBudgetTests : IDisposable
         return Views.ToDictionary(v => v, v => p.Outputs[v].CurrentView, StringComparer.Ordinal);
     }
 
-    private static void AssertOracle(Func<string, ZSet<StructuralRow, Z64>> view)
+    private static void AssertOracle(Func<string, ZSet<StructuralRow, Z64>> view, int through = int.MaxValue)
     {
-        foreach (var (name, expected) in Oracle())
+        foreach (var (name, expected) in Oracle(through))
         {
             Assert.True(expected.Equals(view(name)), $"{name}:\n  got    {Show(view(name))}\n  oracle {Show(expected)}");
         }
@@ -776,6 +776,60 @@ public sealed class MemoryBudgetTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// The server (D5): a deploy whose restore finds a marker left by a process that ended mid-checkpoint
+    /// counts it in <c>/stats</c>, with the line it logged; a redeploy over the same directory finds none.
+    /// </summary>
+    [Fact]
+    public async Task DbspNetEngine_LeftoverMarker_IsCountedInStats()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "dbspnet-markers-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var inDir = Path.Combine(root, "t");
+            var outDir = Path.Combine(root, "totals");
+            var snapDir = Path.Combine(root, "snap");
+            Directory.CreateDirectory(inDir);
+            Directory.CreateDirectory(outDir);
+            using var table = await EngineeredWood.DeltaLake.Table.DeltaTable.CreateAsync(
+                new EngineeredWood.IO.Local.LocalTableFileSystem(inDir), DbspNet.Arrow.ArrowSchemaBridge.ToArrow(TwoInts()),
+                cancellationToken: CancellationToken.None);
+            await table.WriteAsync(
+                new[] { ArrowTestData.Batch(TwoInts(), Versions()[0].Where(r => r.Weight > 0).Select(r => r.Row).ToList()) },
+                EngineeredWood.DeltaLake.Table.DeltaWriteMode.Append, CancellationToken.None);
+            var spec = new DbspNet.Server.ProgramSpec(
+                ProgramSql,
+                new[] { new DbspNet.Server.InputSpec("t", inDir) },
+                new[] { new DbspNet.Server.OutputSpec("totals", outDir) },
+                SnapshotDir: snapDir);
+
+            var engine = new DbspNet.Server.DbspNetEngine(1, CheckpointPolicy.EveryBatch);
+            await engine.DeployAsync(spec);
+            engine.Resume();
+            await engine.WaitAsync();
+            Assert.Equal(0, engine.GetStats().LeftoverMarkers);
+            Assert.Null(engine.GetStats().LastLeftoverMarker);
+
+            await File.WriteAllTextAsync(Path.Combine(snapDir, OperationMarkers.Checkpoint), "{\"Tick\":1,\"Time\":\"2026-12-18T00:00:00Z\",\"Pid\":31337}");
+            var again = new DbspNet.Server.DbspNetEngine(1, CheckpointPolicy.EveryBatch);
+            await again.DeployAsync(spec);
+            var stats = again.GetStats();
+            Assert.Equal(1, stats.LeftoverMarkers);
+            Assert.Equal("the process (pid 31337) ended during the checkpoint of tick 1 (started 2026-12-18T00:00:00Z); cause unknown", stats.LastLeftoverMarker);
+
+            var third = new DbspNet.Server.DbspNetEngine(1, CheckpointPolicy.EveryBatch);
+            await third.DeployAsync(spec);
+            Assert.Equal(0, third.GetStats().LeftoverMarkers);
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
+
     /// <summary>An out-of-memory whose message cannot be read without running out of memory again.</summary>
     private sealed class UnformattableOutOfMemory : OutOfMemoryException
     {
@@ -787,13 +841,261 @@ public sealed class MemoryBudgetTests : IDisposable
     /// directory) with the exception the test gives for the path (none: no fault): inside an operator's
     /// save or load.
     /// </summary>
+    /// <summary>
+    /// §6.3: an out-of-memory while writing a view's output is the budget error with the OutputWrite phase,
+    /// and poisons nothing. The report names the view and its estimate, and the largest operators. The message
+    /// says the state is intact and the retry will likely fail under the same limit, and never sends the reader
+    /// to /recover. No commit runs until a write succeeds; the next batch retries the write in place, and once
+    /// there is memory the sink equals the view. Serial and parallel.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task OutputWrite_OutOfMemory_IsTheBudgetError_WithoutPoison_RetrySucceeds(int workers)
+    {
+        var store = new SnapshotCheckpointStore(new InMemoryTableFileSystem());
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>(Versions().Take(1));
+        var sink = new FlakyIncrementalSink("totals") { FailOnWrite = 2, Failure = () => new OutOfMemoryException("injected: out of memory in a write") };
+        CompiledProgram? serial = null;
+        ParallelCompiledProgram? parallel = null;
+        ProgramRunner r;
+        if (workers == 0)
+        {
+            serial = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+            r = await ProgramRunner.CreateAsync(serial, [new FakeInputConnector("t", TwoInts(), versions)], [sink], store, CheckpointPolicy.EveryBatch);
+        }
+        else
+        {
+            Assert.True(SqlProgram.TryCompileParallel(ProgramSql, Views, workers, out parallel, ArrowSqlSnapshotCodecs.Instance));
+            r = await ProgramRunner.CreateAsync(parallel!, [new FakeInputConnector("t", TwoInts(), versions)], [sink], store, CheckpointPolicy.EveryBatch);
+        }
+
+        try
+        {
+            await r.RunBatchAsync();
+            versions.Add(Versions()[1]);
+            var e = await Assert.ThrowsAsync<DbspMemoryBudgetException>(async () => await r.RunBatchAsync());
+            Assert.Equal(MemoryBudgetPhase.OutputWrite, e.Phase);
+            Assert.IsType<OutOfMemoryException>(e.InnerException);
+            Assert.Equal("totals", e.View);
+            Assert.True(e.ViewBytes > 0, $"view estimate {e.ViewBytes}");
+            Assert.Empty(e.Workers);
+            Assert.NotEmpty(e.TopOperators);
+            Assert.Contains("Memory budget exceeded during an output write", e.Message, StringComparison.Ordinal);
+            Assert.Contains("The view being written: <totals>", e.Message, StringComparison.Ordinal);
+            Assert.Contains("Largest operators by resident bytes", e.Message, StringComparison.Ordinal);
+            Assert.Contains("state is intact", e.Message, StringComparison.Ordinal);
+            Assert.Contains("will likely fail again", e.Message, StringComparison.Ordinal);
+            Assert.Contains("#71", e.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("recover", e.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("poisoned.", e.Message, StringComparison.Ordinal);
+
+            // Nothing is poisoned; the commit is refused until a write succeeds.
+            Assert.False(r.Poisoned);
+            Assert.Null(serial is not null ? serial.Circuit.Fault : parallel!.Circuit.Fault);
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await r.CommitBatchAsync());
+
+            // The retry, with memory: the next batch drains and writes the whole view again.
+            versions.Add(Versions()[2]);
+            await r.RunBatchAsync();
+            var view = serial?.Outputs["totals"].CurrentView ?? parallel!.Outputs["totals"].CurrentView;
+            Assert.True(sink.Rows.Equals(view), $"sink {Show(sink.Rows)}\nview {Show(view)}");
+            AssertOracle(v => serial?.Outputs[v].CurrentView ?? parallel!.Outputs[v].CurrentView, through: 3);
+        }
+        finally
+        {
+            r.ParallelProgram?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// §6.4: a budget error the circuit raised while an output was written (a parallel program's output decode,
+    /// a data-parallel job that aborts its workers for good) has poisoned the circuit already, so the runner is
+    /// poisoned too: the one output-write out-of-memory that is not retried in place.
+    /// </summary>
+    [Fact]
+    public async Task OutputWrite_BudgetErrorTheCircuitRaised_PoisonsTheRunner()
+    {
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>(Versions().Take(1));
+        Assert.True(SqlProgram.TryCompileParallel(ProgramSql, Views, 2, out var parallel, ArrowSqlSnapshotCodecs.Instance));
+        var sink = new FlakyIncrementalSink("totals") { FailOnWrite = 2 };
+        sink.Failure = () => parallel!.Circuit.BudgetExceeded(MemoryBudgetPhase.DataParallelJob, new OutOfMemoryException("injected: decode"))!;
+        var r = await ProgramRunner.CreateAsync(parallel!, [new FakeInputConnector("t", TwoInts(), versions)], [sink]);
+        try
+        {
+            await r.RunBatchAsync();
+            versions.Add(Versions()[1]);
+            var e = await Assert.ThrowsAsync<DbspMemoryBudgetException>(async () => await r.RunBatchAsync());
+            Assert.Equal(MemoryBudgetPhase.DataParallelJob, e.Phase);
+            Assert.True(r.Poisoned);
+            Assert.Same(e, r.Fault);
+            await Assert.ThrowsAsync<DbspPoisonedException>(async () => await r.RunBatchAsync());
+        }
+        finally
+        {
+            parallel!.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// D5: a checkpoint writes its marker (tick, time, pid) at the store's root before its first file and removes
+    /// it when it ends: committed, failed with an IOException (retryable), and failed with an out-of-memory (which
+    /// poisons). A restore does the same with its own marker, also when it fails.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task Markers_WrittenDuringCheckpointAndRestore_RemovedOnSuccessAndOnFailure(int workers)
+    {
+        var fs = new FaultingFileSystem(new InMemoryTableFileSystem());
+        var store = new SnapshotCheckpointStore(fs);
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>(Versions().Take(1));
+        ProgramRunner r;
+        if (workers == 0)
+        {
+            var p = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+            r = await ProgramRunner.CreateAsync(p, [new FakeInputConnector("t", TwoInts(), versions)], [], store, CheckpointPolicy.EveryBatch);
+        }
+        else
+        {
+            Assert.True(SqlProgram.TryCompileParallel(ProgramSql, Views, workers, out var pp, ArrowSqlSnapshotCodecs.Instance));
+            r = await ProgramRunner.CreateAsync(pp!, [new FakeInputConnector("t", TwoInts(), versions)], [], store, CheckpointPolicy.EveryBatch);
+        }
+
+        try
+        {
+            await MarkersCore(fs, store, r, versions);
+        }
+        finally
+        {
+            r.ParallelProgram?.Dispose();
+        }
+    }
+
+    private static async Task MarkersCore(
+        FaultingFileSystem fs, SnapshotCheckpointStore store, ProgramRunner r, List<IReadOnlyList<(object?[] Row, long Weight)>> versions)
+    {
+        var seen = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        fs.OnOperatorFile = _ =>
+        {
+            foreach (var key in (string[])[OperationMarkers.Checkpoint, OperationMarkers.Restore])
+            {
+                if (fs.ExistsAsync(key).AsTask().GetAwaiter().GetResult())
+                {
+                    seen.Enqueue(System.Text.Encoding.UTF8.GetString(fs.ReadAllBytesAsync(key).AsTask().GetAwaiter().GetResult()));
+                }
+            }
+        };
+
+        async Task AssertNoMarkers()
+        {
+            Assert.False(await fs.ExistsAsync(OperationMarkers.Checkpoint));
+            Assert.False(await fs.ExistsAsync(OperationMarkers.Restore));
+        }
+
+        // Committed: the marker was there while operators saved, naming the tick and this process.
+        await r.RunBatchAsync();
+        Assert.Contains(seen, m => m.Contains("\"Tick\":1", StringComparison.Ordinal) && m.Contains($"\"Pid\":{Environment.ProcessId}", StringComparison.Ordinal));
+        await AssertNoMarkers();
+
+        // An IOException: retryable, and the marker is gone.
+        versions.Add(Versions()[1]);
+        fs.FailWrite = _ => new IOException("No space left on device (injected)", 28);
+        await Assert.ThrowsAsync<IOException>(async () => await r.RunBatchAsync());
+        Assert.False(r.Poisoned);
+        await AssertNoMarkers();
+
+        // An out-of-memory: poisoned, and the marker is gone.
+        fs.FailWrite = _ => new OutOfMemoryException("injected: out of memory in a save");
+        await Assert.ThrowsAsync<DbspMemoryBudgetException>(async () => await r.CheckpointAsync());
+        Assert.True(r.Poisoned);
+        await AssertNoMarkers();
+
+        // A restore: its marker is there while operators load, and gone after, failed or not.
+        fs.FailWrite = null;
+        seen.Clear();
+        fs.FailRead = _ => new IOException("injected: read failed");
+        await Assert.ThrowsAnyAsync<Exception>(async () => await r.RecoverAsync());
+        Assert.Contains(seen, m => m.Contains("\"Tick\":1", StringComparison.Ordinal));
+        await AssertNoMarkers();
+        fs.FailRead = null;
+        seen.Clear();
+        Assert.Equal(1, await r.RecoverAsync());
+        Assert.NotEmpty(seen);
+        await AssertNoMarkers();
+
+        // None of this left a marker behind, so nothing was reported.
+        Assert.Equal(0, store.LeftoverMarkers);
+        Assert.Null(store.LastLeftoverMarker);
+    }
+
+    /// <summary>
+    /// D5: a marker a process left behind (it ended during a checkpoint, here simulated by writing one) is
+    /// reported by the next restore as an incomplete operation of unknown cause, naming the pid and tick, never
+    /// as an out-of-memory kill. It is counted, removed, and so reported once; the verifier notes it meanwhile.
+    /// </summary>
+    [Theory]
+    [InlineData(OperationMarkers.Checkpoint, "checkpoint")]
+    [InlineData(OperationMarkers.Restore, "restore")]
+    public async Task LeftoverMarker_ReportedOnce_AndCounted(string key, string what)
+    {
+        var fs = new InMemoryTableFileSystem();
+        var store = new SnapshotCheckpointStore(fs);
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>(Versions().Take(2));
+        var p = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r = await ProgramRunner.CreateAsync(p, [new FakeInputConnector("t", TwoInts(), versions)], [], store, CheckpointPolicy.EveryBatch);
+        await r.RunBatchAsync();
+
+        // As a process killed mid-operation leaves it.
+        await fs.WriteAllBytesAsync(key, System.Text.Encoding.UTF8.GetBytes("{\"Tick\":7,\"Time\":\"2026-12-18T00:00:00Z\",\"Pid\":4242}"));
+        var verified = await CheckpointVerifier.VerifyAsync(fs);
+        Assert.Empty(verified.Problems);
+        Assert.Contains(verified.Notes, n => n.Contains("pid 4242", StringComparison.Ordinal));
+
+        var p2 = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r2 = await ProgramRunner.CreateAsync(p2, [new FakeInputConnector("t", TwoInts(), versions)], [], store, CheckpointPolicy.EveryBatch);
+        Assert.Equal(2, await r2.RestoreAsync());
+        Assert.Equal(1, store.LeftoverMarkers);
+        Assert.Equal($"the process (pid 4242) ended during the {what} of tick 7 (started 2026-12-18T00:00:00Z); cause unknown", store.LastLeftoverMarker);
+        Assert.DoesNotContain("memory", store.LastLeftoverMarker, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("kill", store.LastLeftoverMarker, StringComparison.OrdinalIgnoreCase);
+        Assert.False(await fs.ExistsAsync(key));
+
+        // Reported once: a later restore finds nothing.
+        var p3 = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r3 = await ProgramRunner.CreateAsync(p3, [new FakeInputConnector("t", TwoInts(), versions)], [], store, CheckpointPolicy.EveryBatch);
+        Assert.Equal(2, await r3.RestoreAsync());
+        Assert.Equal(1, store.LeftoverMarkers);
+
+        // An unreadable marker is still reported, as unreadable.
+        await fs.WriteAllBytesAsync(key, System.Text.Encoding.UTF8.GetBytes("{trunc"));
+        var p4 = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r4 = await ProgramRunner.CreateAsync(p4, [new FakeInputConnector("t", TwoInts(), versions)], [], store, CheckpointPolicy.EveryBatch);
+        Assert.Equal(2, await r4.RestoreAsync());
+        Assert.Equal(2, store.LeftoverMarkers);
+        Assert.Contains("unreadable", store.LastLeftoverMarker, StringComparison.Ordinal);
+        Assert.Contains("cause unknown", store.LastLeftoverMarker, StringComparison.Ordinal);
+    }
+
     private sealed class FaultingFileSystem(ITableFileSystem inner) : ITableFileSystem
     {
         public Func<string, Exception?>? FailWrite { get; set; }
 
         public Func<string, Exception?>? FailRead { get; set; }
 
-        private static bool OperatorFile(string path) => path.Contains("/op-", StringComparison.Ordinal);
+        /// <summary>Called before each operator file is created or opened (a checkpoint or restore under way).</summary>
+        public Action<string>? OnOperatorFile { get; set; }
+
+        private bool OperatorFile(string path)
+        {
+            var op = path.Contains("/op-", StringComparison.Ordinal);
+            if (op)
+            {
+                OnOperatorFile?.Invoke(path);
+            }
+
+            return op;
+        }
 
         public ValueTask<ISequentialFile> CreateAsync(string path, bool overwrite = false, CancellationToken cancellationToken = default) =>
             OperatorFile(path) && FailWrite?.Invoke(path) is { } fail ? throw fail : inner.CreateAsync(path, overwrite, cancellationToken);

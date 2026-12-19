@@ -1,0 +1,247 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Globalization;
+
+namespace DbspNet.Core.Configuration;
+
+/// <summary>
+/// The process's cgroup v2 memory limit, read from its files (docs/design-memory-limits.md, D2): a
+/// startup check that an explicit heap limit leaves the container room, and the free room a native
+/// output build may take. Linux only; outside a cgroup with a numeric <c>memory.max</c> every answer is
+/// "nothing to say", and the callers behave as before.
+/// </summary>
+/// <remarks>
+/// Only the process's own cgroup is read (the leaf named by <c>/proc/self/cgroup</c>), not its
+/// ancestors: a container's limit is on its own cgroup, which a cgroup namespace shows at the mount
+/// root. A limit set only on a parent slice is not seen. cgroup v1 is not read.
+/// </remarks>
+public static class CgroupMemory
+{
+    /// <summary>The share of <c>memory.max</c> above which an explicit heap limit is warned about (D2).</summary>
+    internal const double WarnShare = 0.85;
+
+    private const string MountRoot = "/sys/fs/cgroup";
+
+    // Tests: the cgroup directory to read instead of the process's own (an empty string: no cgroup).
+    private static readonly AsyncLocal<string?> DirectoryOverride = new();
+
+    private static readonly Lazy<string?> ProcessDirectory = new(FindProcessDirectory);
+
+    private static readonly Lazy<string?> Warning = new(() => ExplicitLimitWarning(Directory, ExplicitHeapLimitBytes()));
+
+    /// <summary>
+    /// D2's startup check, computed once per process: a warning when an explicit heap limit
+    /// (<c>GCHeapHardLimit</c>, <c>GCHeapHardLimitPercent</c> or <c>DBSPNET_MEMORY_LIMIT_MIB</c>) is above 85%
+    /// of the cgroup's <c>memory.max</c>, where a kernel OOM kill can strike before a managed out-of-memory
+    /// does; null otherwise (no cgroup, an unlimited one, or no explicit limit). <c>DbspNet.Server</c> logs
+    /// it at startup and reports it in <c>/stats</c>.
+    /// </summary>
+    public static string? StartupWarning => Warning.Value;
+
+    /// <summary>The cgroup directory whose <c>memory.*</c> files are read, or null outside one.</summary>
+    internal static string? Directory => DirectoryOverride.Value is { } dir ? (dir.Length == 0 ? null : dir) : ProcessDirectory.Value;
+
+    /// <summary>Read <paramref name="directory"/> as the process's cgroup in the current async context
+    /// until disposed (tests); an empty string means no cgroup.</summary>
+    internal static IDisposable UseDirectory(string directory)
+    {
+        var previous = DirectoryOverride.Value;
+        DirectoryOverride.Value = directory;
+        return new Restore(() => DirectoryOverride.Value = previous);
+    }
+
+    private sealed class Restore(Action undo) : IDisposable
+    {
+        public void Dispose() => undo();
+    }
+
+    /// <summary>
+    /// The warning for an explicit limit of <paramref name="explicitLimitBytes"/> in the cgroup at
+    /// <paramref name="directory"/>, or null: one file read (<c>memory.max</c>).
+    /// </summary>
+    internal static string? ExplicitLimitWarning(string? directory, long? explicitLimitBytes)
+    {
+        if (directory is null || explicitLimitBytes is not { } limit || ReadMax(directory) is not { } max)
+        {
+            return null;
+        }
+
+        if (limit <= max * WarnShare)
+        {
+            return null;
+        }
+
+        return string.Format(
+            CultureInfo.InvariantCulture,
+            "warning: the explicit heap limit ({0} MiB, from GCHeapHardLimit, GCHeapHardLimitPercent or DBSPNET_MEMORY_LIMIT_MIB) "
+            + "is above {1}% of the container's memory limit ({2} MiB, memory.max of {3}). Memory outside "
+            + "the heap (native output buffers, thread stacks, page cache) then reaches the container's limit first, and the kernel "
+            + "kills the process with no message instead of a managed out-of-memory naming operators. Leave the heap limit to .NET's "
+            + "default in a container (75% of its limit), or set it lower (docs/design-memory-limits.md, D2).",
+            Mib(limit),
+            (int)Math.Round(WarnShare * 100),
+            Mib(max),
+            directory);
+    }
+
+    /// <summary>
+    /// The room left in the cgroup at <paramref name="directory"/>: <c>memory.max</c> less the working set
+    /// (<c>memory.current</c> less <c>inactive_file</c> from <c>memory.stat</c>, the page cache the kernel
+    /// reclaims first). Null when there is no limit, or a file cannot be read. May be negative.
+    /// </summary>
+    internal static long? FreeRoom(string? directory)
+    {
+        if (directory is null || ReadMax(directory) is not { } max || ReadLong(Path.Combine(directory, "memory.current")) is not { } current)
+        {
+            return null;
+        }
+
+        var inactive = ReadStat(directory, "inactive_file") ?? 0;
+        return max - Math.Max(0, current - inactive);
+    }
+
+    /// <summary>
+    /// Whether a native output of an estimated <paramref name="estimateBytes"/> fits the cgroup at
+    /// <paramref name="directory"/> with D2's margin: estimate × <paramref name="factor"/> +
+    /// <paramref name="headroomBytes"/> must be at most the free room. Null outside a limited cgroup
+    /// (nothing to decide).
+    /// </summary>
+    internal static bool? NativeFits(string? directory, long estimateBytes, double factor, long headroomBytes)
+    {
+        if (FreeRoom(directory) is not { } room)
+        {
+            return null;
+        }
+
+        var need = (estimateBytes * factor) + headroomBytes;
+        return need <= room;
+    }
+
+    /// <summary>The cgroup's <c>memory.max</c> in bytes; null for <c>max</c> (no limit), a missing file or an
+    /// unreadable value.</summary>
+    internal static long? ReadMax(string directory)
+    {
+        var path = Path.Combine(directory, "memory.max");
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            var text = File.ReadAllText(path).Trim();
+            return text == "max" ? null : ParseLong(text);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static long? ReadLong(string path)
+    {
+        try
+        {
+            return File.Exists(path) ? ParseLong(File.ReadAllText(path).Trim()) : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static long? ReadStat(string directory, string key)
+    {
+        var path = Path.Combine(directory, "memory.stat");
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            foreach (var line in File.ReadLines(path))
+            {
+                var space = line.IndexOf(' ', StringComparison.Ordinal);
+                if (space > 0 && line.AsSpan(0, space).SequenceEqual(key))
+                {
+                    return ParseLong(line[(space + 1)..].Trim());
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+        }
+
+        return null;
+    }
+
+    private static long? ParseLong(string text) =>
+        long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n : null;
+
+    // The process's cgroup v2 directory: "0::<path>" in /proc/self/cgroup, under the mount root.
+    private static string? FindProcessDirectory()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return null;
+        }
+
+        try
+        {
+            foreach (var line in File.ReadLines("/proc/self/cgroup"))
+            {
+                if (line.StartsWith("0::", StringComparison.Ordinal))
+                {
+                    var relative = line[3..].Trim().TrimStart('/');
+                    return relative.Length == 0 ? MountRoot : Path.Combine(MountRoot, relative);
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Whether a GC heap hard limit is set explicitly, as the runtime takes one: <c>DOTNET_</c> or
+    /// <c>COMPlus_</c> variables, or runtimeconfig settings. (In a container with none, .NET sets its own,
+    /// 75% of the container's limit, which is not explicit.)
+    /// </summary>
+    internal static bool HeapHardLimitSet()
+    {
+        foreach (var name in (string[])["GCHeapHardLimit", "GCHeapHardLimitPercent"])
+        {
+            if (Environment.GetEnvironmentVariable("DOTNET_" + name) is { Length: > 0 } || Environment.GetEnvironmentVariable("COMPlus_" + name) is { Length: > 0 })
+            {
+                return true;
+            }
+        }
+
+        return AppContext.GetData("GCHeapHardLimit") is not null || AppContext.GetData("System.GC.HeapHardLimit") is not null
+            || AppContext.GetData("GCHeapHardLimitPercent") is not null || AppContext.GetData("System.GC.HeapHardLimitPercent") is not null;
+    }
+
+    // The largest explicit limit: the GC's (its available memory is the hard limit when one is set) and
+    // DBSPNET_MEMORY_LIMIT_MIB. Null when neither is set.
+    private static long? ExplicitHeapLimitBytes()
+    {
+        long? limit = null;
+        if (HeapHardLimitSet() && GC.GetGCMemoryInfo().TotalAvailableMemoryBytes is > 0 and var available)
+        {
+            limit = available;
+        }
+
+        if (DbspNetSettings.Current.MemoryLimitMib > 0)
+        {
+            var mib = DbspNetSettings.Current.MemoryLimitMib << 20;
+            limit = Math.Max(limit ?? 0, mib);
+        }
+
+        return limit;
+    }
+
+    private static long Mib(long bytes) => bytes >> 20;
+}

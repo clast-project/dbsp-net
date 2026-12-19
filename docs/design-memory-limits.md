@@ -6,8 +6,8 @@ with a "memory budget exceeded" error that names the largest operators. It must 
 OOM-killed mid-checkpoint. Validate at TPC-DI SF100 and on the extended TPC-DS cases of issue #2.
 
 Status: **decided, except D9** ("Decision", below: D1, D3, D7 on 2026-12-17; D2's residual window
-accepted and D4, D5, D8 confirmed on 2026-12-18). **PR 1 built (2026-12-18): D1, D3, D4** (§6). PR 2
-(D2, D5) and PR 3 (D8) are to come. Survey taken 2026-12-17 on `main` @ `1610d4a`; Feldera read at
+accepted and D4, D5, D8 confirmed on 2026-12-18). **PR 1 built (2026-12-18): D1, D3, D4** (§6). **PR 2
+built (2026-12-18): D2, D5 and the output-write budget error** (§6.4). PR 3 (D8) is to come. Survey taken 2026-12-17 on `main` @ `1610d4a`; Feldera read at
 `origin/main` @ `78afc9077`. §1 describes the code before the build, with corrections the build made
 marked as such.
 
@@ -51,7 +51,7 @@ mini**. None of it is advice for another machine.
 | In-step deltas | partly. `STEP_SPILL_ROWS` freezes `SpillingRows`/`SpillingGroups` chunks; rank (D5) and TOP-K slice | Not every operator's output is block-backed: xt82 died in ApplyOps emitting ~2M-row managed outputs over and over. Giant-group block loads are up to 16 MiB each (§5.38). |
 | Exchanges | partly. §5.41 split runs spill | Gather and shard builders are managed and exact-sized; each worker holds its tick's share in flight. |
 | Ingest | not by memory | A source version is one tick. Its Arrow batches are decoded before the push. |
-| Output | nothing: **whole-view-sized** on a view's first write, and on every truncate write | The 1M-row batch size does not bound it. `ViewArrow.TryBuild` builds every batch of the view, plus its entry list, before `ProgramRunner` hands them to the sink (`ApplyViewAsync`). Truncate mode builds the whole view each batch (`ToArrowView`). Later incremental writes are deltas. Under an **explicit** heap hard limit the buffers are native (§3i), so they are outside the GC limit but inside a container's: a whole view's worth of native memory. |
+| Output | nothing: **whole-view-sized** on a view's first write, and on every truncate write | The 1M-row batch size does not bound it. `ViewArrow.TryBuild` builds every batch of the view, plus its entry list, before `ProgramRunner` hands them to the sink (`ApplyViewAsync`). Truncate mode builds the whole view each batch (`ToArrowView`). Later incremental writes are deltas. Under an **explicit** heap hard limit the buffers are native (§3i), so they are outside the GC limit but inside a container's: a whole view's worth of native memory. *(Since PR 2, inside a cgroup each build is native only if the view fits the free room with a margin, D2; §6.4.)* |
 | Checkpoint | not by pressure | SF3 batch 1's checkpoint churns 8.3 GB (§3f). `ParallelSnapshot.WriteAsync` writes all W workers at once (one `Task.Run` each). `RunStreamWriter` compresses on a task. §5.30 fixed a save that held every spilled body until commit (~67 GB at tick 17). |
 | Restore | `DBSPNET_RESTORE_PARALLEL` (clamp(cores/2, 1, 8) operators at once) | Not by pressure. A restore then replays the journal, re-running ticks. |
 | WAL / journal | one batch | `_pendingTicks` holds the batch's `JournalTick`s until the append at its commit. |
@@ -103,7 +103,9 @@ Memory runs out in one of three ways:
       fsync before the pointer); the tests do not prove it for every one.
   - **The gap is liveness, not corruption.** Suppose the checkpoint (or the restore and replay
     before it) is what crosses the limit. Then every restart restores, replays, checkpoints and is
-    killed again. That is a silent crash loop, and nothing tells the operator why.
+    killed again. That is a silent crash loop, and nothing tells the operator why. *(Since PR 2 each
+    restart logs and counts the checkpoint or restore the last process ended in, cause unknown: D5,
+    §6.4.)*
   - No test runs under a real memory cap.
 - **A managed OOM (a) thrown mid-checkpoint does not poison.** `CheckpointAsync` has no catch, and
   the next commit retries, as Feldera does ("checkpoint failures are not fatal"). That retry rule
@@ -281,7 +283,8 @@ hosts that set that setting below the heap limit. It would be opt-in. I'd leave 
   or `DBSPNET_MEMORY_LIMIT_MIB` near the container's limit.
 - **A startup check:** read the cgroup's `memory.max` on Linux, and **warn** (not fail) if an explicit
   heap hard limit is above 85% of it. *Differs from Feldera* (no such check). This is issue #2's exact
-  failure mode the other way round, and it costs one file read.
+  failure mode the other way round, and it costs one file read. *(Built: two, since finding the
+  process's cgroup reads `/proc/self/cgroup` first; §6.4.)*
 - **Native output inside a cgroup.** A first or truncate write puts a whole view's Arrow buffers in
   native memory under an explicit limit (§1.2), so no fixed headroom covers it. The static gap
   between `memory.max` and the heap limit is not free memory: the cgroup's usage already includes
@@ -551,7 +554,9 @@ compiles a fresh one and restores from disk. What outlives the program:
   that a retry under the same limit will likely fail again (a first or truncate write is
   whole-view-sized), and that the way forward is a larger limit, or streaming output once #71 lands.
   It does not send the operator to `/recover`. So a budget error poisons in a step, checkpoint or
-  restore, and not in an output write; a caller tells them apart by `Phase`.
+  restore, and not in an output write; a caller tells them apart by `Phase`. *(Built in PR 2, with one
+  exception the build found: a parallel program's output decode at W>1 is a data-parallel job, which
+  poisons; §6.4.)*
   - *Why not poison:* the write changed no state, and recovery would not help. Recovery resets the
     outputs, so the next write is whole-view-sized again and fails the same way, after a restore and
     a replay.
@@ -561,3 +566,106 @@ compiles a fresh one and restores from disk. What outlives the program:
   child's own pushes allocate too. PR 3's matrix decides how to place it. PR 1's tests inject the OOM
   at each site instead (`MemoryBudgetTests`).
 
+### 6.4 PR 2: D2, D5 and the output-write budget error
+
+Built 2026-12-18. Decided at the build's start (Curt): where the startup warning surfaces, the knobs'
+names, where the markers live, and that a W>1 output decode's out-of-memory poisons.
+
+**D2, the startup check** (`CgroupMemory`, in `DbspNet.Core.Configuration`).
+
+- The process's cgroup is the `0::` line of `/proc/self/cgroup`, under `/sys/fs/cgroup`; in a container
+  with a cgroup namespace that is the mount root. Only that cgroup is read, not its ancestors: a limit
+  set only on a parent slice is not seen. cgroup v1 is not read. Linux only.
+- An **explicit** limit is `GCHeapHardLimit` or `GCHeapHardLimitPercent` (as `DOTNET_`/`COMPlus_`
+  variables or runtimeconfig, the same test `ViewArrow` used, now `CgroupMemory.HeapHardLimitSet`), whose
+  value is the GC's `TotalAvailableMemoryBytes`, and `DBSPNET_MEMORY_LIMIT_MIB`; the larger is checked.
+- Above 85% of a numeric `memory.max` it warns; at or below, with `max`, without a cgroup or without an
+  explicit limit it says nothing. 85% is fixed, not a knob. Computed once per process.
+- **Where it surfaces:** one `dbspnet: warning: …` line on stderr when the server starts, and `/stats`
+  `memoryLimitWarning` (null when there is none). An embedding host reads `CgroupMemory.StartupWarning`.
+
+**D2, the write-time decision** (`ViewArrow.NativeFor`, called by `ProgramRunner.WriteIncrementalAsync`
+before each `ViewArrow.TryBuild`).
+
+- In order: a test override, then `DBSPNET_OUTPUT_NATIVE=on|off` (an explicit choice is not
+  second-guessed), then managed without a heap hard limit (as before), then, inside a cgroup with a
+  numeric `memory.max`, native only if estimate × factor + headroom ≤ `memory.max` − (`memory.current` −
+  `inactive_file`); outside one, native (as before).
+- The estimate is the view's D4 resident-bytes estimate (`IntegrateOp.Memory`, summed over a parallel
+  program's shards: `RunnerOutput.ResidentBytes`), never `RetainedRows`. A view built from blocks has
+  every block in memory (`TryBuild` refuses otherwise), so resident bytes is its encoded size.
+- **Knobs** (docs/settings.md): `DBSPNET_OUTPUT_NATIVE_FACTOR` (default 1.25, 1 to 100) and
+  `DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB` (default 256, **sized for the 64 GiB Mac**, not measured). Only a
+  measurement in a container can set them (D9).
+- Three file reads per decision (`memory.max`, `memory.current`, `memory.stat`), only for a first or
+  truncate write from blocks under a heap limit in a cgroup. Unreadable files mean no decision (native, as
+  before).
+- Only the write from blocks is native, so it is the only one decided. The managed paths
+  (`ToArrowChanges`, `ToArrowView`) are unchanged.
+
+**The output-write budget error** (§6.3; `ProgramRunner.WriteOutputsAsync`).
+
+| what ran out of memory | becomes | poisons |
+|---|---|---|
+| anything in the loop over the outputs on the runner's thread: the Arrow build (blocks or rows), the sink's write, a changelog batch's | `DbspMemoryBudgetException`, `Phase` `OutputWrite`, `View`, `ViewBytes` | no |
+| a budget error the circuit raised during the write: a parallel program's output decode is a data-parallel job (`DisjointOutputGather`), which maps and poisons as `DataParallelJob` | rethrown as is | **yes**, the runner too |
+
+- *Why the second poisons:* a failed W>1 dispatch cancels the circuit's abort token, which is never
+  reset, so the circuit cannot run again in any case. At W=1 the job runs inline and poisons the same
+  way (PR 1).
+- The report (`MemoryBudget.OutputExceeded`, the circuit's `OutputBudgetExceeded`) reads the heap
+  figures, names the view and its estimate, and fills the top five from the preallocated slots. It does
+  not drop stream values (the circuit is between steps and stays in use; a successful step has released
+  its planned streams already, so dropping would change nothing) and lists no worker positions. As every
+  report, it never throws; after a hang it is not built.
+- The message ends with `OutputWriteAdvice` in place of D6's: the state is intact, the next batch
+  retries the write in place, no commit or checkpoint runs until a write succeeds, a retry under the same
+  limit will likely fail again (whole-view-sized writes), raise the limit, streaming output (#71) removes
+  the whole-view build. It never names `/recover`. The fallback message carries the same advice.
+- `_outputWriteFailed` stays set, as for any failed write: commits and checkpoints are refused until a
+  write succeeds.
+- **Callers that assumed "budget error ⇒ poisoned":** `CheckpointAsync`'s catch sees only checkpoint
+  errors; `FindOutOfMemory` never searches a budget error of any phase; the server's 409 keys on
+  `DbspPoisonedException`, so an output-write budget error is the failed `/wait`'s 500 with the report,
+  and the next `/resume` runs (and retries the write); `PipelineRunner` maps no out-of-memory and has no
+  output-write path of this kind. PR 1's tests assert phases they inject, so none needed changing.
+
+**D5, the markers** (`OperationMarkers`, in `DbspNet.Persistence`; written by `SnapshotCheckpointStore`).
+
+- `checkpoint-in-progress` and `restore-in-progress` at the store's root, beside `current.txt`. JSON:
+  `Tick`, `Time` (UTC, ISO 8601), `Pid`. The restore marker's tick is the pointer's snapshot (-1 if it
+  cannot be read; the restore then fails on its own).
+- Written with the store's small-file write (temp-then-rename on a local store), **not fsynced**: a kill
+  keeps it, a power loss may not, and it is diagnosis only.
+- **Best effort, found by the crash loops:** a hard marker write made a restore from a read-only store
+  fail (`CrashStorageTests.ReadOnlyStore_FailsTheCommit_AndRecovers`), so an `IOException` or
+  `UnauthorizedAccessException` writing a marker is logged and the operation goes ahead unmarked. An
+  out-of-memory there propagates and is mapped like any in the operation.
+- Removal is in a `finally` and never throws (it could otherwise replace an out-of-memory, which must
+  poison, or an `IOException`, which must stay retryable). A marker that cannot be removed stays, and is
+  reported by the next restore.
+- A restore, before it looks for the pointer, reads both markers; each one found is logged on stderr
+  ("the process (pid P) ended during the checkpoint of tick T (started …); cause unknown"), counted
+  (`SnapshotCheckpointStore.LeftoverMarkers`, `/stats` `leftoverMarkers` and `lastLeftoverMarker`, for
+  the deployed store) and removed, so it is reported once. An unreadable marker is reported as such. It
+  never claims an out-of-memory kill.
+- `verify` notes a leftover marker (not a problem). Prune lists only snapshot directories, runs and the
+  journal, so it never removes one.
+- **Not marked:** the WAL recorder's snapshots (it calls `Snapshot.WriteAsync` directly) and a re-shard
+  (`ReshardAsync`).
+- **Crash loops:** the markers are store-root files, so they classify as `Checkpoint` mutations; the
+  loops' counts come from a clean run, so their writes and deletes are in the sample space of every
+  configuration. `CrashStorageTests.Kill_AtTheCheckpointMarker_RestartReportsIt` kills at the marker's
+  write (nothing reported: the kill lands before it), at the next mutation and at its removal (both
+  reported once).
+
+**Tests** (`CgroupMemoryTests`, `MemoryBudgetTests`, `OutputFromBlocksTests`, `CrashLoopTests`): the 85%
+edge and the no-cgroup cases from a fake directory; free room with and without `memory.stat`; the
+native/managed choice exactly at the margin and a byte past it; a runner whose full writes choose from
+the view's estimate (room for the headroom alone is managed); the output-write budget error, serial and
+W=2, not poisoned, no "recover" in it, commit refused, the retry reaching the oracle; a circuit-raised
+budget error during a write poisoning the runner; the markers present during a checkpoint and a restore
+and gone after success, an `IOException` and an out-of-memory, serial and W=2; a leftover reported once
+and counted, by the store and by the server's `/stats`. Every fix was mutated by hand and a test failed,
+except one equivalent mutant: dropping stream values in the output-write report changes nothing, for the
+reason above.

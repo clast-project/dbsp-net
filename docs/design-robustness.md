@@ -1101,7 +1101,13 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
     `DbspMemoryBudgetException`, with a report naming each worker's operator in flight and the largest
     operators by a cheap resident-bytes estimate (also in `OperatorStat` and `/stats`); it poisons
     like any step fault, a checkpoint's included. Sites and choices in design-memory-limits.md §6.
-    PR 2 (D2 cgroup checks, D5 markers) and PR 3 (D8 crash-child matrix, cgroup gate) are to come.
+  - **PR 2 built (2026-12-18): D2, D5 and the output-write budget error.** A startup warning when an
+    explicit heap limit is above 85% of the cgroup's `memory.max`; inside a cgroup, each native view
+    build first checks that the view fits the free room with a margin, else builds managed. An
+    out-of-memory in an output write is the budget error with phase `OutputWrite`, and does not
+    poison. Checkpoint and restore markers, with leftovers reported (cause unknown) and counted in
+    `/stats`. Sites, knobs and choices in design-memory-limits.md §6.4. PR 3 (D8 crash-child matrix,
+    cgroup gate) is to come.
 - **Hang detection.** Add a watchdog on parallel steps: if an exchange barrier or a
   worker makes no progress for N seconds, dump each worker's current operator and fail
   the step. That routes it into fail-stop.

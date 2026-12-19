@@ -1,0 +1,117 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+using System;
+using System.IO;
+using DbspNet.Core.Configuration;
+using DbspNet.Persistence.Blocks;
+
+namespace DbspNet.Tests.Configuration;
+
+/// <summary>
+/// docs/design-memory-limits.md, D2, read from a fake cgroup directory (the path is injected; nothing depends
+/// on the host): the startup warning when an explicit heap limit is above 85% of <c>memory.max</c>, and the
+/// write-time choice between native and managed output buffers at the edge of the margin.
+/// </summary>
+public sealed class CgroupMemoryTests : IDisposable
+{
+    private const long Mib = 1L << 20;
+
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "dbspnet-cgroup-" + Guid.NewGuid().ToString("N"));
+
+    public CgroupMemoryTests() => Directory.CreateDirectory(_dir);
+
+    public void Dispose() => Directory.Delete(_dir, recursive: true);
+
+    private void Files(string max, long? current = null, long? inactiveFile = null)
+    {
+        File.WriteAllText(Path.Combine(_dir, "memory.max"), max + "\n");
+        if (current is { } c)
+        {
+            File.WriteAllText(Path.Combine(_dir, "memory.current"), c + "\n");
+        }
+
+        if (inactiveFile is { } i)
+        {
+            File.WriteAllText(Path.Combine(_dir, "memory.stat"), $"anon 123\nfile 999\ninactive_file {i}\nactive_file 5\n");
+        }
+    }
+
+    [Fact]
+    public void StartupWarning_AboveEightyFivePercent_Only()
+    {
+        Files((1000 * Mib).ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+        // 85% of 1000 MiB is 850 MiB: at it, no warning; one byte over, a warning naming both figures.
+        Assert.Null(CgroupMemory.ExplicitLimitWarning(_dir, 850 * Mib));
+        var warning = CgroupMemory.ExplicitLimitWarning(_dir, (850 * Mib) + 1);
+        Assert.NotNull(warning);
+        Assert.Contains("850 MiB", warning, StringComparison.Ordinal);
+        Assert.Contains("1000 MiB", warning, StringComparison.Ordinal);
+        Assert.Contains("above 85% of the container's memory limit", warning, StringComparison.Ordinal);
+        Assert.Contains("kills the process", warning, StringComparison.Ordinal);
+
+        // No explicit limit, no warning.
+        Assert.Null(CgroupMemory.ExplicitLimitWarning(_dir, null));
+    }
+
+    [Fact]
+    public void StartupWarning_NothingWithoutALimitedCgroup()
+    {
+        // memory.max = max: no limit.
+        Files("max");
+        Assert.Null(CgroupMemory.ExplicitLimitWarning(_dir, 64L << 30));
+
+        // No cgroup at all, or a directory without memory.max.
+        Assert.Null(CgroupMemory.ExplicitLimitWarning(null, 64L << 30));
+        Assert.Null(CgroupMemory.ExplicitLimitWarning(Path.Combine(_dir, "missing"), 64L << 30));
+    }
+
+    [Fact]
+    public void FreeRoom_IsMaxLessTheWorkingSet()
+    {
+        // 4000 MiB limit, 3000 MiB charged, of which 500 MiB inactive page cache: 1500 MiB free.
+        Files((4000 * Mib).ToString(System.Globalization.CultureInfo.InvariantCulture), 3000 * Mib, 500 * Mib);
+        Assert.Equal(1500 * Mib, CgroupMemory.FreeRoom(_dir));
+
+        // No memory.stat: the whole charge counts.
+        File.Delete(Path.Combine(_dir, "memory.stat"));
+        Assert.Equal(1000 * Mib, CgroupMemory.FreeRoom(_dir));
+
+        Files("max", 3000 * Mib, 0);
+        Assert.Null(CgroupMemory.FreeRoom(_dir));
+    }
+
+    /// <summary>
+    /// The margin's edge: estimate × factor + headroom against the free room. Exactly fitting is native; a
+    /// byte more is managed. Outside a cgroup, and without a heap hard limit, the choice is as before; an
+    /// explicit on or off is not second-guessed.
+    /// </summary>
+    [Fact]
+    public void NativeOrManaged_AtTheMarginsEdge()
+    {
+        // 1256 MiB free (4000 max, 3000 charged, 256 reclaimable).
+        Files((4000 * Mib).ToString(System.Globalization.CultureInfo.InvariantCulture), 3000 * Mib, 256 * Mib);
+        const double factor = 1.25;
+        var headroom = 256 * Mib;
+
+        // 800 MiB × 1.25 + 256 MiB = 1256 MiB: exactly the free room, so native; a byte more is managed.
+        var fits = 800 * Mib;
+        Assert.True(ViewArrow.NativeFor(fits, forced: null, heapLimit: true, _dir, factor, headroom));
+        Assert.False(ViewArrow.NativeFor(fits + 1, forced: null, heapLimit: true, _dir, factor, headroom));
+
+        // The working set grows (less reclaimable cache): the same view no longer fits.
+        Files((4000 * Mib).ToString(System.Globalization.CultureInfo.InvariantCulture), 3000 * Mib, 255 * Mib);
+        Assert.False(ViewArrow.NativeFor(fits, forced: null, heapLimit: true, _dir, factor, headroom));
+
+        // No limited cgroup: native under a heap hard limit, as before; managed without one.
+        Assert.True(ViewArrow.NativeFor(long.MaxValue / 4, forced: null, heapLimit: true, cgroup: null, factor, headroom));
+        Files("max", 3000 * Mib, 0);
+        Assert.True(ViewArrow.NativeFor(long.MaxValue / 4, forced: null, heapLimit: true, _dir, factor, headroom));
+        Assert.False(ViewArrow.NativeFor(0, forced: null, heapLimit: false, _dir, factor, headroom));
+
+        // DBSPNET_OUTPUT_NATIVE=on|off wins.
+        Files((4000 * Mib).ToString(System.Globalization.CultureInfo.InvariantCulture), 4000 * Mib, 0);
+        Assert.True(ViewArrow.NativeFor(fits, forced: true, heapLimit: true, _dir, factor, headroom));
+        Assert.False(ViewArrow.NativeFor(0, forced: false, heapLimit: true, cgroup: null, factor, headroom));
+    }
+}

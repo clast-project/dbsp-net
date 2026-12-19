@@ -397,6 +397,14 @@ public sealed class RootCircuit
         return budget;
     }
 
+    /// <summary>
+    /// An output write of <paramref name="view"/> ran out of memory (docs/design-memory-limits.md §6.3): the
+    /// budget error naming the view, its estimate and the largest operators, without poisoning this circuit or
+    /// dropping its stream values. Null when even the exception could not be allocated.
+    /// </summary>
+    internal DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes) =>
+        MemoryBudget.OutputExceeded(oom, view, viewBytes, _self, _budgetReport);
+
     /// <summary>Poison this circuit with <paramref name="fault"/> (the first fault wins).</summary>
     internal void Poison(Exception fault) => Interlocked.CompareExchange(ref _fault, fault, null);
 

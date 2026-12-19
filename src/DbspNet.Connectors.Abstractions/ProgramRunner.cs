@@ -1010,6 +1010,9 @@ public sealed class ProgramRunner
     /// <summary>Full writes made from a view's blocks so far (tests).</summary>
     internal int ViewBlockWrites { get; private set; }
 
+    /// <summary>Whether the last full write from a view's blocks used native buffers (tests; D2).</summary>
+    internal bool? LastViewBuildNative { get; private set; }
+
     /// <summary>Write each output for the batch drained so far: the full view (Truncate), its net
     /// change (Incremental), or its change rows (Changelog: the batch is journaled first, and any
     /// batches a restore replayed that the sink lacks go out first, under their own ids). Call after
@@ -1041,8 +1044,70 @@ public sealed class ProgramRunner
 
         // Behind until every output has been written: a commit in between is refused.
         _outputWriteFailed = true;
+        string? writing = null;
+        RunnerOutput? writingOutput = null;
+        try
+        {
+            await WriteEachOutputAsync(tick, (view, output) => (writing, writingOutput) = (view, output), cancellationToken).ConfigureAwait(false);
+        }
+        catch (DbspNet.Core.Circuit.DbspMemoryBudgetException e) when (e.Phase != DbspNet.Core.Circuit.MemoryBudgetPhase.OutputWrite)
+        {
+            // The circuit mapped it, and poisoned itself: a parallel program's output decode runs as a data-parallel
+            // job on its workers, and a failed job aborts them for good. So the runner is poisoned too: the one
+            // output-write out-of-memory that does (docs/design-memory-limits.md §6.4).
+            Poison(e);
+            throw;
+        }
+        catch (Exception e) when (writing is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)
+        {
+            // §6.3: the budget error, without poisoning. The write changed no engine state; the sinks stay behind
+            // (no commit until a write succeeds), and the next WriteOutputsAsync retries it in place.
+            if (OutputWriteBudget(e, writing, writingOutput!) is var fault && !ReferenceEquals(fault, e))
+            {
+                throw fault;
+            }
+
+            throw;
+        }
+
+        _outputWriteFailed = false;
+    }
+
+    // docs/design-memory-limits.md §6.3: an out-of-memory writing <view> becomes the budget error naming it and its
+    // estimate, which poisons nothing; the original if even that cannot be built. Never throws.
+    private Exception OutputWriteBudget(Exception e, string view, RunnerOutput output)
+    {
+        try
+        {
+            long bytes = 0;
+            try
+            {
+                bytes = output.ResidentBytes;
+            }
+#pragma warning disable CA1031 // the report names the view without its size rather than fail
+            catch (Exception)
+#pragma warning restore CA1031
+            {
+            }
+
+            return DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is { } oom
+                ? _program.OutputBudgetExceeded(oom, view, bytes) ?? e
+                : e;
+        }
+#pragma warning disable CA1031 // the original stays the error if the report cannot be built
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return e;
+        }
+    }
+
+    // Write every output in turn; `writing` is told which view each write is for, before it starts.
+    private async ValueTask WriteEachOutputAsync(long tick, Action<string, RunnerOutput> writing, CancellationToken cancellationToken)
+    {
         foreach (var (connector, output) in _outputs)
         {
+            writing(connector.ViewName, output);
             if (_changelog.TryGetValue(connector, out var changelog))
             {
                 // Each batch in order, under its own id, dequeued only once written: a failed write is
@@ -1104,8 +1169,6 @@ public sealed class ProgramRunner
                 _profile.Output(connector.ViewName).Add(matTicks, Stopwatch.GetTimestamp() - w0, rows);
             }
         }
-
-        _outputWriteFailed = false;
     }
 
     private void AccumulateIncrementalChanges()
@@ -1161,8 +1224,12 @@ public sealed class ProgramRunner
         {
             var b0 = Stopwatch.GetTimestamp();
             var ba0 = OutputTrace is null ? 0 : GC.GetTotalAllocatedBytes(precise: true);
-            if (DbspNet.Persistence.Blocks.ViewArrow.TryBuild(ArrowSchemaBridge.ToArrow(output.Schema), traces) is { } built)
+            // Native or managed for this view (docs/design-memory-limits.md, D2): in a cgroup, native only if the
+            // view's estimate fits the cgroup's free room with a margin.
+            var native = DbspNet.Persistence.Blocks.ViewArrow.NativeFor(output.ResidentBytes);
+            if (DbspNet.Persistence.Blocks.ViewArrow.TryBuild(ArrowSchemaBridge.ToArrow(output.Schema), traces, native: native) is { } built)
             {
+                LastViewBuildNative = built.Native;
                 // The batches' buffers are native and freed as soon as the sink has written them.
                 using var release = built;
                 var buildTicks = Stopwatch.GetTimestamp() - b0;

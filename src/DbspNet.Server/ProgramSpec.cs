@@ -93,7 +93,8 @@ public sealed record EngineStats(
     bool Poisoned = false, string? Fault = null,
     IReadOnlyList<DbspNet.Core.Circuit.WorkerPosition>? Progress = null, long AbandonedWorkers = 0,
     IReadOnlyList<TableIngestStat>? IngestErrors = null,
-    IReadOnlyList<DbspNet.Core.Circuit.OperatorMemory>? Memory = null);
+    IReadOnlyList<DbspNet.Core.Circuit.OperatorMemory>? Memory = null,
+    string? MemoryLimitWarning = null, long LeftoverMarkers = 0, string? LastLeftoverMarker = null);
 
 /// <summary>One source table's ingest errors in <see cref="EngineStats"/>.</summary>
 public sealed record TableIngestStat(string Table, long IngestErrors, long LateRows, string? LastError);

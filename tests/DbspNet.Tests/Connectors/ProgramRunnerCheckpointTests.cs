@@ -283,12 +283,15 @@ public class ProgramRunnerCheckpointTests
         await r1.CheckpointAsync();
         Assert.Equal(afterFirst, fs.Mutations);
 
-        // Same after a restart: the restored checkpoint is the last one.
+        // Same after a restart: the restored checkpoint is the last one. The restore itself writes and
+        // removes its marker (docs/design-memory-limits.md, D5), and nothing else.
         var p2 = CompilePersistent();
         var r2 = await RunnerOver(p2, Versions().Take(2).ToList(), store);
         Assert.Equal(2, await r2.RestoreAsync());
+        var afterRestore = fs.Mutations;
+        Assert.False(await fs.ExistsAsync(DbspNet.Persistence.OperationMarkers.Restore));
         Assert.Equal(0, await r2.RunBatchAsync());
-        Assert.Equal(afterFirst, fs.Mutations);
+        Assert.Equal(afterRestore, fs.Mutations);
     }
 
     /// <summary>

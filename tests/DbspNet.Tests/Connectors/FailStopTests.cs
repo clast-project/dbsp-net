@@ -1194,7 +1194,10 @@ public sealed class FailStopTests : IDisposable
         private bool _started;
         private ZSet<StructuralRow, Z64> _rows = ZSet<StructuralRow, Z64>.Empty;
 
-        public int FailOnWrite { get; init; }
+        public int FailOnWrite { get; set; }
+
+        /// <summary>What the failing write throws; null: an <see cref="IOException"/>.</summary>
+        public Func<Exception>? Failure { get; set; }
 
         public int FirstWrites { get; private set; }
 
@@ -1225,7 +1228,7 @@ public sealed class FailStopTests : IDisposable
             if (++_writes == FailOnWrite)
             {
                 _started = false;
-                throw new IOException("injected: no space left on device");
+                throw Failure?.Invoke() ?? new IOException("injected: no space left on device");
             }
 
             var next = new ZSetBuilder<StructuralRow, Z64>();

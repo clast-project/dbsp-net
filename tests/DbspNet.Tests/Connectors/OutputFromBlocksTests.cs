@@ -137,6 +137,56 @@ public sealed class OutputFromBlocksTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// docs/design-memory-limits.md, D2: under a heap hard limit inside a cgroup, each full write from blocks
+    /// decides native or managed from the view's resident-bytes estimate and the cgroup's free room now (fake
+    /// <c>memory.*</c> files). Room for the margin alone (256 MiB, no view) is not enough for a view: managed.
+    /// Ample room: native. Either way the table is the same.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task InACgroup_EachFullWrite_DecidesNativeFromTheViewsEstimate(int workers)
+    {
+        using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 8, blockEntries: 4, view: true);
+        using var limit = DbspNet.Persistence.Blocks.ViewArrow.UseHeapLimit(true);
+        var cgroup = Path.Combine(_root, "cgroup");
+        Directory.CreateDirectory(cgroup);
+        using var dir = DbspNet.Core.Configuration.CgroupMemory.UseDirectory(cgroup);
+        const long max = 8L << 30;
+        void Room(long bytes)
+        {
+            File.WriteAllText(Path.Combine(cgroup, "memory.max"), max.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            File.WriteAllText(Path.Combine(cgroup, "memory.current"), (max - bytes).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        var headroom = DbspNet.Core.Configuration.DbspNetSettings.Current.OutputNativeHeadroomMib << 20;
+        foreach (var (room, native) in new[] { (headroom + 1, false), (4L << 30, true) })
+        {
+            Room(room);
+            var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
+            var live = new List<object?[]>();
+            var rng = new Random(7);
+            versions.Add(NextVersion(rng, live, 40));
+            var arm = native ? "native" : "managed";
+            var (runner, outputs) = await Runner(arm, versions, workers);
+            await runner.RunBatchAsync();
+            Assert.Equal(Views.Length, runner.ViewBlockWrites);
+            Assert.Equal(native, runner.LastViewBuildNative);
+            foreach (var o in outputs)
+            {
+                await o.DisposeAsync();
+            }
+
+            runner.ParallelProgram?.Dispose();
+        }
+
+        foreach (var view in Views)
+        {
+            Assert.True(Same(await ReadSink(Dir("native", view)), await ReadSink(Dir("managed", view))), view);
+        }
+    }
+
     private async Task<(ProgramRunner Runner, List<IOutputConnector> Outputs)> Runner(
         string arm, List<IReadOnlyList<(object?[] Row, long Weight)>> versions, int workers)
     {

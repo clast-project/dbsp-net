@@ -437,6 +437,33 @@ Phase 2; `tests/DbspNet.Tests/Persistence/CrashLoops`):
   collection and the memory-pressure history. It says that recovery under the same memory settings
   will likely fail again, and that a process restart is the safe recovery after a real out-of-memory.
   The same estimate is in `OperatorStat` and in `/stats` `memory` (the top ten, between batches).
+  An out-of-memory in an output write is the one exception (§6.3 of that doc): it is a
+  `DbspMemoryBudgetException` with `Phase` `OutputWrite`, naming the view being written and its
+  estimate, and it does **not** poison. The write changed no state, so it is retried in place, as
+  any failed output write below; its message says a retry under the same limit will likely fail
+  again (a first or truncate write is whole-view-sized) and does not send the reader to
+  `/recover`. The exception within the exception: a parallel program's output decode runs as a
+  data-parallel job on the workers, and one that runs out of memory has aborted them and poisoned
+  the circuit already (`Phase` `DataParallelJob`), so the runner is poisoned too.
+- **Native output in a container** (D2). A view's first or truncate write from its blocks builds
+  the whole view's Arrow buffers before the sink sees them, natively under an explicit heap limit.
+  Inside a cgroup v2 with a `memory.max`, each such build decides again: native only when the
+  view's resident-bytes estimate × `DBSPNET_OUTPUT_NATIVE_FACTOR` (1.25) +
+  `DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB` (256, sized for the 64 GiB Mac) fits `memory.max` less the
+  working set (`memory.current` less `inactive_file`); else managed, where a view that does not fit
+  is a managed out-of-memory, the budget error above, rather than a kernel kill. The check is racy
+  and narrows the window for a kill; streaming output to the sink (#71) is what closes it. At
+  startup the server warns (stderr, and `/stats` `memoryLimitWarning`) when an explicit heap limit
+  is above 85% of `memory.max`.
+- **Checkpoint and restore markers** (D5). The checkpoint store writes `checkpoint-in-progress`
+  (tick, time, pid) at its root, beside `current.txt`, before a checkpoint, and removes it in a
+  `finally` whether the checkpoint committed or failed in process; a restore does the same with
+  `restore-in-progress`. They are diagnosis only: nothing reads them to decide what to restore,
+  they are not fsynced, and a store they cannot be written to (read-only, full) runs the
+  operation unmarked. A restore that finds one left behind logs "the process (pid P) ended during
+  the checkpoint of tick T; cause unknown", counts it (`/stats` `leftoverMarkers`,
+  `lastLeftoverMarker`) and removes it, so each is reported once. It never claims an out-of-memory
+  kill. `verify` notes a leftover marker. The WAL recorder's snapshots are not marked.
 - **A failed output write is retried in place.** The engine's state is intact, so the runner does
   not poison; until a `WriteOutputsAsync` succeeds, a commit or checkpoint is refused (the sinks are
   behind, and outputs are written before the batch's commit): an Incremental sink whose write threw is sent the whole view by the next write, and

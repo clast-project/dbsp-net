@@ -24,6 +24,12 @@ public enum MemoryBudgetPhase
 
     /// <summary>Restoring from a checkpoint.</summary>
     Restore,
+
+    /// <summary>
+    /// Writing a view's output (docs/design-memory-limits.md §6.3). Unlike every other phase, this one does
+    /// not poison: the write changed no engine state, and it is retried in place.
+    /// </summary>
+    OutputWrite,
 }
 
 /// <summary>One stateful operator in a memory-budget report or <c>/stats</c>: its resident-bytes estimate
@@ -40,12 +46,15 @@ public readonly record struct OperatorMemory(
     int Index, string Name, string? View, long Entries, long ResidentBytes, long SpilledBytes);
 
 /// <summary>
-/// A step, a checkpoint or a restore ran out of memory (docs/design-memory-limits.md, D1): the runtime
-/// threw <see cref="OutOfMemoryException"/> (or <see cref="InsufficientMemoryException"/>), which is
-/// <see cref="Exception.InnerException"/>. The message is the report of D4: each worker's operator in
+/// A step, a checkpoint, a restore or an output write ran out of memory (docs/design-memory-limits.md, D1):
+/// the runtime threw <see cref="OutOfMemoryException"/> (or <see cref="InsufficientMemoryException"/>), which
+/// is <see cref="Exception.InnerException"/>. The message is the report of D4: each worker's operator in
 /// flight, the largest operators by an estimate of their resident bytes, the heap figures and the
-/// memory-pressure history. The circuit is poisoned with this as its fault; recover it like any failed
-/// step, though under the same memory settings it will likely fail again (D6).
+/// memory-pressure history. Except in an output write (<see cref="Phase"/> is
+/// <see cref="MemoryBudgetPhase.OutputWrite"/>), the circuit is poisoned with this as its fault; recover it
+/// like any failed step, though under the same memory settings it will likely fail again (D6). An output
+/// write's budget error leaves the engine's state intact and poisons nothing: the write is retried in
+/// place, and the report names the view (§6.3).
 /// </summary>
 public sealed class DbspMemoryBudgetException : Exception
 {
@@ -74,6 +83,8 @@ public sealed class DbspMemoryBudgetException : Exception
         : base(null, inner)
     {
         Phase = report.Phase;
+        View = report.View;
+        ViewBytes = report.View is null ? null : report.ViewBytes;
         try
         {
             _message = report.Format(replicas, inner);
@@ -91,8 +102,15 @@ public sealed class DbspMemoryBudgetException : Exception
     /// <inheritdoc />
     public override string Message => _message;
 
-    /// <summary>What the circuit was doing.</summary>
+    /// <summary>What the circuit was doing. <see cref="MemoryBudgetPhase.OutputWrite"/> is the one phase that
+    /// does not poison.</summary>
     public MemoryBudgetPhase Phase { get; }
+
+    /// <summary>The view being written, in an output write's budget error; otherwise null.</summary>
+    public string? View { get; }
+
+    /// <summary>That view's resident-bytes estimate (D4), summed over the workers; null with no view.</summary>
+    public long? ViewBytes { get; }
 
     /// <summary>Each worker's position when it failed (or finished); empty if the report could not be built.</summary>
     public IReadOnlyList<WorkerPosition> Workers { get; } = [];
@@ -107,6 +125,18 @@ public sealed class DbspMemoryBudgetException : Exception
         + "same memory settings it will likely fail the same way: raise the memory limit, or turn on spilling, first. "
         + "After a real out-of-memory a process restart is the safe recovery: a type whose static constructor failed "
         + "stays broken for the life of the process.";
+
+    /// <summary>What an output write's budget error says instead (§6.3): nothing is poisoned, and recovery
+    /// would not help (it resets the outputs, so the next write is whole-view-sized again).</summary>
+    internal const string OutputWriteAdvice =
+        "The engine's state is intact and nothing is poisoned: the write is retried in place by the next batch "
+        + "(ProgramRunner.WriteOutputsAsync or RunBatchAsync), and no commit or checkpoint runs until a write succeeds. "
+        + "Under the same memory limit the retry will likely fail again: a view's first write, and every truncate write, "
+        + "is whole-view-sized. Raise the memory limit; streaming output to the sink (issue #71) will remove the whole-view build.";
+
+    /// <summary>The advice for <paramref name="phase"/>.</summary>
+    internal static string AdviceFor(MemoryBudgetPhase phase) =>
+        phase == MemoryBudgetPhase.OutputWrite ? OutputWriteAdvice : RecoveryAdvice;
 }
 
 /// <summary>Where one circuit (a serial circuit, or one worker's replica) was when it faulted, written once
@@ -160,6 +190,10 @@ internal sealed class MemoryBudgetReport
     internal const string OutOfMemoryMessage =
         "Memory budget exceeded (out of memory while reporting it). " + DbspMemoryBudgetException.RecoveryAdvice;
 
+    /// <summary><see cref="OutOfMemoryMessage"/> for an output write, with its own advice (§6.3).</summary>
+    internal const string OutputWriteOutOfMemoryMessage =
+        "Memory budget exceeded writing an output (out of memory while reporting it). " + DbspMemoryBudgetException.OutputWriteAdvice;
+
     // The fallback message's writer and buffer, allocated when the first circuit is built (not at the failure).
     private static readonly FallbackWriter Fallback = new();
     private static readonly Lock FallbackGate = new();
@@ -205,6 +239,12 @@ internal sealed class MemoryBudgetReport
 
     internal MemoryBudgetPhase Phase { get; private set; }
 
+    /// <summary>The view an output write was writing; null in any other phase.</summary>
+    internal string? View { get; private set; }
+
+    /// <summary>That view's resident-bytes estimate.</summary>
+    internal long ViewBytes { get; private set; }
+
     /// <summary>
     /// Fill the slots for a failure in <paramref name="phase"/>: the heap figures, then (after the caller
     /// dropped the failed step's stream values) each replica's captured position and the top operators.
@@ -213,6 +253,8 @@ internal sealed class MemoryBudgetReport
     internal void Fill(MemoryBudgetPhase phase, IReadOnlyList<RootCircuit> replicas)
     {
         Phase = phase;
+        View = null;
+        ViewBytes = 0;
         for (var w = 0; w < _posOp.Length && w < replicas.Count; w++)
         {
             var site = replicas[w].FaultSite;
@@ -222,6 +264,19 @@ internal sealed class MemoryBudgetReport
             _posKind[w] = site.Kind;
         }
 
+        FillTop(replicas);
+    }
+
+    /// <summary>
+    /// Fill the slots for an output write of <paramref name="view"/> (§6.3): the view and its estimate, and the
+    /// top operators. No worker positions: no step was running. Allocates nothing.
+    /// </summary>
+    internal void FillOutputWrite(string view, long viewBytes, IReadOnlyList<RootCircuit> replicas)
+    {
+        Phase = MemoryBudgetPhase.OutputWrite;
+        View = view;
+        ViewBytes = viewBytes;
+        Array.Clear(_posCaptured);
         FillTop(replicas);
     }
 
@@ -332,6 +387,11 @@ internal sealed class MemoryBudgetReport
     /// <summary>The captured positions as <see cref="WorkerPosition"/>s (allocates).</summary>
     internal IReadOnlyList<WorkerPosition> Positions(IReadOnlyList<RootCircuit> replicas)
     {
+        if (Phase == MemoryBudgetPhase.OutputWrite)
+        {
+            return [];
+        }
+
         var list = new WorkerPosition[_posOp.Length];
         for (var w = 0; w < list.Length; w++)
         {
@@ -373,6 +433,7 @@ internal sealed class MemoryBudgetReport
         MemoryBudgetPhase.DataParallelJob => "a data-parallel job (ingest or output decode)",
         MemoryBudgetPhase.Ingest => "the ingest of a source version",
         MemoryBudgetPhase.Checkpoint => "a checkpoint",
+        MemoryBudgetPhase.OutputWrite => "an output write",
         _ => "a restore",
     };
 
@@ -389,8 +450,16 @@ internal sealed class MemoryBudgetReport
         var sb = new StringBuilder(2048);
         var inv = CultureInfo.InvariantCulture;
         sb.Append(inv, $"Memory budget exceeded during {What}: {inner.GetType().Name}: {inner.Message}");
-        sb.Append("\nWhere each worker was:");
-        for (var w = 0; w < _posOp.Length; w++)
+        if (Phase == MemoryBudgetPhase.OutputWrite)
+        {
+            sb.Append(inv, $"\nThe view being written: <{View}>, {Bytes(ViewBytes)} resident (an estimate from counts, summed over the workers).");
+        }
+        else
+        {
+            sb.Append("\nWhere each worker was:");
+        }
+
+        for (var w = 0; Phase != MemoryBudgetPhase.OutputWrite && w < _posOp.Length; w++)
         {
             sb.Append(inv, $"\n  worker {w}: tick {_posTick[w]}, ");
             if (!_posCaptured[w])
@@ -441,7 +510,7 @@ internal sealed class MemoryBudgetReport
         }
 
         sb.Append(inv, $"\nMemory pressure: limit {Bytes(_limit)}, level {_level}, {Bytes(_lastUsed)} in use at the last collection, peak {Bytes(_peakUsed)}; {_levelChanges} level changes, {_pushes} pushes freezing {_pushedEntries:N0} managed entries.");
-        sb.Append('\n').Append(DbspMemoryBudgetException.RecoveryAdvice);
+        sb.Append('\n').Append(DbspMemoryBudgetException.AdviceFor(Phase));
         return sb.ToString();
     }
 
@@ -464,10 +533,20 @@ internal sealed class MemoryBudgetReport
         {
             // The details fill what the advice leaves: D6's advice is in every budget error's message, so it
             // is written last into space reserved for it, however many workers there are.
-            var w = Fallback.Reset(reserve: DbspMemoryBudgetException.RecoveryAdvice.Length + Truncated.Length + 1);
+            var advice = DbspMemoryBudgetException.AdviceFor(Phase);
+            var w = Fallback.Reset(reserve: advice.Length + Truncated.Length + 1);
             w.Put("Memory budget exceeded during ").Put(What)
-                .Put(" (the full report ran out of memory too; operator indices and byte counts only). Workers:");
-            for (var i = 0; i < _posOp.Length; i++)
+                .Put(" (the full report ran out of memory too; operator indices and byte counts only).");
+            if (Phase == MemoryBudgetPhase.OutputWrite)
+            {
+                w.Put(" View <").Put(View ?? "?").Put("> ").Put(ViewBytes).Put(" B resident;");
+            }
+            else
+            {
+                w.Put(" Workers:");
+            }
+
+            for (var i = 0; Phase != MemoryBudgetPhase.OutputWrite && i < _posOp.Length; i++)
             {
                 w.Put(" w").Put(i).Put(_posCaptured[i] ? " op " : " done").Put(_posCaptured[i] ? _posOp[i] : -1).Put(" tick ").Put(_posTick[i]).Put(';');
             }
@@ -487,14 +566,14 @@ internal sealed class MemoryBudgetReport
                 w.Put(Truncated);
             }
 
-            w.Put(' ').Put(DbspMemoryBudgetException.RecoveryAdvice);
+            w.Put(' ').Put(advice);
             try
             {
                 return new string(w.Buffer, 0, w.Length);
             }
             catch (OutOfMemoryException)
             {
-                return OutOfMemoryMessage;
+                return Phase == MemoryBudgetPhase.OutputWrite ? OutputWriteOutOfMemoryMessage : OutOfMemoryMessage;
             }
         }
     }
@@ -715,6 +794,9 @@ internal static class MemoryBudget
     internal static DbspMemoryBudgetException? Exceeded(
         MemoryBudgetPhase phase, OutOfMemoryException oom, IReadOnlyList<RootCircuit> replicas, MemoryBudgetReport report)
     {
+        // An output write's is built by OutputExceeded, which drops no stream values.
+        System.Diagnostics.Debug.Assert(phase != MemoryBudgetPhase.OutputWrite, "use OutputExceeded");
+
         try
         {
             report.ReadHeap();
@@ -729,6 +811,32 @@ internal static class MemoryBudget
             return budget;
         }
 #pragma warning disable CA1031 // the report is best effort: the caller's original fault must still poison
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Build an output write's budget error (docs/design-memory-limits.md §6.3) for <paramref name="oom"/> while
+    /// writing <paramref name="view"/>, of an estimated <paramref name="viewBytes"/>: the heap figures, the view
+    /// and the top operators. Unlike <see cref="Exceeded"/>, it drops no stream values and poisons nothing: the
+    /// circuit is between steps, and its state stays in use. Null if even the exception cannot be allocated, or
+    /// building it throws anything else (the caller rethrows the original). Never throws.
+    /// </summary>
+    internal static DbspMemoryBudgetException? OutputExceeded(
+        OutOfMemoryException oom, string view, long viewBytes, IReadOnlyList<RootCircuit> replicas, MemoryBudgetReport report)
+    {
+        try
+        {
+            report.ReadHeap();
+            report.FillOutputWrite(view, viewBytes, replicas);
+            var budget = new DbspMemoryBudgetException(report, replicas, oom);
+            Raised?.Invoke(budget);
+            return budget;
+        }
+#pragma warning disable CA1031 // the report is best effort: the caller rethrows the original
         catch (Exception)
 #pragma warning restore CA1031
         {

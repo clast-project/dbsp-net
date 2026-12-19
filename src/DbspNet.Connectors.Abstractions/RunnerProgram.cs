@@ -82,6 +82,10 @@ internal abstract class RunnerProgram
     /// <summary>The stateful operators' resident-bytes estimates, largest first (D4).</summary>
     public abstract IReadOnlyList<OperatorMemory> CollectMemory();
 
+    /// <summary>An out-of-memory while writing <paramref name="view"/>'s output: the budget error, which poisons
+    /// nothing (docs/design-memory-limits.md §6.3); null if even that could not be allocated.</summary>
+    public abstract DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes);
+
     /// <summary>Release the program's threads (a parallel program's workers); a no-op when serial.</summary>
     public virtual void Dispose()
     {
@@ -106,6 +110,9 @@ internal abstract class RunnerProgram
             program.Circuit.BudgetExceeded(phase, oom);
 
         public override IReadOnlyList<OperatorMemory> CollectMemory() => program.Circuit.CollectMemory();
+
+        public override DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes) =>
+            program.Circuit.OutputBudgetExceeded(oom, view, viewBytes);
 
         public override ValueTask SaveCheckpointAsync(
             object store, IReadOnlyList<SourceCheckpoint> offsets, CancellationToken cancellationToken) =>
@@ -168,6 +175,9 @@ internal abstract class RunnerProgram
             program.Circuit.BudgetExceeded(phase, oom);
 
         public override IReadOnlyList<OperatorMemory> CollectMemory() => program.Circuit.CollectMemory();
+
+        public override DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes) =>
+            program.Circuit.OutputBudgetExceeded(oom, view, viewBytes);
 
         public override ValueTask SaveCheckpointAsync(
             object store, IReadOnlyList<SourceCheckpoint> offsets, CancellationToken cancellationToken) =>
@@ -261,6 +271,8 @@ internal abstract class RunnerProgram
 
         internal override IReadOnlyList<DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace>? ViewTraces =>
             output.View.ViewTrace is { } trace ? [trace] : null;
+
+        internal override long ResidentBytes => output.View.Memory.ResidentBytes;
     }
 
     private sealed class ParallelOutput(ParallelProgramOutput output) : RunnerOutput
@@ -277,6 +289,8 @@ internal abstract class RunnerProgram
         public override IEnumerable<KeyValuePair<StructuralRow, Z64>> EnumerateView() => output.EnumerateView();
 
         internal override IReadOnlyList<DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace>? ViewTraces => output.ShardTraces;
+
+        internal override long ResidentBytes => output.ResidentBytes;
     }
 }
 
@@ -317,4 +331,9 @@ internal abstract class RunnerOutput
     /// <summary>Each worker's view held as blocks, when every one is (docs/design-bounded-memory.md
     /// §3h): a full write builds its Arrow from them. Null otherwise.</summary>
     internal virtual IReadOnlyList<DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace>? ViewTraces => null;
+
+    /// <summary>The view's resident-bytes estimate (docs/design-memory-limits.md, D4), summed over a parallel
+    /// program's workers: what a full write's output is sized from (D2) and what an output-write budget error
+    /// names. From counts, never <c>RetainedRows</c>; allocates nothing. Read between steps.</summary>
+    internal abstract long ResidentBytes { get; }
 }

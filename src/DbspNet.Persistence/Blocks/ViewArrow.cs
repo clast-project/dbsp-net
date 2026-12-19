@@ -27,6 +27,9 @@ internal sealed class ViewBatches(List<RecordBatch> batches, ViewEntries entries
 
     public ViewEntries Entries { get; } = entries;
 
+    /// <summary>Whether the buffers are native (docs/design-memory-limits.md, D2).</summary>
+    public bool Native => memory.IsNative;
+
     /// <summary>Free the buffers. The batches must not be read after.</summary>
     public void Dispose() => memory.Dispose();
 }
@@ -49,8 +52,9 @@ internal static class ViewArrow
     /// layout, or a row's count is negative on some worker (the workers' integrals must then be
     /// summed, which takes rows).
     /// </summary>
+    /// <param name="native">Native buffers, or managed; null: <see cref="Native"/>.</param>
     public static ViewBatches? TryBuild(
-        Schema schema, IReadOnlyList<BlockedIndexedTrace> shards, int batchRows = 0)
+        Schema schema, IReadOnlyList<BlockedIndexedTrace> shards, int batchRows = 0, bool? native = null)
     {
         var blocks = new List<TraceBlock>();
         var indexes = new List<int>();
@@ -81,7 +85,7 @@ internal static class ViewArrow
         blocks.Clear();
         indexes.Clear();
         var batches = new List<RecordBatch>();
-        var memory = new NativeBuffers();
+        var memory = new NativeBuffers(native ?? Native);
         for (var from = 0; from < all.Count; from += batchRows)
         {
             var to = Math.Min(all.Count, from + batchRows);
@@ -104,17 +108,61 @@ internal static class ViewArrow
     }
 
     /// <summary>
-    /// Whether output buffers come from Arrow's native allocator (docs/design-bounded-memory.md §3h).
-    /// Under a GC heap hard limit native memory is outside the limit, as Arrow's own builders'
+    /// Whether output buffers come from Arrow's native allocator by default (docs/design-bounded-memory.md
+    /// §3h). Under a GC heap hard limit native memory is outside the limit, as Arrow's own builders'
     /// buffers are, and a 10 GiB limit holds only so (run39). Without one, managed buffers reuse the
     /// heap the GC already holds, and native ones cost ~1 GB of peak RSS (run40, run41). So: native
-    /// when a heap hard limit is set; <c>DBSPNET_OUTPUT_NATIVE=on|off</c> overrides.
+    /// when a heap hard limit is set; <c>DBSPNET_OUTPUT_NATIVE=on|off</c> overrides. In a cgroup each build
+    /// decides again (<see cref="NativeFor(long)"/>).
     /// </summary>
-    internal static bool Native => NativeOverride.Value ?? DefaultNative;
+    internal static bool Native => NativeOverride.Value ?? Core.Configuration.DbspNetSettings.Current.OutputNative ?? HeapLimit;
 
-    private static readonly bool DefaultNative = Core.Configuration.DbspNetSettings.Current.OutputNative ?? HeapHardLimitSet();
+    private static readonly bool HeapLimit = Core.Configuration.CgroupMemory.HeapHardLimitSet();
 
     private static readonly AsyncLocal<bool?> NativeOverride = new();
+
+    /// <summary>
+    /// Whether one view's output, of an estimated <paramref name="estimateBytes"/> (its resident-bytes
+    /// estimate, docs/design-memory-limits.md D4), is built native (D2). As <see cref="Native"/>, except that
+    /// inside a cgroup with a memory limit the automatic choice is native only when the estimate times
+    /// <c>DBSPNET_OUTPUT_NATIVE_FACTOR</c>, plus <c>DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB</c>, fits the cgroup's
+    /// free room now; otherwise managed, where a view that does not fit is a managed out-of-memory (a clean
+    /// budget error) rather than a kernel kill. An explicit on or off is not second-guessed.
+    /// </summary>
+    internal static bool NativeFor(long estimateBytes)
+    {
+        var settings = Core.Configuration.DbspNetSettings.Current;
+        return NativeFor(
+            estimateBytes, NativeOverride.Value ?? settings.OutputNative, HeapLimitOverride.Value ?? HeapLimit, Core.Configuration.CgroupMemory.Directory,
+            settings.OutputNativeFactor, settings.OutputNativeHeadroomMib << 20);
+    }
+
+    /// <summary><see cref="NativeFor(long)"/> with its inputs given (tests).</summary>
+    internal static bool NativeFor(long estimateBytes, bool? forced, bool heapLimit, string? cgroup, double factor, long headroomBytes)
+    {
+        if (forced is { } choice)
+        {
+            return choice;
+        }
+
+        if (!heapLimit)
+        {
+            return false;
+        }
+
+        return Core.Configuration.CgroupMemory.NativeFits(cgroup, estimateBytes, factor, headroomBytes) ?? true;
+    }
+
+    private static readonly AsyncLocal<bool?> HeapLimitOverride = new();
+
+    /// <summary>Whether a heap hard limit is set, as <see cref="NativeFor(long)"/> sees it, in the current async
+    /// context until disposed (tests: the runtime's own setting cannot change in process).</summary>
+    internal static IDisposable UseHeapLimit(bool set)
+    {
+        var previous = HeapLimitOverride.Value;
+        HeapLimitOverride.Value = set;
+        return new Restore(() => HeapLimitOverride.Value = previous);
+    }
 
     /// <summary><see cref="Native"/> in the current async context until disposed (tests).</summary>
     internal static IDisposable UseNative(bool native)
@@ -129,21 +177,6 @@ internal static class ViewArrow
         public void Dispose() => undo();
     }
 
-    // A GC heap hard limit, as the runtime takes it: DOTNET_ variables or runtimeconfig settings.
-    private static bool HeapHardLimitSet()
-    {
-        foreach (var name in (string[])["GCHeapHardLimit", "GCHeapHardLimitPercent"])
-        {
-            if (Environment.GetEnvironmentVariable("DOTNET_" + name) is { Length: > 0 } || Environment.GetEnvironmentVariable("COMPlus_" + name) is { Length: > 0 })
-            {
-                return true;
-            }
-        }
-
-        return AppContext.GetData("GCHeapHardLimit") is not null || AppContext.GetData("System.GC.HeapHardLimit") is not null
-            || AppContext.GetData("GCHeapHardLimitPercent") is not null || AppContext.GetData("System.GC.HeapHardLimitPercent") is not null;
-    }
-
     /// <summary>
     /// The output's buffers: from Arrow's native allocator when <see cref="Native"/> (freed together
     /// as soon as the sink has written the batches), otherwise managed arrays.
@@ -151,7 +184,12 @@ internal static class ViewArrow
     internal sealed class NativeBuffers : IDisposable
     {
         private readonly List<System.Buffers.IMemoryOwner<byte>> _owners = [];
-        private readonly bool _native = Native;
+        private readonly bool _native;
+
+        public NativeBuffers(bool native) => _native = native;
+
+        /// <summary>Whether the buffers are native.</summary>
+        public bool IsNative => _native;
 
         public Memory<byte> Allocate(long length)
         {

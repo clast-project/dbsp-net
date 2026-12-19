@@ -233,6 +233,22 @@ public sealed class ParallelProgramOutput
     internal IReadOnlyList<DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace>? ShardTraces =>
         _shards.All(s => s.ViewTrace is not null) ? [.. _shards.Select(s => s.ViewTrace!)] : null;
 
+    /// <summary>The view's resident-bytes estimate summed over the workers (docs/design-memory-limits.md, D4):
+    /// from counts, allocating nothing. Read between steps.</summary>
+    internal long ResidentBytes
+    {
+        get
+        {
+            long bytes = 0;
+            for (var w = 0; w < _shards.Count; w++)
+            {
+                bytes += _shards[w].Memory.ResidentBytes;
+            }
+
+            return bytes;
+        }
+    }
+
     /// <summary>This tick's gathered output delta (summed across workers; cached per tick).</summary>
     public ZSet<StructuralRow, Z64> CurrentDelta
     {
