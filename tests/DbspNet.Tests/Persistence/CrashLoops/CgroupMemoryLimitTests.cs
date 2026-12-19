@@ -191,6 +191,32 @@ public sealed class CgroupHarnessOracleTests
         h.CheckForTest(Launched(exit, kills), h.Spec(s => s with { ExpectKill = planned }));
     }
 
+    /// <summary>The harness prints a crash report's aborting and managed threads, and skips idle native ones.</summary>
+    [Fact]
+    public void CrashStacks_PrintsTheAbortingAndManagedThreads()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"dbspnet-crashreport-{Guid.NewGuid():N}.json");
+        File.WriteAllText(path, """
+            {"payload":{"threads":[
+              {"native_thread_id":"0x1","stack_frames":[{"native_module":"libc.so.6","unmanaged_name":"abort","native_image_offset":"0x10"},
+                                                       {"native_module":"libcoreclr.so","unmanaged_name":"EEPolicy::HandleFatalError","native_image_offset":"0x20"}]},
+              {"native_thread_id":"0x2","stack_frames":[{"native_module":"libc.so.6","unmanaged_name":"futex_wait","native_image_offset":"0x30"}]},
+              {"native_thread_id":"0x3","stack_frames":[{"is_managed":true,"class_name":"DbspNet.Core.Op","method_name":"Step"}]}]}}
+            """);
+        try
+        {
+            var text = CrashHarness.CrashStacks(path);
+            Assert.Contains("thread 0x1 (aborting)", text, StringComparison.Ordinal);
+            Assert.Contains("libcoreclr.so!EEPolicy::HandleFatalError+0x20", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("futex_wait", text, StringComparison.Ordinal);
+            Assert.Contains("DbspNet.Core.Op.Step", text, StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     private static Launch Launched(int exit, int kills) =>
         new(exit, kills < 0 ? ["restored 0", "done"] : ["restored 0", "done", $"cgroup oom_kill {kills}"], string.Empty, TimeSpan.Zero, KilledByParent: false);
 }

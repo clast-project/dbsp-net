@@ -840,7 +840,21 @@ Three things the first CI runs found, fixed before this one:
   kill, `memory.peak` 1000 MiB), so the restore phase went untested; x64's commit in 1 GiB finished, at 1024 MiB of
   page cache. The commit is setup, so it now runs in a 4 GiB scope and the restore always runs in the 1 GiB one.
 
-**Mutants** (`tests/mutants/memory.toml`, 40): PR 1 and PR 2's sites, listed in the file's header. 39 are killed
+**A fourth way out: the runtime's own abort.** Once, in PR #85's sixth CI run (arm64, run 50457639830), the W=2
+step child at 128 MiB died with exit 134 (SIGABRT) and the runtime's bare "Out of memory." on stderr, after
+committing batch 2. No exception reached the engine, so there was no budget error to map. It is not in §1.3's list:
+the runtime fails fast when it cannot allocate somewhere it cannot throw from. On restart it is a crash like a
+kill: the process restores the last commit (and D5 reports a marker only if it died in a checkpoint or restore).
+
+- *In isolation it did not recur.* A probe (`memory-oom-probe.yml`, since removed) ran the step child directly, 40 per
+  arm and three at a time, two jobs per arch (run 50487396585): W=1 at 128 MiB and W=2 at 128, 192, 256, 384 and 512
+  MiB. That is 960 children, every one the budget error, none an abort. Locally (macOS) 50 of 50 also passed. So
+  the heap limit's size is not what decides it, and there was no evidence to resize on.
+- *Inside the suite it did, once in about six arm64 runs.* Each memory child now writes a .NET crash report
+  (`DOTNET_EnableCrashReportOnly`), and a failed launch's log prints the aborting and managed threads'
+  stacks, so the next in-suite abort shows where.
+
+: PR 1 and PR 2's sites, listed in the file's header. 39 are killed
 by the injected-fault unit tests or the managed crash children; locally (macOS, 2026-12-19) every one of them by its
 own filter. The first local run found two gaps, both closed:
 

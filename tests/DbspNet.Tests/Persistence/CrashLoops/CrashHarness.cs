@@ -269,6 +269,12 @@ internal sealed class CrashHarness : IDisposable
             }
 
             psi.Environment["DOTNET_gcServer"] = "0";
+
+            // A runtime abort (exit 134, "Out of memory.": the runtime's own fail-fast, not an exception the
+            // engine can map) leaves a crash report, whose stacks a failure prints (§6.5).
+            psi.Environment["DOTNET_DbgEnableMiniDump"] = "1";
+            psi.Environment["DOTNET_EnableCrashReportOnly"] = "1";
+            psi.Environment["DOTNET_DbgMiniDumpName"] = Path.Combine(Root, $"crash-{n}.%p");
             if (spec.HeapLimitMiB > 0)
             {
                 psi.Environment["DOTNET_GCHeapHardLimit"] = "0x" + ((long)spec.HeapLimitMiB << 20).ToString("x", CultureInfo.InvariantCulture);
@@ -327,8 +333,71 @@ internal sealed class CrashHarness : IDisposable
             _log.Append("  stderr: ").Append(launch.Stderr.Length > 4000 ? launch.Stderr[..4000] : launch.Stderr).Append('\n');
         }
 
+        if (spec.Memory is not null)
+        {
+            foreach (var report in Directory.EnumerateFiles(Root, $"crash-{n}.*crashreport.json"))
+            {
+                _log.Append("  crash report ").Append(Path.GetFileName(report)).Append(":\n").Append(CrashStacks(report));
+            }
+        }
+
         Check(launch, spec);
         return launch;
+    }
+
+    /// <summary>
+    /// The threads of a .NET crash report that ran managed code or were aborting, at most 25 frames each: a
+    /// frame is its managed method, or its native symbol, or module and offset.
+    /// </summary>
+    internal static string CrashStacks(string path)
+    {
+        var sb = new StringBuilder();
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
+            var root = doc.RootElement.TryGetProperty("payload", out var payload) ? payload : doc.RootElement;
+            if (!root.TryGetProperty("threads", out var threads))
+            {
+                return "    (no threads)\n";
+            }
+
+            foreach (var thread in threads.EnumerateArray())
+            {
+                var frames = thread.TryGetProperty("stack_frames", out var f) ? f.EnumerateArray().ToList() : [];
+                var text = frames.Select(Frame).ToList();
+                var aborting = text.Any(t => t.Contains("abort", StringComparison.OrdinalIgnoreCase)
+                    || t.Contains("FatalError", StringComparison.Ordinal) || t.Contains("FailFast", StringComparison.Ordinal)
+                    || t.Contains("OutOfMemory", StringComparison.Ordinal));
+                if (!aborting && !frames.Any(x => x.TryGetProperty("method_name", out _)))
+                {
+                    continue;
+                }
+
+                sb.Append("    -- thread ").Append(thread.TryGetProperty("native_thread_id", out var id) ? id.ToString() : "?")
+                    .Append(aborting ? " (aborting)" : string.Empty).Append('\n');
+                foreach (var line in text.Take(25))
+                {
+                    sb.Append("       ").Append(line).Append('\n');
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or JsonException)
+        {
+            sb.Append("    (unreadable: ").Append(e.Message).Append(")\n");
+        }
+
+        return sb.ToString();
+
+        static string Frame(JsonElement f)
+        {
+            string? Str(string name) => f.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+            if (Str("method_name") is { } method)
+            {
+                return $"{Str("class_name")}.{method}";
+            }
+
+            return $"{Str("native_module") ?? Str("filename") ?? "?"}!{Str("unmanaged_name")}+{Str("native_image_offset") ?? Str("native_offset")}";
+        }
     }
 
     /// <summary>
