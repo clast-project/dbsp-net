@@ -650,7 +650,8 @@ public sealed class SpineIndexedZSetTrace<TKey, TValue, TWeight>
     /// The trace's memory estimate, without merging (docs/design-memory-limits.md, D4): the staging memtable
     /// and the resident batches as managed entries; spilled batches apart, as their entries times the
     /// default entry size (a spilled batch keeps only its bloom filter and count in memory, and does not
-    /// record its file's length).
+    /// record its file's length), its entries counted in <see cref="MemoryEstimate.Entries"/> as a blocked
+    /// trace's spilled blocks' are.
     /// </summary>
     internal MemoryEstimate Memory
     {
@@ -676,7 +677,7 @@ public sealed class SpineIndexedZSetTrace<TKey, TValue, TWeight>
             }
 
             return MemoryEstimate.Managed(resident)
-                + new MemoryEstimate(0, 0, 0, spilled * MemoryEstimate.DefaultEntryBytes, 0);
+                + new MemoryEstimate(0, 0, 0, spilled * MemoryEstimate.DefaultEntryBytes, spilled);
         }
     }
 

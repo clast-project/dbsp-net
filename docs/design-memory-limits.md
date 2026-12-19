@@ -481,6 +481,8 @@ Three rules hold at every site (added in review):
   preallocated per-worker error slots first. Only then does it build the report or the
   `AggregateException`, so a step that cannot allocate either is still poisoned, with the original
   OOM.
+- **The report is best effort.** Building it never throws: if anything fails, an OOM or any other
+  exception, the caller poisons with the original OOM and rethrows it.
 
 **The report** (D4). Each circuit allocates its slots when it is built: one position per worker, and
 the top five operators in arrays of fixed size. At the failure:
@@ -508,7 +510,8 @@ operators, not a measurement, and encoded bytes understate managed objects, so t
 low. A block reports its bytes in memory and, for a file block whose body is not loaded, its encoded
 length as spilled. A spine trace counts its staging memtable and its resident batches as managed
 entries. A spilled spine batch keeps only its bloom filter and count in memory and does not record its
-file's length, so it counts as spilled bytes: its entries times the default. The estimate is O(runs + blocks) and allocates nothing (tested). It is in
+file's length, so it counts as spilled bytes: its entries times the default. `Entries` counts every
+entry held, in memory or spilled, for every kind of trace. The estimate is O(runs + blocks) and allocates nothing (tested). It is in
 `OperatorStat` (`ResidentBytes`, `SpilledBytes`, `View`), in `RootCircuit.CollectMemory` /
 `ParallelCircuit.CollectMemory` / `ProgramRunner.OperatorMemory`, and in `/stats` as `memory`: the
 top ten, between batches only (it reads state the step changes).

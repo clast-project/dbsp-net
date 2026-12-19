@@ -357,6 +357,51 @@ public sealed class MemoryBudgetTests : IDisposable
     }
 
     /// <summary>
+    /// The report is best effort: if building it throws anything at all (here the hook, standing in for a
+    /// bad operator label or estimate), the step is still poisoned with the original out-of-memory, serial
+    /// and parallel at W=1 and W=2.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void Step_ReportThrowsSomethingElse_StillPoisonsWithTheOriginal(int workers)
+    {
+        CompiledProgram? serial = null;
+        ParallelCompiledProgram? parallel = null;
+        if (workers == 0)
+        {
+            serial = SqlProgram.Compile(ProgramSql, Views);
+        }
+        else
+        {
+            Assert.True(SqlProgram.TryCompileParallel(ProgramSql, Views, workers, out parallel));
+        }
+
+        try
+        {
+            Action<IReadOnlyList<(object?[] Row, long Weight)>> push = serial is not null
+                ? v => serial.Inputs["t"].Push(v)
+                : v => parallel!.Inputs["t"].Push(v);
+            Action step = serial is not null ? serial.Step : parallel!.Step;
+            Func<Exception?> fault = serial is not null ? () => serial.Circuit.Fault : () => parallel!.Circuit.Fault;
+            push(Versions()[0]);
+            step();
+            OomOnce(tick: 1, op: -2, only: _ => true);
+            MemoryBudget.Raised = _ => throw new InvalidOperationException("injected: the report failed");
+            push(Versions()[1]);
+            var e = Assert.Throws<OutOfMemoryException>(step);
+            Assert.Equal("injected: out of memory", e.Message);
+            Assert.Same(e, fault());
+            Assert.Throws<DbspPoisonedException>(step);
+        }
+        finally
+        {
+            parallel?.Dispose();
+        }
+    }
+
+    /// <summary>
     /// An out-of-memory the circuit could not map (here its report failed to allocate once) reaches the
     /// runner, which maps it with the phase it was in: a step's is Step, not the ingest that preceded it.
     /// </summary>

@@ -31,7 +31,8 @@ public enum MemoryBudgetPhase
 /// <param name="Index">The operator's index in its circuit.</param>
 /// <param name="Name">Its kind.</param>
 /// <param name="View">The view it was built for, or null.</param>
-/// <param name="Entries">Entries held, managed and in blocks (groups, for a managed indexed trace).</param>
+/// <param name="Entries">Entries held, in memory or spilled: managed, in blocks and in spilled batches
+/// (groups, for a managed or spine indexed trace).</param>
 /// <param name="ResidentBytes">Estimated bytes in memory: blocks in memory plus managed entries times a
 /// per-trace average.</param>
 /// <param name="SpilledBytes">Bytes of its blocks on disk and not in memory.</param>
@@ -79,12 +80,11 @@ public sealed class DbspMemoryBudgetException : Exception
             Workers = report.Positions(replicas);
             TopOperators = report.TopOperators(replicas);
         }
-        catch (OutOfMemoryException)
+#pragma warning disable CA1031 // whatever formatting throws (out of memory, or a bad operator label), the fallback stands
+        catch (Exception)
+#pragma warning restore CA1031
         {
-            if (_message is null)
-            {
-                _message = report.FormatFallback();
-            }
+            _message ??= report.FormatFallback();
         }
     }
 
@@ -675,7 +675,8 @@ internal static class MemoryBudget
     /// Build the budget error for <paramref name="oom"/> over <paramref name="replicas"/> (one, for a serial
     /// circuit): read the heap figures, drop the failed step's stream values (nothing reads a poisoned
     /// circuit's streams again), fill the preallocated <paramref name="report"/>, and format it. If even the
-    /// exception cannot be allocated, null: the caller rethrows the original.
+    /// exception cannot be allocated, or building it throws anything else, null: the caller poisons with
+    /// and rethrows the original. Never throws, so no caller is left unpoisoned by its own report.
     /// </summary>
     internal static DbspMemoryBudgetException? Exceeded(
         MemoryBudgetPhase phase, OutOfMemoryException oom, IReadOnlyList<RootCircuit> replicas, MemoryBudgetReport report)
@@ -693,7 +694,9 @@ internal static class MemoryBudget
             Raised?.Invoke(budget);
             return budget;
         }
-        catch (OutOfMemoryException)
+#pragma warning disable CA1031 // the report is best effort: the caller's original fault must still poison
+        catch (Exception)
+#pragma warning restore CA1031
         {
             return null;
         }

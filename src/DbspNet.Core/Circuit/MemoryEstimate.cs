@@ -30,7 +30,7 @@ internal readonly record struct MemoryEstimate(
     /// <summary>The estimate of resident bytes: blocks in memory plus the managed entries' bytes.</summary>
     public long ResidentBytes => BlockBytes + ManagedBytes;
 
-    /// <summary>Entries held, managed and in blocks.</summary>
+    /// <summary>Entries held, in memory or spilled: managed, and in blocks or spilled batches.</summary>
     public long Entries => ManagedEntries + BlockEntries;
 
     /// <summary><paramref name="entries"/> managed entries at <paramref name="bytesPerEntry"/> each.</summary>

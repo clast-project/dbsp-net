@@ -229,6 +229,7 @@ public class SpineSpillTests
         Assert.Equal(512, resident.ManagedEntries);
         Assert.True(spilled.SpilledBytes > 0, "batches at a spill level should count as spilled");
         Assert.True(spilled.ManagedEntries < resident.ManagedEntries);
+        Assert.Equal(resident.Entries, spilled.Entries); // every entry is counted, wherever it is
     }
 
     private static ZSet<int, Z64> RandomDelta(Random rng)
