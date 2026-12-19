@@ -37,11 +37,14 @@ public sealed class CgroupMemoryLimitTests(ITestOutputHelper output)
     private static readonly CrashConfig GateRunsParallel = new("cgroup gate, bounded, parallel runs, snapshot every batch", Workers: 2, Bounded: true);
     private static readonly CrashConfig GateJournal = new("cgroup gate, bounded, serial runs, journal + snapshot every 20", Journal: true, SnapshotEvery: 20, Bounded: true);
     private static readonly CrashConfig GateStream = new("cgroup gate, bounded, serial stream, snapshot every batch", Runs: false, Bounded: true);
+    /// <summary>The scope the gate's restore case builds its state in (setup only): sized for the 16 GiB CI runner.</summary>
+    private const int SetupCgroupMiB = 4096;
+
     private static readonly CrashConfig KillStream = new("cgroup kill, serial stream, journal + snapshot every 4", Runs: false, Journal: true, SnapshotEvery: 4);
 
     /// <summary>
     /// The gate: a skewed step at W=1 and W=2 (a 3000² transient join, far past the heap), a 600,000-row state
-    /// built over 20 journaled batches and snapshotted once, and the same state committed and then restored.
+    /// built over 20 journaled batches and snapshotted once, and the same state, committed in a 4 GiB scope, restored.
     /// Every launch must end done or in a budget error, with no kill (the harness fails any launch the kernel
     /// killed), and without D2's warning (the heap limit is .NET's default). At least one must have pressed
     /// the cap, or the gate tested nothing.
@@ -66,14 +69,15 @@ public sealed class CgroupMemoryLimitTests(ITestOutputHelper output)
             launches.Add((name, await h.RunAsync(h.Spec(s => s with { ExpectBudget = true }))));
         }
 
-        using (var h = new CrashHarness(GateStream, CrashLoopTests.PrSeed, batches: 3, memory: "restore:600000", cgroupMiB: CgroupMiB))
+        // The restore case's state is committed in a larger scope (setup, not the gate: in 1 GiB that commit
+        // sometimes ends in its own budget error, and then nothing is restored), then restored in the gate's.
+        using (var h = new CrashHarness(GateStream, CrashLoopTests.PrSeed, batches: 3, memory: "restore:600000", cgroupMiB: SetupCgroupMiB))
         {
-            var first = await h.RunAsync(h.Spec(s => s with { ExpectBudget = true, StopAfter = 1 }));
-            launches.Add(("600k-row state, commit", first));
-            if (first.ExitCode == CrashChild.ExitDone)
-            {
-                launches.Add(("600k-row state, restore", await h.RunAsync(h.Spec(s => s with { ExpectBudget = true }))));
-            }
+            var setup = await h.RunAsync(h.Spec(s => s with { StopAfter = 1 }));
+            Assert.Equal([2L], setup.Committed);
+            output.WriteLine(string.Create(CultureInfo.InvariantCulture, $"600k-row state, setup commit in {SetupCgroupMiB} MiB: memory.peak {setup.CgroupPeak >> 20} MiB"));
+            h.CgroupMiB = CgroupMiB;
+            launches.Add(("600k-row state, restore", await h.RunAsync(h.Spec(s => s with { ExpectBudget = true }))));
         }
 
         foreach (var (name, launch) in launches)

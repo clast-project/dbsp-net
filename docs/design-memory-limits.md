@@ -795,12 +795,14 @@ committed" until then. That is as after an `IOException` (§6.2), not new. The f
   `DBSPNET_STEP_SPILL_ROWS=65536` (sized for the 1 GiB scope). Cases, each too big to hold in the heap:
   - the skewed step at 3,000 × 3,000 (9M transient pairs), W=1 and W=2;
   - 600,000 rows over 20 journaled batches with one snapshot (run layout);
-  - 600,000 rows in one batch, committed, then restored (stream layout).
+  - 600,000 rows in one batch, committed in a 4 GiB scope (setup, sized for the 16 GiB CI runner), then
+    restored in the 1 GiB one (stream layout).
 
   Each launch must end done or in a budget error (poisoned, with its report), never killed, and without D2's
   warning. At least one must reach 70% of the cap in `memory.peak`, or the gate pressed nothing.
 - *The recovery test.* A 4 GiB heap limit in the 1 GiB scope (D2's misconfiguration). 200,000 rows over four
-  journaled batches; before the snapshot at tick 8 the child fills the scope with managed arrays, touching every
+  journaled batches, then small ones to batch 9 (the restart's snapshot at batch 8 prunes the killed one's
+  uncommitted directory, which verify otherwise refuses); before the snapshot at tick 8 the child fills the scope with managed arrays, touching every
   page, until its free room (D2's measure: `memory.max` less `memory.current` less `inactive_file`) is at most
   32 MiB, then commits. Only the snapshot runs after that, and it needs far more, so the kernel kills it there.
   *Why a ballast:* under a limit above the cgroup the GC lets garbage pile up toward its own limit, so by sizing
@@ -810,7 +812,34 @@ committed" until then. That is as after an `IOException` (§6.2), not new. The f
   unknown" once, never "out of memory", and finishes to the oracle; the start after it reports nothing.
 - *D2's startup warning* fires in the misconfigured child and in no gate child (each child prints it).
 
-**Run of record** (PR CI, both arches): to be filled from the PR's first green run.
+**Run of record** (PR #85 CI, run 50454466658 at 8de4910, 2026-12-19; GitHub-hosted runners, 16 GiB, 1 GiB
+scope). Outcome, `oom_kill`, `memory.peak`, the child's wall time:
+
+| case | x64 | arm64 |
+|---|---|---|
+| skewed step, W=1 | budget Step, 0, 923 MiB, 54 s | budget Step, 0, 923 MiB, 34 s |
+| skewed step, W=2 | budget Step, 0, 928 MiB, 54 s | budget Step, 0, 927 MiB, 39 s |
+| 600k rows, one snapshot | done, 0, 865 MiB, 45 s | done, 0, 902 MiB, 32 s |
+| 600k rows, commit (in the 1 GiB scope then) | done, 0, 1024 MiB, 29 s | budget Checkpoint, 0, 1000 MiB, 18 s |
+| 600k rows, restore | budget Restore, 0, 762 MiB, 7 s | not run (its commit had failed) |
+| gate in all | 3 min 9 s | 2 min 3 s |
+| recovery test (kill) | exit 137, `oom_kill` 1, 1024 MiB, ballast 658 MiB; recovered; 42 s | exit 137, `oom_kill` 1, 1024 MiB, ballast 692 MiB; recovered; 26 s |
+
+No launch was killed except the planned one. `memory.peak` counts page cache, so a commit reaching the cap is
+reclaimable file pages, not a near-kill. The managed matrix passed on both arches at the macOS-measured limits
+(x64 is the first measurement there), and the Test step's time stayed within main's own spread (348–693 s per job
+over its last three runs, against 580–606 s here).
+
+Three things the first CI runs found, fixed before this one:
+
+- *The recovery test's store failed verify*: with five batches nothing committed after the killed snapshot (see
+  above).
+- *A gate budget error wrapped `InsufficientMemoryException`*: a block read that runs out of memory in bounded
+  mode rethrows as that `OutOfMemoryException` subtype, naming the block (design-bounded-memory.md §5.37). The gate
+  takes either.
+- *arm64's restore case never restored*, because its commit in 1 GiB ended in a budget error (allowed, but then
+  the restore phase went untested). The commit is setup, so it now runs in a 4 GiB scope and the restore always
+  runs in the 1 GiB one. *(The table is from the run before that change; the next run's restore rows go here.)*
 
 **Mutants** (`tests/mutants/memory.toml`, 40): PR 1 and PR 2's sites, listed in the file's header. 39 are killed
 by the injected-fault unit tests or the managed crash children; locally (macOS, 2026-12-19) every one of them by its

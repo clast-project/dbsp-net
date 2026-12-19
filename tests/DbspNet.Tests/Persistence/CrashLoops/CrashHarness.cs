@@ -164,7 +164,8 @@ internal sealed class CrashHarness : IDisposable
     public string? Memory { get; }
 
     /// <summary>Each child's cgroup scope's <c>MemoryMax</c> in MiB, or null for none.</summary>
-    public int? CgroupMiB { get; }
+    /// <remarks>Settable between launches: a test may build state in a larger scope than it tests in.</remarks>
+    public int? CgroupMiB { get; set; }
 
     /// <summary>The program every launch runs.</summary>
     public CrashProgram Program => Memory is null ? CrashWorkload.Program : MemoryWorkload.For(Memory);
