@@ -751,10 +751,12 @@ CI, so the managed tests run in PR CI on Linux x64 and arm64, and on macOS local
   workstation GC (the server GC divides a hard limit among its heaps). The child reports a planned budget error
   (`budget PHASE poisoned=… inner=… workers=… top=…` and the message) and exits 4.
 
-Windows measured on the M4 (arm64) and on both CI arches (x64 below). Every limit is sized for the 16 GiB CI
-runner, and fits the 64 GiB Mac; none is advice.
+The "fails in the phase" windows were measured on the 64 GiB Mac (M4, arm64) only. On the 16 GiB CI runners
+(x64 and arm64) only the chosen limit was run: it failed in its phase every time (run of record, below). A
+heap limit here is sized for the workload's shape, not for the machine: each sits inside its window and far
+below either machine's memory, so the same limit serves both. None is advice for a real deployment.
 
-| phase | shape | why that phase is the big one | fails in the phase (arm64) | limit | recovery |
+| phase | shape | why that phase is the big one | fails in the phase (Mac, arm64) | limit | recovery |
 |---|---|---|---|---|---|
 | step, W=1 and W=2 | 4,000 rows, then a batch joining 1,500 × 1,500 rows on one key | the join's 2.25M pairs are transient (summed to one row): ~1.4 GB allocated at skew 2,000, 19 MiB promoted | 24–512 MiB; finishes at 768 | 128 MiB | 1,536 MiB |
 | checkpoint | 200,000 rows over 20 journaled batches, one snapshot at batch 20; stream layout | each step is a twentieth of the state; the snapshot encodes all of it at once | 152–256 MiB (144 fails in a step; 264 gets past the snapshot) | 200 MiB | 1,536 MiB |
