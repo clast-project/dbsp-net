@@ -183,9 +183,43 @@ internal static class MemoryPressure
         }
     }
 
-    // Dies in the next collection; its finalizer measures and makes the next one.
+    /// <summary>Arm the next measurement from a finalizer, never throwing: an exception that leaves a
+    /// finalizer is a runtime fail-fast (an <see cref="OutOfMemoryException"/> prints "Out of memory." and
+    /// aborts, exit 134), and the sentinel runs exactly when the heap is fullest, after a caught step OOM
+    /// too (#92). A fresh sentinel (<paramref name="make"/>) is gen0, so every collection measures; if it
+    /// cannot be allocated, <paramref name="self"/> is re-registered instead, which allocates nothing on
+    /// the managed heap: it is no longer young, so it measures only when its generation is collected, and
+    /// then tries a fresh one again. Returns whether a fresh sentinel was made.</summary>
+    internal static bool Rearm(object self, Func<object> make)
+    {
+        try
+        {
+            _ = make();
+            return true;
+        }
+        catch
+        {
+            // Out of memory: fall back to the sentinel already in hand.
+        }
+
+        try
+        {
+            GC.ReRegisterForFinalize(self);
+        }
+        catch
+        {
+            // The finalization queue could not grow either: the level stays where it is (after an OOM, at
+            // or near Critical, the safe side), and the monitor stops rather than the process.
+        }
+
+        return false;
+    }
+
+    // Dies in the next collection; its finalizer measures and arms the next one.
     private sealed class Sentinel
     {
+        private static readonly Func<object> Make = () => new Sentinel();
+
         ~Sentinel()
         {
             if (Environment.HasShutdownStarted)
@@ -202,7 +236,7 @@ internal static class MemoryPressure
                 // Never let a measurement fault stop the monitor.
             }
 
-            _ = new Sentinel();
+            _ = Rearm(this, Make);
         }
     }
 

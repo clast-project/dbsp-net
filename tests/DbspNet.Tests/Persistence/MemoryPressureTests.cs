@@ -59,6 +59,52 @@ public class MemoryPressureTests
     public void Hysteresis_is_Felderas(int previous, int raw, int expected) =>
         Assert.Equal((PressureLevel)expected, MemoryPressure.Next((PressureLevel)previous, (PressureLevel)raw));
 
+    // #92: the sentinel's re-arm runs on the finalizer thread, where an escaping OutOfMemoryException is a
+    // runtime fail-fast ("Out of memory.", exit 134). It must not throw, and must fall back to re-registering
+    // the sentinel it has, so the monitor survives the allocation failure.
+    [Fact]
+    public void Rearm_survives_an_allocation_failure_and_keeps_the_sentinel_armed()
+    {
+        var made = new object();
+        Assert.True(MemoryPressure.Rearm(made, () => made));
+
+#pragma warning disable CA2201 // the exception a failed allocation throws
+        Assert.False(MemoryPressure.Rearm(new object(), () => throw new OutOfMemoryException()));
+#pragma warning restore CA2201
+
+        // The fallback re-registers: a sentinel whose fresh allocation always fails is finalized again.
+        FailingSentinel.Finalized = 0;
+        Arm();
+        for (var i = 0; i < 20 && Volatile.Read(ref FailingSentinel.Finalized) < 3; i++)
+        {
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+            GC.WaitForPendingFinalizers();
+        }
+
+        Assert.True(Volatile.Read(ref FailingSentinel.Finalized) >= 3, $"finalized {FailingSentinel.Finalized} times");
+        FailingSentinel.Stop = true;
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static void Arm() => _ = new FailingSentinel();
+    }
+
+    private sealed class FailingSentinel
+    {
+        internal static int Finalized;
+        internal static volatile bool Stop;
+
+        ~FailingSentinel()
+        {
+            Interlocked.Increment(ref Finalized);
+            if (!Stop)
+            {
+#pragma warning disable CA2201
+                _ = MemoryPressure.Rearm(this, () => throw new OutOfMemoryException());
+#pragma warning restore CA2201
+            }
+        }
+    }
+
     private static readonly string[] Sql =
     [
         "CREATE TABLE a (k INT NOT NULL, x BIGINT)",
