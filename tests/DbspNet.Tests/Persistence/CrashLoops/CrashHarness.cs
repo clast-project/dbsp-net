@@ -704,7 +704,7 @@ internal sealed class CrashHarness : IDisposable
     }
 
     /// <summary>The dotnet host to run the test assembly with: the one running this test.</summary>
-    private static string DotnetHost =>
+    internal static string DotnetHost =>
         System.Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } host ? host
         : System.Environment.ProcessPath is { } p && Path.GetFileNameWithoutExtension(p) == "dotnet" ? p
         : "dotnet";

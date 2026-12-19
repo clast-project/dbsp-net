@@ -59,6 +59,79 @@ public class MemoryPressureTests
     public void Hysteresis_is_Felderas(int previous, int raw, int expected) =>
         Assert.Equal((PressureLevel)expected, MemoryPressure.Next((PressureLevel)previous, (PressureLevel)raw));
 
+    // #92: the sentinel's re-arm runs on the finalizer thread, where an escaping OutOfMemoryException is a
+    // runtime fail-fast ("Out of memory.", exit 134). It must not throw, and must fall back to re-registering
+    // the sentinel it has, so the monitor survives the allocation failure.
+    [Fact]
+    public void Rearm_survives_an_allocation_failure_and_keeps_the_sentinel_armed()
+    {
+        var made = new object();
+        Assert.True(MemoryPressure.Rearm(made, () => made));
+
+#pragma warning disable CA2201 // the exception a failed allocation throws
+        Assert.False(MemoryPressure.Rearm(new object(), () => throw new OutOfMemoryException()));
+#pragma warning restore CA2201
+
+        // The fallback re-registers: a sentinel whose fresh allocation always fails is finalized again.
+        FailingSentinel.Finalized = 0;
+        Arm();
+        for (var i = 0; i < 20 && Volatile.Read(ref FailingSentinel.Finalized) < 3; i++)
+        {
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+            GC.WaitForPendingFinalizers();
+        }
+
+        Assert.True(Volatile.Read(ref FailingSentinel.Finalized) >= 3, $"finalized {FailingSentinel.Finalized} times");
+        FailingSentinel.Stop = true;
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static void Arm() => _ = new FailingSentinel();
+    }
+
+    // #92 through the production finalizer: a child whose real sentinel cannot allocate its successor exits
+    // cleanly and keeps measuring (SentinelOomChild). The child's own process: the monitor is process-wide,
+    // and a regression aborts the process.
+    [Fact]
+    public async Task The_real_sentinel_survives_a_failing_rearm_in_a_child_process()
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo(CrashLoops.CrashHarness.DotnetHost)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        psi.ArgumentList.Add(typeof(MemoryPressureTests).Assembly.Location);
+        psi.ArgumentList.Add("sentinel-oom-child");
+        foreach (var key in psi.Environment.Keys.Where(k => k.StartsWith("DBSPNET_", StringComparison.Ordinal)).ToList())
+        {
+            psi.Environment.Remove(key); // the forced lanes pin the level, which turns the monitor off
+        }
+
+        using var child = System.Diagnostics.Process.Start(psi)!;
+        var stdout = child.StandardOutput.ReadToEndAsync();
+        var stderr = child.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        await child.WaitForExitAsync(timeout.Token);
+        Assert.True(child.ExitCode == 0, $"exit {child.ExitCode}: {await stdout} {await stderr}");
+    }
+
+    private sealed class FailingSentinel
+    {
+        internal static int Finalized;
+        internal static volatile bool Stop;
+
+        ~FailingSentinel()
+        {
+            Interlocked.Increment(ref Finalized);
+            if (!Stop)
+            {
+#pragma warning disable CA2201
+                _ = MemoryPressure.Rearm(this, () => throw new OutOfMemoryException());
+#pragma warning restore CA2201
+            }
+        }
+    }
+
     private static readonly string[] Sql =
     [
         "CREATE TABLE a (k INT NOT NULL, x BIGINT)",
