@@ -161,6 +161,7 @@ public sealed class OutputFromBlocksTests : IDisposable
         }
 
         var headroom = DbspNet.Core.Configuration.DbspNetSettings.Current.OutputNativeHeadroomMib << 20;
+        long bagResident = 0, bagEstimate = 0;
         foreach (var (room, native) in new[] { (headroom + 1, false), (4L << 30, true) })
         {
             Room(room);
@@ -173,6 +174,26 @@ public sealed class OutputFromBlocksTests : IDisposable
             await runner.RunBatchAsync();
             Assert.Equal(Views.Length, runner.ViewBlockWrites);
             Assert.Equal(native, runner.LastViewBuildNative);
+
+            // The decision is given the estimate times the build's weight expansion: the bag's rows have
+            // multiplicities above one, and each copy is a row of the output.
+            var (resident, expansion, estimate, _) = runner.ViewBuildEstimates["bag"];
+            bagResident = resident;
+            bagEstimate = estimate;
+            Assert.True(expansion > 1, $"bag expansion {expansion}");
+            Assert.Equal((long)(resident * expansion), estimate);
+            if (workers == 1)
+            {
+                var bag = runner.Program!.Outputs["bag"].CurrentView;
+                long copies = 0;
+                foreach (var (_, w) in bag)
+                {
+                    copies += w.Value;
+                }
+
+                Assert.Equal((double)copies / bag.Count, expansion, 9);
+            }
+
             foreach (var o in outputs)
             {
                 await o.DisposeAsync();
@@ -184,6 +205,25 @@ public sealed class OutputFromBlocksTests : IDisposable
         foreach (var view in Views)
         {
             Assert.True(Same(await ReadSink(Dir("native", view)), await ReadSink(Dir("managed", view))), view);
+        }
+
+        // Room for the bag's estimate counted once, not for its expanded rows: managed.
+        var factor = DbspNet.Core.Configuration.DbspNetSettings.Current.OutputNativeFactor;
+        Room(headroom + (long)(factor * (bagResident + bagEstimate) / 2));
+        {
+            var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
+            var live = new List<object?[]>();
+            versions.Add(NextVersion(new Random(7), live, 40));
+            var (runner, outputs) = await Runner("tight", versions, workers);
+            await runner.RunBatchAsync();
+            Assert.Equal((bagResident, bagEstimate), (runner.ViewBuildEstimates["bag"].Resident, runner.ViewBuildEstimates["bag"].Estimate));
+            Assert.False(runner.ViewBuildEstimates["bag"].Native);
+            foreach (var o in outputs)
+            {
+                await o.DisposeAsync();
+            }
+
+            runner.ParallelProgram?.Dispose();
         }
     }
 

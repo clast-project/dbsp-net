@@ -86,6 +86,9 @@ internal abstract class RunnerProgram
     /// nothing (docs/design-memory-limits.md §6.3); null if even that could not be allocated.</summary>
     public abstract DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes);
 
+    /// <summary>The circuit's fault, once it has poisoned itself; otherwise null.</summary>
+    public abstract Exception? CircuitFault { get; }
+
     /// <summary>Release the program's threads (a parallel program's workers); a no-op when serial.</summary>
     public virtual void Dispose()
     {
@@ -113,6 +116,8 @@ internal abstract class RunnerProgram
 
         public override DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes) =>
             program.Circuit.OutputBudgetExceeded(oom, view, viewBytes);
+
+        public override Exception? CircuitFault => program.Circuit.Fault;
 
         public override ValueTask SaveCheckpointAsync(
             object store, IReadOnlyList<SourceCheckpoint> offsets, CancellationToken cancellationToken) =>
@@ -178,6 +183,8 @@ internal abstract class RunnerProgram
 
         public override DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes) =>
             program.Circuit.OutputBudgetExceeded(oom, view, viewBytes);
+
+        public override Exception? CircuitFault => program.Circuit.Fault;
 
         public override ValueTask SaveCheckpointAsync(
             object store, IReadOnlyList<SourceCheckpoint> offsets, CancellationToken cancellationToken) =>

@@ -114,4 +114,30 @@ public sealed class CgroupMemoryTests : IDisposable
         Assert.True(ViewArrow.NativeFor(fits, forced: true, heapLimit: true, _dir, factor, headroom));
         Assert.False(ViewArrow.NativeFor(0, forced: false, heapLimit: true, cgroup: null, factor, headroom));
     }
+
+    /// <summary>
+    /// The process's directory is its <c>0::</c> path resolved against the cgroup2 mount in mountinfo: under a
+    /// private namespace the path is "/" at the mount; a container that shares the host's namespace but mounts
+    /// only its own subtree sees its full path, whose mount root is stripped; a mount of the whole hierarchy
+    /// takes the full path; a path under no cgroup2 mount is unknown; with no cgroup2 mount listed, the usual
+    /// mount point. Cgroup v1 lines are ignored.
+    /// </summary>
+    [Fact]
+    public void ResolveDirectory_IsThePathUnderTheCgroup2MountsRoot()
+    {
+        const string v1 = "35 25 0:30 / /sys/fs/cgroup/memory rw,nosuid - cgroup cgroup rw,memory";
+        static string Mount(string root, string point) => $"36 25 0:31 {root} {point} rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw";
+
+        Assert.Equal("/sys/fs/cgroup", CgroupMemory.ResolveDirectory(["0::/"], [v1, Mount("/", "/sys/fs/cgroup")]));
+        Assert.Equal("/sys/fs/cgroup",
+            CgroupMemory.ResolveDirectory(["0::/system.slice/docker-ab.scope"], [Mount("/system.slice/docker-ab.scope", "/sys/fs/cgroup")]));
+        Assert.Equal("/sys/fs/cgroup/inner",
+            CgroupMemory.ResolveDirectory(["0::/system.slice/docker-ab.scope/inner"], [Mount("/system.slice/docker-ab.scope", "/sys/fs/cgroup")]));
+        Assert.Equal(Path.Combine("/sys/fs/cgroup", "system.slice/dbspnet.service"),
+            CgroupMemory.ResolveDirectory(["1:name=systemd:/x", "0::/system.slice/dbspnet.service"], [Mount("/", "/sys/fs/cgroup")]));
+        Assert.Null(CgroupMemory.ResolveDirectory(["0::/other.slice/x"], [Mount("/system.slice/docker-ab.scope", "/sys/fs/cgroup")]));
+        Assert.Null(CgroupMemory.ResolveDirectory(["0::/system.slice/docker-abc"], [Mount("/system.slice/docker-ab", "/sys/fs/cgroup")]));
+        Assert.Equal(Path.Combine("/sys/fs/cgroup", "a"), CgroupMemory.ResolveDirectory(["0::/a"], [v1]));
+        Assert.Null(CgroupMemory.ResolveDirectory(["1:memory:/a"], [Mount("/", "/sys/fs/cgroup")]));
+    }
 }

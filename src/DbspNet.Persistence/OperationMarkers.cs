@@ -86,18 +86,24 @@ public static class OperationMarkers
         var found = new List<(string, string)>();
         foreach (var key in (string[])[Checkpoint, Restore])
         {
-            if (!await fs.ExistsAsync(key, cancellationToken).ConfigureAwait(false))
-            {
-                continue;
-            }
-
             byte[] bytes;
             try
             {
+                if (!await fs.ExistsAsync(key, cancellationToken).ConfigureAwait(false))
+                {
+                    continue;
+                }
+
                 bytes = await fs.ReadAllBytesAsync(key, cancellationToken).ConfigureAwait(false);
             }
             catch (FileNotFoundException)
             {
+                continue;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // A marker that is there but cannot be read is still reported, and never blocks the restore.
+                found.Add((key, Unreadable(key, e)));
                 continue;
             }
 
@@ -125,6 +131,10 @@ public static class OperationMarkers
                 $"the process (pid {m.Pid}) ended during the {what} of {(m.Tick >= 0 ? "tick " + m.Tick.ToString(CultureInfo.InvariantCulture) : "an unknown tick")} (started {m.Time}); cause unknown")
             : $"a process ended during a {what} (its marker '{key}' is unreadable); cause unknown";
     }
+
+    /// <summary>The line a leftover marker <paramref name="key"/> that could not be read is reported as.</summary>
+    internal static string Unreadable(string key, Exception e) =>
+        $"a process ended during a {(key == Restore ? "restore" : "checkpoint")} (its marker '{key}' could not be read: {e.GetType().Name}: {e.Message}); cause unknown";
 
     private sealed record Marker(long Tick, string Time, int Pid);
 }

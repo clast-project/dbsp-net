@@ -52,12 +52,14 @@ internal static class ViewArrow
     /// layout, or a row's count is negative on some worker (the workers' integrals must then be
     /// summed, which takes rows).
     /// </summary>
-    /// <param name="native">Native buffers, or managed; null: <see cref="Native"/>.</param>
+    /// <param name="native">Native buffers or managed, given the build's weight expansion (output rows per
+    /// stored entry, at least 1: an entry of weight w is w rows); null: <see cref="Native"/>.</param>
     public static ViewBatches? TryBuild(
-        Schema schema, IReadOnlyList<BlockedIndexedTrace> shards, int batchRows = 0, bool? native = null)
+        Schema schema, IReadOnlyList<BlockedIndexedTrace> shards, int batchRows = 0, Func<double, bool>? native = null)
     {
         var blocks = new List<TraceBlock>();
         var indexes = new List<int>();
+        long stored = 0;
         foreach (var shard in shards)
         {
             if (shard.StreamEntries() is not { } entries)
@@ -72,6 +74,7 @@ internal static class ViewArrow
                     return null;
                 }
 
+                stored++;
                 for (var k = 0; k < weight; k++)
                 {
                     blocks.Add(body);
@@ -85,23 +88,33 @@ internal static class ViewArrow
         blocks.Clear();
         indexes.Clear();
         var batches = new List<RecordBatch>();
-        var memory = new NativeBuffers(native ?? Native);
-        for (var from = 0; from < all.Count; from += batchRows)
+        var memory = new NativeBuffers(native is null ? Native : native(stored == 0 ? 1.0 : Math.Max(1.0, (double)all.Count / stored)));
+        try
         {
-            var to = Math.Min(all.Count, from + batchRows);
-            var arrays = new IArrowArray[schema.FieldsList.Count];
-            for (var c = 0; c < arrays.Length; c++)
+            for (var from = 0; from < all.Count; from += batchRows)
             {
-                if (Column(schema.FieldsList[c].DataType, all, c, from, to, memory) is not { } array)
+                var to = Math.Min(all.Count, from + batchRows);
+                var arrays = new IArrowArray[schema.FieldsList.Count];
+                for (var c = 0; c < arrays.Length; c++)
                 {
-                    memory.Dispose();
-                    return null;
+                    if (Column(schema.FieldsList[c].DataType, all, c, from, to, memory) is not { } array)
+                    {
+                        memory.Dispose();
+                        return null;
+                    }
+
+                    arrays[c] = array;
                 }
 
-                arrays[c] = array;
+                batches.Add(new RecordBatch(schema, arrays, to - from));
             }
-
-            batches.Add(new RecordBatch(schema, arrays, to - from));
+        }
+        catch
+        {
+            // An out-of-memory (or any failure) part way: free the native buffers already taken, or a retry in
+            // place would start with them still held (docs/design-memory-limits.md §6.4).
+            memory.Dispose();
+            throw;
         }
 
         return new ViewBatches(batches, all, memory);

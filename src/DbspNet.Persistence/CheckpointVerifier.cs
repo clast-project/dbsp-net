@@ -100,9 +100,23 @@ public static class CheckpointVerifier
         {
             if (all.Contains(key))
             {
-                await Check(report, key, async () =>
-                    report.Notes.Add(OperationMarkers.Describe(key, await fs.ReadAllBytesAsync(key, cancellationToken).ConfigureAwait(false))
-                        + " (or one is running now)")).ConfigureAwait(false);
+                // A note either way, never a problem: a marker that vanished since the listing was an operation
+                // that finished; one that cannot be read is still a marker.
+                string note;
+                try
+                {
+                    note = OperationMarkers.Describe(key, await fs.ReadAllBytesAsync(key, cancellationToken).ConfigureAwait(false));
+                }
+                catch (FileNotFoundException)
+                {
+                    continue;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    note = OperationMarkers.Unreadable(key, e);
+                }
+
+                report.Notes.Add(note + " (or one is running now)");
             }
         }
 

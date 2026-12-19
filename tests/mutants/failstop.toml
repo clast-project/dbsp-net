@@ -454,11 +454,11 @@ expect  = "killed"
 id      = "failstop-commit-after-failed-output-write"
 file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
 find    = """
-        // Behind until every output has been written: a commit in between is refused.
+        // setup, so that a failure there (an out-of-memory included) blocks commits too.
         _outputWriteFailed = true;
 """
 replace = """
-        // Behind until every output has been written: a commit in between is refused.
+        // setup, so that a failure there (an out-of-memory included) blocks commits too.
         _outputWriteFailed = Environment.ProcessorCount < 0;
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"

@@ -179,7 +179,8 @@ public static class CgroupMemory
     private static long? ParseLong(string text) =>
         long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n : null;
 
-    // The process's cgroup v2 directory: "0::<path>" in /proc/self/cgroup, under the mount root.
+    // The process's cgroup v2 directory: "0::<path>" in /proc/self/cgroup, resolved against the cgroup2 mount
+    // in /proc/self/mountinfo.
     private static string? FindProcessDirectory()
     {
         if (!OperatingSystem.IsLinux())
@@ -189,20 +190,80 @@ public static class CgroupMemory
 
         try
         {
-            foreach (var line in File.ReadLines("/proc/self/cgroup"))
-            {
-                if (line.StartsWith("0::", StringComparison.Ordinal))
-                {
-                    var relative = line[3..].Trim().TrimStart('/');
-                    return relative.Length == 0 ? MountRoot : Path.Combine(MountRoot, relative);
-                }
-            }
+            return ResolveDirectory(File.ReadLines("/proc/self/cgroup"), File.ReadLines("/proc/self/mountinfo"));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// The cgroup v2 directory of a process whose <c>/proc/self/cgroup</c> is <paramref name="cgroup"/> and whose
+    /// <c>/proc/self/mountinfo</c> is <paramref name="mountinfo"/>. The path in <c>0::&lt;path&gt;</c> is relative to
+    /// the hierarchy's root; a cgroup2 mount shows a subtree of it (its root, field 4) at a mount point (field 5).
+    /// A container that shares the host's cgroup namespace but mounts only its own subtree sees its full path
+    /// there with that subtree mounted at <c>/sys/fs/cgroup</c>: the mount's root is stripped from the path. Null
+    /// when the path is not under any cgroup2 mount. With no cgroup2 mount listed, the usual mount point.
+    /// </summary>
+    internal static string? ResolveDirectory(IEnumerable<string> cgroup, IEnumerable<string> mountinfo)
+    {
+        string? path = null;
+        foreach (var line in cgroup)
+        {
+            if (line.StartsWith("0::", StringComparison.Ordinal))
+            {
+                path = line[3..].Trim();
+                break;
+            }
+        }
+
+        if (path is null)
+        {
+            return null;
+        }
+
+        var mounts = new List<(string Root, string Point)>();
+        foreach (var line in mountinfo)
+        {
+            var dash = line.IndexOf(" - ", StringComparison.Ordinal);
+            if (dash < 0 || !line.AsSpan(dash + 3).StartsWith("cgroup2 ", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var fields = line[..dash].Split(' ');
+            if (fields.Length >= 5)
+            {
+                mounts.Add((fields[3], fields[4]));
+            }
+        }
+
+        if (mounts.Count == 0)
+        {
+            mounts.Add(("/", MountRoot));
+        }
+
+        // The deepest mount root the path lies under.
+        (string Root, string Point)? best = null;
+        foreach (var mount in mounts)
+        {
+            var root = mount.Root.TrimEnd('/');
+            if ((path == root || path.StartsWith(root + "/", StringComparison.Ordinal) || root.Length == 0)
+                && (best is null || root.Length > best.Value.Root.TrimEnd('/').Length))
+            {
+                best = mount;
+            }
+        }
+
+        if (best is not { } chosen)
+        {
+            return null;
+        }
+
+        var relative = path[chosen.Root.TrimEnd('/').Length..].TrimStart('/');
+        return relative.Length == 0 ? chosen.Point : Path.Combine(chosen.Point, relative);
     }
 
     /// <summary>

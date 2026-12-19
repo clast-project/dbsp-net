@@ -61,6 +61,13 @@ public sealed class ProgramRunner
         public ZSetBuilder<StructuralRow, Z64> Pending { get; set; } = new();
 
         public bool Written { get; set; }
+
+        /// <summary>Changes taken from <see cref="Pending"/> for a write that failed before the sink was
+        /// called: the sink never saw them, so the retry sends them, merged with what came since.</summary>
+        public List<ZSet<StructuralRow, Z64>> Unsent { get; } = [];
+
+        /// <summary>Whether the current write has called the sink: a failure after that leaves the sink unknown.</summary>
+        public bool Handed { get; set; }
     }
 
     // Changelog-mode outputs (docs/design-connectors.md, "Exactly-once"): each one's change since its
@@ -1013,6 +1020,13 @@ public sealed class ProgramRunner
     /// <summary>Whether the last full write from a view's blocks used native buffers (tests; D2).</summary>
     internal bool? LastViewBuildNative { get; private set; }
 
+    /// <summary>Each view's last full write from blocks: its resident-bytes estimate, the build's weight expansion,
+    /// the estimate the native decision was given, and the decision (tests; D2).</summary>
+    internal Dictionary<string, (long Resident, double Expansion, long Estimate, bool Native)> ViewBuildEstimates { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>Called with the view's name just before an incremental write calls its sink (tests).</summary>
+    internal Action<string>? BeforeSinkCall { get; set; }
+
     /// <summary>Write each output for the batch drained so far: the full view (Truncate), its net
     /// change (Incremental), or its change rows (Changelog: the batch is journaled first, and any
     /// batches a restore replayed that the sink lacks go out first, under their own ids). Call after
@@ -1021,40 +1035,24 @@ public sealed class ProgramRunner
     {
         ThrowIfPoisoned();
         var tick = _program.TickCount;
-        if (_changelog.Count > 0)
-        {
-            // No restore in this process: the engine started from nothing, so the sinks drop what an
-            // earlier run wrote. Before the journal append: a restart that finds the batch journaled
-            // resumes the sinks as they are, and would keep those rows.
-            await ResumeChangelogsAsync(fresh: true, cancellationToken).ConfigureAwait(false);
 
-            // Journal first: a crash after a changelog write and before the snapshot must find the
-            // batch's ticks in the journal, or the restart would read the sources afresh and could
-            // cut the batch at another tick than the id the sink recorded.
-            if (Journaling)
-            {
-                await AppendJournalAsync(cancellationToken).ConfigureAwait(false);
-            }
-        }
-
-        // This batch's changes join each changelog output's queue under this tick before anything is
-        // written: whichever write fails, every batch keeps its id. (A retry through RunBatchAsync drains
-        // first, and would otherwise merge a batch still pending into the next one, under its id.)
-        QueuePendingChangelogs(tick);
-
-        // Behind until every output has been written: a commit in between is refused.
+        // Behind until every output has been written: a commit in between is refused. Set before the changelog
+        // setup, so that a failure there (an out-of-memory included) blocks commits too.
         _outputWriteFailed = true;
         string? writing = null;
         RunnerOutput? writingOutput = null;
         try
         {
+            await PrepareChangelogsAsync(tick, cancellationToken).ConfigureAwait(false);
             await WriteEachOutputAsync(tick, (view, output) => (writing, writingOutput) = (view, output), cancellationToken).ConfigureAwait(false);
         }
-        catch (DbspNet.Core.Circuit.DbspMemoryBudgetException e) when (e.Phase != DbspNet.Core.Circuit.MemoryBudgetPhase.OutputWrite)
+        catch (Exception e) when (_program.CircuitFault is not null
+            && (e is DbspNet.Core.Circuit.DbspMemoryBudgetException || DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null))
         {
-            // The circuit mapped it, and poisoned itself: a parallel program's output decode runs as a data-parallel
-            // job on its workers, and a failed job aborts them for good. So the runner is poisoned too: the one
-            // output-write out-of-memory that does (docs/design-memory-limits.md §6.4).
+            // The circuit faulted during the write and poisoned itself: a parallel program's output decode runs as a
+            // data-parallel job on its workers, and a failed job aborts them for good (with its budget error, or the
+            // original out-of-memory if even that could not be built). The circuit cannot run again, so the runner is
+            // poisoned too: the one output-write out-of-memory that does (docs/design-memory-limits.md §6.4).
             Poison(e);
             throw;
         }
@@ -1102,6 +1100,32 @@ public sealed class ProgramRunner
         }
     }
 
+    // Before any view is written: resume the changelog sinks and journal the batch, then queue each changelog
+    // output's pending change under this tick.
+    private async ValueTask PrepareChangelogsAsync(long tick, CancellationToken cancellationToken)
+    {
+        if (_changelog.Count > 0)
+        {
+            // No restore in this process: the engine started from nothing, so the sinks drop what an
+            // earlier run wrote. Before the journal append: a restart that finds the batch journaled
+            // resumes the sinks as they are, and would keep those rows.
+            await ResumeChangelogsAsync(fresh: true, cancellationToken).ConfigureAwait(false);
+
+            // Journal first: a crash after a changelog write and before the snapshot must find the
+            // batch's ticks in the journal, or the restart would read the sources afresh and could
+            // cut the batch at another tick than the id the sink recorded.
+            if (Journaling)
+            {
+                await AppendJournalAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        // This batch's changes join each changelog output's queue under this tick before anything is
+        // written: whichever write fails, every batch keeps its id. (A retry through RunBatchAsync drains
+        // first, and would otherwise merge a batch still pending into the next one, under its id.)
+        QueuePendingChangelogs(tick);
+    }
+
     // Write every output in turn; `writing` is told which view each write is for, before it starts.
     private async ValueTask WriteEachOutputAsync(long tick, Action<string, RunnerOutput> writing, CancellationToken cancellationToken)
     {
@@ -1135,13 +1159,16 @@ public sealed class ProgramRunner
                 {
                     await WriteIncrementalAsync(connector, output, incremental, tick, cancellationToken).ConfigureAwait(false);
                 }
-                catch
+                catch when (incremental.Handed)
                 {
-                    // The change handed to the sink is gone from Pending, and the sink may hold part of
-                    // it: the next write carries the whole view, which the sink takes as a first write
-                    // (IOutputConnector.ApplyChangesAsync). The engine's state is intact; no poison.
+                    // The sink may hold part of the change: the next write carries the whole view, which the
+                    // sink takes as a first write (IOutputConnector.ApplyChangesAsync). The engine's state is
+                    // intact; no poison. A failure before the sink was called (an out-of-memory building the
+                    // change, say) keeps the change in Unsent instead: the sink saw nothing, and expects a
+                    // delta next (docs/design-memory-limits.md §6.4).
                     incremental.Written = false;
                     incremental.Pending = new ZSetBuilder<StructuralRow, Z64>();
+                    incremental.Unsent.Clear();
                     throw;
                 }
 
@@ -1205,17 +1232,58 @@ public sealed class ProgramRunner
         {
             if (changelog.HasPending)
             {
+                // Room first, and the fresh builder: once Build has consumed Pending, nothing may fail to
+                // allocate before the change is queued (docs/design-memory-limits.md §6.4).
+                changelog.Replayed.EnsureCapacity(changelog.Replayed.Count + 1);
+                var fresh = new ZSetBuilder<StructuralRow, Z64>();
                 changelog.Replayed.Enqueue((tick, changelog.Pending.Build()));
-                changelog.Pending = new ZSetBuilder<StructuralRow, Z64>();
+                changelog.Pending = fresh;
                 changelog.HasPending = false;
             }
         }
+    }
+
+    // The change to send: what earlier failed writes took and never sent, then Pending, merged into one. Pending
+    // is swapped for a fresh builder before anything else allocates, and Unsent changes only once the merge is
+    // built, so an out-of-memory anywhere here loses nothing.
+    private static ZSet<StructuralRow, Z64> TakeUnsentChange(IncrementalOutput incremental)
+    {
+        var unsent = incremental.Unsent;
+        unsent.EnsureCapacity(unsent.Count + 1);
+        var fresh = new ZSetBuilder<StructuralRow, Z64>();
+        var pending = incremental.Pending.Build();
+        incremental.Pending = fresh;
+        if (pending.Count > 0)
+        {
+            unsent.Add(pending);
+        }
+
+        if (unsent.Count <= 1)
+        {
+            return unsent.Count == 0 ? ZSet<StructuralRow, Z64>.Empty : unsent[0];
+        }
+
+        var merged = new ZSetBuilder<StructuralRow, Z64>();
+        foreach (var change in unsent)
+        {
+            foreach (var (row, weight) in change)
+            {
+                merged.Add(row, weight);
+            }
+        }
+
+        var built = merged.Build();
+        unsent.Clear();
+        unsent.Add(built);
+        return built;
     }
 
     private async ValueTask WriteIncrementalAsync(
         IOutputConnector connector, RunnerOutput output, IncrementalOutput incremental, long tick,
         CancellationToken cancellationToken)
     {
+        incremental.Handed = false;
+
         // The first write in this process carries the whole view (the connector truncates
         // the sink first); later writes carry the net change since the previous one.
         // A full write of a view held as blocks, to a sink that takes block entries as keys: Arrow
@@ -1226,8 +1294,17 @@ public sealed class ProgramRunner
             var ba0 = OutputTrace is null ? 0 : GC.GetTotalAllocatedBytes(precise: true);
             // Native or managed for this view (docs/design-memory-limits.md, D2): in a cgroup, native only if the
             // view's estimate fits the cgroup's free room with a margin.
-            var native = DbspNet.Persistence.Blocks.ViewArrow.NativeFor(output.ResidentBytes);
-            if (DbspNet.Persistence.Blocks.ViewArrow.TryBuild(ArrowSchemaBridge.ToArrow(output.Schema), traces, native: native) is { } built)
+            // The estimate counts each stored entry once; the build writes an entry of weight w as w rows.
+            var resident = output.ResidentBytes;
+            if (DbspNet.Persistence.Blocks.ViewArrow.TryBuild(
+                ArrowSchemaBridge.ToArrow(output.Schema), traces,
+                native: expansion =>
+                {
+                    var estimate = (long)Math.Min(4e18, resident * expansion);
+                    var decided = DbspNet.Persistence.Blocks.ViewArrow.NativeFor(estimate);
+                    ViewBuildEstimates[connector.ViewName] = (resident, expansion, estimate, decided);
+                    return decided;
+                }) is { } built)
             {
                 LastViewBuildNative = built.Native;
                 // The batches' buffers are native and freed as soon as the sink has written them.
@@ -1235,6 +1312,8 @@ public sealed class ProgramRunner
                 var buildTicks = Stopwatch.GetTimestamp() - b0;
                 var ba1 = OutputTrace is null ? 0 : GC.GetTotalAllocatedBytes(precise: true);
                 var bw0 = Stopwatch.GetTimestamp();
+                BeforeSinkCall?.Invoke(connector.ViewName);
+                incremental.Handed = true;
                 await blocks.ApplyViewAsync(built.Batches, built.Entries, tick, cancellationToken).ConfigureAwait(false);
                 if (OutputTrace is { } blockTrace)
                 {
@@ -1252,16 +1331,18 @@ public sealed class ProgramRunner
         var m0 = Stopwatch.GetTimestamp();
         var a0 = OutputTrace is null ? 0 : GC.GetTotalAllocatedBytes(precise: true);
         // The first write streams the view (a lazily restored view is never read into memory).
-        var source = incremental.Written ? incremental.Pending.Build() : output.EnumerateView();
+        var source = incremental.Written ? TakeUnsentChange(incremental) : output.EnumerateView();
         var a1 = OutputTrace is null ? 0 : GC.GetTotalAllocatedBytes(precise: true);
         var changes = incremental.Written
             ? ArrowExtensions.ToArrowChanges(output.Schema, (ZSet<StructuralRow, Z64>)source)
             : ArrowExtensions.ToArrowChanges(output.Schema, source);
-        incremental.Pending = new ZSetBuilder<StructuralRow, Z64>();
         var matTicks = Stopwatch.GetTimestamp() - m0;
         var a2 = OutputTrace is null ? 0 : GC.GetTotalAllocatedBytes(precise: true);
 
         var w0 = Stopwatch.GetTimestamp();
+        BeforeSinkCall?.Invoke(connector.ViewName);
+        incremental.Handed = true;
+        incremental.Unsent.Clear();
         await connector.ApplyChangesAsync(changes.Inserts, changes.InsertKeys, changes.Deletes, tick, cancellationToken)
             .ConfigureAwait(false);
         if (OutputTrace is { } outputTrace)

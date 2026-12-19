@@ -171,10 +171,22 @@ public sealed class SnapshotCheckpointStore : ICheckpointStore, IParallelCheckpo
     public string? LastLeftoverMarker { get; private set; }
 
     // Before a restore: log and count each marker a process left behind, then remove it, so it is reported once.
+    private readonly HashSet<string> _reportedMarkers = new(StringComparer.Ordinal);
+
     private async ValueTask ReportLeftoversAsync(CancellationToken cancellationToken)
     {
         foreach (var (key, message) in await OperationMarkers.FindLeftoversAsync(_fs, cancellationToken).ConfigureAwait(false))
         {
+            // A marker this store already reported and could not remove (a read-only store, say) is the same
+            // marker again, not another ended process: reported and counted once.
+            lock (_reportedMarkers)
+            {
+                if (!_reportedMarkers.Add(key + "\n" + message))
+                {
+                    continue;
+                }
+            }
+
             Console.Error.WriteLine("dbspnet: " + message);
             LastLeftoverMarker = message;
             Interlocked.Increment(ref _leftoverMarkers);

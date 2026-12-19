@@ -913,20 +913,30 @@ public sealed class MemoryBudgetTests : IDisposable
     /// a data-parallel job that aborts its workers for good) has poisoned the circuit already, so the runner is
     /// poisoned too: the one output-write out-of-memory that is not retried in place.
     /// </summary>
-    [Fact]
-    public async Task OutputWrite_BudgetErrorTheCircuitRaised_PoisonsTheRunner()
+    /// <remarks>With <paramref name="raw"/> the circuit could not build its report and rethrew the original
+    /// out-of-memory: the circuit's fault, not the exception's type, decides.</remarks>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OutputWrite_BudgetErrorTheCircuitRaised_PoisonsTheRunner(bool raw)
     {
         var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>(Versions().Take(1));
         Assert.True(SqlProgram.TryCompileParallel(ProgramSql, Views, 2, out var parallel, ArrowSqlSnapshotCodecs.Instance));
         var sink = new FlakyIncrementalSink("totals") { FailOnWrite = 2 };
-        sink.Failure = () => parallel!.Circuit.BudgetExceeded(MemoryBudgetPhase.DataParallelJob, new OutOfMemoryException("injected: decode"))!;
+        sink.Failure = () =>
+        {
+            var oom = new OutOfMemoryException("injected: decode");
+            var mapped = parallel!.Circuit.BudgetExceeded(MemoryBudgetPhase.DataParallelJob, oom)!;
+            return raw ? oom : mapped;
+        };
         var r = await ProgramRunner.CreateAsync(parallel!, [new FakeInputConnector("t", TwoInts(), versions)], [sink]);
         try
         {
             await r.RunBatchAsync();
             versions.Add(Versions()[1]);
-            var e = await Assert.ThrowsAsync<DbspMemoryBudgetException>(async () => await r.RunBatchAsync());
-            Assert.Equal(MemoryBudgetPhase.DataParallelJob, e.Phase);
+            var e = await Assert.ThrowsAnyAsync<Exception>(async () => await r.RunBatchAsync());
+            Assert.Equal(raw ? typeof(OutOfMemoryException) : typeof(DbspMemoryBudgetException), e.GetType());
+            Assert.NotNull(parallel!.Circuit.Fault);
             Assert.True(r.Poisoned);
             Assert.Same(e, r.Fault);
             await Assert.ThrowsAsync<DbspPoisonedException>(async () => await r.RunBatchAsync());
@@ -934,6 +944,67 @@ public sealed class MemoryBudgetTests : IDisposable
         finally
         {
             parallel!.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// §6.4: an out-of-memory after the change was taken from the pending builder but before the sink was called
+    /// (building the Arrow change, say) loses nothing: the sink saw no call, so it still expects a delta, and the
+    /// retry sends the kept change merged with the next batch's. (Resetting to a whole-view write here would
+    /// hand a sink that never failed the whole view as a delta: duplicates.) Serial and parallel.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task OutputWrite_OutOfMemoryBeforeTheSinkCall_KeepsTheChange(int workers)
+    {
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>(Versions().Take(1));
+        var sink = new FlakyIncrementalSink("totals");
+        CompiledProgram? serial = null;
+        ParallelCompiledProgram? parallel = null;
+        ProgramRunner r;
+        if (workers == 0)
+        {
+            serial = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+            r = await ProgramRunner.CreateAsync(serial, [new FakeInputConnector("t", TwoInts(), versions)], [sink]);
+        }
+        else
+        {
+            Assert.True(SqlProgram.TryCompileParallel(ProgramSql, Views, workers, out parallel, ArrowSqlSnapshotCodecs.Instance));
+            r = await ProgramRunner.CreateAsync(parallel!, [new FakeInputConnector("t", TwoInts(), versions)], [sink]);
+        }
+
+        try
+        {
+            await r.RunBatchAsync();
+            Assert.Equal(1, sink.FirstWrites);
+
+            // Twice in a row, so the retry merges two kept changes with the third batch's.
+            var failures = 2;
+            r.BeforeSinkCall = _ =>
+            {
+                if (failures-- > 0)
+                {
+                    throw new OutOfMemoryException("injected: building the change");
+                }
+            };
+            versions.Add(Versions()[1]);
+            var e = await Assert.ThrowsAsync<DbspMemoryBudgetException>(async () => await r.RunBatchAsync());
+            Assert.Equal(MemoryBudgetPhase.OutputWrite, e.Phase);
+            versions.Add(Versions()[2]);
+            await Assert.ThrowsAsync<DbspMemoryBudgetException>(async () => await r.RunBatchAsync());
+            Assert.False(r.Poisoned);
+
+            versions.Add(Versions()[3]);
+            await r.RunBatchAsync();
+            var view = serial?.Outputs["totals"].CurrentView ?? parallel!.Outputs["totals"].CurrentView;
+            Assert.True(sink.Rows.Equals(view), $"sink {Show(sink.Rows)}\nview {Show(view)}");
+            Assert.Equal(1, sink.FirstWrites);
+            AssertOracle(v => serial?.Outputs[v].CurrentView ?? parallel!.Outputs[v].CurrentView, through: 4);
+        }
+        finally
+        {
+            r.ParallelProgram?.Dispose();
         }
     }
 
@@ -1077,11 +1148,60 @@ public sealed class MemoryBudgetTests : IDisposable
         Assert.Contains("cause unknown", store.LastLeftoverMarker, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// D5: a marker that cannot be read (its read fails with an I/O error) is reported as such and never blocks
+    /// the restore or fails verification; one that cannot be removed (a read-only store) is reported and counted
+    /// once by the store, however many restores find it again.
+    /// </summary>
+    [Fact]
+    public async Task LeftoverMarker_UnreadableOrUnremovable_NeitherBlocksNorRecounts()
+    {
+        var inner = new InMemoryTableFileSystem();
+        var fs = new FaultingFileSystem(inner);
+        var store = new SnapshotCheckpointStore(fs);
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>(Versions().Take(2));
+        var p = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r = await ProgramRunner.CreateAsync(p, [new FakeInputConnector("t", TwoInts(), versions)], [], store, CheckpointPolicy.EveryBatch);
+        await r.RunBatchAsync();
+
+        await inner.WriteAllBytesAsync(OperationMarkers.Checkpoint, System.Text.Encoding.UTF8.GetBytes("{\"Tick\":7,\"Time\":\"2026-12-18T00:00:00Z\",\"Pid\":4242}"));
+        fs.FailMarkerRead = new UnauthorizedAccessException("injected: no read permission");
+        fs.FailMarkerDelete = key => key == OperationMarkers.Checkpoint ? new IOException("injected: read-only file system") : null;
+
+        var verified = await CheckpointVerifier.VerifyAsync(fs);
+        Assert.Empty(verified.Problems);
+        Assert.Contains(verified.Notes, n => n.Contains("could not be read", StringComparison.Ordinal));
+
+        for (var restore = 0; restore < 2; restore++)
+        {
+            var p2 = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+            var r2 = await ProgramRunner.CreateAsync(p2, [new FakeInputConnector("t", TwoInts(), versions)], [], store, CheckpointPolicy.EveryBatch);
+            Assert.Equal(2, await r2.RestoreAsync());
+            Assert.Equal(1, store.LeftoverMarkers);
+            Assert.Contains("could not be read", store.LastLeftoverMarker, StringComparison.Ordinal);
+            Assert.True(await inner.ExistsAsync(OperationMarkers.Checkpoint));
+        }
+
+        // A marker that vanished between the listing and the read is no note at all.
+        fs.FailMarkerRead = new FileNotFoundException("injected: gone");
+        verified = await CheckpointVerifier.VerifyAsync(fs);
+        Assert.Empty(verified.Problems);
+        Assert.DoesNotContain(verified.Notes, n => n.Contains("marker", StringComparison.Ordinal));
+    }
+
     private sealed class FaultingFileSystem(ITableFileSystem inner) : ITableFileSystem
     {
         public Func<string, Exception?>? FailWrite { get; set; }
 
         public Func<string, Exception?>? FailRead { get; set; }
+
+        /// <summary>Thrown by every read of a D5 marker.</summary>
+        public Exception? FailMarkerRead { get; set; }
+
+        /// <summary>Thrown by every delete of the D5 marker it is given (null: deleted).</summary>
+        public Func<string, Exception?>? FailMarkerDelete { get; set; }
+
+        private static bool Marker(string path) => path is OperationMarkers.Checkpoint or OperationMarkers.Restore;
 
         /// <summary>Called before each operator file is created or opened (a checkpoint or restore under way).</summary>
         public Action<string>? OnOperatorFile { get; set; }
@@ -1107,12 +1227,14 @@ public sealed class MemoryBudgetTests : IDisposable
 
         public ValueTask<bool> RenameAsync(string sourcePath, string targetPath, CancellationToken cancellationToken = default) => inner.RenameAsync(sourcePath, targetPath, cancellationToken);
 
-        public ValueTask DeleteAsync(string path, CancellationToken cancellationToken = default) => inner.DeleteAsync(path, cancellationToken);
+        public ValueTask DeleteAsync(string path, CancellationToken cancellationToken = default) =>
+            Marker(path) && FailMarkerDelete?.Invoke(path) is { } fail ? throw fail : inner.DeleteAsync(path, cancellationToken);
 
         public ValueTask<bool> ExistsAsync(string path, CancellationToken cancellationToken = default) => inner.ExistsAsync(path, cancellationToken);
 
         public ValueTask<byte[]> ReadAllBytesAsync(string path, CancellationToken cancellationToken = default) =>
-            OperatorFile(path) && FailRead?.Invoke(path) is { } fail ? throw fail : inner.ReadAllBytesAsync(path, cancellationToken);
+            Marker(path) && FailMarkerRead is { } failMarker ? throw failMarker
+            : OperatorFile(path) && FailRead?.Invoke(path) is { } fail ? throw fail : inner.ReadAllBytesAsync(path, cancellationToken);
 
         public ValueTask WriteAllBytesAsync(string path, ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default) =>
             OperatorFile(path) && FailWrite?.Invoke(path) is { } fail ? throw fail : inner.WriteAllBytesAsync(path, data, cancellationToken);

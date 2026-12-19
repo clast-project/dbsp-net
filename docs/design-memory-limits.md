@@ -669,3 +669,39 @@ and gone after success, an `IOException` and an out-of-memory, serial and W=2; a
 and counted, by the store and by the server's `/stats`. Every fix was mutated by hand and a test failed,
 except one equivalent mutant: dropping stream values in the output-write report changes nothing, for the
 reason above.
+
+**Review round 1 (Copilot on #84).** Nine findings, all real; each fix below has a test that fails when the
+fix is mutated, except where noted.
+
+- *The guard came after the changelog setup.* `_outputWriteFailed` is now set before the changelog resume,
+  the journal append and the queueing of pending changes, so a failure there blocks commits too
+  (`FailStopTests.ChangelogSetup_Fails_BlocksTheCommit_UntilAWriteSucceeds`). An out-of-memory in that
+  setup (no view named yet) propagates as itself, not as the budget error, and does not poison.
+- *The queue could lose a change.* Queueing a changelog output's pending change reserves the queue slot
+  and allocates the fresh builder before `Build` consumes the old one. No test can inject an out-of-memory
+  between them.
+- *The circuit's fault decides, not the exception type.* A circuit that faulted during the write (W>1
+  decode) but could not build its report rethrows the raw out-of-memory. The runner now checks
+  `CircuitFault` and poisons on it, not only on a budget error with a step phase
+  (`OutputWrite_BudgetErrorTheCircuitRaised_PoisonsTheRunner(raw: true)`).
+- *An out-of-memory before the sink was called lost the delta.* Building the Arrow change consumed the
+  pending builder, and the failure handler then reset the output to a whole-view write. The sink had seen
+  no call, so it would have taken the whole view as a delta and held duplicate rows. Now only a failure
+  after the sink was called resets. One before it keeps the taken change in `Unsent`, and the retry sends
+  it merged with what came since (`OutputWrite_OutOfMemoryBeforeTheSinkCall_KeepsTheChange`, two failures
+  in a row, serial and W=2).
+- *The estimate ignored weights.* A block build writes an entry of weight w as w rows, so the native
+  decision is given the estimate times the build's expansion (output rows ÷ stored entries, ≥ 1). The
+  test gives the bag view room for its estimate counted once, not for its expanded rows, and checks that
+  it is built managed.
+- *A failed build leaked native buffers.* `ViewArrow.TryBuild` frees the buffers it already took when
+  building a column throws. No test can inject that failure.
+- *A marker that cannot be removed was recounted.* The store reports and counts a given marker once
+  (same key and contents), however many restores find it again.
+- *An unreadable marker blocked the restore.* An I/O or access error reading a marker reports it as
+  unreadable and the restore goes on. `verify` notes it, and skips a marker that vanished since the
+  listing (`LeftoverMarker_UnreadableOrUnremovable_NeitherBlocksNorRecounts`).
+- *The cgroup path ignored the mount's root.* The process's `0::` path is now resolved against the
+  cgroup2 mount in `/proc/self/mountinfo`, stripping the mount's root (field 4). This covers a container
+  that shares the host's cgroup namespace but mounts only its own subtree. A path under no cgroup2 mount
+  is unknown, and nothing is decided from it (`ResolveDirectory_IsThePathUnderTheCgroup2MountsRoot`).
