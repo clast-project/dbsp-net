@@ -992,6 +992,29 @@ public sealed class FailStopTests : IDisposable
         }
     }
 
+    /// <summary>A failure in the changelog setup before any view is written (the sink's resume, here) leaves
+    /// the outputs behind like a failed write: the commit is refused until a write succeeds, and the retry
+    /// writes the batch. Before, the setup ran ahead of the guard, and the commit went through
+    /// (docs/design-memory-limits.md §6.4).</summary>
+    [Fact]
+    public async Task ChangelogSetup_Fails_BlocksTheCommit_UntilAWriteSucceeds()
+    {
+        var store = new SnapshotCheckpointStore(new InMemoryTableFileSystem());
+        var policy = new CheckpointPolicy { Journal = true, SnapshotEveryBatches = 100 };
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>(Versions().Take(1));
+        var sink = new ChangelogSink("totals") { FailResume = 1 };
+        var p = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r = await ProgramRunner.CreateAsync(p, [new FakeInputConnector("t", TwoInts(), versions)], [sink], store, policy);
+        await r.DrainAsync();
+        await Assert.ThrowsAsync<IOException>(async () => await r.WriteOutputsAsync());
+        Assert.False(r.Poisoned);
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await r.CommitBatchAsync());
+
+        await r.WriteOutputsAsync();
+        await r.CommitBatchAsync();
+        Assert.Equal(Render(p.Outputs["totals"].CurrentView), Render(sink.Sum));
+    }
+
     /// <summary>A replayed changelog batch is dequeued only once written: a write that fails is
     /// retried with the same batch, and the sink adds up to the view. Before, the failed batch was
     /// dropped from the queue and never written.</summary>
@@ -1113,6 +1136,9 @@ public sealed class FailStopTests : IDisposable
 
         public int Fail { get; set; }
 
+        /// <summary>Resumes that fail before one succeeds.</summary>
+        public int FailResume { get; set; }
+
         public string ViewName { get; } = view;
 
         public OutputMode Mode => OutputMode.Changelog;
@@ -1141,6 +1167,12 @@ public sealed class FailStopTests : IDisposable
 
         public ValueTask<long> ResumeChangelogAsync(bool fresh, CancellationToken cancellationToken)
         {
+            if (FailResume > 0)
+            {
+                FailResume--;
+                throw new IOException("injected: sink resume failed");
+            }
+
             if (fresh)
             {
                 _batches.Clear();
@@ -1194,7 +1226,10 @@ public sealed class FailStopTests : IDisposable
         private bool _started;
         private ZSet<StructuralRow, Z64> _rows = ZSet<StructuralRow, Z64>.Empty;
 
-        public int FailOnWrite { get; init; }
+        public int FailOnWrite { get; set; }
+
+        /// <summary>What the failing write throws; null: an <see cref="IOException"/>.</summary>
+        public Func<Exception>? Failure { get; set; }
 
         public int FirstWrites { get; private set; }
 
@@ -1225,7 +1260,7 @@ public sealed class FailStopTests : IDisposable
             if (++_writes == FailOnWrite)
             {
                 _started = false;
-                throw new IOException("injected: no space left on device");
+                throw Failure?.Invoke() ?? new IOException("injected: no space left on device");
             }
 
             var next = new ZSetBuilder<StructuralRow, Z64>();

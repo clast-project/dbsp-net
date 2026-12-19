@@ -12,6 +12,20 @@ if (args is ["verify", ..])
 // that cannot work (docs/settings.md) — not at the first deploy.
 DbspNet.Core.Configuration.DbspNetSettings.Validate();
 
+// docs/design-memory-limits.md, D2: warn (not fail) when an explicit heap limit is above 85% of the container's
+// memory limit, where the kernel kills before a managed out-of-memory can be reported. /stats repeats it.
+// A warning only: a stderr that is closed or full must not stop the server starting.
+if (DbspNet.Core.Configuration.CgroupMemory.StartupWarning is { } memoryWarning)
+{
+    try
+    {
+        Console.Error.WriteLine("dbspnet: " + memoryWarning);
+    }
+    catch (Exception e) when (e is IOException or ObjectDisposedException or UnauthorizedAccessException or NotSupportedException)
+    {
+    }
+}
+
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSingleton<DbspNetEngine>();
 

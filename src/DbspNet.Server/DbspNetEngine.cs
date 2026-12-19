@@ -50,6 +50,9 @@ public sealed class DbspNetEngine
     private readonly List<IInputConnector> _inputs = new();
     private readonly List<IOutputConnector> _outputs = new();
     private ProgramRunner? _runner;
+
+    // The deployed runner's checkpoint store, for /stats' leftover markers (docs/design-memory-limits.md, D5).
+    private SnapshotCheckpointStore? _checkpointStore;
     private Task<long>? _batch;
     private Task<long>? _recovery;
     private long _resumedAtEpochS;
@@ -300,6 +303,7 @@ public sealed class DbspNetEngine
 
             previous = _runner;
             _runner = runner;
+            _checkpointStore = checkpoint;
             DeployedParallel = parallel;
             _inputs.Clear();
             _inputs.AddRange(inputs);
@@ -500,7 +504,13 @@ public sealed class DbspNetEngine
 
                 // The largest operators by resident bytes (docs/design-memory-limits.md, D4): between batches
                 // only, as the outputs, since the estimate reads the state the step changes.
-                Memory: readable && !batchRunning ? _runner?.OperatorMemory().Take(StatsTopOperators).ToList() : null);
+                Memory: readable && !batchRunning ? _runner?.OperatorMemory().Take(StatsTopOperators).ToList() : null,
+
+                // D2's startup check (an explicit heap limit above 85% of the cgroup's), and D5's markers left
+                // by a process that ended during a checkpoint or restore, as the deployed store's restores found them.
+                MemoryLimitWarning: DbspNet.Core.Configuration.CgroupMemory.StartupWarning,
+                LeftoverMarkers: _checkpointStore?.LeftoverMarkers ?? 0,
+                LastLeftoverMarker: _checkpointStore?.LastLeftoverMarker);
         }
     }
 

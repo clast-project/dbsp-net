@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using DbspNet.Core.Configuration;
+using DbspNet.Persistence;
 using Xunit.Abstractions;
 
 namespace DbspNet.Tests.Persistence.CrashLoops;
@@ -386,6 +387,42 @@ public sealed class CrashStorageTests(ITestOutputHelper output)
         using var h = new CrashHarness(CrashLoopTests.Config("WAL runs, snapshot every 2"), CrashLoopTests.PrSeed);
         var launch = await h.RunAsync(h.Spec(s => s with { Fault = CrashFault.Kill, Category = MutationCategory.Checkpoint, Op = DbspNet.Persistence.IO.Local.LocalFileOp.Delete, At = delete }));
         Assert.True(launch.Killed, h.Log);
+        await h.FinishAsync();
+    }
+
+    /// <summary>
+    /// docs/design-memory-limits.md, D5: the checkpoint marker is a file mutation the loops kill at (a kill lands
+    /// just before the mutation it names). Killed at the marker's write (the run's first checkpoint mutation), no
+    /// marker exists yet and nothing is reported. Killed at the next mutation, or at the marker's removal (a delete
+    /// right after the commit), the restart holds the recovery contract and its restore reports the leftover, as an
+    /// incomplete checkpoint of unknown cause, once.
+    /// </summary>
+    [Theory]
+    [InlineData(1, false, false)]
+    [InlineData(2, false, true)]
+    [InlineData(1, true, true)]
+    public async Task Kill_AtTheCheckpointMarker_RestartReportsIt(int at, bool atRemoval, bool reported)
+    {
+        using var h = new CrashHarness(CrashLoopTests.Config("serial runs, snapshot every batch"), CrashLoopTests.PrSeed);
+        DbspNet.Persistence.IO.Local.LocalFileOp? op = atRemoval ? DbspNet.Persistence.IO.Local.LocalFileOp.Delete : null;
+        var launch = await h.RunAsync(h.Spec(s => s with { Fault = CrashFault.Kill, Category = MutationCategory.Checkpoint, Op = op, At = at }));
+        Assert.True(launch.Killed, h.Log);
+        Assert.Equal(at == 1, launch.Fault!.Contains(OperationMarkers.Checkpoint, StringComparison.Ordinal));
+
+        var next = await h.RunAsync(h.Spec(s => s with { StopAfter = 1 }));
+        if (reported)
+        {
+            Assert.Contains("ended during the checkpoint of tick ", next.Stderr, StringComparison.Ordinal);
+            Assert.Contains("; cause unknown", next.Stderr, StringComparison.Ordinal);
+            Assert.DoesNotContain("out of memory", next.Stderr, StringComparison.OrdinalIgnoreCase);
+        }
+        else
+        {
+            Assert.DoesNotContain("ended during the", next.Stderr, StringComparison.Ordinal);
+        }
+
+        var after = await h.RunAsync(h.Spec(s => s with { StopAfter = 2 }));
+        Assert.DoesNotContain("ended during the", after.Stderr, StringComparison.Ordinal);
         await h.FinishAsync();
     }
 }

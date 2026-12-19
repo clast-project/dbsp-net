@@ -137,6 +137,102 @@ public sealed class OutputFromBlocksTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// docs/design-memory-limits.md, D2: under a heap hard limit inside a cgroup, each full write from blocks
+    /// decides native or managed from the view's resident-bytes estimate and the cgroup's free room now (fake
+    /// <c>memory.*</c> files). Room for the margin alone (256 MiB, no view) is not enough for a view: managed.
+    /// Ample room: native. Either way the table is the same.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task InACgroup_EachFullWrite_DecidesNativeFromTheViewsEstimate(int workers)
+    {
+        using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 8, blockEntries: 4, view: true);
+        using var limit = DbspNet.Persistence.Blocks.ViewArrow.UseHeapLimit(true);
+        var cgroup = Path.Combine(_root, "cgroup");
+        Directory.CreateDirectory(cgroup);
+        using var dir = DbspNet.Core.Configuration.CgroupMemory.UseDirectory(cgroup);
+        const long max = 8L << 30;
+        void Room(long bytes)
+        {
+            File.WriteAllText(Path.Combine(cgroup, "memory.max"), max.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            File.WriteAllText(Path.Combine(cgroup, "memory.current"), (max - bytes).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        var headroom = DbspNet.Core.Configuration.DbspNetSettings.Current.OutputNativeHeadroomMib << 20;
+        long bagResident = 0, bagEstimate = 0;
+        foreach (var (room, native) in new[] { (headroom + 1, false), (4L << 30, true) })
+        {
+            Room(room);
+            var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
+            var live = new List<object?[]>();
+            var rng = new Random(7);
+            versions.Add(NextVersion(rng, live, 40));
+            var arm = native ? "native" : "managed";
+            var (runner, outputs) = await Runner(arm, versions, workers);
+            await runner.RunBatchAsync();
+            Assert.Equal(Views.Length, runner.ViewBlockWrites);
+            Assert.Equal(native, runner.LastViewBuildNative);
+
+            // The decision is given the estimate times the build's weight expansion: the bag's rows have
+            // multiplicities above one, and each copy is a row of the output. The expansion is byte-weighted:
+            // each row's Arrow bytes (s: a 4-byte offset and its UTF-8 bytes; k: 4) times its count.
+            var (resident, expansion, estimate, _) = runner.ViewBuildEstimates["bag"];
+            bagResident = resident;
+            bagEstimate = estimate;
+            Assert.True(expansion > 1, $"bag expansion {expansion}");
+            Assert.Equal((long)(resident * expansion), estimate);
+            if (workers == 1)
+            {
+                var bag = runner.Program!.Outputs["bag"].CurrentView;
+                double once = 0, weighted = 0;
+                long copies = 0;
+                foreach (var (row, w) in bag)
+                {
+                    var bytes = 8 + (row[0] is { } s ? System.Text.Encoding.UTF8.GetByteCount(s.ToString()!) : 0);
+                    once += bytes;
+                    weighted += bytes * w.Value;
+                    copies += w.Value;
+                }
+
+                Assert.Equal(weighted / once, expansion, 9);
+                Assert.NotEqual((double)copies / bag.Count, expansion, 9);
+            }
+
+            foreach (var o in outputs)
+            {
+                await o.DisposeAsync();
+            }
+
+            runner.ParallelProgram?.Dispose();
+        }
+
+        foreach (var view in Views)
+        {
+            Assert.True(Same(await ReadSink(Dir("native", view)), await ReadSink(Dir("managed", view))), view);
+        }
+
+        // Room for the bag's estimate counted once, not for its expanded rows: managed.
+        var factor = DbspNet.Core.Configuration.DbspNetSettings.Current.OutputNativeFactor;
+        Room(headroom + (long)(factor * (bagResident + bagEstimate) / 2));
+        {
+            var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
+            var live = new List<object?[]>();
+            versions.Add(NextVersion(new Random(7), live, 40));
+            var (runner, outputs) = await Runner("tight", versions, workers);
+            await runner.RunBatchAsync();
+            Assert.Equal((bagResident, bagEstimate), (runner.ViewBuildEstimates["bag"].Resident, runner.ViewBuildEstimates["bag"].Estimate));
+            Assert.False(runner.ViewBuildEstimates["bag"].Native);
+            foreach (var o in outputs)
+            {
+                await o.DisposeAsync();
+            }
+
+            runner.ParallelProgram?.Dispose();
+        }
+    }
+
     private async Task<(ProgramRunner Runner, List<IOutputConnector> Outputs)> Runner(
         string arm, List<IReadOnlyList<(object?[] Row, long Weight)>> versions, int workers)
     {

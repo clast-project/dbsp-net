@@ -94,6 +94,32 @@ public static class CheckpointVerifier
                 $"{segments.Count} empty WAL segment-0 file(s) and no WAL manifest: a first start that stopped before its first manifest; nothing was recorded"));
         }
 
+        // Markers of an operation in progress (docs/design-memory-limits.md, D5): not damage, but a process ended
+        // during it (or is running it now), cause unknown. The next restore reports and removes them.
+        foreach (var key in (string[])[OperationMarkers.Checkpoint, OperationMarkers.Restore])
+        {
+            if (all.Contains(key))
+            {
+                // A note either way, never a problem: a marker that vanished since the listing was an operation
+                // that finished; one that cannot be read is still a marker.
+                string note;
+                try
+                {
+                    note = OperationMarkers.Describe(key, await fs.ReadAllBytesAsync(key, cancellationToken).ConfigureAwait(false));
+                }
+                catch (FileNotFoundException)
+                {
+                    continue;
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    note = OperationMarkers.Unreadable(key, e);
+                }
+
+                report.Notes.Add(note + " (or one is running now)");
+            }
+        }
+
         // The pointer.
         string? current = null;
         ulong marker = 0;

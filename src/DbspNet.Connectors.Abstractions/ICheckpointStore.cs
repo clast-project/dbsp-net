@@ -124,21 +124,98 @@ public sealed class SnapshotCheckpointStore : ICheckpointStore, IParallelCheckpo
         RootCircuit circuit, IReadOnlyList<SourceCheckpoint> offsets, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(circuit);
-        await Snapshot.WriteAsync(circuit, _fs, OffsetsMetadata(offsets), _retainCount, cancellationToken)
-            .ConfigureAwait(false);
+        var marked = await OperationMarkers.WriteAsync(_fs, OperationMarkers.Checkpoint, circuit.TickCount, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await Snapshot.WriteAsync(circuit, _fs, OffsetsMetadata(offsets), _retainCount, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            if (marked)
+            {
+                await OperationMarkers.RemoveAsync(_fs, OperationMarkers.Checkpoint).ConfigureAwait(false);
+            }
+        }
     }
 
     public async ValueTask SaveAsync(
         ParallelCircuit circuit, IReadOnlyList<SourceCheckpoint> offsets, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(circuit);
-        await ParallelSnapshot.WriteAsync(circuit, _fs, OffsetsMetadata(offsets), _retainCount, cancellationToken)
-            .ConfigureAwait(false);
+        var marked = await OperationMarkers.WriteAsync(_fs, OperationMarkers.Checkpoint, circuit.TickCount, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await ParallelSnapshot.WriteAsync(circuit, _fs, OffsetsMetadata(offsets), _retainCount, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            if (marked)
+            {
+                await OperationMarkers.RemoveAsync(_fs, OperationMarkers.Checkpoint).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private long _leftoverMarkers;
+
+    /// <summary>
+    /// Markers of a checkpoint or restore in progress that this store's restores found left behind by a process
+    /// that ended during the operation (docs/design-memory-limits.md, D5); <c>/stats</c> reports it. Each is
+    /// logged once, with the pid and tick it names, and removed; the cause is unknown.
+    /// </summary>
+    public long LeftoverMarkers => Interlocked.Read(ref _leftoverMarkers);
+
+    /// <summary>The line the last leftover marker was logged as, or null.</summary>
+    public string? LastLeftoverMarker { get; private set; }
+
+    // Before a restore: log and count each marker a process left behind, then remove it, so it is reported once.
+    private readonly HashSet<string> _reportedMarkers = new(StringComparer.Ordinal);
+
+    private async ValueTask ReportLeftoversAsync(CancellationToken cancellationToken)
+    {
+        foreach (var (key, message) in await OperationMarkers.FindLeftoversAsync(_fs, cancellationToken).ConfigureAwait(false))
+        {
+            // A marker this store already reported and could not remove (a read-only store, say) is the same
+            // marker again, not another ended process: reported and counted once.
+            lock (_reportedMarkers)
+            {
+                if (!_reportedMarkers.Add(key + "\n" + message))
+                {
+                    continue;
+                }
+            }
+
+            OperationMarkers.Log("dbspnet: " + message);
+            LastLeftoverMarker = message;
+            Interlocked.Increment(ref _leftoverMarkers);
+            await OperationMarkers.RemoveAsync(_fs, key).ConfigureAwait(false);
+        }
+    }
+
+    // A restore of the committed snapshot, inside the restore marker (D5).
+    private async ValueTask<T> WithRestoreMarkerAsync<T>(Func<ValueTask<T>> restore, CancellationToken cancellationToken)
+    {
+        var tick = await Snapshot.PointerTickAsync(_fs, cancellationToken).ConfigureAwait(false) ?? -1;
+        var marked = await OperationMarkers.WriteAsync(_fs, OperationMarkers.Restore, tick, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await restore().ConfigureAwait(false);
+        }
+        finally
+        {
+            if (marked)
+            {
+                await OperationMarkers.RemoveAsync(_fs, OperationMarkers.Restore).ConfigureAwait(false);
+            }
+        }
     }
 
     public async ValueTask<CheckpointState?> TryRestoreAsync(ParallelCircuit circuit, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(circuit);
+        await ReportLeftoversAsync(cancellationToken).ConfigureAwait(false);
 
         // As for the serial program: only a missing pointer is a fresh start.
         if (!await Snapshot.PointerExistsAsync(_fs, cancellationToken).ConfigureAwait(false))
@@ -146,10 +223,15 @@ public sealed class SnapshotCheckpointStore : ICheckpointStore, IParallelCheckpo
             return null;
         }
 
-        await ParallelSnapshot.ReadAsync(circuit, _fs, cancellationToken).ConfigureAwait(false);
-        var metadata = await ParallelSnapshot.ReadMetadataAsync(_fs, cancellationToken).ConfigureAwait(false);
-        CheckIngestErrors(metadata);
-        return new CheckpointState(circuit.TickCount, ParseOffsets(metadata));
+        return await WithRestoreMarkerAsync<CheckpointState?>(
+            async () =>
+            {
+                await ParallelSnapshot.ReadAsync(circuit, _fs, cancellationToken).ConfigureAwait(false);
+                var metadata = await ParallelSnapshot.ReadMetadataAsync(_fs, cancellationToken).ConfigureAwait(false);
+                CheckIngestErrors(metadata);
+                return new CheckpointState(circuit.TickCount, ParseOffsets(metadata));
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     // Refuse a checkpoint written under another ingest-error policy than this program's
@@ -188,6 +270,7 @@ public sealed class SnapshotCheckpointStore : ICheckpointStore, IParallelCheckpo
     public async ValueTask<CheckpointState?> TryRestoreAsync(RootCircuit circuit, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(circuit);
+        await ReportLeftoversAsync(cancellationToken).ConfigureAwait(false);
 
         // Only a missing pointer means "never checkpointed". A pointer naming a snapshot that
         // cannot be read must fail the restore, not silently restart from the sources' initial
@@ -197,10 +280,15 @@ public sealed class SnapshotCheckpointStore : ICheckpointStore, IParallelCheckpo
             return null;
         }
 
-        await Snapshot.ReadAsync(circuit, _fs, cancellationToken).ConfigureAwait(false);
+        return await WithRestoreMarkerAsync<CheckpointState?>(
+            async () =>
+            {
+                await Snapshot.ReadAsync(circuit, _fs, cancellationToken).ConfigureAwait(false);
 
-        var metadata = await Snapshot.ReadMetadataAsync(_fs, cancellationToken).ConfigureAwait(false);
-        CheckIngestErrors(metadata);
-        return new CheckpointState(circuit.TickCount, ParseOffsets(metadata));
+                var metadata = await Snapshot.ReadMetadataAsync(_fs, cancellationToken).ConfigureAwait(false);
+                CheckIngestErrors(metadata);
+                return new CheckpointState(circuit.TickCount, ParseOffsets(metadata));
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 }

@@ -847,6 +847,23 @@ public static class Snapshot
                 && generation > 0);
     }
 
+    /// <summary>The committed snapshot's tick, from the pointer, or null if there is none or it cannot be read
+    /// (the restore that follows then fails, naming why). For the restore marker (docs/design-memory-limits.md, D5).</summary>
+    internal static async ValueTask<long?> PointerTickAsync(ITableFileSystem fs, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false) is var (name, _)
+                && TryParseSnapDir(name, out var tick, out _)
+                    ? tick
+                    : null;
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or CorruptStateException)
+        {
+            return null;
+        }
+    }
+
     internal static async ValueTask<string?> TryReadCurrentPointerAsync(
         ITableFileSystem fs, CancellationToken cancellationToken) =>
         (await TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false))?.Name;

@@ -186,6 +186,15 @@ public sealed record DbspNetSettings
     /// under a GC heap hard limit).</summary>
     public bool? OutputNative { get; init; }
 
+    /// <summary><c>DBSPNET_OUTPUT_NATIVE_FACTOR</c>: inside a cgroup, a view's output is built native only
+    /// when its estimate times this, plus <see cref="OutputNativeHeadroomMib"/>, fits the cgroup's free room
+    /// (docs/design-memory-limits.md, D2). Default 1.25.</summary>
+    public double OutputNativeFactor { get; init; } = 1.25;
+
+    /// <summary><c>DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB</c>: the fixed part of that margin, in MiB (default 256,
+    /// sized for the 64 GiB Mac).</summary>
+    public long OutputNativeHeadroomMib { get; init; } = 256;
+
     // ---- Test knobs -----------------------------------------------------------------------
 
     /// <summary><c>DBSPNET_STEP_SPILL_FORCED_CHUNK</c> (test): chunk size when <see cref="StepSpillRows"/> is 0.</summary>
@@ -439,6 +448,12 @@ public sealed record DbspNetSettings
         MibRange("BLOCK_CACHE_MIB", BlockCacheMib, 0);
         AtLeast("STEP_SPILL_ROWS", StepSpillRows, 0);
         MibRange("WINDOW_WRITEBACK_MIB", WindowWriteBackMib, 0);
+        MibRange("OUTPUT_NATIVE_HEADROOM_MIB", OutputNativeHeadroomMib, 0);
+        if (!(OutputNativeFactor >= 1 && OutputNativeFactor <= MaxFactor))
+        {
+            problems.Add(FormattableString.Invariant($"{Prefix}OUTPUT_NATIVE_FACTOR={OutputNativeFactor}: expected a number from 1 to {MaxFactor}"));
+        }
+
         Defined("PRESSURE", Pressure);
         Defined("RUN_COMPRESSION", RunCompression);
         AtLeast("RESTORE_PARALLEL", RestoreParallel, 1);
@@ -590,8 +605,12 @@ public sealed record DbspNetSettings
             {
                 RunCompression = Choice(v, ("zstd", RunCompressionSetting.Zstd), ("lz4", RunCompressionSetting.Lz4), ("none", RunCompressionSetting.None)),
             }),
-        S("OUTPUT_NATIVE", "auto", "Arrow native output buffers: auto (native under a GC heap hard limit), on or off.",
+        S("OUTPUT_NATIVE", "auto", "Arrow native output buffers: auto (native under a GC heap hard limit and, in a cgroup, only when the view fits its free room with a margin), on or off.",
             (s, v) => s with { OutputNative = Choice<bool?>(v, ("auto", null), ("on", true), ("off", false)) }),
+        S("OUTPUT_NATIVE_FACTOR", "1.25", "In a cgroup, auto builds a view's output native only when its estimated size times this, plus DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB, fits the cgroup's free room; else managed.",
+            (s, v) => s with { OutputNativeFactor = Factor(v) }),
+        S("OUTPUT_NATIVE_HEADROOM_MIB", "256", "The fixed part of that margin, in MiB (sized for the 64 GiB Mac).",
+            (s, v) => s with { OutputNativeHeadroomMib = Mib(v, min: 0) }),
 
         // Test knobs.
         T("STEP_SPILL_FORCED_CHUNK", "4096", "Chunk size of the forced step-spill mode (DBSPNET_STEP_SPILL_ROWS=0); the nightly suites use 2.",
@@ -750,6 +769,14 @@ public sealed record DbspNetSettings
         long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n >= min && n <= MaxMib
             ? n
             : throw new FormatException(FormattableString.Invariant($"expected an integer from {min} to {MaxMib} (MiB)"));
+
+    /// <summary>The largest <see cref="OutputNativeFactor"/>.</summary>
+    internal const double MaxFactor = 100;
+
+    private static double Factor(string value) =>
+        double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var f) && f >= 1 && f <= MaxFactor
+            ? f
+            : throw new FormatException(FormattableString.Invariant($"expected a number from 1 to {MaxFactor}"));
 
     private static int Int(string value, int min) =>
         int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n >= min

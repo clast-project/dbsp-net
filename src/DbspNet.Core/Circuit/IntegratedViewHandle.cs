@@ -48,6 +48,10 @@ public sealed class IntegratedViewHandle<TRow> : IDetachablePort
     /// <summary>The view held as blocks, if it is (docs/design-bounded-memory.md §3h).</summary>
     internal DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace? ViewTrace => Op.ViewTrace;
 
+    /// <summary>The view's resident-bytes estimate (docs/design-memory-limits.md, D4): from counts, allocating
+    /// nothing. Read between steps.</summary>
+    internal MemoryEstimate Memory => Op.Memory;
+
     /// <summary>The number of rows in <see cref="Current"/>, without forming it.</summary>
     public int Count => Op.ViewCount;
 
