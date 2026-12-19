@@ -315,14 +315,7 @@ public sealed class RootCircuit
                 }
 
                 var start = System.Diagnostics.Stopwatch.GetTimestamp();
-                if (ProfileOperators)
-                {
-                    StepProfiled();
-                }
-                else
-                {
-                    StepOperators();
-                }
+                StepOperators();
 
                 Interlocked.Exchange(ref _lastStepTicks, System.Diagnostics.Stopwatch.GetTimestamp() - start);
                 Interlocked.Increment(ref _tickCount);
@@ -500,7 +493,7 @@ public sealed class RootCircuit
     }
 
     /// <summary>Diagnostics only (docs/design-bounded-memory.md §5.3 step 0): called after each
-    /// operator of an unprofiled step, and after its consumed streams are released, with the
+    /// operator of a step, profiled or not, and after its consumed streams are released, with the
     /// operator's index in <see cref="Operators"/>. A census inside one huge tick needs it.</summary>
     internal static Action<RootCircuit, int>? AfterOperatorStep { get; set; }
 
@@ -534,40 +527,44 @@ public sealed class RootCircuit
         }
     }
 
+    // One firing loop for profiled and unprofiled steps (issue #77). Profiling only wraps each
+    // operator's own step (StepOperatorProfiled); what runs between operators — the release plan, the
+    // first tick's reader bookkeeping, high pressure's push and the diagnostics hook — runs in both, and
+    // is kept out of the operator's numbers: it is not the cost of the operator that happened to step
+    // just before it.
     private void StepOperatorsCore()
     {
-        if (!StreamRelease.Enabled)
+        var profiled = ProfileOperators;
+        if (profiled)
         {
-            for (var i = 0; i < _operators.Count; i++)
-            {
-                if (StepSpillProfile.Enabled)
-                {
-                    StepSpillProfile.CurrentOp = i;
-                }
-
-                Progress.Operator(i);
-                StepFaults.BeforeOperator(this, i);
-                _operators[i].Step();
-                _relief.AtBoundary();
-                AfterOperatorStep?.Invoke(this, i);
-            }
-
-            return;
+            _opCumTicks ??= new long[_operators.Count];
+            _opCumAlloc ??= new long[_operators.Count];
+            _opCumPause ??= new long[_operators.Count];
+            _opExchange ??= new StepProfiler.OperatorSink(_operators.Count);
         }
 
-        var plan = _release;
-        var first = plan is null && !_learning
+        var release = StreamRelease.Enabled;
+        var plan = release ? _release : null;
+        var first = release && plan is null && !_learning
             ? new StreamRelease.FirstTick(StreamRelease.ScanReaders(_operators), _operators.Count)
             : null;
         first?.QueueInputs();
         var outerFirst = StreamRelease.CurrentFirstTick;
-        StreamRelease.CurrentFirstTick = first;
-        _firstTickInFlight = first;
+        if (release)
+        {
+            StreamRelease.CurrentFirstTick = first;
+            _firstTickInFlight = first;
+        }
+
         try
         {
             for (var i = 0; i < _operators.Count; i++)
             {
-                StreamRelease.CurrentOp = i;
+                if (release)
+                {
+                    StreamRelease.CurrentOp = i;
+                }
+
                 if (StepSpillProfile.Enabled)
                 {
                     StepSpillProfile.CurrentOp = i;
@@ -575,7 +572,15 @@ public sealed class RootCircuit
 
                 Progress.Operator(i);
                 StepFaults.BeforeOperator(this, i);
-                _operators[i].Step();
+                if (profiled)
+                {
+                    StepOperatorProfiled(i);
+                }
+                else
+                {
+                    _operators[i].Step();
+                }
+
                 if (plan is not null)
                 {
                     foreach (var s in plan[i])
@@ -594,8 +599,16 @@ public sealed class RootCircuit
         }
         finally
         {
-            StreamRelease.CurrentOp = -1;
-            StreamRelease.CurrentFirstTick = outerFirst;
+            if (release)
+            {
+                StreamRelease.CurrentOp = -1;
+                StreamRelease.CurrentFirstTick = outerFirst;
+            }
+        }
+
+        if (!release)
+        {
+            return;
         }
 
         _firstTickInFlight = null;
@@ -611,61 +624,48 @@ public sealed class RootCircuit
         }
     }
 
-    // Instrumented firing loop — one GetTimestamp per operator, accumulated into
-    // _opCumTicks by registration index. Only reached when ProfileOperators is set.
-    private void StepProfiled()
+    // One operator's step, measured — one GetTimestamp each side, accumulated into _opCumTicks (and
+    // the allocation and pause counters) by registration index. Only reached when ProfileOperators is
+    // set.
+    private void StepOperatorProfiled(int i)
     {
-        _opCumTicks ??= new long[_operators.Count];
-        _opCumAlloc ??= new long[_operators.Count];
-        _opCumPause ??= new long[_operators.Count];
-        _opExchange ??= new StepProfiler.OperatorSink(_operators.Count);
+        // Alloc delta is thread-local; the engine step is a serial foreach on
+        // this thread, so the per-op attribution is exact (no cross-thread GC
+        // leakage between successive ops).
+        var a0 = GC.GetAllocatedBytesForCurrentThread();
+        var p0 = GC.GetTotalPauseDuration().Ticks;
+        var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+
         var outerSink = StepProfiler.CurrentOperator;
-        for (var i = 0; i < _operators.Count; i++)
+        _opExchange!.Index = i;
+        StepProfiler.CurrentOperator = _opExchange;
+        if (AllocCensus.Enabled)
         {
-            // Alloc delta is thread-local; the engine step is a serial foreach on
-            // this thread, so the per-op attribution is exact (no cross-thread GC
-            // leakage between successive ops).
-            var a0 = GC.GetAllocatedBytesForCurrentThread();
-            var p0 = GC.GetTotalPauseDuration().Ticks;
-            var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-
-            _opExchange.Index = i;
-            StepProfiler.CurrentOperator = _opExchange;
-            if (AllocCensus.Enabled)
-            {
-                AllocCensus.CurrentOp = i;
-            }
-
-            try
-            {
-                // Name the producer of what this operator writes, as the unprofiled loop does: a first
-                // tick stepped profiled would otherwise record every stream as written outside a step
-                // (the exchange census's dependency graph and the release plan read the producers).
-                StreamRelease.CurrentOp = i;
-                Progress.Operator(i);
-                StepFaults.BeforeOperator(this, i);
-                _operators[i].Step();
-            }
-            finally
-            {
-                StreamRelease.CurrentOp = -1;
-                StepProfiler.CurrentOperator = outerSink;
-                if (AllocCensus.Enabled)
-                {
-                    AllocCensus.CurrentOp = -1;
-                }
-            }
-
-            var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-            _opCumTicks[i] += t1 - t0;
-            _opCumAlloc[i] += GC.GetAllocatedBytesForCurrentThread() - a0;
-            if (AllocCensus.Enabled)
-            {
-                AllocCensus.Op(i, t0, t1);
-            }
-
-            _opCumPause[i] += GC.GetTotalPauseDuration().Ticks - p0;
+            AllocCensus.CurrentOp = i;
         }
+
+        try
+        {
+            _operators[i].Step();
+        }
+        finally
+        {
+            StepProfiler.CurrentOperator = outerSink;
+            if (AllocCensus.Enabled)
+            {
+                AllocCensus.CurrentOp = -1;
+            }
+        }
+
+        var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+        _opCumTicks![i] += t1 - t0;
+        _opCumAlloc![i] += GC.GetAllocatedBytesForCurrentThread() - a0;
+        if (AllocCensus.Enabled)
+        {
+            AllocCensus.Op(i, t0, t1);
+        }
+
+        _opCumPause![i] += GC.GetTotalPauseDuration().Ticks - p0;
     }
 
     /// <summary>

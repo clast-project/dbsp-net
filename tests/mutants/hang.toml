@@ -334,7 +334,7 @@ replace = """
                     Progress.Operator(i);
                 }
 """
-count   = 3
+count   = 1
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
 timeout = 60
