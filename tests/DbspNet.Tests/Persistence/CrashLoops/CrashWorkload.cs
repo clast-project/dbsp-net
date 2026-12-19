@@ -92,10 +92,49 @@ internal static class CrashWorkload
     };
 
     /// <summary>A view's contents in canonical form, one line per row: <c>view</c>, row, weight.</summary>
-    public static string Dump(Func<string, SortedDictionary<string, long>> view)
+    public static string Dump(Func<string, SortedDictionary<string, long>> view) => Program.Dump(view);
+
+    /// <summary>The oracle: the stream run uninterrupted by a serial runner with no store.</summary>
+    public static Task<string> OracleAsync(int seed, int batches) => Program.OracleAsync(seed, batches);
+
+    /// <summary>This workload as a <see cref="CrashProgram"/>.</summary>
+    public static CrashProgram Program { get; } = new("crash", Tables, Statements, Views, Batches);
+}
+
+/// <summary>
+/// A crash-loop child's program and input stream: <see cref="CrashWorkload"/>, or one of
+/// <see cref="MemoryWorkload"/>'s shapes. Every batch has one version of each table, so a batch is
+/// exactly <see cref="TicksPerBatch"/> engine ticks.
+/// </summary>
+internal sealed class CrashProgram(
+    string name,
+    string[] tables,
+    string[] statements,
+    HashSet<string> views,
+    Func<int, int, List<List<List<(object?[] Row, long Weight)>>>> batches)
+{
+    public string Name => name;
+
+    public string[] Tables => tables;
+
+    public string[] Statements => statements;
+
+    public HashSet<string> Views => views;
+
+    public int TicksPerBatch => tables.Length;
+
+    /// <summary>The program a spec runs: <see cref="CrashSpec.Memory"/>'s shape, or the crash workload.</summary>
+    public static CrashProgram For(CrashSpec spec) =>
+        spec.Memory is { } shape ? MemoryWorkload.For(shape) : CrashWorkload.Program;
+
+    /// <summary>Each batch's version of each table, in <see cref="Tables"/> order.</summary>
+    public List<List<List<(object?[] Row, long Weight)>>> Batches(int seed, int count) => batches(seed, count);
+
+    /// <summary>A view's contents in canonical form, one line per row: <c>view</c>, row, weight.</summary>
+    public string Dump(Func<string, SortedDictionary<string, long>> view)
     {
         var sb = new StringBuilder();
-        foreach (var v in Views.Order(StringComparer.Ordinal))
+        foreach (var v in views.Order(StringComparer.Ordinal))
         {
             foreach (var (row, weight) in view(v))
             {
@@ -107,16 +146,16 @@ internal static class CrashWorkload
     }
 
     /// <summary>The oracle: the stream run uninterrupted by a serial runner with no store.</summary>
-    public static async Task<string> OracleAsync(int seed, int batches)
+    public async Task<string> OracleAsync(int seed, int count)
     {
-        var program = SqlProgram.Compile(Statements, Views);
-        var data = Batches(seed, batches);
-        var versions = Tables.Select(_ => new List<IReadOnlyList<(object?[] Row, long Weight)>>()).ToList();
-        var inputs = Tables.Select((t, i) => (IInputConnector)new RunnerOracle.ScriptedInput(t, program.Inputs[t].Schema, versions[i])).ToList();
+        var program = SqlProgram.Compile(statements, views);
+        var data = Batches(seed, count);
+        var versions = tables.Select(_ => new List<IReadOnlyList<(object?[] Row, long Weight)>>()).ToList();
+        var inputs = tables.Select((t, i) => (IInputConnector)new RunnerOracle.ScriptedInput(t, program.Inputs[t].Schema, versions[i])).ToList();
         var runner = await ProgramRunner.CreateAsync(program, inputs, []);
         foreach (var batch in data)
         {
-            for (var i = 0; i < Tables.Length; i++)
+            for (var i = 0; i < tables.Length; i++)
             {
                 versions[i].Add(batch[i]);
             }

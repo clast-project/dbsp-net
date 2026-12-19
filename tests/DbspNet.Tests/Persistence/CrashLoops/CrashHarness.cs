@@ -18,6 +18,9 @@ namespace DbspNet.Tests.Persistence.CrashLoops;
 /// (the default) write their own in-memory runs instead and never compact.</param>
 /// <param name="Delta">Delta sources and Delta sinks (<see cref="CrashDelta"/>): the final sinks must
 /// equal the uninterrupted run's, the changelog row for row with its batch ids.</param>
+/// <param name="Bounded">Bounded-memory mode as a host would run it (docs/settings.md): spilling on, a 64 MiB
+/// block cache and in-step deltas frozen every 65,536 rows. Sized for the cgroup gate's 1 GiB scope on the
+/// 16 GiB CI runner (docs/design-memory-limits.md §6.5).</param>
 internal sealed record CrashConfig(
     string Name,
     bool Wal = false,
@@ -28,7 +31,8 @@ internal sealed record CrashConfig(
     bool Forced = false,
     int[]? RestartWorkers = null,
     bool Managed = false,
-    bool Delta = false)
+    bool Delta = false,
+    bool Bounded = false)
 {
     public override string ToString() => Name;
 
@@ -44,6 +48,14 @@ internal sealed record CrashConfig(
         if (Managed)
         {
             env["DBSPNET_TRACE_BLOCKS"] = "off";
+        }
+
+        if (Bounded)
+        {
+            env["DBSPNET_SPILL"] = "on";
+            env["DBSPNET_SPILL_MIN_MIB"] = "1";
+            env["DBSPNET_BLOCK_CACHE_MIB"] = "64";
+            env["DBSPNET_STEP_SPILL_ROWS"] = "65536";
         }
 
         if (Forced)
@@ -85,6 +97,26 @@ internal sealed record Launch(int ExitCode, IReadOnlyList<string> Lines, string 
 
     public bool Done => Lines.Contains("done");
 
+    /// <summary>A planned budget error's report line (<c>budget PHASE …</c>), or null.</summary>
+    public string? Budget => Lines.FirstOrDefault(l => l.StartsWith("budget ", StringComparison.Ordinal));
+
+    /// <summary>In a cgroup scope (<see cref="CrashHarness.CgroupMiB"/>): the scope's <c>oom_kill</c> count, read
+    /// from inside it after the child ended; null outside one, or if it could not be read.</summary>
+    public long? OomKills => CgroupValue("cgroup oom_kill ");
+
+    /// <summary>In a cgroup scope: the scope's <c>memory.peak</c> in bytes.</summary>
+    public long? CgroupPeak => CgroupValue("cgroup peak ");
+
+    /// <summary>D2's startup check as the child saw it (<c>none</c> when it did not warn); null if not reported.</summary>
+    public string? StartupWarning => Lines.FirstOrDefault(l => l.StartsWith("startup-warning ", StringComparison.Ordinal))?["startup-warning ".Length..];
+
+    private long? CgroupValue(string prefix) =>
+        Lines.FirstOrDefault(l => l.StartsWith(prefix, StringComparison.Ordinal)) is { } line
+        && long.TryParse(line.AsSpan(prefix.Length), NumberStyles.None, CultureInfo.InvariantCulture, out var v) ? v : null;
+
+    /// <summary>Its message, on one line.</summary>
+    public string? BudgetMessage => Lines.FirstOrDefault(l => l.StartsWith("budget-message ", StringComparison.Ordinal))?["budget-message ".Length..];
+
     public Dictionary<string, long> Counts => Lines
         .Where(l => l.StartsWith("count ", StringComparison.Ordinal))
         .Select(l => l.Split(' '))
@@ -103,7 +135,7 @@ internal sealed record Launch(int ExitCode, IReadOnlyList<string> Lines, string 
 /// </summary>
 internal sealed class CrashHarness : IDisposable
 {
-    private static readonly ConcurrentDictionary<(int, int), Task<string>> Oracles = new();
+    private static readonly ConcurrentDictionary<(string, int, int), Task<string>> Oracles = new();
 
     private readonly StringBuilder _log = new();
     private int _launches;
@@ -111,9 +143,14 @@ internal sealed class CrashHarness : IDisposable
     private long _reached;
 
     /// <param name="under">The directory to work in (a small volume); null: the temp directory.</param>
-    public CrashHarness(CrashConfig config, int seed, int batches = 12, string? under = null)
+    /// <param name="memory">Every spec runs <see cref="MemoryWorkload"/> in this shape; null: the crash workload.</param>
+    /// <param name="cgroupMiB">Run every child in its own cgroup v2 scope with this <c>MemoryMax</c> (and no swap),
+    /// through <c>sudo -n systemd-run --scope</c> (Linux; docs/design-memory-limits.md §1.5 and §6.5); null: none.</param>
+    public CrashHarness(CrashConfig config, int seed, int batches = 12, string? under = null, string? memory = null, int? cgroupMiB = null)
     {
         Config = config;
+        Memory = memory;
+        CgroupMiB = cgroupMiB;
         Seed = seed;
         Batches = batches;
         Root = Path.Combine(under ?? Path.GetTempPath(), "dbspnet-crash-" + Guid.NewGuid().ToString("N")[..12]);
@@ -122,6 +159,15 @@ internal sealed class CrashHarness : IDisposable
     }
 
     public CrashConfig Config { get; }
+
+    /// <summary>The memory workload's shape, or null (<see cref="CrashSpec.Memory"/>).</summary>
+    public string? Memory { get; }
+
+    /// <summary>Each child's cgroup scope's <c>MemoryMax</c> in MiB, or null for none.</summary>
+    public int? CgroupMiB { get; }
+
+    /// <summary>The program every launch runs.</summary>
+    public CrashProgram Program => Memory is null ? CrashWorkload.Program : MemoryWorkload.For(Memory);
 
     public int Seed { get; }
 
@@ -150,7 +196,11 @@ internal sealed class CrashHarness : IDisposable
     public (long Committed, long Reached) Progress => (_committed, _reached);
 
     public static Task<string> OracleAsync(int seed, int batches) =>
-        Oracles.GetOrAdd((seed, batches), k => CrashWorkload.OracleAsync(k.Item1, k.Item2));
+        Oracles.GetOrAdd((CrashWorkload.Program.Name, seed, batches), k => CrashWorkload.OracleAsync(k.Item2, k.Item3));
+
+    /// <summary>The oracle for <paramref name="program"/>.</summary>
+    public static Task<string> OracleAsync(CrashProgram program, int seed, int batches) =>
+        Oracles.GetOrAdd((program.Name, seed, batches), k => program.OracleAsync(k.Item2, k.Item3));
 
     /// <summary>A spec for this harness's store, with <paramref name="with"/> applied.</summary>
     public CrashSpec Spec(Func<CrashSpec, CrashSpec>? with = null, int? workers = null)
@@ -169,6 +219,7 @@ internal sealed class CrashHarness : IDisposable
             Delta = Config.Delta,
             DeltaDir = Config.Delta ? DeltaDir : string.Empty,
             Dump = DumpPath,
+            Memory = Memory,
         };
         return with is null ? spec : with(spec);
     }
@@ -205,6 +256,27 @@ internal sealed class CrashHarness : IDisposable
         foreach (var (key, value) in Config.Environment(Spill))
         {
             psi.Environment[key] = value;
+        }
+
+        // A memory spec's heap is the spec's alone: no inherited limit, and the workstation GC, so the
+        // limit is one heap's (the server GC divides a hard limit among its heaps).
+        if (spec.Memory is not null)
+        {
+            foreach (var key in psi.Environment.Keys.Where(IsGcLimitKey).ToList())
+            {
+                psi.Environment.Remove(key);
+            }
+
+            psi.Environment["DOTNET_gcServer"] = "0";
+            if (spec.HeapLimitMiB > 0)
+            {
+                psi.Environment["DOTNET_GCHeapHardLimit"] = "0x" + ((long)spec.HeapLimitMiB << 20).ToString("x", CultureInfo.InvariantCulture);
+            }
+        }
+
+        if (CgroupMiB is { } cap)
+        {
+            psi = InScope(psi, cap);
         }
 
         var sw = Stopwatch.StartNew();
@@ -254,9 +326,80 @@ internal sealed class CrashHarness : IDisposable
             _log.Append("  stderr: ").Append(launch.Stderr.Length > 4000 ? launch.Stderr[..4000] : launch.Stderr).Append('\n');
         }
 
-        Check(launch);
+        Check(launch, spec);
         return launch;
     }
+
+    /// <summary>
+    /// The scope's own <c>memory.events</c> and <c>memory.peak</c>, printed by a shell inside the scope after the
+    /// child ends: the kernel's OOM killer picks the largest task, the child, so the shell survives it, and
+    /// <c>OOMPolicy=continue</c> keeps systemd from stopping the scope on the kill. The slice's count would also
+    /// count other kills in it (docs/design-memory-limits.md §1.5).
+    /// </summary>
+    private const string ScopeWrapper = """
+        "$@"; rc=$?
+        cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
+        echo "cgroup oom_kill $(awk '/^oom_kill /{print $2}' "/sys/fs/cgroup$cg/memory.events" 2>/dev/null)"
+        echo "cgroup peak $(cat "/sys/fs/cgroup$cg/memory.peak" 2>/dev/null)"
+        echo "cgroup max $(cat "/sys/fs/cgroup$cg/memory.max" 2>/dev/null)"
+        exit $rc
+        """;
+
+    /// <summary>
+    /// <paramref name="child"/> run in a transient scope with <c>MemoryMax=<paramref name="cap"/>M</c> and no swap
+    /// (both runner images have swap on), as the runner's own user. sudo resets the environment, so the child's
+    /// is passed through <c>env</c>: its DBSPNET_, DOTNET_ and COMPlus_ settings, and HOME, PATH, TMPDIR, LANG.
+    /// </summary>
+    private static ProcessStartInfo InScope(ProcessStartInfo child, int cap)
+    {
+        var (uid, gid) = Ids();
+        var psi = new ProcessStartInfo("sudo")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        foreach (var a in new[]
+        {
+            "-n", "systemd-run", "--scope", "--quiet", $"--uid={uid}", $"--gid={gid}",
+            "-p", string.Create(CultureInfo.InvariantCulture, $"MemoryMax={cap}M"), "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue",
+            "--", "/bin/bash", "-c", ScopeWrapper, "scope", "/usr/bin/env",
+        })
+        {
+            psi.ArgumentList.Add(a);
+        }
+
+        foreach (var (key, value) in child.Environment.OrderBy(e => e.Key, StringComparer.Ordinal))
+        {
+            if (value is not null && (key is "HOME" or "PATH" or "TMPDIR" or "LANG"
+                || key.StartsWith("DBSPNET_", StringComparison.Ordinal) || key.StartsWith("DOTNET_", StringComparison.Ordinal)
+                || key.StartsWith("COMPlus_", StringComparison.Ordinal)))
+            {
+                psi.ArgumentList.Add($"{key}={value}");
+            }
+        }
+
+        psi.ArgumentList.Add(child.FileName);
+        foreach (var a in child.ArgumentList)
+        {
+            psi.ArgumentList.Add(a);
+        }
+
+        return psi;
+    }
+
+    /// <summary>This process's real uid and gid (from <c>/proc/self/status</c>).</summary>
+    private static (string Uid, string Gid) Ids()
+    {
+        var lines = File.ReadAllLines("/proc/self/status");
+        static string Field(string[] lines, string name) =>
+            lines.First(l => l.StartsWith(name, StringComparison.Ordinal)).Split('\t', StringSplitOptions.RemoveEmptyEntries)[1];
+        return (Field(lines, "Uid:"), Field(lines, "Gid:"));
+    }
+
+    private static bool IsGcLimitKey(string key) =>
+        (key.StartsWith("DOTNET_", StringComparison.OrdinalIgnoreCase) || key.StartsWith("COMPlus_", StringComparison.OrdinalIgnoreCase))
+        && (key.Contains("GCHeapHardLimit", StringComparison.OrdinalIgnoreCase) || key.EndsWith("gcServer", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// The recovery contract for one launch.
@@ -271,7 +414,7 @@ internal sealed class CrashHarness : IDisposable
     /// <item>Every verify it ran after a failure found the store intact.</item>
     /// </list>
     /// </summary>
-    private void Check(Launch launch)
+    private void Check(Launch launch, CrashSpec spec)
     {
         if (launch.Restored is { } restored)
         {
@@ -326,6 +469,24 @@ internal sealed class CrashHarness : IDisposable
         }
 
         var expectedKill = launch.KilledByParent || (launch.Fault?.StartsWith("fault kill ", StringComparison.Ordinal) ?? false);
+
+        // In a cgroup scope a kill shows two ways, and either fails a launch that did not plan one: exit 137,
+        // below, and the scope's oom_kill count (a kill of the child the exit status might not show).
+        if (CgroupMiB is not null)
+        {
+            if (launch.OomKills is not { } kills)
+            {
+                Fail("the scope's oom_kill count was not reported");
+            }
+            else if (kills > 0 && !spec.ExpectKill)
+            {
+                Fail($"the kernel's OOM killer killed the child in its {CgroupMiB} MiB cgroup (oom_kill {kills}, exit {launch.ExitCode})");
+            }
+            else if (spec.ExpectKill && (kills == 0 || launch.ExitCode != 137))
+            {
+                Fail($"the planned kernel OOM kill did not happen (oom_kill {kills}, exit {launch.ExitCode})");
+            }
+        }
         switch (launch.ExitCode)
         {
             case CrashChild.ExitDone:
@@ -335,9 +496,11 @@ internal sealed class CrashHarness : IDisposable
                 }
 
                 break;
-            case 137 when expectedKill:
+            case 137 when expectedKill || spec.ExpectKill:
                 break;
             case CrashChild.ExitFaultedBatch when launch.Fault?.StartsWith("fault full ", StringComparison.Ordinal) ?? false:
+                break;
+            case CrashChild.ExitBudget when spec.ExpectBudget:
                 break;
             default:
                 Fail($"exit {launch.ExitCode}: {string.Join(" | ", launch.Errors)}");
@@ -361,7 +524,7 @@ internal sealed class CrashHarness : IDisposable
     /// verify, and no dead child's spill directory may be left behind.</summary>
     public async Task CheckFinishedAsync()
     {
-        var expected = await OracleAsync(Seed, Batches);
+        var expected = await OracleAsync(Program, Seed, Batches);
         var actual = await File.ReadAllTextAsync(DumpPath);
         if (expected != actual)
         {
@@ -424,6 +587,9 @@ internal sealed class CrashHarness : IDisposable
         _committed = 0;
         _reached = 0;
     }
+
+    /// <summary>Oracle self-tests only: hold a launch the test made up to the recovery contract.</summary>
+    internal void CheckForTest(Launch launch, CrashSpec spec) => Check(launch, spec);
 
     /// <summary>Add a line to <see cref="Log"/>.</summary>
     public void Note(string line) => _log.Append(line).Append('\n');

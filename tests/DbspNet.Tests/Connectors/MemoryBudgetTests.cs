@@ -160,6 +160,7 @@ public sealed class MemoryBudgetTests : IDisposable
             var fired = OomOnce(tick: 3, op: target, only: c => ReferenceEquals(c, victim));
             var e = await Assert.ThrowsAsync<DbspMemoryBudgetException>(async () => await r.RunBatchAsync());
             Assert.True(fired());
+            Assert.Equal(MemoryBudgetPhase.Step, e.Phase);
             Assert.IsType<OutOfMemoryException>(e.InnerException);
             Assert.Equal(workers, e.Workers.Count);
             Assert.Equal(target, e.Workers[workers - 1].Operator);
@@ -915,6 +916,37 @@ public sealed class MemoryBudgetTests : IDisposable
     /// </summary>
     /// <remarks>With <paramref name="raw"/> the circuit could not build its report and rethrew the original
     /// out-of-memory: the circuit's fault, not the exception's type, decides.</remarks>
+    /// <summary>
+    /// A data-parallel job (a parallel program's ingest or output decode) that runs out of memory is the budget
+    /// error with phase <see cref="MemoryBudgetPhase.DataParallelJob"/>, inline at W=1 and over the workers at
+    /// W=2, and poisons the circuit.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void DataParallelJob_OutOfMemory_IsTheBudgetError_AndPoisons(int workers)
+    {
+        Assert.True(SqlProgram.TryCompileParallel(ProgramSql, Views, workers, out var p, ArrowSqlSnapshotCodecs.Instance));
+        try
+        {
+            var e = Assert.Throws<DbspMemoryBudgetException>(() => p!.Circuit.RunDataParallel((w, _) =>
+            {
+                if (w == workers - 1)
+                {
+                    throw new OutOfMemoryException("injected: decode");
+                }
+            }));
+            Assert.Equal(MemoryBudgetPhase.DataParallelJob, e.Phase);
+            Assert.IsType<OutOfMemoryException>(e.InnerException);
+            Assert.Same(e, p!.Circuit.Fault);
+            Assert.Throws<DbspPoisonedException>(() => p.Circuit.RunDataParallel((_, _) => { }));
+        }
+        finally
+        {
+            p?.Dispose();
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

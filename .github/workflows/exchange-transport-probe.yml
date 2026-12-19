@@ -3,7 +3,7 @@
 # design doc. Not part of ci.yml or nightly.yml, and gates nothing but its own digest check.
 #
 # Dispatch-only, except that a PR changing the probe or the benchmark runs it: a workflow_dispatch
-# workflow can't be dispatched until it is on main (cgroup-probe.yml is the precedent).
+# workflow can't be dispatched until it is on main (the retired cgroup-probe.yml was the precedent).
 #
 # Each job captures its own payload: the TPC-DI SF3 gold run at W=12 with the exchange census and
 # capture on (as in §6.3), from the input the nightly tpcdi-gold job caches (restored here, never

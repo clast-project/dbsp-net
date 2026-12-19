@@ -1106,8 +1106,15 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
     build first checks that the view fits the free room with a margin, else builds managed. An
     out-of-memory in an output write is the budget error with phase `OutputWrite`, and does not
     poison. Checkpoint and restore markers, with leftovers reported (cause unknown) and counted in
-    `/stats`. Sites, knobs and choices in design-memory-limits.md §6.4. PR 3 (D8 crash-child matrix,
-    cgroup gate) is to come.
+    `/stats`. Sites, knobs and choices in design-memory-limits.md §6.4.
+  - **PR 3 built (2026-12-19): D8's tests.** A real out-of-memory (no injection) under
+    `DOTNET_GCHeapHardLimit` in crash children, in a step (W=1 and W=2), a checkpoint and a restore, each
+    held to the phase's budget error naming an operator, poisoned, then recovered under a larger limit to
+    the oracle. In PR CI on both Linux arches, a 1 GiB `systemd-run` scope: the gate (default heap limit,
+    bounded-memory mode, workloads too big for the heap) must end in completion or a budget error, never a
+    kernel kill; a deliberate kill mid-checkpoint (heap limit above the cgroup) recovers and reports the D5
+    marker once. 40 mutants in `tests/mutants/memory.toml`. The cgroup probe is retired. Sizing and the run
+    of record in design-memory-limits.md §6.5. D9 (SF100 and container validation) stays open.
 - **Hang detection.** Add a watchdog on parallel steps: if an exchange barrier or a
   worker makes no progress for N seconds, dump each worker's current operator and fail
   the step. That routes it into fail-stop.

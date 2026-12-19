@@ -7,7 +7,9 @@ OOM-killed mid-checkpoint. Validate at TPC-DI SF100 and on the extended TPC-DS c
 
 Status: **decided, except D9** ("Decision", below: D1, D3, D7 on 2026-12-17; D2's residual window
 accepted and D4, D5, D8 confirmed on 2026-12-18). **PR 1 built (2026-12-18): D1, D3, D4** (§6). **PR 2
-built (2026-12-18): D2, D5 and the output-write budget error** (§6.4). PR 3 (D8) is to come. Survey taken 2026-12-17 on `main` @ `1610d4a`; Feldera read at
+built (2026-12-18): D2, D5 and the output-write budget error** (§6.4). **PR 3 built (2026-12-19): D8's tests**
+(§6.5): a real out-of-memory in a step, a checkpoint and a restore under a heap limit, the Linux cgroup gate and
+the deliberate-kill recovery test in PR CI, and the mutants. Survey taken 2026-12-17 on `main` @ `1610d4a`; Feldera read at
 `origin/main` @ `78afc9077`. §1 describes the code before the build, with corrections the build made
 marked as such.
 
@@ -163,7 +165,8 @@ few hundred MiB to a few GiB.
 <https://github.com/clast-project/dbsp-net/actions/runs/50215464861>, agreed but read the unwrapped
 `--user` kill count from the wrong slice (PR #73 review), so it showed kills only by exit status and
 the kernel log (PR #73,
-`.github/workflows/cgroup-probe.yml`, `scripts/ci/cgroup-probe/`). Every case below came out as
+`.github/workflows/cgroup-probe.yml`, `scripts/ci/cgroup-probe/`; retired in PR 3, whose gate re-checks the same
+facts on every run, §6.5). Every case below came out as
 expected, on every launcher tried, on both arches.
 
 The child is a trivial console app, not the engine. Cap `MemoryMax=512M`, `MemorySwapMax=0`, and
@@ -200,7 +203,7 @@ What D8 can take from it:
   read the parent slice's `memory.events` before and after (it is hierarchical: `system.slice`, or
   `app.slice` under `user@<uid>.service` for `--user`), or read the scope's own from a shell inside
   it that outlives the child, with `-p OOMPolicy=continue` so systemd doesn't stop the scope on the
-  kill (`scripts/ci/cgroup-probe/wrap.sh`). The slice delta counts any concurrent kill in the slice,
+  kill (the probe's `wrap.sh`; since PR 3, `CrashHarness`'s scope wrapper). The slice delta counts any concurrent kill in the slice,
   so the in-scope read is the exact one. The gate's "never a SIGKILL" should check both the exit
   status and a count.
 - **The 25% headroom held only for a trivial process.** Case 3 peaked at 385 of 512 MiB. The
@@ -450,8 +453,8 @@ Copilot's comments (seven in round 1, one in round 2), each checked against the 
 
 ## 6. Build
 
-The build is three PRs: **PR 1**, D1, D3 and D4 (built 2026-12-18); **PR 2**, D2 and D5; **PR 3**, D8's
-crash-child matrix, the Linux cgroup gate and the mutants.
+The build is three PRs: **PR 1**, D1, D3 and D4 (built 2026-12-18); **PR 2**, D2 and D5 (built 2026-12-18);
+**PR 3**, D8's crash-child matrix, the Linux cgroup gate and the mutants (built 2026-12-19).
 
 ### 6.1 PR 1: the budget error, poison, the report
 
@@ -564,7 +567,8 @@ compiles a fresh one and restores from disk. What outlives the program:
     that an output which does not fit "fails cleanly (D1)".
 - **A crash-child test under `GCHeapHardLimit`.** A real OOM is not reliably inside a step: the
   child's own pushes allocate too. PR 3's matrix decides how to place it. PR 1's tests inject the OOM
-  at each site instead (`MemoryBudgetTests`).
+  at each site instead (`MemoryBudgetTests`). *(Built in PR 3: each phase's shape makes it the one big
+  allocation, and the limit sits in the measured window; §6.5.)*
 
 ### 6.4 PR 2: D2, D5 and the output-write budget error
 
@@ -727,3 +731,100 @@ places: logging a failed marker write, and the leftover line. A stderr that is c
 a full disk) would then fail the checkpoint or restore they describe. All marker lines now go through
 `OperationMarkers.Log`, which never throws, though an out-of-memory still propagates
 (`MarkerLogging_StderrFailing_FailsNeitherCheckpointNorRestore`; both sites mutated, both killed).
+
+### 6.5 PR 3: D8's tests
+
+Built 2026-12-19. Decided at the build's start (Curt): the cgroup tests run in PR CI on both arches; the
+scope is 1 GiB (sized for the 16 GiB CI runner); the probe (§1.5) is retired, since the gate re-checks what it
+found on every run; and the deliberate kill is placed by a managed ballast (below). There is no macOS runner in
+CI, so the managed tests run in PR CI on Linux x64 and arm64, and on macOS locally.
+
+**Managed (a): a real out-of-memory in each phase** (`MemoryLimitTests`, on the crash-loop harness:
+`dotnet DbspNet.Tests.dll crash-child <spec>`). Nothing is injected: the GC refuses an allocation under
+`DOTNET_GCHeapHardLimit`.
+
+- *Where the out-of-memory lands* (§6.3 left it open: the child's own pushes allocate too). The workload's shape
+  decides it, not the limit alone. Each shape gives one phase a need far beyond anything the child does before
+  it, and the limit sits inside the window between the two, measured. `MemoryWorkload`: tables `a` and `b`; views
+  `jg` (a join of the two, summed per key), `g` (grouped `a`) and `av` (every row of `a`).
+- *The parent* sets `DOTNET_GCHeapHardLimit` from the spec, removes any inherited heap limit, and sets the
+  workstation GC (the server GC divides a hard limit among its heaps). The child reports a planned budget error
+  (`budget PHASE poisoned=… inner=… workers=… top=…` and the message) and exits 4.
+
+Windows measured on the M4 (arm64) and on both CI arches (x64 below). Every limit is sized for the 16 GiB CI
+runner, and fits the 64 GiB Mac; none is advice.
+
+| phase | shape | why that phase is the big one | fails in the phase (arm64) | limit | recovery |
+|---|---|---|---|---|---|
+| step, W=1 and W=2 | 4,000 rows, then a batch joining 1,500 × 1,500 rows on one key | the join's 2.25M pairs are transient (summed to one row): ~1.4 GB allocated at skew 2,000, 19 MiB promoted | 24–512 MiB; finishes at 768 | 128 MiB | 1,536 MiB |
+| checkpoint | 200,000 rows over 20 journaled batches, one snapshot at batch 20; stream layout | each step is a twentieth of the state; the snapshot encodes all of it at once | 152–256 MiB (144 fails in a step; 264 gets past the snapshot) | 200 MiB | 1,536 MiB |
+| restore | 200,000 rows in one batch, committed with room; restored under less; stream layout | a restore decodes the whole state before anything else runs | 96–384 MiB; finishes at 512 | 192 MiB | 1,536 MiB |
+
+What the sizing found:
+
+- *A join aggregated over pruned columns does not blow up.* The first step shape (`COUNT(*)`, `SUM(a.x)`) narrowed
+  the join's output to `(k, x)`, and the Z-set consolidated 4M pairs into a few thousand: 5 MiB allocated. Unique
+  ids per row, in the sum, make every pair distinct.
+- *The run layout restores lazily.* Restoring the 200,000-row state allocated ~2 MiB at any limit, managed traces
+  included: runs stay on disk until read. So the restore and checkpoint shapes use the stream layout.
+- *A checkpoint is never the peak when the state arrives in one batch:* that step needs more than the snapshot,
+  so every limit failed in the step or finished. Spread over journaled batches with one snapshot, it is.
+
+Each test holds the launch that fails to: the budget error of that phase, the runner poisoned, the inner
+exception an `OutOfMemoryException`, every worker's position with one at a named operator (the message says "out
+of memory in operator", "saving operator" or "loading operator"), the top operators, and D6's advice. A W=2 step
+names the worker that ran out of memory and the other as stopped. Then a fresh child under the recovery limit
+restores and finishes, its views equal the uninterrupted run's, and the store verifies. The checkpoint test's
+recovery runs on to the next snapshot (batch 40): a failed first snapshot leaves its prefix until a snapshot
+commits (a journal commit prunes nothing), and `verify` reports it as "snapshot directories exist but nothing is
+committed" until then. That is as after an `IOException` (§6.2), not new. The four take ~25 s locally.
+
+**Kernel kill (b)** (`CgroupMemoryLimitTests`). Linux only, and only with `DBSPNET_CGROUP_TESTS=on`, which
+`ci.yml`'s Test step and `mutation.yml` set. With it set, a scope that cannot be made fails the test.
+
+- *Launch.* `sudo -n systemd-run --scope --quiet --uid=… --gid=… -p MemoryMax=1024M -p MemorySwapMax=0
+  -p OOMPolicy=continue -- /bin/bash -c <wrapper> scope /usr/bin/env K=V… dotnet DbspNet.Tests.dll crash-child
+  <spec>`. sudo resets the environment, so the child's (its DBSPNET_, DOTNET_ and COMPlus_ settings; HOME, PATH,
+  TMPDIR, LANG) goes through `env`. The wrapper, a shell inside the scope that outlives the child, prints the
+  scope's `oom_kill`, `memory.peak` and `memory.max` after it (§1.5's in-scope read, which counts only this
+  scope's kills).
+- *A kill fails any launch that did not plan one*, seen both ways: exit 137, or an `oom_kill` above 0
+  (`CrashHarness`). A missing count fails too.
+- *The gate.* The heap limit left at .NET's default (75% of the scope: 768 MiB), in bounded-memory mode as a host
+  would run it: `DBSPNET_SPILL=on`, `DBSPNET_SPILL_MIN_MIB=1`, `DBSPNET_BLOCK_CACHE_MIB=64`,
+  `DBSPNET_STEP_SPILL_ROWS=65536` (sized for the 1 GiB scope). Cases, each too big to hold in the heap:
+  - the skewed step at 3,000 × 3,000 (9M transient pairs), W=1 and W=2;
+  - 600,000 rows over 20 journaled batches with one snapshot (run layout);
+  - 600,000 rows in one batch, committed, then restored (stream layout).
+
+  Each launch must end done or in a budget error (poisoned, with its report), never killed, and without D2's
+  warning. At least one must reach 70% of the cap in `memory.peak`, or the gate pressed nothing.
+- *The recovery test.* A 4 GiB heap limit in the 1 GiB scope (D2's misconfiguration). 200,000 rows over four
+  journaled batches; before the snapshot at tick 8 the child fills the scope with managed arrays, touching every
+  page, until its free room (D2's measure: `memory.max` less `memory.current` less `inactive_file`) is at most
+  32 MiB, then commits. Only the snapshot runs after that, and it needs far more, so the kernel kills it there.
+  *Why a ballast:* under a limit above the cgroup the GC lets garbage pile up toward its own limit, so by sizing
+  alone the kill lands in whichever step first crosses the cap. The kill is still the kernel's, caused by the
+  checkpoint's own allocations. Held to: exit 137 and `oom_kill` ≥ 1; ticks 2, 4 and 6 committed (journaled),
+  tick 8 not; the restart, with the default heap limit, reports "ended during the checkpoint of tick 8 …; cause
+  unknown" once, never "out of memory", and finishes to the oracle; the start after it reports nothing.
+- *D2's startup warning* fires in the misconfigured child and in no gate child (each child prints it).
+
+**Run of record** (PR CI, both arches): to be filled from the PR's first green run.
+
+**Mutants** (`tests/mutants/memory.toml`, 40): PR 1 and PR 2's sites, listed in the file's header. 39 are killed
+by the injected-fault unit tests or the managed crash children; locally (macOS, 2026-12-19) every one of them by its
+own filter. The first local run found two gaps, both closed:
+
+- *A W=1 parallel step's phase was never checked* (`memory-parallel-w1-step-wrong-phase` survived the whole suite):
+  `ParallelStep_OutOfMemory_…` now asserts `Step`.
+- *A data-parallel job's phase had no direct test*: only a random join test happened to fail on the mutant.
+  `DataParallelJob_OutOfMemory_IsTheBudgetError_AndPoisons` (W=1 and W=2) now checks it, and the poison.
+
+The 40th, the startup check's wiring (it reads the real process settings, with no seam: §6.4, review round 2), is
+killed only by the cgroup recovery test, so the mutation job sets `DBSPNET_CGROUP_TESTS=on`. The harness's own rule
+(a kill fails an unplanned launch, by exit status or by count; a planned one must show both) has an oracle test
+that runs on every OS (`CgroupHarnessOracleTests`), mutated by hand: loosening the count check fails two of its
+cases.
+
+**Not done here:** D9 (validation in Linux containers and at SF100) stays open.
