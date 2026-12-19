@@ -86,9 +86,21 @@ public sealed class MemoryLimitTests
     /// <summary>
     /// The launch ended in a budget error of <paramref name="phase"/>: the runner poisoned, the original
     /// out-of-memory inside, every worker's position reported, one of them at a named operator where it ran
-    /// out of memory (<paramref name="where"/>, as the message words it), the top operators listed, and the
-    /// recovery advice (D6) in the message.
+    /// out of memory (<paramref name="where"/>, as the message words it) or, for a step, all of them done (the
+    /// runner's accumulation after the step), the top operators listed, and the recovery advice (D6) in the
+    /// message.
     /// </summary>
+    private static int Occurrences(string text, string what)
+    {
+        var n = 0;
+        for (var i = text.IndexOf(what, StringComparison.Ordinal); i >= 0; i = text.IndexOf(what, i + what.Length, StringComparison.Ordinal))
+        {
+            n++;
+        }
+
+        return n;
+    }
+
     private static void AssertBudget(CrashHarness h, Launch launch, MemoryBudgetPhase phase, string where, int workers)
     {
         Assert.True(launch.ExitCode == CrashChild.ExitBudget && launch.Budget is not null, $"expected a {phase} budget error\n{h.Log}");
@@ -100,11 +112,23 @@ public sealed class MemoryLimitTests
         var positions = fields.Single(f => f.StartsWith("workers=", StringComparison.Ordinal))["workers=".Length..]
             .Split(',', StringSplitOptions.RemoveEmptyEntries).Select(p => p.Split(':')).ToList();
         Assert.Equal(workers, positions.Count);
-        Assert.Contains(positions, p => int.Parse(p[1], CultureInfo.InvariantCulture) >= 0 && p[2].Length > 0);
         Assert.NotEqual("top=", fields.Single(f => f.StartsWith("top=", StringComparison.Ordinal)));
-
         var message = launch.BudgetMessage!;
-        Assert.Contains(where, message, StringComparison.Ordinal);
+
+        // A step's out-of-memory strikes inside a worker's operator, or, with every worker done, in the runner's
+        // accumulation of the step's output changes, which the runner maps to Step (§6.1's ProgramRunner row):
+        // seen once on arm64 CI at W=2. Then no operator was in flight, and the report says so.
+        var afterTheStep = phase == MemoryBudgetPhase.Step && positions.All(p => p[1] == "-1" && p[4] == "AtDone");
+        if (afterTheStep)
+        {
+            Assert.Equal(workers, Occurrences(message, "finished its part"));
+        }
+        else
+        {
+            Assert.Contains(positions, p => int.Parse(p[1], CultureInfo.InvariantCulture) >= 0 && p[2].Length > 0);
+            Assert.Contains(where, message, StringComparison.Ordinal);
+        }
+
         Assert.Contains("Largest operators by resident bytes", message, StringComparison.Ordinal);
         Assert.Contains("POST /recover", message, StringComparison.Ordinal);
     }

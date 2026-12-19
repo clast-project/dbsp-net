@@ -840,6 +840,12 @@ Three things the first CI runs found, fixed before this one:
   kill, `memory.peak` 1000 MiB), so the restore phase went untested; x64's commit in 1 GiB finished, at 1024 MiB of
   page cache. The commit is setup, so it now runs in a 4 GiB scope and the restore always runs in the 1 GiB one.
 
+**A step's out-of-memory can land after the workers finish.** In run 50488577707 (arm64) the W=2 step child's
+budget error had both workers done ("finished its part", no operator): the out-of-memory struck in the runner's
+accumulation of the step's output changes, which the runner maps to Step (§6.1's `ProgramRunner` row). The report
+was right. The test was wrong to require a worker inside an operator, and now takes either case, each with its own
+wording. The position mutants still die (checked).
+
 **A fourth way out: the runtime's own abort.** Once, in PR #85's sixth CI run (arm64, run 50457639830), the W=2
 step child at 128 MiB died with exit 134 (SIGABRT) and the runtime's bare "Out of memory." on stderr, after
 committing batch 2. No exception reached the engine, so there was no budget error to map. It is not in §1.3's list:
