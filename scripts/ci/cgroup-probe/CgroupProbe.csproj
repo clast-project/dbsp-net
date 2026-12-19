@@ -1,9 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <!-- Throwaway probe for docs/design-memory-limits.md D8: does a cgroup v2 cap work on GitHub's
-       hosted Linux runners? Run only by .github/workflows/cgroup-probe.yml. Not part of DbspNet.sln. -->
-  <PropertyGroup>
-    <OutputType>Exe</OutputType>
-    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <InvariantGlobalization>true</InvariantGlobalization>
-  </PropertyGroup>
-</Project>

@@ -4,7 +4,7 @@ Three GitHub Actions workflows gate the repository (docs/design-robustness.md, P
 
 | Workflow | Job | What it checks |
 |---|---|---|
-| `ci.yml` (every push to main, every PR) | `build-test (x64, arm64)` | Release build with analyzers as errors, the full test suite (with the sqllogictest PR slice, below), the Nexmark B/ev gate ([benchmarks-bev-gate.md](benchmarks-bev-gate.md)) |
+| `ci.yml` (every push to main, every PR) | `build-test (x64, arm64)` | Release build with analyzers as errors, the full test suite (with the sqllogictest PR slice and the cgroup memory tests, below), the Nexmark B/ev gate ([benchmarks-bev-gate.md](benchmarks-bev-gate.md)) |
 | | `ci-scripts` | the tests for `scripts/ci` (the flake reporter, the quarantine list, the mutation runner), including that every checked-in mutant still applies to the source |
 | | `record-flakes` | push to main only: files the failed tests as issues (below) |
 | `nightly.yml` (07:17 UTC, manual, PRs that change it) | `bounded-memory (forced, forced-critical)` | the full suite under forced spilling ([design-bounded-memory.md](design-bounded-memory.md)) |
@@ -138,6 +138,19 @@ uninterrupted run's (exactly-once output; the changelog row for row with batch i
   issue's "Where" line. If the suite grows again, add shards (the matrix and the `/5`) rather than
   minutes. The real full-disk test mounts a tmpfs with
   the runners' passwordless sudo, and on macOS makes an `hdiutil` image; elsewhere it says it skipped.
+
+## Memory limits
+
+The memory-limit tests (`[Trait("Category", "MemoryLimits")]`; [design-memory-limits.md](design-memory-limits.md)
+§6.5) run on the crash-loop harness, in PR CI's `build-test` on both arches, as part of the full suite:
+
+- `MemoryLimitTests`: a real out-of-memory under `DOTNET_GCHeapHardLimit` in a child process, in a step (W=1
+  and W=2), a checkpoint and a restore; each must be that phase's budget error, poisoned, then recover under a
+  larger limit to the oracle. About 25 seconds. Every OS (macOS locally).
+- `CgroupMemoryLimitTests`: each child in a 1 GiB `systemd-run` scope (the runners' passwordless sudo), only
+  with `DBSPNET_CGROUP_TESTS=on`, which `build-test`'s Test step and the mutation job set; off, they return at
+  once, and on, a scope that cannot be made fails them. The gate (default heap limit, bounded-memory mode) must
+  never be killed by the kernel; the recovery test is killed on purpose and must recover.
 
 ## sqllogictest
 

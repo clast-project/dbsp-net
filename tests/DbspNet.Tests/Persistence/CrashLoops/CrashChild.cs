@@ -127,8 +127,34 @@ internal sealed record CrashSpec
 
     public string DeltaDir { get; init; } = string.Empty;
 
-    /// <summary>Where the final views go (<see cref="CrashWorkload.Dump"/>).</summary>
+    /// <summary>Where the final views go (<see cref="CrashProgram.Dump"/>).</summary>
     public string Dump { get; init; } = string.Empty;
+
+    /// <summary>Run <see cref="MemoryWorkload"/> in this shape (<c>name[:rows[:skew]]</c>) instead of
+    /// <see cref="CrashWorkload"/>; null: the crash workload.</summary>
+    public string? Memory { get; init; }
+
+    /// <summary>The child's heap hard limit in MiB (<c>DOTNET_GCHeapHardLimit</c>, set by the parent);
+    /// 0: none.</summary>
+    public int HeapLimitMiB { get; init; }
+
+    /// <summary>A <see cref="DbspMemoryBudgetException"/> is this launch's planned end: the child reports it
+    /// (<c>budget …</c>) and exits <see cref="CrashChild.ExitBudget"/>. Otherwise one is an unexpected error.</summary>
+    public bool ExpectBudget { get; init; }
+
+    /// <summary>In the checkpoint of batch <see cref="BallastBatch"/> (0-based; -1: never), at its first
+    /// checkpoint file mutation after the D5 marker, fill the child's cgroup with managed arrays until its free
+    /// room (<c>memory.max</c> less the working set) is at most <see cref="BallastFreeMiB"/>, then keep
+    /// allocating until the kernel kills it there (the deliberate-kill recovery test,
+    /// docs/design-memory-limits.md §6.5). Needs a heap limit above the cgroup, or the GC refuses the ballast
+    /// first.</summary>
+    public int BallastBatch { get; init; } = -1;
+
+    public int BallastFreeMiB { get; init; } = 32;
+
+    /// <summary>The kernel's OOM kill (exit 137 with an <c>oom_kill</c> in the child's cgroup) is this launch's
+    /// planned end. Otherwise any kill the parent did not plan fails the launch.</summary>
+    public bool ExpectKill { get; init; }
 }
 
 /// <summary>
@@ -143,13 +169,19 @@ internal sealed record CrashSpec
 /// <c>step-fault …</c> and <c>recovered T</c> (an in-process recovery from a step fault),
 /// <c>fault …</c>, <c>error PHASE TYPE: MESSAGE</c>, <c>verify ok</c> or <c>verify PROBLEM…</c>,
 /// <c>count CATEGORY N</c>, <c>done</c>.</para>
+/// <para>Memory specs (<see cref="CrashSpec.Memory"/>) also print <c>heap MiB</c> (the GC's available
+/// memory), <c>mem LABEL …</c> after each phase, and on a planned budget error <c>budget PHASE …</c> and
+/// <c>budget-message …</c>; and <c>startup-warning …</c> (D2's check, or <c>none</c>), and
+/// <c>ballast MiB free MiB</c> when it fills its cgroup (<see cref="CrashSpec.BallastBatch"/>).</para>
 /// <para>Exit codes: 0 done (or stopped as asked); 3 a batch failed under an injected fault (the next
-/// start recovers); 5 an error no fault explains; 6 the restore failed; SIGKILL, 137.</para>
+/// start recovers); 4 a planned memory-budget error (<see cref="CrashSpec.ExpectBudget"/>); 5 an error no
+/// fault explains; 6 the restore failed; SIGKILL, 137.</para>
 /// </remarks>
 internal static class CrashChild
 {
     public const int ExitDone = 0;
     public const int ExitFaultedBatch = 3;
+    public const int ExitBudget = 4;
     public const int ExitUnexpected = 5;
     public const int ExitRestoreFailed = 6;
 
@@ -184,8 +216,9 @@ internal static class CrashChild
 
     private static async Task<int> RunRunnerAsync(CrashSpec spec, Faults faults)
     {
-        var data = CrashWorkload.Batches(spec.Seed, spec.Batches);
-        var tables = CrashWorkload.Tables;
+        var w = CrashProgram.For(spec);
+        var data = w.Batches(spec.Seed, spec.Batches);
+        var tables = w.Tables;
         // A source holds every version, as a Delta table does: the journal replay after a restore
         // reads versions past the snapshot. After the restore, the stream is revealed batch by
         // batch, so each batch drains just its own versions, as the oracle's did.
@@ -200,13 +233,14 @@ internal static class CrashChild
 
         ParallelCompiledProgram? parallel = null;
         CompiledProgram? serial = null;
-        ProgramRunner runner;
+        ProgramRunner? runner = null;
         long tick;
+        Mem(spec, "start");
         try
         {
             if (spec.Workers > 1)
             {
-                if (!SqlProgram.TryCompileParallel(CrashWorkload.Statements, CrashWorkload.Views, spec.Workers, out parallel, ArrowSqlSnapshotCodecs.Instance))
+                if (!SqlProgram.TryCompileParallel(w.Statements, w.Views, spec.Workers, out parallel, ArrowSqlSnapshotCodecs.Instance))
                 {
                     Out("error compile the parallel compile refused the workload");
                     return ExitUnexpected;
@@ -217,7 +251,7 @@ internal static class CrashChild
             }
             else
             {
-                serial = SqlProgram.Compile(CrashWorkload.Statements, CrashWorkload.Views, ArrowSqlSnapshotCodecs.Instance);
+                serial = SqlProgram.Compile(w.Statements, w.Views, ArrowSqlSnapshotCodecs.Instance);
                 runner = await ProgramRunner.CreateAsync(serial, Inputs(t => serial.Inputs[t].Schema), outputs, store, policy);
             }
 
@@ -244,6 +278,10 @@ internal static class CrashChild
             faults.Free();
             return ExitFaultedBatch;
         }
+        catch (DbspMemoryBudgetException ex) when (spec.ExpectBudget)
+        {
+            return Budget(ex, runner?.Poisoned ?? false);
+        }
         catch (Exception ex)
         {
             Out($"error restore {Describe(ex)}");
@@ -252,13 +290,14 @@ internal static class CrashChild
         }
 
         Out($"restored {tick}");
-        if (tick % CrashWorkload.TicksPerBatch != 0)
+        Mem(spec, "restored");
+        if (tick % w.TicksPerBatch != 0)
         {
             Out($"error restore tick {tick} is not at a batch boundary");
             return ExitUnexpected;
         }
 
-        var start = (int)(tick / CrashWorkload.TicksPerBatch);
+        var start = (int)(tick / w.TicksPerBatch);
         Reveal(start);
         StepFault(spec);
 
@@ -320,6 +359,10 @@ internal static class CrashChild
                 faults.Free(); // the operator makes room, then restarts the pipeline
                 return ExitFaultedBatch;
             }
+            catch (DbspMemoryBudgetException ex) when (spec.ExpectBudget)
+            {
+                return Budget(ex, runner.Poisoned);
+            }
             catch (Exception ex) when (ProgramOracle.Root(ex) is InjectedStepFault)
             {
                 // Fail-stop: the runner is poisoned. Recover in process, from the last commit, and
@@ -333,14 +376,26 @@ internal static class CrashChild
 
                 var recovered = await runner.RecoverAsync();
                 Out($"recovered {recovered}");
-                if (recovered % CrashWorkload.TicksPerBatch != 0)
+                if (recovered % w.TicksPerBatch != 0)
                 {
                     Out($"error recover tick {recovered} is not at a batch boundary");
                     return ExitUnexpected;
                 }
 
-                b = (int)(recovered / CrashWorkload.TicksPerBatch) - 1;
+                b = (int)(recovered / w.TicksPerBatch) - 1;
                 continue;
+            }
+
+            Mem(spec, $"drained {runner.TickCount}");
+            if (b == spec.BallastBatch)
+            {
+                if (DbspNet.Core.Configuration.CgroupMemory.FreeRoom(DbspNet.Core.Configuration.CgroupMemory.Directory) is null)
+                {
+                    Out("error ballast the child is in no limited cgroup");
+                    return ExitUnexpected;
+                }
+
+                Volatile.Write(ref _ballastArmed, true);
             }
 
             var readOnlyAtCommit = readOnly && !spec.Delta;
@@ -358,6 +413,10 @@ internal static class CrashChild
                     SetWritable(spec.Store, true);
                     return ExitUnexpected;
                 }
+            }
+            catch (DbspMemoryBudgetException ex) when (spec.ExpectBudget)
+            {
+                return Budget(ex, runner.Poisoned);
             }
             catch (Exception ex) when (faults.Full(ex) || readOnlyAtCommit)
             {
@@ -381,6 +440,7 @@ internal static class CrashChild
             }
 
             Out($"committed {runner.TickCount}");
+            Mem(spec, $"committed {runner.TickCount}");
         }
 
         // The sinks catch up at the next batch, as a pipeline's next RunBatchAsync makes them: a restore
@@ -403,7 +463,7 @@ internal static class CrashChild
         }
 
         // A recovery replaces the runner's program, so the views are read from the runner.
-        await WriteDumpAsync(spec, CrashWorkload.Dump(v => Cells.Canonical(runner.ParallelProgram is { } p ? p.Outputs[v].CurrentView : runner.Program!.Outputs[v].CurrentView)));
+        await WriteDumpAsync(spec, w.Dump(v => Cells.Canonical(runner.ParallelProgram is { } p ? p.Outputs[v].CurrentView : runner.Program!.Outputs[v].CurrentView)));
         runner.ParallelProgram?.Dispose();
         return ExitDone;
 
@@ -428,9 +488,10 @@ internal static class CrashChild
 
     private static async Task<int> RunWalAsync(CrashSpec spec, Faults faults)
     {
-        var data = CrashWorkload.Batches(spec.Seed, spec.Batches);
+        var w = CrashProgram.For(spec);
+        var data = w.Batches(spec.Seed, spec.Batches);
         var every = spec.SnapshotEvery ?? 2;
-        var program = SqlProgram.Compile(CrashWorkload.Statements, CrashWorkload.Views, ArrowSqlSnapshotCodecs.Instance);
+        var program = SqlProgram.Compile(w.Statements, w.Views, ArrowSqlSnapshotCodecs.Instance);
         WalRecorder recorder;
         try
         {
@@ -454,19 +515,19 @@ internal static class CrashChild
 
         var tick = program.Circuit.TickCount;
         Out($"restored {tick}");
-        if (tick % CrashWorkload.TicksPerBatch != 0)
+        if (tick % w.TicksPerBatch != 0)
         {
             Out($"error restore tick {tick} is not at a batch boundary");
             return ExitUnexpected;
         }
 
-        for (var b = (int)(tick / CrashWorkload.TicksPerBatch); b < spec.Batches; b++)
+        for (var b = (int)(tick / w.TicksPerBatch); b < spec.Batches; b++)
         {
             try
             {
-                for (var i = 0; i < CrashWorkload.Tables.Length; i++)
+                for (var i = 0; i < w.Tables.Length; i++)
                 {
-                    program.Table(CrashWorkload.Tables[i]).Push(data[b][i]);
+                    program.Table(w.Tables[i]).Push(data[b][i]);
                     await recorder.StepAsync();
                 }
             }
@@ -505,7 +566,7 @@ internal static class CrashChild
             Out($"committed {program.Circuit.TickCount}");
         }
 
-        await WriteDumpAsync(spec, CrashWorkload.Dump(v => Cells.Canonical(program.Outputs[v].CurrentView)));
+        await WriteDumpAsync(spec, w.Dump(v => Cells.Canonical(program.Outputs[v].CurrentView)));
         return ExitDone;
     }
 
@@ -586,6 +647,93 @@ internal static class CrashChild
     }
 
     private sealed class InjectedStepFault(string message) : Exception(message);
+
+    /// <summary>A planned budget error: report it (phase, whether the runner is poisoned, the inner exception,
+    /// each worker's position, the top operators and the message on one line), then exit.</summary>
+    private static int Budget(DbspMemoryBudgetException ex, bool poisoned)
+    {
+        var workers = string.Join(",", ex.Workers.Select(p => string.Create(CultureInfo.InvariantCulture, $"{p.Worker}:{p.Operator}:{p.OperatorName}:{p.View}:{p.State}")));
+        var top = string.Join(",", ex.TopOperators.Select(o => string.Create(CultureInfo.InvariantCulture, $"{o.Name}/{o.View}/{o.ResidentBytes}")));
+        Out(string.Create(CultureInfo.InvariantCulture, $"budget {ex.Phase} poisoned={poisoned} inner={ex.InnerException?.GetType().Name} workers={workers} top={top}"));
+        Out("budget-message " + ex.Message.ReplaceLineEndings(" "));
+        return ExitBudget;
+    }
+
+    // Held until the process ends: the kernel kills it in the checkpoint.
+    private static readonly List<byte[]> Ballast = [];
+
+    private static bool _ballastArmed;
+
+    /// <summary>
+    /// <see cref="CrashSpec.BallastBatch"/>, at a checkpoint file mutation after the marker: after a full
+    /// collection, allocate managed arrays, touching every page, until the cgroup's free room is at most
+    /// <see cref="CrashSpec.BallastFreeMiB"/> (each array at most half the room above the target), report it,
+    /// then go on allocating until the kernel kills the process. Placed inside the checkpoint because a fill
+    /// before it left the kill to the GC's timing: once in five CI runs the snapshot fit in memory the GC had
+    /// freed, and the kill landed batches later. Returns only if no kill came (the test then fails).
+    /// </summary>
+    internal static void BallastInCheckpoint(CrashSpec spec, string at)
+    {
+        if (!Volatile.Read(ref _ballastArmed) || at.Contains(DbspNet.Persistence.OperationMarkers.Checkpoint, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        Volatile.Write(ref _ballastArmed, false);
+        Out("ballast-at " + Path.GetFileName(at));
+        FillBallast(spec);
+        for (long more = 0; more < 8L << 30; more += 8 << 20)
+        {
+            var chunk = new byte[8 << 20];
+            for (var i = 0; i < chunk.Length; i += 4096)
+            {
+                chunk[i] = 1;
+            }
+
+            Ballast.Add(chunk);
+        }
+
+        Out("error ballast 8 GiB past the fill and no kill");
+    }
+
+    private static void FillBallast(CrashSpec spec)
+    {
+        var dir = DbspNet.Core.Configuration.CgroupMemory.Directory;
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+        var target = (long)spec.BallastFreeMiB << 20;
+        long held = 0, free;
+        while ((free = DbspNet.Core.Configuration.CgroupMemory.FreeRoom(dir) ?? 0) > target + (1 << 20))
+        {
+            var chunk = new byte[(int)Math.Min(8 << 20, Math.Max(1 << 20, (free - target) / 2))];
+            for (var i = 0; i < chunk.Length; i += 4096)
+            {
+                chunk[i] = 1;
+            }
+
+            Ballast.Add(chunk);
+            held += chunk.Length;
+        }
+
+        Out(string.Create(CultureInfo.InvariantCulture, $"ballast {held >> 20} MiB free {free >> 20} MiB"));
+    }
+
+    /// <summary>Memory specs: the GC's view after a phase, for sizing (docs/design-memory-limits.md §6.5).</summary>
+    private static void Mem(CrashSpec spec, string label)
+    {
+        if (spec.Memory is null)
+        {
+            return;
+        }
+
+        var info = GC.GetGCMemoryInfo();
+        if (label == "start")
+        {
+            Out(string.Create(CultureInfo.InvariantCulture, $"heap {info.TotalAvailableMemoryBytes >> 20}"));
+            Out("startup-warning " + (DbspNet.Core.Configuration.CgroupMemory.StartupWarning?.ReplaceLineEndings(" ") ?? "none"));
+        }
+
+        Out(string.Create(CultureInfo.InvariantCulture, $"mem {label} heapMiB={info.HeapSizeBytes >> 20} committedMiB={info.TotalCommittedBytes >> 20} promotedMiB={info.PromotedBytes >> 20} allocatedMiB={GC.GetTotalAllocatedBytes() >> 20}"));
+    }
 
     internal static string Describe(Exception ex)
     {
@@ -678,6 +826,11 @@ internal static class CrashChild
         public void OnMutation(LocalFileOp op, string fullPath)
         {
             var category = Classify(fullPath);
+            if (category == MutationCategory.Checkpoint)
+            {
+                BallastInCheckpoint(spec, fullPath);
+            }
+
             var inCategory = Interlocked.Increment(ref _counts[(int)category]);
             var all = Interlocked.Increment(ref _all);
             long? n = spec.Op is { } only && only != op ? null

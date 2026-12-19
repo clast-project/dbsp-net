@@ -1,0 +1,459 @@
+# Mutants over memory limits (scripts/ci/run_mutants.py; docs/design-memory-limits.md §6; docs/design-robustness.md,
+# Phase 3 "Memory limits"). PR 1 and PR 2's sites, each killed by the tests that run in the mutation job:
+#   - an out-of-memory not mapped, or mapped to the wrong phase, at a site: a serial step, a W=1 and a W>1 parallel step,
+#     a W=1 data-parallel job, a serial and a parallel checkpoint and restore, the runner's push-or-step region;
+#   - a poison rule broken: a checkpoint's budget error that leaves the runner unpoisoned, a parallel step that poisons only
+#     after it allocates, a hang that does not win, an out-of-memory nested in an aggregate or as an inner exception that is
+#     not found, a join of tasks whose out-of-memory is not rethrown, a report built after a hang, a report whose own failure
+#     escapes (leaving the step unpoisoned);
+#   - the report's content: the failed step's deltas kept, no worker position, no top operators, the wrong advice (D6);
+#   - the output write: a budget error that poisons, one not mapped, a W>1 decode's out-of-memory that does not poison;
+#   - D2: the native-output margin's edge and factor, the free room's inactive_file, the build's weight expansion, native
+#     without a heap limit, the cgroup2 mount's root; the startup check's 85% edges, and its reading of the explicit limit;
+#   - D5: a checkpoint or restore marker not written or not removed, a leftover not reported, recounted or not removed.
+# The unit tests (MemoryBudgetTests, CgroupMemoryTests, OutputFromBlocksTests) inject the out-of-memory; MemoryLimitTests
+# raises a real one under DOTNET_GCHeapHardLimit in a crash child; the startup check's wiring reads the real process
+# settings (no seam), so only the cgroup recovery test sees it: the mutation job sets DBSPNET_CGROUP_TESTS=on.
+# Not listed: the runner's own out-of-memory mapping in a checkpoint or restore outside Snapshot (the store maps first,
+# so its only test is the circuit's, already listed); the marker's JSON fields (the tests read the reported line).
+
+[[mutant]]
+id      = "memory-serial-step-oom-not-mapped"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = """
+                if (!IsReplica && MemoryBudget.FindOutOfMemory(e) is { } oom
+"""
+replace = """
+                if (IsReplica && MemoryBudget.FindOutOfMemory(e) is { } oom
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests|FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops.MemoryLimitTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-parallel-w1-step-wrong-phase"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = "MemoryBudget.Exceeded(MemoryBudgetPhase.Step, oom, _replicas, _budgetReport)"
+replace = "MemoryBudget.Exceeded(MemoryBudgetPhase.DataParallelJob, oom, _replicas, _budgetReport)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests|FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops.MemoryLimitTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-parallel-w1-job-wrong-phase"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = "MemoryBudget.Exceeded(MemoryBudgetPhase.DataParallelJob, oom, _replicas, _budgetReport)"
+replace = "MemoryBudget.Exceeded(MemoryBudgetPhase.Step, oom, _replicas, _budgetReport)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-parallel-step-oom-not-mapped"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = """
+        if (oom is not null && _hang is null)
+"""
+replace = """
+        if (oom is not null && _hang is not null)
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests|FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops.MemoryLimitTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-checkpoint-serial-wrong-phase"
+file    = "src/DbspNet.Persistence/Snapshot.cs"
+find    = "circuit.BudgetExceeded(DbspNet.Core.Circuit.MemoryBudgetPhase.Checkpoint, oom)"
+replace = "circuit.BudgetExceeded(DbspNet.Core.Circuit.MemoryBudgetPhase.Restore, oom)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests|FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops.MemoryLimitTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-checkpoint-parallel-wrong-phase"
+file    = "src/DbspNet.Persistence/ParallelSnapshot.cs"
+find    = "circuit.BudgetExceeded(DbspNet.Core.Circuit.MemoryBudgetPhase.Checkpoint, oom)"
+replace = "circuit.BudgetExceeded(DbspNet.Core.Circuit.MemoryBudgetPhase.Restore, oom)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-restore-serial-wrong-phase"
+file    = "src/DbspNet.Persistence/Snapshot.cs"
+find    = "circuit.BudgetExceeded(DbspNet.Core.Circuit.MemoryBudgetPhase.Restore, oom)"
+replace = "circuit.BudgetExceeded(DbspNet.Core.Circuit.MemoryBudgetPhase.Checkpoint, oom)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests|FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops.MemoryLimitTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-restore-parallel-wrong-phase"
+file    = "src/DbspNet.Persistence/ParallelSnapshot.cs"
+find    = "circuit.BudgetExceeded(DbspNet.Core.Circuit.MemoryBudgetPhase.Restore, oom)"
+replace = "circuit.BudgetExceeded(DbspNet.Core.Circuit.MemoryBudgetPhase.Checkpoint, oom)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-runner-drain-phase-swapped"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "var phase = stepping ? DbspNet.Core.Circuit.MemoryBudgetPhase.Step : DbspNet.Core.Circuit.MemoryBudgetPhase.Ingest;"
+replace = "var phase = stepping ? DbspNet.Core.Circuit.MemoryBudgetPhase.Ingest : DbspNet.Core.Circuit.MemoryBudgetPhase.Step;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-checkpoint-budget-error-not-poisoning-runner"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+            // the program already). An IOException is not caught here, and stays retryable.
+            Poison(e);
+"""
+replace = """
+            // the program already). An IOException is not caught here, and stays retryable.
+            _ = e;
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests|FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops.MemoryLimitTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-parallel-poisons-after-allocating"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = """
+        if (((Exception?)_hang ?? oom ?? root ?? cancelled) is { } fault)
+        {
+            Interlocked.CompareExchange(ref _fault, fault, null);
+        }
+"""
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-hang-does-not-win"
+file    = "src/DbspNet.Core/Circuit/MemoryBudget.cs"
+find    = "=> HasHang(e, 0) ? null : Find(e, 0);"
+replace = "=> Find(e, 0);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-aggregate-not-searched"
+file    = "src/DbspNet.Core/Circuit/MemoryBudget.cs"
+find    = """
+                if (Find(inner[i], depth + 1) is { } found)
+"""
+replace = """
+                if (i < 0 && Find(inner[i], depth + 1) is { } found)
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-inner-exception-not-searched"
+file    = "src/DbspNet.Core/Circuit/MemoryBudget.cs"
+find    = """
+        return Find(e.InnerException, depth + 1);
+"""
+replace = """
+        return null;
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-join-oom-not-rethrown"
+file    = "src/DbspNet.Core/Circuit/MemoryBudget.cs"
+find    = """
+            if (tasks[i].IsFaulted && FindOutOfMemory(tasks[i].Exception) is { } oom)
+"""
+replace = """
+            if (i < 0 && tasks[i].IsFaulted && FindOutOfMemory(tasks[i].Exception) is { } oom)
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-parallel-report-after-hang"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = """
+        var budget = _hang is null ? MemoryBudget.Exceeded(phase, oom, _replicas, _budgetReport) : null;
+"""
+replace = """
+        var budget = MemoryBudget.Exceeded(phase, oom, _replicas, _budgetReport);
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-report-failure-escapes"
+file    = "src/DbspNet.Core/Circuit/MemoryBudget.cs"
+find    = """
+#pragma warning disable CA1031 // the report is best effort: the caller's original fault must still poison
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return null;
+        }
+"""
+replace = """
+#pragma warning disable CA1031 // the report is best effort: the caller's original fault must still poison
+        catch (Exception) when (oom is null)
+#pragma warning restore CA1031
+        {
+            return null;
+        }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-report-keeps-step-deltas"
+file    = "src/DbspNet.Core/Circuit/MemoryBudget.cs"
+find    = """
+                replicas[w].DropStepValues();
+"""
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-report-no-worker-position"
+file    = "src/DbspNet.Core/Circuit/RootCircuit.cs"
+find    = """
+                CaptureFaultSite(e);
+
+                // Out of memory: the budget error, with its report"""
+replace = """
+
+                // Out of memory: the budget error, with its report"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests|FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops.MemoryLimitTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-report-no-top-operators"
+file    = "src/DbspNet.Core/Circuit/MemoryBudget.cs"
+find    = """
+        _totalSpilled = 0;
+        if (replicas.Count == 0)
+"""
+replace = """
+        _totalSpilled = 0;
+        if (replicas.Count >= 0)
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests|FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops.MemoryLimitTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-report-advice-swapped"
+file    = "src/DbspNet.Core/Circuit/MemoryBudget.cs"
+find    = "phase == MemoryBudgetPhase.OutputWrite ? OutputWriteAdvice : RecoveryAdvice"
+replace = "phase != MemoryBudgetPhase.OutputWrite ? OutputWriteAdvice : RecoveryAdvice"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests|FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops.MemoryLimitTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-output-write-poisons"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+            if (OutputWriteBudget(e, writing, writingOutput!) is var fault && !ReferenceEquals(fault, e))
+"""
+replace = """
+            Poison(e);
+            if (OutputWriteBudget(e, writing, writingOutput!) is var fault && !ReferenceEquals(fault, e))
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-output-write-not-mapped"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+            if (OutputWriteBudget(e, writing, writingOutput!) is var fault && !ReferenceEquals(fault, e))
+"""
+replace = """
+            if (writing.Length < 0 && OutputWriteBudget(e, writing, writingOutput!) is var fault && !ReferenceEquals(fault, e))
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-output-decode-oom-not-poisoning-runner"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = """
+            // poisoned too: the one output-write out-of-memory that does (docs/design-memory-limits.md §6.4).
+            Poison(e);
+"""
+replace = """
+            // poisoned too: the one output-write out-of-memory that does (docs/design-memory-limits.md §6.4).
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-native-margin-edge"
+file    = "src/DbspNet.Core/Configuration/CgroupMemory.cs"
+find    = """
+        return need <= room;
+"""
+replace = """
+        return need < room;
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Configuration.CgroupMemoryTests|FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-native-factor-ignored"
+file    = "src/DbspNet.Core/Configuration/CgroupMemory.cs"
+find    = """
+        var need = (estimateBytes * factor) + headroomBytes;
+"""
+replace = """
+        var need = estimateBytes + headroomBytes;
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Configuration.CgroupMemoryTests|FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-free-room-counts-inactive-file"
+file    = "src/DbspNet.Core/Configuration/CgroupMemory.cs"
+find    = """
+        var inactive = ReadStat(directory, "inactive_file") ?? 0;
+"""
+replace = """
+        var inactive = 0L;
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Configuration.CgroupMemoryTests|FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-native-expansion-ignored"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "var estimate = (long)Math.Min(4e18, resident * expansion);"
+replace = "var estimate = (long)Math.Min(4e18, resident * 1.0);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-native-without-heap-limit"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = """
+        if (!heapLimit)
+        {
+            return false;
+        }
+"""
+replace = """
+        if (!heapLimit)
+        {
+            return true;
+        }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Configuration.CgroupMemoryTests|FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-cgroup-mount-root-kept"
+file    = "src/DbspNet.Core/Configuration/CgroupMemory.cs"
+find    = """
+        var relative = path[chosen.Root.TrimEnd('/').Length..].TrimStart('/');
+"""
+replace = """
+        var relative = path.TrimStart('/');
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Configuration.CgroupMemoryTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-startup-heap-warning-edge"
+file    = "src/DbspNet.Core/Configuration/CgroupMemory.cs"
+find    = "heapLimitBytes is { } limit && limit > max * WarnShare"
+replace = "heapLimitBytes is { } limit && limit > max"
+tests   = "FullyQualifiedName~DbspNet.Tests.Configuration.CgroupMemoryTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-startup-pressure-warning-edge"
+file    = "src/DbspNet.Core/Configuration/CgroupMemory.cs"
+find    = "pressureLimitBytes is { } threshold && threshold > max * WarnShare"
+replace = "pressureLimitBytes is { } threshold && threshold > max"
+tests   = "FullyQualifiedName~DbspNet.Tests.Configuration.CgroupMemoryTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-startup-explicit-limit-not-read"
+file    = "src/DbspNet.Core/Configuration/CgroupMemory.cs"
+find    = """
+        HeapHardLimitSet() && GC.GetGCMemoryInfo().TotalAvailableMemoryBytes is > 0 and var available ? available : null;
+"""
+replace = """
+        null;
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops.CgroupMemoryLimitTests"
+expect  = "killed"
+timeout = 300
+
+[[mutant]]
+id      = "memory-checkpoint-marker-not-written"
+file    = "src/DbspNet.Connectors.Abstractions/ICheckpointStore.cs"
+find    = "var marked = await OperationMarkers.WriteAsync(_fs, OperationMarkers.Checkpoint, circuit.TickCount, cancellationToken).ConfigureAwait(false);"
+replace = "var marked = false;"
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests|FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops.CrashStorageTests.Kill_AtTheCheckpointMarker"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-checkpoint-marker-not-removed"
+file    = "src/DbspNet.Connectors.Abstractions/ICheckpointStore.cs"
+find    = """
+                await OperationMarkers.RemoveAsync(_fs, OperationMarkers.Checkpoint).ConfigureAwait(false);
+"""
+replace = ""
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-restore-marker-not-written"
+file    = "src/DbspNet.Connectors.Abstractions/ICheckpointStore.cs"
+find    = "var marked = await OperationMarkers.WriteAsync(_fs, OperationMarkers.Restore, tick, cancellationToken).ConfigureAwait(false);"
+replace = "var marked = false;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-restore-marker-not-removed"
+file    = "src/DbspNet.Connectors.Abstractions/ICheckpointStore.cs"
+find    = """
+                await OperationMarkers.RemoveAsync(_fs, OperationMarkers.Restore).ConfigureAwait(false);
+"""
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-leftover-marker-not-reported"
+file    = "src/DbspNet.Connectors.Abstractions/ICheckpointStore.cs"
+find    = """
+            OperationMarkers.Log("dbspnet: " + message);
+"""
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests|FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops.CrashStorageTests.Kill_AtTheCheckpointMarker"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-leftover-marker-recounted"
+file    = "src/DbspNet.Connectors.Abstractions/ICheckpointStore.cs"
+find    = """
+                if (!_reportedMarkers.Add(key + "\\n" + message))
+"""
+replace = """
+                if (!_reportedMarkers.Add(key + "\\n" + message) && key.Length < 0)
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "memory-leftover-marker-not-removed"
+file    = "src/DbspNet.Connectors.Abstractions/ICheckpointStore.cs"
+find    = """
+            await OperationMarkers.RemoveAsync(_fs, key).ConfigureAwait(false);
+"""
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests|FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops.CrashStorageTests.Kill_AtTheCheckpointMarker"
+expect  = "killed"

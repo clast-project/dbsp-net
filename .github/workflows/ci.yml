@@ -67,8 +67,12 @@ jobs:
       # The exit code is kept for record-flakes: a failed step with no failed test is an aborted run.
       # The run's own limit (20 min; ~5 on these runners) sits inside the job's 30, so a hang still
       # leaves time to save the exit code (124) and upload the results.
+      # DBSPNET_CGROUP_TESTS: the Linux cgroup memory tests (docs/design-memory-limits.md §6.5) start
+      # children in systemd-run scopes with the runners' passwordless sudo; off, they return at once.
       - name: Test
         id: test
+        env:
+          DBSPNET_CGROUP_TESTS: "on"
         run: |
           mkdir -p TestResults
           status=0

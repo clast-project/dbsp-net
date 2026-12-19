@@ -221,6 +221,10 @@ public sealed record DbspNetSettings
     /// runs: loop i of each configuration when <c>i mod n = k - 1</c>; null runs every loop.</summary>
     public (int Index, int Count)? CrashShard { get; init; }
 
+    /// <summary><c>DBSPNET_CGROUP_TESTS</c> (test): run the Linux cgroup memory tests, which start children in a
+    /// <c>systemd-run</c> scope with passwordless sudo (docs/design-memory-limits.md §6.5); PR CI sets it.</summary>
+    public bool CgroupTests { get; init; }
+
     /// <summary><c>DBSPNET_CORRUPTION_FLIPS</c> (test): byte flips per configuration in the checkpoint
     /// corruption sweep; null runs the PR slice.</summary>
     public int? CorruptionFlips { get; init; }
@@ -627,6 +631,8 @@ public sealed record DbspNetSettings
             (s, v) => s with { RandomSeed = Long(v, min: 0) }),
         T("CRASH_SHARD", "unset", "k/n (1 <= k <= n): run only the crash loops i of each configuration with i mod n = k - 1; the nightly crash-loops job splits its loops across n jobs this way. Unset runs every loop.",
             (s, v) => s with { CrashShard = Shard(v) }),
+        T("CGROUP_TESTS", "off", "on: run the Linux cgroup memory tests (the kernel-kill gate and the deliberate-kill recovery test), which start children in a systemd-run scope with passwordless sudo; PR CI sets it on both arches.",
+            (s, v) => s with { CgroupTests = Bool(v) }),
         T("CORRUPTION_FLIPS", "unset", "Byte flips per configuration in the checkpoint corruption sweep (the nightly runs thousands); unset runs the PR slice. Flip i of a configuration is seeded by i, so a failure names the flip that replays it.",
             (s, v) => s with { CorruptionFlips = Int(v, min: 1) }),
         T("SLT_CORPUS", "unset", "The extracted sqllogictest corpus's test directory, which the nightly sqllogictest gate runs (scripts/sqllogictest/fetch.sh); unset runs only the vendored PR slice.",
