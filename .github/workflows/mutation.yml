@@ -72,8 +72,11 @@ jobs:
           BASE: ${{ github.base_ref }}
         run: git diff --name-only "origin/$BASE...HEAD" | tee "$RUNNER_TEMP/changed.txt"
 
+      # DBSPNET_CGROUP_TESTS: memory.toml's startup-check wiring mutant is killed only by the cgroup recovery
+      # test (docs/design-memory-limits.md §6.5), which needs the runner's systemd-run scopes.
       - name: Run the mutants
         env:
+          DBSPNET_CGROUP_TESTS: "on"
           ONLY: ${{ github.event.inputs.only }}
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: |

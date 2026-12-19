@@ -99,7 +99,7 @@ These are set by `.github/workflows/nightly.yml` and in the forced-suite recipe
 are test values of supported settings. The two `RANDOM_*` settings size and seed the
 random-program oracles (`tests/DbspNet.Tests/EndToEnd/RandomPrograms`; docs/ci.md, "Random
 programs"), and the crash loops; `DBSPNET_CRASH_SHARD` splits the crash loops across
-jobs (docs/ci.md, "Crash loops").
+jobs (docs/ci.md, "Crash loops"). `DBSPNET_CGROUP_TESTS` is set by `.github/workflows/ci.yml`.
 
 | setting | default | what it does |
 |---|---|---|
@@ -110,6 +110,7 @@ jobs (docs/ci.md, "Crash loops").
 | `DBSPNET_RANDOM_PROGRAMS` | unset | Random programs per type family in the random-program oracles (the nightly runs thousands); unset runs the fixed-seed PR subset. |
 | `DBSPNET_RANDOM_SEED` | unset | Seed of the first random program (program i has seed + i); a failure prints its seed, and this with DBSPNET_RANDOM_PROGRAMS=1 replays it. |
 | `DBSPNET_CRASH_SHARD` | unset | k/n (1 <= k <= n): run only the crash loops i of each configuration with i mod n = k - 1; the nightly crash-loops job splits its loops across n jobs this way. Unset runs every loop. |
+| `DBSPNET_CGROUP_TESTS` | off | on: run the Linux cgroup memory tests (the kernel-kill gate and the deliberate-kill recovery test), which start children in a systemd-run scope with passwordless sudo; PR CI sets it on both arches. |
 | `DBSPNET_CORRUPTION_FLIPS` | unset | Byte flips per configuration in the checkpoint corruption sweep (the nightly runs thousands); unset runs the PR slice. Flip i of a configuration is seeded by i, so a failure names the flip that replays it. |
 | `DBSPNET_SLT_CORPUS` | unset | The extracted sqllogictest corpus's test directory, which the nightly sqllogictest gate runs (scripts/sqllogictest/fetch.sh); unset runs only the vendored PR slice. |
 | `DBSPNET_SLT_FILES` | unset | Comma-separated corpus files (relative to DBSPNET_SLT_CORPUS) the nightly sqllogictest gate runs instead of the day's rotation; a failure prints the setting that replays it. |
