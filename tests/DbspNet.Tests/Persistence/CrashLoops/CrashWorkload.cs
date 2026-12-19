@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Text;
 using DbspNet.Connectors.Abstractions;
+using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Sql.Compiler;
 using DbspNet.Tests.EndToEnd.RandomPrograms;
 
@@ -146,8 +147,13 @@ internal sealed class CrashProgram(
     }
 
     /// <summary>The oracle: the stream run uninterrupted by a serial runner with no store.</summary>
+    /// <remarks>It runs in the test process, which, unlike the children (their settings are the harness's), has
+    /// the suite's: under the bounded-memory nightlies' forced in-step spilling (chunks of two rows) the memory
+    /// workload's 1500 × 1500 join froze about 1.1 million runs and took over 15 minutes. The reference is
+    /// computed without in-step spilling.</remarks>
     public async Task<string> OracleAsync(int seed, int count)
     {
+        using var plain = SpillSettings.UseStepSpill(null);
         var program = SqlProgram.Compile(statements, views);
         var data = Batches(seed, count);
         var versions = tables.Select(_ => new List<IReadOnlyList<(object?[] Row, long Weight)>>()).ToList();

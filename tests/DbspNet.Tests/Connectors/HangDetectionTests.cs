@@ -639,6 +639,13 @@ public sealed class HangDetectionTests : IDisposable
         first.WaitEntered();
         second.WaitEntered();
         HangHarness.WaitUntil(() => circuit.Progress[0].State == WorkerState.AtPhaseSync, "worker 0 to wait");
+
+        // One whole look after both blocked, before the clock moves: a look that first sees a worker's last
+        // version bump restarts its stall from that look's time, so with the clock already moving worker 1 is
+        // abandoned alone, the harness stops the clock at that first hang, and worker 2 never stalls (a slow
+        // runner's starved watch thread, CI 2026-12-19). Looks counts before the scan, so two of them.
+        var looks = HangWatch.Looks;
+        HangHarness.WaitUntil(() => Interlocked.Read(ref HangWatch.Looks) >= looks + 2, "the watch to look at both blocked workers");
         _harness.MoveClock();
         var e = Assert.Throws<AggregateException>(() => HangHarness.Bounded(job).GetAwaiter().GetResult());
         Assert.Equal([1, 2], Assert.IsType<DbspHangException>(e.InnerExceptions[0]).Abandoned);
