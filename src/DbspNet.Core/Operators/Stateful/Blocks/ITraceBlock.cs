@@ -31,8 +31,10 @@ internal interface ITraceBlock
     /// a file block whose body is not loaded. A count, never a read.</summary>
     long ResidentBytes => 0;
 
-    /// <summary>The block's bytes on disk and not in memory now: a file block's encoded length while its
-    /// body is not loaded, else 0.</summary>
+    /// <summary>The bytes a load of the block would allocate, while it is not in memory: a file block's
+    /// uncompressed message length while its body is not loaded, else 0. Not its size on disk, which a codec
+    /// makes smaller: memory estimates and the D2 output decision add it to <see cref="ResidentBytes"/>
+    /// (docs/design-memory-limits.md).</summary>
     long SpilledBytes => 0;
 
     /// <summary>Entries in the block.</summary>
