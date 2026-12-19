@@ -130,6 +130,41 @@ public sealed class RunCompressionTests
         }
     }
 
+    /// <summary>
+    /// A spilled compressed block counts the bytes it loads at, not the bytes it is stored in
+    /// (docs/design-memory-limits.md, D4): a view's output write is sized from them (D2), and the stored length
+    /// of a zstd block is a fraction of what loading it allocates.
+    /// </summary>
+    [Fact]
+    public async Task A_spilled_compressed_block_counts_its_loaded_size()
+    {
+        var fs = new InMemoryTableFileSystem();
+        var format = Format();
+        var blocks = Blocks(format, blocks: 4, perBlock: 50);
+        using (BlockCompression.Use(BlockCodec.Zstd))
+        {
+            var sink = BlockedTraceCheckpoint.StreamedRunFile.Open(fs, "s.run", format.Codec, _ => new RunFileLease(() => { }));
+            foreach (var b in blocks)
+            {
+                sink.Append(b);
+            }
+
+            sink.Finish();
+        }
+
+        await using var run = await RunReader.OpenDetachedAsync(fs, "s.run", r => r.GetHashCode());
+        foreach (var index in run.Blocks)
+        {
+            Assert.True(index.Length < index.MessageLength / 2, $"{index.Length} of {index.MessageLength} bytes");
+            ITraceBlock lazy = new LazyTraceBlock(format, fs, "s.run", index);
+            Assert.Equal((0L, (long)index.MessageLength), (lazy.ResidentBytes, lazy.SpilledBytes));
+
+            _ = lazy.Body;
+            Assert.Equal(0, lazy.SpilledBytes);
+            Assert.InRange(lazy.ResidentBytes, index.MessageLength, index.MessageLength + 1024);
+        }
+    }
+
     [Fact]
     public async Task Without_compression_blocks_are_stored_raw()
     {

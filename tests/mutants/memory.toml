@@ -324,8 +324,8 @@ expect  = "killed"
 [[mutant]]
 id      = "memory-native-expansion-ignored"
 file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
-find    = "var estimate = (long)Math.Min(4e18, resident * expansion);"
-replace = "var estimate = (long)Math.Min(4e18, resident * 1.0);"
+find    = "var estimate = (long)Math.Min(4e18, viewBytes * expansion);"
+replace = "var estimate = (long)Math.Min(4e18, viewBytes * 1.0);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"
 

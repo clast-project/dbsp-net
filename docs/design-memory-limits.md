@@ -518,8 +518,8 @@ If even the exception cannot be allocated, the original OOM is rethrown and pois
 per-trace average, with spilled bytes apart. The per-trace average is the trace's own blocks' encoded
 bytes per entry; a trace with no blocks uses 128 bytes per entry. That default is for ranking
 operators, not a measurement, and encoded bytes understate managed objects, so the managed term is
-low. A block reports its bytes in memory and, for a file block whose body is not loaded, its encoded
-length as spilled. A spine trace counts its staging memtable and its resident batches as managed
+low. A block reports its bytes in memory and, for a file block whose body is not loaded, its message
+length as spilled: what loading it allocates, not its compressed length in the file (#90). A spine trace counts its staging memtable and its resident batches as managed
 entries. A spilled spine batch keeps only its bloom filter and count in memory and does not record its
 file's length, so it counts as spilled bytes: its entries times the default. `Entries` counts every
 entry held, in memory or spilled, for every kind of trace. The estimate is O(runs + blocks) and allocates nothing (tested). It is in
@@ -601,10 +601,10 @@ before each `ViewArrow.TryBuild`).
   `.TotalBytes`, summed over a parallel program's shards: `RunnerOutput.ViewBytes`), never `RetainedRows`.
   `TryBuild` loads every spilled block, so a spilled view is no smaller to write. Counting only resident
   bytes, as first shipped, sized a fully spilled view at 0 and chose native with no room for it: the forced
-  nightly lanes caught it (#89). The two halves measure differently (a spilled block counts its file's
-  length, a loaded one its body and offsets), so the same small test view's figure moved by about a third
-  with what the block cache held. That is more than the 1.25 factor covers on its own; D9's measurement
-  should size the factor with spilled views in it.
+  nightly lanes caught it (#89). A spilled block counts its message length, what loading it allocates; its
+  compressed length in the file (zstd by default) would understate it several times over (#90). A loaded block
+  adds its per-column offsets, so the same small test view's figure moved by up to ~6% with what the block
+  cache held, well inside the 1.25 factor.
 - The output-write budget error's view size is the same figure.
 - **Knobs** (docs/settings.md): `DBSPNET_OUTPUT_NATIVE_FACTOR` (default 1.25, 1 to 100) and
   `DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB` (default 256, **sized for the 64 GiB Mac**, not measured). Only a

@@ -41,7 +41,7 @@ public enum MemoryBudgetPhase
 /// (groups, for a managed or spine indexed trace).</param>
 /// <param name="ResidentBytes">Estimated bytes in memory: blocks in memory plus managed entries times a
 /// per-trace average.</param>
-/// <param name="SpilledBytes">Bytes of its blocks on disk and not in memory.</param>
+/// <param name="SpilledBytes">Bytes of its blocks not in memory, at the size they load at (uncompressed).</param>
 public readonly record struct OperatorMemory(
     int Index, string Name, string? View, long Entries, long ResidentBytes, long SpilledBytes);
 
