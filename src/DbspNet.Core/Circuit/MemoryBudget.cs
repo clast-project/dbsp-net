@@ -109,7 +109,8 @@ public sealed class DbspMemoryBudgetException : Exception
     /// <summary>The view being written, in an output write's budget error; otherwise null.</summary>
     public string? View { get; }
 
-    /// <summary>That view's resident-bytes estimate (D4), summed over the workers; null with no view.</summary>
+    /// <summary>That view's bytes from the D4 estimate, in memory or spilled (a write loads them all), summed over
+    /// the workers; null with no view.</summary>
     public long? ViewBytes { get; }
 
     /// <summary>Each worker's position when it failed (or finished); empty if the report could not be built.</summary>
@@ -452,7 +453,7 @@ internal sealed class MemoryBudgetReport
         sb.Append(inv, $"Memory budget exceeded during {What}: {inner.GetType().Name}: {inner.Message}");
         if (Phase == MemoryBudgetPhase.OutputWrite)
         {
-            sb.Append(inv, $"\nThe view being written: <{View}>, {Bytes(ViewBytes)} resident (an estimate from counts, summed over the workers).");
+            sb.Append(inv, $"\nThe view being written: <{View}>, {Bytes(ViewBytes)} in memory or spilled (an estimate from counts, summed over the workers).");
         }
         else
         {
@@ -539,7 +540,7 @@ internal sealed class MemoryBudgetReport
                 .Put(" (the full report ran out of memory too; operator indices and byte counts only).");
             if (Phase == MemoryBudgetPhase.OutputWrite)
             {
-                w.Put(" View <").Put(View ?? "?").Put("> ").Put(ViewBytes).Put(" B resident;");
+                w.Put(" View <").Put(View ?? "?").Put("> ").Put(ViewBytes).Put(" B;");
             }
             else
             {

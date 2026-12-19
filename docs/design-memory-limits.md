@@ -297,7 +297,7 @@ hosts that set that setting below the heap limit. It would be opt-in. I'd leave 
     `memory.current` and `memory.stat`, and take the free room as `memory.max` minus the working set
     (`memory.current` minus `inactive_file`, the page cache the kernel reclaims first; kubelet's
     measure);
-  - **write native only with a margin.** The view's estimated size (its resident-bytes estimate,
+  - **write native only with a margin.** The view's estimated size (its D4 estimate, resident plus spilled,
     D4) times 1.25, plus 256 MiB, must fit in that free room. Otherwise build it managed. Managed
     output that does not fit is a managed OOM, which fails cleanly (D1), instead of a kill;
   - **what the margin is for.** The check is racy: other workers and the heap's commit can grow
@@ -597,9 +597,15 @@ before each `ViewArrow.TryBuild`).
   second-guessed), then managed without a heap hard limit (as before), then, inside a cgroup with a
   numeric `memory.max`, native only if estimate × factor + headroom ≤ `memory.max` − (`memory.current` −
   `inactive_file`); outside one, native (as before).
-- The estimate is the view's D4 resident-bytes estimate (`IntegrateOp.Memory`, summed over a parallel
-  program's shards: `RunnerOutput.ResidentBytes`), never `RetainedRows`. A view built from blocks has
-  every block in memory (`TryBuild` refuses otherwise), so resident bytes is its encoded size.
+- The estimate is the view's bytes from the D4 estimate, resident **plus spilled** (`IntegrateOp.Memory`
+  `.TotalBytes`, summed over a parallel program's shards: `RunnerOutput.ViewBytes`), never `RetainedRows`.
+  `TryBuild` loads every spilled block, so a spilled view is no smaller to write. Counting only resident
+  bytes, as first shipped, sized a fully spilled view at 0 and chose native with no room for it: the forced
+  nightly lanes caught it (#89). The two halves measure differently (a spilled block counts its file's
+  length, a loaded one its body and offsets), so the same small test view's figure moved by about a third
+  with what the block cache held. That is more than the 1.25 factor covers on its own; D9's measurement
+  should size the factor with spilled views in it.
+- The output-write budget error's view size is the same figure.
 - **Knobs** (docs/settings.md): `DBSPNET_OUTPUT_NATIVE_FACTOR` (default 1.25, 1 to 100) and
   `DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB` (default 256, **sized for the 64 GiB Mac**, not measured). Only a
   measurement in a container can set them (D9).

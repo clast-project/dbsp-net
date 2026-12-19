@@ -279,7 +279,7 @@ internal abstract class RunnerProgram
         internal override IReadOnlyList<DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace>? ViewTraces =>
             output.View.ViewTrace is { } trace ? [trace] : null;
 
-        internal override long ResidentBytes => output.View.Memory.ResidentBytes;
+        internal override long ViewBytes => output.View.Memory.TotalBytes;
     }
 
     private sealed class ParallelOutput(ParallelProgramOutput output) : RunnerOutput
@@ -297,7 +297,7 @@ internal abstract class RunnerProgram
 
         internal override IReadOnlyList<DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace>? ViewTraces => output.ShardTraces;
 
-        internal override long ResidentBytes => output.ResidentBytes;
+        internal override long ViewBytes => output.TotalBytes;
     }
 }
 
@@ -339,8 +339,9 @@ internal abstract class RunnerOutput
     /// §3h): a full write builds its Arrow from them. Null otherwise.</summary>
     internal virtual IReadOnlyList<DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace>? ViewTraces => null;
 
-    /// <summary>The view's resident-bytes estimate (docs/design-memory-limits.md, D4), summed over a parallel
-    /// program's workers: what a full write's output is sized from (D2) and what an output-write budget error
-    /// names. From counts, never <c>RetainedRows</c>; allocates nothing. Read between steps.</summary>
-    internal abstract long ResidentBytes { get; }
+    /// <summary>The view's bytes from the D4 estimate (docs/design-memory-limits.md), in memory or spilled, summed
+    /// over a parallel program's workers: what a full write's output is sized from (D2) and what an output-write
+    /// budget error names. Spilled bytes count: a full write loads every block. From counts, never
+    /// <c>RetainedRows</c>; allocates nothing. Read between steps.</summary>
+    internal abstract long ViewBytes { get; }
 }

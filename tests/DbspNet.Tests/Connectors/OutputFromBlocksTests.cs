@@ -161,7 +161,7 @@ public sealed class OutputFromBlocksTests : IDisposable
         }
 
         var headroom = DbspNet.Core.Configuration.DbspNetSettings.Current.OutputNativeHeadroomMib << 20;
-        long bagResident = 0, bagEstimate = 0;
+        long bagBytes = 0, bagEstimate = 0;
         foreach (var (room, native) in new[] { (headroom + 1, false), (4L << 30, true) })
         {
             Room(room);
@@ -178,11 +178,13 @@ public sealed class OutputFromBlocksTests : IDisposable
             // The decision is given the estimate times the build's weight expansion: the bag's rows have
             // multiplicities above one, and each copy is a row of the output. The expansion is byte-weighted:
             // each row's Arrow bytes (s: a 4-byte offset and its UTF-8 bytes; k: 4) times its count.
-            var (resident, expansion, estimate, _) = runner.ViewBuildEstimates["bag"];
-            bagResident = resident;
+            // The view's bytes count its spilled blocks: under forced spilling it may hold none in memory (#89).
+            var (viewBytes, expansion, estimate, _) = runner.ViewBuildEstimates["bag"];
+            Assert.True(viewBytes > 0, $"bag bytes {viewBytes}");
+            bagBytes = viewBytes;
             bagEstimate = estimate;
             Assert.True(expansion > 1, $"bag expansion {expansion}");
-            Assert.Equal((long)(resident * expansion), estimate);
+            Assert.Equal((long)(viewBytes * expansion), estimate);
             if (workers == 1)
             {
                 var bag = runner.Program!.Outputs["bag"].CurrentView;
@@ -215,15 +217,29 @@ public sealed class OutputFromBlocksTests : IDisposable
 
         // Room for the bag's estimate counted once, not for its expanded rows: managed.
         var factor = DbspNet.Core.Configuration.DbspNetSettings.Current.OutputNativeFactor;
-        Room(headroom + (long)(factor * (bagResident + bagEstimate) / 2));
+        Room(headroom + (long)(factor * (bagBytes + bagEstimate) / 2));
         {
             var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
             var live = new List<object?[]>();
             versions.Add(NextVersion(new Random(7), live, 40));
             var (runner, outputs) = await Runner("tight", versions, workers);
             await runner.RunBatchAsync();
-            Assert.Equal((bagResident, bagEstimate), (runner.ViewBuildEstimates["bag"].Resident, runner.ViewBuildEstimates["bag"].Estimate));
-            Assert.False(runner.ViewBuildEstimates["bag"].Native);
+            var (tightBytes, _, tightEstimate, tightNative) = runner.ViewBuildEstimates["bag"];
+
+            // The decision is the rule applied to this run's own estimate. A spilled block counts its file's length
+            // and a loaded one its body, so under forced spilling (the nightly bounded-memory lanes) the same view's
+            // bytes vary from run to run with what the shared block cache holds (#89).
+            Assert.Equal(
+                DbspNet.Persistence.Blocks.ViewArrow.NativeFor(tightEstimate, null, heapLimit: true, cgroup, factor, headroom),
+                tightNative);
+
+            // With the same bytes as the runs above (always, unless blocks spilled), the room fits the estimate
+            // counted once but not the expanded one: managed.
+            if (tightBytes == bagBytes)
+            {
+                Assert.Equal(bagEstimate, tightEstimate);
+                Assert.False(tightNative);
+            }
             foreach (var o in outputs)
             {
                 await o.DisposeAsync();
