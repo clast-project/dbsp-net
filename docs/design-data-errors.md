@@ -78,6 +78,7 @@ and direct `PushArrow`/IPC unless the `object?[]` push is named.
 | `JSON_EXTRACT_STRING` on malformed JSON | **⚠ crash** (`JsonReaderException`) | `PARSE_JSON` errors, `TRY_PARSE_JSON` NULL | `FormatException`; JSON type/`PARSE_JSON` stay out of scope |
 | `REGEXP_*` with a bad pattern from a column | **⚠ crash** (`RegexParseException`) | error | `FormatException` naming the pattern |
 | An `AND` guard: `WHERE z<>0 AND i/z>0` | err (no short-circuit guarantee) | Calcite: same, no guarantee | keep (SQL leaves the order undefined); document `CASE`/`DIV_NULL` as the guards |
+| `COUNT(x)` of a NOT NULL `x` that may raise (`COUNT(i / z)`, `COUNT(1 / 0)`) (added 2026-12-21) | **⚠** the typed query paths (`PlanToCircuit.Compile`'s default, linear and trace-backed) counted the row without evaluating `x`, as `COUNT(*)`, so no error; the structural path and programs raised | not checked | **built**: every path evaluates an `x` that may raise (`PlanOptimizer.MayRaise`: anything but a column, a literal, a comparison or a safe cast of them); a column or a literal is still counted without reading it (`CountArgumentErrorTests`) |
 
 ### At ingest
 

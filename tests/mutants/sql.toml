@@ -329,6 +329,31 @@ replace = "Distinct[j] += 1;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
 
+# COUNT evaluates a NOT NULL argument that may raise on the typed paths, as the structural path does.
+[[mutant]]
+id      = "count-raising-argument-not-evaluated"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "if (!call.Argument.Type.Nullable && !Optimizer.PlanOptimizer.MayRaise(call.Argument))"
+replace = "if (!call.Argument.Type.Nullable)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CountArgumentErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "count-raising-argument-not-evaluated-linear"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.LinearAggregate.cs"
+find    = "var evaluate = call.Argument.Type.Nullable || Optimizer.PlanOptimizer.MayRaise(call.Argument);"
+replace = "var evaluate = call.Argument.Type.Nullable;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CountArgumentErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "count-presence-skips-the-argument"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "body = Expression.Block(built, Expression.Constant(true));"
+replace = "body = Expression.Constant(true);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CountArgumentErrorTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Three-valued logic (TypeSystem/ThreeValuedLogic.cs, called by both expression compilers)
 

@@ -2245,10 +2245,10 @@ public static partial class TypedPlanCompiler
             case AggregateKind.Count:
                 {
                     if (call.Argument is null) return null;
-                    // For non-null arg, COUNT(col) reduces to COUNT(*).
-                    // For nullable arg, build a TypedCountNullableAggregator
-                    // with an isPresent extractor.
-                    if (!call.Argument.Type.Nullable)
+                    // For a non-null arg that cannot raise (a column, a literal), COUNT(col) reduces to COUNT(*).
+                    // For a nullable arg, or one that may raise (COUNT(i / z): the structural path raises its
+                    // error), build a TypedCountNullableAggregator with an isPresent extractor, which evaluates it.
+                    if (!call.Argument.Type.Nullable && !Optimizer.PlanOptimizer.MayRaise(call.Argument))
                     {
                         var inParam = Expression.Parameter(inputRowType, "in");
                         if (TypedExpressionCompiler.TryBuildInto(call.Argument, inParam) is null)
@@ -2504,8 +2504,9 @@ public static partial class TypedPlanCompiler
         }
         else
         {
-            // Definite-value arg (non-nullable struct) — always present.
-            body = Expression.Constant(true);
+            // Definite-value arg (non-nullable struct) — always present, but evaluated, so an error it
+            // raises is raised (COUNT of an argument that may raise).
+            body = Expression.Block(built, Expression.Constant(true));
         }
 
         var delegateType = typeof(Func<,>).MakeGenericType(inputRowType, typeof(bool));
