@@ -1064,7 +1064,12 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
 
 - **[P1]** Logical-plan optimizer — partial. <c>DbspNet.Sql.Optimizer.PlanOptimizer</c>
   does predicate pushdown (through Project, InnerJoin + outer-join-safe,
-  UnionAll, Distinct, Difference; adjacent-filter merging), projection
+  UnionAll, Distinct, Difference; adjacent-filter merging; a conjunct on a
+  side the join pads with NULLs stays above the join, which for a FULL join is
+  every side-only conjunct: before 2026-12-21 a FULL join took them below it,
+  and the optimized path, so every program, returned the other side's unmatched
+  rows padded; the join is not reduced to an inner or one-sided one under a
+  conjunct that rejects its padded rows, as a fuller optimizer would), projection
   composition, and aggregate-input column pruning (inserts a narrowing
   <c>ProjectPlan</c> between <c>AggregatePlan</c> and its input when
   the input carries more columns than the aggregate references). Still

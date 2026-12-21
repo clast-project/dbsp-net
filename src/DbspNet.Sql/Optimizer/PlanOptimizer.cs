@@ -297,9 +297,19 @@ public static class PlanOptimizer
         // side's columns it references. Push side-only conjuncts down;
         // cross-cutting conjuncts remain as a filter above the join.
         var conjuncts = ExpressionRewriter.SplitAnd(predicate);
-        var leftOnly = new List<ResolvedExpression>();
-        var rightOnly = new List<ResolvedExpression>();
-        var cross = new List<ResolvedExpression>();
+        var pushLeft = new List<ResolvedExpression>();
+        var pushRight = new List<ResolvedExpression>();
+        var keepAbove = new List<ResolvedExpression>();
+
+        // A side whose rows an outer join pads with NULLs takes no conjunct (docs/skipped.md, the
+        // logical-plan optimizer): below the join, a conjunct keeps the side's
+        // rows from matching, and the join then pads the other side's rows instead of dropping them; it
+        // would also never see the padded rows it must judge (b.g IS NULL). A conjunct on the side the
+        // join keeps whole is pushed: a row of that side and every row the join makes of it agree on its
+        // columns. FULL pads both sides, so nothing goes below it. The join is not reduced (a LEFT join
+        // under a conjunct no padded row passes is an inner join); the conjunct stays above it instead.
+        var leftTakes = join.JoinType is JoinType.Inner or JoinType.LeftOuter;
+        var rightTakes = join.JoinType is JoinType.Inner or JoinType.RightOuter;
 
         var leftCount = join.Left.Schema.Count;
         foreach (var c in conjuncts)
@@ -319,38 +329,20 @@ public static class PlanOptimizer
                 }
             }
 
+            // No refs (a constant) goes left with the left-only ones: either side would do, where it
+            // takes conjuncts at all. What stays above keeps its written order.
             if (usesLeft && usesRight)
             {
-                cross.Add(c);
+                keepAbove.Add(c);
             }
             else if (usesRight)
             {
-                rightOnly.Add(c);
+                (rightTakes ? pushRight : keepAbove).Add(c);
             }
             else
             {
-                // No refs OR left-only → classify as left (pure-constant
-                // predicates are valid on either side; left is arbitrary).
-                leftOnly.Add(c);
+                (leftTakes ? pushLeft : keepAbove).Add(c);
             }
-        }
-
-        // Outer-join restrictions: pushing a predicate on the non-preserved
-        // side would wrongly eliminate NULL-padded rows that the outer-join
-        // machinery is supposed to produce. Keep those conjuncts above.
-        var pushLeft = leftOnly;
-        var pushRight = rightOnly;
-        var keepAbove = new List<ResolvedExpression>(cross);
-
-        if (join.JoinType == JoinType.LeftOuter)
-        {
-            keepAbove.AddRange(pushRight);
-            pushRight = new List<ResolvedExpression>();
-        }
-        else if (join.JoinType == JoinType.RightOuter)
-        {
-            keepAbove.AddRange(pushLeft);
-            pushLeft = new List<ResolvedExpression>();
         }
 
         // Wrap sides with their pushed-down filters.
