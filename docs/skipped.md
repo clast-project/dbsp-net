@@ -76,7 +76,14 @@ reflect that shape, not a backlog.
       `builder.Difference` Z-set subtraction.
     - `CorrelatedScalarSubqueryJoinPlan` for correlated scalar (the
       inner aggregate's GROUP BY is augmented with correlation
-      columns; multi-column-key LEFT JOIN appends the scalar value).
+      columns; multi-column-key LEFT JOIN appends the scalar value,
+      and to an outer row no inner row matches, also one whose key is
+      NULL, the subquery's value over no rows: the scalar over the
+      aggregate's empty-set row, COUNT 0 and the rest NULL, or NULL
+      when the subquery groups by a key of its own. Before 2026-12-21
+      it appended NULL there, so `(SELECT COUNT(*) …) = 0` dropped the
+      rows it should keep, the decorrelation "COUNT bug"; the batch
+      oracle did the same).
   All shapes share the same `outerSchema: Schema?` plumbing,
   `ResolvedCorrelationRef` expression node, and
   `TryMatchEquiCorrelation` / `FindAllCorrelations` helpers. `NOT IN`

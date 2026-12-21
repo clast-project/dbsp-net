@@ -16,7 +16,9 @@ namespace DbspNet.Tests.Sql;
 /// aggregate's GROUP BY, and emitting a
 /// <see cref="CorrelatedScalarSubqueryJoinPlan"/> that compiles to a
 /// multi-column-key LEFT JOIN. Outer rows whose correlation key matches no
-/// inner group get NULL appended (LEFT JOIN semantics).
+/// inner group get the subquery's value over no rows appended: NULL for
+/// <c>MAX</c>, 0 for <c>COUNT(*)</c> (the decorrelation "COUNT bug" when
+/// it is NULL).
 /// </summary>
 public class CorrelatedScalarSubqueryTests
 {
@@ -248,5 +250,104 @@ public class CorrelatedScalarSubqueryTests
 
         Assert.Equal(1, WeightOf(q.Current, 1, 150));
         Assert.Equal(1, q.Current.Count);
+    }
+
+    // ---------- No matching row: the subquery's value over no rows ----------
+
+    private static readonly string[] EdgesAndStarts =
+    [
+        "CREATE TABLE starts (x INT NOT NULL)",
+        "CREATE TABLE edges (src INT, dst INT NOT NULL)",
+    ];
+
+    [Fact]
+    public void Resolver_EmptyValue_IsTheScalarOverTheEmptySetRow()
+    {
+        static CorrelatedScalarSubqueryJoinPlan Csp(string sql)
+        {
+            var project = Assert.IsType<ProjectPlan>(Plan(EdgesAndStarts, sql));
+            return Assert.IsType<CorrelatedScalarSubqueryJoinPlan>(project.Input);
+        }
+
+        var count = Assert.IsType<ResolvedLiteral>(Csp(
+            "SELECT (SELECT COUNT(*) FROM starts s WHERE s.x = e.src) FROM edges e").EmptyValue);
+        Assert.Equal(0L, count.Value);
+        var max = Assert.IsType<ResolvedLiteral>(Csp(
+            "SELECT (SELECT MAX(s.x) FROM starts s WHERE s.x = e.src) FROM edges e").EmptyValue);
+        Assert.Null(max.Value);
+
+        // Grouped by its own key, the subquery has no row at all: NULL.
+        Assert.Null(Csp(
+            "SELECT (SELECT COUNT(*) FROM starts s WHERE s.x = e.src GROUP BY s.x) FROM edges e").EmptyValue);
+    }
+
+    /// <summary>
+    /// The scalar of each query below for every edge of <c>edges = {(4,5), (0,4), (3,5), (NULL,6)}</c>
+    /// with <c>starts = {4}</c>, as DuckDB 2.0.1 computes it: an outer row no start matches, also the
+    /// one whose key is NULL, reads the subquery over no rows.
+    /// </summary>
+    [Theory]
+    [InlineData("COUNT(*)", 1L, 0L)]
+    [InlineData("COUNT(s.x) * 10 + 1", 11L, 1L)]
+    [InlineData("MAX(s.x)", 4, null)]
+    [InlineData("SUM(s.x)", 4L, null)]
+    [InlineData("COALESCE(SUM(s.x), 7)", 4L, 7L)]
+    [InlineData("CASE WHEN COUNT(*) = 0 THEN 'none' ELSE 'some' END", "some", "none")]
+    public void NoMatchingRow_ReadsTheSubqueryOverNoRows(string scalar, object matched, object? unmatched)
+    {
+        var sql = $"SELECT e.dst, (SELECT {scalar} FROM starts s WHERE s.x = e.src) AS c FROM edges e";
+        var q = Compile(EdgesAndStarts, sql);
+        q.Table("starts").Insert(4);
+        q.Table("edges").Insert(4, 5);
+        q.Table("edges").Insert(0, 4);
+        q.Table("edges").Insert(3, 5);
+        q.Table("edges").Insert(null, 6);
+        q.Step();
+
+        Assert.Equal(1, WeightOf(q.Current, 5, matched));
+        Assert.Equal(1, WeightOf(q.Current, 4, unmatched));
+        Assert.Equal(1, WeightOf(q.Current, 6, unmatched));
+        Assert.Equal(1, WeightOf(q.Current, 5, unmatched));
+        Assert.Equal(4, q.Current.Sum(kv => kv.Value.Value));
+        Assert.True(SameRows(q.Current, Batch(sql, [4], [(4, 5), (0, 4), (3, 5), (null, 6)])));
+    }
+
+    [Fact]
+    public void CountEqualsZero_KeepsTheUnmatchedRows_AndFollowsTheirMatches()
+    {
+        var q = Compile(EdgesAndStarts,
+            "SELECT e.src, e.dst FROM edges e WHERE (SELECT COUNT(*) FROM starts s WHERE s.x = e.src) = 0");
+        q.Table("starts").Insert(4);
+        q.Table("edges").Insert(4, 5);
+        q.Table("edges").Insert(0, 4);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 0, 4));
+        Assert.Equal(1, q.Current.Count);
+
+        // A start for 0: its edge now has a match and leaves; the last start for 4 goes: 4's edge comes.
+        q.Table("starts").Insert(0);
+        q.Table("starts").Delete(4);
+        q.Step();
+        Assert.Equal(-1, WeightOf(q.Current, 0, 4));
+        Assert.Equal(1, WeightOf(q.Current, 4, 5));
+        Assert.Equal(2, q.Current.Count);
+    }
+
+    private static bool SameRows(ZSet<StructuralRow, Z64> a, ZSet<StructuralRow, Z64> b) =>
+        a.Count == b.Count && a.All(kv => b.WeightOf(kv.Key).Value == kv.Value.Value);
+
+    /// <summary>The batch oracle's rows for <paramref name="sql"/> over the given tables.</summary>
+    private static ZSet<StructuralRow, Z64> Batch(string sql, int[] starts, (int? Src, int Dst)[] edges)
+    {
+        static ZSet<StructuralRow, Z64> Of(IEnumerable<object?[]> rows) =>
+            ZSet.FromEntries(rows.Select(r => (new StructuralRow(SqlTestHelpers.EncodeStrings(r)), new Z64(1))));
+
+        return BatchPlanEvaluator.Evaluate(Plan(EdgesAndStarts, sql), new BatchEvalContext(
+            new Dictionary<string, ZSet<StructuralRow, Z64>>(StringComparer.Ordinal)
+            {
+                ["starts"] = Of(starts.Select(s => new object?[] { s })),
+                ["edges"] = Of(edges.Select(e => new object?[] { e.Src, e.Dst })),
+            },
+            new Dictionary<CteRef, ZSet<StructuralRow, Z64>>()));
     }
 }

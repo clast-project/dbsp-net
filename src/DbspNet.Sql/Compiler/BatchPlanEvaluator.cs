@@ -1258,6 +1258,7 @@ internal static class BatchPlanEvaluator
             probeFns[i] = ExpressionCompiler.CompileScalar(plan.CorrelationKeys[i].OuterKey);
         }
 
+        var empty = PlanToCircuit.EmptyScalar(plan);
         var builder = new ZSetBuilder<StructuralRow, Z64>();
         var schema = plan.Schema;
         foreach (var (row, w) in outer)
@@ -1271,13 +1272,11 @@ internal static class BatchPlanEvaluator
                 probeVals[i] = v;
             }
 
-            object? scalar = null;
-            if (!hasNull && lookup.TryGetValue(new TupleKey(probeVals), out var found))
-            {
-                scalar = found;
-            }
+            var scalar = !hasNull && lookup.TryGetValue(new TupleKey(probeVals), out var found)
+                ? found
+                : empty();
 
-            // Append the scalar column to the outer row (NULL on miss).
+            // Append the scalar column to the outer row (the subquery's value over no rows on a miss).
             var vs = new object?[row.Count + 1];
             for (var i = 0; i < row.Count; i++) { vs[i] = row[i]; }
             vs[row.Count] = scalar;
