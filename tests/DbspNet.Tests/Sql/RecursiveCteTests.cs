@@ -11,7 +11,10 @@ namespace DbspNet.Tests.Sql;
 
 public class RecursiveCteTests
 {
-    private static CompiledQuery Compile(string[] ddl, string query)
+    private static CompiledQuery Compile(string[] ddl, string query, CompileOptions? options = null) =>
+        PlanToCircuit.Compile(Plan(ddl, query), options: options);
+
+    private static LogicalPlan Plan(string[] ddl, string query)
     {
         var catalog = new Catalog();
         var resolver = new Resolver(catalog);
@@ -20,8 +23,7 @@ public class RecursiveCteTests
             resolver.Resolve(Parser.ParseStatement(s));
         }
 
-        var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
-        return PlanToCircuit.Compile(plan);
+        return ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
     }
 
     private static long WeightOf(ZSet<StructuralRow, Z64> z, params object?[] row) =>
@@ -340,6 +342,81 @@ public class RecursiveCteTests
         Assert.Equal(1, q.Current.WeightOf(new StructuralRow(3, 4)).Value);
         Assert.Equal(1, q.Current.WeightOf(new StructuralRow(2, 4)).Value);
         Assert.Equal(1, q.Current.WeightOf(new StructuralRow(1, 4)).Value);
+    }
+
+    // ---- Nullability of the recursion's columns ----
+
+    /// <summary>
+    /// The base case gives <c>d</c> and <c>e</c> NOT NULL; the step gives NULL in <c>d</c>, and
+    /// <c>e</c> takes the previous <c>d</c>, so it can be NULL once <c>d</c> can. Both columns are
+    /// nullable: a column of the recursion is nullable when a branch can give it NULL, found by
+    /// resolving the step again until no column changes. The typed path lifted the loop's rows into a
+    /// NOT NULL field and failed with a NullReferenceException on the first NULL.
+    /// </summary>
+    private const string NullStep =
+        "WITH RECURSIVE r AS (SELECT x AS n, x AS d, x AS e FROM t UNION ALL " +
+        "SELECT n + 1, NULL, d FROM r WHERE n < 3) SELECT n, d, e FROM r";
+
+    [Fact]
+    public void AStepThatGivesNull_MakesTheColumnNullable_AndWhatItFeeds()
+    {
+        var columns = Plan(["CREATE TABLE t (x INT NOT NULL)"], NullStep).Schema.Columns;
+        Assert.False(columns[0].Type.Nullable);
+        Assert.True(columns[1].Type.Nullable);
+        Assert.True(columns[2].Type.Nullable);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStepThatGivesNull_RunsOnBothPaths(bool structural)
+    {
+        var q = Compile(["CREATE TABLE t (x INT NOT NULL)"], NullStep, new CompileOptions { ShareArrangements = structural });
+        q.Table("t").Insert(1);
+        q.Step();
+
+        // (1,1,1), then (2,NULL,1), then (3,NULL,NULL).
+        Assert.Equal(1, WeightOf(q.Current, 1, 1, 1));
+        Assert.Equal(1, WeightOf(q.Current, 2, null, 1));
+        Assert.Equal(1, WeightOf(q.Current, 3, null, null));
+        Assert.Equal(3, q.Current.Count);
+
+        q.Table("t").Insert(2);
+        q.Table("t").Delete(1);
+        q.Step();
+        Assert.Equal(-1, WeightOf(q.Current, 1, 1, 1));
+        Assert.Equal(-1, WeightOf(q.Current, 2, null, 1));
+        Assert.Equal(-1, WeightOf(q.Current, 3, null, null));
+        Assert.Equal(1, WeightOf(q.Current, 2, 2, 2));
+        Assert.Equal(1, WeightOf(q.Current, 3, null, 2));
+        Assert.Equal(5, q.Current.Count);
+    }
+
+    /// <summary>The step reads a nullable column of a table where the base reads a NOT NULL one.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStepThatReadsANullableColumn_MakesTheColumnNullable(bool structural)
+    {
+        string[] ddl =
+        [
+            "CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)",
+            "CREATE TABLE links (src INT NOT NULL, dst INT)",
+        ];
+        const string Query =
+            "WITH RECURSIVE r AS (SELECT src AS n, dst AS d FROM edges UNION ALL " +
+            "SELECT r.n, l.dst FROM r JOIN links l ON r.d = l.src) SELECT n, d FROM r";
+        Assert.True(Plan(ddl, Query).Schema[1].Type.Nullable);
+
+        var q = Compile(ddl, Query, new CompileOptions { ShareArrangements = structural });
+        q.Table("edges").Insert(1, 2);
+        q.Table("links").Insert(2, 3);
+        q.Table("links").Insert(3, null);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 1, 2));
+        Assert.Equal(1, WeightOf(q.Current, 1, 3));
+        Assert.Equal(1, WeightOf(q.Current, 1, null));
+        Assert.Equal(3, q.Current.Count);
     }
 
     // ---- Non-recursive CTE still works ----

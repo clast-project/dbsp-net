@@ -143,6 +143,13 @@ reflect that shape, not a backlog.
   (a weight magnitude &gt; 1) fall outside the set model and keep a from-scratch
   recompute.
   <br/>
+  The base branches give the columns' types; a column is nullable when any
+  branch can give it NULL, so when a step gives NULL where the base does not (a
+  NULL literal, a nullable column of a table), the column becomes nullable and
+  the steps are resolved again (what they give may depend on it) until no
+  column changes. Before 2026-12-21 the base alone decided, and the typed path
+  failed on the first NULL in a column it held NOT NULL.
+  <br/>
   Remaining v1 restrictions on the recursive body:
   - body must be a `UNION ALL` with at least one base case and one recursive branch
   - body may reference only base tables and the self-reference (not other CTEs)

@@ -595,7 +595,12 @@ public sealed class Resolver
     /// whether they reference the CTE's name. Base-case branches are
     /// resolved first (without the CTE in scope) to derive the output
     /// schema; the recursive-step branches are then resolved in a scope
-    /// that includes a stub CteRef with that schema.
+    /// that includes a stub CteRef with that schema. A column is nullable
+    /// when a branch can give it NULL: when a step gives NULL in a column the
+    /// base cases do not (a NULL literal, a nullable column of a table), the
+    /// column becomes nullable and the steps are resolved again, as what they
+    /// give can depend on it (a step passing the column on to another), until
+    /// no column changes; each pass makes at least one more column nullable.
     /// </summary>
     private CteRef ResolveRecursiveCte(CteDefinition cte, IReadOnlyDictionary<string, CteRef> outerScope)
     {
@@ -641,42 +646,98 @@ public sealed class Resolver
         }
 
         var unifiedSchema = UnifyBranchSchemas(baseResolved, $"recursive CTE '{cte.Name}' base case");
-
-        var baseAligned = new List<LogicalPlan>(baseResolved.Count);
-        foreach (var b in baseResolved)
+        while (true)
         {
-            baseAligned.Add(AlignBranchToUnion(b, unifiedSchema));
+            var baseAligned = new List<LogicalPlan>(baseResolved.Count);
+            foreach (var b in baseResolved)
+            {
+                baseAligned.Add(AlignBranchToUnion(b, unifiedSchema));
+            }
+
+            var basePlan = CombineBranches(baseAligned, unifiedSchema);
+
+            // Create the self-ref with the base plan; this lets CteScanPlan
+            // inside the recursive branches see the correct schema. We'll
+            // overwrite selfRef.Plan with the final RecursiveCtePlan below.
+            // A column a step made nullable is nullable in the stub too.
+            var selfRef = new CteRef(cte.Name, WithSchema(basePlan, unifiedSchema));
+            var extendedScope = new Dictionary<string, CteRef>(outerScope, StringComparer.Ordinal)
+            {
+                [cte.Name] = selfRef,
+            };
+
+            // Resolve recursive branches in the extended scope and re-align.
+            var recResolved = new List<LogicalPlan>(recAst.Count);
+            foreach (var b in recAst)
+            {
+                recResolved.Add(ResolveQuery(b, extendedScope));
+            }
+
+            var widened = WithNullableFrom(unifiedSchema, recResolved);
+            if (!ReferenceEquals(widened, unifiedSchema))
+            {
+                unifiedSchema = widened;
+                continue;
+            }
+
+            var recAligned = new List<LogicalPlan>(recResolved.Count);
+            foreach (var b in recResolved)
+            {
+                recAligned.Add(AlignBranchToUnion(b, unifiedSchema));
+            }
+
+            var recPlan = CombineBranches(recAligned, unifiedSchema);
+
+            var rcp = new RecursiveCtePlan(basePlan, recPlan, selfRef, unifiedSchema);
+            selfRef.Plan = rcp; // close the cycle
+            return selfRef;
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="schema"/> with every column made nullable that one of
+    /// <paramref name="branches"/> gives as nullable; the same instance when there is none.
+    /// </summary>
+    private static Schema WithNullableFrom(Schema schema, IReadOnlyList<LogicalPlan> branches)
+    {
+        List<SchemaColumn>? columns = null;
+        for (var c = 0; c < schema.Count; c++)
+        {
+            if (!schema[c].Type.Nullable
+                && branches.Any(b => b.Schema.Count == schema.Count && b.Schema[c].Type.Nullable))
+            {
+                columns ??= [.. schema.Columns];
+                columns[c] = columns[c] with { Type = columns[c].Type.WithNullable(true) };
+            }
         }
 
-        var basePlan = CombineBranches(baseAligned, unifiedSchema);
+        return columns is null ? schema : new Schema(columns);
+    }
 
-        // Create the self-ref with the base plan; this lets CteScanPlan
-        // inside the recursive branches see the correct schema. We'll
-        // overwrite selfRef.Plan with the final RecursiveCtePlan below.
-        var selfRef = new CteRef(cte.Name, basePlan);
-        var extendedScope = new Dictionary<string, CteRef>(outerScope, StringComparer.Ordinal)
+    /// <summary>
+    /// <paramref name="plan"/> read as <paramref name="schema"/>, which may only make columns
+    /// nullable: an identity projection when the nullability differs.
+    /// </summary>
+    private static LogicalPlan WithSchema(LogicalPlan plan, Schema schema)
+    {
+        var same = true;
+        for (var c = 0; c < schema.Count; c++)
         {
-            [cte.Name] = selfRef,
-        };
-
-        // Resolve recursive branches in the extended scope and re-align.
-        var recResolved = new List<LogicalPlan>(recAst.Count);
-        foreach (var b in recAst)
-        {
-            recResolved.Add(ResolveQuery(b, extendedScope));
+            same &= plan.Schema[c].Type.Nullable == schema[c].Type.Nullable;
         }
 
-        var recAligned = new List<LogicalPlan>(recResolved.Count);
-        foreach (var b in recResolved)
+        if (same)
         {
-            recAligned.Add(AlignBranchToUnion(b, unifiedSchema));
+            return plan;
         }
 
-        var recPlan = CombineBranches(recAligned, unifiedSchema);
+        var projections = new List<ProjectionItem>(schema.Count);
+        for (var c = 0; c < schema.Count; c++)
+        {
+            projections.Add(new ProjectionItem(new ResolvedColumn(c, plan.Schema[c].Type), schema[c].Name));
+        }
 
-        var rcp = new RecursiveCtePlan(basePlan, recPlan, selfRef, unifiedSchema);
-        selfRef.Plan = rcp; // close the cycle
-        return selfRef;
+        return new ProjectPlan(plan, projections, schema);
     }
 
     private static Schema UnifyBranchSchemas(IReadOnlyList<LogicalPlan> branches, string contextForErrors)

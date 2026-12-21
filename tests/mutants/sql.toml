@@ -1119,3 +1119,15 @@ find    = "w -= kv.Value.Value;"
 replace = "w -= Math.Abs(kv.Value.Value);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TypedPlanCompilerTests|FullyQualifiedName~RandomProgramFindingsTests.EmptyGlobalAggregate"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Recursive CTEs (Plan/Resolver.cs)
+
+# A column of WITH RECURSIVE is nullable when a step can give it NULL, not only when the base can.
+[[mutant]]
+id      = "recursive-step-nullability-ignored"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "var widened = WithNullableFrom(unifiedSchema, recResolved);"
+replace = "var widened = unifiedSchema;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"
