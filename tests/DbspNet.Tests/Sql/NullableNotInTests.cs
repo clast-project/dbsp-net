@@ -36,6 +36,63 @@ public class NullableNotInTests
     private static long WeightOf(ZSet<StructuralRow, Z64> z, params object?[] row) =>
         z.WeightOf(new StructuralRow(SqlTestHelpers.EncodeStrings(row))).Value;
 
+    private static LogicalPlan Plan(string[] ddl, string query)
+    {
+        var catalog = new Catalog();
+        var resolver = new Resolver(catalog);
+        foreach (var s in ddl)
+        {
+            resolver.Resolve(Parser.ParseStatement(s));
+        }
+
+        return ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
+    }
+
+    // ---------- SELECT * does not see the hidden counts ----------
+
+    private static readonly string[] StarTables =
+    [
+        "CREATE TABLE t (x INT, y INT NOT NULL)",
+        "CREATE TABLE s (k INT NOT NULL, z INT)",
+    ];
+
+    /// <summary>
+    /// The null counts a nullable NOT IN layers are the filter's own: SELECT * has the table's
+    /// columns only (it also listed <c>$nullcnt</c>, a column of the view's output).
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT * FROM t WHERE x NOT IN (SELECT z FROM s)", 2)]
+    [InlineData("SELECT * FROM t WHERE x NOT IN (SELECT z FROM s WHERE s.k = t.y)", 2)]
+    [InlineData("SELECT * FROM (SELECT * FROM t WHERE x NOT IN (SELECT z FROM s)) AS q", 2)]
+    [InlineData("SELECT * FROM t WHERE x NOT IN (SELECT z FROM s) AND y NOT IN (SELECT k FROM s)", 2)]
+    [InlineData("SELECT *, x IN (SELECT z FROM s) AS f FROM t", 3)]
+    [InlineData("SELECT *, x NOT IN (SELECT z FROM s) AS f FROM t", 3)]
+    [InlineData("SELECT *, EXISTS (SELECT 1 FROM s WHERE s.k = t.y) AS f FROM t", 3)]
+    public void SelectStar_HasNoHiddenCountColumn(string query, int columns)
+    {
+        var schema = Plan(StarTables, query).Schema;
+        Assert.Equal(columns, schema.Count);
+        Assert.DoesNotContain(schema.Columns, c => c.Name.StartsWith('$'));
+    }
+
+    [Fact]
+    public void SelectStar_NotIn_RowsHaveTheTablesColumns()
+    {
+        var q = Compile(StarTables, "SELECT * FROM t WHERE x NOT IN (SELECT z FROM s)");
+        q.Table("t").Insert(1, 10);
+        q.Table("t").Insert(2, 20);
+        q.Table("s").Insert(5, 2);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 1, 10));
+        Assert.Equal(1, q.Current.Count);
+
+        // A NULL in the subquery: NOT IN is unknown for every row without a match.
+        q.Table("s").Insert(6, null);
+        q.Step();
+        Assert.Equal(-1, WeightOf(q.Current, 1, 10));
+        Assert.Equal(1, q.Current.Count);
+    }
+
     // ---------- Uncorrelated NOT IN with nullable operands ----------
 
     [Fact]
