@@ -175,7 +175,7 @@ internal sealed record CrashSpec
 /// <c>ballast MiB free MiB</c> when it fills its cgroup (<see cref="CrashSpec.BallastBatch"/>).</para>
 /// <para>Exit codes: 0 done (or stopped as asked); 3 a batch failed under an injected fault (the next
 /// start recovers); 4 a planned memory-budget error (<see cref="CrashSpec.ExpectBudget"/>); 5 an error no
-/// fault explains; 6 the restore failed; SIGKILL, 137.</para>
+/// fault explains; 6 the restore failed; a kill, 137 (SIGKILL), or -1 on Windows (TerminateProcess).</para>
 /// </remarks>
 internal static class CrashChild
 {
@@ -602,12 +602,18 @@ internal static class CrashChild
             : committed ? "verify ok" : "verify ok (nothing committed yet)");
     }
 
-    /// <summary>A real read-only store: every directory and file under it loses its write bits.</summary>
+    /// <summary>A real read-only store: every directory and file under it loses its write bits. Unix only: on
+    /// Windows no store is made read-only, so giving write access back has nothing to do.</summary>
     internal static void SetWritable(string root, bool writable)
     {
         if (OperatingSystem.IsWindows())
         {
-            throw new PlatformNotSupportedException("the crash loops run on Unix");
+            if (writable)
+            {
+                return;
+            }
+
+            throw new PlatformNotSupportedException("a read-only store is a chmod, Unix only");
         }
 
         const UnixFileMode write = UnixFileMode.UserWrite | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;

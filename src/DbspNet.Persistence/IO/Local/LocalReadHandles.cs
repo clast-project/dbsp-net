@@ -9,6 +9,17 @@ namespace DbspNet.Persistence.IO.Local;
 /// Every create, rename, write and delete through <see cref="LocalTableFileSystem"/> invalidates its
 /// path, so a handle never outlives the file it was opened on.
 /// </summary>
+/// <remarks>
+/// A kept handle does not hold its file in place (docs/persistence.md, "Open read handles", 2026-12-20).
+/// It shares the file for writing and deletion (<see cref="LocalRandomAccessFile"/>), so on a file system
+/// that deletes with POSIX semantics (Unix, NTFS) the file and its directory can be deleted while the
+/// handle is open. Where a file is deleted only when its last handle closes (FAT, SMB, older Windows),
+/// code that deletes a directory first drops the handles under it (<see cref="InvalidateUnder"/>), as the
+/// spill root's exit cleanup does. Invalidation ignores case: two stores opened under differently cased
+/// roots of one directory (Windows and macOS file systems ignore case by default) still invalidate each
+/// other's handles. A handle serves only the exact spelling of the path it was opened under, so on a
+/// case-sensitive file system the rule can only close a handle early, never serve another file.
+/// </remarks>
 internal static class LocalReadHandles
 {
     /// <summary>Handles kept open at most (<c>DBSPNET_READ_HANDLES</c>, default 512). A process
@@ -27,7 +38,9 @@ internal static class LocalReadHandles
     }
 
     private static readonly object Gate = new();
-    private static readonly Dictionary<string, Entry> Open = new(StringComparer.Ordinal);
+
+    // One slot per path, case ignored; its entry serves only the exact spelling it was opened under.
+    private static readonly Dictionary<string, Entry> Open = new(StringComparer.OrdinalIgnoreCase);
     private static readonly LinkedList<Entry> Lru = new();
 
     /// <summary>A handle on <paramref name="fullPath"/> until disposed.</summary>
@@ -57,16 +70,23 @@ internal static class LocalReadHandles
     public static Lease Rent(string fullPath)
     {
         Entry? closeNow = null;
+        Entry? respelled = null;
         Lease lease;
         lock (Gate)
         {
-            if (Open.TryGetValue(fullPath, out var entry))
+            if (Open.TryGetValue(fullPath, out var entry) && string.Equals(entry.Path, fullPath, StringComparison.Ordinal))
             {
                 Lru.Remove(entry.Node!);
                 Lru.AddFirst(entry.Node!);
             }
             else
             {
+                if (entry is not null)
+                {
+                    // The slot holds another spelling of the path: never shared, replaced.
+                    respelled = Retire(entry);
+                }
+
                 entry = new Entry(fullPath, OpenOrShed(fullPath));
                 entry.Node = Lru.AddFirst(entry);
                 Open[fullPath] = entry;
@@ -80,6 +100,7 @@ internal static class LocalReadHandles
             lease = new Lease(entry);
         }
 
+        respelled?.File.Dispose();
         closeNow?.File.Dispose();
         return lease;
     }
@@ -118,6 +139,36 @@ internal static class LocalReadHandles
         closeNow?.File.Dispose();
     }
 
+    /// <summary>Forget the handle of every file under <paramref name="directory"/>, at any depth (the
+    /// directory is going): idle handles close now, leased ones when their read ends.</summary>
+    public static void InvalidateUnder(string directory)
+    {
+        var prefix = DirectoryPrefix(directory);
+        List<Entry>? closeNow = null;
+        lock (Gate)
+        {
+            foreach (var entry in Open.Values.Where(e => IsUnder(e.Path, prefix)).ToList())
+            {
+                if (Retire(entry) is { } idle)
+                {
+                    (closeNow ??= []).Add(idle);
+                }
+            }
+        }
+
+        closeNow?.ForEach(e => e.File.Dispose());
+    }
+
+    /// <summary>Whether a handle on a file under <paramref name="directory"/> is kept (tests).</summary>
+    internal static bool HoldsUnder(string directory)
+    {
+        var prefix = DirectoryPrefix(directory);
+        lock (Gate)
+        {
+            return Open.Values.Any(e => IsUnder(e.Path, prefix));
+        }
+    }
+
     /// <summary>Handles open now (tests).</summary>
     internal static int Count
     {
@@ -129,6 +180,16 @@ internal static class LocalReadHandles
             }
         }
     }
+
+    // The directory's full path ending in one separator, so "a/b" does not take in "a/bc".
+    private static string DirectoryPrefix(string directory)
+    {
+        var full = System.IO.Path.GetFullPath(directory);
+        return System.IO.Path.EndsInDirectorySeparator(full) ? full : full + System.IO.Path.DirectorySeparatorChar;
+    }
+
+    private static bool IsUnder(string fullPath, string prefix) =>
+        fullPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
 
     // Under the gate: drop the entry; the caller closes what this returns (unleased) outside it.
     private static Entry? Retire(Entry entry)

@@ -33,19 +33,25 @@ internal sealed class BlockSpill
         if (Interlocked.Exchange(ref _registered, 1) == 0)
         {
             SweepStale(Parent);
-            AppDomain.CurrentDomain.ProcessExit += (_, _) =>
-            {
-                try
-                {
-                    Directory.Delete(Root, recursive: true);
-                }
-                catch (IOException)
-                {
-                }
-                catch (UnauthorizedAccessException)
-                {
-                }
-            };
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => DeleteRoot(Root);
+        }
+    }
+
+    /// <summary>Delete a spill root and everything under it, if it can. The kept read handles on its
+    /// files are dropped first (<see cref="LocalReadHandles.InvalidateUnder"/>): where a file is deleted
+    /// only when its last handle closes (FAT, SMB, older Windows), the directory could not go otherwise.</summary>
+    internal static void DeleteRoot(string root)
+    {
+        LocalReadHandles.InvalidateUnder(root);
+        try
+        {
+            Directory.Delete(root, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
         }
     }
 

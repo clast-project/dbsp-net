@@ -17,11 +17,15 @@ public sealed class LocalRandomAccessFile : IRandomAccessFile
     private readonly BufferAllocator _allocator;
     private long _cachedLength = -1;
 
+    /// <remarks>The file is shared for reading, writing and deletion, as a Unix descriptor is: a
+    /// handle kept open (<see cref="LocalReadHandles"/>) must not stop the file from being synced,
+    /// replaced or deleted, or its directory from being deleted (on NTFS, which deletes with POSIX
+    /// semantics). Decided 2026-12-20; docs/persistence.md, "Open read handles".</remarks>
     public LocalRandomAccessFile(string path, BufferAllocator? allocator = null)
     {
         _allocator = allocator ?? PooledBufferAllocator.Default;
         _handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read,
-            FileShare.Read);
+            FileShare.ReadWrite | FileShare.Delete);
     }
 
     /// <summary>Fill <paramref name="destination"/> from <paramref name="offset"/>, synchronously and

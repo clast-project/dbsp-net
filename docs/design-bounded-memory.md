@@ -310,6 +310,9 @@ scanned view blocks serve the output view's `WeightOf` probes. A scan here is no
    leases so an evicted handle closes only after its read. Every create, rename, write and delete
    through `LocalTableFileSystem` invalidates its path, which the test's mutant confirms. If
    descriptors run out ("too many open files"), the idle handles close and the open is retried.
+   Since 2026-12-20 a handle shares its file for writing and deletion, so on Windows it no longer
+   stops a file or its directory from being deleted or synced; a directory's handles can be dropped
+   before it is removed, and invalidation ignores case (persistence.md, "Open read handles").
 
 **After:** batch 2's faults cost open 41 + read 38 + adopt 19 ms summed (13 µs per fault, from
 ~84).

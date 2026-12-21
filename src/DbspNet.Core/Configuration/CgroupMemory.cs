@@ -306,8 +306,9 @@ public static class CgroupMemory
             return null;
         }
 
+        // A Linux path whatever OS runs this (its tests run on every OS): joined with '/', which Path.Combine is not on Windows.
         var relative = path[chosen.Root.TrimEnd('/').Length..].TrimStart('/');
-        return relative.Length == 0 ? chosen.Point : Path.Combine(chosen.Point, relative);
+        return relative.Length == 0 ? chosen.Point : chosen.Point.TrimEnd('/') + "/" + relative;
     }
 
     /// <summary>
