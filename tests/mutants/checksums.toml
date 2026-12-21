@@ -349,3 +349,34 @@ find    = "        if (_currentClosed)"
 replace = "        if (Environment.ProcessorCount < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.AWalSnapshotThatFails"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# A checkpoint replaced behind the store in the same process (a restore from a backup) is read as it is now, not
+# reported corrupt through a handle kept on a replaced file (docs/persistence.md, "Open read handles", 2026-12-20).
+
+# A restore drops the read handles under its store's root...
+[[mutant]]
+id      = "restore-keeps-stale-read-handles"
+file    = "src/DbspNet.Persistence/Snapshot.cs"
+find    = "        LocalReadHandles.InvalidateStore(fs);"
+replace = "        GC.KeepAlive(fs);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...a parallel restore too...
+[[mutant]]
+id      = "parallel-restore-keeps-stale-read-handles"
+file    = "src/DbspNet.Persistence/ParallelSnapshot.cs"
+find    = "        LocalReadHandles.InvalidateStore(fs);"
+replace = "        GC.KeepAlive(fs);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...every handle under the root...
+[[mutant]]
+id      = "invalidate-store-drops-nothing"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = "            InvalidateUnder(local.RootPath);"
+replace = "            GC.KeepAlive(local);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"

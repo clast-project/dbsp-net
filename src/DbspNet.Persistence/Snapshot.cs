@@ -524,6 +524,10 @@ public static class Snapshot
         ArgumentNullException.ThrowIfNull(circuit);
         ArgumentNullException.ThrowIfNull(fs);
         await CheckpointCleanup.WaitAsync(fs).ConfigureAwait(false);
+
+        // The store's files may have been replaced since a kept handle was opened on them (a restore from a
+        // backup): read them as they are now.
+        LocalReadHandles.InvalidateStore(fs);
         if (parallelism < 1)
         {
             throw new ArgumentOutOfRangeException(

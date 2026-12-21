@@ -217,6 +217,75 @@ public sealed class LocalReadHandlesSharingTests : IDisposable
         GC.KeepAlive(consumer);
     }
 
+    /// <summary>
+    /// A checkpoint directory replaced behind the store in the same process, as a restore from a backup does: a
+    /// restore drops the kept handles under the store's root first (docs/persistence.md, "Open read handles"),
+    /// so it reads the files as they are now. Before, the handles kept from the replaced directory's files went
+    /// on reading those, and the checksums reported the new checkpoint corrupt.
+    /// </summary>
+    [Fact]
+    public async Task ACheckpointReplacedBehindTheStore_IsRestoredAsItIsNow()
+    {
+        var dir = Path.Combine(_root, "checkpoint");
+        var backup = Path.Combine(_root, "backup");
+
+        // Two runs, each checkpointed at its first tick: the same file names, other rows.
+        await Checkpoint(dir, Enumerable.Range(1, 50));
+        await Checkpoint(backup, Enumerable.Range(101, 40));
+
+        var first = Compile();
+        await Snapshot.ReadAsync(first.Circuit, dir);
+        first.Table("t").Delete(2, 20);
+        first.Step();
+        Assert.Equal(49, first.CurrentView.Count);
+        Assert.True(LocalReadHandles.HoldsUnder(dir), "the restored circuit read no file through a kept handle");
+
+        Directory.Delete(dir, recursive: true);
+        CopyDirectory(backup, dir);
+
+        var second = Compile();
+        await Snapshot.ReadAsync(second.Circuit, dir);
+        second.Table("t").Delete(102, 1020);
+        second.Step();
+        Assert.Equal(39, second.CurrentView.Count);
+        Assert.Equal(1, second.CurrentView.WeightOf(new StructuralRow(new object?[] { 140, 1400 })).Value);
+        GC.KeepAlive(first);
+
+        // The parallel restore drops them too.
+        Assert.True(LocalReadHandles.HoldsUnder(dir));
+        Assert.True(SqlProgram.TryCompileParallel(
+            ["CREATE TABLE t (a INT NOT NULL, b INT NOT NULL)", "CREATE VIEW v AS SELECT a, b FROM t WHERE b > 0"],
+            new HashSet<string>(["v"]), 2, out var parallel, ArrowSqlSnapshotCodecs.Instance));
+        using (parallel)
+        {
+            await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelSnapshot.ReadAsync(parallel!.Circuit, dir));
+        }
+
+        Assert.False(LocalReadHandles.HoldsUnder(dir));
+    }
+
+    private static async Task Checkpoint(string dir, IEnumerable<int> rows)
+    {
+        var producer = Compile();
+        foreach (var i in rows)
+        {
+            producer.Table("t").Insert(i, i * 10);
+        }
+
+        producer.Step();
+        await Snapshot.WriteAsync(producer.Circuit, dir);
+    }
+
+    private static void CopyDirectory(string from, string to)
+    {
+        foreach (var file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
+        {
+            var target = Path.Combine(to, Path.GetRelativePath(from, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(file, target);
+        }
+    }
+
     private static CompiledQuery Compile()
     {
         var catalog = new Catalog();
