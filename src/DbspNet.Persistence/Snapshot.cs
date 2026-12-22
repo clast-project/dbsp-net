@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using DbspNet.Core.Circuit;
+using DbspNet.Core.Configuration;
 using DbspNet.Core.IO;
 using DbspNet.Core.Operators.Stateful;
 using DbspNet.Persistence.IO.Local;
@@ -597,10 +598,12 @@ public static class Snapshot
         if (manifest.PlanFingerprint != (migration is null ? circuit.PlanFingerprint : migration.AcceptedPlan))
         {
             throw new InvalidDataException(
-                $"snapshot plan fingerprint mismatch: snapshot '{dir}' holds the state of another query. The program's " +
-                "tables, views, predicates, projections, constants or column names differ from those it was written " +
-                $"with. Recorded: {manifest.PlanFingerprint ?? "none"}; current: {circuit.PlanFingerprint ?? "none"}. " +
-                RestoreAdvice);
+                $"snapshot plan fingerprint mismatch: snapshot '{dir}' holds the state of another query, or of this " +
+                "one planned differently. Either the program's tables, views, predicates, projections, constants or column " +
+                "names differ from those it was written with, or a setting or compile option that shapes the plan does, such " +
+                $"as {DbspNetSettings.Prefix}SIGNED_INPUTS or the SQL dialect. " +
+                $"Recorded: {manifest.PlanFingerprint ?? "none"}; current: {circuit.PlanFingerprint ?? "none"}. Run the " +
+                "program it was written with, under the settings it was written with, or start the program from empty state.");
         }
 
         var actual = SnapshotManifest.ComputeCircuitFingerprint(circuit);

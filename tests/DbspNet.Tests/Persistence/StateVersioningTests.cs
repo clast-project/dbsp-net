@@ -137,6 +137,31 @@ public sealed class StateVersioningTests : IDisposable
         Assert.Contains("operator fingerprint mismatch", e.Message, StringComparison.Ordinal);
     }
 
+    /// <summary>The same query under another plan-shaping setting: the refusal must not blame the query alone.</summary>
+    [Fact]
+    public async Task TheSameQueryPlannedUnderAnotherSetting_IsRefused_NamingTheSetting()
+    {
+        const string Q = "SELECT a.g, COUNT(*) AS n FROM a LEFT JOIN b ON a.g = b.g GROUP BY a.g";
+        await Snapshot.WriteAsync(Drive(Serial(Q)).Circuit, _dir);
+
+        CompiledProgram signed;
+        SignedInputsMode.Enabled = true;
+        try
+        {
+            signed = Serial(Q);
+        }
+        finally
+        {
+            SignedInputsMode.Reset();
+        }
+
+        var e = await Assert.ThrowsAsync<InvalidDataException>(async () => await Snapshot.ReadAsync(signed.Circuit, _dir));
+        Assert.Contains("plan fingerprint mismatch", e.Message, StringComparison.Ordinal);
+        Assert.Contains("DBSPNET_SIGNED_INPUTS", e.Message, StringComparison.Ordinal);
+        Assert.Contains("under the settings it was written with", e.Message, StringComparison.Ordinal);
+        await Snapshot.ReadAsync(Serial(Q).Circuit, _dir); // and that restores it
+    }
+
     [Fact]
     public async Task AWalsSnapshot_GetsTheFullCheck_ThoughTheWalReplaysIntoAnotherQuery()
     {
@@ -377,6 +402,24 @@ public sealed class StateVersioningTests : IDisposable
         Assert.NotEqual(StableTypeName.Of(typeof(int[])), StableTypeName.Of(typeof(int[,])));
     }
 
+    /// <summary>A hand-built circuit has no plan fingerprint, so its operators' names must tell apart the
+    /// same-named types of two assemblies, though not two versions of one.</summary>
+    [Fact]
+    public void OperatorNames_SayWhichAssemblyATypeIsFrom()
+    {
+        static Type Row(string assembly, string version) => System.Reflection.Emit.AssemblyBuilder
+            .DefineDynamicAssembly(
+                new System.Reflection.AssemblyName(assembly) { Version = new Version(version) },
+                System.Reflection.Emit.AssemblyBuilderAccess.Run)
+            .DefineDynamicModule("Main").DefineType("Host.Row").CreateType();
+        static string InAList(Type row) => StableTypeName.Of(typeof(List<>).MakeGenericType(row));
+
+        var row = Row("HostA", "1.0");
+        Assert.NotEqual(StableTypeName.Of(row), StableTypeName.Of(Row("HostB", "1.0")));
+        Assert.NotEqual(InAList(row), InAList(Row("HostB", "1.0")));
+        Assert.Equal(InAList(row), InAList(Row("HostA", "2.0")));
+    }
+
     // ---------------------------------------------------------------- the release stamp
 
     private const string Query = "SELECT g, SUM(v) AS s FROM a GROUP BY g";
@@ -525,4 +568,27 @@ public sealed class StateVersioningTests : IDisposable
     [InlineData("1.2.0", null, null, "build HASH")]
     public void TheStamp_SaysWhatTheSourceWas(string? release, string? commit, string? state, string expected) =>
         Assert.Equal(expected, EngineStamp.Describe(release, commit, state, () => "HASH"));
+
+    /// <summary>The hash that tells two uncommitted edits apart covers every assembly the server is made of.</summary>
+    [Fact]
+    public void TheStampsHash_CoversEveryEngineAssembly()
+    {
+        var found = new SortedSet<string>(StringComparer.Ordinal);
+        var next = new Queue<string>(["DbspNet.Server"]);
+        while (next.TryDequeue(out var name))
+        {
+            if (found.Add(name))
+            {
+                foreach (var r in System.Reflection.Assembly.Load(name).GetReferencedAssemblies())
+                {
+                    if (r.Name!.StartsWith("DbspNet.", StringComparison.Ordinal))
+                    {
+                        next.Enqueue(r.Name);
+                    }
+                }
+            }
+        }
+
+        Assert.Equal(found, new SortedSet<string>(EngineStamp.EngineAssemblies, StringComparer.Ordinal));
+    }
 }

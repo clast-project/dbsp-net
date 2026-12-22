@@ -336,3 +336,19 @@ find    = '                    8 => "; it does not record'
 replace = '                    -8 => "; it does not record'
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "compat-operator-names-without-assembly"
+file    = "src/DbspNet.Core/Circuit/StableTypeName.cs"
+find    = "sb.Append('[').Append(type.Assembly.GetName().Name).Append(']').Append(type.FullName ?? type.Name);"
+replace = "sb.Append(type.FullName ?? type.Name);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-stamp-hash-omits-the-server"
+file    = "src/DbspNet.Persistence/EngineStamp.cs"
+find    = '"DbspNet.Connectors.EngineeredWood", "DbspNet.Server",'
+replace = '"DbspNet.Connectors.EngineeredWood",'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"

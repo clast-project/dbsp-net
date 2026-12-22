@@ -28,12 +28,12 @@ internal static class EngineStamp
 {
     private const string ReleasePrefix = "release ";
 
-    // The assemblies whose code decides what the state holds, by name: this one and those under it, and
-    // the connectors, which decode the input. A host need not have the connectors.
-    private static readonly string[] EngineAssemblies =
+    // The assemblies whose code decides what the state holds, by name: this one and those under it, the
+    // connectors, which decode the input, and the server, which routes it. A host need not have the last three.
+    internal static readonly string[] EngineAssemblies =
     [
         "DbspNet.Core", "DbspNet.Sql", "DbspNet.Arrow", "DbspNet.Persistence",
-        "DbspNet.Connectors.Abstractions", "DbspNet.Connectors.EngineeredWood",
+        "DbspNet.Connectors.Abstractions", "DbspNet.Connectors.EngineeredWood", "DbspNet.Server",
     ];
 
     private static readonly Lazy<string> Built = new(static () => Describe(

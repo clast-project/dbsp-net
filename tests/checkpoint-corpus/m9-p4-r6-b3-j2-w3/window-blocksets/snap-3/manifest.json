@@ -2,7 +2,7 @@
   "schema_version": 9,
   "stamp": "commit corpus",
   "plan_fingerprint": "5e1f2475f2562bb7",
-  "operator_fingerprint": "b5f08ae1cc512f31",
+  "operator_fingerprint": "44164db89d40784d",
   "schema_fingerprint": "a74c605b65b13d3b",
   "tick": 3,
   "operator_count": 6,
@@ -26,4 +26,4 @@
   },
   "accepted_stamps": null
 }
-xxh3:a6fe8fa883cb8eef
+xxh3:88d890c00f764b49

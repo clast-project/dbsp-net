@@ -53,6 +53,14 @@ class SourceCommitTests(unittest.TestCase):
         self.write("Directory.Build.props", "two")
         self.assertEqual(self.commit(), self.head + "-dirty")
 
+    def test_a_new_root_file_the_build_picks_up_is_dirty(self):
+        for path in ("Directory.Build.targets", "Directory.Build.rsp", "Directory.Packages.props", "global.json", "NuGet.Config"):
+            with self.subTest(path):
+                self.write(path, "new")
+                self.assertEqual(self.commit(), self.head + "-dirty")
+                os.remove(os.path.join(self.repo, path))
+                self.assertEqual(self.commit(), self.head)
+
     def test_a_file_the_engine_is_not_built_from_does_not_count(self):
         self.write("docs/a.md", "two")
         self.write("notes.txt", "new")
@@ -60,10 +68,10 @@ class SourceCommitTests(unittest.TestCase):
 
     def test_the_build_checks_the_same_paths(self):
         with open(os.path.join(ROOT, "scripts", "source-commit.sh"), encoding="utf-8") as f:
-            script = re.search(r"--untracked-files=all -- \\\n\s*(.*?)\)", f.read()).group(1)
+            script = re.search(r"--untracked-files=all -- \\\n\s*(.*?)\)\n", f.read()).group(1)
         with open(os.path.join(ROOT, "src", "DbspNet.Persistence", "DbspNet.Persistence.csproj"), encoding="utf-8") as f:
             target = re.search(r'--untracked-files=all -- (.*?)"', f.read()).group(1)
-        self.assertEqual(script, target)
+        self.assertEqual(script.replace('"', "&quot;"), target)
 
 
 if __name__ == "__main__":
