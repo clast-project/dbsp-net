@@ -171,6 +171,27 @@ public sealed class LocalReadHandlesSharingTests : IDisposable
         Assert.False(LocalReadHandles.HoldsUnder(_root));
     }
 
+    /// <summary>Another spelling of a path replaces the handle kept under the first; when the new spelling cannot
+    /// be opened, the replaced handle is closed all the same, since the cache no longer tracks it.</summary>
+    [Fact]
+    public async Task ARespellingThatCannotBeOpened_StillClosesTheHandleItReplaced()
+    {
+        var fs = new LocalTableFileSystem(_root);
+        await fs.WriteAllBytesAsync("a", new byte[] { 1 });
+        LocalRandomAccessFile kept;
+        using (var lease = LocalReadHandles.Rent(fs.FullPath("a")))
+        {
+            kept = lease.File;
+        }
+
+        // The kept handle follows the file; neither spelling of "a" names a file now.
+        File.Move(fs.FullPath("a"), fs.FullPath("b"));
+        Assert.ThrowsAny<IOException>(() => LocalReadHandles.Rent(fs.FullPath("A")));
+
+        Assert.Throws<ObjectDisposedException>(() => kept.ReadExactly(0, new byte[1]));
+        Assert.False(LocalReadHandles.HoldsUnder(_root));
+    }
+
     /// <summary>The spill root's exit cleanup drops the kept handles on its files before it deletes it.</summary>
     [Fact]
     public async Task TheSpillRootsExitCleanup_DropsItsHandles_AndDeletesIt()

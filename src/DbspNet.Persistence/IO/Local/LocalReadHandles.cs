@@ -74,35 +74,43 @@ internal static class LocalReadHandles
         Entry? closeNow = null;
         Entry? respelled = null;
         Lease lease;
-        lock (Gate)
+        try
         {
-            if (Open.TryGetValue(fullPath, out var entry) && string.Equals(entry.Path, fullPath, StringComparison.Ordinal))
+            lock (Gate)
             {
-                Lru.Remove(entry.Node!);
-                Lru.AddFirst(entry.Node!);
-            }
-            else
-            {
-                if (entry is not null)
+                if (Open.TryGetValue(fullPath, out var entry) && string.Equals(entry.Path, fullPath, StringComparison.Ordinal))
                 {
-                    // The slot holds another spelling of the path: never shared, replaced.
-                    respelled = Retire(entry);
+                    Lru.Remove(entry.Node!);
+                    Lru.AddFirst(entry.Node!);
+                }
+                else
+                {
+                    if (entry is not null)
+                    {
+                        // The slot holds another spelling of the path: never shared, replaced.
+                        respelled = Retire(entry);
+                    }
+
+                    entry = new Entry(fullPath, OpenOrShed(fullPath));
+                    entry.Node = Lru.AddFirst(entry);
+                    Open[fullPath] = entry;
+                    if (Open.Count > Capacity)
+                    {
+                        closeNow = Retire(Lru.Last!.Value);
+                    }
                 }
 
-                entry = new Entry(fullPath, OpenOrShed(fullPath));
-                entry.Node = Lru.AddFirst(entry);
-                Open[fullPath] = entry;
-                if (Open.Count > Capacity)
-                {
-                    closeNow = Retire(Lru.Last!.Value);
-                }
+                entry.Leases++;
+                lease = new Lease(entry);
             }
-
-            entry.Leases++;
-            lease = new Lease(entry);
+        }
+        finally
+        {
+            // Retired before the new spelling opens: closed even when that open throws, since nothing tracks it
+            // any more.
+            respelled?.File.Dispose();
         }
 
-        respelled?.File.Dispose();
         closeNow?.File.Dispose();
         return lease;
     }
