@@ -8,6 +8,7 @@ using DbspNet.Persistence.Blocks;
 using EngineeredWood.DeltaLake.DeletionVectors;
 using EngineeredWood.DeltaLake.Log;
 using EngineeredWood.DeltaLake.Table;
+using EngineeredWood.TableFormat;
 using EngineeredWood.IO;
 using EngineeredWood.IO.Local;
 using EngineeredWood.Parquet;

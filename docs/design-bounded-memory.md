@@ -309,7 +309,8 @@ scanned view blocks serve the output view's `WeightOf` probes. A scan here is no
 2. **Kept-open read handles** (`LocalReadHandles`). An LRU of 512 (`DBSPNET_READ_HANDLES`), with
    leases so an evicted handle closes only after its read. Every create, rename, write and delete
    through `LocalTableFileSystem` invalidates its path, which the test's mutant confirms. If
-   descriptors run out ("too many open files"), the idle handles close and the open is retried.
+   descriptors run out ("too many open files"), the idle handles close and the open is retried (a
+   missing file or directory fails at once, 2026-12-22).
    Since 2026-12-20 a handle shares its file for writing and deletion, so on Windows it no longer
    stops a file or its directory from being deleted or synced; a directory's handles can be dropped
    before it is removed, and invalidation ignores case (persistence.md, "Open read handles").
@@ -855,6 +856,34 @@ The block write never runs the row-to-Arrow builders (`ToArrowChanges`, `ArrowCo
 
 Per stage on the probe (one batch per view): forming 1.39 GB → 0, index 0.99 → 0.66 GB. The Arrow
 build's 0.8 GB is the output's own bytes.
+
+**engineered-wood 0.5.0 (2026-12-22, #111).** 0.5.0 encodes each batch as it arrives (#938/#939),
+so the #667 concatenation above is gone and batch size no longer prices the Parquet write. That
+frees the batch size for #71's streaming output. A/B (`~/tpcdi-ab/ew05-ab.sh`, TPC-DI SF=3 W=12,
+5 interleaved rounds per arm, ivm-bench limits; view digests identical in all 10, 28 files each):
+
+| batch 1, median | 0.4.0 | 0.5.0 |
+|---|---|---|
+| drain | 8.38 s | 8.32 s |
+| output | 1278 ms | 1251 ms |
+| Parquet write time (sum over views) | 490 ms | 470 ms |
+| Parquet write allocation | 577 MiB | 845 MiB (+47%) |
+| drain allocation | 30.0 GiB | 30.0 GiB |
+
+Batches 2 and 3 are level (output 33 / 19 ms in both). Peak working set is within noise.
+- **The #667 copy is not exercised at SF=3.** Every view is under one 1M-row batch (dim_trade is
+  982k rows), so no row group spans two batches. The win shows only at larger views or smaller
+  batches.
+- **The extra allocation is dictionary trials.** A file's first row group has no earlier verdict to
+  decide from, and a chunk under the 1 MiB first-page test is held, dictionary-encoded, until it is
+  finished. Every DbspNet output file is one row group, so every column pays a full trial. That is
+  the case engineered-wood#1227 left undone on purpose. A standalone probe with DbspNet's write
+  options at 15k rows: 7.1 → 20.7 MiB, and 3.4 → 5.2 MiB with dictionaries off. Every
+  dictionary-eligible column costs more, even a constant one; booleans don't.
+- **Not acted on.** #1227 judged changes on peak heap and hard-limit passes, not allocation, and here
+  time and peak are level. The extra is under 1% of the drain's allocation, and at 15k rows the
+  arrays are under the LOH threshold. Reopen #1227 if a DbspNet write shows it in peak heap or a hard
+  limit, e.g. once output streams under a heap limit (#71).
 
 ## 3i. The GC heap hard limit, again (2026-11-04)
 

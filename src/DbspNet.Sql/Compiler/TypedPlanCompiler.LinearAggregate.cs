@@ -95,10 +95,10 @@ public static partial class TypedPlanCompiler
         {
             case AggregateKind.Count:
                 {
-                    var presence = call.Argument.Type.Nullable
-                        ? BuildHasValueDelegate(call.Argument, inputRowType)
-                        : null;
-                    if (call.Argument.Type.Nullable && presence is null) return null;
+                    // A NOT NULL argument that may raise is evaluated too (COUNT(i / z)), as the structural COUNT does.
+                    var evaluate = call.Argument.Type.Nullable || Optimizer.PlanOptimizer.MayRaise(call.Argument);
+                    var presence = evaluate ? BuildHasValueDelegate(call.Argument, inputRowType) : null;
+                    if (evaluate && presence is null) return null;
                     return Activator.CreateInstance(
                         typeof(LinearCountAggregator<>).MakeGenericType(inputRowType), presence);
                 }

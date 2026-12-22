@@ -67,10 +67,11 @@ public sealed class ParallelStructuralCompiledQuery : IDisposable
     /// <summary>Each source table's ingest errors and late rows so far.</summary>
     public IReadOnlyList<IngestErrorStat> IngestErrorStats() => ErrorSink?.Stats() ?? [];
 
-    /// <summary>Push the queued deltas on every replica, then commit one tick.</summary>
+    /// <summary>Push the queued deltas on every replica, then commit one tick. A failure is raised as the
+    /// serial query raises it (<see cref="ParallelStepErrors"/>).</summary>
     public void Step()
     {
-        Circuit.Step();
+        ParallelStepErrors.Step(Circuit);
         ErrorSink?.PublishLate();
     }
 
@@ -171,11 +172,12 @@ public sealed class ParallelCompiledProgram : IDisposable
     /// <summary>
     /// Commit queued input deltas and fire the whole circuit one tick. Output views
     /// are integrated in-circuit, per replica (§10.4), so there is no driver-side
-    /// per-tick view work here.
+    /// per-tick view work here. A failure is raised as the serial program raises it
+    /// (<see cref="ParallelStepErrors"/>).
     /// </summary>
     public void Step()
     {
-        Circuit.Step();
+        ParallelStepErrors.Step(Circuit);
         ErrorSink.PublishLate();
         foreach (var output in Outputs.Values)
         {

@@ -694,12 +694,14 @@ violation. Nothing changes on Unix.
 - *File systems that delete a file only when its last handle closes* (FAT, SMB shares, older Windows): the
   name stays until then, so the directory cannot be removed. Code that removes a directory first drops every
   handle under it (`LocalReadHandles.InvalidateUnder`): handles not in use close at once, the others when
-  their read ends. The spill root's cleanup at exit does this (`BlockSpill.DeleteRoot`). It is the only
-  place DbspNet removes a directory of its own; a store or checkpoint directory is removed by its owner, and
-  there is no public call to drop the handles under one first.
+  their read ends. The spill root's cleanup at exit does this (`BlockSpill.DeleteRoot`). The only other
+  directories DbspNet removes of its own are the spill roots of processes that died without that cleanup
+  (`BlockSpill.SweepStale`), where this process holds no handles. A store or checkpoint directory is removed by
+  its owner, and there is no public call to drop the handles under one first.
 - *Case.* Invalidation ignores case, on every OS. On a file system that ignores case (NTFS and APFS by
   default), two spellings of a path are one file, and a store opened under a differently cased root still
-  drops the other's handles. A handle is used only for the exact spelling it was opened under, so on a
+  drops the other's handles. A handle is used only for the exact spelling it was opened under (another
+  spelling replaces it; an idle one closes before the new spelling opens), so on a
   case-sensitive file system the rule at worst closes a handle early. Keys that ignore case outright would
   not be safe: in a case-sensitive directory (Linux, or a Windows directory with case sensitivity turned on)
   `a` and `A` are two files, and a shared handle would read the wrong one.
@@ -708,12 +710,24 @@ violation. Nothing changes on Unix.
   deleted and written again is still read as it was, until the handle is evicted. Every block is checksummed,
   so a block that no longer matches its index fails as corrupt instead of being used. This was already so on
   Unix; Windows used to refuse the change instead. The rule above stands: keep the snapshot directory in
-  place while the process runs.
+  place while a circuit restored from it runs.
+- *A restore drops the handles under its store's root first* (2026-12-20). `Snapshot.ReadAsync`,
+  `ParallelSnapshot.ReadAsync` and `ParallelReshard.RewriteAsync` (2026-12-22: it reads the committed checkpoint
+  before a restore at another worker count, a window operator's store through the kept handles) call
+  `LocalReadHandles.InvalidateStore`, which drops every handle under the root
+  of a `LocalTableFileSystem`: handles not in use close at once, the others when their read ends. So a checkpoint directory replaced in the same process (a
+  restore from a backup: the directory deleted and the backup copied in, its files under the same names) is
+  read as it is now. Before, a handle kept from the replaced directory's run file went on reading the deleted
+  file, and the restored circuit failed its first step with `CorruptStateException` ("checksum mismatch in
+  'runs/snap-1/…'") although the new checkpoint was sound. A circuit that still reads the old directory then
+  opens the new files, whose blocks do not match its index, and fails as corrupt: the rule above.
 
 `LocalReadHandlesSharingTests` holds each point on the platform it runs on (on Windows: a held file deleted and
 its name reused, its directory deleted, a sync of it, a restored circuit's checkpoint directory deleted while
-the circuit lives, the handles under a directory closed and no others, invalidation across spellings, the
-spill root's cleanup); its mutants are below, under "Test coverage".
+the circuit lives, the handles under a directory closed and no others, invalidation across spellings, a
+respelling that cannot be opened, a missing file leaving the idle handles open, the spill root's cleanup, and a
+checkpoint replaced behind the store read as it is now, by a serial and a parallel restore and by a re-shard);
+its mutants are below, under "Test coverage".
 
 ### What ships in (B)
 
@@ -1001,5 +1015,9 @@ The kept read handles ("Open read handles" above) are tested by `LocalReadHandle
 shared for reading only, without deletion, or without writing; the spill root's cleanup not dropping its
 handles; `InvalidateUnder` dropping nothing, dropping without closing, or taking in a sibling directory whose
 name starts with the same text; invalidation comparing case, by its slot or by its directory prefix; and one
-handle shared by two spellings of a path. They are not in `tests/mutants/`: the share-mode ones change nothing
-on Unix, where CI runs.
+handle shared by two spellings of a path. The three share-mode ones change nothing on Unix, where CI runs, so
+they are not in `tests/mutants/`; the other seven are in `tests/mutants/checksums.toml` (2026-12-22; they are
+killed on macOS too). So are the mutants of the invalidation before a read of the committed checkpoint (neither
+restore nor the re-shard drops the handles, or `InvalidateStore` drops none: 2026-12-20, the re-shard's
+2026-12-22), of the handle another spelling replaces (closed only after the new spelling opened) and of a
+missing file (it closes the idle handles). `LocalReadHandlesSharingTests` kills each.

@@ -329,6 +329,40 @@ replace = "Distinct[j] += 1;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
 
+# COUNT evaluates a NOT NULL argument that may raise on the typed paths, as the structural path does.
+[[mutant]]
+id      = "count-raising-argument-not-evaluated"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "if (!call.Argument.Type.Nullable && !Optimizer.PlanOptimizer.MayRaise(call.Argument))"
+replace = "if (!call.Argument.Type.Nullable)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CountArgumentErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "count-raising-argument-not-evaluated-linear"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.LinearAggregate.cs"
+find    = "var evaluate = call.Argument.Type.Nullable || Optimizer.PlanOptimizer.MayRaise(call.Argument);"
+replace = "var evaluate = call.Argument.Type.Nullable;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CountArgumentErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "count-presence-skips-the-argument"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "body = Expression.Block(built, Expression.Constant(true));"
+replace = "body = Expression.Constant(true);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CountArgumentErrorTests"
+expect  = "killed"
+
+# x IS [NOT] NULL of a NOT NULL x that may raise ((i / z) IS NULL) evaluates x on the typed paths too.
+[[mutant]]
+id      = "is-null-skips-a-raising-operand"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = "? Expression.Block(operand, constant)"
+replace = "? constant"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CountArgumentErrorTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Three-valued logic (TypeSystem/ThreeValuedLogic.cs, called by both expression compilers)
 
@@ -839,6 +873,15 @@ replace = "|| c.Name.StartsWith(\"$bcount\", StringComparison.Ordinal) && c.Qual
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
 expect  = "killed"
 
+# ...also where a GROUP BY expands the star, which is a loop of its own.
+[[mutant]]
+id      = "grouped-star-expands-hidden-counts"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "foreach (var c in schema.Columns)\n            {\n                if (IsHiddenSubqueryColumn(c))"
+replace = "foreach (var c in schema.Columns)\n            {\n                if (IsHiddenSubqueryColumn(c) && c.Name.StartsWith(\"$sub\", StringComparison.Ordinal))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Optimizer gates (Optimizer/PlanOptimizer.cs, Optimizer/PlanWeightPositivity.cs)
 
@@ -1186,6 +1229,36 @@ file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
 find    = "return NonLinearNarrowingMode.Mode == NonLinearNarrowing.Never;"
 replace = "return !NonLinearNarrowingAllowed(input);"
 tests   = "FullyQualifiedName~SignedPresenceTests.Narrowing"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Parallel steps' errors (Compiler/ParallelStepErrors.cs; docs/design-data-errors.md, "Parallel steps")
+
+# A parallel step raises its first worker's failure itself, as the serial step does...
+[[mutant]]
+id      = "parallel-step-raises-the-aggregate"
+file    = "src/DbspNet.Sql/Compiler/ParallelStepErrors.cs"
+find    = "ExceptionDispatchInfo.Throw(first);"
+replace = "ExceptionDispatchInfo.Throw(e);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelStepErrorTests"
+expect  = "killed"
+
+# ...the typed parallel query's step too.
+[[mutant]]
+id      = "parallel-typed-step-raises-the-aggregate"
+file    = "src/DbspNet.Sql/Compiler/ParallelTypedCompiledQuery.cs"
+find    = "public void Step() => ParallelStepErrors.Step(Circuit);"
+replace = "public void Step() => Circuit.Step();"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelStepErrorTests"
+expect  = "killed"
+
+# ...but at W = 1, where the circuit adds no aggregate, an operator's own one is not unwrapped.
+[[mutant]]
+id      = "parallel-step-unwraps-at-one-worker"
+file    = "src/DbspNet.Sql/Compiler/ParallelStepErrors.cs"
+find    = "catch (AggregateException e) when (circuit.Workers > 1 && e.InnerExceptions"
+replace = "catch (AggregateException e) when (circuit.Workers > 0 && e.InnerExceptions"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelStepErrorTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
