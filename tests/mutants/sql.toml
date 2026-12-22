@@ -1132,6 +1132,24 @@ replace = '''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NonLinearNarrowingTests|FullyQualifiedName~DbspNet.Tests.Sql.PlanOptimizerTests|FullyQualifiedName~SignedPresenceTests.Narrowing"
 expect  = "killed"
 
+# The narrowing rebuilt each call from its kind, argument and type: a percentile lost its fraction
+# (compile failed) and its DISC flag.
+[[mutant]]
+id      = "opt-narrowing-rebuilds-the-call"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = ": call with { Argument = ExpressionRewriter.RemapColumnIndices(call.Argument, remap) });"
+replace = ": new AggregateCall(call.Kind, ExpressionRewriter.RemapColumnIndices(call.Argument, remap), call.ResultType));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PercentileNarrowingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "opt-narrowing-drops-percentile-disc"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = ": call with { Argument = ExpressionRewriter.RemapColumnIndices(call.Argument, remap) });"
+replace = ": call with { Argument = ExpressionRewriter.RemapColumnIndices(call.Argument, remap), Discrete = false });"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PercentileNarrowingTests.APercentile_OverANarrowedInput_KeepsItsFraction_OnEveryPath"
+expect  = "killed"
+
 # A conjunct on a NULL-padded side stays above the join: both sides of a FULL join...
 [[mutant]]
 id      = "optimizer-full-join-takes-left-conjuncts"
