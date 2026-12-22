@@ -235,15 +235,24 @@ internal static class BuiltinScalarFunctions
         RequireNumeric("power", args[0]);
         RequireNumeric("power", args[1]);
         return new ResolvedFunctionCall(
-            "power", args, new SqlDoubleType(args[0].Type.Nullable || args[1].Type.Nullable));
+            "power", [DecimalAsDouble(args[0]), DecimalAsDouble(args[1])], new SqlDoubleType(args[0].Type.Nullable || args[1].Type.Nullable));
     }
 
     internal static ResolvedFunctionCall ResolveSqrt(IReadOnlyList<ResolvedExpression> args)
     {
         RequireArity("sqrt", args, 1);
         RequireNumeric("sqrt", args[0]);
-        return new ResolvedFunctionCall("sqrt", args, new SqlDoubleType(args[0].Type.Nullable));
+        return new ResolvedFunctionCall("sqrt", [DecimalAsDouble(args[0])], new SqlDoubleType(args[0].Type.Nullable));
     }
+
+    /// <summary>
+    /// A DECIMAL argument of a function computed in DOUBLE (POWER, SQRT), cast to DOUBLE here, as
+    /// LN, EXP and LOG cast theirs: the builders convert the argument's CLR value, and a DECIMAL's
+    /// value is its mantissa and scale, which no conversion of the mantissa alone reads. The other
+    /// numeric types the builders convert themselves, so their plans are unchanged.
+    /// </summary>
+    internal static ResolvedExpression DecimalAsDouble(ResolvedExpression e) =>
+        e.Type is SqlDecimalType ? new ResolvedCast(e, new SqlDoubleType(e.Type.Nullable)) : e;
 
     internal static ResolvedFunctionCall ResolveReplace(IReadOnlyList<ResolvedExpression> args)
     {

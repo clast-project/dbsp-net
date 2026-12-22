@@ -5747,7 +5747,13 @@ public sealed class Resolver
                 $"{call.FunctionName.ToUpperInvariant()} takes exactly 1 argument");
         }
 
-        return (ResolveScalarExpression(call.Arguments[0], schema), null, false);
+        var value = ResolveScalarExpression(call.Arguments[0], schema);
+
+        // A variance or standard deviation sums DOUBLEs (SqlStddevAggregator): a DECIMAL argument
+        // is cast to one, as POWER's and LN's are.
+        return (kind is AggregateKind.VarSamp or AggregateKind.VarPop or AggregateKind.StddevSamp or AggregateKind.StddevPop
+            ? BuiltinScalarFunctions.DecimalAsDouble(value)
+            : value, null, false);
     }
 
     /// <summary>
