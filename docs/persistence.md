@@ -543,9 +543,10 @@ violation. Nothing changes on Unix.
 - *File systems that delete a file only when its last handle closes* (FAT, SMB shares, older Windows): the
   name stays until then, so the directory cannot be removed. Code that removes a directory first drops every
   handle under it (`LocalReadHandles.InvalidateUnder`): handles not in use close at once, the others when
-  their read ends. The spill root's cleanup at exit does this (`BlockSpill.DeleteRoot`). It is the only
-  place DbspNet removes a directory of its own; a store or checkpoint directory is removed by its owner, and
-  there is no public call to drop the handles under one first.
+  their read ends. The spill root's cleanup at exit does this (`BlockSpill.DeleteRoot`). The only other
+  directories DbspNet removes of its own are the spill roots of processes that died without that cleanup
+  (`BlockSpill.SweepStale`), where this process holds no handles. A store or checkpoint directory is removed by
+  its owner, and there is no public call to drop the handles under one first.
 - *Case.* Invalidation ignores case, on every OS. On a file system that ignores case (NTFS and APFS by
   default), two spellings of a path are one file, and a store opened under a differently cased root still
   drops the other's handles. A handle is used only for the exact spelling it was opened under (another
@@ -863,7 +864,9 @@ The kept read handles ("Open read handles" above) are tested by `LocalReadHandle
 shared for reading only, without deletion, or without writing; the spill root's cleanup not dropping its
 handles; `InvalidateUnder` dropping nothing, dropping without closing, or taking in a sibling directory whose
 name starts with the same text; invalidation comparing case, by its slot or by its directory prefix; and one
-handle shared by two spellings of a path. They are not in `tests/mutants/`: the share-mode ones change nothing
-on Unix, where CI runs. The three of a restore's invalidation (2026-12-20: neither restore drops the handles, or
-`InvalidateStore` drops none) change what Unix reads too, so they are in `tests/mutants/checksums.toml`; each is
-killed by `LocalReadHandlesSharingTests`.
+handle shared by two spellings of a path. The three share-mode ones change nothing on Unix, where CI runs, so
+they are not in `tests/mutants/`; the other seven are in `tests/mutants/checksums.toml` (2026-12-22; they are
+killed on macOS too). So are the mutants of the invalidation before a read of the committed checkpoint (neither
+restore nor the re-shard drops the handles, or `InvalidateStore` drops none: 2026-12-20, the re-shard's
+2026-12-22), of the handle another spelling replaces (closed only after the new spelling opened) and of a
+missing file (it closes the idle handles). `LocalReadHandlesSharingTests` kills each.
