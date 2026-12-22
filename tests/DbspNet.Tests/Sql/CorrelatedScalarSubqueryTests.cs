@@ -388,6 +388,10 @@ public class CorrelatedScalarSubqueryTests
     [InlineData("SELECT e.dst FROM edges e WHERE NOT EXISTS (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1)")]
     [InlineData("SELECT e.dst, EXISTS (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1) AS c FROM edges e")]
     [InlineData("SELECT e.dst, e.dst IN (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1) AS c FROM edges e")]
+    [InlineData("SELECT e.dst, (SELECT COUNT(*) FROM (SELECT x FROM starts WHERE x = e.src LIMIT 1) s WHERE s.x = e.src) AS c FROM edges e")]
+    [InlineData("SELECT e.dst, (SELECT COUNT(*) FROM (SELECT x FROM starts WHERE x = e.src LIMIT 1) s) AS c FROM edges e")]
+    [InlineData("SELECT e.dst FROM edges e WHERE e.dst IN (SELECT s.x FROM (SELECT x FROM starts WHERE x = e.src LIMIT 1) s WHERE s.x = e.src)")]
+    [InlineData("SELECT e.dst FROM edges e WHERE EXISTS (SELECT s.x FROM (SELECT x FROM starts WHERE x = e.src LIMIT 1) s WHERE s.x = e.src)")]
     public void ALimitOverTheCorrelation_IsNotSupported(string sql)
     {
         var e = Assert.Throws<ResolveException>(() => Plan(EdgesAndStarts, sql));
@@ -407,6 +411,18 @@ public class CorrelatedScalarSubqueryTests
         q.Step();
         Assert.True(SameRows(q.Current, Batch(sql, [4, 5], [(4, 5)])));
         Assert.Equal(1, q.Current.Count);
+    }
+
+    /// <summary>A derived table's own correlation is not lifted; left in place beside one in the
+    /// subquery's WHERE, it reached the compiler.</summary>
+    [Theory]
+    [InlineData("SELECT e.dst, (SELECT COUNT(*) FROM (SELECT x FROM starts WHERE x = e.src) s WHERE s.x = e.src) AS c FROM edges e")]
+    [InlineData("SELECT e.dst FROM edges e WHERE e.dst IN (SELECT s.x FROM (SELECT x FROM starts WHERE x = e.src) s WHERE s.x = e.src)")]
+    [InlineData("SELECT e.dst FROM edges e WHERE EXISTS (SELECT s.x FROM (SELECT x FROM starts WHERE x = e.src) s WHERE s.x = e.src)")]
+    public void ACorrelationInADerivedTable_IsNotSupported(string sql)
+    {
+        var e = Assert.Throws<ResolveException>(() => Plan(EdgesAndStarts, sql));
+        Assert.Contains("correlation inside a derived table", e.Message, StringComparison.Ordinal);
     }
 
     /// <summary>A correlation under any other node the resolver cannot lift it out of is refused by the

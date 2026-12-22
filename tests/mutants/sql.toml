@@ -822,16 +822,25 @@ expect  = "killed"
 [[mutant]]
 id      = "correlated-limit-not-refused"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "case TopKPlan topK when FindAllCorrelations(topK).Count > 0:"
-replace = "case TopKPlan topK when Environment.ProcessorCount < 0 && FindAllCorrelations(topK).Count > 0:"
+find    = "if (node is TopKPlan topK && FindAllCorrelations(topK).Count > 0)"
+replace = "if (Environment.ProcessorCount < 0 && node is TopKPlan topK && FindAllCorrelations(topK).Count > 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "correlation-under-a-limit-not-seen"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "                WalkResolvedExpressions(tk.Input, action);\n"
+find    = "                WalkResolvedExpressions(tk.Input, action, onNode);\n"
 replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+# A correlation left below the subquery's own WHERE is refused, not handed to the compiler.
+[[mutant]]
+id      = "remaining-correlation-not-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (FindAllCorrelations(decorrelated).Count > 0)"
+replace = "if (Environment.ProcessorCount < 0 && FindAllCorrelations(decorrelated).Count > 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
 expect  = "killed"
 
@@ -839,8 +848,8 @@ expect  = "killed"
 [[mutant]]
 id      = "every-limit-in-a-correlated-subquery-refused"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "case TopKPlan topK when FindAllCorrelations(topK).Count > 0:"
-replace = "case TopKPlan or AggregatePlan:"
+find    = "if (node is TopKPlan topK && FindAllCorrelations(topK).Count > 0)"
+replace = "if (node is TopKPlan)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
 expect  = "killed"
 
