@@ -176,8 +176,7 @@ internal static class StateMigration
             throw Refused($"the new directory '{newDir}' is inside the old one, which is only read");
         }
 
-        // A link that leads nowhere is there too, though it does not "exist".
-        if (Path.Exists(newDir) || new FileInfo(newDir).LinkTarget is not null)
+        if (Path.Exists(newDir)) // true of a link that leads nowhere too
         {
             throw Refused($"'{newDir}' exists; name a directory that does not (inside a mounted volume, a new subdirectory)");
         }

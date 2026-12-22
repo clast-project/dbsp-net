@@ -385,11 +385,3 @@ find    = "                if (seen.Add(here))"
 replace = "                if (!seen.Add(here))"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
 expect  = "killed"
-
-[[mutant]]
-id      = "migrate-dangling-link-not-seen"
-file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
-find    = "if (Path.Exists(newDir) || new FileInfo(newDir).LinkTarget is not null)"
-replace = "if (Path.Exists(newDir))"
-tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
-expect  = "killed"
