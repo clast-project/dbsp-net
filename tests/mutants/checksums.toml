@@ -372,6 +372,16 @@ replace = "        GC.KeepAlive(fs);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
 expect  = "killed"
 
+# ...and so does a re-shard, which reads the committed checkpoint before a restore at another worker count (a
+# window operator's store through the kept handles; 2026-12-22)...
+[[mutant]]
+id      = "reshard-keeps-stale-read-handles"
+file    = "src/DbspNet.Persistence/ParallelReshard.cs"
+find    = "        LocalReadHandles.InvalidateStore(fs);"
+replace = "        GC.KeepAlive(fs);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
 # ...every handle under the root...
 [[mutant]]
 id      = "invalidate-store-drops-nothing"

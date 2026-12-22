@@ -285,6 +285,64 @@ public sealed class LocalReadHandlesSharingTests : IDisposable
         Assert.False(LocalReadHandles.HoldsUnder(dir));
     }
 
+    /// <summary>
+    /// A re-shard reads the committed checkpoint itself (<see cref="ParallelReshard.RewriteAsync"/>, which runs before
+    /// the restore when the worker count changes), a window operator's store through the kept handles: it drops the
+    /// handles under the store's root first too. A plain GROUP BY's files are read through fresh handles, so the test
+    /// needs the window.
+    /// </summary>
+    [Fact]
+    public async Task ACheckpointReplacedBehindTheStore_IsReshardedAsItIsNow()
+    {
+        var dir = Path.Combine(_root, "checkpoint");
+        var backup = Path.Combine(_root, "backup");
+        await WindowCheckpoint(dir, Enumerable.Range(1, 50));
+        await WindowCheckpoint(backup, Enumerable.Range(101, 40));
+
+        using var first = CompileWindow(2);
+        await ParallelSnapshot.ReadAsync(first.Circuit, dir);
+        foreach (var i in Enumerable.Range(1, 10))
+        {
+            first.Table("t").Delete(i, i * 10);
+        }
+
+        first.Step();
+        Assert.Equal(40, first.Outputs["v"].CurrentView.Count);
+        Assert.True(LocalReadHandles.HoldsUnder(dir), "the restored circuit read no file through a kept handle");
+
+        Directory.Delete(dir, recursive: true);
+        CopyDirectory(backup, dir);
+
+        using var resharded = CompileWindow(3);
+        var fs = new LocalTableFileSystem(dir);
+        Assert.Equal(2, await ParallelReshard.RewriteAsync(fs, resharded));
+        await ParallelSnapshot.ReadAsync(resharded.Circuit, fs);
+        resharded.Table("t").Delete(102, 1020);
+        resharded.Step();
+        Assert.Equal(39, resharded.Outputs["v"].CurrentView.Count);
+        Assert.Equal(1, resharded.Outputs["v"].CurrentView.WeightOf(new StructuralRow(new object?[] { 140, 1400, 1400L })).Value);
+    }
+
+    private static async Task WindowCheckpoint(string dir, IEnumerable<int> rows)
+    {
+        using var producer = CompileWindow(2);
+        foreach (var i in rows)
+        {
+            producer.Table("t").Insert(i, i * 10);
+        }
+
+        producer.Step();
+        await ParallelSnapshot.WriteAsync(producer.Circuit, dir);
+    }
+
+    private static ParallelCompiledProgram CompileWindow(int workers)
+    {
+        Assert.True(SqlProgram.TryCompileParallel(
+            ["CREATE TABLE t (a INT NOT NULL, b INT NOT NULL)", "CREATE VIEW v AS SELECT a, b, SUM(b) OVER (PARTITION BY a ORDER BY b) AS s FROM t"],
+            new HashSet<string>(["v"]), workers, out var program, ArrowSqlSnapshotCodecs.Instance));
+        return program!;
+    }
+
     private static async Task Checkpoint(string dir, IEnumerable<int> rows)
     {
         var producer = Compile();
