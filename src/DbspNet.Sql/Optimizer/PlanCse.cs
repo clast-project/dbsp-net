@@ -44,7 +44,7 @@ public static class PlanCse
     {
         ArgumentNullException.ThrowIfNull(plan);
         var interner = new Dictionary<LogicalPlan, LogicalPlan>(StructuralComparer.Instance);
-        return Intern(plan, interner);
+        return Intern(plan, interner, NewSeen());
     }
 
     /// <summary>Measurement-only (the Phase 0 state census): an interner to share across several
@@ -54,50 +54,69 @@ public static class PlanCse
     /// <summary>Measurement-only: <paramref name="plan"/> interned against a shared
     /// <paramref name="interner"/> (<see cref="NewInterner"/>).</summary>
     internal static LogicalPlan Canonicalize(LogicalPlan plan, Dictionary<LogicalPlan, LogicalPlan> interner) =>
-        Intern(plan, interner);
+        Intern(plan, interner, NewSeen());
+
+    private static Dictionary<LogicalPlan, LogicalPlan> NewSeen() => new(ReferenceEqualityComparer.Instance);
+
+    // `seen` holds each input node's result, by reference. A node that arrives with several parents
+    // (SingleRowGuard's subquery) keeps one result: without it a pass-through node was rebuilt once
+    // per path, and since those are never canonicalized, neither it nor anything above it was shared
+    // again and the circuit was duplicated (issue #129).
+    private static LogicalPlan Intern(
+        LogicalPlan plan, Dictionary<LogicalPlan, LogicalPlan> interner, Dictionary<LogicalPlan, LogicalPlan> seen)
+    {
+        if (!seen.TryGetValue(plan, out var result))
+        {
+            result = InternOnce(plan, interner, seen);
+            seen[plan] = result;
+        }
+
+        return result;
+    }
 
     // Bottom-up: rebuild the node with interned children, then canonicalize the
     // rebuilt node itself (for the intern-eligible kinds).
-    private static LogicalPlan Intern(LogicalPlan plan, Dictionary<LogicalPlan, LogicalPlan> interner)
+    private static LogicalPlan InternOnce(
+        LogicalPlan plan, Dictionary<LogicalPlan, LogicalPlan> interner, Dictionary<LogicalPlan, LogicalPlan> seen)
     {
         var rebuilt = plan switch
         {
-            FilterPlan f => f with { Input = Intern(f.Input, interner) },
-            ProjectPlan p => p with { Input = Intern(p.Input, interner) },
-            AggregatePlan a => a with { Input = Intern(a.Input, interner) },
-            JoinPlan j => j with { Left = Intern(j.Left, interner), Right = Intern(j.Right, interner) },
-            UnionAllPlan u => u with { Branches = InternList(u.Branches, interner) },
-            DistinctPlan d => d with { Input = Intern(d.Input, interner) },
+            FilterPlan f => f with { Input = Intern(f.Input, interner, seen) },
+            ProjectPlan p => p with { Input = Intern(p.Input, interner, seen) },
+            AggregatePlan a => a with { Input = Intern(a.Input, interner, seen) },
+            JoinPlan j => j with { Left = Intern(j.Left, interner, seen), Right = Intern(j.Right, interner, seen) },
+            UnionAllPlan u => u with { Branches = InternList(u.Branches, interner, seen) },
+            DistinctPlan d => d with { Input = Intern(d.Input, interner, seen) },
             DifferencePlan diff => diff with
             {
-                Left = Intern(diff.Left, interner),
-                Right = Intern(diff.Right, interner),
+                Left = Intern(diff.Left, interner, seen),
+                Right = Intern(diff.Right, interner, seen),
             },
 
             // Pass-through kinds: intern their children so sharing still forms
             // underneath, but never share the node itself (conservative — these carry
             // extra ordering/frame/partition state we don't structurally compare, and
             // CteScan/RecursiveCte have identity/back-edge semantics of their own).
-            TopKPlan t => t with { Input = Intern(t.Input, interner) },
-            PartitionedTopKPlan pt => pt with { Input = Intern(pt.Input, interner) },
-            PartitionedRankPlan pr => pr with { Input = Intern(pr.Input, interner) },
-            WindowAggregatePlan wa => wa with { Input = Intern(wa.Input, interner) },
-            WindowOffsetPlan wo => wo with { Input = Intern(wo.Input, interner) },
-            TemporalFilterPlan tf => tf with { Input = Intern(tf.Input, interner) },
+            TopKPlan t => t with { Input = Intern(t.Input, interner, seen) },
+            PartitionedTopKPlan pt => pt with { Input = Intern(pt.Input, interner, seen) },
+            PartitionedRankPlan pr => pr with { Input = Intern(pr.Input, interner, seen) },
+            WindowAggregatePlan wa => wa with { Input = Intern(wa.Input, interner, seen) },
+            WindowOffsetPlan wo => wo with { Input = Intern(wo.Input, interner, seen) },
+            TemporalFilterPlan tf => tf with { Input = Intern(tf.Input, interner, seen) },
             ScalarSubqueryJoinPlan s => s with
             {
-                Input = Intern(s.Input, interner),
-                Subqueries = InternList(s.Subqueries, interner),
+                Input = Intern(s.Input, interner, seen),
+                Subqueries = InternList(s.Subqueries, interner, seen),
             },
             SemiJoinPlan sj => sj with
             {
-                Input = Intern(sj.Input, interner),
-                Subquery = Intern(sj.Subquery, interner),
+                Input = Intern(sj.Input, interner, seen),
+                Subquery = Intern(sj.Subquery, interner, seen),
             },
             CorrelatedScalarSubqueryJoinPlan csp => csp with
             {
-                Input = Intern(csp.Input, interner),
-                Subquery = Intern(csp.Subquery, interner),
+                Input = Intern(csp.Input, interner, seen),
+                Subquery = Intern(csp.Subquery, interner, seen),
             },
 
             // Leaves / identity-bearing: return as-is (ScanPlan is interned below via
@@ -110,12 +129,14 @@ public static class PlanCse
     }
 
     private static IReadOnlyList<LogicalPlan> InternList(
-        IReadOnlyList<LogicalPlan> plans, Dictionary<LogicalPlan, LogicalPlan> interner)
+        IReadOnlyList<LogicalPlan> plans,
+        Dictionary<LogicalPlan, LogicalPlan> interner,
+        Dictionary<LogicalPlan, LogicalPlan> seen)
     {
         var result = new LogicalPlan[plans.Count];
         for (var i = 0; i < plans.Count; i++)
         {
-            result[i] = Intern(plans[i], interner);
+            result[i] = Intern(plans[i], interner, seen);
         }
 
         return result;
