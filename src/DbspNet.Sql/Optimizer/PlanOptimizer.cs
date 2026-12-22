@@ -526,25 +526,14 @@ public static class PlanOptimizer
         var narrowingProject = new ProjectPlan(agg.Input, projections, new Schema(keptColumns));
 
         // Remap the aggregate's column references into the new
-        // input column space.
-        var newGroupKeys = new List<ResolvedExpression>(agg.GroupKeys.Count);
-        foreach (var g in agg.GroupKeys)
+        // input column space. The aggregate's output schema is unchanged —
+        // group-key and aggregate-result types are preserved by the remap.
+        return agg with
         {
-            newGroupKeys.Add(ExpressionRewriter.RemapColumnIndices(g, remap));
-        }
-
-        var newAggregates = new List<AggregateCall>(agg.Aggregates.Count);
-        foreach (var call in agg.Aggregates)
-        {
-            var newArg = call.Argument is null
-                ? null
-                : ExpressionRewriter.RemapColumnIndices(call.Argument, remap);
-            newAggregates.Add(new AggregateCall(call.Kind, newArg, call.ResultType));
-        }
-
-        // The aggregate's output schema is unchanged — group-key
-        // and aggregate-result types are preserved by the remap.
-        return new AggregatePlan(narrowingProject, newGroupKeys, newAggregates, agg.Schema);
+            Input = narrowingProject,
+            GroupKeys = RemapExpressions(agg.GroupKeys, remap),
+            Aggregates = RemapAggregates(agg.Aggregates, remap),
+        };
     }
 
     private static bool HasNonLinearAggregate(AggregatePlan agg)
@@ -760,11 +749,12 @@ public static class PlanOptimizer
         {
             ProjectPlan p => new ProjectPlan(
                 newJoin, RemapProjections(p.Projections, concatRemap), p.Schema),
-            AggregatePlan a => new AggregatePlan(
-                newJoin,
-                RemapExpressions(a.GroupKeys, concatRemap),
-                RemapAggregates(a.Aggregates, concatRemap),
-                a.Schema),
+            AggregatePlan a => a with
+            {
+                Input = newJoin,
+                GroupKeys = RemapExpressions(a.GroupKeys, concatRemap),
+                Aggregates = RemapAggregates(a.Aggregates, concatRemap),
+            },
             _ => parent,
         };
     }
@@ -901,6 +891,8 @@ public static class PlanOptimizer
         return result;
     }
 
+    // Each call is rebuilt with `with`, so every field but the argument (a percentile's fraction
+    // and its DISC flag) is kept, including any added later.
     private static List<AggregateCall> RemapAggregates(IReadOnlyList<AggregateCall> calls, int[] remap)
     {
         var result = new List<AggregateCall>(calls.Count);
