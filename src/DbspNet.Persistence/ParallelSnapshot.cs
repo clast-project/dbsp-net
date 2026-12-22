@@ -275,6 +275,10 @@ public static class ParallelSnapshot
         ArgumentNullException.ThrowIfNull(fs);
         await CheckpointCleanup.WaitAsync(fs).ConfigureAwait(false);
 
+        // As Snapshot.ReadAsync: the store's files are read as they are now, not through a handle kept on a
+        // file replaced since.
+        LocalReadHandles.InvalidateStore(fs);
+
         var pointer = await Snapshot.TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false);
         if (pointer is not var (current, markerChecksum))
         {

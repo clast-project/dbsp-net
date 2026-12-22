@@ -309,7 +309,8 @@ scanned view blocks serve the output view's `WeightOf` probes. A scan here is no
 2. **Kept-open read handles** (`LocalReadHandles`). An LRU of 512 (`DBSPNET_READ_HANDLES`), with
    leases so an evicted handle closes only after its read. Every create, rename, write and delete
    through `LocalTableFileSystem` invalidates its path, which the test's mutant confirms. If
-   descriptors run out ("too many open files"), the idle handles close and the open is retried.
+   descriptors run out ("too many open files"), the idle handles close and the open is retried (a
+   missing file or directory fails at once, 2026-12-22).
    Since 2026-12-20 a handle shares its file for writing and deletion, so on Windows it no longer
    stops a file or its directory from being deleted or synced; a directory's handles can be dropped
    before it is removed, and invalidation ignores case (persistence.md, "Open read handles").
