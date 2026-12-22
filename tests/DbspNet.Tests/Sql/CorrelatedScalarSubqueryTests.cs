@@ -413,6 +413,22 @@ public class CorrelatedScalarSubqueryTests
         Assert.Equal(1, q.Current.Count);
     }
 
+    /// <summary>The single-row guard shares the subquery it guards, so each nesting level doubles the paths
+    /// to the innermost plan: walked path by path, 30 levels take minutes to resolve.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData(" LIMIT 1")]
+    public async Task NestedScalarSubqueries_ResolveInTimeLinearInTheirPlan(string limit)
+    {
+        var sql = "SELECT x FROM starts" + limit;
+        for (var depth = 0; depth < 30; depth++)
+        {
+            sql = $"SELECT ({sql}) + 1 AS x FROM starts{limit}";
+        }
+
+        await Task.Run(() => Plan(EdgesAndStarts, sql)).WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
     /// <summary>A derived table's own correlation is not lifted; left in place beside one in the
     /// subquery's WHERE, it reached the compiler.</summary>
     [Theory]

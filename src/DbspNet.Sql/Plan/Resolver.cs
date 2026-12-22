@@ -4264,26 +4264,37 @@ public sealed class Resolver
     /// Walk every <see cref="ResolvedExpression"/> contained in
     /// <paramref name="plan"/>'s tree (predicates, projections, equi-keys,
     /// aggregate args, etc.) and invoke <paramref name="action"/> on each, and
-    /// <paramref name="onNode"/> on each node.
+    /// <paramref name="onNode"/> on each node. A node the plan reaches twice is walked once:
+    /// <see cref="SingleRowGuard"/> shares the subquery it guards, so nested scalar subqueries have
+    /// exponentially many paths to their innermost plan.
     /// </summary>
     private static void WalkResolvedExpressions(
-        LogicalPlan plan, Action<ResolvedExpression> action, Action<LogicalPlan>? onNode = null)
+        LogicalPlan plan, Action<ResolvedExpression> action, Action<LogicalPlan>? onNode = null) =>
+        WalkResolvedExpressions(plan, action, onNode, new HashSet<LogicalPlan>(ReferenceEqualityComparer.Instance));
+
+    private static void WalkResolvedExpressions(
+        LogicalPlan plan, Action<ResolvedExpression> action, Action<LogicalPlan>? onNode, HashSet<LogicalPlan> seen)
     {
+        if (!seen.Add(plan))
+        {
+            return;
+        }
+
         onNode?.Invoke(plan);
         switch (plan)
         {
             case FilterPlan f:
                 action(f.Predicate);
-                WalkResolvedExpressions(f.Input, action, onNode);
+                WalkResolvedExpressions(f.Input, action, onNode, seen);
                 break;
             case ProjectPlan p:
                 foreach (var it in p.Projections) action(it.Expression);
-                WalkResolvedExpressions(p.Input, action, onNode);
+                WalkResolvedExpressions(p.Input, action, onNode, seen);
                 break;
             case JoinPlan j:
                 if (j.Residual is { } res) action(res);
-                WalkResolvedExpressions(j.Left, action, onNode);
-                WalkResolvedExpressions(j.Right, action, onNode);
+                WalkResolvedExpressions(j.Left, action, onNode, seen);
+                WalkResolvedExpressions(j.Right, action, onNode, seen);
                 break;
             case AggregatePlan a:
                 foreach (var k in a.GroupKeys) action(k);
@@ -4292,50 +4303,50 @@ public sealed class Resolver
                     if (c.Argument is { } arg) action(arg);
                 }
 
-                WalkResolvedExpressions(a.Input, action, onNode);
+                WalkResolvedExpressions(a.Input, action, onNode, seen);
                 break;
             case DistinctPlan d:
-                WalkResolvedExpressions(d.Input, action, onNode);
+                WalkResolvedExpressions(d.Input, action, onNode, seen);
                 break;
             case UnionAllPlan u:
-                foreach (var b in u.Branches) WalkResolvedExpressions(b, action, onNode);
+                foreach (var b in u.Branches) WalkResolvedExpressions(b, action, onNode, seen);
                 break;
             case DifferencePlan diff:
-                WalkResolvedExpressions(diff.Left, action, onNode);
-                WalkResolvedExpressions(diff.Right, action, onNode);
+                WalkResolvedExpressions(diff.Left, action, onNode, seen);
+                WalkResolvedExpressions(diff.Right, action, onNode, seen);
                 break;
             case ScalarSubqueryJoinPlan ss:
-                WalkResolvedExpressions(ss.Input, action, onNode);
-                foreach (var sq in ss.Subqueries) WalkResolvedExpressions(sq, action, onNode);
+                WalkResolvedExpressions(ss.Input, action, onNode, seen);
+                foreach (var sq in ss.Subqueries) WalkResolvedExpressions(sq, action, onNode, seen);
                 break;
             case SemiJoinPlan sj:
                 foreach (var k in sj.EquiKeys) action(k.OuterKey);
-                WalkResolvedExpressions(sj.Input, action, onNode);
-                WalkResolvedExpressions(sj.Subquery, action, onNode);
+                WalkResolvedExpressions(sj.Input, action, onNode, seen);
+                WalkResolvedExpressions(sj.Subquery, action, onNode, seen);
                 break;
             case CorrelatedScalarSubqueryJoinPlan cs:
                 foreach (var k in cs.CorrelationKeys) action(k.OuterKey);
                 if (cs.EmptyValue is { } empty) action(empty);
-                WalkResolvedExpressions(cs.Input, action, onNode);
-                WalkResolvedExpressions(cs.Subquery, action, onNode);
+                WalkResolvedExpressions(cs.Input, action, onNode, seen);
+                WalkResolvedExpressions(cs.Subquery, action, onNode, seen);
                 break;
             case TemporalFilterPlan tf:
                 action(tf.TimeKey);
-                WalkResolvedExpressions(tf.Input, action, onNode);
+                WalkResolvedExpressions(tf.Input, action, onNode, seen);
                 break;
             case TopKPlan tk:
                 foreach (var k in tk.SortKeys) action(k.Expression);
-                WalkResolvedExpressions(tk.Input, action, onNode);
+                WalkResolvedExpressions(tk.Input, action, onNode, seen);
                 break;
             case PartitionedTopKPlan pt:
                 foreach (var k in pt.PartitionKeys) action(k);
                 foreach (var k in pt.SortKeys) action(k.Expression);
-                WalkResolvedExpressions(pt.Input, action, onNode);
+                WalkResolvedExpressions(pt.Input, action, onNode, seen);
                 break;
             case PartitionedRankPlan pr:
                 foreach (var k in pr.PartitionKeys) action(k);
                 foreach (var k in pr.SortKeys) action(k.Expression);
-                WalkResolvedExpressions(pr.Input, action, onNode);
+                WalkResolvedExpressions(pr.Input, action, onNode, seen);
                 break;
             case WindowAggregatePlan wa:
                 foreach (var k in wa.PartitionKeys) action(k);
@@ -4345,14 +4356,14 @@ public sealed class Resolver
                     if (c.Argument is { } arg) action(arg);
                 }
 
-                WalkResolvedExpressions(wa.Input, action, onNode);
+                WalkResolvedExpressions(wa.Input, action, onNode, seen);
                 break;
             case WindowOffsetPlan wo:
                 foreach (var k in wo.PartitionKeys) action(k);
                 foreach (var k in wo.OrderKeys) action(k.Expression);
                 foreach (var fn in wo.Functions) action(fn.Value);
 
-                WalkResolvedExpressions(wo.Input, action, onNode);
+                WalkResolvedExpressions(wo.Input, action, onNode, seen);
                 break;
             case ScanPlan or CteScanPlan or RecursiveCtePlan:
                 // Nothing to walk: a CTE's body cannot refer to the outer query.
