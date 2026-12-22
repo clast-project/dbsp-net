@@ -216,6 +216,34 @@ replace = "results[i] = null;"
 tests   = "FullyQualifiedName~RandomProgramFindingsTests.WindowCount_OverAFrameOfZeroWeight"
 expect  = "killed"
 
+# The variance aggregates summed Convert.ToDouble of a DECIMAL's CLR value, an InvalidCastException; the
+# resolver casts a DECIMAL argument to DOUBLE (Plan/Resolver.cs).
+[[mutant]]
+id      = "stddev-reads-the-decimal-clr-value"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "? BuiltinScalarFunctions.DecimalAsDouble(value)"
+replace = "? value"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalDoubleFunctionTests"
+expect  = "killed"
+
+# POWER and SQRT converted a DECIMAL's CLR value to double, which does not compile
+# (Expressions/BuiltinScalarFunctions.cs).
+[[mutant]]
+id      = "power-reads-the-decimal-clr-value"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "\"power\", [DecimalAsDouble(args[0]), DecimalAsDouble(args[1])],"
+replace = "\"power\", [args[0], args[1]],"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalDoubleFunctionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sqrt-reads-the-decimal-clr-value"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "\"sqrt\", [DecimalAsDouble(args[0])],"
+replace = "\"sqrt\", [args[0]],"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalDoubleFunctionTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Typed aggregators (Compiler/TypedSqlAggregators.cs: the trace-backed ones)
 
@@ -493,6 +521,36 @@ tests   = "FullyQualifiedName~RandomProgramFindingsTests.Sign_"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# DECIMAL to DOUBLE and REAL (Expressions/DecimalRuntime.cs, used by both expression compilers)
+
+# The cast rounded twice: a mantissa past 2^53 converted to a double, then divided by 10^scale.
+[[mutant]]
+id      = "decimal-to-double-rounds-twice"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = "return double.Parse(Scientific(m, scale, text), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);"
+replace = "return text.Length > 0 ? ToDoubleByDivision(value, scale) : 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalToDoubleCastTests"
+expect  = "killed"
+
+# A REAL rounded the DOUBLE again.
+[[mutant]]
+id      = "decimal-to-real-through-double"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = "return float.Parse(Scientific(m, scale, text), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);"
+replace = "return text.Length > 0 ? (float)ToDouble(value, scale) : 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalToDoubleCastTests"
+expect  = "killed"
+
+# SqlDialect.Feldera divides, as Feldera does.
+[[mutant]]
+id      = "decimal-to-float-ignores-feldera"
+file    = "src/DbspNet.Sql/Plan/ResolvedExpression.cs"
+find    = "public bool DecimalToFloatByDivision { get; init; } = SqlDialectMode.IsFeldera;"
+replace = "public bool DecimalToFloatByDivision { get; init; }"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalToDoubleCastTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Typed expression compiler (Expressions/TypedExpressionCompiler.cs)
 
 [[mutant]]
@@ -548,6 +606,35 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# Text to DOUBLE and REAL (Expressions/ExpressionCompiler.cs, SqlCasts; both expression compilers)
+
+# A group separator was allowed anywhere in the integer part: CAST('1,5' AS DOUBLE) was 15.
+[[mutant]]
+id      = "text-to-double-allows-thousands"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "double.TryParse(s.Span, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)"
+replace = "double.TryParse(s.Span, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out var value)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FloatTextCastTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "text-to-real-allows-thousands"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "float.TryParse(s.Span, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)"
+replace = "float.TryParse(s.Span, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out var value)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FloatTextCastTests"
+expect  = "killed"
+
+# The string parser the UTF-8 one falls back to: double.Parse's default styles allow the separator.
+[[mutant]]
+id      = "text-to-double-string-path-allows-thousands"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "public static double ParseDouble(string s) => double.Parse(s, NumberStyles.Float, CultureInfo.InvariantCulture);"
+replace = "public static double ParseDouble(string s) => double.Parse(s, CultureInfo.InvariantCulture);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FloatTextCastTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Scalar functions (Expressions/BuiltinScalarFunctions.cs)
 
 # #24: SIGN of a DECIMAL is 1 in the argument's scale (1.00 at scale 2), not a raw mantissa of 1.
@@ -587,8 +674,8 @@ expect  = "killed"
 [[mutant]]
 id      = "fn-round-double-bankers"
 file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
-find    = "public static double Round(double x, int digits) => Math.Round(x, digits, MidpointRounding.AwayFromZero);"
-replace = "public static double Round(double x, int digits) => Math.Round(x, digits);"
+find    = "return Math.Round(x, digits, MidpointRounding.AwayFromZero);"
+replace = "return Math.Round(x, digits);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundHalfAwayFromZeroTests"
 expect  = "killed"
 
@@ -604,6 +691,51 @@ replace = '''
         var isNull = Expression.Equal(args[0], NullObject);
         var unboxedX = Expression.Convert(args[0], clr);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundHalfAwayFromZeroTests"
+expect  = "killed"
+
+# ROUND of a DOUBLE took only 0 to 15 digits (Math.Round's range)...
+[[mutant]]
+id      = "round-double-digits-math-round"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "if (digits is >= 0 and <= 15)"
+replace = "if (digits is >= -400 and <= 400)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundDigitsTests"
+expect  = "killed"
+
+# ...and so did ROUND of a REAL.
+[[mutant]]
+id      = "round-real-digits-math-round"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "public static float Round(float x, int digits) => (float)Round((double)x, digits);"
+replace = "public static float Round(float x, int digits) => (float)Math.Round((double)x, digits, MidpointRounding.AwayFromZero);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundDigitsTests"
+expect  = "killed"
+
+# ROUND of a DECIMAL to 39 or more digits fewer than its scale indexed past the powers of ten.
+[[mutant]]
+id      = "round-decimal-past-38-digits"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = "if ((long)scale - digits > 38)"
+replace = "if ((long)scale - digits > 400)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundDigitsTests"
+expect  = "killed"
+
+# A BIGINT number of digits was narrowed to an int unchecked.
+[[mutant]]
+id      = "round-bigint-digits-narrowed"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "public static int RoundDigits(long digits) => checked((int)digits);"
+replace = "public static int RoundDigits(long digits) => unchecked((int)digits);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundDigitsTests"
+expect  = "killed"
+
+# NULL digits give NULL, so the result is nullable when they are.
+[[mutant]]
+id      = "round-type-ignores-null-digits"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "var type = args[0].Type is SqlIntegerType or SqlBigintType ? args[0].Type : args[0].Type.WithNullable(AnyNullable(args));"
+replace = "var type = args[0].Type;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundDigitsTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
@@ -754,6 +886,28 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQ
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# NULLIF under numeric-string coercion (Expressions/BuiltinScalarFunctions.cs)
+
+# The compilers asked for NULLIF's comparison type again, after Resolve had restored the coercion
+# switch: NULLIF(s, 5) failed to compile.
+[[mutant]]
+id      = "nullif-asks-the-coercion-switch-at-compile"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "var common = TypeInference.CommonComparableType(a.Type, b.Type, numericStringCoercion: true);"
+replace = "var common = NullIfComparisonType(a.Type, b.Type);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullIfCoercionTests"
+expect  = "killed"
+
+# The text's cast follows the dialect stamped at resolve (Feldera reads an integer strictly).
+[[mutant]]
+id      = "nullif-text-cast-not-stamped"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "Dialect = casts ? SqlDialectMode.Dialect : SqlDialect.Default,"
+replace = "Dialect = SqlDialect.Default,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullIfCoercionTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Join and aggregate emission (Compiler/PlanToCircuit.cs)
 
 # DuckDB fix 4, undone: the anti-join under NOT IN / NOT EXISTS dropped NULL-keyed outer rows.
@@ -849,6 +1003,41 @@ id      = "correlated-grouped-pads-the-empty-row"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "        if (aggregate.GroupKeys.Count > 0)\n        {\n            return null;\n        }\n\n        var values = PlanToCircuit.EmptySetRow(aggregate);"
 replace = "        var values = PlanToCircuit.EmptySetRow(aggregate);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+# A LIMIT over the correlation is refused by the resolver; unseen, it fails in the compiler.
+[[mutant]]
+id      = "correlated-limit-not-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (node is TopKPlan topK && FindAllCorrelations(topK).Count > 0)"
+replace = "if (Environment.ProcessorCount < 0 && node is TopKPlan topK && FindAllCorrelations(topK).Count > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "correlation-under-a-limit-not-seen"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "                WalkResolvedExpressions(tk.Input, action, onNode, seen);\n"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+# A correlation left below the subquery's own WHERE is refused, not handed to the compiler.
+[[mutant]]
+id      = "remaining-correlation-not-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (FindAllCorrelations(decorrelated).Count > 0)"
+replace = "if (Environment.ProcessorCount < 0 && FindAllCorrelations(decorrelated).Count > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+# A bound in a derived table that does not read the outer row is not refused.
+[[mutant]]
+id      = "every-limit-in-a-correlated-subquery-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (node is TopKPlan topK && FindAllCorrelations(topK).Count > 0)"
+replace = "if (node is TopKPlan)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
 expect  = "killed"
 
@@ -1279,4 +1468,12 @@ file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
 find    = "w -= kv.Value.Value;"
 replace = "w -= Math.Abs(kv.Value.Value);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TypedPlanCompilerTests|FullyQualifiedName~RandomProgramFindingsTests.EmptyGlobalAggregate"
+expect  = "killed"
+
+[[mutant]]
+id      = "correlation-walk-visits-shared-plans-again"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (!seen.Add(plan))"
+replace = "if (!seen.Add(plan) && Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
 expect  = "killed"

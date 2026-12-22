@@ -235,15 +235,24 @@ internal static class BuiltinScalarFunctions
         RequireNumeric("power", args[0]);
         RequireNumeric("power", args[1]);
         return new ResolvedFunctionCall(
-            "power", args, new SqlDoubleType(args[0].Type.Nullable || args[1].Type.Nullable));
+            "power", [DecimalAsDouble(args[0]), DecimalAsDouble(args[1])], new SqlDoubleType(args[0].Type.Nullable || args[1].Type.Nullable));
     }
 
     internal static ResolvedFunctionCall ResolveSqrt(IReadOnlyList<ResolvedExpression> args)
     {
         RequireArity("sqrt", args, 1);
         RequireNumeric("sqrt", args[0]);
-        return new ResolvedFunctionCall("sqrt", args, new SqlDoubleType(args[0].Type.Nullable));
+        return new ResolvedFunctionCall("sqrt", [DecimalAsDouble(args[0])], new SqlDoubleType(args[0].Type.Nullable));
     }
+
+    /// <summary>
+    /// A DECIMAL argument of a function computed in DOUBLE (POWER, SQRT), cast to DOUBLE here, as
+    /// LN, EXP and LOG cast theirs: the builders convert the argument's CLR value, and a DECIMAL's
+    /// value is its mantissa and scale, which no conversion of the mantissa alone reads. The other
+    /// numeric types the builders convert themselves, so their plans are unchanged.
+    /// </summary>
+    internal static ResolvedExpression DecimalAsDouble(ResolvedExpression e) =>
+        e.Type is SqlDecimalType ? new ResolvedCast(e, new SqlDoubleType(e.Type.Nullable)) : e;
 
     internal static ResolvedFunctionCall ResolveReplace(IReadOnlyList<ResolvedExpression> args)
     {
@@ -554,7 +563,10 @@ internal static class BuiltinScalarFunctions
             throw new ResolveException("ROUND second argument must be an integer");
         }
 
-        return new ResolvedFunctionCall(name, args, args[0].Type);
+        // The value's type. NULL digits make a DOUBLE, REAL or DECIMAL NULL, so it is nullable when
+        // they are; an integer is returned as it is (nothing to round, as in Feldera).
+        var type = args[0].Type is SqlIntegerType or SqlBigintType ? args[0].Type : args[0].Type.WithNullable(AnyNullable(args));
+        return new ResolvedFunctionCall(name, args, type);
     }
 
     internal static ResolvedFunctionCall ResolveGreatestLeast(string name, IReadOnlyList<ResolvedExpression> args)
@@ -591,12 +603,46 @@ internal static class BuiltinScalarFunctions
         // and return a itself, so a value the common type cannot hold exactly (BIGINT beside
         // DOUBLE) comes back unchanged. An untyped NULL first argument takes the common type.
         var type = args[0].Type is SqlNullType ? common : args[0].Type;
-        return new ResolvedFunctionCall("nullif", [args[0], args[1]], type.WithNullable(true));
+
+        // The compilers cast the arguments to the common type after Resolve has restored the
+        // thread's dialect, and a cast can depend on it (how text is read as a number, under
+        // numeric-string coercion), so a call that casts carries it.
+        var casts = !SameTypeIgnoringNullable(args[0].Type, common) || !SameTypeIgnoringNullable(args[1].Type, common);
+        return new ResolvedFunctionCall("nullif", [args[0], args[1]], type.WithNullable(true))
+        {
+            Dialect = casts ? SqlDialectMode.Dialect : SqlDialect.Default,
+        };
     }
 
     /// <summary>The type NULLIF compares its arguments in.</summary>
     internal static SqlType NullIfComparisonType(SqlType a, SqlType b) =>
         TypeInference.CommonComparableType(a, b);
+
+    /// <summary>
+    /// The casts of a resolved NULLIF's arguments to the type it compares them in, for the
+    /// compilers. They run after <c>SqlProgram.Resolve</c> has restored the thread's switches, so
+    /// the casts are built from the call alone: a string beside a number reached them only because
+    /// numeric-string coercion was on, and each cast takes the dialect decisions of the call's
+    /// <see cref="ResolvedFunctionCall.Dialect"/>, as the resolver stamps a cast it builds. Asking
+    /// the switch again made <c>NULLIF(s, 5)</c> fail to compile with "types VARCHAR and INTEGER
+    /// are not comparable".
+    /// </summary>
+    internal static (ResolvedCast X, ResolvedCast Y) NullIfComparison(ResolvedFunctionCall fn)
+    {
+        var a = fn.Arguments[0];
+        var b = fn.Arguments[1];
+        var common = TypeInference.CommonComparableType(a.Type, b.Type, numericStringCoercion: true);
+        var prior = SqlDialectMode.Dialect;
+        SqlDialectMode.Dialect = fn.Dialect;
+        try
+        {
+            return (new ResolvedCast(a, common), new ResolvedCast(b, common));
+        }
+        finally
+        {
+            SqlDialectMode.Dialect = prior;
+        }
+    }
 
     internal static bool AnyNullable(IReadOnlyList<ResolvedExpression> args)
     {
@@ -1026,10 +1072,7 @@ internal static class BuiltinScalarFunctions
                 Expression.Equal(args[0], NullObject),
                 Expression.Equal(args[1], NullObject));
             var unboxedXDec = Expression.Convert(args[0], typeof(Clast.DatabaseDecimal.Values.Decimal128));
-            var digitsClrDec = ClrOf(argTypes[1].Type);
-            var digitsAsIntDec = digitsClrDec == typeof(int)
-                ? Expression.Convert(args[1], typeof(int))
-                : Expression.Convert(Expression.Convert(args[1], digitsClrDec), typeof(int));
+            var digitsAsIntDec = RoundDigitsAsInt(args[1], argTypes[1].Type);
             var callDec = Expression.Call(typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.CheckPrecision))!, Expression.Call(roundMethod, unboxedXDec, scaleConst, digitsAsIntDec), Expression.Constant(decType.Precision));
             return Expression.Condition(isNullDec, NullObject, Expression.Convert(callDec, typeof(object)));
         }
@@ -1050,13 +1093,18 @@ internal static class BuiltinScalarFunctions
             Expression.Equal(args[0], NullObject),
             Expression.Equal(args[1], NullObject));
         var unboxedX = Expression.Convert(args[0], clr);
-        var digitsClr = ClrOf(argTypes[1].Type);
-        var digitsAsInt = digitsClr == typeof(int)
-            ? Expression.Convert(args[1], typeof(int))
-            : Expression.Convert(Expression.Convert(args[1], digitsClr), typeof(int));
-        var call = Expression.Call(method, unboxedX, digitsAsInt);
+        var call = Expression.Call(method, unboxedX, RoundDigitsAsInt(args[1], argTypes[1].Type));
         return Expression.Condition(isNull, NullObject, Expression.Convert(call, typeof(object)));
     }
+
+    /// <summary>ROUND's boxed number of digits, an INTEGER or a BIGINT, as an <see cref="int"/>
+    /// (<see cref="SqlBuiltinRuntime.RoundDigits"/>).</summary>
+    private static Expression RoundDigitsAsInt(Expression digits, SqlType digitsType) =>
+        ClrOf(digitsType) == typeof(int)
+            ? Expression.Convert(digits, typeof(int))
+            : Expression.Call(
+                typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.RoundDigits))!,
+                Expression.Convert(digits, typeof(long)));
 
     internal static Expression BuildPower(Expression x, Expression y, SqlType xType, SqlType yType) =>
         ExpressionCompiler.Once([x, y], o => BuildPowerOver(o[0], o[1], xType, yType));
@@ -1104,9 +1152,10 @@ internal static class BuiltinScalarFunctions
             return NullObject;
         }
 
-        var argType = NullIfComparisonType(a.Type, b.Type);
-        var xCommon = ExpressionCompiler.CastValue(new ResolvedCast(a, argType), x);
-        var yCommon = ExpressionCompiler.CastValue(new ResolvedCast(b, argType), y);
+        var (xCast, yCast) = NullIfComparison(fn);
+        var argType = xCast.Type;
+        var xCommon = ExpressionCompiler.CastValue(xCast, x);
+        var yCommon = ExpressionCompiler.CastValue(yCast, y);
 
         // Semantics (matches PG):
         //   x IS NULL            → NULL
@@ -2084,8 +2133,57 @@ internal static class SqlBuiltinRuntime
     // Server, Oracle, DuckDB and Spark. .NET's Math.Round defaults to banker's
     // (ToEven), so the midpoint mode must be set explicitly.
     public static decimal Round(decimal x, int digits) => Math.Round(x, digits, MidpointRounding.AwayFromZero);
-    public static double Round(double x, int digits) => Math.Round(x, digits, MidpointRounding.AwayFromZero);
-    public static float Round(float x, int digits) => (float)Math.Round((double)x, digits, MidpointRounding.AwayFromZero);
+
+    /// <summary>
+    /// <c>ROUND(x, digits)</c> of a DOUBLE: <c>x · 10^digits</c> rounded half away from zero and divided
+    /// by <c>10^digits</c>, as <see cref="Math.Round(double, int, MidpointRounding)"/> computes it for 0
+    /// to 15 digits, and Feldera's sqllib for any number. A negative number divides by
+    /// <c>10^-digits</c> and multiplies back instead, since that power is exact up to 10^22:
+    /// <c>ROUND(1234.5, -2)</c> is 1200, and 0 once the power is past what a DOUBLE holds. Where
+    /// <c>x · 10^digits</c> is 2^52 or more, every DOUBLE is a whole number, so x has no digit to round
+    /// and is its own value, as are NaN and the infinities.
+    /// </summary>
+    public static double Round(double x, int digits)
+    {
+        const double WholeNumbersFrom = 4503599627370496.0; // 2^52
+        if (digits is >= 0 and <= 15)
+        {
+            return Math.Round(x, digits, MidpointRounding.AwayFromZero);
+        }
+
+        if (!double.IsFinite(x))
+        {
+            return x;
+        }
+
+        if (digits < 0)
+        {
+            var unit = Math.Pow(10, -(double)digits);
+            if (double.IsInfinity(unit))
+            {
+                return 0.0;
+            }
+
+            var units = x / unit;
+            return Math.Abs(units) < WholeNumbersFrom ? Math.Round(units, MidpointRounding.AwayFromZero) * unit : x;
+        }
+
+        var scale = Math.Pow(10, digits);
+        var scaled = x * scale;
+        return double.IsFinite(scaled) && Math.Abs(scaled) < WholeNumbersFrom
+            ? Math.Round(scaled, MidpointRounding.AwayFromZero) / scale
+            : x;
+    }
+
+    /// <summary><c>ROUND(x, digits)</c> of a REAL: the DOUBLE's, as a REAL.</summary>
+    public static float Round(float x, int digits) => (float)Round((double)x, digits);
+
+    /// <summary>
+    /// A BIGINT number of digits for <c>ROUND</c>, as an <see cref="int"/>: one past INTEGER fails
+    /// the step, as Feldera's cast of it to INTEGER does. It was narrowed unchecked, so 4294967298
+    /// rounded to 2 digits.
+    /// </summary>
+    public static int RoundDigits(long digits) => checked((int)digits);
 
     // ---- GREATEST / LEAST (PG semantics: NULLs skipped, all-NULL → NULL) ----
 
