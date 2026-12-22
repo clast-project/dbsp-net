@@ -402,7 +402,7 @@ public sealed record SemiJoinPlan(
 /// every row of <see cref="Input"/>, computed as the
 /// <see cref="ScalarColumnIndex"/> column of the inner subquery for the
 /// row whose correlation tuple (per <see cref="CorrelationKeys"/>)
-/// matches the outer row, or NULL when no inner row matches.
+/// matches the outer row, or <see cref="EmptyValue"/> when no inner row matches.
 /// </summary>
 /// <remarks>
 /// <para><b>Why a separate node from <see cref="ScalarSubqueryJoinPlan"/>:</b>
@@ -416,13 +416,21 @@ public sealed record SemiJoinPlan(
 /// are projected from the inner's aggregate GROUP BY (the correlation
 /// columns); the last column is the original scalar value the user
 /// referenced.</para>
+/// <para><b>No matching row:</b> the subquery then runs over no rows. Grouped only by the
+/// correlation keys, it still has one row there, the empty-set row of its aggregate (COUNT 0, the
+/// rest NULL), which the decorrelated aggregate cannot produce: it has no group for the key.
+/// <see cref="EmptyValue"/> is the scalar over that row, a closed expression evaluated for each
+/// outer row with no match, also one whose key is NULL; null pads NULL (the subquery has no row,
+/// or a lifted count read through <c>COALESCE</c>). Without it <c>(SELECT COUNT(*) …)</c> read
+/// NULL instead of 0 (the decorrelation "COUNT bug").</para>
 /// </remarks>
 public sealed record CorrelatedScalarSubqueryJoinPlan(
     LogicalPlan Input,
     LogicalPlan Subquery,
     IReadOnlyList<SemiJoinEqui> CorrelationKeys,
     int ScalarColumnIndex,
-    Schema Schema) : LogicalPlan(Schema);
+    Schema Schema,
+    ResolvedExpression? EmptyValue = null) : LogicalPlan(Schema);
 
 /// <summary>One equi-join conjunct: <c>left[LeftIndex] = right[RightIndex]</c>.</summary>
 public sealed record JoinEquality(int LeftIndex, int RightIndex, SqlType KeyType);

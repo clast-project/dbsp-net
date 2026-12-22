@@ -799,6 +799,25 @@ replace = "long.MinValue;"
 tests   = "FullyQualifiedName~RandomProgramFindingsTests.RangeWindow"
 expect  = "killed"
 
+# A correlated scalar subquery reads, for an outer row no inner row matches, its value over no rows:
+# COUNT 0, not NULL (the decorrelation "COUNT bug").
+[[mutant]]
+id      = "correlated-count-pads-null"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "        if (plan.EmptyValue is null)\n        {\n            return static () => null;\n        }"
+replace = "        if (plan.EmptyValue is null || true)\n        {\n            return static () => null;\n        }"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+# A subquery grouped by a key of its own has no row over no rows: NULL, not the empty-set row.
+[[mutant]]
+id      = "correlated-grouped-pads-the-empty-row"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "        if (aggregate.GroupKeys.Count > 0)\n        {\n            return null;\n        }\n\n        var values = PlanToCircuit.EmptySetRow(aggregate);"
+replace = "        var values = PlanToCircuit.EmptySetRow(aggregate);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Optimizer gates (Optimizer/PlanOptimizer.cs, Optimizer/PlanWeightPositivity.cs)
 

@@ -5,6 +5,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using Clast.DatabaseDecimal.Values;
 using DbspNet.Core.Operators.Stateful;
+using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Expressions;
 using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser.Ast;
@@ -4039,7 +4040,7 @@ public sealed class Resolver
     /// Returns the rewritten plan plus the equi-key list and the index of
     /// the scalar column in the new schema.
     /// </summary>
-    private (LogicalPlan Plan, IReadOnlyList<SemiJoinEqui> CorrelationKeys, int ScalarColumnIndex)
+    private (LogicalPlan Plan, IReadOnlyList<SemiJoinEqui> CorrelationKeys, int ScalarColumnIndex, ResolvedExpression? EmptyValue)
         DecorrelateScalarSubqueryPlan(LogicalPlan subPlan, Schema outerSchema)
     {
         // v1 only handles Project(Aggregate(Filter(...))) shape. Unwrap the
@@ -4204,7 +4205,36 @@ public sealed class Resolver
 
         var newProject = new ProjectPlan(newAggregate, newProjs, new Schema(newProjCols));
         var scalarIdx = newProject.Schema.Count - 1;
-        return (newProject, equiKeys, scalarIdx);
+        return (newProject, equiKeys, scalarIdx, EmptyScalar(aggregate, outerProject.Projections[^1].Expression));
+    }
+
+    /// <summary>
+    /// The scalar of a correlated subquery for an outer row no inner row matches. The subquery then
+    /// aggregates no rows: without GROUP BY of its own it has one row, the aggregate's empty-set row
+    /// (COUNT 0, the rest NULL), and the scalar is <paramref name="scalar"/> over that row, returned
+    /// as a closed expression (each aggregate column replaced by its empty value) so it is evaluated,
+    /// and fails, only where a row is padded, as the projection does over a real group. With a GROUP
+    /// BY of its own it has no row: null, the scalar is NULL.
+    /// </summary>
+    private static ResolvedExpression? EmptyScalar(AggregatePlan aggregate, ResolvedExpression scalar)
+    {
+        if (aggregate.GroupKeys.Count > 0)
+        {
+            return null;
+        }
+
+        var values = PlanToCircuit.EmptySetRow(aggregate);
+        var literals = new List<ProjectionItem>(values.Length);
+        for (var i = 0; i < values.Length; i++)
+        {
+            var type = aggregate.Aggregates[i].ResultType;
+            var literal = values[i] is null
+                ? new ResolvedLiteral(LiteralKind.Null, null, type.WithNullable(true))
+                : new ResolvedLiteral(LiteralKind.Integer, values[i], type);
+            literals.Add(new ProjectionItem(literal, aggregate.Schema[i].Name, Qualifier: null));
+        }
+
+        return ExpressionRewriter.SubstituteViaProjection(scalar, literals);
     }
 
     /// <summary>
@@ -4795,7 +4825,7 @@ public sealed class Resolver
             // LEFT JOIN. Layer one CorrelatedScalarSubqueryJoinPlan per
             // correlated subquery on top of the running plan; the binding
             // points at the appended scalar column on this new layer.
-            var (decorrelated, correlationKeys, scalarIdx) =
+            var (decorrelated, correlationKeys, scalarIdx, emptyValue) =
                 DecorrelateScalarSubqueryPlan(subPlan, plan.Schema);
             decorrelated = SingleRowGuard.Wrap(
                 decorrelated, correlationKeys.Select(k => k.InnerColumnIndex).ToList());
@@ -4805,7 +4835,7 @@ public sealed class Resolver
             var newSchema = plan.Schema.Concat(
                 new Schema([new SchemaColumn(hiddenColName, scalarType)]));
             plan = new CorrelatedScalarSubqueryJoinPlan(
-                plan, decorrelated, correlationKeys, scalarIdx, newSchema);
+                plan, decorrelated, correlationKeys, scalarIdx, newSchema, emptyValue);
             map[sq] = new SubqueryBinding(hiddenColIdx, scalarType);
         }
 
