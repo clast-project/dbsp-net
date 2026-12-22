@@ -55,6 +55,10 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
     // An address packs a file id (the index into _files) above a position within the file.
     private const int PositionBits = 40;
 
+    /// <summary>Changes the table options before the table is opened (tests: small files and row groups, so a
+    /// streamed write has files on disk before it completes).</summary>
+    internal Func<DeltaTableOptions, DeltaTableOptions>? AdjustOptions { get; init; }
+
     private long Address(string path, long position)
     {
         if (!_fileIds.TryGetValue(path, out var id))
@@ -140,6 +144,7 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
             ParquetWriteOptions = ParquetWriteOptions.Default with { OmitPathInSchema = false },
         };
 #pragma warning restore EWPARQUET0002
+        options = AdjustOptions?.Invoke(options) ?? options;
 
         if (Mode == OutputMode.Incremental)
         {

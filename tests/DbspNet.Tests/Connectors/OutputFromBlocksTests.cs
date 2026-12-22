@@ -214,7 +214,7 @@ public sealed class OutputFromBlocksTests : IDisposable
         var live = new List<object?[]>();
         var rng = new Random(21);
         versions.Add(NextVersion(rng, live, 60));
-        var fromBlocks = await Runner("refused", versions, workers);
+        var fromBlocks = await Runner("refused", versions, workers, smallFiles: true);
         var fromRows = await Runner("rows", versions, workers);
         fromRows.Runner.ViewBlocks = false;
         var batchesSeen = 0;
@@ -265,15 +265,17 @@ public sealed class OutputFromBlocksTests : IDisposable
         var live = new List<object?[]>();
         var rng = new Random(31);
         versions.Add(NextVersion(rng, live, 60));
-        var fromBlocks = await Runner("oom", versions, workers);
+        var fromBlocks = await Runner("oom", versions, workers, smallFiles: true);
         var fromRows = await Runner("rows", versions, workers);
         fromRows.Runner.ViewBlocks = false;
         var armed = true;
+        var filesBeforeAbandon = 0;
         fromBlocks.Runner.BeforeViewBatch = (view, batch) =>
         {
             if (armed && view == "bag" && batch == 3)
             {
                 armed = false;
+                filesBeforeAbandon = Directory.EnumerateFiles(Dir("oom", "bag"), "*.parquet", SearchOption.AllDirectories).Count();
 #pragma warning disable CA2201 // an injected out-of-memory, as the memory-limit tests raise
                 throw new OutOfMemoryException("injected: out of memory building a batch");
 #pragma warning restore CA2201
@@ -288,7 +290,9 @@ public sealed class OutputFromBlocksTests : IDisposable
         Assert.Contains("one batch at a time", e.Message, StringComparison.Ordinal);
         Assert.False(fromBlocks.Runner.Poisoned);
 
-        // The bag's session was abandoned: no commit names its rows, and the files it wrote are gone.
+        // The bag's session was abandoned: no commit names its rows, and the files it wrote (on disk before it was
+        // abandoned) are gone.
+        Assert.True(filesBeforeAbandon > 0, "the streamed write had no file on disk yet");
         Assert.Empty(await ReadSink(Dir("oom", "bag")));
         Assert.Empty(await UncommittedFiles(Dir("oom", "bag")));
 
@@ -357,10 +361,18 @@ public sealed class OutputFromBlocksTests : IDisposable
             .ToList();
     }
 
+    // Tiny files and row groups: a streamed write puts files on disk batch by batch, before it completes, so an
+    // abandoned one has files of its own to delete.
+    private static DeltaTableOptions SmallFiles(DeltaTableOptions o) =>
+        o with { TargetFileSize = 1, ParquetWriteOptions = o.ParquetWriteOptions with { RowGroupMaxRows = 2 } };
+
     private async Task<(ProgramRunner Runner, List<IOutputConnector> Outputs)> Runner(
-        string arm, List<IReadOnlyList<(object?[] Row, long Weight)>> versions, int workers)
+        string arm, List<IReadOnlyList<(object?[] Row, long Weight)>> versions, int workers, bool smallFiles = false)
     {
-        var outputs = Views.Select(v => (IOutputConnector)new DeltaOutputConnector(v, Dir(arm, v), OutputMode.Incremental)).ToList();
+        var outputs = Views.Select(v => (IOutputConnector)new DeltaOutputConnector(v, Dir(arm, v), OutputMode.Incremental)
+        {
+            AdjustOptions = smallFiles ? SmallFiles : null,
+        }).ToList();
         IInputConnector[] inputs = [new FakeInputConnector("r", Input(), versions)];
         if (workers == 1)
         {
