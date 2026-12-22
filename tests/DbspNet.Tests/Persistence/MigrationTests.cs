@@ -903,6 +903,36 @@ public sealed class MigrationTests : IDisposable
         Assert.True((await CheckpointVerifier.VerifyAsync(newDir)).Ok);
     }
 
+    /// <summary>A directory of the old store that is a link elsewhere (or is mounted elsewhere too, which a test
+    /// cannot set up) is part of the store there as well.</summary>
+    [Fact]
+    public async Task ADirectoryOfTheOldStoreKeptElsewhere_IsStillInsideIt()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return; // making a link needs a privilege there
+        }
+
+        await WriteAsync(Totals);
+        using var stamp = EngineStamp.Use(Next);
+        using var from = ThisRelease.Use(Unchanged);
+        var volume = Directory.CreateDirectory(Path.Combine(_root, "volume")).FullName;
+        var runs = Path.Combine(volume, "runs");
+        Directory.Move(Path.Combine(Old, "runs"), runs);
+        Directory.CreateSymbolicLink(Path.Combine(Old, "runs"), runs);
+        Directory.CreateSymbolicLink(Path.Combine(Old, "loop"), Old); // is followed once
+        var deeper = Directory.EnumerateDirectories(runs).First();
+        foreach (var inside in new[] { runs, deeper })
+        {
+            var e = await Assert.ThrowsAsync<MigrationRefusedException>(
+                () => StateMigration.RunAsync(Program(Totals), Old, Path.Combine(inside, "new"), check: false));
+            Assert.Contains("is inside the old one", e.Message, StringComparison.Ordinal);
+        }
+
+        await StateMigration.RunAsync(Program(Totals), Old, Path.Combine(volume, "new"), check: false); // beside it
+        Assert.True((await CheckpointVerifier.VerifyAsync(Path.Combine(volume, "new"))).Ok);
+    }
+
     /// <summary>A parent that may be passed through but not listed does not hide which directory is which.</summary>
     [Fact]
     public async Task AParentThatCannotBeListed_HidesNothing()
@@ -918,17 +948,26 @@ public sealed class MigrationTests : IDisposable
         var parent = Directory.CreateDirectory(Path.Combine(_root, "parent")).FullName;
         var (old, outside) = (Path.Combine(parent, "old"), Directory.CreateDirectory(Path.Combine(parent, "out")).FullName);
         Directory.Move(Old, old);
+        var locked = Path.Combine(old, "locked"); // nor can this one in the store, so only the way up shows what is in it
+        var inLocked = Directory.CreateDirectory(Path.Combine(locked, "a", "b")).FullName;
+        var link = Directory.CreateSymbolicLink(Path.Combine(_root, "to-locked"), inLocked).FullName;
+        File.SetUnixFileMode(locked, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         File.SetUnixFileMode(parent, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         try
         {
-            var e = await Assert.ThrowsAsync<MigrationRefusedException>(
-                () => StateMigration.RunAsync(Program(Totals), old, Path.Combine(old, "runs", "new"), check: false));
-            Assert.Contains("is inside the old one", e.Message, StringComparison.Ordinal);
+            foreach (var inside in new[] { Path.Combine(old, "runs"), inLocked, link })
+            {
+                var e = await Assert.ThrowsAsync<MigrationRefusedException>(
+                    () => StateMigration.RunAsync(Program(Totals), old, Path.Combine(inside, "new"), check: false));
+                Assert.Contains("is inside the old one", e.Message, StringComparison.Ordinal);
+            }
+
             await StateMigration.RunAsync(Program(Totals), old, Path.Combine(outside, "new"), check: false);
         }
         finally
         {
             File.SetUnixFileMode(parent, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            File.SetUnixFileMode(locked, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
     }
 

@@ -333,8 +333,8 @@ expect  = "killed"
 [[mutant]]
 id      = "migrate-containment-parent-only"
 file    = "src/DbspNet.Persistence/IO/Local/LocalDirectoryIdentity.cs"
-find    = "            if (parent == here)"
-replace = "            if (parent != wanted)"
+find    = "        while (all.Add(Identity(dir)))"
+replace = "        while (all.Add(Identity(dir)) && all.Count < 2)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
 expect  = "killed"
 
@@ -376,4 +376,12 @@ file    = "src/DbspNet.Server/MigrateCommand.cs"
 find    = "Deploy with snapshotDir '{Path.GetFullPath(paths[2])}'"
 replace = "Deploy with snapshotDir '{paths[2]}'"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.DbspNetEngineTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-containment-not-from-inside"
+file    = "src/DbspNet.Persistence/IO/Local/LocalDirectoryIdentity.cs"
+find    = "                if (seen.Add(here))"
+replace = "                if (!seen.Add(here))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
 expect  = "killed"

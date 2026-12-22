@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
@@ -14,41 +15,88 @@ namespace DbspNet.Persistence.IO.Local;
 /// </summary>
 internal static class LocalDirectoryIdentity
 {
-    /// <summary>Whether <paramref name="dir"/> is <paramref name="ancestor"/> or somewhere inside it. Both must
-    /// exist. Needs no right to list any directory.</summary>
+    /// <summary>Whether <paramref name="dir"/> is <paramref name="top"/> or somewhere inside it. Both must exist.
+    /// Needs no right to list any directory above them.</summary>
     /// <exception cref="IOException">It cannot be told.</exception>
-    public static bool IsWithin(string dir, string ancestor)
+    public static bool IsWithin(string dir, string top)
     {
+        var above = SelfAndParents(dir);
+        if (above.Contains(Identity(top)))
+        {
+            return true;
+        }
+
+        // A directory inside may have other parents too: a link in it leads elsewhere, or it is mounted elsewhere as
+        // well. So the other way about: whether anything inside is a parent of dir.
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var left = new Stack<string>([top]);
+        while (left.TryPop(out var next))
+        {
+            try
+            {
+                var here = Identity(next);
+                if (above.Contains(here))
+                {
+                    return true;
+                }
+
+                if (seen.Add(here))
+                {
+                    foreach (var child in Directory.EnumerateDirectories(next))
+                    {
+                        left.Push(child);
+                    }
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // Deleted since, or not readable: what it holds is not known, and nothing else needs it.
+            }
+        }
+
+        return false;
+    }
+
+    private static HashSet<string> SelfAndParents(string dir)
+    {
+        var all = new HashSet<string>(StringComparer.Ordinal);
         if (OperatingSystem.IsWindows())
         {
-            // The handle's own path: links and substituted drives followed, long names, one namespace. Compared without
-            // regard to case, as nearly every directory there is.
-            var top = FinalPath(ancestor);
-            var path = FinalPath(dir);
-            return path.Equals(top, StringComparison.OrdinalIgnoreCase)
-                || path.StartsWith(Path.EndsInDirectorySeparator(top) ? top : top + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            for (var path = FinalPath(dir); path is not null; path = Path.GetDirectoryName(path))
+            {
+                all.Add(Key(path));
+            }
+
+            return all;
         }
 
         // Up through "..", which the kernel resolves: so a link's target's parents, not the link's. The root is its own.
-        var wanted = Identity(ancestor);
-        var here = Identity(dir);
-        while (here != wanted)
+        while (all.Add(Identity(dir)))
         {
             dir += "/..";
-            var parent = Identity(dir);
-            if (parent == here)
-            {
-                return false;
-            }
-
-            here = parent;
         }
 
-        return true;
+        return all;
     }
 
+    // On Windows the handle's own path: links and substituted drives followed, long names, one namespace. Without
+    // regard to case, as nearly every directory there is; where one is not, a name that differs only in case is taken
+    // for the same, which refuses too much and never too little.
+    private static string Identity(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return Key(FinalPath(path));
+        }
+
+        var (device, inode) = DeviceAndInode(path);
+        return string.Create(CultureInfo.InvariantCulture, $"{device}:{inode}");
+    }
+
+    private static string Key(string finalPath) => finalPath.TrimEnd('\\').ToUpperInvariant();
+
     // Device and inode, links followed.
-    private static (ulong Device, ulong Inode) Identity(string path)
+    private static (ulong Device, ulong Inode) DeviceAndInode(string path)
     {
         var name = new byte[Encoding.UTF8.GetByteCount(path) + 1];
         Encoding.UTF8.GetBytes(path, name);

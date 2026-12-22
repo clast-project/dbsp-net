@@ -408,7 +408,8 @@ build's `migrate` refuses with "no earlier release".
   cannot be made durable it is undone. If that fails, or cannot be made durable either, the checkpoint is
   kept and the message says where it is and that it must be deleted. So does the message when what a failed
   write left cannot be removed.
-- `<new-dir>` is not inside `<old-dir>`, by the directories' identity on disk and not their names.
+- `<new-dir>` is not inside `<old-dir>`, by the directories' identity on disk and not their names. A directory of
+  the store that is a link, or is mounted elsewhere as well, counts there too.
 
 **The list** (`src/DbspNet.Persistence/Migration/ThisRelease.cs`) says what changed since release N. The PR
 that makes a change adds its entry:
