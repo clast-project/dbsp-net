@@ -679,6 +679,27 @@ public sealed class MigrationTests : IDisposable
         await RefusedAsync(Program(Totals), Unchanged, "was not closed", "push it again");
     }
 
+    /// <summary>A segment newer than any the manifest names was begun when the manifest could not be written, and may
+    /// hold input. An older one is left from a snapshot that covers it.</summary>
+    [Fact]
+    public async Task ASegmentTheLogDoesNotName_IsRefusedIfItIsNewer()
+    {
+        using (EngineStamp.Use(N))
+        {
+            var p = Compile(Program(Totals));
+            await using var wal = await WalRecorder.CreateAsync(p, Old, Old);
+            p.Table("a").Insert(1, 1);
+            await wal.StepAsync();
+            await wal.WriteSnapshotAsync();
+        }
+
+        await File.WriteAllTextAsync(Path.Combine(Old, "a.0.arrows"), "input");
+        await File.WriteAllTextAsync(Path.Combine(Old, "a.2.arrows"), "");
+        await MigrateAsync(Program(Totals), Unchanged, check: true);
+        await File.WriteAllTextAsync(Path.Combine(Old, "a.2.arrows"), "input");
+        await RefusedAsync(Program(Totals), Unchanged, "'a.2.arrows' holds input it does not count");
+    }
+
     [Fact]
     public async Task AStoreWithNoCheckpoint_IsRefused()
     {
@@ -882,9 +903,9 @@ public sealed class MigrationTests : IDisposable
         Assert.True((await CheckpointVerifier.VerifyAsync(newDir)).Ok);
     }
 
-    /// <summary>A parent that may be passed through but not listed hides which directory a name is.</summary>
+    /// <summary>A parent that may be passed through but not listed does not hide which directory is which.</summary>
     [Fact]
-    public async Task AParentThatCannotBeListed_IsRefused()
+    public async Task AParentThatCannotBeListed_HidesNothing()
     {
         if (OperatingSystem.IsWindows())
         {
@@ -894,15 +915,39 @@ public sealed class MigrationTests : IDisposable
         await WriteAsync(Totals);
         using var stamp = EngineStamp.Use(Next);
         using var from = ThisRelease.Use(Unchanged);
-        File.SetUnixFileMode(_root, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var parent = Directory.CreateDirectory(Path.Combine(_root, "parent")).FullName;
+        var (old, outside) = (Path.Combine(parent, "old"), Directory.CreateDirectory(Path.Combine(parent, "out")).FullName);
+        Directory.Move(Old, old);
+        File.SetUnixFileMode(parent, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         try
         {
-            var e = await Assert.ThrowsAsync<MigrationRefusedException>(() => StateMigration.RunAsync(Program(Totals), Old, New, check: false));
-            Assert.Contains("cannot be listed", e.Message, StringComparison.Ordinal);
+            var e = await Assert.ThrowsAsync<MigrationRefusedException>(
+                () => StateMigration.RunAsync(Program(Totals), old, Path.Combine(old, "runs", "new"), check: false));
+            Assert.Contains("is inside the old one", e.Message, StringComparison.Ordinal);
+            await StateMigration.RunAsync(Program(Totals), old, Path.Combine(outside, "new"), check: false);
         }
         finally
         {
-            File.SetUnixFileMode(_root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            File.SetUnixFileMode(parent, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    /// <summary>The Windows ways to name one directory twice.</summary>
+    [Fact]
+    public async Task OnWindows_ADevicePathIsTheSameDirectory()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        await WriteAsync(Totals);
+        using var stamp = EngineStamp.Use(Next);
+        using var from = ThisRelease.Use(Unchanged);
+        foreach (var (oldDir, newDir) in new[] { (Old, @"\\?\" + Path.Combine(Old, "new")), (@"\\?\" + Old, Path.Combine(Old, "new")) })
+        {
+            var e = await Assert.ThrowsAsync<MigrationRefusedException>(() => StateMigration.RunAsync(Program(Totals), oldDir, newDir, check: false));
+            Assert.Contains("is inside the old one", e.Message, StringComparison.Ordinal);
         }
     }
 

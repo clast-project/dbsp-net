@@ -68,7 +68,7 @@ internal static class MigrateCommand
 
             if (r.Written)
             {
-                await output.WriteLineAsync($"Deploy with snapshotDir '{paths[2]}'. Keep '{paths[1]}' until you are sure: the old release can go back to it").ConfigureAwait(false);
+                await output.WriteLineAsync($"Deploy with snapshotDir '{Path.GetFullPath(paths[2])}'. Keep '{Path.GetFullPath(paths[1])}' until you are sure: the old release can go back to it").ConfigureAwait(false);
                 await output.WriteLineAsync("only while this one has written nothing to an external sink.").ConfigureAwait(false);
             }
 

@@ -155,14 +155,6 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
 expect  = "killed"
 
 [[mutant]]
-id      = "migrate-links-not-followed"
-file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
-find    = "(RealPath(oldDir), RealPath(newDir))"
-replace = "(oldDir, newDir)"
-tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
-expect  = "killed"
-
-[[mutant]]
 id      = "migrate-older-snapshots-verified"
 file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
 find    = "            await List(committed + \"/\").ConfigureAwait(false);"
@@ -191,14 +183,6 @@ id      = "migrate-shared-log-ignored"
 file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
 find    = "        if (end > tick)"
 replace = "        if (end > tick && end < 0)"
-tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
-expect  = "killed"
-
-[[mutant]]
-id      = "migrate-root-not-containing"
-file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
-find    = "Path.EndsInDirectorySeparator(realOld) ? realOld : realOld + Path.DirectorySeparatorChar"
-replace = "realOld + Path.DirectorySeparatorChar"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
 expect  = "killed"
 
@@ -283,14 +267,6 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
 expect  = "killed"
 
 [[mutant]]
-id      = "migrate-case-ignored-everywhere" # survives where the temporary directory ignores case (macOS)
-file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
-find    = "realOld + Path.DirectorySeparatorChar, StringComparison.Ordinal))"
-replace = "realOld + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))"
-tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
-expect  = "killed"
-
-[[mutant]]
 id      = "migrate-cleanup-error-replaces-the-cause"
 file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
 find    = "catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException)"
@@ -323,22 +299,6 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
 expect  = "killed"
 
 [[mutant]]
-id      = "migrate-unclosed-log-passed"
-file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
-find    = "if (new FileInfo(Path.Combine(old.RootPath, name)) is { Exists: true, Length: > 0 })"
-replace = "if (new FileInfo(Path.Combine(old.RootPath, name)) is { Exists: true, Length: < 0 })"
-tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
-expect  = "killed"
-
-[[mutant]]
-id      = "migrate-unlistable-parent-trusted"
-file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
-find    = "            throw Refused($\"cannot tell where '{here}' really is, so whether the new directory is inside the old one: '{parent}' cannot be listed ({e.Message})\");"
-replace = "            return here + e.Message[..0];"
-tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
-expect  = "killed"
-
-[[mutant]]
 id      = "migrate-undo-deletes-on-other-errors"
 file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
 find    = "            catch (Exception)\n#pragma warning restore CA1031\n            {\n                throw new MigrationNotDurable"
@@ -360,4 +320,60 @@ file    = "src/DbspNet.Persistence/IO/Local/LocalTableFileSystem.cs"
 find    = "prefix[..(prefix.LastIndexOf('/') + 1)]"
 replace = "prefix[..0]"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-containment-by-name"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "LocalDirectoryIdentity.IsWithin(Directory.Exists(newDir) ? newDir : beside, oldDir)"
+replace = "newDir.StartsWith(oldDir + Path.DirectorySeparatorChar, StringComparison.Ordinal) || newDir == oldDir"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-containment-parent-only"
+file    = "src/DbspNet.Persistence/IO/Local/LocalDirectoryIdentity.cs"
+find    = "            if (parent == here)"
+replace = "            if (parent != wanted)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-containment-of-the-links-parent"
+file    = "src/DbspNet.Persistence/IO/Local/LocalDirectoryIdentity.cs"
+find    = "            dir += \"/..\";"
+replace = "            dir = Path.GetDirectoryName(dir) ?? dir;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-unclosed-log-passed"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "(id > newest || log.Segments.Any(s => s.Id == id && s.Files is null))"
+replace = "id > newest"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-unnamed-segment-passed"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "(id > newest || log.Segments.Any(s => s.Id == id && s.Files is null))"
+replace = "log.Segments.Any(s => s.Id == id && s.Files is null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-covered-segment-refused"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "(id > newest || log.Segments"
+replace = "(id != newest || log.Segments"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-says-a-relative-path"
+file    = "src/DbspNet.Server/MigrateCommand.cs"
+find    = "Deploy with snapshotDir '{Path.GetFullPath(paths[2])}'"
+replace = "Deploy with snapshotDir '{paths[2]}'"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.DbspNetEngineTests"
 expect  = "killed"

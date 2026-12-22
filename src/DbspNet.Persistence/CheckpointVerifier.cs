@@ -542,9 +542,14 @@ public static class CheckpointVerifier
     private static bool IsWalSegment(string path) =>
         !path.Contains('/', StringComparison.Ordinal) && path.EndsWith(".arrows", StringComparison.Ordinal) && SegmentId(path) is not null;
 
-    // The id of a <table>.<segment id>.arrows name, or null.
-    private static int? SegmentId(string path)
+    /// <summary>The id of a <c>&lt;table&gt;.&lt;segment id&gt;.arrows</c> name, or null.</summary>
+    internal static int? SegmentId(string path)
     {
+        if (!path.EndsWith(".arrows", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
         var stem = path[..^".arrows".Length];
         var dot = stem.LastIndexOf('.');
         return dot > 0 && int.TryParse(stem.AsSpan(dot + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var id) ? id : null;

@@ -257,12 +257,13 @@ public sealed class DbspNetEngineTests : IDisposable
         await File.WriteAllTextAsync(specFile, System.Text.Json.JsonSerializer.Serialize(
             SpecFor(prefix, totals, oldDir), System.Text.Json.JsonSerializerOptions.Web));
 
+        static string Relative(string path) => Path.GetRelativePath(Directory.GetCurrentDirectory(), path);
         async Task<(int Exit, string Output)> MigrateAsync(params string[] options)
         {
             using var stamp = EngineStamp.Use("release 1.1.0");
             using var from = ThisRelease.Use(new PreviousRelease("1.0.0"));
             var output = new StringWriter();
-            return (await MigrateCommand.RunAsync([specFile, oldDir, newDir, .. options], output), output.ToString());
+            return (await MigrateCommand.RunAsync([specFile, Relative(oldDir), Relative(newDir), .. options], output), output.ToString());
         }
 
         var (exit, said) = await MigrateAsync();
@@ -290,6 +291,7 @@ public sealed class DbspNetEngineTests : IDisposable
         (exit, said) = await MigrateAsync();
         Assert.True(exit == 0, said);
         Assert.Contains($"migrated: tick {tick}, {before} worker(s)", said, StringComparison.Ordinal);
+        Assert.Contains($"snapshotDir '{newDir}'. Keep '{oldDir}'", said, StringComparison.Ordinal);
         Directory.Delete(oldDir, recursive: true);
 
         using (EngineStamp.Use("release 1.1.0"))

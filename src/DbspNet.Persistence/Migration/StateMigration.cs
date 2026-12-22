@@ -155,9 +155,23 @@ internal static class StateMigration
             throw Refused($"there is no checkpoint directory at '{oldDir}'");
         }
 
-        var (realOld, realNew) = (RealPath(oldDir), RealPath(newDir));
-        if (realNew.Equals(realOld, StringComparison.Ordinal)
-            || realNew.StartsWith(Path.EndsInDirectorySeparator(realOld) ? realOld : realOld + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        var beside = Path.GetDirectoryName(newDir);
+        if (!Directory.Exists(beside))
+        {
+            throw Refused($"the parent of '{newDir}' does not exist");
+        }
+
+        bool inside;
+        try
+        {
+            inside = LocalDirectoryIdentity.IsWithin(Directory.Exists(newDir) ? newDir : beside, oldDir);
+        }
+        catch (IOException e)
+        {
+            throw Refused($"cannot tell whether '{newDir}' is inside '{oldDir}', which is only read: {e.Message}");
+        }
+
+        if (inside)
         {
             throw Refused($"the new directory '{newDir}' is inside the old one, which is only read");
         }
@@ -165,77 +179,6 @@ internal static class StateMigration
         if (Path.Exists(newDir))
         {
             throw Refused($"'{newDir}' exists; name a directory that does not (inside a mounted volume, a new subdirectory)");
-        }
-
-        if (!Directory.Exists(Path.GetDirectoryName(newDir)))
-        {
-            throw Refused($"the parent of '{newDir}' does not exist");
-        }
-    }
-
-    // The path with every symbolic link (or junction) in it followed, and every name as its directory lists it: so
-    // two paths to one directory are equal exactly, whether or not the file system tells case or Unicode forms
-    // apart. What does not exist stays as it is named.
-    private static string RealPath(string path)
-    {
-        if (Path.GetDirectoryName(path) is not { } parent)
-        {
-            return OperatingSystem.IsWindows() ? path.ToUpperInvariant() : path; // the root
-        }
-
-        var here = AsListed(RealPath(parent), Path.GetFileName(path));
-        var info = new DirectoryInfo(here);
-        return info.LinkTarget is not null && info.ResolveLinkTarget(returnFinalTarget: true) is { } target
-            ? RealPath(Path.TrimEndingDirectorySeparator(Path.GetFullPath(target.FullName))) // whose own path may hold links
-            : here;
-    }
-
-    // A directory's path under the name its parent lists it by, which on a file system that ignores case or Unicode
-    // form may differ from the name it was found by. Refused if that cannot be told: it might be in the old store.
-    private static string AsListed(string parent, string name)
-    {
-        var here = Path.Combine(parent, name);
-        if (!Path.Exists(here))
-        {
-            return here;
-        }
-
-        List<string> names;
-        try
-        {
-            names = [.. Directory.EnumerateFileSystemEntries(parent).Select(e => Path.GetFileName(e)!)];
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            throw Refused($"cannot tell where '{here}' really is, so whether the new directory is inside the old one: '{parent}' cannot be listed ({e.Message})");
-        }
-
-        if (names.Contains(name))
-        {
-            return here;
-        }
-
-        var wanted = Composed(name);
-        var same = names.Where(n => Composed(n).Equals(wanted, StringComparison.Ordinal)).ToList();
-        if (same.Count == 0)
-        {
-            same = [.. names.Where(n => Composed(n).Equals(wanted, StringComparison.OrdinalIgnoreCase))];
-        }
-
-        return same.Count == 1
-            ? Path.Combine(parent, same[0])
-            : throw Refused($"cannot tell where '{here}' really is, so whether the new directory is inside the old one: '{parent}' does not list it by that name. Name it as it is listed");
-
-        static string Composed(string s)
-        {
-            try
-            {
-                return s.Normalize(System.Text.NormalizationForm.FormC);
-            }
-            catch (ArgumentException)
-            {
-                return s; // not valid Unicode
-            }
         }
     }
 
@@ -309,15 +252,17 @@ internal static class StateMigration
         var log = await WalManifest.ReadAsync(old, WalRecorder.ManifestKey, cancellationToken).ConfigureAwait(false);
         log.EnsureSchemaVersion();
 
-        // A segment that was never closed: its process ended, or is still running. The log counts none of its ticks,
-        // but what was recorded is in its files.
-        foreach (var name in log.Segments.Where(s => s.Files is null)
-                     .SelectMany(s => log.Tables.Select(t => string.Create(CultureInfo.InvariantCulture, $"{t}.{s.Id}.arrows"))))
+        // Input the log does not count, though it is in the files. A segment that was never closed: its process ended,
+        // or is still running. Or one newer than any named: the manifest could not be written when it was begun. (An
+        // older one not named is left from a snapshot that covers it.)
+        var newest = log.Segments.Select(s => s.Id).DefaultIfEmpty(-1).Max();
+        foreach (var file in new DirectoryInfo(old.RootPath).EnumerateFiles())
         {
-            if (new FileInfo(Path.Combine(old.RootPath, name)) is { Exists: true, Length: > 0 })
+            if (CheckpointVerifier.SegmentId(file.Name) is { } id && file.Length > 0
+                && (id > newest || log.Segments.Any(s => s.Id == id && s.Files is null)))
             {
                 throw Refused(
-                    $"the write-ahead log was not closed, and '{name}' holds input it does not count, which may be after the checkpoint. If " +
+                    $"the write-ahead log was not closed, and '{file.Name}' holds input it does not count, which may be after the checkpoint. If " +
                     "the program that writes it is running, stop it cleanly. If it crashed, open the log on the release that wrote it: that " +
                     "does not replay this input, so push it again. Then take a snapshot (WalRecorder.WriteSnapshotAsync), close it and run " +
                     "migrate again.");
