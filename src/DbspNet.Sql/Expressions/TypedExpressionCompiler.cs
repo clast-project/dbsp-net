@@ -347,8 +347,12 @@ public static class TypedExpressionCompiler
         }
         else
         {
-            // Definite value — IS NULL is constant false.
-            return Expression.Constant(isn.Negated);
+            // Definite value — IS NULL is constant false. An operand that may raise ((i / z) IS NULL) is
+            // evaluated first, so it raises as on the structural path.
+            var constant = Expression.Constant(isn.Negated);
+            return Optimizer.PlanOptimizer.MayRaise(isn.Operand)
+                ? Expression.Block(operand, constant)
+                : constant;
         }
 
         return isn.Negated ? (Expression)Expression.Not(isNullExpr) : isNullExpr;
