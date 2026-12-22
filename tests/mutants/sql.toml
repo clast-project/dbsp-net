@@ -885,6 +885,19 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SemiJoinWeightPositivityTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# Parallel compile (Compiler/PlanToCircuit.cs)
+
+# The blockers walk takes each CTE once: walked per read, the step's read of a recursive CTE leads
+# back into it until the stack overflows (the test host crashes, which counts as a kill).
+[[mutant]]
+id      = "blockers-cte-walked-per-read"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "if (seen.TryGetValue(cte, out var verdict))"
+replace = "if (Environment.ProcessorCount < 0 && seen.TryGetValue(cte, out var verdict))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests.ParallelBlockers"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Per-value presence under DBSPNET_SIGNED_INPUTS (#25, decided 2026-12-10;
 # Compiler/SignedPresenceAggregators.cs and the compilers' switches). Each reverts one path to
 # the per-row rule, or bends the per-value rule; SignedPresenceTests compares the plain and the
