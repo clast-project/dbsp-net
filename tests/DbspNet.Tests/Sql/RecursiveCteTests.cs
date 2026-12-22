@@ -95,6 +95,27 @@ public class RecursiveCteTests
             "WITH RECURSIVE r AS (SELECT a FROM r UNION ALL SELECT a FROM r) SELECT a FROM r")));
     }
 
+    /// <summary>
+    /// A step with more columns than the base case was accepted and its extra columns dropped; one
+    /// with fewer failed with an <see cref="ArgumentOutOfRangeException"/>. Both are refused as base
+    /// cases of different widths are (#128).
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT n + 1, NULL, NULL FROM r WHERE n < 3", 3)]
+    [InlineData("SELECT n + 1 FROM r WHERE n < 3", 1)]
+    [InlineData("SELECT n + 1, d FROM r WHERE n < 3 UNION ALL SELECT n + 2 FROM r WHERE n < 3", 1)]
+    public void Resolver_RecursiveStepOfAnotherWidth_Throws(string step, int width)
+    {
+        var cat = new Catalog();
+        var r = new Resolver(cat);
+        r.Resolve(Parser.ParseStatement("CREATE TABLE t (x INT NOT NULL)"));
+
+        var e = Assert.Throws<ResolveException>(() => r.Resolve(Parser.ParseStatement(
+            $"WITH RECURSIVE r AS (SELECT x AS n, x AS d FROM t UNION ALL {step}) SELECT n, d FROM r")));
+        Assert.Contains("recursive CTE 'r' recursive step", e.Message, StringComparison.Ordinal);
+        Assert.Contains($"(got {width} vs 2)", e.Message, StringComparison.Ordinal);
+    }
+
     // ---- Why a program does not compile in parallel ----
 
     // The blockers walk went from the step's read of the CTE back into the recursive CTE, round and

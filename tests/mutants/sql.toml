@@ -1722,3 +1722,12 @@ find    = "var widened = WithNullableFrom(unifiedSchema, recResolved);"
 replace = "var widened = unifiedSchema;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
 expect  = "killed"
+
+# A recursive step must give as many columns as the base case (#128).
+[[mutant]]
+id      = "recursive-step-width-unchecked"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (b.Schema.Count != unifiedSchema.Count)"
+replace = "if (b.Schema.Count < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
+expect  = "killed"

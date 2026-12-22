@@ -600,7 +600,8 @@ public sealed class Resolver
     /// whether they reference the CTE's name. Base-case branches are
     /// resolved first (without the CTE in scope) to derive the output
     /// schema; the recursive-step branches are then resolved in a scope
-    /// that includes a stub CteRef with that schema. A column is nullable
+    /// that includes a stub CteRef with that schema; a step must give as many
+    /// columns as the base cases. A column is nullable
     /// when a branch can give it NULL: when a step gives NULL in a column the
     /// base cases do not (a NULL literal, a nullable column of a table), the
     /// column becomes nullable and the steps are resolved again, as what they
@@ -678,6 +679,15 @@ public sealed class Resolver
                 recResolved.Add(ResolveQuery(b, extendedScope));
             }
 
+            foreach (var b in recResolved)
+            {
+                if (b.Schema.Count != unifiedSchema.Count)
+                {
+                    throw new ResolveException(
+                        $"recursive CTE '{cte.Name}' recursive step: branches must have the same column count as the base case (got {b.Schema.Count} vs {unifiedSchema.Count})");
+                }
+            }
+
             var widened = WithNullableFrom(unifiedSchema, recResolved);
             if (!ReferenceEquals(widened, unifiedSchema))
             {
@@ -701,15 +711,15 @@ public sealed class Resolver
 
     /// <summary>
     /// <paramref name="schema"/> with every column made nullable that one of
-    /// <paramref name="branches"/> gives as nullable; the same instance when there is none.
+    /// <paramref name="branches"/> (each as wide as <paramref name="schema"/>) gives as
+    /// nullable; the same instance when there is none.
     /// </summary>
     private static Schema WithNullableFrom(Schema schema, IReadOnlyList<LogicalPlan> branches)
     {
         List<SchemaColumn>? columns = null;
         for (var c = 0; c < schema.Count; c++)
         {
-            if (!schema[c].Type.Nullable
-                && branches.Any(b => b.Schema.Count == schema.Count && b.Schema[c].Type.Nullable))
+            if (!schema[c].Type.Nullable && branches.Any(b => b.Schema[c].Type.Nullable))
             {
                 columns ??= [.. schema.Columns];
                 columns[c] = columns[c] with { Type = columns[c].Type.WithNullable(true) };
