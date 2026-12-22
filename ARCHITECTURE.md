@@ -309,6 +309,9 @@ A column declared `LATENESS d` promises that no future value falls more than
   and set ops, and through monotone scalar functions (`date_trunc`, `tumble_start`,
   `dateadd`, via `IScalarFunction.Monotonicity`). Each such function comes with a
   frontier transform. Anything unproven is treated as non-monotone.
+  A join key is bounded by the frontiers of both sides, an outer join's
+  preserved key too: a row of the other side still changes the preserved rows
+  of its key.
 - **State.** Keyed stateful operators take an optional `(IFrontier, monotoneKey)`
   and drop trace keys below it. GC reduces *state*, never *output*. Joins GC only
   when the key is monotone on both sides. Spine batches GC per batch, using

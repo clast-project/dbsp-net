@@ -160,6 +160,13 @@ reflect that shape, not a backlog.
   (a weight magnitude &gt; 1) fall outside the set model and keep a from-scratch
   recompute.
   <br/>
+  The body may read the self-reference more than once (non-linear, `tc ⋈ tc`)
+  and a table more than once (`e1 ⋈ e2`, `edges a JOIN edges b`): every read is
+  an occurrence of its own, and the operator takes the change of the body one
+  occurrence at a time (`Δ ⋈ R_old ∪ R_new ⋈ Δ`, `ΔA ⋈ B_old ∪ A_new ⋈ ΔB`), for
+  inserts and for DRED's over-deletion alike. The PBT covers these shapes too,
+  against a naive fixpoint in `BatchPlanEvaluator`.
+  <br/>
   Remaining v1 restrictions on the recursive body:
   - body must be a `UNION ALL` with at least one base case and one recursive branch
   - body may reference only base tables and the self-reference (not other CTEs)
@@ -822,10 +829,11 @@ reflect that shape, not a backlog.
   column declared `LATENESS d` in `CREATE TABLE` is lifted to
   `ScanPlan.ColumnLateness`; `MonotonicityAnalyzer`
   (`DbspNet.Sql/Plan/MonotonicityAnalyzer.cs`) propagates monotonicity through
-  filters / projections / equi-joins / group keys / set ops — including monotone
-  scalar functions (`date_trunc`, `dateadd`) and forward-shift arithmetic
-  (`ts + interval`), carrying a frontier transform so a `date_trunc` group key is
-  GC'd against the truncated bound; a per-column
+  filters / projections / equi-joins (a join key, an outer join's preserved
+  key included, is bounded by both sides' frontiers) / group keys / set ops —
+  including monotone scalar functions (`date_trunc`, `dateadd`) and
+  forward-shift arithmetic (`ts + interval`), carrying a frontier transform so a
+  `date_trunc` group key is GC'd against the truncated bound; a per-column
   `LatenessOperator` drops late rows at the input and advertises a
   `max_seen − d` frontier; and the keyed stateful operators
   (`IncrementalAggregateOp`, inner / `LEFT` / `RIGHT` join, `DistinctOp`, and

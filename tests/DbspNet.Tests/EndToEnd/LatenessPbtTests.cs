@@ -44,6 +44,11 @@ public class LatenessPbtTests
         "SELECT a.v, b.v FROM a JOIN b ON a.ts = b.ts",
         "SELECT a.v, b.v FROM a LEFT JOIN b ON a.ts = b.ts",
         "SELECT a.v, b.v FROM a RIGHT JOIN b ON a.ts = b.ts",
+        // GROUP BY the preserved key of an outer join: a row of the other side
+        // still changes the groups of its key, so they are bounded by both
+        // frontiers.
+        "SELECT a.ts, COUNT(*) AS c, SUM(b.v) AS s FROM a LEFT JOIN b ON a.ts = b.ts GROUP BY a.ts",
+        "SELECT b.ts, COUNT(*) AS c, SUM(a.v) AS s FROM a RIGHT JOIN b ON a.ts = b.ts GROUP BY b.ts",
         "SELECT ts FROM a UNION SELECT ts FROM b",
         // Phase 4: GROUP BY a forward-shifted (monotone) key — GC fires on the
         // shifted group key via the identity frontier transform, and must stay

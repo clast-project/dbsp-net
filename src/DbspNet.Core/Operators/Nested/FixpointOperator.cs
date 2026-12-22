@@ -46,7 +46,7 @@ internal sealed class FixpointOperator<TRow> : IOperator, ISnapshotable
 
     private readonly IReadOnlyList<IOperator> _body;
     private readonly Import[] _imports;
-    private readonly Stream<ZSet<TRow, Z64>> _recRef;
+    private readonly PortBinding<TRow>[] _ports;
     private readonly Stream<ZSet<TRow, Z64>> _next;
     private readonly Stream<ZSet<TRow, Z64>> _output;
     private readonly IZSetTraceCodec<TRow, Z64>? _resultCodec;
@@ -56,7 +56,7 @@ internal sealed class FixpointOperator<TRow> : IOperator, ISnapshotable
     public FixpointOperator(
         IReadOnlyList<IOperator> body,
         IReadOnlyList<ImportBinding<TRow>> imports,
-        Stream<ZSet<TRow, Z64>> recRef,
+        IReadOnlyList<PortBinding<TRow>> ports,
         Stream<ZSet<TRow, Z64>> next,
         Stream<ZSet<TRow, Z64>> output,
         IZSetTraceCodec<TRow, Z64>? resultCodec,
@@ -64,14 +64,14 @@ internal sealed class FixpointOperator<TRow> : IOperator, ISnapshotable
     {
         ArgumentNullException.ThrowIfNull(body);
         ArgumentNullException.ThrowIfNull(imports);
-        ArgumentNullException.ThrowIfNull(recRef);
+        ArgumentNullException.ThrowIfNull(ports);
         ArgumentNullException.ThrowIfNull(next);
         ArgumentNullException.ThrowIfNull(output);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxIterations);
 
         _body = body;
-        _imports = imports.Select(i => new Import(i.Outer, i.Inner, new ZSetTrace<TRow, Z64>(), i.Name, i.SnapshotCodec)).ToArray();
-        _recRef = recRef;
+        _imports = imports.Select(i => new Import(i.Outer, new ZSetTrace<TRow, Z64>(), i.Name, i.SnapshotCodec)).ToArray();
+        _ports = [.. ports];
         _next = next;
         _output = output;
         _resultCodec = resultCodec;
@@ -85,7 +85,14 @@ internal sealed class FixpointOperator<TRow> : IOperator, ISnapshotable
         foreach (var import in _imports)
         {
             import.Trace.Integrate(import.Outer.Current);
-            import.Inner.SetCurrent(import.Trace.Current);
+        }
+
+        foreach (var port in _ports)
+        {
+            if (port.Source != PortBinding<TRow>.SelfSource)
+            {
+                port.Port.SetCurrent(_imports[port.Source].Trace.Current);
+            }
         }
 
         // Naive fixpoint: R₀ = ∅; Rₙ₊₁ = body(I, Rₙ); stop at the first fixpoint.
@@ -93,7 +100,14 @@ internal sealed class FixpointOperator<TRow> : IOperator, ISnapshotable
         var converged = false;
         for (var i = 0; i < _maxIterations; i++)
         {
-            _recRef.SetCurrent(r);
+            foreach (var port in _ports)
+            {
+                if (port.Source == PortBinding<TRow>.SelfSource)
+                {
+                    port.Port.SetCurrent(r);
+                }
+            }
+
             foreach (var op in _body)
             {
                 op.Step();
@@ -185,7 +199,6 @@ internal sealed class FixpointOperator<TRow> : IOperator, ISnapshotable
 
     private sealed record Import(
         Stream<ZSet<TRow, Z64>> Outer,
-        Stream<ZSet<TRow, Z64>> Inner,
         ZSetTrace<TRow, Z64> Trace,
         string? Name,
         IZSetTraceCodec<TRow, Z64>? SnapshotCodec);

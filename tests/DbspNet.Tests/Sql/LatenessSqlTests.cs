@@ -329,10 +329,11 @@ public class LatenessSqlTests
     [Fact]
     public void LeftJoin_OneSideNotMonotone_DoesNotGc()
     {
-        // Only the preserved (left) side declares LATENESS. The analyzer would
-        // mark the left key monotone, but the stricter join license needs BOTH
-        // sides — a future b row could flip an old left key from unmatched to
-        // matched — so neither trace is collected and state grows with input.
+        // Only the preserved (left) side declares LATENESS. The join license
+        // needs BOTH sides — a future b row could flip an old left key from
+        // unmatched to matched — so neither trace is collected and state grows
+        // with input. (For the same reason the analyzer does not mark the left
+        // key monotone in the output.)
         var q = Compile(
             [
                 "CREATE TABLE a (ts BIGINT NOT NULL LATENESS 10, x INT NOT NULL)",
@@ -348,6 +349,29 @@ public class LatenessSqlTests
         }
 
         Assert.Equal(102, LeftJoinRetainedKeys(q)); // 51 keys per trace, no GC
+    }
+
+    [Fact]
+    public void GroupByPreservedKeyOfLeftJoin_BoundedByBothFrontiers()
+    {
+        // a reaches 200 (frontier 190), b only 100 (frontier 90). A b row of key
+        // k ≥ 90 may still come and match the a rows of key k, which changes
+        // their group, so the GROUP BY keeps the groups from 90 on, not from 190.
+        var q = Compile(
+            [
+                "CREATE TABLE a (ts BIGINT NOT NULL LATENESS 10, x INT NOT NULL)",
+                "CREATE TABLE b (ts BIGINT NOT NULL LATENESS 10, y INT NOT NULL)",
+            ],
+            "SELECT a.ts, COUNT(*) AS c, SUM(b.y) AS s FROM a LEFT JOIN b ON a.ts = b.ts GROUP BY a.ts");
+
+        for (long t = 0; t <= 200; t++)
+        {
+            q.Table("a").Insert(t, (int)t);
+            q.Table("b").Insert(t / 2, (int)t);
+            q.Step();
+        }
+
+        Assert.Equal(111, RetainedGroups(q)); // [90, 200]
     }
 
     private static int DistinctRetainedKeys(CompiledQuery q) =>

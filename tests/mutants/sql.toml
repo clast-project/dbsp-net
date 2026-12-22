@@ -1132,6 +1132,24 @@ replace = '''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NonLinearNarrowingTests|FullyQualifiedName~DbspNet.Tests.Sql.PlanOptimizerTests|FullyQualifiedName~SignedPresenceTests.Narrowing"
 expect  = "killed"
 
+# The narrowing rebuilt each call from its kind, argument and type: a percentile lost its fraction
+# (compile failed) and its DISC flag.
+[[mutant]]
+id      = "opt-narrowing-rebuilds-the-call"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = ": call with { Argument = ExpressionRewriter.RemapColumnIndices(call.Argument, remap) });"
+replace = ": new AggregateCall(call.Kind, ExpressionRewriter.RemapColumnIndices(call.Argument, remap), call.ResultType));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PercentileNarrowingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "opt-narrowing-drops-percentile-disc"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = ": call with { Argument = ExpressionRewriter.RemapColumnIndices(call.Argument, remap) });"
+replace = ": call with { Argument = ExpressionRewriter.RemapColumnIndices(call.Argument, remap), Discrete = false });"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PercentileNarrowingTests.APercentile_OverANarrowedInput_KeepsItsFraction_OnEveryPath"
+expect  = "killed"
+
 # A conjunct on a NULL-padded side stays above the join: both sides of a FULL join...
 [[mutant]]
 id      = "optimizer-full-join-takes-left-conjuncts"
@@ -1202,6 +1220,43 @@ file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
 find    = "if (seen.TryGetValue(cte, out var verdict))"
 replace = "if (Environment.ProcessorCount < 0 && seen.TryGetValue(cte, out var verdict))"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests.ParallelBlockers"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# LATENESS monotonicity (Plan/MonotonicityAnalyzer.cs)
+
+# An outer join's preserved key bounded by its own side alone: a row of the other side still
+# changes the preserved rows of its key, and a GROUP BY over the key loses the change.
+[[mutant]]
+id      = "left-join-key-bounded-by-the-left-alone"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "cols[leftOut] = new MonotoneColumn(Union(ls.Sources, lr.Sources), null);"
+replace = "cols[leftOut] = new MonotoneColumn(ls.Sources, null);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "left-join-key-monotone-without-the-right"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "&& right[eq.RightIndex] is { FrontierTransform: null } lr)"
+replace = "&& (right[eq.RightIndex] ?? ls) is { FrontierTransform: null } lr)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "right-join-key-bounded-by-the-right-alone"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "cols[rightOut] = new MonotoneColumn(Union(rs.Sources, rl.Sources), null);"
+replace = "cols[rightOut] = new MonotoneColumn(rs.Sources, null);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "right-join-key-monotone-without-the-left"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "&& left[eq.LeftIndex] is { FrontierTransform: null } rl)"
+replace = "&& (left[eq.LeftIndex] ?? rs) is { FrontierTransform: null } rl)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinLatenessTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------

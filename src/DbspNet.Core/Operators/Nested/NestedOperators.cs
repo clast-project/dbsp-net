@@ -42,26 +42,33 @@ public static class NestedOperators
         ArgumentNullException.ThrowIfNull(body);
 
         var scope = new NestedScopeBuilder<TRow>();
-        var recRef = new Stream<ZSet<TRow, Z64>>(ZSet<TRow, Z64>.Empty);
-        var next = body(scope, recRef);
+        var next = body(scope, scope.CreateSelf());
         ArgumentNullException.ThrowIfNull(next);
+        next = scope.Read(next);
 
         var output = new Stream<ZSet<TRow, Z64>>(ZSet<TRow, Z64>.Empty);
         builder.AddRawOperator(new FixpointOperator<TRow>(
-            scope.Operators, scope.Imports, recRef, next, output, resultSnapshotCodec, maxIterations));
+            scope.Operators, scope.Imports, scope.Ports, next, output, resultSnapshotCodec, maxIterations));
         return output;
     }
 
     /// <summary>
-    /// Wire a cross-tick-incremental least-fixpoint loop for a <em>linear</em>
+    /// Wire a cross-tick-incremental least-fixpoint loop for a positive
     /// recursion <c>R = distinct(base ∪ step(R))</c> and return the stream
     /// carrying its per-tick delta. The <paramref name="body"/> wires both
     /// branches into the scope and returns them separately — <c>Base</c> (no
-    /// self-reference) and <c>Step</c> (linear in the feedback stream
-    /// <c>recRef</c>) — so the operator can extend the preserved fixpoint
-    /// semi-naively on insert-only ticks (recompute fallback on retractions).
+    /// self-reference) and <c>Step</c> (reading the feedback handle, once or
+    /// more often) — so the operator can extend the preserved fixpoint
+    /// semi-naively on inserts and delete-and-re-derive on retractions.
     /// See <see cref="SemiNaiveFixpointOperator{TRow}"/>.
     /// </summary>
+    /// <remarks>
+    /// The body may read the self-reference and each import any number of times
+    /// (a non-linear rule <c>R ⋈ R</c>, a table joined with itself): every read
+    /// is an occurrence of its own. It must be built from the scope's positive
+    /// operators and be a tree above those reads — an inner stream read once —
+    /// or the call throws <see cref="NotSupportedException"/>.
+    /// </remarks>
     /// <param name="builder">The owning circuit builder.</param>
     /// <param name="body">Wires base and step; returns both streams.</param>
     /// <param name="resultSnapshotCodec">
@@ -89,14 +96,19 @@ public static class NestedOperators
         ArgumentNullException.ThrowIfNull(body);
 
         var scope = new NestedScopeBuilder<TRow>();
-        var recRef = new Stream<ZSet<TRow, Z64>>(ZSet<TRow, Z64>.Empty);
-        var (baseStream, stepStream) = body(scope, recRef);
+        var (baseStream, stepStream) = body(scope, scope.CreateSelf());
         ArgumentNullException.ThrowIfNull(baseStream);
         ArgumentNullException.ThrowIfNull(stepStream);
 
+        // The driver reads base ∪ step: the two branches are union alternatives.
+        baseStream = scope.Read(baseStream);
+        stepStream = scope.Read(stepStream);
+        scope.MarkAlternatives(baseStream, stepStream);
+        scope.RequireTree();
+
         var output = new Stream<ZSet<TRow, Z64>>(ZSet<TRow, Z64>.Empty);
         builder.AddRawOperator(new SemiNaiveFixpointOperator<TRow>(
-            scope.Operators, scope.Imports, recRef, baseStream, stepStream, output,
+            scope.Operators, scope.Imports, scope.Ports, scope.Alternatives, baseStream, stepStream, output,
             resultSnapshotCodec, spineConfig, maxIterations));
         return output;
     }

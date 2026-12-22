@@ -10,31 +10,46 @@ using DbspNet.Core.Operators.Stateful;
 namespace DbspNet.Core.Operators.Nested;
 
 /// <summary>
-/// Cross-tick-incremental nested fixpoint for a <em>linear</em> recursion
+/// Cross-tick-incremental nested fixpoint for a positive recursion
 /// <c>R = distinct(base(I) ∪ step(I, R))</c> — the shape of a SQL
-/// <c>WITH RECURSIVE</c> whose recursive branch is linear in the self-reference
-/// (Filter / Project / Inner-Join / UnionAll). It preserves the materialised
-/// fixpoint <c>R</c> across outer ticks and updates it incrementally — cost
-/// proportional to the affected region rather than to the whole closure — for
-/// both insertions (semi-naive extension) and deletions (Delete-and-Re-Derive).
+/// <c>WITH RECURSIVE</c> built from Filter / Project / Inner-Join / UnionAll,
+/// linear or not in the self-reference. It preserves the materialised fixpoint
+/// <c>R</c> across outer ticks and updates it incrementally — cost proportional
+/// to the affected region rather than to the whole closure — for both insertions
+/// (semi-naive extension) and deletions (Delete-and-Re-Derive).
 /// </summary>
 /// <remarks>
 /// <para>
 /// The body is wired once into a single scope and exposes two output streams:
 /// <c>base</c> (the non-recursive branch) and <c>step</c> (the recursive branch,
-/// reading the feedback). The operator fires the whole body and reads whichever
-/// streams a pass needs, presenting each import as a computed Z-set — this
-/// tick's insertions (ΔI⁺), the running integral (I), the surviving edges
-/// (I∖ΔI⁺), the pre-tick edges (I_old), or the deletions (ΔI⁻).
+/// reading the feedback). Every read of an import or of the self-reference in
+/// the body is a port of its own (an <em>occurrence</em>, see
+/// <see cref="NestedScopeBuilder{TRow}"/>), and the operator binds each port to
+/// a value per pass: the whole relation, its change, or its state before or
+/// after the change.
+/// </para>
+/// <para>
+/// <b>Change of the body, one occurrence at a time.</b> On sets, every body
+/// operator distributes over union in each input, so for a change from
+/// <c>low</c> to <c>high = low ∪ Δ</c> (by source)
+/// <c>F(high) = F(low) ∪ ⋃ₖ Fₖ</c>, where the term <c>Fₖ</c> binds occurrence
+/// <c>k</c> to its source's <c>Δ</c>, the occurrences before <c>k</c> to
+/// <c>high</c>, those after it to <c>low</c>, and the union alternatives of
+/// <c>k</c> to ∅ (they belong to other terms; see
+/// <see cref="NestedScopeBuilder{TRow}.Alternatives"/>). A term whose
+/// occurrence does not change is empty and skipped. For a non-linear rule
+/// <c>R ⋈ R</c> that is <c>Δ ⋈ R_old ∪ R_new ⋈ Δ</c>; for a branch that reads
+/// two inputs, <c>ΔA ⋈ B_old ∪ A_new ⋈ ΔB</c>.
 /// </para>
 /// <list type="bullet">
-/// <item><b>Insertion</b> (semi-naive): seed <c>base(ΔI⁺) ∪ step(R, ΔI⁺)</c>,
-/// then iterate the frontier through <c>step</c> against full <c>I</c>, by
-/// linearity of <c>step</c> in the self-reference.</item>
-/// <item><b>Deletion</b> (DRED): <i>over-delete</i> the R-tuples whose
-/// derivation used a deleted input, propagated transitively through the old
-/// graph; then <i>re-derive</i> the ones still reachable from the survivors via
-/// surviving edges. Correct under alternative derivation paths and cycles.</item>
+/// <item><b>Insertion</b> (semi-naive): seed with the change of the body from
+/// the surviving inputs to the full inputs, then iterate: the change from
+/// <c>Rₙ</c> to <c>Rₙ ∪ Dₙ</c>, minus what <c>R</c> already holds, is the next
+/// frontier.</item>
+/// <item><b>Deletion</b> (DRED): <i>over-delete</i> the R-tuples with a
+/// derivation that uses a deleted input, propagated transitively through the old
+/// state; then <i>re-derive</i> the ones still derivable from the survivors via
+/// surviving inputs. Correct under alternative derivation paths and cycles.</item>
 /// </list>
 /// <para>A tick is processed delete-then-insert, each from a correct fixpoint to
 /// the next. Multiset input deltas (a weight magnitude &gt; 1) fall outside the
@@ -49,7 +64,10 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
 
     private readonly IReadOnlyList<IOperator> _body;
     private readonly Import[] _imports;
-    private readonly Stream<ZSet<TRow, Z64>> _recRef;
+    private readonly PortBinding<TRow>[] _ports;
+    private readonly bool[][] _alternative;
+    private readonly ZSet<TRow, Z64>[] _unchanged;
+    private readonly List<ZSet<TRow, Z64>> _parts = [];
     private readonly Stream<ZSet<TRow, Z64>> _baseStream;
     private readonly Stream<ZSet<TRow, Z64>> _stepStream;
     private readonly Stream<ZSet<TRow, Z64>> _output;
@@ -60,7 +78,8 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
     public SemiNaiveFixpointOperator(
         IReadOnlyList<IOperator> body,
         IReadOnlyList<ImportBinding<TRow>> imports,
-        Stream<ZSet<TRow, Z64>> recRef,
+        IReadOnlyList<PortBinding<TRow>> ports,
+        IReadOnlyList<IReadOnlySet<int>> alternatives,
         Stream<ZSet<TRow, Z64>> baseStream,
         Stream<ZSet<TRow, Z64>> stepStream,
         Stream<ZSet<TRow, Z64>> output,
@@ -70,21 +89,29 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
     {
         ArgumentNullException.ThrowIfNull(body);
         ArgumentNullException.ThrowIfNull(imports);
-        ArgumentNullException.ThrowIfNull(recRef);
+        ArgumentNullException.ThrowIfNull(ports);
+        ArgumentNullException.ThrowIfNull(alternatives);
         ArgumentNullException.ThrowIfNull(baseStream);
         ArgumentNullException.ThrowIfNull(stepStream);
         ArgumentNullException.ThrowIfNull(output);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxIterations);
+        if (alternatives.Count != ports.Count)
+        {
+            throw new ArgumentException("one set of union alternatives per port", nameof(alternatives));
+        }
 
         _body = body;
         _imports = imports.Select(i => new Import(
             i.Outer,
-            i.Inner,
             spineConfig is null
                 ? new FlatImportTrace<TRow>(i.SnapshotCodec)
                 : new SpineImportTrace<TRow>(spineConfig, i.SnapshotCodec),
             i.Name)).ToArray();
-        _recRef = recRef;
+        _ports = [.. ports];
+        _alternative = alternatives
+            .Select(set => Enumerable.Range(0, ports.Count).Select(set.Contains).ToArray())
+            .ToArray();
+        _unchanged = Enumerable.Repeat(ZSet<TRow, Z64>.Empty, imports.Count).ToArray();
         _baseStream = baseStream;
         _stepStream = stepStream;
         _output = output;
@@ -164,7 +191,7 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
                 DredDelete(deleted, old, surviving);
             }
 
-            InsertExtend(inserted, integral);
+            InsertExtend(inserted, integral, surviving);
         }
 
         _output.SetCurrent(_r - previousResult);
@@ -176,8 +203,7 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
         var r = ZSet<TRow, Z64>.Empty;
         for (var i = 0; i < _maxIterations; i++)
         {
-            EvalBody(r, importValues);
-            var next = AsSet(_baseStream.Current + _stepStream.Current);
+            var next = Evaluate(r, importValues, withBase: true);
             if (next.Equals(r))
             {
                 _r = r;
@@ -192,12 +218,16 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
     }
 
     // Semi-naive extension of the preserved R by this tick's insertions.
-    private void InsertExtend(ZSet<TRow, Z64>[] inserted, ZSet<TRow, Z64>[] integral)
+    private void InsertExtend(ZSet<TRow, Z64>[] inserted, ZSet<TRow, Z64>[] integral, ZSet<TRow, Z64>[] surviving)
     {
-        // Seed: rows newly admitted by the inserted inputs.
-        var frontier = SetDifference(BaseUnionStep(_r, inserted), _r);
+        // Seed: rows newly derived from R by the inserted inputs, one term per
+        // occurrence of an input.
+        var frontier = SetDifference(
+            Change(new(_r, surviving), new(_r, integral), new(ZSet<TRow, Z64>.Empty, inserted)),
+            _r);
 
-        // Iterate the frontier through step against the full integral.
+        // Iterate: what the frontier derives against the full integral, one term
+        // per occurrence of the self-reference (Δ ⋈ R ∪ R ⋈ Δ for R ⋈ R).
         for (var i = 0; i < _maxIterations; i++)
         {
             if (frontier.IsEmpty)
@@ -205,8 +235,11 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
                 return;
             }
 
+            var before = _r;
             _r = SetUnion(_r, frontier);
-            frontier = SetDifference(StepOnly(frontier, integral), _r);
+            frontier = SetDifference(
+                Change(new(before, integral), new(_r, integral), new(frontier, _unchanged)),
+                _r);
         }
 
         throw new InvalidOperationException(
@@ -217,10 +250,16 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
     // over the surviving edges, incrementally.
     private void DredDelete(ZSet<TRow, Z64>[] deleted, ZSet<TRow, Z64>[] old, ZSet<TRow, Z64>[] surviving)
     {
-        // Over-delete: every R-tuple whose derivation used a deleted input,
-        // propagated transitively through the old graph (tentatively removed).
+        // Over-delete: every R-tuple with a derivation that uses a deleted input,
+        // propagated transitively through the old state (tentatively removed).
+        // The seed is the change of the body from the surviving inputs to the old
+        // ones, one term per occurrence of an input; the propagation binds the
+        // over-deleted rows to one occurrence of the self-reference at a time and
+        // all of R to the others — a superset, which re-derivation corrects.
         var overDeleted = ZSet<TRow, Z64>.Empty;
-        var frontier = SetIntersection(BaseUnionStep(_r, deleted), _r);
+        var frontier = SetIntersection(
+            Change(new(_r, surviving), new(_r, old), new(ZSet<TRow, Z64>.Empty, deleted)),
+            _r);
         for (var i = 0; i < _maxIterations; i++)
         {
             frontier = SetDifference(frontier, overDeleted);
@@ -230,7 +269,7 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
             }
 
             overDeleted = SetUnion(overDeleted, frontier);
-            frontier = SetIntersection(StepOnly(frontier, old), _r);
+            frontier = SetIntersection(Change(new(_r, old), new(_r, old), new(frontier, _unchanged)), _r);
             if (i == _maxIterations - 1)
             {
                 throw new InvalidOperationException(
@@ -242,7 +281,7 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
         // surviving edges are restored.
         var survivors = SetDifference(_r, overDeleted);
         var rederived = ZSet<TRow, Z64>.Empty;
-        var rfront = SetIntersection(BaseUnionStep(survivors, surviving), overDeleted);
+        var rfront = SetIntersection(Evaluate(survivors, surviving, withBase: true), overDeleted);
         for (var i = 0; i < _maxIterations; i++)
         {
             rfront = SetDifference(rfront, rederived);
@@ -252,7 +291,8 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
             }
 
             rederived = SetUnion(rederived, rfront);
-            rfront = SetIntersection(StepOnly(SetUnion(survivors, rederived), surviving), overDeleted);
+            rfront = SetIntersection(
+                Evaluate(SetUnion(survivors, rederived), surviving, withBase: false), overDeleted);
             if (i == _maxIterations - 1)
             {
                 throw new InvalidOperationException(
@@ -263,30 +303,88 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
         _r = SetUnion(survivors, rederived);
     }
 
-    // base(imports) ∪ step(imports, self), as a set.
-    private ZSet<TRow, Z64> BaseUnionStep(ZSet<TRow, Z64> self, ZSet<TRow, Z64>[] importValues)
+    // The body over whole relations: every port reads its source's value, the
+    // self-reference `self` and import i `importValues[i]`. As a set: base ∪ step,
+    // or step alone.
+    private ZSet<TRow, Z64> Evaluate(ZSet<TRow, Z64> self, ZSet<TRow, Z64>[] importValues, bool withBase)
     {
-        EvalBody(self, importValues);
-        return AsSet(_baseStream.Current + _stepStream.Current);
-    }
-
-    // step(imports, self), as a set.
-    private ZSet<TRow, Z64> StepOnly(ZSet<TRow, Z64> self, ZSet<TRow, Z64>[] importValues)
-    {
-        EvalBody(self, importValues);
-        return AsSet(_stepStream.Current);
-    }
-
-    // Present each import as the supplied value, bind the feedback, then fire the
-    // whole body so both base and step streams are current.
-    private void EvalBody(ZSet<TRow, Z64> self, ZSet<TRow, Z64>[] importValues)
-    {
-        for (var i = 0; i < _imports.Length; i++)
+        var all = new Values(self, importValues);
+        foreach (var port in _ports)
         {
-            _imports[i].Inner.SetCurrent(importValues[i]);
+            port.Port.SetCurrent(all.Of(port.Source));
         }
 
-        _recRef.SetCurrent(self);
+        Fire();
+        return AsSet(withBase ? _baseStream.Current + _stepStream.Current : _stepStream.Current);
+    }
+
+    // The rows F(high) adds to F(low), as a set, where high = low ∪ delta per
+    // source: one pass per occurrence k whose source changes, binding k to the
+    // delta, the occurrences before k to high, those after k to low, and k's
+    // union alternatives to ∅. (With low = high, each pass binds the others to
+    // the same whole relation: the rows with a derivation that uses the delta.)
+    private ZSet<TRow, Z64> Change(Values low, Values high, Values delta)
+    {
+        // The terms' non-empty outputs; usually one (a linear step), so it is
+        // collapsed to a set as it is, without summing into a copy first.
+        _parts.Clear();
+        for (var k = 0; k < _ports.Length; k++)
+        {
+            var d = delta.Of(_ports[k].Source);
+            if (d.IsEmpty)
+            {
+                continue;
+            }
+
+            var alternative = _alternative[k];
+            for (var j = 0; j < _ports.Length; j++)
+            {
+                var value = j == k ? d
+                    : alternative[j] ? ZSet<TRow, Z64>.Empty
+                    : (j < k ? high : low).Of(_ports[j].Source);
+                _ports[j].Port.SetCurrent(value);
+            }
+
+            Fire();
+            if (!_baseStream.Current.IsEmpty)
+            {
+                _parts.Add(_baseStream.Current);
+            }
+
+            if (!_stepStream.Current.IsEmpty)
+            {
+                _parts.Add(_stepStream.Current);
+            }
+        }
+
+        return _parts.Count switch
+        {
+            0 => ZSet<TRow, Z64>.Empty,
+            1 => AsSet(_parts[0]),
+            _ => Support(_parts),
+        };
+    }
+
+    // The rows with a positive weight in any of the parts, each once.
+    private static ZSet<TRow, Z64> Support(List<ZSet<TRow, Z64>> parts)
+    {
+        var builder = new ZSetBuilder<TRow, Z64>();
+        foreach (var part in parts)
+        {
+            foreach (var (row, w) in part)
+            {
+                if (Z64.IsPositive(w))
+                {
+                    builder.Add(row, Z64.One);
+                }
+            }
+        }
+
+        return AsSet(builder.Build());
+    }
+
+    private void Fire()
+    {
         foreach (var op in _body)
         {
             op.Step();
@@ -451,7 +549,13 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
 
     private sealed record Import(
         Stream<ZSet<TRow, Z64>> Outer,
-        Stream<ZSet<TRow, Z64>> Inner,
         IImportTrace<TRow> Trace,
         string? Name);
+
+    // A value per source: the self-reference's, and each import's.
+    private readonly record struct Values(ZSet<TRow, Z64> Self, ZSet<TRow, Z64>[] Imports)
+    {
+        public ZSet<TRow, Z64> Of(int source) =>
+            source == PortBinding<TRow>.SelfSource ? Self : Imports[source];
+    }
 }
