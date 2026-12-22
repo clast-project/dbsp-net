@@ -1121,6 +1121,15 @@ replace = "public void Step() => Circuit.Step();"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelStepErrorTests"
 expect  = "killed"
 
+# ...but at W = 1, where the circuit adds no aggregate, an operator's own one is not unwrapped.
+[[mutant]]
+id      = "parallel-step-unwraps-at-one-worker"
+file    = "src/DbspNet.Sql/Compiler/ParallelStepErrors.cs"
+find    = "catch (AggregateException e) when (circuit.Workers > 1 && e.InnerExceptions"
+replace = "catch (AggregateException e) when (circuit.Workers > 0 && e.InnerExceptions"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelStepErrorTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Typed plan compiler (Compiler/TypedPlanCompiler.cs)
 

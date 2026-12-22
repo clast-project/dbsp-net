@@ -574,9 +574,12 @@ failing load and a parallel push its first rejected row. Where several workers f
 raised the error of whichever row it met first; the parallel one raises the lowest worker's, so with two
 different bad rows the two may name different rows. A hang (`DbspHangException`, which a serial step cannot
 have) and a step whose workers were only cancelled keep the aggregate. The circuit stays poisoned, with the
-aggregate as the fault a later step reports. `ParallelStepErrorTests` holds it for an overflow, a division by
-zero in two dialects, a bad cast and a SUM past BIGINT, with one bad row and with bad rows on every worker, on
-programs of two and four workers and on the structural and typed parallel queries.
+aggregate as the fault a later step reports. At W = 1 the circuit steps inline and raises what its replica
+raised, as the serial step does, so nothing is unwrapped: an `AggregateException` an operator raises itself (a
+failed background read it waited on, as `RunColdGroups` waits on a giant block) keeps its type, message and
+inner exceptions. `ParallelStepErrorTests` holds it for an overflow, a division by zero in two dialects, a bad
+cast and a SUM past BIGINT, with one bad row and with bad rows on every worker, on programs of two and four
+workers and on the structural and typed parallel queries, and for an operator's own aggregate at W = 1 and 2.
 
 ## Decision
 
