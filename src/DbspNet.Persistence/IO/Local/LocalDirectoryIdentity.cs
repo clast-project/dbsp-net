@@ -50,7 +50,8 @@ internal static class LocalDirectoryIdentity
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
-                // Deleted since, or not readable: what it holds is not known, and nothing else needs it.
+                // Deleted since, or not readable. Not a refusal: a snapshot nobody can read is no reason to keep the
+                // others from being migrated, and only a link or a mount somebody made inside it could lead to dir.
             }
         }
 
@@ -96,7 +97,7 @@ internal static class LocalDirectoryIdentity
     private static string Key(string finalPath) => finalPath.TrimEnd('\\').ToUpperInvariant();
 
     // Device and inode, links followed.
-    private static (ulong Device, ulong Inode) DeviceAndInode(string path)
+    internal static (ulong Device, ulong Inode) DeviceAndInode(string path)
     {
         var name = new byte[Encoding.UTF8.GetByteCount(path) + 1];
         Encoding.UTF8.GetBytes(path, name);
@@ -112,7 +113,8 @@ internal static class LocalDirectoryIdentity
 
         if (OperatingSystem.IsLinux())
         {
-            // struct statx, the same on every architecture: stx_ino at 32, stx_dev_major at 136, stx_dev_minor at 140.
+            // struct statx (linux/stat.h), the same on every architecture: stx_ino at 0x20, stx_dev_major at 0x88 and
+            // stx_dev_minor at 0x8c, which are filled in whatever the mask asks for.
             return Native.Statx(Native.AtFdCwd, name, 0, Native.StatxIno, buffer) == 0
                 ? (MemoryMarshal.Read<ulong>(buffer.AsSpan(136)), MemoryMarshal.Read<ulong>(buffer.AsSpan(32)))
                 : throw Failed("statx", path);

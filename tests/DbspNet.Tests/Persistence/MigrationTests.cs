@@ -867,6 +867,10 @@ public sealed class MigrationTests : IDisposable
         }
 
         Assert.Equal(before, Files(Old));
+        var nowhere = Link("nowhere", Path.Combine(_root, "gone"));
+        var there = await Assert.ThrowsAsync<MigrationRefusedException>(() => StateMigration.RunAsync(Program(Totals), Old, nowhere, check: false));
+        Assert.Contains("exists; name a directory that does not", there.Message, StringComparison.Ordinal);
+
         var elsewhere = Link("elsewhere", Directory.CreateDirectory(Path.Combine(_root, "volume")).FullName);
         await StateMigration.RunAsync(Program(Totals), toOld, Path.Combine(elsewhere, "new"), check: false);
         Assert.True((await CheckpointVerifier.VerifyAsync(Path.Combine(_root, "volume", "new"))).Ok);
@@ -901,6 +905,20 @@ public sealed class MigrationTests : IDisposable
         Directory.CreateDirectory(upper);
         await StateMigration.RunAsync(Program(Totals), old, newDir, check: false);
         Assert.True((await CheckpointVerifier.VerifyAsync(newDir)).Ok);
+    }
+
+    /// <summary>The device is part of a directory's identity: file systems number their inodes alike.</summary>
+    [Fact]
+    public void OnLinux_DirectoriesWithOneInodeNumber_AreToldApartByDevice()
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            // The roots of both are inode 1.
+            var (proc, sys) = (LocalDirectoryIdentity.DeviceAndInode("/proc"), LocalDirectoryIdentity.DeviceAndInode("/sys"));
+            Assert.Equal(proc.Inode, sys.Inode);
+            Assert.NotEqual(proc.Device, sys.Device);
+            Assert.Equal(proc, LocalDirectoryIdentity.DeviceAndInode("/proc/sys/.."));
+        }
     }
 
     /// <summary>A directory of the old store that is a link elsewhere (or is mounted elsewhere too, which a test
