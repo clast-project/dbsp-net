@@ -91,7 +91,7 @@ public static class CheckpointVerifier
         // recorded, and the next start begins fresh over them: a note, and the rest of the store is
         // still checked.
         var segments = all.Where(IsWalSegment).ToList();
-        if (!all.Contains(Pointer) && segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0)) is { } segment)
+        if (!all.Contains(Pointer) && segments.FirstOrDefault(p => MayHoldWalInput(p, sizes[p])) is { } segment)
         {
             report.Problems.Add(new VerifyProblem("manifest.json", $"missing: WAL segment files exist ('{segment}', ...) but no WAL manifest"));
             return report;
@@ -524,6 +524,10 @@ public static class CheckpointVerifier
             }
         }
     }
+
+    /// <summary>Whether a file is a WAL segment that may hold input: any but an empty one of segment 0, which a
+    /// first start that stopped before its first manifest leaves.</summary>
+    internal static bool MayHoldWalInput(string path, long size) => IsWalSegment(path) && !(SegmentId(path) == 0 && size == 0);
 
     // A WAL segment's name: <table>.<segment id>.arrows, at the top level.
     private static bool IsWalSegment(string path) =>

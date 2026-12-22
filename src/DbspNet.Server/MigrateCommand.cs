@@ -14,7 +14,7 @@ namespace DbspNet.Server;
 /// checkpoint in <c>old-dir</c> as one of this build's in <c>new-dir</c> (docs/persistence.md, "Migrating to
 /// the next release"; <see cref="StateMigration"/>). The program is the body it was deployed with. Exit
 /// code 0: migrated (or, with <c>--check</c>, it could be); 1: refused or failed, each reason printed and
-/// nothing written (but for <see cref="MigrationNotDurableException"/>, which says so); 2: usage.
+/// nothing written (but for <see cref="MigrationLeftFilesException"/>, which says so); 2: usage.
 /// </summary>
 internal static class MigrateCommand
 {
@@ -42,6 +42,11 @@ internal static class MigrateCommand
             if (spec.Program is null || spec.Outputs is null)
             {
                 throw new JsonException("it has no program or no outputs");
+            }
+
+            if (spec.Program.Contains(null!) || spec.Outputs.Any(o => o?.View is null) || spec.StoredViews?.Contains(null!) == true)
+            {
+                throw new JsonException("a statement, an output, its view or a stored view is null or missing");
             }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or DbspNetSettingsException)
@@ -76,7 +81,7 @@ internal static class MigrateCommand
                 await output.WriteLineAsync("REFUSED " + reason).ConfigureAwait(false);
             }
         }
-        catch (MigrationNotDurableException e)
+        catch (MigrationLeftFilesException e)
         {
             await output.WriteLineAsync("FAILED " + e.Message).ConfigureAwait(false);
             return 1;

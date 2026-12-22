@@ -397,7 +397,7 @@ build's `migrate` refuses with "no earlier release".
 - The snapshot carries N's stamp and holds nothing accepted by `DBSPNET_ACCEPT_STAMP`, in every worker's
   manifest, and every byte of it passes its checksum. An older snapshot in the directory, and a run only it names, is not looked at.
 - Nothing past the checkpoint is left behind: no batch in the journal, and no input in a `WalRecorder`'s log
-  that shares the directory. A log kept elsewhere is not seen: end it with `WriteSnapshotAsync`.
+  that shares the directory (log segments without a manifest are refused too). A log kept elsewhere is not seen: end it with `WriteSnapshotAsync`.
 - No listed change to results affects the program.
 - The program, planned *as N planned it*, has the recorded plan fingerprint. So the state is this
   program's, and every difference in how N+1 plans it is one somebody listed as leaving state alone. The
@@ -405,8 +405,9 @@ build's `migrate` refuses with "no earlier release".
 - The new checkpoint is written beside `<new-dir>`, verified, and renamed into place. A directory without a
   pointer would deploy as an empty store and silently start over, so a failure leaves none. If the rename
   cannot be made durable it is undone. If that fails, or cannot be made durable either, the checkpoint is
-  kept and the message says where it is and that it must be deleted.
-- `<new-dir>` is not inside `<old-dir>`, symbolic links followed.
+  kept and the message says where it is and that it must be deleted. So does the message when what a failed
+  write left cannot be removed.
+- `<new-dir>` is not inside `<old-dir>`, symbolic links followed and case told apart as the file system does.
 
 **The list** (`src/DbspNet.Persistence/Migration/ThisRelease.cs`) says what changed since release N. The PR
 that makes a change adds its entry:

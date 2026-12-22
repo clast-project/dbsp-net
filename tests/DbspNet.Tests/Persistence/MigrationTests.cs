@@ -613,8 +613,23 @@ public sealed class MigrationTests : IDisposable
 
         // A log that cannot be read may hold anything.
         Directory.Delete(New, recursive: true);
-        await File.WriteAllTextAsync(Path.Combine(Old, "manifest.json"), "{}");
+        var manifest = Path.Combine(Old, "manifest.json");
+        await File.WriteAllTextAsync(manifest, "{}");
         await RefusedAsync(Program(Totals), Unchanged, "manifest.json");
+
+        // So may one that lost its manifest, but not the empty files a first start leaves before it writes one.
+        File.Delete(manifest);
+        await RefusedAsync(Program(Totals), Unchanged, "but no manifest.json");
+        foreach (var segment in Directory.EnumerateFiles(Old, "*.arrows").ToList())
+        {
+            File.Delete(segment);
+        }
+
+        var first = Path.Combine(Old, "a.0.arrows");
+        await File.WriteAllTextAsync(first, "x");
+        await RefusedAsync(Program(Totals), Unchanged, "but no manifest.json");
+        await File.WriteAllTextAsync(first, "");
+        await MigrateAsync(Program(Totals), Unchanged);
     }
 
     [Fact]
@@ -789,6 +804,32 @@ public sealed class MigrationTests : IDisposable
         Assert.True((await CheckpointVerifier.VerifyAsync(Path.Combine(_root, "volume", "new"))).Ok);
     }
 
+    /// <summary>A name that differs only in case is the old directory where the file system says so, and another
+    /// one where it does not.</summary>
+    [Fact]
+    public async Task ANameThatDiffersInCase_IsTheOldDirectory_OnlyIfTheFileSystemSaysSo()
+    {
+        await WriteAsync(Totals);
+        using var stamp = EngineStamp.Use(Next);
+        using var from = ThisRelease.Use(Unchanged);
+        var upper = Path.Combine(_root, "OLD");
+        var newDir = Path.Combine(upper, "new");
+        if (Directory.Exists(upper))
+        {
+            foreach (var (oldDir, inside) in new[] { (Old, newDir), (upper, Path.Combine(Old, "new")), (Old, upper) })
+            {
+                var e = await Assert.ThrowsAsync<MigrationRefusedException>(() => StateMigration.RunAsync(Program(Totals), oldDir, inside, check: false));
+                Assert.Contains("is inside the old one", e.Message, StringComparison.Ordinal);
+            }
+
+            return;
+        }
+
+        Directory.CreateDirectory(upper);
+        await StateMigration.RunAsync(Program(Totals), Old, newDir, check: false);
+        Assert.True((await CheckpointVerifier.VerifyAsync(newDir)).Ok);
+    }
+
     /// <summary>The rename into place that cannot be made durable is undone; when that fails, or cannot be made
     /// durable either, the migrated checkpoint stays and the failure says where it is.</summary>
     [Theory]
@@ -870,6 +911,33 @@ public sealed class MigrationTests : IDisposable
 
         Assert.Equal([Old], Directory.EnumerateFileSystemEntries(_root));
         Assert.Equal(before, Files(Old));
+    }
+
+    /// <summary>When what a failed write left cannot be removed either, the failure still says what went wrong
+    /// first, and where the rest is.</summary>
+    [Fact]
+    public async Task AFailedWriteThatCannotBeRemoved_SaysBothAndWhere()
+    {
+        await WriteAsync(Totals);
+        var writes = 0;
+        LocalFileFaults.Mutating = (op, path) =>
+        {
+            if (path.StartsWith(New, StringComparison.Ordinal) && ++writes >= 4)
+            {
+                throw new IOException(op == LocalFileOp.Delete ? "no permission" : "disk full");
+            }
+        };
+        try
+        {
+            var e = await Assert.ThrowsAsync<MigrationLeftFilesException>(() => MigrateAsync(Program(Totals), Unchanged));
+            Assert.StartsWith("disk full", e.Message, StringComparison.Ordinal);
+            Assert.Contains("no permission", e.Message, StringComparison.Ordinal);
+            Assert.Contains($"'{Directory.EnumerateDirectories(_root).Single(d => d != Old)}'", e.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            LocalFileFaults.Mutating = null;
+        }
     }
 
     /// <summary>What was written is read back and checked before the new directory appears.</summary>

@@ -281,3 +281,51 @@ find    = "                _deploying--;"
 replace = "                _ = _deploying;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "migrate-log-without-manifest-ignored"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "if (CheckpointVerifier.MayHoldWalInput(file.Path, file.Size))"
+replace = "if (CheckpointVerifier.MayHoldWalInput(file.Path, 0))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-case-ignored-everywhere" # survives where the temporary directory ignores case (macOS)
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "realOld + Path.DirectorySeparatorChar, StringComparison.Ordinal))"
+replace = "realOld + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-cleanup-error-replaces-the-cause"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException)"
+replace = "catch (Exception cleanup) when (cleanup is TimeoutException)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-null-output-not-refused"
+file    = "src/DbspNet.Server/MigrateCommand.cs"
+find    = "spec.Outputs.Any(o => o?.View is null)"
+replace = "spec.Outputs.Any(o => o?.View == \"\")"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.DbspNetEngineTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "checkpoint-behind-with-no-outputs"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "_outputsBehind |= _outputs.Count > 0;"
+replace = "_outputsBehind |= _outputs.Count >= 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "checkpoint-behind-at-the-last-checkpoints-tick"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "        ThrowIfOutputsBehind();\n        if (_program.TickCount == _checkpointedTick)"
+replace = "        if (_program.TickCount != _checkpointedTick) { ThrowIfOutputsBehind(); }\n        if (_program.TickCount == _checkpointedTick)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"

@@ -546,6 +546,41 @@ public sealed class FailStopTests : IDisposable
         Assert.Equal(4, await r2.RestoreAsync());
     }
 
+    /// <summary>A program with no outputs has no sink to be behind: what it took before a failed read may be
+    /// checkpointed.</summary>
+    [Fact]
+    public async Task FailedDrain_OfAProgramWithNoOutputs_MayBeCheckpointed()
+    {
+        var store = new SnapshotCheckpointStore(new InMemoryTableFileSystem());
+        var source = new FlakySource(new FakeInputConnector("t", TwoInts(), Versions())) { FailNext = 3 };
+        var p = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r = await ProgramRunner.CreateAsync(p, [source], [], store, CheckpointPolicy.EveryBatch);
+        await Assert.ThrowsAsync<IOException>(async () => await r.RunBatchAsync());
+        await r.CheckpointAsync();
+
+        var p2 = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r2 = await ProgramRunner.CreateAsync(p2, [new FakeInputConnector("t", TwoInts(), Versions())], [], store, CheckpointPolicy.EveryBatch);
+        Assert.Equal(2, await r2.RestoreAsync());
+        AssertOracle(v => p2.Outputs[v].CurrentView, versions: 2);
+    }
+
+    /// <summary>An idle batch writes the outputs again. One whose write fails is refused a checkpoint though the
+    /// last one is of the same tick, so that nobody takes the sinks for whole.</summary>
+    [Fact]
+    public async Task FailedIdleWrite_RefusesACheckpoint_AtTheTickOfTheLast()
+    {
+        var sink = new FakeOutputConnector("totals", OutputMode.Truncate) { FailAt = 2 };
+        var p = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r = await ProgramRunner.CreateAsync(
+            p, [new FakeInputConnector("t", TwoInts(), Versions())], [sink], new SnapshotCheckpointStore(new InMemoryTableFileSystem()), CheckpointPolicy.EveryBatch);
+        await r.RunBatchAsync();
+        await Assert.ThrowsAsync<IOException>(async () => await r.RunBatchAsync());
+        Assert.Equal(4, r.TickCount);
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await r.CheckpointAsync());
+        await r.RunBatchAsync();
+        await r.CheckpointAsync();
+    }
+
     /// <summary>After an output write fails, the sinks are behind the engine: a commit or checkpoint
     /// is refused (it would record cursors past what they hold, and a restart would skip the batch)
     /// until a WriteOutputsAsync succeeds; then the commit goes through and a restart lands on it.</summary>

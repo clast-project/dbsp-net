@@ -664,12 +664,18 @@ public sealed class ProgramRunner
     public async ValueTask CheckpointAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfPoisoned();
-        if (_checkpoint is null || _program.TickCount == _checkpointedTick)
+        if (_checkpoint is null)
         {
             return;
         }
 
+        // Even with nothing new to save: an idle batch writes the outputs too, and one that failed at the tick of
+        // the last checkpoint may have left a sink half-written.
         ThrowIfOutputsBehind();
+        if (_program.TickCount == _checkpointedTick)
+        {
+            return;
+        }
 
         // A snapshot past a changelog change not yet written would drop it from the journal, and a
         // crash before the write would lose it: the sink does not hold it, and no replay brings it back.
@@ -779,8 +785,9 @@ public sealed class ProgramRunner
         }
         catch when (_fault is null && _program.TickCount != before)
         {
-            // A failed read leaves the runner usable, with the ticks before it taken and their outputs not written.
-            _outputsBehind = true;
+            // A failed read leaves the runner usable, with the ticks before it taken and their outputs, if there are
+            // any, not written.
+            _outputsBehind |= _outputs.Count > 0;
             throw;
         }
     }

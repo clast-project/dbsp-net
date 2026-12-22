@@ -35,10 +35,13 @@ internal sealed class MigrationRefusedException(IReadOnlyList<string> reasons)
     public IReadOnlyList<string> Reasons { get; } = reasons;
 }
 
+/// <summary>The migration failed and left something on disk: the message says what, where, and what to do.</summary>
+internal class MigrationLeftFilesException(string message, Exception cause) : IOException(message, cause);
+
 /// <summary>The migrated checkpoint is on disk, whole and verified, but could be neither made durable under
 /// the new directory's name nor safely taken away again.</summary>
 /// <param name="at">Where it is: the new directory, or the temporary one beside it.</param>
-internal sealed class MigrationNotDurableException(string at, string newDir, Exception cause) : IOException(
+internal sealed class MigrationNotDurableException(string at, string newDir, Exception cause) : MigrationLeftFilesException(
     $"'{at}' holds the migrated checkpoint, but it could be neither made durable nor safely removed, so after a power " +
     $"failure it may be damaged{(at == newDir ? "" : $", or be at '{newDir}'")}. Delete it and migrate again. {cause.Message}", cause);
 
@@ -153,8 +156,8 @@ internal static class StateMigration
         }
 
         var (realOld, realNew) = (RealPath(oldDir), RealPath(newDir));
-        if (realNew.Equals(realOld, StringComparison.OrdinalIgnoreCase)
-            || realNew.StartsWith(Path.EndsInDirectorySeparator(realOld) ? realOld : realOld + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        if (realNew.Equals(realOld, StringComparison.Ordinal)
+            || realNew.StartsWith(Path.EndsInDirectorySeparator(realOld) ? realOld : realOld + Path.DirectorySeparatorChar, StringComparison.Ordinal))
         {
             throw Refused($"the new directory '{newDir}' is inside the old one, which is only read");
         }
@@ -170,19 +173,43 @@ internal static class StateMigration
         }
     }
 
-    // The path with every symbolic link (or junction) in it followed. What does not exist stays as it is named.
+    // The path with every symbolic link (or junction) in it followed, and every name as its directory lists it: so
+    // two paths to one directory are equal exactly, whether or not the file system tells case apart. What does not
+    // exist stays as it is named.
     private static string RealPath(string path)
     {
         if (Path.GetDirectoryName(path) is not { } parent)
         {
-            return path; // the root
+            return OperatingSystem.IsWindows() ? path.ToUpperInvariant() : path; // the root
         }
 
-        var here = Path.Combine(RealPath(parent), Path.GetFileName(path));
+        var here = AsListed(RealPath(parent), Path.GetFileName(path));
         var info = new DirectoryInfo(here);
         return info.LinkTarget is not null && info.ResolveLinkTarget(returnFinalTarget: true) is { } target
             ? RealPath(Path.TrimEndingDirectorySeparator(Path.GetFullPath(target.FullName))) // whose own path may hold links
             : here;
+    }
+
+    // A directory's path under the name its parent lists it by, which on a file system that ignores case may differ
+    // from the name it was found by.
+    private static string AsListed(string parent, string name)
+    {
+        var here = Path.Combine(parent, name);
+        if (!Path.Exists(here))
+        {
+            return here;
+        }
+
+        try
+        {
+            var similar = Directory.EnumerateFileSystemEntries(parent).Select(e => Path.GetFileName(e)!)
+                .Where(e => e.Equals(name, StringComparison.OrdinalIgnoreCase)).ToList();
+            return similar.Count == 0 || similar.Contains(name) ? here : Path.Combine(parent, similar[0]);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return here; // a parent that may be passed through but not listed
+        }
     }
 
     // The committed snapshot: its directory, worker count (null: a serial program's; a parallel one's may be 1),
@@ -238,6 +265,16 @@ internal static class StateMigration
     {
         if (!await old.ExistsAsync(WalRecorder.ManifestKey, cancellationToken).ConfigureAwait(false))
         {
+            await foreach (var file in old.ListAsync(string.Empty, cancellationToken).ConfigureAwait(false))
+            {
+                if (CheckpointVerifier.MayHoldWalInput(file.Path, file.Size))
+                {
+                    throw Refused(
+                        $"there are write-ahead log segments ('{file.Path}', ...) but no {WalRecorder.ManifestKey} to say what input they hold, " +
+                        "which may be after the checkpoint");
+                }
+            }
+
             return;
         }
 
@@ -343,9 +380,18 @@ internal static class StateMigration
         catch (Exception e) when (e is not MigrationNotDurableException)
         {
             LocalReadHandles.InvalidateUnder(partial);
-            if (Directory.Exists(partial))
+            try
             {
-                Directory.Delete(partial, recursive: true);
+                if (Directory.Exists(partial))
+                {
+                    LocalFileFaults.Before(LocalFileOp.Delete, partial);
+                    Directory.Delete(partial, recursive: true);
+                }
+            }
+            catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException)
+            {
+                throw new MigrationLeftFilesException(
+                    $"{e.Message} What was written so far could not be removed either ({cleanup.Message}): delete '{partial}'.", e);
             }
 
             throw;

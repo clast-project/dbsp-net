@@ -312,6 +312,23 @@ public sealed class DbspNetEngineTests : IDisposable
         Assert.Equal(2, await MigrateCommand.RunAsync(args, new StringWriter()));
     }
 
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{\"program\":[]}")]
+    [InlineData("{\"program\":[null],\"outputs\":[]}")]
+    [InlineData("{\"program\":[],\"outputs\":[null]}")]
+    [InlineData("{\"program\":[],\"outputs\":[{\"uri\":\"x\"}]}")]
+    [InlineData("{\"program\":[],\"outputs\":[],\"storedViews\":[null]}")]
+    public async Task Migrate_AProgramFileThatIsNotOne_ExitsWith2(string json)
+    {
+        var file = Path.Combine(_root, "bad.json");
+        Directory.CreateDirectory(_root);
+        await File.WriteAllTextAsync(file, json);
+        var said = new StringWriter();
+        Assert.Equal(2, await MigrateCommand.RunAsync([file, "b", "c"], said));
+        Assert.Contains("cannot read the program", said.ToString(), StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task Checkpoint_NeedsADeployedProgram_AndASnapshotDirectory()
     {
