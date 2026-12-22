@@ -89,8 +89,6 @@ Bounded-memory mode (docs/design-bounded-memory.md) is `DBSPNET_SPILL=on`,
 | `DBSPNET_READ_HANDLES` | 512 | Read file handles kept open (LRU). |
 | `DBSPNET_RUN_COMPRESSION` | zstd | Run-file block codec: zstd, lz4 (faster, larger) or none. Readers decode all three. |
 | `DBSPNET_OUTPUT_NATIVE` | auto | A view's full write from its blocks builds its batches in native Arrow buffers (on) or managed ones (auto, off). Since issue #71 a full write is streamed one batch at a time, so auto is managed (docs/design-memory-limits.md §7). |
-| `DBSPNET_OUTPUT_NATIVE_FACTOR` | 1.25 | In a cgroup, auto builds a view's output native only when its estimated size times this, plus `DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB`, fits the cgroup's free room (`memory.max` less `memory.current` less `inactive_file`); else managed (docs/design-memory-limits.md, D2). 1 to 100. **No effect since issue #71** (auto is managed); to be removed. |
-| `DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB` | 256 | The fixed part of that margin, in MiB. Sized for the 64 GiB Mac, not measured. **No effect since issue #71**; to be removed. |
 
 ## Test
 

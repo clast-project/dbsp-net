@@ -445,15 +445,12 @@ Phase 2; `tests/DbspNet.Tests/Persistence/CrashLoops`):
   `/recover`. The exception within the exception: a parallel program's output decode runs as a
   data-parallel job on the workers, and one that runs out of memory has aborted them and poisoned
   the circuit already (`Phase` `DataParallelJob`), so the runner is poisoned too.
-- **Native output in a container** (D2). A view's first or truncate write from its blocks builds
-  the whole view's Arrow buffers before the sink sees them, natively under an explicit heap limit.
-  Inside a cgroup v2 with a `memory.max`, each such build decides again: native only when the
-  view's resident-bytes estimate × `DBSPNET_OUTPUT_NATIVE_FACTOR` (1.25) +
-  `DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB` (256, sized for the 64 GiB Mac) fits `memory.max` less the
-  working set (`memory.current` less `inactive_file`); else managed, where a view that does not fit
-  is a managed out-of-memory, the budget error above, rather than a kernel kill. The check is racy
-  and narrows the window for a kill; streaming output to the sink (#71) is what closes it. At
-  startup the server warns (stderr, and `/stats` `memoryLimitWarning`) when an explicit heap limit,
+- **Output in a container** (D2, issue #71). A view's first write from its blocks streams to the
+  sink one batch at a time (up to 1M rows or 64 MiB of Arrow), in managed buffers reused batch
+  after batch, so it holds one batch and the row index it builds, and runs out of memory, if at
+  all, as the managed budget error above rather than a kernel kill. A first write by rows (when the
+  view cannot be read from its blocks) and every truncate write still build the whole view, in
+  Apache.Arrow's native buffers. At startup the server warns (stderr, and `/stats` `memoryLimitWarning`) when an explicit heap limit,
   or the `DBSPNET_MEMORY_LIMIT_MIB` pressure threshold, is above 85% of `memory.max`.
 - **Checkpoint and restore markers** (D5). The checkpoint store writes `checkpoint-in-progress`
   (tick, time, pid) at its root, beside `current.txt`, before a checkpoint, and removes it in a

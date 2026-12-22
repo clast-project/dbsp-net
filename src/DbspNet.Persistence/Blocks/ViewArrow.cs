@@ -321,52 +321,7 @@ internal static class ViewArrow
     /// </summary>
     internal static bool Native => NativeOverride.Value ?? Core.Configuration.DbspNetSettings.Current.OutputNative ?? false;
 
-    private static readonly bool HeapLimit = Core.Configuration.CgroupMemory.HeapHardLimitSet();
-
     private static readonly AsyncLocal<bool?> NativeOverride = new();
-
-    /// <summary>
-    /// Whether one view's output, of an estimated <paramref name="estimateBytes"/> (its resident-bytes
-    /// estimate, docs/design-memory-limits.md D4), is built native (D2). As <see cref="Native"/>, except that
-    /// inside a cgroup with a memory limit the automatic choice is native only when the estimate times
-    /// <c>DBSPNET_OUTPUT_NATIVE_FACTOR</c>, plus <c>DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB</c>, fits the cgroup's
-    /// free room now; otherwise managed, where a view that does not fit is a managed out-of-memory (a clean
-    /// budget error) rather than a kernel kill. An explicit on or off is not second-guessed.
-    /// </summary>
-    internal static bool NativeFor(long estimateBytes)
-    {
-        var settings = Core.Configuration.DbspNetSettings.Current;
-        return NativeFor(
-            estimateBytes, NativeOverride.Value ?? settings.OutputNative, HeapLimitOverride.Value ?? HeapLimit, Core.Configuration.CgroupMemory.Directory,
-            settings.OutputNativeFactor, settings.OutputNativeHeadroomMib << 20);
-    }
-
-    /// <summary><see cref="NativeFor(long)"/> with its inputs given (tests).</summary>
-    internal static bool NativeFor(long estimateBytes, bool? forced, bool heapLimit, string? cgroup, double factor, long headroomBytes)
-    {
-        if (forced is { } choice)
-        {
-            return choice;
-        }
-
-        if (!heapLimit)
-        {
-            return false;
-        }
-
-        return Core.Configuration.CgroupMemory.NativeFits(cgroup, estimateBytes, factor, headroomBytes) ?? true;
-    }
-
-    private static readonly AsyncLocal<bool?> HeapLimitOverride = new();
-
-    /// <summary>Whether a heap hard limit is set, as <see cref="NativeFor(long)"/> sees it, in the current async
-    /// context until disposed (tests: the runtime's own setting cannot change in process).</summary>
-    internal static IDisposable UseHeapLimit(bool set)
-    {
-        var previous = HeapLimitOverride.Value;
-        HeapLimitOverride.Value = set;
-        return new Restore(() => HeapLimitOverride.Value = previous);
-    }
 
     /// <summary><see cref="Native"/> in the current async context until disposed (tests).</summary>
     internal static IDisposable UseNative(bool native)

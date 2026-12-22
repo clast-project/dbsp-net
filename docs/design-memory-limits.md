@@ -11,7 +11,7 @@ built (2026-12-18): D2, D5 and the output-write budget error** (§6.4). **PR 3 b
 (§6.5): a real out-of-memory in a step, a checkpoint and a restore under a heap limit, the Linux cgroup gate and
 the deliberate-kill recovery test in PR CI, and the mutants. **D2's window, issue #71 (§7):** decided 2026-12-21;
 engineered-wood 0.5.0 (PR #111, merged 2026-12-22) and a view's first write from its blocks streamed one batch at
-a time, managed (PR 2, 2026-12-22). Survey taken 2026-12-17 on `main` @ `1610d4a`; Feldera read at
+a time, managed, with `NativeFor` and its knobs deleted after the A/B (PR 2, 2026-12-22, §7.4). Survey taken 2026-12-17 on `main` @ `1610d4a`; Feldera read at
 `origin/main` @ `78afc9077`. §1 describes the code before the build, with corrections the build made
 marked as such.
 
@@ -593,7 +593,9 @@ names, where the markers live, and that a W>1 output decode's out-of-memory pois
   `memoryLimitWarning` (null when there is none). An embedding host reads `CgroupMemory.StartupWarning`.
 
 **D2, the write-time decision** (`ViewArrow.NativeFor`, called by `ProgramRunner.WriteIncrementalAsync`
-before each `ViewArrow.TryBuild`).
+before each `ViewArrow.TryBuild`). *(Deleted by issue #71's PR 2, 2026-12-22, with its two knobs: a full write
+from blocks streams one batch at a time into managed buffers, so there is no whole-view native build left to
+size. §7.4.)*
 
 - In order: a test override, then `DBSPNET_OUTPUT_NATIVE=on|off` (an explicit choice is not
   second-guessed), then managed without a heap hard limit (as before), then, inside a cgroup with a
@@ -982,6 +984,45 @@ row-to-Arrow source, which is separate work (a later PR; they can stream through
   the retry writes the view); an empty view (a write of no batches commits the truncate alone). Mutants in
   `tests/mutants/memory.toml` (`stream-*`).
 
-**Not built here:** the row path's first write and truncate writes (whole-view native still, §7.1); deleting
-`NativeFor` and its knobs waits for the A/B (decision 3).
+**Not built here:** the row path's first write and truncate writes (whole-view native still, §7.1).
+
+### 7.4 The A/B (2026-12-22)
+
+TPC-DI SF=3 W=12 in a Linux container on the M4 (ivm-bench's harness limits: 12 CPUs, 26 GB, DATAS off; server GC,
+`gcConcurrent=0`) with an explicit `GCHeapHardLimit` of 10 GiB, three batches, five rounds of three arms
+interleaved (`~/tpcdi-ab/stream71-ab.sh`). main is `97d75fe3` (whole-view build, native under the limit); managed
+and native are this branch, native with `DBSPNET_OUTPUT_NATIVE=on`. Peak RSS is the test host's, sampled every
+~150 ms by a loop in the container, cut to batch 1's output write by the harness's `PHASES` timestamps. Every run
+of every arm wrote 28 files and the same digests.
+
+**First run: streaming cost 26% of output time,** in both branch arms (b1 output 1493 ms on main against 1884
+managed and 1899 native), so it was the stream, not the buffers. The output trace put it in the row index of the
+two views written in more than one batch (dim_trade 2 batches, 122 → 436 ms; fact_holdings 4, 128 → 439 ms;
+every one-batch view unchanged): workers read in turn gave every batch the whole hash range, so each batch was a
+run of its own and the index compacted them as they came. Also, each stream allocated its entry arrays at the 1M-row
+limit, 12 MiB a view (Arrow-side allocation 356 → 592 MiB). Fixed in `f89a4511`: the stream merges the workers in
+hash order and each batch's keys extend one run (§7.3); the entries and buffers are shared across views.
+
+**Second run** (median of 5):
+
+| batch 1 | main | managed | native |
+|---|---|---|---|
+| output | 1282 ms | 1344 ms | 1374 ms |
+| output's row index | 348 ms / 668 MiB | 289 ms / 660 MiB | 290 ms / 660 MiB |
+| Arrow + entries allocated | 356 MiB | 410 MiB | 269 MiB managed |
+| GC pause (whole batch) | 1927 ms | 1836 ms | 1794 ms |
+| peak RSS in the output write | 10.78 GB | **10.60 GB** | 10.65 GB |
+| peak RSS, the whole run | 11.00 GB | 10.68 GB | 10.65 GB |
+| drain | 8.37 s | 8.29 s | 8.12 s |
+
+- Output time is within noise of main (main 1239–1378 ms, managed 1159–1363 ms), and managed is a little faster
+  than native.
+- Peak RSS is set by the heap limit in every arm. Streaming takes ~180 MiB off the output write's peak, and managed
+  is lower than native.
+- At SF=3 only two views exceed one batch, so the whole-view memory streaming removes is small here; it grows with
+  the largest view.
+
+**Decision 3 applied:** output is managed. `ViewArrow.NativeFor`, `CgroupMemory.NativeFits`,
+`DBSPNET_OUTPUT_NATIVE_FACTOR` and `DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB` are deleted (docs/removed-settings.md);
+`DBSPNET_OUTPUT_NATIVE=on` stays, for native batches.
 

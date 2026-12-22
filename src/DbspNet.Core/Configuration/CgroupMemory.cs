@@ -7,8 +7,8 @@ namespace DbspNet.Core.Configuration;
 
 /// <summary>
 /// The process's cgroup v2 memory limit, read from its files (docs/design-memory-limits.md, D2): a
-/// startup check that an explicit heap limit leaves the container room, and the free room a native
-/// output build may take. Linux only; outside a cgroup with a numeric <c>memory.max</c> every answer is
+/// startup check that an explicit heap limit leaves the container room, and the room left in the cgroup
+/// (the crash-loop tests' memory children). Linux only; outside a cgroup with a numeric <c>memory.max</c> every answer is
 /// "nothing to say", and the callers behave as before.
 /// </summary>
 /// <remarks>
@@ -115,23 +115,6 @@ public static class CgroupMemory
 
         var inactive = ReadStat(directory, "inactive_file") ?? 0;
         return max - Math.Max(0, current - inactive);
-    }
-
-    /// <summary>
-    /// Whether a native output of an estimated <paramref name="estimateBytes"/> fits the cgroup at
-    /// <paramref name="directory"/> with D2's margin: estimate × <paramref name="factor"/> +
-    /// <paramref name="headroomBytes"/> must be at most the free room. Null outside a limited cgroup
-    /// (nothing to decide).
-    /// </summary>
-    internal static bool? NativeFits(string? directory, long estimateBytes, double factor, long headroomBytes)
-    {
-        if (FreeRoom(directory) is not { } room)
-        {
-            return null;
-        }
-
-        var need = (estimateBytes * factor) + headroomBytes;
-        return need <= room;
     }
 
     /// <summary>The cgroup's <c>memory.max</c> in bytes; null for <c>max</c> (no limit), a missing file or an
