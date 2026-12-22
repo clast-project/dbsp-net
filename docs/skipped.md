@@ -483,7 +483,8 @@ reflect that shape, not a backlog.
   moment form is the only one that inverts under arbitrary signed retraction
   (Welford's online update can't remove an arbitrary element), at the cost of
   floating-point cancellation, guarded by clamping negative variance to zero.
-  Result is nullable DOUBLE; empty/all-NULL → NULL, and the sample forms are
+  Result is nullable DOUBLE, a DECIMAL argument read as its DOUBLE (the resolver
+  casts it); empty/all-NULL → NULL, and the sample forms are
   also NULL for a single row (`n < 2`). Bare `STDDEV`/`VARIANCE` are the SAMPLE
   forms, matching PostgreSQL/Spark/DuckDB (the ivm-bench participants).
   Structural + spine + batch-oracle; the typed fast path falls back to
@@ -912,7 +913,8 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   `MD5` (32-char lowercase hex over the UTF-8 bytes, PG/Spark-compatible) and
   `CONCAT_WS(sep, …)` (separator-join skipping NULL values; NULL sep → NULL)
   are structural-only.
-  `LN`/`LOG`/`EXP` cast the operand to DOUBLE in the resolver; the
+  `LN`/`LOG`/`EXP` cast the operand to DOUBLE in the resolver, and so do
+  `POWER` and `SQRT` a DECIMAL operand; the
   multi-arg string functions and the temporal functions fall back from the
   typed-row fast path to the structural compile (matching temporal
   arithmetic / comparison behaviour).

@@ -216,6 +216,34 @@ replace = "results[i] = null;"
 tests   = "FullyQualifiedName~RandomProgramFindingsTests.WindowCount_OverAFrameOfZeroWeight"
 expect  = "killed"
 
+# The variance aggregates summed Convert.ToDouble of a DECIMAL's CLR value, an InvalidCastException; the
+# resolver casts a DECIMAL argument to DOUBLE (Plan/Resolver.cs).
+[[mutant]]
+id      = "stddev-reads-the-decimal-clr-value"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "? BuiltinScalarFunctions.DecimalAsDouble(value)"
+replace = "? value"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalDoubleFunctionTests"
+expect  = "killed"
+
+# POWER and SQRT converted a DECIMAL's CLR value to double, which does not compile
+# (Expressions/BuiltinScalarFunctions.cs).
+[[mutant]]
+id      = "power-reads-the-decimal-clr-value"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "\"power\", [DecimalAsDouble(args[0]), DecimalAsDouble(args[1])],"
+replace = "\"power\", [args[0], args[1]],"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalDoubleFunctionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sqrt-reads-the-decimal-clr-value"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "\"sqrt\", [DecimalAsDouble(args[0])],"
+replace = "\"sqrt\", [args[0]],"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalDoubleFunctionTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Typed aggregators (Compiler/TypedSqlAggregators.cs: the trace-backed ones)
 
