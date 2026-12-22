@@ -354,6 +354,15 @@ replace = "body = Expression.Constant(true);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CountArgumentErrorTests"
 expect  = "killed"
 
+# x IS [NOT] NULL of a NOT NULL x that may raise ((i / z) IS NULL) evaluates x on the typed paths too.
+[[mutant]]
+id      = "is-null-skips-a-raising-operand"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = "? Expression.Block(operand, constant)"
+replace = "? constant"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CountArgumentErrorTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Three-valued logic (TypeSystem/ThreeValuedLogic.cs, called by both expression compilers)
 
