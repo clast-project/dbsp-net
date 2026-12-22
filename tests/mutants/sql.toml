@@ -969,6 +969,18 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SemiJoinWeightPositivityTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# Common types (Plan/TypeInference.cs)
+
+# The common type of two DECIMALs was the larger precision with the larger scale, which may hold neither.
+[[mutant]]
+id      = "decimal-common-type-max-precision"
+file    = "src/DbspNet.Sql/Plan/TypeInference.cs"
+find    = "var integerDigits = Math.Max(da.Precision - da.Scale, db.Precision - db.Scale);"
+replace = "var integerDigits = Math.Max(da.Precision, db.Precision) - scale;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalCommonTypeTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Parallel compile (Compiler/PlanToCircuit.cs)
 
 # The blockers walk takes each CTE once: walked per read, the step's read of a recursive CTE leads

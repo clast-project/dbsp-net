@@ -200,13 +200,25 @@ internal static class TypeInference
         _ => 0,
     };
 
+    /// <summary>
+    /// The common type of a DECIMAL and a DECIMAL or an integer. Two DECIMALs get the larger
+    /// scale and room for the larger integer part, so the type holds both:
+    /// <c>DECIMAL(5,2)</c> and <c>DECIMAL(4,3)</c> make <c>DECIMAL(6,3)</c> (Calcite's least
+    /// restrictive type, and SQL Server's and DuckDB's). Past 38 digits no DECIMAL holds both; the
+    /// precision stops at 38 and the larger scale is kept, so a value whose integer part does not fit
+    /// fails the step. An integer beside a DECIMAL(p, s) makes a DECIMAL(38, s).
+    /// </summary>
     private static SqlDecimalType CombineDecimal(SqlType a, SqlType b, bool nullable)
     {
-        var pa = a is SqlDecimalType da ? da.Precision : 38;
-        var sa = a is SqlDecimalType da2 ? da2.Scale : 0;
-        var pb = b is SqlDecimalType db ? db.Precision : 38;
-        var sb = b is SqlDecimalType db2 ? db2.Scale : 0;
-        return new SqlDecimalType(Math.Max(pa, pb), Math.Max(sa, sb), nullable);
+        if (a is SqlDecimalType da && b is SqlDecimalType db)
+        {
+            var scale = Math.Max(da.Scale, db.Scale);
+            var integerDigits = Math.Max(da.Precision - da.Scale, db.Precision - db.Scale);
+            return new SqlDecimalType(Math.Min(integerDigits + scale, 38), scale, nullable);
+        }
+
+        var dec = a as SqlDecimalType ?? (SqlDecimalType)b;
+        return new SqlDecimalType(38, dec.Scale, nullable);
     }
 
     /// <summary>
