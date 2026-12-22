@@ -236,7 +236,7 @@ role of Feldera's pipeline manager.
 
 ```
 docker build -f src/DbspNet.Server/Dockerfile -t dbspnet-server \
-  --build-arg SOURCE_COMMIT="$(git describe --always --match= --abbrev=40 --dirty)" .   # listens on :8080
+  --build-arg SOURCE_COMMIT="$(scripts/source-commit.sh)" .   # listens on :8080
 ```
 
 `SOURCE_COMMIT` is the build a checkpoint is stamped with; only the same build restores it

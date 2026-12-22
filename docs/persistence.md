@@ -299,7 +299,8 @@ is one of:
 
 Builds are deterministic, so rebuilding the same source at the same path keeps the hash, and a dirty build
 restores its own checkpoints. The server image has no `.git` to ask; pass
-`--build-arg SOURCE_COMMIT="$(git describe --always --match= --abbrev=40 --dirty)"`.
+`--build-arg SOURCE_COMMIT="$(scripts/source-commit.sh)"`, which marks
+untracked engine files too (`git describe --dirty` does not).
 
 *The development override.* `DBSPNET_ACCEPT_STAMP='<stamp>'` restores a snapshot another build wrote. It
 must name exactly the recorded stamp, which the refusal quotes, so a value left set accepts nothing else.

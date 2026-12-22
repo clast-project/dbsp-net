@@ -22,7 +22,7 @@
        assembly which commit it is built from and whether anything the engine is built from differs from it.
          -p:DbspNetRelease=1.2.0     a release build (ignored unless the source is clean)
          -p:DbspNetCommit=<commit>   the commit, for a build without .git (src/DbspNet.Server/Dockerfile);
-                                     "-dirty" at its end, as `git describe` puts it, marks changes
+                                     "-dirty" at its end, as scripts/source-commit.sh puts it, marks changes
        With neither a commit nor a .git at the repository's root, the stamp is a hash of the assemblies. -->
   <Target Name="RecordSourceState" BeforeTargets="GetAssemblyAttributes" Condition="'$(DesignTimeBuild)' != 'true'">
     <PropertyGroup>

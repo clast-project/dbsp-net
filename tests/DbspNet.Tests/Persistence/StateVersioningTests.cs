@@ -235,7 +235,18 @@ public sealed class StateVersioningTests : IDisposable
         var stdout = child.StandardOutput.ReadToEndAsync();
         var stderr = child.StandardError.ReadToEndAsync();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
-        await child.WaitForExitAsync(timeout.Token);
+        try
+        {
+            await child.WaitForExitAsync(timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancelling only stops the wait: the child would go on using the directory the test deletes.
+            child.Kill(entireProcessTree: true);
+            await child.WaitForExitAsync(CancellationToken.None);
+            Assert.Fail($"the child did not end within 120 s; stderr: {await stderr}");
+        }
+
         Assert.True(child.ExitCode == 0, $"exit {child.ExitCode}: {await stderr}");
         Assert.Equal(expected, (await stdout).Trim());
         Assert.Contains("(1, 3, 7, big, 3)", expected, StringComparison.Ordinal);

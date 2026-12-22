@@ -3,7 +3,7 @@
 # restored from nuget.org during `dotnet publish` (no git submodule needed):
 #
 #   docker build -f src/DbspNet.Server/Dockerfile -t dbspnet-server \
-#     --build-arg SOURCE_COMMIT="$(git describe --always --match= --abbrev=40 --dirty)" .
+#     --build-arg SOURCE_COMMIT="$(scripts/source-commit.sh)" .
 #
 # SOURCE_COMMIT is what a checkpoint records as the build that wrote it (.git is not in the build
 # context). Without it the image is stamped with a hash of its assemblies: a rebuild from the same
