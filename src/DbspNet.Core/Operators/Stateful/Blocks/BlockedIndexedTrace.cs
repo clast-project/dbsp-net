@@ -566,11 +566,12 @@ internal sealed class BlockedIndexedTrace
     /// already carry, cut into blocks by bytes and entries without splitting a hash, and copied
     /// without decoding. The
     /// entries must be distinct (key, value) pairs. False, with nothing changed, when the format
-    /// cannot gather: integrate rows instead.
+    /// cannot gather: integrate rows instead. The first <paramref name="count"/> entries of the arrays are
+    /// read (all of them by default); they are not kept, so the caller may reuse the arrays.
     /// </summary>
-    internal bool IntegrateGathered(ITraceBlock[] sources, int[] indexes, long[] values)
+    internal bool IntegrateGathered(ITraceBlock[] sources, int[] indexes, long[] values, int count = -1)
     {
-        var count = indexes.Length;
+        count = count < 0 ? indexes.Length : count;
         if (count == 0)
         {
             return true;

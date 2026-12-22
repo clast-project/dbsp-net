@@ -699,8 +699,9 @@ public sealed class ParallelCircuit : IDisposable
     /// §6.3): the budget error over every worker, without poisoning or dropping stream values. Null after a hang
     /// (an abandoned worker may still be running in its replica) or when even the exception could not be allocated.
     /// </summary>
-    internal DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes) =>
-        _hang is null ? MemoryBudget.OutputExceeded(oom, view, viewBytes, _replicas, _budgetReport) : null;
+    internal DbspMemoryBudgetException? OutputBudgetExceeded(
+        OutOfMemoryException oom, string view, long viewBytes, (int Batch, int Rows, long Bytes) writingBatch = default) =>
+        _hang is null ? MemoryBudget.OutputExceeded(oom, view, viewBytes, writingBatch, _replicas, _budgetReport) : null;
 
     /// <summary>The stateful operators' resident-bytes estimates summed over the workers, largest first
     /// (docs/design-memory-limits.md, D4). Read between steps only.</summary>

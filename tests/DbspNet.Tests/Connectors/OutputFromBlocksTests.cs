@@ -92,16 +92,26 @@ public sealed class OutputFromBlocksTests : IDisposable
         return dir;
     }
 
-    // native: the batches' buffers from Arrow's native allocator (as under a GC heap limit) or managed.
+    // native: the batches' buffers from Arrow's native allocator, or managed and reused. batchRows / batchBytes:
+    // the stream's batch limits (issue #71): 0 the defaults (one batch per view here); 1 row, so an entry of
+    // count n is cut across n batches; 7 rows, batches ending mid-run; 1 byte, every row its own batch by bytes.
     [Theory]
-    [InlineData(1, 1, false)]
-    [InlineData(2, 1, true)]
-    [InlineData(1, 3, true)]
-    [InlineData(2, 3, false)]
-    public async Task AFullWriteFromBlocks_LeavesTheSameTableAsTheRowPath_AndIncrementalBatchesCarryOn(int seed, int workers, bool native)
+    [InlineData(1, 1, false, 0, 0L)]
+    [InlineData(2, 1, true, 0, 0L)]
+    [InlineData(1, 3, true, 0, 0L)]
+    [InlineData(2, 3, false, 0, 0L)]
+    [InlineData(3, 1, false, 1, 0L)]
+    [InlineData(4, 3, false, 7, 0L)]
+    [InlineData(5, 3, true, 7, 0L)]
+    [InlineData(6, 1, false, 0, 1L)]
+    public async Task AFullWriteFromBlocks_LeavesTheSameTableAsTheRowPath_AndIncrementalBatchesCarryOn(
+        int seed, int workers, bool native, int batchRows, long batchBytes)
     {
         using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 8, blockEntries: 4, view: true);
         using var buffers = DbspNet.Persistence.Blocks.ViewArrow.UseNative(native);
+        using var limits = batchRows > 0 || batchBytes > 0
+            ? DbspNet.Persistence.Blocks.ViewArrow.UseBatchLimits(batchRows > 0 ? batchRows : 1 << 20, batchBytes > 0 ? batchBytes : 64L << 20)
+            : null;
         var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
         var live = new List<object?[]>();
         var rng = new Random(seed);
@@ -128,6 +138,15 @@ public sealed class OutputFromBlocksTests : IDisposable
             // The first batch's write is the full one: every view from blocks, none by rows.
             Assert.Equal(Views.Length, fromBlocks.Runner.ViewBlockWrites);
             Assert.Equal(0, fromRows.Runner.ViewBlockWrites);
+            Assert.Equal(0, fromBlocks.Runner.ViewBlockFallbacks);
+            if (batch == 0)
+            {
+                Assert.Equal(native, fromBlocks.Runner.LastViewBuildNative);
+                if (batchRows > 0 || batchBytes > 0)
+                {
+                    Assert.True(fromBlocks.Runner.LastViewBlockBatches > 1, $"batches {fromBlocks.Runner.LastViewBlockBatches}");
+                }
+            }
             versions.Add(NextVersion(rng, live, 15));
         }
 
@@ -138,115 +157,204 @@ public sealed class OutputFromBlocksTests : IDisposable
     }
 
     /// <summary>
-    /// docs/design-memory-limits.md, D2: under a heap hard limit inside a cgroup, each full write from blocks
-    /// decides native or managed from the view's resident-bytes estimate and the cgroup's free room now (fake
-    /// <c>memory.*</c> files). Room for the margin alone (256 MiB, no view) is not enough for a view: managed.
-    /// Ample room: native. Either way the table is the same.
+    /// Issue #71: a full write holds one batch. The managed buffers it reuses grow to the largest batch, not to the
+    /// view: written 3 rows at a time, a view's write holds a small fraction of what the same write in one batch
+    /// holds. Both leave the same table.
+    /// </summary>
+    [Fact]
+    public async Task AStreamedWrite_ReusesOneBatchsBuffers()
+    {
+        using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 8, blockEntries: 4, view: true);
+        using var managed = DbspNet.Persistence.Blocks.ViewArrow.UseNative(false);
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
+        var live = new List<object?[]>();
+        versions.Add(NextVersion(new Random(11), live, 200));
+
+        long Held(ProgramRunner r) => r.LastOutputBufferBytes;
+        var (whole, wholeOutputs) = await Runner("whole", versions, workers: 1);
+        await whole.RunBatchAsync();
+        long streamedHeld;
+        ProgramRunner streamed;
+        List<IOutputConnector> streamedOutputs;
+        using (DbspNet.Persistence.Blocks.ViewArrow.UseBatchLimits(3, 64L << 20))
+        {
+            (streamed, streamedOutputs) = await Runner("streamed", versions, workers: 1);
+            await streamed.RunBatchAsync();
+            streamedHeld = Held(streamed);
+        }
+
+        // The last view written (grp) in 3-row batches against one batch.
+        Assert.Equal(1, whole.LastViewBlockBatches);
+        Assert.True(streamed.LastViewBlockBatches > 10, $"batches {streamed.LastViewBlockBatches}");
+        Assert.True(streamedHeld > 0 && streamedHeld * 8 < Held(whole), $"held {streamedHeld} streamed vs {Held(whole)} whole");
+        foreach (var view in Views)
+        {
+            Assert.True(Same(await ReadSink(Dir("whole", view)), await ReadSink(Dir("streamed", view))), view);
+        }
+
+        foreach (var o in wholeOutputs.Concat(streamedOutputs))
+        {
+            await o.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// Issue #71: a view found unreadable from its blocks after batches were written (a negative count on some worker,
+    /// simulated at the second batch) is written by rows instead, as a first write. The abandoned session's files are
+    /// deleted, not left behind uncommitted, and the table is the row path's, as are the incremental batches after it.
     /// </summary>
     [Theory]
     [InlineData(1)]
     [InlineData(3)]
-    public async Task InACgroup_EachFullWrite_DecidesNativeFromTheViewsEstimate(int workers)
+    public async Task ARefusalPartWay_AbandonsTheStreamedWrite_AndWritesByRows(int workers)
     {
         using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 8, blockEntries: 4, view: true);
-        using var limit = DbspNet.Persistence.Blocks.ViewArrow.UseHeapLimit(true);
-        var cgroup = Path.Combine(_root, "cgroup");
-        Directory.CreateDirectory(cgroup);
-        using var dir = DbspNet.Core.Configuration.CgroupMemory.UseDirectory(cgroup);
-        const long max = 8L << 30;
-        void Room(long bytes)
+        using var limits = DbspNet.Persistence.Blocks.ViewArrow.UseBatchLimits(5, 64L << 20);
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
+        var live = new List<object?[]>();
+        var rng = new Random(21);
+        versions.Add(NextVersion(rng, live, 60));
+        var fromBlocks = await Runner("refused", versions, workers);
+        var fromRows = await Runner("rows", versions, workers);
+        fromRows.Runner.ViewBlocks = false;
+        var batchesSeen = 0;
+        fromBlocks.Runner.BeforeViewBatch = (_, _) => batchesSeen++;
+        using (DbspNet.Persistence.Blocks.ViewArrow.UseRefusalAtBatch(2))
         {
-            File.WriteAllText(Path.Combine(cgroup, "memory.max"), max.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            File.WriteAllText(Path.Combine(cgroup, "memory.current"), (max - bytes).ToString(System.Globalization.CultureInfo.InvariantCulture));
+            await fromBlocks.Runner.RunBatchAsync();
         }
 
-        var headroom = DbspNet.Core.Configuration.DbspNetSettings.Current.OutputNativeHeadroomMib << 20;
-        long bagBytes = 0, bagEstimate = 0;
-        foreach (var (room, native) in new[] { (headroom + 1, false), (4L << 30, true) })
+        await fromRows.Runner.RunBatchAsync();
+        Assert.Equal(Views.Length, fromBlocks.Runner.ViewBlockFallbacks);
+        Assert.Equal(0, fromBlocks.Runner.ViewBlockWrites);
+        Assert.Equal(Views.Length, batchesSeen); // each view's first batch went to its session before the refusal
+        for (var batch = 0; batch < 3; batch++)
         {
-            Room(room);
-            var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
-            var live = new List<object?[]>();
-            var rng = new Random(7);
-            versions.Add(NextVersion(rng, live, 40));
-            var arm = native ? "native" : "managed";
-            var (runner, outputs) = await Runner(arm, versions, workers);
-            await runner.RunBatchAsync();
-            Assert.Equal(Views.Length, runner.ViewBlockWrites);
-            Assert.Equal(native, runner.LastViewBuildNative);
-
-            // The decision is given the estimate times the build's weight expansion: the bag's rows have
-            // multiplicities above one, and each copy is a row of the output. The expansion is byte-weighted:
-            // each row's Arrow bytes (s: a 4-byte offset and its UTF-8 bytes; k: 4) times its count.
-            // The view's bytes count its spilled blocks: under forced spilling it may hold none in memory (#89).
-            var (viewBytes, expansion, estimate, _) = runner.ViewBuildEstimates["bag"];
-            Assert.True(viewBytes > 0, $"bag bytes {viewBytes}");
-            bagBytes = viewBytes;
-            bagEstimate = estimate;
-            Assert.True(expansion > 1, $"bag expansion {expansion}");
-            Assert.Equal((long)(viewBytes * expansion), estimate);
-            if (workers == 1)
+            foreach (var view in Views)
             {
-                var bag = runner.Program!.Outputs["bag"].CurrentView;
-                double once = 0, weighted = 0;
-                long copies = 0;
-                foreach (var (row, w) in bag)
-                {
-                    var bytes = 8 + (row[0] is { } s ? System.Text.Encoding.UTF8.GetByteCount(s.ToString()!) : 0);
-                    once += bytes;
-                    weighted += bytes * w.Value;
-                    copies += w.Value;
-                }
-
-                Assert.Equal(weighted / once, expansion, 9);
-                Assert.NotEqual((double)copies / bag.Count, expansion, 9);
+                var a = await ReadSink(Dir("refused", view));
+                Assert.True(Same(a, await ReadSink(Dir("rows", view))), $"batch {batch} view {view}: {Show(a)}");
+                Assert.Empty(await UncommittedFiles(Dir("refused", view)));
             }
 
-            foreach (var o in outputs)
-            {
-                await o.DisposeAsync();
-            }
-
-            runner.ParallelProgram?.Dispose();
+            versions.Add(NextVersion(rng, live, 15));
+            await fromBlocks.Runner.RunBatchAsync();
+            await fromRows.Runner.RunBatchAsync();
         }
 
+        foreach (var o in fromBlocks.Outputs.Concat(fromRows.Outputs))
+        {
+            await o.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// Issue #71 and docs/design-memory-limits.md §6.3: an out-of-memory part way through a streamed full write is the
+    /// output write's budget error, which names the batch in flight and poisons nothing. The session is abandoned:
+    /// nothing is committed and its files are deleted. The next batch writes the whole view again, and the table is
+    /// the row path's.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task AnOutOfMemoryPartWay_IsTheBudgetError_LeavesNoFiles_AndTheRetryWritesTheView(int workers)
+    {
+        using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 8, blockEntries: 4, view: true);
+        using var limits = DbspNet.Persistence.Blocks.ViewArrow.UseBatchLimits(5, 64L << 20);
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
+        var live = new List<object?[]>();
+        var rng = new Random(31);
+        versions.Add(NextVersion(rng, live, 60));
+        var fromBlocks = await Runner("oom", versions, workers);
+        var fromRows = await Runner("rows", versions, workers);
+        fromRows.Runner.ViewBlocks = false;
+        var armed = true;
+        fromBlocks.Runner.BeforeViewBatch = (view, batch) =>
+        {
+            if (armed && view == "bag" && batch == 3)
+            {
+                armed = false;
+#pragma warning disable CA2201 // an injected out-of-memory, as the memory-limit tests raise
+                throw new OutOfMemoryException("injected: out of memory building a batch");
+#pragma warning restore CA2201
+            }
+        };
+
+        var e = await Assert.ThrowsAsync<DbspNet.Core.Circuit.DbspMemoryBudgetException>(async () => await fromBlocks.Runner.RunBatchAsync());
+        Assert.Equal(DbspNet.Core.Circuit.MemoryBudgetPhase.OutputWrite, e.Phase);
+        Assert.Equal("bag", e.View);
+        Assert.Contains("In flight: batch 3 of its full write", e.Message, StringComparison.Ordinal);
+        Assert.Contains("5 rows", e.Message, StringComparison.Ordinal);
+        Assert.Contains("one batch at a time", e.Message, StringComparison.Ordinal);
+        Assert.False(fromBlocks.Runner.Poisoned);
+
+        // The bag's session was abandoned: no commit names its rows, and the files it wrote are gone.
+        Assert.Empty(await ReadSink(Dir("oom", "bag")));
+        Assert.Empty(await UncommittedFiles(Dir("oom", "bag")));
+
+        // The retry, with memory: every view's sink equals the row path's.
+        await fromRows.Runner.RunBatchAsync();
+        versions.Add(NextVersion(rng, live, 15));
+        await fromBlocks.Runner.RunBatchAsync();
+        await fromRows.Runner.RunBatchAsync();
         foreach (var view in Views)
         {
-            Assert.True(Same(await ReadSink(Dir("native", view)), await ReadSink(Dir("managed", view))), view);
+            Assert.True(Same(await ReadSink(Dir("oom", view)), await ReadSink(Dir("rows", view))), view);
+            Assert.Empty(await UncommittedFiles(Dir("oom", view)));
         }
 
-        // Room for the bag's estimate counted once, not for its expanded rows: managed.
-        var factor = DbspNet.Core.Configuration.DbspNetSettings.Current.OutputNativeFactor;
-        Room(headroom + (long)(factor * (bagBytes + bagEstimate) / 2));
+        foreach (var o in fromBlocks.Outputs.Concat(fromRows.Outputs))
         {
-            var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
-            var live = new List<object?[]>();
-            versions.Add(NextVersion(new Random(7), live, 40));
-            var (runner, outputs) = await Runner("tight", versions, workers);
-            await runner.RunBatchAsync();
-            var (tightBytes, _, tightEstimate, tightNative) = runner.ViewBuildEstimates["bag"];
-
-            // The decision is the rule applied to this run's own estimate. A spilled block counts its file's length
-            // and a loaded one its body, so under forced spilling (the nightly bounded-memory lanes) the same view's
-            // bytes vary from run to run with what the shared block cache holds (#89).
-            Assert.Equal(
-                DbspNet.Persistence.Blocks.ViewArrow.NativeFor(tightEstimate, null, heapLimit: true, cgroup, factor, headroom),
-                tightNative);
-
-            // With the same bytes as the runs above (always, unless blocks spilled), the room fits the estimate
-            // counted once but not the expanded one: managed.
-            if (tightBytes == bagBytes)
-            {
-                Assert.Equal(bagEstimate, tightEstimate);
-                Assert.False(tightNative);
-            }
-            foreach (var o in outputs)
-            {
-                await o.DisposeAsync();
-            }
-
-            runner.ParallelProgram?.Dispose();
+            await o.DisposeAsync();
         }
+    }
+
+    /// <summary>
+    /// Issue #71: a view with no rows at its first write still takes the streamed write: the session commits the
+    /// truncate alone, with no data file, and the rows that come later arrive as incremental batches.
+    /// </summary>
+    [Fact]
+    public async Task AnEmptyView_IsAStreamedWriteOfNoBatches()
+    {
+        using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 8, blockEntries: 4, view: true);
+        string[] sql = ["CREATE TABLE r (k INT NOT NULL, b BIGINT, s VARCHAR)", "CREATE VIEW late AS SELECT k, s FROM r WHERE k > 100"];
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>> { new[] { (new object?[] { 1, 2L, "a" }, 1L) } };
+        var dir = Dir("empty", "late");
+        var output = new DeltaOutputConnector("late", dir, OutputMode.Incremental);
+        var program = SqlProgram.Compile(sql, new HashSet<string>(["late"], StringComparer.Ordinal));
+        var runner = await ProgramRunner.CreateAsync(program, [new FakeInputConnector("r", Input(), versions)], [output]);
+        await runner.RunBatchAsync();
+        Assert.Equal(1, runner.ViewBlockWrites);
+        Assert.Equal(0, runner.LastViewBlockBatches);
+        Assert.Empty(await ReadSink(dir));
+        Assert.Empty(Directory.EnumerateFiles(dir, "*.parquet", SearchOption.AllDirectories));
+
+        versions.Add(new[] { (new object?[] { 101, 3L, "b" }, 1L), (new object?[] { 102, null, null }, 1L) });
+        await runner.RunBatchAsync();
+        Assert.Equal(new Dictionary<string, long> { ["101|'b'"] = 1, ["102|<null>"] = 1 }, await ReadSink(dir));
+        await output.DisposeAsync();
+    }
+
+    // Data files on disk that no commit of the table ever added: what an abandoned write would leave behind.
+    private static async Task<List<string>> UncommittedFiles(string dir)
+    {
+        var added = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var file in Directory.EnumerateFiles(Path.Combine(dir, "_delta_log"), "*.json"))
+        {
+            foreach (var line in await File.ReadAllLinesAsync(file))
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(line);
+                if (doc.RootElement.TryGetProperty("add", out var add))
+                {
+                    added.Add(Uri.UnescapeDataString(add.GetProperty("path").GetString()!));
+                }
+            }
+        }
+
+        return Directory.EnumerateFiles(dir, "*.parquet", SearchOption.AllDirectories)
+            .Select(f => Path.GetRelativePath(dir, f).Replace('\\', '/'))
+            .Where(f => !added.Contains(f))
+            .ToList();
     }
 
     private async Task<(ProgramRunner Runner, List<IOutputConnector> Outputs)> Runner(

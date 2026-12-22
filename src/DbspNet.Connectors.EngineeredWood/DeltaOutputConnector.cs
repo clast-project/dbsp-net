@@ -338,96 +338,182 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
     }
 
     /// <inheritdoc/>
-    async ValueTask IBlockOutputConnector.ApplyViewAsync(
-        IReadOnlyList<RecordBatch> inserts, DbspNet.Persistence.Blocks.ViewEntries keys, long tick, CancellationToken cancellationToken)
+    async ValueTask<IViewWriteSession> IBlockOutputConnector.BeginViewAsync(long tick, CancellationToken cancellationToken)
     {
+        if (Mode != OutputMode.Incremental || _incrementalStarted)
+        {
+            throw new InvalidOperationException("BeginViewAsync is an incremental sink's first write.");
+        }
+
+        var session = new ViewWriteSession(this);
         try
         {
-            await ApplyViewCoreAsync(inserts, keys, tick, cancellationToken).ConfigureAwait(false);
+            await session.BeginAsync(cancellationToken).ConfigureAwait(false);
+            return session;
         }
         catch
         {
-            ForgetWrites();
+            await session.DisposeAsync().ConfigureAwait(false);
             throw;
         }
     }
 
-    private async ValueTask ApplyViewCoreAsync(
-        IReadOnlyList<RecordBatch> inserts, DbspNet.Persistence.Blocks.ViewEntries keys, long tick, CancellationToken cancellationToken)
+    /// <summary>
+    /// A first write streamed from the view's blocks (issue #71; docs/design-bounded-memory.md §3h). One
+    /// transaction: the truncate is staged first, then each batch goes to engineered-wood's streamed append
+    /// (<see cref="DeltaDataFileWriter"/>), which reports where its rows landed and keeps nothing of the batch,
+    /// so the row index takes the batch's entries at their addresses at once. Completing stages the files,
+    /// commits the index, and commits truncate and files as one version (exactly-once, #39). Abandoned, the
+    /// writer and the transaction delete the files it wrote, and the connector forgets its writes.
+    /// </summary>
+    private sealed class ViewWriteSession(DeltaOutputConnector owner) : IViewWriteSession
     {
-        if (Mode != OutputMode.Incremental || _incrementalStarted)
-        {
-            throw new InvalidOperationException("ApplyViewAsync is an incremental sink's first write.");
-        }
+        private DeltaTransaction? _txn;
+        private DeltaDataFileWriter? _writer;
+        private long[] _addresses = [];
+        private bool _completed;
+        private long _rows;
+        private int _batches;
+        private readonly System.Diagnostics.Stopwatch? _phase = PhaseTrace is null ? null : System.Diagnostics.Stopwatch.StartNew();
+        private long _allocated = PhaseTrace is null ? 0 : GC.GetTotalAllocatedBytes(precise: true);
+        private readonly Dictionary<string, (long Ms, long Bytes)> _phases = new(StringComparer.Ordinal);
 
-        var rows = inserts.Sum(b => (long)b.Length);
-        if (rows != keys.Count)
+        private void Mark(string name)
         {
-            throw new ArgumentException("keys must have one entry per inserted row.", nameof(keys));
-        }
-
-        var table = Table();
-        var phase = PhaseTrace is null ? null : System.Diagnostics.Stopwatch.StartNew();
-        var allocated = PhaseTrace is null ? 0 : GC.GetTotalAllocatedBytes(precise: true);
-        var phases = new List<string>();
-        void Mark(string name)
-        {
-            if (phase is not null)
+            if (_phase is not null)
             {
                 var now = GC.GetTotalAllocatedBytes(precise: true);
-                phases.Add(name + "=" + phase.ElapsedMilliseconds + "ms/" + ((now - allocated) >> 20) + "MiB");
-                allocated = now;
-                phase.Restart();
+                _phases.TryGetValue(name, out var sum);
+                _phases[name] = (sum.Ms + _phase.ElapsedMilliseconds, sum.Bytes + (now - _allocated));
+                _allocated = now;
+                _phase.Restart();
             }
         }
 
-        await table.RefreshAsync(cancellationToken).ConfigureAwait(false);
-        await using var txn = table.StartTransaction();
-
-        // Truncate once, in the same commit as the first write, as ApplyChangesAsync does.
-        await txn.DeleteAsync(global::EngineeredWood.Expressions.Expressions.True, cancellationToken).ConfigureAwait(false);
-        _index!.Clear();
-        _files.Clear();
-        _fileIds.Clear();
-        Mark("truncate");
-
-        if (rows > 0)
+        // Phase time and allocation since the last mark is not this session's (the runner builds the next batch).
+        private void Skip()
         {
-            // Files are written uncommitted, in input order: row i is at its file's position.
-            var files = await table.WriteDataFilesAsync(inserts, cancellationToken).ConfigureAwait(false);
-            Mark("write_files");
-            var addresses = new long[rows];
-            var row = 0;
-            foreach (var file in files)
+            if (_phase is not null)
             {
-                for (long position = 0; position < file.NumRecords; position++, row++)
+                _allocated = GC.GetTotalAllocatedBytes(precise: true);
+                _phase.Restart();
+            }
+        }
+
+        public async ValueTask BeginAsync(CancellationToken cancellationToken)
+        {
+            var table = owner.Table();
+            await table.RefreshAsync(cancellationToken).ConfigureAwait(false);
+            _txn = table.StartTransaction();
+
+            // Truncate once, in the same commit as the first write, as ApplyChangesAsync does.
+            await _txn.DeleteAsync(global::EngineeredWood.Expressions.Expressions.True, cancellationToken).ConfigureAwait(false);
+            owner._index!.Clear();
+            owner._files.Clear();
+            owner._fileIds.Clear();
+            _writer = _txn.OpenDataFileWriter();
+            Mark("truncate");
+        }
+
+        public async ValueTask AddAsync(RecordBatch batch, DbspNet.Persistence.Blocks.ViewEntries keys, CancellationToken cancellationToken)
+        {
+            ArgumentNullException.ThrowIfNull(batch);
+            ArgumentNullException.ThrowIfNull(keys);
+            if (_writer is null || _completed)
+            {
+                throw new InvalidOperationException($"DeltaOutputConnector '{owner.ViewName}': the view write is not open.");
+            }
+
+            if (batch.Length != keys.Count)
+            {
+                throw new ArgumentException("keys must have one entry per row of the batch.", nameof(keys));
+            }
+
+            Skip();
+            var placements = await _writer.AddAsync(batch, cancellationToken).ConfigureAwait(false);
+            Mark("write_files");
+
+            // Row i of the batch is at its run's file and position; the runs cover the batch in order.
+            if (_addresses.Length < batch.Length)
+            {
+                _addresses = new long[batch.Length];
+            }
+
+            var row = 0;
+            foreach (var placement in placements)
+            {
+                for (var k = 0; k < placement.RowCount; k++, row++)
                 {
-                    addresses[row] = Address(file.RelativePath, position);
+                    _addresses[row] = owner.Address(placement.RelativePath, placement.FirstRowPosition + k);
                 }
             }
 
-            if (row != rows)
+            if (row != batch.Length)
             {
-                throw new InvalidOperationException($"DeltaOutputConnector '{ViewName}': wrote {row} rows for {rows} inserted.");
+                throw new InvalidOperationException(
+                    $"DeltaOutputConnector '{owner.ViewName}': placed {row} rows of a {batch.Length}-row batch.");
             }
 
-            _index!.AddEntries(keys, addresses);
-            txn.StageDataFiles(files);
+            owner._index!.AddEntries(keys, _addresses);
+            _rows += row;
+            _batches++;
+            Mark("addresses");
         }
 
-        _index!.Commit();
-        Mark("addresses");
-        await txn.CommitAsync(cancellationToken).ConfigureAwait(false);
-        Mark("commit");
-        if (PhaseTrace is { } trace)
+        public async ValueTask CompleteAsync(CancellationToken cancellationToken)
         {
-            lock (PhaseGate)
+            if (_writer is null || _completed)
             {
-                DbspNet.Core.Configuration.DiagnosticFile.Append(trace, $"{ViewName} first=True blocks=1 rows={rows} {string.Join(' ', phases)}\n");
+                throw new InvalidOperationException($"DeltaOutputConnector '{owner.ViewName}': the view write is not open.");
+            }
+
+            Skip();
+            await _writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
+            Mark("write_files");
+            owner._index!.Commit();
+            Mark("addresses");
+            await _txn!.CommitAsync(cancellationToken).ConfigureAwait(false);
+            Mark("commit");
+            _completed = true;
+            owner._incrementalStarted = true;
+            if (PhaseTrace is { } trace)
+            {
+                var phases = string.Join(' ', new[] { "truncate", "write_files", "addresses", "commit" }
+                    .Select(p => _phases.TryGetValue(p, out var v) ? $"{p}={v.Ms}ms/{v.Bytes >> 20}MiB" : $"{p}=0ms/0MiB"));
+                lock (PhaseGate)
+                {
+                    DbspNet.Core.Configuration.DiagnosticFile.Append(
+                        trace, $"{owner.ViewName} first=True blocks={_batches} rows={_rows} {phases}\n");
+                }
             }
         }
 
-        _incrementalStarted = true;
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                // Without completion the writer deletes its files and stages nothing; the transaction, never
+                // committed, aborts. After completion both are no-ops.
+                if (_writer is not null)
+                {
+                    await _writer.DisposeAsync().ConfigureAwait(false);
+                }
+
+                if (_txn is not null)
+                {
+                    await _txn.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                _writer = null;
+                _txn = null;
+                if (!_completed)
+                {
+                    owner.ForgetWrites();
+                }
+            }
+        }
     }
 
     public async ValueTask WriteViewAsync(RecordBatch view, long[] weights, long tick, CancellationToken cancellationToken)

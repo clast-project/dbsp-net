@@ -128,12 +128,13 @@ public sealed class DbspMemoryBudgetException : Exception
         + "stays broken for the life of the process.";
 
     /// <summary>What an output write's budget error says instead (§6.3): nothing is poisoned, and recovery
-    /// would not help (it resets the outputs, so the next write is whole-view-sized again).</summary>
+    /// would not help (it resets the outputs, so the next write is a view's full write again).</summary>
     internal const string OutputWriteAdvice =
         "The engine's state is intact and nothing is poisoned: the write is retried in place by the next batch "
         + "(ProgramRunner.WriteOutputsAsync or RunBatchAsync), and no commit or checkpoint runs until a write succeeds. "
-        + "Under the same memory limit the retry will likely fail again: a view's first write, and every truncate write, "
-        + "is whole-view-sized. Raise the memory limit; streaming output to the sink (issue #71) will remove the whole-view build.";
+        + "A view's full write from its blocks holds one batch at a time (up to 1M rows or 64 MiB of Arrow) and the "
+        + "output row index it builds; a full write by rows, and every truncate write, still holds the whole view (issue #71). "
+        + "Unless the pressure was passing, the retry under the same memory limit will likely fail again: raise the memory limit.";
 
     /// <summary>The advice for <paramref name="phase"/>.</summary>
     internal static string AdviceFor(MemoryBudgetPhase phase) =>
@@ -246,6 +247,10 @@ internal sealed class MemoryBudgetReport
     /// <summary>That view's resident-bytes estimate.</summary>
     internal long ViewBytes { get; private set; }
 
+    /// <summary>The batch of a streamed full write in flight when the output write failed: its number (from 1; 0:
+    /// none), rows and Arrow bytes (issue #71).</summary>
+    internal (int Batch, int Rows, long Bytes) WritingBatch { get; private set; }
+
     /// <summary>
     /// Fill the slots for a failure in <paramref name="phase"/>: the heap figures, then (after the caller
     /// dropped the failed step's stream values) each replica's captured position and the top operators.
@@ -256,6 +261,7 @@ internal sealed class MemoryBudgetReport
         Phase = phase;
         View = null;
         ViewBytes = 0;
+        WritingBatch = default;
         for (var w = 0; w < _posOp.Length && w < replicas.Count; w++)
         {
             var site = replicas[w].FaultSite;
@@ -270,13 +276,15 @@ internal sealed class MemoryBudgetReport
 
     /// <summary>
     /// Fill the slots for an output write of <paramref name="view"/> (§6.3): the view and its estimate, and the
-    /// top operators. No worker positions: no step was running. Allocates nothing.
+    /// top operators, and the batch in flight of a streamed full write (<paramref name="writingBatch"/>; batch 0:
+    /// none). No worker positions: no step was running. Allocates nothing.
     /// </summary>
-    internal void FillOutputWrite(string view, long viewBytes, IReadOnlyList<RootCircuit> replicas)
+    internal void FillOutputWrite(string view, long viewBytes, (int Batch, int Rows, long Bytes) writingBatch, IReadOnlyList<RootCircuit> replicas)
     {
         Phase = MemoryBudgetPhase.OutputWrite;
         View = view;
         ViewBytes = viewBytes;
+        WritingBatch = writingBatch;
         Array.Clear(_posCaptured);
         FillTop(replicas);
     }
@@ -454,6 +462,10 @@ internal sealed class MemoryBudgetReport
         if (Phase == MemoryBudgetPhase.OutputWrite)
         {
             sb.Append(inv, $"\nThe view being written: <{View}>, {Bytes(ViewBytes)} in memory or spilled (an estimate from counts, summed over the workers).");
+            if (WritingBatch.Batch > 0)
+            {
+                sb.Append(inv, $"\nIn flight: batch {WritingBatch.Batch} of its full write, streamed from its blocks one batch at a time: {WritingBatch.Rows} rows, {Bytes(WritingBatch.Bytes)} of Arrow.");
+            }
         }
         else
         {
@@ -541,6 +553,10 @@ internal sealed class MemoryBudgetReport
             if (Phase == MemoryBudgetPhase.OutputWrite)
             {
                 w.Put(" View <").Put(View ?? "?").Put("> ").Put(ViewBytes).Put(" B;");
+                if (WritingBatch.Batch > 0)
+                {
+                    w.Put(" batch ").Put(WritingBatch.Batch).Put(' ').Put(WritingBatch.Rows).Put(" rows ").Put(WritingBatch.Bytes).Put(" B;");
+                }
             }
             else
             {
@@ -827,12 +843,13 @@ internal static class MemoryBudget
     /// building it throws anything else (the caller rethrows the original). Never throws.
     /// </summary>
     internal static DbspMemoryBudgetException? OutputExceeded(
-        OutOfMemoryException oom, string view, long viewBytes, IReadOnlyList<RootCircuit> replicas, MemoryBudgetReport report)
+        OutOfMemoryException oom, string view, long viewBytes, (int Batch, int Rows, long Bytes) writingBatch,
+        IReadOnlyList<RootCircuit> replicas, MemoryBudgetReport report)
     {
         try
         {
             report.ReadHeap();
-            report.FillOutputWrite(view, viewBytes, replicas);
+            report.FillOutputWrite(view, viewBytes, writingBatch, replicas);
             var budget = new DbspMemoryBudgetException(report, replicas, oom);
             Raised?.Invoke(budget);
             return budget;
