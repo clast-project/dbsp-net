@@ -125,8 +125,8 @@ expect  = "killed"
 [[mutant]]
 id      = "migrate-refusal-exits-0"
 file    = "src/DbspNet.Server/MigrateCommand.cs"
-find    = "        return 1;"
-replace = "        return 0;"
+find    = "\"Nothing was written.\").ConfigureAwait(false);\n        return 1;"
+replace = "\"Nothing was written.\").ConfigureAwait(false);\n        return 0;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.DbspNetEngineTests"
 expect  = "killed"
 
@@ -160,4 +160,36 @@ file    = "src/DbspNet.Server/DbspNetEngine.cs"
 find    = "var busy = batchRunning || _checkpointing is { IsCompleted: false };"
 replace = "var busy = batchRunning;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-links-not-followed"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "(RealPath(oldDir), RealPath(newDir))"
+replace = "(oldDir, newDir)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-older-snapshots-verified"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "            dirs.RemoveAll(d => d != current);"
+replace = "            _ = current;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-undurable-rename-kept"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "                Directory.Move(newDir, partial);"
+replace = "                _ = partial;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "restore-logged-before-its-checks"
+file    = "src/DbspNet.Persistence/Snapshot.cs"
+find    = "            EngineStamp.EnsureAccepted(manifest.Stamp, dir);"
+replace = "            EngineStamp.EnsureAccepted(manifest.Stamp, dir); EngineStamp.LogIfAccepted(manifest.Stamp, dir);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
 expect  = "killed"

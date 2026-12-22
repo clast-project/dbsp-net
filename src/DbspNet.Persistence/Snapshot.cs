@@ -558,6 +558,7 @@ public static class Snapshot
         }
 
         var manifest = await ReadManifestAsync(circuit, fs, current, cancellationToken, markerChecksum).ConfigureAwait(false);
+        EngineStamp.LogIfAccepted(manifest.Stamp, current);
         var loaded = await LoadDirAsync(circuit, fs, current, manifest, parallelism, cancellationToken).ConfigureAwait(false);
         CheckpointGcMode.AfterLazyRestore();
         return loaded;
@@ -568,12 +569,11 @@ public static class Snapshot
     /// <summary>
     /// Read the manifest under <paramref name="dir"/> and check it against <paramref name="circuit"/>
     /// (schema version, release stamp, plan, operator and schema fingerprints, operator count), restoring
-    /// nothing. <paramref name="logAccepted"/>: log a stamp the override accepts (one worker of a parallel
-    /// snapshot speaks for all).
+    /// nothing. The caller logs a stamp the override accepted (<see cref="EngineStamp.LogIfAccepted"/>), once
+    /// its own checks have passed too.
     /// </summary>
     internal static async ValueTask<SnapshotManifest> ReadManifestAsync(
-        RootCircuit circuit, ITableFileSystem fs, string dir, CancellationToken cancellationToken, ulong? expectedChecksum = null,
-        bool logAccepted = true)
+        RootCircuit circuit, ITableFileSystem fs, string dir, CancellationToken cancellationToken, ulong? expectedChecksum = null)
     {
         var manifestKey = dir + "/" + ManifestFile;
         if (!await fs.ExistsAsync(manifestKey, cancellationToken).ConfigureAwait(false))
@@ -594,9 +594,9 @@ public static class Snapshot
         {
             migration.EnsureStamp(manifest.Stamp, dir);
         }
-        else if (EngineStamp.EnsureAccepted(manifest.Stamp, dir) && logAccepted)
+        else
         {
-            EngineStamp.LogAccepted(manifest.Stamp!, dir);
+            EngineStamp.EnsureAccepted(manifest.Stamp, dir);
         }
 
         if (manifest.PlanFingerprint != (migration is null ? circuit.PlanFingerprint : migration.AcceptedPlan))

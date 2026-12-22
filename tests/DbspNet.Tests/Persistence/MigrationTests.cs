@@ -643,6 +643,36 @@ public sealed class MigrationTests : IDisposable
         await RefusedAsync(Program(Totals), Unchanged, "damaged: runs/");
     }
 
+    /// <summary>An older snapshot shares runs/ with the committed one: damage in a run only it names does not
+    /// matter.</summary>
+    [Fact]
+    public async Task DamageInARunOnlyAnOlderSnapshotNames_IsNoReasonToRefuse()
+    {
+        await WriteAsync(Totals);
+        var p = Compile(Program(Totals));
+        Push(p, 1);
+        Push(p, 4);
+        var alone = Path.Combine(_root, "alone"); // the second checkpoint in its own store, so it reuses no run
+        using (EngineStamp.Use(N))
+        {
+            await Snapshot.WriteAsync(p.Circuit, alone);
+        }
+
+        foreach (var file in Directory.EnumerateFiles(alone, "*", SearchOption.AllDirectories).ToList())
+        {
+            var to = Path.Combine(Old, Path.GetRelativePath(alone, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+            File.Move(file, to, overwrite: true); // the pointer
+        }
+
+        var run = Directory.EnumerateFiles(Path.Combine(Old, "runs", "snap-1"), "*", SearchOption.AllDirectories).First();
+        var bytes = await File.ReadAllBytesAsync(run);
+        bytes[bytes.Length / 2] ^= 1;
+        await File.WriteAllBytesAsync(run, bytes);
+        Assert.Contains((await CheckpointVerifier.VerifyAsync(Old)).Problems, x => x.Path.StartsWith("runs/snap-1/", StringComparison.Ordinal));
+        Assert.Equal(2, (await MigrateAsync(Program(Totals), Unchanged)).Tick);
+    }
+
     [Fact]
     public async Task TheNewDirectory_MustBeNew_AndOutsideTheOld()
     {
@@ -661,6 +691,81 @@ public sealed class MigrationTests : IDisposable
         await Refused(Path.Combine(_root, "no", "where"), "does not exist");
         await StateMigration.RunAsync(Program(Totals), Old, Old + "2", check: false); // beside it, by a longer name
         Assert.True((await CheckpointVerifier.VerifyAsync(Old + "2")).Ok);
+    }
+
+    /// <summary>A link that leads into the old store does not hide that the new directory would be in it, wherever
+    /// in either path it is; one that leads elsewhere is fine.</summary>
+    [Fact]
+    public async Task ALinkIntoTheOldDirectory_IsSeenThrough()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return; // making a link needs a privilege there
+        }
+
+        await WriteAsync(Totals);
+        var before = Files(Old);
+        using var stamp = EngineStamp.Use(Next);
+        using var from = ThisRelease.Use(Unchanged);
+        string Link(string name, string target) => Directory.CreateSymbolicLink(Path.Combine(_root, name), target).FullName;
+        var toOld = Link("to-old", Old);
+        var toLink = Link("to-link", "to-old"); // relative, to another link
+        var toRun = Link("to-runs", Path.Combine(toOld, "runs")); // through a link in the target's own path
+        foreach (var (oldDir, newDir) in new[]
+                 {
+                     (Old, Path.Combine(toOld, "new")), (Old, Path.Combine(toLink, "new")), (Old, Path.Combine(toRun, "new")),
+                     (toOld, Path.Combine(Old, "new")),
+                 })
+        {
+            var e = await Assert.ThrowsAsync<MigrationRefusedException>(() => StateMigration.RunAsync(Program(Totals), oldDir, newDir, check: false));
+            Assert.Contains("is inside the old one", e.Message, StringComparison.Ordinal);
+        }
+
+        Assert.Equal(before, Files(Old));
+        var elsewhere = Link("elsewhere", Directory.CreateDirectory(Path.Combine(_root, "volume")).FullName);
+        await StateMigration.RunAsync(Program(Totals), toOld, Path.Combine(elsewhere, "new"), check: false);
+        Assert.True((await CheckpointVerifier.VerifyAsync(Path.Combine(_root, "volume", "new"))).Ok);
+    }
+
+    /// <summary>The rename into place that cannot be made durable is undone; when it cannot be undone either, the
+    /// failure says the directory is there.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARenameThatCannotBeMadeDurable_IsUndone_OrReported(bool undoFailsToo)
+    {
+        await WriteAsync(Totals);
+        var renamed = false;
+        LocalFileFaults.Mutating = (op, path) =>
+        {
+            if (op == LocalFileOp.Sync && path == New)
+            {
+                renamed = true;
+                throw new IOException("sync failed");
+            }
+
+            if (undoFailsToo && renamed && op == LocalFileOp.Rename && path.StartsWith(New, StringComparison.Ordinal))
+            {
+                throw new IOException("rename failed");
+            }
+        };
+        try
+        {
+            var e = await Assert.ThrowsAnyAsync<IOException>(() => MigrateAsync(Program(Totals), Unchanged));
+            Assert.Contains("sync failed", e.Message, StringComparison.Ordinal);
+            Assert.Equal(undoFailsToo, e is MigrationNotDurableException);
+        }
+        finally
+        {
+            LocalFileFaults.Mutating = null;
+        }
+
+        Assert.True(renamed);
+        Assert.Equal(undoFailsToo ? [New, Old] : [Old], Directory.EnumerateFileSystemEntries(_root).Order(StringComparer.Ordinal));
+        if (undoFailsToo)
+        {
+            await GoesOnAsync(Program(Totals)); // whole, as the message says
+        }
     }
 
     /// <summary>A write that fails leaves nothing: a half-written directory with no pointer would deploy as an

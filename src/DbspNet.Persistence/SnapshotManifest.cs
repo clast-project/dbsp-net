@@ -122,7 +122,8 @@ public sealed record SnapshotManifest(
                     7 => "; it predates exact AVG over integers (docs/design-data-errors.md), so start the program from empty state",
                     8 => "; it does not record which build or query wrote it, and its rows may be wrong for this one: builds since " +
                          "give other results for filters over a FULL JOIN (#97), for correlated scalar subqueries with no " +
-                         "matching row (#98) and for SELECT * beside a NOT IN, IN or EXISTS subquery (#99), and version 8 did not notice a changed predicate, projection or constant " +
+                         "matching row (#98), and for SELECT * beside a NOT IN, IN or EXISTS subquery (#99); a query compiled on its own no longer " +
+                         "counts a row on which COUNT's argument fails, as in COUNT(i / z) (#102); and version 8 did not notice a changed predicate, projection or constant " +
                          "(docs/persistence.md, \"Format compatibility\"), so start the program from empty state",
                     _ => FormatAge.Advice(SchemaVersion, CurrentSchemaVersion),
                 });

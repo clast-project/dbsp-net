@@ -35,6 +35,12 @@ internal sealed class MigrationRefusedException(IReadOnlyList<string> reasons)
     public IReadOnlyList<string> Reasons { get; } = reasons;
 }
 
+/// <summary>The migrated checkpoint is in the new directory, whole and verified, but could be neither made
+/// durable nor taken away again.</summary>
+internal sealed class MigrationNotDurableException(string newDir, Exception cause) : IOException(
+    $"'{newDir}' holds the migrated checkpoint, but it could not be made durable, so a power failure may damage it, " +
+    $"nor removed. Delete it and migrate again. {cause.Message}", cause);
+
 /// <summary>
 /// Moves a checkpoint of the previous release to this build (docs/persistence.md, "Migrating to the next
 /// release"; issue #105): checks that the state is right for this build and this program, restores it and
@@ -100,7 +106,7 @@ internal static class StateMigration
         var replanned = CheckProgram(release, program, options, manifest.PlanFingerprint, current);
         read.AcceptedPlan = manifest.PlanFingerprint;
 
-        await EnsureIntactAsync(old, current, cancellationToken).ConfigureAwait(false);
+        await EnsureIntactAsync(old, cancellationToken).ConfigureAwait(false);
 
         var result = new MigrationResult(release.Stamp, EngineStamp.Current, manifest.Tick, workers, 0, replanned, !check);
         if (workers == 1)
@@ -149,7 +155,9 @@ internal static class StateMigration
             throw Refused($"there is no checkpoint directory at '{oldDir}'");
         }
 
-        if (newDir == oldDir || newDir.StartsWith(oldDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        var (realOld, realNew) = (RealPath(oldDir), RealPath(newDir));
+        if (realNew.Equals(realOld, StringComparison.OrdinalIgnoreCase)
+            || realNew.StartsWith(Path.TrimEndingDirectorySeparator(realOld) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
         {
             throw Refused($"the new directory '{newDir}' is inside the old one, which is only read");
         }
@@ -163,6 +171,21 @@ internal static class StateMigration
         {
             throw Refused($"the parent of '{newDir}' does not exist");
         }
+    }
+
+    // The path with every symbolic link (or junction) in it followed. What does not exist stays as it is named.
+    private static string RealPath(string path)
+    {
+        if (Path.GetDirectoryName(path) is not { } parent)
+        {
+            return path; // the root
+        }
+
+        var here = Path.Combine(RealPath(parent), Path.GetFileName(path));
+        var info = new DirectoryInfo(here);
+        return info.LinkTarget is not null && info.ResolveLinkTarget(returnFinalTarget: true) is { } target
+            ? RealPath(Path.TrimEndingDirectorySeparator(Path.GetFullPath(target.FullName))) // whose own path may hold links
+            : here;
     }
 
     // The committed snapshot: its directory, worker count, (worker 0's) manifest and metadata. The restore
@@ -264,15 +287,12 @@ internal static class StateMigration
         }
     }
 
-    // Damage in the committed snapshot refuses. An older snapshot is not read, and a server killed while
-    // it pruned one leaves it partly deleted.
-    private static async Task EnsureIntactAsync(ITableFileSystem fs, string current, CancellationToken cancellationToken)
+    // Damage in the committed snapshot refuses. An older snapshot is not read, nor a run only it names: a
+    // server killed while it pruned one leaves it partly deleted.
+    private static async Task EnsureIntactAsync(ITableFileSystem fs, CancellationToken cancellationToken)
     {
-        var report = await CheckpointVerifier.VerifyAsync(fs, quick: false, cancellationToken).ConfigureAwait(false);
-        var problems = report.Problems
-            .Where(p => !p.Path.StartsWith("snap-", StringComparison.Ordinal) || p.Path == current
-                || p.Path.StartsWith(current + "/", StringComparison.Ordinal))
-            .Select(p => "damaged: " + p).ToList();
+        var report = await CheckpointVerifier.VerifyCurrentAsync(fs, cancellationToken).ConfigureAwait(false);
+        var problems = report.Problems.Select(p => "damaged: " + p).ToList();
         if (problems.Count > 0)
         {
             throw new MigrationRefusedException(problems);
@@ -301,11 +321,7 @@ internal static class StateMigration
             LocalReadHandles.InvalidateUnder(partial);
             LocalReadHandles.InvalidateUnder(newDir);
             Directory.Move(partial, newDir);
-            if (Snapshot.Durable && Path.GetDirectoryName(newDir) is { } parent)
-            {
-                LocalDurability.SyncDirectory(parent);
-                LocalDurability.Barrier(parent);
-            }
+            MakeRenameDurable(partial, newDir);
         }
         catch
         {
@@ -313,6 +329,37 @@ internal static class StateMigration
             if (Directory.Exists(partial))
             {
                 Directory.Delete(partial, recursive: true);
+            }
+
+            throw;
+        }
+    }
+
+    // Sync the directory newDir was renamed into. If that fails, rename it back, for the caller to delete: a
+    // delete under its own name could stop half-way and leave what deploys as an empty store.
+    private static void MakeRenameDurable(string partial, string newDir)
+    {
+        if (!Snapshot.Durable || Path.GetDirectoryName(newDir) is not { } parent)
+        {
+            return;
+        }
+
+        try
+        {
+            LocalFileFaults.Before(LocalFileOp.Sync, newDir);
+            LocalDurability.SyncDirectory(parent);
+            LocalDurability.Barrier(parent);
+        }
+        catch (Exception e)
+        {
+            try
+            {
+                LocalFileFaults.Before(LocalFileOp.Rename, partial);
+                Directory.Move(newDir, partial);
+            }
+            catch (Exception undo) when (undo is IOException or UnauthorizedAccessException)
+            {
+                throw new MigrationNotDurableException(newDir, e);
             }
 
             throw;

@@ -56,8 +56,17 @@ public static class CheckpointVerifier
 
     /// <summary>Check <paramref name="fs"/>. With <paramref name="quick"/>, manifests, run footers
     /// and cross-references only: no op file or run block is read.</summary>
-    public static async ValueTask<VerifyReport> VerifyAsync(
-        ITableFileSystem fs, bool quick = false, CancellationToken cancellationToken = default)
+    public static ValueTask<VerifyReport> VerifyAsync(
+        ITableFileSystem fs, bool quick = false, CancellationToken cancellationToken = default) =>
+        VerifyAsync(fs, quick, currentOnly: false, cancellationToken);
+
+    /// <summary>Check only the committed snapshot and what it names: not an older snapshot, a run only an
+    /// older one names, or the journal.</summary>
+    internal static ValueTask<VerifyReport> VerifyCurrentAsync(ITableFileSystem fs, CancellationToken cancellationToken) =>
+        VerifyAsync(fs, quick: false, currentOnly: true, cancellationToken);
+
+    private static async ValueTask<VerifyReport> VerifyAsync(
+        ITableFileSystem fs, bool quick, bool currentOnly, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fs);
         var report = new VerifyReport();
@@ -147,6 +156,11 @@ public static class CheckpointVerifier
             report.Problems.Add(new VerifyProblem(Pointer, $"names '{current}', which does not exist"));
         }
 
+        if (currentOnly)
+        {
+            dirs.RemoveAll(d => d != current);
+        }
+
         var referencedRuns = new HashSet<string>(StringComparer.Ordinal);
         var checkedRuns = new HashSet<string>(StringComparer.Ordinal);
         long? currentTick = null;
@@ -186,7 +200,7 @@ public static class CheckpointVerifier
 
         // The journal: every committed file sealed, and contiguous past the current snapshot (from
         // tick zero when nothing is committed: that is where recovery replays from).
-        if (all.Any(p => p.StartsWith(TickJournal.Prefix, StringComparison.Ordinal)))
+        if (!currentOnly && all.Any(p => p.StartsWith(TickJournal.Prefix, StringComparison.Ordinal)))
         {
             var temporaries = all.Count(p => p.StartsWith(TickJournal.Prefix, StringComparison.Ordinal) && TickJournal.TryParseKey(p) is null);
             if (temporaries > 0)

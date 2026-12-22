@@ -393,13 +393,15 @@ build's `migrate` refuses with "no earlier release".
 **What it checks** (`StateMigration`). There is one path whether or not a format changed: load, then save.
 
 - The snapshot carries N's stamp, holds nothing accepted by `DBSPNET_ACCEPT_STAMP`, and every byte of it
-  passes its checksum. An older snapshot in the directory is not looked at.
+  passes its checksum. An older snapshot in the directory, and a run only it names, is not looked at.
 - No listed change to results affects the program.
 - The program, planned *as N planned it*, has the recorded plan fingerprint. So the state is this
   program's, and every difference in how N+1 plans it is one somebody listed as leaving state alone. The
   operator and schema fingerprints must match N+1's own plan, as in any restore.
 - The new checkpoint is written beside `<new-dir>`, verified, and renamed into place. A directory without a
-  pointer would deploy as an empty store and silently start over, so a failure leaves none.
+  pointer would deploy as an empty store and silently start over, so a failure leaves none. If the rename
+  cannot be made durable it is undone; if that fails too, the message says that `<new-dir>` is there.
+- `<new-dir>` is not inside `<old-dir>`, symbolic links followed.
 
 **The list** (`src/DbspNet.Persistence/Migration/ThisRelease.cs`) says what changed since release N. The PR
 that makes a change adds its entry:
@@ -474,7 +476,8 @@ state survives the change is `migrate`'s question, not the corpus's.
 *Why version 8 is refused.* A version 8 manifest records neither the build nor the query, so nothing can
 tell right state from wrong. Builds since give other results for filters over a FULL JOIN (#97) and for
 correlated scalar subqueries with no matching row (#98), and other columns for `SELECT *` beside a
-`NOT IN`, `IN` or `EXISTS` subquery (#99). A version 8 checkpoint of `WHERE g = 1` also restored into `WHERE g = 2`.
+`NOT IN`, `IN` or `EXISTS` subquery (#99). A query compiled on its own (not a program) counted a row on which
+`COUNT`'s argument fails, as in `COUNT(i / z)`, where the step now fails (#102). A version 8 checkpoint of `WHERE g = 1` also restored into `WHERE g = 2`.
 
 **What the tests require** (`CheckpointCorpusTests`, in every PR run, about a second):
 

@@ -14,7 +14,7 @@ namespace DbspNet.Server;
 /// checkpoint in <c>old-dir</c> as one of this build's in <c>new-dir</c> (docs/persistence.md, "Migrating to
 /// the next release"; <see cref="StateMigration"/>). The program is the body it was deployed with. Exit
 /// code 0: migrated (or, with <c>--check</c>, it could be); 1: refused or failed, each reason printed and
-/// nothing written; 2: usage.
+/// nothing written (but for <see cref="MigrationNotDurableException"/>, which says so); 2: usage.
 /// </summary>
 internal static class MigrateCommand
 {
@@ -75,6 +75,11 @@ internal static class MigrateCommand
             {
                 await output.WriteLineAsync("REFUSED " + reason).ConfigureAwait(false);
             }
+        }
+        catch (MigrationNotDurableException e)
+        {
+            await output.WriteLineAsync("FAILED " + e.Message).ConfigureAwait(false);
+            return 1;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {

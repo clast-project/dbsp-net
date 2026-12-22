@@ -510,12 +510,14 @@ public sealed class StateVersioningTests : IDisposable
     public async Task TheOverride_SkipsOnlyTheStamp_AndAReleaseIgnoresIt()
     {
         await WriteAsync("commit aaaa");
-        using (OperationMarkers.UseLog(new StringWriter()))
+        var log = new StringWriter();
+        using (OperationMarkers.UseLog(log))
         using (EngineStamp.Use("commit bbbb", accept: "commit aaaa"))
         {
             var e = await Assert.ThrowsAsync<InvalidDataException>(
                 async () => await Snapshot.ReadAsync(Serial(Query.Replace("SUM", "MAX", StringComparison.Ordinal)).Circuit, _dir));
             Assert.Contains("plan fingerprint mismatch", e.Message, StringComparison.Ordinal);
+            Assert.Empty(log.ToString()); // it does not say it is restoring what it refuses
         }
 
         using (EngineStamp.Use("release 1.0.0", accept: "commit aaaa"))
@@ -556,6 +558,23 @@ public sealed class StateVersioningTests : IDisposable
         }
 
         Assert.All(p.Circuit.Replicas, r => Assert.Equal(["commit aaaa"], r.AcceptedStamps));
+
+        // Worker 0's part passes every check and worker 1's does not: nothing is restored, so nothing is logged.
+        var worker1 = Path.Combine(_dir, (await Snapshot.TryReadCurrentPointerAsync(fs, default))!, "worker-1", Snapshot.ManifestFile);
+        var bytes = await File.ReadAllBytesAsync(worker1);
+        bytes[bytes.Length / 2] ^= 1;
+        await File.WriteAllBytesAsync(worker1, bytes);
+        var refused = new StringWriter();
+        using (OperationMarkers.UseLog(refused))
+        using (EngineStamp.Use("commit bbbb", accept: "commit aaaa"))
+        {
+            using var two = Parallel(Query, 2);
+            await Assert.ThrowsAnyAsync<Exception>(async () => await ParallelSnapshot.ReadAsync(two.Circuit, _dir));
+            using var three = Parallel(Query, 3);
+            await Assert.ThrowsAnyAsync<Exception>(async () => await ParallelReshard.RewriteAsync(fs, three));
+        }
+
+        Assert.Empty(refused.ToString());
     }
 
     [Theory]

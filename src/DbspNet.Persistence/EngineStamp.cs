@@ -78,22 +78,22 @@ internal static class EngineStamp
     }
 
     /// <summary>
-    /// Throws unless this build may restore state stamped <paramref name="recorded"/>. Returns whether it
-    /// may only by the development override, which the caller logs and records.
+    /// Throws unless this build may restore state stamped <paramref name="recorded"/>, which
+    /// may be only by the development override (<see cref="LogIfAccepted"/>).
     /// </summary>
-    internal static bool EnsureAccepted(string? recorded, string snapshot)
+    internal static void EnsureAccepted(string? recorded, string snapshot)
     {
         var current = Current;
         if (recorded == current)
         {
-            return false;
+            return;
         }
 
         var release = current.StartsWith(ReleasePrefix, StringComparison.Ordinal);
         var accepted = Accepted;
         if (recorded is not null && !release && accepted == recorded)
         {
-            return true;
+            return;
         }
 
         throw new InvalidDataException(
@@ -109,10 +109,17 @@ internal static class EngineStamp
                 : $" For development only, {DbspNetSettings.Prefix}ACCEPT_STAMP='{recorded}' restores it anyway."));
     }
 
-    /// <summary>Log that <paramref name="snapshot"/>'s state is another build's, restored by the override.</summary>
-    internal static void LogAccepted(string recorded, string snapshot) => OperationMarkers.Log(
-        $"dbspnet: {DbspNetSettings.Prefix}ACCEPT_STAMP: restoring snapshot '{snapshot}', written by '{recorded}', into " +
-        $"'{Current}'. Its state holds that build's results, which this build may contradict; later snapshots record this.");
+    /// <summary>Log it if <paramref name="snapshot"/>'s state is another build's, accepted by the override. Call it
+    /// once every check has passed: the line says the snapshot is being restored.</summary>
+    internal static void LogIfAccepted(string? recorded, string snapshot)
+    {
+        if (recorded is not null && recorded != Current && Migration.MigrationRead.Current is null)
+        {
+            OperationMarkers.Log(
+                $"dbspnet: {DbspNetSettings.Prefix}ACCEPT_STAMP: restoring snapshot '{snapshot}', written by '{recorded}', into " +
+                $"'{Current}'. Its state holds that build's results, which this build may contradict; later snapshots record this.");
+        }
+    }
 
     private static string? Metadata(string key) => typeof(EngineStamp).Assembly
         .GetCustomAttributes<AssemblyMetadataAttribute>()

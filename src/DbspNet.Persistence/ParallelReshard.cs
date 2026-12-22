@@ -83,7 +83,7 @@ public static class ParallelReshard
         var workerManifests = new SnapshotManifest[oldW];
         for (var w = 0; w < oldW; w++)
         {
-            workerManifests[w] = await Snapshot.ReadManifestAsync(replica0, fs, WorkerDir(current, w), cancellationToken, manifest.WorkerChecksum(current, w), logAccepted: w == 0)
+            workerManifests[w] = await Snapshot.ReadManifestAsync(replica0, fs, WorkerDir(current, w), cancellationToken, manifest.WorkerChecksum(current, w))
                 .ConfigureAwait(false);
             if (workerManifests[w].Tick != manifest.Tick)
             {
@@ -115,6 +115,8 @@ public static class ParallelReshard
             CheckFilesCovered(persisted, oldW, i, spec);
             specs.Add((i, spec));
         }
+
+        EngineStamp.LogIfAccepted(workerManifests[0].Stamp, current);
 
         var (tick, generation) = await Snapshot.NextSnapDirAsync(fs, manifest.Tick, cancellationToken).ConfigureAwait(false);
         var snapName = Snapshot.SnapDirName(tick, generation);
