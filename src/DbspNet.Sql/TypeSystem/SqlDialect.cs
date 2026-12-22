@@ -37,6 +37,12 @@ namespace DbspNet.Sql.TypeSystem;
 /// with Rust's <c>$1</c> / <c>${name}</c> references, as Feldera's <c>regexp_replace3___</c> does.
 /// The four-argument form, with flags, is PostgreSQL's in both. Decided 2026-12-10; the resolver
 /// stamps it on the call (<c>ResolvedFunctionCall.Dialect</c>).</description></item>
+/// <item><description><b><c>CAST(DECIMAL AS DOUBLE / REAL)</c>:</b> how the value is rounded.
+/// <see cref="Default"/> gives the DOUBLE or REAL nearest the decimal's value, rounded once, as
+/// PostgreSQL and DuckDB do. <see cref="Feldera"/> divides the mantissa, as a DOUBLE, by
+/// 10^scale, and rounds that quotient again for a REAL, as Feldera's <c>fxp</c> does. They can
+/// differ in the last bit: for a mantissa past 2^53, and for a REAL. The resolver stamps it on the cast
+/// (<c>ResolvedCast.DecimalToFloatByDivision</c>).</description></item>
 /// </list>
 /// <para>The first two were found by the TPC-DI re-validation against Feldera (issue #6), AVG by
 /// the sqllogictest gate, which runs under <see cref="Feldera"/>, and REGEXP_REPLACE beside the
@@ -48,18 +54,20 @@ namespace DbspNet.Sql.TypeSystem;
 public enum SqlDialect
 {
     /// <summary>DbspNet's long-standing behaviour: microsecond epoch casts, half-even decimal division,
-    /// AVG of an integer as a DOUBLE, REGEXP_REPLACE of the first match.</summary>
+    /// AVG of an integer as a DOUBLE, REGEXP_REPLACE of the first match, a DECIMAL cast to DOUBLE or
+    /// REAL rounded once.</summary>
     Default,
 
     /// <summary>Feldera's (Calcite/sqllib) behaviour: millisecond epoch casts, toward-zero decimal division,
-    /// AVG of an integer in the integer's type, REGEXP_REPLACE of every match.</summary>
+    /// AVG of an integer in the integer's type, REGEXP_REPLACE of every match, a DECIMAL cast to DOUBLE
+    /// or REAL by dividing its mantissa.</summary>
     Feldera,
 }
 
 /// <summary>
 /// The <see cref="SqlDialect"/> in force while a program is resolved. The resolver
 /// stamps it onto the nodes it affects (<c>ResolvedCast.NumericEpochMillis</c>,
-/// <c>ResolvedCast.StrictIntegerText</c>,
+/// <c>ResolvedCast.StrictIntegerText</c>, <c>ResolvedCast.DecimalToFloatByDivision</c>,
 /// <c>ResolvedBinary.DecimalDivisionTowardZero</c>, <c>ResolvedFunctionCall.Dialect</c>), so both expression compilers read it
 /// from the plan and never from this thread-static.
 /// </summary>

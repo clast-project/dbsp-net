@@ -621,7 +621,7 @@ public static class ExpressionCompiler
 
         if (cast.Operand.Type is SqlDecimalType sourceDec)
         {
-            return BuildCastFromDecimal(operand, sourceDec, cast.Type, dstClr);
+            return BuildCastFromDecimal(operand, sourceDec, cast.Type, dstClr, cast.DecimalToFloatByDivision);
         }
 
         if (srcClr == dstClr)
@@ -838,7 +838,7 @@ public static class ExpressionCompiler
     /// half away from zero, while floating-point targets preserve the fraction.
     /// </summary>
     private static Expression BuildCastFromDecimal(
-        Expression operand, SqlDecimalType src, SqlType dstType, Type dstClr)
+        Expression operand, SqlDecimalType src, SqlType dstType, Type dstClr, bool byDivision)
     {
         var isNull = Expression.Equal(operand, NullObject);
         var sourceType = Clast.DatabaseDecimal.DecimalType.Numeric(src.Precision, src.Scale);
@@ -855,17 +855,12 @@ public static class ExpressionCompiler
         }
         else if (dstClr == typeof(float) || dstClr == typeof(double))
         {
-            // Float targets keep the fractional part: divide the mantissa by
-            // 10^scale (DecimalRuntime.ToDouble). Rescaling to scale 0 here
-            // would drop the fraction and make CAST(60.78 AS DOUBLE) = 61.
-            var toDouble = Expression.Call(
-                typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.ToDouble))!,
-                unboxed,
-                Expression.Constant(src.Scale));
-            var cast = dstClr == typeof(float)
-                ? (Expression)Expression.Convert(toDouble, typeof(float))
-                : toDouble;
-            converted = Expression.Convert(cast, typeof(object));
+            // Float targets keep the fractional part: the value nearest the decimal's
+            // (DecimalRuntime.ToDouble, ToSingle), or under Feldera the mantissa divided by
+            // 10^scale (ToDoubleByDivision). Rescaling to scale 0 here would drop the
+            // fraction and make CAST(60.78 AS DOUBLE) = 61.
+            converted = Expression.Convert(
+                DecimalToFloat(unboxed, src.Scale, dstClr, byDivision), typeof(object));
         }
         else if (dstClr == typeof(int) || dstClr == typeof(long))
         {
@@ -883,6 +878,25 @@ public static class ExpressionCompiler
         }
 
         return Expression.Condition(isNull, NullObject, converted);
+    }
+
+    /// <summary>A <see cref="Clast.DatabaseDecimal.Values.Decimal128"/> at <paramref name="scale"/> as a DOUBLE
+    /// or REAL (<paramref name="dstClr"/>); both expression compilers build the cast with this.</summary>
+    internal static Expression DecimalToFloat(Expression unboxed, int scale, Type dstClr, bool byDivision)
+    {
+        if (byDivision)
+        {
+            var quotient = Expression.Call(
+                typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.ToDoubleByDivision))!,
+                unboxed,
+                Expression.Constant(scale));
+            return dstClr == typeof(float) ? Expression.Convert(quotient, typeof(float)) : quotient;
+        }
+
+        return Expression.Call(
+            typeof(DecimalRuntime).GetMethod(dstClr == typeof(float) ? nameof(DecimalRuntime.ToSingle) : nameof(DecimalRuntime.ToDouble))!,
+            unboxed,
+            Expression.Constant(scale));
     }
 
     // ---- Type helpers ----
