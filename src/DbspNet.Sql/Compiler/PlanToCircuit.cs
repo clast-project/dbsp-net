@@ -1246,7 +1246,7 @@ public static partial class PlanToCircuit
     /// filter — is refused so the caller falls back to the serial single circuit.
     /// </summary>
     private static bool CanCompileParallel(LogicalPlan plan) =>
-        CollectParallelBlockers(plan, blockers: null);
+        CollectParallelBlockers(plan, blockers: null, new Dictionary<CteRef, bool>(ReferenceEqualityComparer.Instance));
 
     /// <summary>
     /// Every construct in <paramref name="plan"/> (an optimized view plan) that keeps the
@@ -1257,13 +1257,16 @@ public static partial class PlanToCircuit
     internal static IReadOnlyList<string> ParallelBlockers(LogicalPlan plan)
     {
         var blockers = new List<string>();
-        CollectParallelBlockers(plan, blockers);
+        CollectParallelBlockers(plan, blockers, new Dictionary<CteRef, bool>(ReferenceEqualityComparer.Instance));
         return blockers;
     }
 
     // With blockers == null this short-circuits on the first blocker (CanCompileParallel);
-    // with a list it records each blocker and keeps walking.
-    private static bool CollectParallelBlockers(LogicalPlan plan, List<string>? blockers)
+    // with a list it records each blocker and keeps walking. `seen` holds the verdict of each CTE
+    // already walked: a CTE read twice is walked once, and the self-reference inside a recursive
+    // CTE's step, whose plan is the recursive CTE itself, stops there (the walk used to go round
+    // the recursion until the stack overflowed).
+    private static bool CollectParallelBlockers(LogicalPlan plan, List<string>? blockers, Dictionary<CteRef, bool> seen)
     {
         bool Block(string why)
         {
@@ -1271,7 +1274,19 @@ public static partial class PlanToCircuit
             return false;
         }
 
-        bool Walk(LogicalPlan child) => CollectParallelBlockers(child, blockers);
+        bool Walk(LogicalPlan child) => CollectParallelBlockers(child, blockers, seen);
+
+        // The verdict of a CTE walked before; one in progress (a cycle back into it) adds nothing.
+        bool Once(CteRef cte)
+        {
+            if (seen.TryGetValue(cte, out var verdict))
+            {
+                return verdict;
+            }
+
+            seen[cte] = true;
+            return seen[cte] = Walk(cte.Plan);
+        }
 
         // A node-level verdict, then (when it passed, or when collecting) its children.
         bool Then(bool ok, params LogicalPlan[] children)
@@ -1313,7 +1328,7 @@ public static partial class PlanToCircuit
                 return Walk(tf.Input);
 
             case CteScanPlan c:
-                return Walk(c.Cte.Plan);
+                return Once(c.Cte);
 
             case FilterPlan f:
                 return Walk(f.Input);
