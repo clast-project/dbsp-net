@@ -1,0 +1,33 @@
+{
+  "schema_version": 9,
+  "stamp": "commit corpus",
+  "plan_fingerprint": "2c9296f9005fce30",
+  "operator_fingerprint": "d7f13b85c0a57974",
+  "schema_fingerprint": "d8acd43a69f63e28",
+  "tick": 3,
+  "operator_count": 15,
+  "snapshotted_indices": [
+    2,
+    4,
+    6,
+    8,
+    10,
+    11,
+    13,
+    14
+  ],
+  "logical_time": -9223372036854775808,
+  "metadata": null,
+  "files": {
+    "op-6/aggstate.arrows": {
+      "length": 576,
+      "xxh3": "ee1656900357bbb8"
+    },
+    "runs.txt": {
+      "length": 640,
+      "xxh3": "12de3aebcead2f67"
+    }
+  },
+  "accepted_stamps": null
+}
+xxh3:0fd1d56c7bbd92a1

@@ -235,8 +235,12 @@ between Delta tables. ivm-bench uses it as its engine container. It plays the
 role of Feldera's pipeline manager.
 
 ```
-docker build -f src/DbspNet.Server/Dockerfile -t dbspnet-server .   # listens on :8080
+docker build -f src/DbspNet.Server/Dockerfile -t dbspnet-server \
+  --build-arg SOURCE_COMMIT="$(git describe --always --match= --abbrev=40 --dirty)" .   # listens on :8080
 ```
+
+`SOURCE_COMMIT` is the build a checkpoint is stamped with; only the same build restores it
+([docs/persistence.md](docs/persistence.md), "Format compatibility").
 
 | Endpoint | What it does |
 |---|---|

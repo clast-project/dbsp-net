@@ -78,7 +78,7 @@ public static class ParallelReshard
         var workerManifests = new SnapshotManifest[oldW];
         for (var w = 0; w < oldW; w++)
         {
-            workerManifests[w] = await Snapshot.ReadManifestAsync(replica0, fs, WorkerDir(current, w), cancellationToken, manifest.WorkerChecksum(current, w))
+            workerManifests[w] = await Snapshot.ReadManifestAsync(replica0, fs, WorkerDir(current, w), cancellationToken, manifest.WorkerChecksum(current, w), logAccepted: w == 0)
                 .ConfigureAwait(false);
             if (workerManifests[w].Tick != manifest.Tick)
             {

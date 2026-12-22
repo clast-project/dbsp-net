@@ -209,6 +209,7 @@ public static partial class PlanToCircuit
                 late.AddRange(replicaLate);
             });
             circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
+            circuit.PlanFingerprint = PlanFingerprint.OfQuery(plan);
         }
         finally
         {
@@ -351,7 +352,7 @@ public static partial class PlanToCircuit
 
         // The query's error_view rows (docs/design-data-errors.md): its ingest errors through an input
         // of their own, read back through an output port, and its LATENESS columns' dropped rows. Ports
-        // only, no operator: a snapshot's plan fingerprint is what it was.
+        // only, no operator: a snapshot's operator fingerprint is what it was.
         var errors = new IngestErrorSink(options.ResolvedIngestErrors);
         var late = new List<LateSource>();
         InputHandle<ZSet<StructuralRow, Z64>>? errorInput = null;
@@ -461,6 +462,7 @@ public static partial class PlanToCircuit
 
             output = builder.Output(queryStream);
         });
+        circuit.PlanFingerprint = PlanFingerprint.OfQuery(plan);
         }
         finally
         {
@@ -602,6 +604,9 @@ public static partial class PlanToCircuit
         var emptyShareable = (IReadOnlySet<ArrangementKey>)
             System.Collections.Immutable.ImmutableHashSet<ArrangementKey>.Empty;
 
+        // What the snapshot's plan fingerprint covers: each compiled view's optimized plan, an inlined
+        // one's too, as the parallel compile's `prepared`.
+        var prepared = new List<(ProgramView View, LogicalPlan Optimized)>();
         var captured = StateAttribution.Capturing ? new List<StateAttribution.CapturedView>() : null;
         var prevStagingCapacity = SpineStagingConfig.Capacity;
         SpineStagingConfig.Capacity = options.TraceFamily == TraceFamily.Spine ? options.SpineStagingCapacity : 0;
@@ -681,6 +686,7 @@ public static partial class PlanToCircuit
                     }
 
                     var optimizedQuery = DbspNet.Sql.Optimizer.PlanOptimizer.Optimize(viewQuery);
+                    prepared.Add((v, optimizedQuery));
 
                     // This view's temporal filters' clock frontiers, into the program-wide set
                     // (docs/design-program-temporal.md §2 Q2) — an inlined view's too, since its
@@ -755,6 +761,7 @@ public static partial class PlanToCircuit
                     }
                 }
             });
+            circuit.PlanFingerprint = PlanFingerprint.OfProgram(tables, prepared, errorViewOutput);
         }
         finally
         {
@@ -1079,6 +1086,7 @@ public static partial class PlanToCircuit
                 }
             });
             circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
+            circuit.PlanFingerprint = PlanFingerprint.OfProgram(tables, prepared, errorViewOutput);
         }
         finally
         {

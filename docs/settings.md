@@ -84,6 +84,7 @@ Bounded-memory mode (docs/design-bounded-memory.md) is `DBSPNET_SPILL=on`,
 |---|---|---|
 | `DBSPNET_STATE_LAYOUT` | runs | On-disk trace layout: runs (incremental checkpoints, lazy restore) or stream. Restore reads either. |
 | `DBSPNET_SNAPSHOT_FSYNC` | on | fsync a checkpoint before it commits; off survives a process crash but not power loss. |
+| `DBSPNET_ACCEPT_STAMP` | unset | Development only: restore a snapshot another build wrote, whose release stamp is exactly this (the refusal quotes it). Its state holds that build's results. Logged, and recorded in later snapshots; a release build ignores it. |
 | `DBSPNET_CHECKPOINT_GC` | on | Use the batch GC latency mode during checkpoint and restore. It is process-wide, so an embedding host may turn it off. |
 | `DBSPNET_RESTORE_PARALLEL` | clamp(cores/2, 1, 8) | Operators restored at once: restore speed against peak memory. |
 | `DBSPNET_READ_HANDLES` | 512 | Read file handles kept open (LRU). |

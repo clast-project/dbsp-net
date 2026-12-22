@@ -230,6 +230,27 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// Version 8 recorded neither the build nor the query, so its refusal says what may be wrong with
+    /// the state and not only that the version is old (issue #105).
+    /// </summary>
+    [Fact]
+    public async Task AVersion8Snapshot_IsRefused_SayingWhatItsRowsMayHoldWrong()
+    {
+        var store = new LocalTableFileSystem(Path.Combine(CorpusRoot, "m8-p4-r6-b3-j2-w3", "serial-runs"));
+        using var stamp = EngineStamp.Use(CheckpointCorpus.Stamp);
+        var e = await Assert.ThrowsAsync<InvalidDataException>(
+            async () => await Snapshot.ReadAsync(CheckpointCorpus.Mixed.Compile().Circuit, store));
+        foreach (var part in new[]
+                 {
+                     "schema version 8", "FULL JOIN (#97)", "correlated scalar subqueries with no matching row (#98)", "NOT IN, IN or EXISTS subquery (#99)",
+                     "did not notice a changed predicate, projection or constant", CheckpointCorpus.RefusalText,
+                 })
+        {
+            Assert.Contains(part, e.Message, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>
     /// A sealed file whose damage falls on its version field, making it read as an older version, is
     /// damage (a CorruptStateException), not a refusal for its age: only a file without a seal line
     /// predates content checksums. One flipped bit in each sealed format's version.
@@ -384,6 +405,7 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
     // recipe's remaining ticks, comparing each with the oracle. Throws what the restore threw.
     private static async Task RestoreAndContinueAsync(CorpusEntry entry, string dir, int? restoreWorkers = null)
     {
+        using var stamp = EngineStamp.Use(CheckpointCorpus.Stamp);
         BlockCache.Clear(); // nothing an earlier test read may stand in for a block of this store
         switch (entry.Kind)
         {

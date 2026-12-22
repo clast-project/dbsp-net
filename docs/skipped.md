@@ -712,8 +712,9 @@ reflect that shape, not a backlog.
   `SemiNaiveFixpointOperator` (recursive CTEs) —
   implements `ISnapshotable` and round-trips its trace(s) as Arrow IPC
   via the `ArrowSqlSnapshotCodecs` registry. Snapshot manifests carry
-  both a plan fingerprint (operator-type sequence with generic args)
-  and a schema fingerprint (per-op column names + `SqlType.Display`)
+  a release stamp, a fingerprint of the whole optimized plan, an operator
+  fingerprint (operator-type sequence with generic args) and a schema
+  fingerprint (per-op column names + `SqlType.Display`)
   so VARCHAR-length / DECIMAL-precision / NULLability drift is
   detected on `Load`. See `docs/persistence.md` for the full design.
 - DECIMAL is stored as `Decimal128` (Arrow-aligned `Int128` mantissa with

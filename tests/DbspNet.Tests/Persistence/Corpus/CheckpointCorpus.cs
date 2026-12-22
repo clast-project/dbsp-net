@@ -50,6 +50,14 @@ internal static class CheckpointCorpus
     /// <summary>The recipe this file implements. Recorded in each generation's <c>generation.json</c>.</summary>
     public const int Recipe = 1;
 
+    /// <summary>
+    /// The release stamp entries are written and restored under, in place of the build's own
+    /// (docs/persistence.md, "Format compatibility"): a generation is written by one commit and read by
+    /// every later one, and its bytes must not depend on which. That a real stamp is checked is
+    /// StateVersioningTests' concern.
+    /// </summary>
+    public const string Stamp = "commit corpus";
+
     /// <summary>Corpus root, relative to the repository root.</summary>
     public const string RootRelative = "tests/checkpoint-corpus";
 
@@ -402,6 +410,7 @@ internal static class CheckpointCorpus
     public static async Task<SortedDictionary<string, byte[]>> WriteEntryAsync(CorpusEntry entry)
     {
         BlockCache.Clear();
+        using var stamp = EngineStamp.Use(Stamp);
         using var compaction = RunCheckpoint.UseCompaction(false); // chains stay as written: no background merge
         using var layout = StateLayout.Use(entry.Runs);
         var fs = new InMemoryTableFileSystem();

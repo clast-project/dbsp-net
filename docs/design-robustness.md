@@ -928,7 +928,8 @@ about finding those failures before users do.
     ["Format compatibility"](persistence.md#format-compatibility).
     - *Keyed by generation, not release.* There are no tagged releases yet, so an entry is keyed by
       the six format versions it was written at (`m7-p4-r6-b3-j2-w3`).
-    - *Policy (decided with Curt).* Until the first tagged release a build reads each format only at
+    - *Policy (decided with Curt; replaced 2026-12-21 by issue #105: a release stamp, a fingerprint of
+      the whole plan, and an explicit `migrate`, one release at a time; see persistence.md).* Until the first tagged release a build reads each format only at
       the version it writes; each break is a version bump plus a new generation, and the older
       generations' entries that use the bumped format become refusal tests (the rest keep
       restoring). From the first tagged release, release N reads N−1's generation too and migrates

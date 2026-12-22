@@ -1,0 +1,7 @@
+op-1/trace.arrows	4	0	-1	r	runs/snap-4/op-1/trace.arrows
+op-3/view.arrows	3	0	-1	r	runs/snap-4/op-3/view.arrows
+op-6/left.arrows	4	0	-1	r	runs/snap-4/op-6/left.arrows
+op-6/right.arrows	1	0	-1	r	runs/snap-4/op-6/right.arrows
+op-8/view.arrows	2	0	-1	r	runs/snap-4/op-8/view.arrows
+
+xxh3:1d9990510eb8f102
