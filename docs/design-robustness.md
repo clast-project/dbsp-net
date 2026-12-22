@@ -898,10 +898,27 @@ about finding those failures before users do.
       that run in parallel (a launch is 0.2–1 s). Nightly `crash-loops` (x64, arm64): 10 loops per
       configuration from a new seed, plus timer kills, split across five shards per arch
       (`DBSPNET_CRASH_SHARD`; docs/ci.md, "Crash loops").
+    - *Windows (2026-12-20).* Left out at first (below), the loops now run on Windows too, locally; CI
+      runs them on Linux only. Two harness rules were Unix-only. A kill is exit status 137 (SIGKILL) on
+      Unix, but `Process.Kill()` on Windows, from the parent or the child, is TerminateProcess with exit
+      code -1: the harness takes -1 as a kill there too. Giving the store its write access back (every
+      harness's cleanup) was a chmod that threw on Windows, which failed every test that had a store;
+      no store is ever made read-only there, so it now does nothing. The run that followed found one
+      product defect: kept read handles (`LocalReadHandles`) shared their files for reading only, so a
+      clean exit could not delete its spill directory, and the forced-spill configurations reported
+      "spill directories left behind". Fixed in persistence.md, ["Open read
+      handles"](persistence.md#open-read-handles). Everything runs on Windows except what needs Unix,
+      which returns at once and passes: the read-only store (a chmod, 12 cases), the real full disk (no
+      small-volume recipe there; it prints that it skipped), and the cgroup tests (Linux, and only with
+      `DBSPNET_CGROUP_TESTS=on`). The memory-limit tests (`MemoryLimitTests`, a real out-of-memory under
+      `DOTNET_GCHeapHardLimit`; design-memory-limits.md §6.5) need no cgroup, and passed on Windows at the
+      limits sized on macOS and Linux. Mutants, run on Windows: -1 not taken as a kill (killed by
+      `Kill_AtTheCheckpointMarker_RestartReportsIt`), and the cleanup's chmod run on Windows (killed by
+      `CrashOracleTests`; it fails every test with a store).
     - *Left out* (agreed): power loss with real processes (needs a VM; the simulated tests cover it),
       exactly-once sink output (the next item), the HTTP server, real slow devices (dm-delay needs
-      root), Windows, and a per-operator state digest (a wrong restored state the views never show
-      stays unseen, as in the chaos oracle).
+      root), Windows (until 2026-12-20, above), and a per-operator state digest (a wrong restored state
+      the views never show stays unseen, as in the chaos oracle).
 - **Format compatibility.**
   - Keep a checked-in corpus of golden checkpoints, one per release, and test that each
     restores and continues in every later version.

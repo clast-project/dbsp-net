@@ -148,15 +148,15 @@ public sealed class CgroupMemoryTests : IDisposable
             CgroupMemory.ResolveDirectory(["0::/system.slice/docker-ab.scope"], [Mount("/system.slice/docker-ab.scope", "/sys/fs/cgroup")]));
         Assert.Equal("/sys/fs/cgroup/inner",
             CgroupMemory.ResolveDirectory(["0::/system.slice/docker-ab.scope/inner"], [Mount("/system.slice/docker-ab.scope", "/sys/fs/cgroup")]));
-        Assert.Equal(Path.Combine("/sys/fs/cgroup", "system.slice/dbspnet.service"),
+        Assert.Equal("/sys/fs/cgroup/system.slice/dbspnet.service",
             CgroupMemory.ResolveDirectory(["1:name=systemd:/x", "0::/system.slice/dbspnet.service"], [Mount("/", "/sys/fs/cgroup")]));
         Assert.Null(CgroupMemory.ResolveDirectory(["0::/other.slice/x"], [Mount("/system.slice/docker-ab.scope", "/sys/fs/cgroup")]));
         Assert.Null(CgroupMemory.ResolveDirectory(["0::/system.slice/docker-abc"], [Mount("/system.slice/docker-ab", "/sys/fs/cgroup")]));
-        Assert.Equal(Path.Combine("/sys/fs/cgroup", "a"), CgroupMemory.ResolveDirectory(["0::/a"], [v1]));
+        Assert.Equal("/sys/fs/cgroup/a", CgroupMemory.ResolveDirectory(["0::/a"], [v1]));
         Assert.Null(CgroupMemory.ResolveDirectory(["1:memory:/a"], [Mount("/", "/sys/fs/cgroup")]));
 
         // mountinfo escapes a space, tab, newline or backslash in its fields as octal.
-        Assert.Equal(Path.Combine("/mnt/my cgroup", "x"),
+        Assert.Equal("/mnt/my cgroup/x",
             CgroupMemory.ResolveDirectory(["0::/my slice/x"], [Mount(@"/my\040slice", @"/mnt/my\040cgroup")]));
         Assert.Equal(@"a\b c", CgroupMemory.Unescape(@"a\134b\040c"));
         Assert.Equal(@"\04", CgroupMemory.Unescape(@"\04"));

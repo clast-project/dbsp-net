@@ -77,8 +77,12 @@ internal sealed record CrashConfig(
 /// <summary>One child process's run: its exit, and its protocol lines (<see cref="CrashChild"/>).</summary>
 internal sealed record Launch(int ExitCode, IReadOnlyList<string> Lines, string Stderr, TimeSpan Elapsed, bool KilledByParent)
 {
-    /// <summary>Died of SIGKILL (exit status 128 + 9).</summary>
-    public bool Killed => ExitCode == 137;
+    /// <summary>Killed: SIGKILL on Unix (exit status 128 + 9); on Windows <see cref="Process.Kill()"/>, by the
+    /// parent or by the child itself, is TerminateProcess with exit code -1.</summary>
+    public bool Killed => IsKill(ExitCode);
+
+    /// <summary>Whether <paramref name="exitCode"/> is a kill's (<see cref="Killed"/>).</summary>
+    public static bool IsKill(int exitCode) => exitCode == 137 || (OperatingSystem.IsWindows() && exitCode == -1);
 
     public long? Restored => Ticks("restored ").Cast<long?>().FirstOrDefault();
 
@@ -566,7 +570,7 @@ internal sealed class CrashHarness : IDisposable
                 }
 
                 break;
-            case 137 when expectedKill || spec.ExpectKill:
+            case var code when Launch.IsKill(code) && (expectedKill || spec.ExpectKill):
                 break;
             case CrashChild.ExitFaultedBatch when launch.Fault?.StartsWith("fault full ", StringComparison.Ordinal) ?? false:
                 break;

@@ -743,7 +743,8 @@ a full disk) would then fail the checkpoint or restore they describe. All marker
 Built 2026-12-19. Decided at the build's start (Curt): the cgroup tests run in PR CI on both arches; the
 scope is 1 GiB (sized for the 16 GiB CI runner); the probe (§1.5) is retired, since the gate re-checks what it
 found on every run; and the deliberate kill is placed by a managed ballast (below). There is no macOS runner in
-CI, so the managed tests run in PR CI on Linux x64 and arm64, and on macOS locally.
+CI, so the managed tests run in PR CI on Linux x64 and arm64, and on macOS locally (and on Windows locally
+since 2026-12-20, where they passed at the same limits: design-robustness.md, crash loops, "Windows").
 
 **Managed (a): a real out-of-memory in each phase** (`MemoryLimitTests`, on the crash-loop harness:
 `dotnet DbspNet.Tests.dll crash-child <spec>`). Nothing is injected: the GC refuses an allocation under

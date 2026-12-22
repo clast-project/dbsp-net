@@ -520,6 +520,50 @@ Built-in stores, all in `DbspNet.Persistence/IO/`: `LocalTableFileSystem`,
 (a sub-tree view of another store). Most entry points also have a
 `string`-path overload that opens a `LocalTableFileSystem`.
 
+### Open read handles
+
+A block read from a local run file goes through a kept-open handle: `LocalReadHandles`, an LRU of up to 512
+open files (`DBSPNET_READ_HANDLES`; [design-bounded-memory.md](design-bounded-memory.md) §3.6). The cache is
+process-wide, so it outlives the circuits and stores that filled it. Every create, rename, write and delete
+through `LocalTableFileSystem` drops the handle on its path first.
+
+**Decided 2026-12-20: a kept handle does not hold its file in place.** A handle shares its file for reading,
+writing and deletion (`FileShare.ReadWrite | FileShare.Delete`), as a Unix descriptor does. It used to share it
+for reading only, so on Windows nothing could delete, rewrite or sync a file the cache held: a spill directory
+was left behind at every clean exit (the forced-spill crash loops reported "spill directories left behind"), a
+process could not delete a checkpoint it had restored from, and a sync of a held file failed with a sharing
+violation. Nothing changes on Unix.
+
+- *Deleting.* On Unix and on NTFS (which deletes with POSIX semantics) a held file can be deleted, a new file
+  written under its name, and its directory deleted, while the handle stays open. The handle goes on reading
+  the deleted file.
+- *Syncing.* `LocalDurability.SyncFile` opens the file for writing on Windows; a held file can be synced.
+- *What Windows still refuses* while a handle under them is open, whatever it shares: renaming or moving a
+  directory, and renaming another file onto a held one. The store's own renames drop the handle first.
+- *File systems that delete a file only when its last handle closes* (FAT, SMB shares, older Windows): the
+  name stays until then, so the directory cannot be removed. Code that removes a directory first drops every
+  handle under it (`LocalReadHandles.InvalidateUnder`): handles not in use close at once, the others when
+  their read ends. The spill root's cleanup at exit does this (`BlockSpill.DeleteRoot`). It is the only
+  place DbspNet removes a directory of its own; a store or checkpoint directory is removed by its owner, and
+  there is no public call to drop the handles under one first.
+- *Case.* Invalidation ignores case, on every OS. On a file system that ignores case (NTFS and APFS by
+  default), two spellings of a path are one file, and a store opened under a differently cased root still
+  drops the other's handles. A handle is used only for the exact spelling it was opened under, so on a
+  case-sensitive file system the rule at worst closes a handle early. Keys that ignore case outright would
+  not be safe: in a case-sensitive directory (Linux, or a Windows directory with case sensitivity turned on)
+  `a` and `A` are two files, and a shared handle would read the wrong one.
+- *Changes behind the store's back* (another process, or code that does not go through
+  `LocalTableFileSystem`) do not drop a handle. A file rewritten in place is read anew through it; a file
+  deleted and written again is still read as it was, until the handle is evicted. Every block is checksummed,
+  so a block that no longer matches its index fails as corrupt instead of being used. This was already so on
+  Unix; Windows used to refuse the change instead. The rule above stands: keep the snapshot directory in
+  place while the process runs.
+
+`LocalReadHandlesSharingTests` holds each point on the platform it runs on (on Windows: a held file deleted and
+its name reused, its directory deleted, a sync of it, a restored circuit's checkpoint directory deleted while
+the circuit lives, the handles under a directory closed and no others, invalidation across spellings, the
+spill root's cleanup); its mutants are below, under "Test coverage".
+
 ### What ships in (B)
 
 Every stateful operator implements `ISnapshotable` (about 26 classes:
@@ -800,3 +844,11 @@ recursive CTE+GROUP BY, plus a manifest assertion that
 `SnapshottedIndices` records every stateful op in plan order).
 Format compatibility is tested against the checked-in corpus (`CheckpointCorpusTests`; see
 "Format compatibility").
+
+The kept read handles ("Open read handles" above) are tested by `LocalReadHandlesSharingTests` and
+`LocalReadHandlesTests`. Ten mutants, run on Windows one at a time (2026-12-20), were all killed: the handle
+shared for reading only, without deletion, or without writing; the spill root's cleanup not dropping its
+handles; `InvalidateUnder` dropping nothing, dropping without closing, or taking in a sibling directory whose
+name starts with the same text; invalidation comparing case, by its slot or by its directory prefix; and one
+handle shared by two spellings of a path. They are not in `tests/mutants/`: the share-mode ones change nothing
+on Unix, where CI runs.

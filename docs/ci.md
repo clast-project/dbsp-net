@@ -146,7 +146,7 @@ The memory-limit tests (`[Trait("Category", "MemoryLimits")]`; [design-memory-li
 
 - `MemoryLimitTests`: a real out-of-memory under `DOTNET_GCHeapHardLimit` in a child process, in a step (W=1
   and W=2), a checkpoint and a restore; each must be that phase's budget error, poisoned, then recover under a
-  larger limit to the oracle. About 25 seconds. Every OS (macOS locally).
+  larger limit to the oracle. About 25 seconds. Every OS (macOS and Windows locally).
 - `CgroupMemoryLimitTests`: each child in a 1 GiB `systemd-run` scope (the runners' passwordless sudo), only
   with `DBSPNET_CGROUP_TESTS=on`, which `build-test`'s Test step and the mutation job set; off, they return at
   once, and on, a scope that cannot be made fails them. The gate (default heap limit, bounded-memory mode) must
