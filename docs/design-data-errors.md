@@ -564,6 +564,25 @@ copies, since each copy is an output row. Their key merges are checked, but a we
 out of reach there in practice. Direct tests: `WeightPositionTests` (each site family, both TOP-K
 state modes, the engine and the batch oracle). Mutants: the #55 `weights-*` entries.
 
+### Parallel steps (2026-12-21)
+
+A data error fails a parallel step as it fails the serial one: the step raises the exception itself, of the
+same type and with the same message. `ParallelCircuit.Step` gathers the failures of its workers into an
+`AggregateException`, worker by worker, and that is its contract in Core. The SQL layer's parallel query and
+program (`ParallelStructuralCompiledQuery`, `ParallelTypedCompiledQuery`, `ParallelCompiledProgram`, so every
+program `SqlProgram.TryCompileParallel` compiles) step through `ParallelStepErrors.Step`, which raises the first
+worker's failure with that worker's stack, as `Snapshot.ReadAsync` already raises a parallel restore's first
+failing load and a parallel push its first rejected row. Where several workers fail, the serial step would have
+raised the error of whichever row it met first; the parallel one raises the lowest worker's, so with two
+different bad rows the two may name different rows. A hang (`DbspHangException`, which a serial step cannot
+have) and a step whose workers were only cancelled keep the aggregate. The circuit stays poisoned, with the
+aggregate as the fault a later step reports. At W = 1 the circuit steps inline and raises what its replica
+raised, as the serial step does, so nothing is unwrapped: an `AggregateException` an operator raises itself (a
+failed background read it waited on, as `RunColdGroups` waits on a giant block) keeps its type, message and
+inner exceptions. `ParallelStepErrorTests` holds it for an overflow, a division by zero in two dialects, a bad
+cast and a SUM past BIGINT, with one bad row and with bad rows on every worker, on programs of two and four
+workers and on the structural and typed parallel queries, and for an operator's own aggregate at W = 1 and 2.
+
 ## Decision
 
 **Q1: what happens to ingest rows with row errors, by default. Decided: (a) quarantine.** This is the one place where

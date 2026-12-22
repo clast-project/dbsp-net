@@ -70,7 +70,9 @@ public sealed class ParallelTypedCompiledQuery : IDisposable
 
     public TypedTableInput Table(string name) => Inputs[name];
 
-    public void Step() => Circuit.Step();
+    /// <summary>Commit one tick on every replica. A failure is raised as the serial query raises it
+    /// (<see cref="ParallelStepErrors"/>).</summary>
+    public void Step() => ParallelStepErrors.Step(Circuit);
 
     /// <summary>
     /// The current gathered output as <c>(values, weight)</c> tuples, decoded to

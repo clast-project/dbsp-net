@@ -1232,6 +1232,36 @@ tests   = "FullyQualifiedName~SignedPresenceTests.Narrowing"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# Parallel steps' errors (Compiler/ParallelStepErrors.cs; docs/design-data-errors.md, "Parallel steps")
+
+# A parallel step raises its first worker's failure itself, as the serial step does...
+[[mutant]]
+id      = "parallel-step-raises-the-aggregate"
+file    = "src/DbspNet.Sql/Compiler/ParallelStepErrors.cs"
+find    = "ExceptionDispatchInfo.Throw(first);"
+replace = "ExceptionDispatchInfo.Throw(e);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelStepErrorTests"
+expect  = "killed"
+
+# ...the typed parallel query's step too.
+[[mutant]]
+id      = "parallel-typed-step-raises-the-aggregate"
+file    = "src/DbspNet.Sql/Compiler/ParallelTypedCompiledQuery.cs"
+find    = "public void Step() => ParallelStepErrors.Step(Circuit);"
+replace = "public void Step() => Circuit.Step();"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelStepErrorTests"
+expect  = "killed"
+
+# ...but at W = 1, where the circuit adds no aggregate, an operator's own one is not unwrapped.
+[[mutant]]
+id      = "parallel-step-unwraps-at-one-worker"
+file    = "src/DbspNet.Sql/Compiler/ParallelStepErrors.cs"
+find    = "catch (AggregateException e) when (circuit.Workers > 1 && e.InnerExceptions"
+replace = "catch (AggregateException e) when (circuit.Workers > 0 && e.InnerExceptions"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelStepErrorTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Typed plan compiler (Compiler/TypedPlanCompiler.cs)
 
 # DuckDB fix 1, undone on the typed path: no empty-set row for a global aggregate over no rows.
