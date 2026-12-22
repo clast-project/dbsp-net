@@ -12,7 +12,7 @@ public enum NullCollation
 {
     /// <summary>
     /// NULL is the largest value: sorts <b>last under ASC, first under DESC</b>.
-    /// PostgreSQL's / DuckDB's default — DbspNet's default too.
+    /// PostgreSQL's default — DbspNet's default too.
     /// </summary>
     High,
 
@@ -25,7 +25,8 @@ public enum NullCollation
     /// <summary>NULL always sorts first, regardless of ASC/DESC.</summary>
     First,
 
-    /// <summary>NULL always sorts last, regardless of ASC/DESC.</summary>
+    /// <summary>NULL always sorts last, regardless of ASC/DESC. DuckDB's default
+    /// (<c>default_null_order = 'NULLS_LAST'</c>).</summary>
     Last,
 }
 
@@ -36,9 +37,10 @@ public enum NullCollation
 /// </summary>
 /// <remarks>
 /// <para><b>Defaults to <see cref="NullCollation.High"/></b> (PostgreSQL-faithful, the
-/// long-standing DbspNet behaviour). Engines split on this: PostgreSQL / DuckDB sort
-/// nulls high, while Calcite (Feldera), SQL Server, and MySQL sort them low — so a bare
-/// <c>ORDER BY x DESC</c> puts NULL at opposite ends. The ivm-bench models are written
+/// long-standing DbspNet behaviour). Engines split on this: PostgreSQL sorts nulls high,
+/// Calcite (Feldera), SQL Server, and MySQL sort them low, and DuckDB sorts them last in
+/// both directions (<see cref="NullCollation.Last"/>) — so a bare <c>ORDER BY x DESC</c>
+/// puts NULL first in PostgreSQL and last in the others. The ivm-bench models are written
 /// against Feldera, whose ranking windows (<c>DENSE_RANK() OVER (ORDER BY total_commission
 /// DESC)</c>) place an all-NULL group last; under the High default DbspNet placed it first,
 /// shifting every rank below it.</para>
