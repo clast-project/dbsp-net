@@ -2997,7 +2997,7 @@ public sealed class Resolver
                     {
                         var c = schema[i];
                         // Don't expand the hidden subquery-join columns.
-                        if (c.Name.StartsWith("$sub", StringComparison.Ordinal) && c.Qualifier is null)
+                        if (IsHiddenSubqueryColumn(c))
                         {
                             continue;
                         }
@@ -6294,6 +6294,20 @@ public sealed class Resolver
         }
     }
 
+    /// <summary>
+    /// A column a subquery layers onto the FROM plan for the expressions that read it, never for
+    /// <c>SELECT *</c>: a scalar subquery's value (<c>$sub</c>), the counts of a nullable
+    /// <c>NOT IN</c> in WHERE (<c>$subcnt</c>, <c>$nullcnt</c>, <see cref="LayerNullCountAndFilter"/>),
+    /// and the match and NULL counts of an <c>IN</c> or <c>EXISTS</c> in the select list
+    /// (<c>$bcount</c>, <c>$nincnt</c>). Unqualified, unlike every column a FROM item gives.
+    /// </summary>
+    private static bool IsHiddenSubqueryColumn(SchemaColumn c) =>
+        c.Qualifier is null
+        && (c.Name.StartsWith("$sub", StringComparison.Ordinal)
+            || c.Name.StartsWith("$nullcnt", StringComparison.Ordinal)
+            || c.Name.StartsWith("$bcount", StringComparison.Ordinal)
+            || c.Name.StartsWith("$nincnt", StringComparison.Ordinal));
+
     /// <summary>A grouped SELECT's items with each star replaced by a reference to every column it names
     /// (the hidden subquery-join columns excepted, as <c>ResolveProjections</c> does).</summary>
     private static IReadOnlyList<SelectItem> ExpandStarsForGrouping(IReadOnlyList<SelectItem> items, Schema schema)
@@ -6315,7 +6329,7 @@ public sealed class Resolver
             var any = false;
             foreach (var c in schema.Columns)
             {
-                if (c.Name.StartsWith("$sub", StringComparison.Ordinal) && c.Qualifier is null)
+                if (IsHiddenSubqueryColumn(c))
                 {
                     continue;
                 }

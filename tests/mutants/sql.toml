@@ -819,6 +819,27 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# SELECT * and the subquery columns (Plan/Resolver.cs)
+
+# SELECT * leaves out the counts a nullable NOT IN in WHERE layers...
+[[mutant]]
+id      = "star-expands-not-in-null-count"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "|| c.Name.StartsWith(\"$nullcnt\", StringComparison.Ordinal)"
+replace = "|| c.Name.StartsWith(\"$nullcnt\", StringComparison.Ordinal) && c.Qualifier is not null"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
+expect  = "killed"
+
+# ...and the match count of an IN or EXISTS in the select list.
+[[mutant]]
+id      = "star-expands-select-list-match-count"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "|| c.Name.StartsWith(\"$bcount\", StringComparison.Ordinal)"
+replace = "|| c.Name.StartsWith(\"$bcount\", StringComparison.Ordinal) && c.Qualifier is not null"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Optimizer gates (Optimizer/PlanOptimizer.cs, Optimizer/PlanWeightPositivity.cs)
 
 # Random-program fix 9, undone: anything may be narrowed away under signed inputs.
