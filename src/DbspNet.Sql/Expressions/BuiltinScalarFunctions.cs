@@ -591,12 +591,46 @@ internal static class BuiltinScalarFunctions
         // and return a itself, so a value the common type cannot hold exactly (BIGINT beside
         // DOUBLE) comes back unchanged. An untyped NULL first argument takes the common type.
         var type = args[0].Type is SqlNullType ? common : args[0].Type;
-        return new ResolvedFunctionCall("nullif", [args[0], args[1]], type.WithNullable(true));
+
+        // The compilers cast the arguments to the common type after Resolve has restored the
+        // thread's dialect, and a cast can depend on it (how text is read as a number, under
+        // numeric-string coercion), so a call that casts carries it.
+        var casts = !SameTypeIgnoringNullable(args[0].Type, common) || !SameTypeIgnoringNullable(args[1].Type, common);
+        return new ResolvedFunctionCall("nullif", [args[0], args[1]], type.WithNullable(true))
+        {
+            Dialect = casts ? SqlDialectMode.Dialect : SqlDialect.Default,
+        };
     }
 
     /// <summary>The type NULLIF compares its arguments in.</summary>
     internal static SqlType NullIfComparisonType(SqlType a, SqlType b) =>
         TypeInference.CommonComparableType(a, b);
+
+    /// <summary>
+    /// The casts of a resolved NULLIF's arguments to the type it compares them in, for the
+    /// compilers. They run after <c>SqlProgram.Resolve</c> has restored the thread's switches, so
+    /// the casts are built from the call alone: a string beside a number reached them only because
+    /// numeric-string coercion was on, and each cast takes the dialect decisions of the call's
+    /// <see cref="ResolvedFunctionCall.Dialect"/>, as the resolver stamps a cast it builds. Asking
+    /// the switch again made <c>NULLIF(s, 5)</c> fail to compile with "types VARCHAR and INTEGER
+    /// are not comparable".
+    /// </summary>
+    internal static (ResolvedCast X, ResolvedCast Y) NullIfComparison(ResolvedFunctionCall fn)
+    {
+        var a = fn.Arguments[0];
+        var b = fn.Arguments[1];
+        var common = TypeInference.CommonComparableType(a.Type, b.Type, numericStringCoercion: true);
+        var prior = SqlDialectMode.Dialect;
+        SqlDialectMode.Dialect = fn.Dialect;
+        try
+        {
+            return (new ResolvedCast(a, common), new ResolvedCast(b, common));
+        }
+        finally
+        {
+            SqlDialectMode.Dialect = prior;
+        }
+    }
 
     internal static bool AnyNullable(IReadOnlyList<ResolvedExpression> args)
     {
@@ -1104,9 +1138,10 @@ internal static class BuiltinScalarFunctions
             return NullObject;
         }
 
-        var argType = NullIfComparisonType(a.Type, b.Type);
-        var xCommon = ExpressionCompiler.CastValue(new ResolvedCast(a, argType), x);
-        var yCommon = ExpressionCompiler.CastValue(new ResolvedCast(b, argType), y);
+        var (xCast, yCast) = NullIfComparison(fn);
+        var argType = xCast.Type;
+        var xCommon = ExpressionCompiler.CastValue(xCast, x);
+        var yCommon = ExpressionCompiler.CastValue(yCast, y);
 
         // Semantics (matches PG):
         //   x IS NULL            → NULL
