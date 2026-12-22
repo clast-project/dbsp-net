@@ -3781,6 +3781,8 @@ public sealed class Resolver
             return (subPlan, Array.Empty<SemiJoinEqui>());
         }
 
+        RejectLimitOverCorrelation(subPlan);
+
         // Find a FilterPlan in the subquery — must be the outermost wrapper
         // (or one wrapped by a single ProjectPlan, which the resolver always
         // emits at the SELECT boundary).
@@ -3893,6 +3895,7 @@ public sealed class Resolver
         }
 
         LogicalPlan result = new ProjectPlan(filtered, projCols, new Schema(newSchemaCols));
+        RejectRemainingCorrelation(result);
         return (result, keys);
     }
 
@@ -4043,6 +4046,8 @@ public sealed class Resolver
     private (LogicalPlan Plan, IReadOnlyList<SemiJoinEqui> CorrelationKeys, int ScalarColumnIndex, ResolvedExpression? EmptyValue)
         DecorrelateScalarSubqueryPlan(LogicalPlan subPlan, Schema outerSchema)
     {
+        RejectLimitOverCorrelation(subPlan);
+
         // v1 only handles Project(Aggregate(Filter(...))) shape. Unwrap the
         // outer Project and find an AggregatePlan above a FilterPlan.
         if (subPlan is not ProjectPlan outerProject)
@@ -4204,6 +4209,7 @@ public sealed class Resolver
         }
 
         var newProject = new ProjectPlan(newAggregate, newProjs, new Schema(newProjCols));
+        RejectRemainingCorrelation(newProject);
         var scalarIdx = newProject.Schema.Count - 1;
         return (newProject, equiKeys, scalarIdx, EmptyScalar(aggregate, outerProject.Projections[^1].Expression));
     }
@@ -4257,24 +4263,38 @@ public sealed class Resolver
     /// <summary>
     /// Walk every <see cref="ResolvedExpression"/> contained in
     /// <paramref name="plan"/>'s tree (predicates, projections, equi-keys,
-    /// aggregate args, etc.) and invoke <paramref name="action"/> on each.
+    /// aggregate args, etc.) and invoke <paramref name="action"/> on each, and
+    /// <paramref name="onNode"/> on each node. A node the plan reaches twice is walked once:
+    /// <see cref="SingleRowGuard"/> shares the subquery it guards, so nested scalar subqueries have
+    /// exponentially many paths to their innermost plan.
     /// </summary>
-    private static void WalkResolvedExpressions(LogicalPlan plan, Action<ResolvedExpression> action)
+    private static void WalkResolvedExpressions(
+        LogicalPlan plan, Action<ResolvedExpression> action, Action<LogicalPlan>? onNode = null) =>
+        WalkResolvedExpressions(plan, action, onNode, new HashSet<LogicalPlan>(ReferenceEqualityComparer.Instance));
+
+    private static void WalkResolvedExpressions(
+        LogicalPlan plan, Action<ResolvedExpression> action, Action<LogicalPlan>? onNode, HashSet<LogicalPlan> seen)
     {
+        if (!seen.Add(plan))
+        {
+            return;
+        }
+
+        onNode?.Invoke(plan);
         switch (plan)
         {
             case FilterPlan f:
                 action(f.Predicate);
-                WalkResolvedExpressions(f.Input, action);
+                WalkResolvedExpressions(f.Input, action, onNode, seen);
                 break;
             case ProjectPlan p:
                 foreach (var it in p.Projections) action(it.Expression);
-                WalkResolvedExpressions(p.Input, action);
+                WalkResolvedExpressions(p.Input, action, onNode, seen);
                 break;
             case JoinPlan j:
                 if (j.Residual is { } res) action(res);
-                WalkResolvedExpressions(j.Left, action);
-                WalkResolvedExpressions(j.Right, action);
+                WalkResolvedExpressions(j.Left, action, onNode, seen);
+                WalkResolvedExpressions(j.Right, action, onNode, seen);
                 break;
             case AggregatePlan a:
                 foreach (var k in a.GroupKeys) action(k);
@@ -4283,29 +4303,106 @@ public sealed class Resolver
                     if (c.Argument is { } arg) action(arg);
                 }
 
-                WalkResolvedExpressions(a.Input, action);
+                WalkResolvedExpressions(a.Input, action, onNode, seen);
                 break;
             case DistinctPlan d:
-                WalkResolvedExpressions(d.Input, action);
+                WalkResolvedExpressions(d.Input, action, onNode, seen);
                 break;
             case UnionAllPlan u:
-                foreach (var b in u.Branches) WalkResolvedExpressions(b, action);
+                foreach (var b in u.Branches) WalkResolvedExpressions(b, action, onNode, seen);
                 break;
             case DifferencePlan diff:
-                WalkResolvedExpressions(diff.Left, action);
-                WalkResolvedExpressions(diff.Right, action);
+                WalkResolvedExpressions(diff.Left, action, onNode, seen);
+                WalkResolvedExpressions(diff.Right, action, onNode, seen);
                 break;
             case ScalarSubqueryJoinPlan ss:
-                WalkResolvedExpressions(ss.Input, action);
-                foreach (var sq in ss.Subqueries) WalkResolvedExpressions(sq, action);
+                WalkResolvedExpressions(ss.Input, action, onNode, seen);
+                foreach (var sq in ss.Subqueries) WalkResolvedExpressions(sq, action, onNode, seen);
                 break;
             case SemiJoinPlan sj:
                 foreach (var k in sj.EquiKeys) action(k.OuterKey);
-                WalkResolvedExpressions(sj.Input, action);
-                WalkResolvedExpressions(sj.Subquery, action);
+                WalkResolvedExpressions(sj.Input, action, onNode, seen);
+                WalkResolvedExpressions(sj.Subquery, action, onNode, seen);
                 break;
-            // Scan / CteScan / RecursiveCte: no resolved expressions to walk
-            // (they're handled by their own machinery).
+            case CorrelatedScalarSubqueryJoinPlan cs:
+                foreach (var k in cs.CorrelationKeys) action(k.OuterKey);
+                if (cs.EmptyValue is { } empty) action(empty);
+                WalkResolvedExpressions(cs.Input, action, onNode, seen);
+                WalkResolvedExpressions(cs.Subquery, action, onNode, seen);
+                break;
+            case TemporalFilterPlan tf:
+                action(tf.TimeKey);
+                WalkResolvedExpressions(tf.Input, action, onNode, seen);
+                break;
+            case TopKPlan tk:
+                foreach (var k in tk.SortKeys) action(k.Expression);
+                WalkResolvedExpressions(tk.Input, action, onNode, seen);
+                break;
+            case PartitionedTopKPlan pt:
+                foreach (var k in pt.PartitionKeys) action(k);
+                foreach (var k in pt.SortKeys) action(k.Expression);
+                WalkResolvedExpressions(pt.Input, action, onNode, seen);
+                break;
+            case PartitionedRankPlan pr:
+                foreach (var k in pr.PartitionKeys) action(k);
+                foreach (var k in pr.SortKeys) action(k.Expression);
+                WalkResolvedExpressions(pr.Input, action, onNode, seen);
+                break;
+            case WindowAggregatePlan wa:
+                foreach (var k in wa.PartitionKeys) action(k);
+                if (wa.OrderKey is { } order) action(order.Expression);
+                foreach (var c in wa.Aggregates)
+                {
+                    if (c.Argument is { } arg) action(arg);
+                }
+
+                WalkResolvedExpressions(wa.Input, action, onNode, seen);
+                break;
+            case WindowOffsetPlan wo:
+                foreach (var k in wo.PartitionKeys) action(k);
+                foreach (var k in wo.OrderKeys) action(k.Expression);
+                foreach (var fn in wo.Functions) action(fn.Value);
+
+                WalkResolvedExpressions(wo.Input, action, onNode, seen);
+                break;
+            case ScanPlan or CteScanPlan or RecursiveCtePlan:
+                // Nothing to walk: a CTE's body cannot refer to the outer query.
+                break;
+            default:
+                // A node missing here hides a correlation from the decorrelator, and the reference
+                // fails in the compiler instead (LIMIT did, before TopKPlan was listed).
+                throw new InvalidOperationException($"internal: no expression walk for {plan.GetType().Name}");
+        }
+    }
+
+    /// <summary>
+    /// Refuse a correlated subquery with a LIMIT or OFFSET over the correlation. Decorrelating lifts the
+    /// correlation out of the subquery, so the bound would count the rows of every outer row together
+    /// instead of each one's. A bound that does not depend on the outer row (in a derived table the
+    /// subquery reads) is not affected.
+    /// </summary>
+    private static void RejectLimitOverCorrelation(LogicalPlan subPlan) =>
+        WalkResolvedExpressions(subPlan, static _ => { }, static node =>
+        {
+            if (node is TopKPlan topK && FindAllCorrelations(topK).Count > 0)
+            {
+                throw new ResolveException(
+                    "LIMIT / OFFSET inside a correlated subquery is not supported: " +
+                    "it would have to apply to each outer row's matches separately");
+            }
+        });
+
+    /// <summary>
+    /// Refuse a decorrelated subquery that still refers to the outer row: only the correlation in its own
+    /// WHERE is lifted, not one deeper in what it reads. The compiler cannot evaluate the reference.
+    /// </summary>
+    private static void RejectRemainingCorrelation(LogicalPlan decorrelated)
+    {
+        if (FindAllCorrelations(decorrelated).Count > 0)
+        {
+            throw new ResolveException(
+                "correlation inside a derived table or join of a correlated subquery is not supported; " +
+                "move the equality (outer.col = inner.col) to the subquery's own WHERE");
         }
     }
 

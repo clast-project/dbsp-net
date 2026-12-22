@@ -84,6 +84,12 @@ reflect that shape, not a backlog.
       it appended NULL there, so `(SELECT COUNT(*) …) = 0` dropped the
       rows it should keep, the decorrelation "COUNT bug"; the batch
       oracle did the same).
+      The value is a joined column, so it is computed for every outer
+      row, matched or not, even when a `CASE` around the subquery never
+      reads it. `CASE WHEN a.k = 1 THEN (SELECT 100 / COUNT(*) FROM b
+      WHERE b.k = a.k) END` therefore fails the step on an unmatched row
+      the `CASE` excludes; guard inside the subquery instead:
+      `100 / NULLIF(COUNT(*), 0)`.
   All shapes share the same `outerSchema: Schema?` plumbing,
   `ResolvedCorrelationRef` expression node, and
   `TryMatchEquiCorrelation` / `FindAllCorrelations` helpers. `NOT IN`
@@ -124,6 +130,10 @@ reflect that shape, not a backlog.
       themselves (`SELECT MAX(outer.k + y) FROM t WHERE ...`).
       Rejected today as "unknown column" via the existing
       column-resolution path.
+    - **[P2]** `LIMIT` / `OFFSET` over the correlation, in any of the
+      forms above. It would have to bound each outer row's matches
+      separately. Rejected as "not supported"; a bound in a derived table
+      that does not refer to the outer row works.
     - **[P2]** Nested correlation (subquery inside subquery
       referencing grand-outer columns). v1 supports a single level.
     - **[P2]** Non-equi correlation (`outer.col > inner.col`) and

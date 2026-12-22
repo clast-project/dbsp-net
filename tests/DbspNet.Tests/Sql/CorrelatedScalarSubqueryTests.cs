@@ -3,6 +3,7 @@
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
 using DbspNet.Sql.Compiler;
+using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
 
@@ -332,6 +333,123 @@ public class CorrelatedScalarSubqueryTests
         Assert.Equal(1, WeightOf(q.Current, 4, 5));
         Assert.Equal(2, q.Current.Count);
     }
+
+    /// <summary>
+    /// The subquery's value is a column joined to every outer row, so it is computed whether or not the
+    /// CASE around it reads it, as documented in docs/skipped.md: a division by a count of zero fails the
+    /// step even for a row the guard excludes, and NULLIF avoids it.
+    /// </summary>
+    [Fact]
+    public void AGuardAroundTheSubquery_DoesNotGuardItsValue_ButNullIfDoes()
+    {
+        static string Sql(string divisor) =>
+            "SELECT e.dst, CASE WHEN e.src = 4 THEN " +
+            $"(SELECT 100 / {divisor} FROM starts s WHERE s.x = e.src) END AS c FROM edges e";
+
+        foreach (var optimize in new[] { false, true })
+        {
+            CompiledQuery Fill(string sql)
+            {
+                var plan = Plan(EdgesAndStarts, sql);
+                var q = PlanToCircuit.Compile(optimize ? PlanOptimizer.Optimize(plan) : plan);
+                q.Table("starts").Insert(4);
+                q.Table("edges").Insert(4, 5);
+                q.Table("edges").Insert(0, 6);   // no start: the guard is false and the count is 0
+                return q;
+            }
+
+            var unguarded = Fill(Sql("COUNT(*)"));
+            Assert.Throws<DivideByZeroException>(() => unguarded.Step());
+
+            var guarded = Fill(Sql("NULLIF(COUNT(*), 0)"));
+            guarded.Step();
+            Assert.Equal(1, WeightOf(guarded.Current, 5, 100L));
+            Assert.Equal(1, WeightOf(guarded.Current, 6, null));
+            Assert.Equal(2, guarded.Current.Count);
+        }
+
+        // The batch oracle agrees.
+        Assert.Throws<DivideByZeroException>(() => Batch(Sql("COUNT(*)"), [4], [(4, 5), (0, 6)]));
+        Assert.Equal(2, Batch(Sql("NULLIF(COUNT(*), 0)"), [4], [(4, 5), (0, 6)]).Count);
+    }
+
+    /// <summary>A bound over the correlation is refused by the resolver, in every form a subquery takes; it
+    /// used to pass as uncorrelated and fail in the compiler ("internal: ResolvedCorrelationRef ...").</summary>
+    [Theory]
+    [InlineData("SELECT e.dst, (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1) AS c FROM edges e")]
+    [InlineData("SELECT e.dst, (SELECT s.x FROM starts s WHERE s.x = e.src ORDER BY s.x LIMIT 1) AS c FROM edges e")]
+    [InlineData("SELECT e.dst, (SELECT s.x FROM starts s WHERE s.x = e.src ORDER BY s.x + 1 LIMIT 1) AS c FROM edges e")]
+    [InlineData("SELECT e.dst, (SELECT COUNT(*) FROM starts s WHERE s.x = e.src LIMIT 1) AS c FROM edges e")]
+    [InlineData("SELECT e.dst, (SELECT s.x FROM starts s WHERE s.x = e.src OFFSET 1) AS c FROM edges e")]
+    [InlineData("SELECT e.dst FROM edges e WHERE e.dst > (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1)")]
+    [InlineData("SELECT e.dst FROM edges e WHERE e.dst IN (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1)")]
+    [InlineData("SELECT e.dst FROM edges e WHERE e.dst NOT IN (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1)")]
+    [InlineData("SELECT e.dst FROM edges e WHERE EXISTS (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1)")]
+    [InlineData("SELECT e.dst FROM edges e WHERE NOT EXISTS (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1)")]
+    [InlineData("SELECT e.dst, EXISTS (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1) AS c FROM edges e")]
+    [InlineData("SELECT e.dst, e.dst IN (SELECT s.x FROM starts s WHERE s.x = e.src LIMIT 1) AS c FROM edges e")]
+    [InlineData("SELECT e.dst, (SELECT COUNT(*) FROM (SELECT x FROM starts WHERE x = e.src LIMIT 1) s WHERE s.x = e.src) AS c FROM edges e")]
+    [InlineData("SELECT e.dst, (SELECT COUNT(*) FROM (SELECT x FROM starts WHERE x = e.src LIMIT 1) s) AS c FROM edges e")]
+    [InlineData("SELECT e.dst FROM edges e WHERE e.dst IN (SELECT s.x FROM (SELECT x FROM starts WHERE x = e.src LIMIT 1) s WHERE s.x = e.src)")]
+    [InlineData("SELECT e.dst FROM edges e WHERE EXISTS (SELECT s.x FROM (SELECT x FROM starts WHERE x = e.src LIMIT 1) s WHERE s.x = e.src)")]
+    public void ALimitOverTheCorrelation_IsNotSupported(string sql)
+    {
+        var e = Assert.Throws<ResolveException>(() => Plan(EdgesAndStarts, sql));
+        Assert.Contains("LIMIT / OFFSET inside a correlated subquery is not supported", e.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("SELECT e.dst, (SELECT COUNT(*) FROM (SELECT x FROM starts ORDER BY x LIMIT 1) s WHERE s.x = e.src) AS c FROM edges e")]
+    [InlineData("SELECT e.dst, (SELECT x FROM starts ORDER BY x LIMIT 1) AS c FROM edges e")]
+    [InlineData("SELECT e.dst, (SELECT MAX(s.x) FROM starts s WHERE s.x = e.src ORDER BY 1) AS c FROM edges e")]
+    public void ALimitThatDoesNotDependOnTheOuterRow_StillWorks(string sql)
+    {
+        var q = Compile(EdgesAndStarts, sql);
+        q.Table("starts").Insert(4);
+        q.Table("starts").Insert(5);
+        q.Table("edges").Insert(4, 5);
+        q.Step();
+        Assert.True(SameRows(q.Current, Batch(sql, [4, 5], [(4, 5)])));
+        Assert.Equal(1, q.Current.Count);
+    }
+
+    /// <summary>The single-row guard shares the subquery it guards, so each nesting level doubles the paths
+    /// to the innermost plan: walked path by path, 30 levels take minutes to resolve.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData(" LIMIT 1")]
+    public async Task NestedScalarSubqueries_ResolveInTimeLinearInTheirPlan(string limit)
+    {
+        var sql = "SELECT x FROM starts" + limit;
+        for (var depth = 0; depth < 30; depth++)
+        {
+            sql = $"SELECT ({sql}) + 1 AS x FROM starts{limit}";
+        }
+
+        await Task.Run(() => Plan(EdgesAndStarts, sql)).WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    /// <summary>A derived table's own correlation is not lifted; left in place beside one in the
+    /// subquery's WHERE, it reached the compiler.</summary>
+    [Theory]
+    [InlineData("SELECT e.dst, (SELECT COUNT(*) FROM (SELECT x FROM starts WHERE x = e.src) s WHERE s.x = e.src) AS c FROM edges e")]
+    [InlineData("SELECT e.dst FROM edges e WHERE e.dst IN (SELECT s.x FROM (SELECT x FROM starts WHERE x = e.src) s WHERE s.x = e.src)")]
+    [InlineData("SELECT e.dst FROM edges e WHERE EXISTS (SELECT s.x FROM (SELECT x FROM starts WHERE x = e.src) s WHERE s.x = e.src)")]
+    public void ACorrelationInADerivedTable_IsNotSupported(string sql)
+    {
+        var e = Assert.Throws<ResolveException>(() => Plan(EdgesAndStarts, sql));
+        Assert.Contains("correlation inside a derived table", e.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A correlation under any other node the resolver cannot lift it out of is refused by the
+    /// resolver too, not by the compiler.</summary>
+    [Theory]
+    [InlineData("SELECT e.dst, (SELECT MAX(r.n) FROM (SELECT ROW_NUMBER() OVER (ORDER BY s.x) AS n FROM starts s WHERE s.x = e.src) r) AS c FROM edges e")]
+    [InlineData("SELECT e.dst, (SELECT SUM(s.x) OVER (PARTITION BY s.x) FROM starts s WHERE s.x = e.src) AS c FROM edges e")]
+    [InlineData("SELECT e.dst, (SELECT LAG(s.x) OVER (PARTITION BY s.x ORDER BY s.x) FROM starts s WHERE s.x = e.src) AS c FROM edges e")]
+    [InlineData("SELECT e.dst, (SELECT ROW_NUMBER() OVER (PARTITION BY s.x ORDER BY s.x) FROM starts s WHERE s.x = e.src) AS c FROM edges e")]
+    public void ACorrelationUnderAWindow_IsRefusedByTheResolver(string sql) =>
+        Assert.Throws<ResolveException>(() => Plan(EdgesAndStarts, sql));
 
     private static bool SameRows(ZSet<StructuralRow, Z64> a, ZSet<StructuralRow, Z64> b) =>
         a.Count == b.Count && a.All(kv => b.WeightOf(kv.Key).Value == kv.Value.Value);

@@ -976,6 +976,41 @@ replace = "        var values = PlanToCircuit.EmptySetRow(aggregate);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
 expect  = "killed"
 
+# A LIMIT over the correlation is refused by the resolver; unseen, it fails in the compiler.
+[[mutant]]
+id      = "correlated-limit-not-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (node is TopKPlan topK && FindAllCorrelations(topK).Count > 0)"
+replace = "if (Environment.ProcessorCount < 0 && node is TopKPlan topK && FindAllCorrelations(topK).Count > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "correlation-under-a-limit-not-seen"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "                WalkResolvedExpressions(tk.Input, action, onNode, seen);\n"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+# A correlation left below the subquery's own WHERE is refused, not handed to the compiler.
+[[mutant]]
+id      = "remaining-correlation-not-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (FindAllCorrelations(decorrelated).Count > 0)"
+replace = "if (Environment.ProcessorCount < 0 && FindAllCorrelations(decorrelated).Count > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+# A bound in a derived table that does not read the outer row is not refused.
+[[mutant]]
+id      = "every-limit-in-a-correlated-subquery-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (node is TopKPlan topK && FindAllCorrelations(topK).Count > 0)"
+replace = "if (node is TopKPlan)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # SELECT * and the subquery columns (Plan/Resolver.cs)
 
@@ -1403,4 +1438,12 @@ file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
 find    = "w -= kv.Value.Value;"
 replace = "w -= Math.Abs(kv.Value.Value);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TypedPlanCompilerTests|FullyQualifiedName~RandomProgramFindingsTests.EmptyGlobalAggregate"
+expect  = "killed"
+
+[[mutant]]
+id      = "correlation-walk-visits-shared-plans-again"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (!seen.Add(plan))"
+replace = "if (!seen.Add(plan) && Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
 expect  = "killed"
