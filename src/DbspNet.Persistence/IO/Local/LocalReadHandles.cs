@@ -107,14 +107,15 @@ internal static class LocalReadHandles
         return lease;
     }
 
-    // Under the gate. Out of descriptors: close every idle handle, then try once more.
+    // Under the gate. Out of descriptors: close every idle handle, then try once more. A file or directory that is
+    // not there is not a shortage of descriptors: it fails at once, and the idle handles stay.
     private static LocalRandomAccessFile OpenOrShed(string fullPath)
     {
         try
         {
             return new LocalRandomAccessFile(fullPath);
         }
-        catch (IOException) when (Open.Count > 0)
+        catch (IOException error) when (Open.Count > 0 && error is not (FileNotFoundException or DirectoryNotFoundException))
         {
             foreach (var idle in Open.Values.Where(e => e.Leases == 0).ToList())
             {

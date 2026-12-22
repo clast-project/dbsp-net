@@ -192,6 +192,28 @@ public sealed class LocalReadHandlesSharingTests : IDisposable
         Assert.False(LocalReadHandles.HoldsUnder(_root));
     }
 
+    /// <summary>A file or directory that is not there fails its open at once. It is not a shortage of descriptors,
+    /// so the idle handles stay open (they used to be closed, as on "too many open files").</summary>
+    [Fact]
+    public async Task OpeningAFileThatIsNotThere_KeepsTheIdleHandles()
+    {
+        var fs = new LocalTableFileSystem(_root);
+        await fs.WriteAllBytesAsync("a", new byte[] { 1 });
+        LocalRandomAccessFile Kept()
+        {
+            using var lease = LocalReadHandles.Rent(fs.FullPath("a"));
+            return lease.File;
+        }
+
+        var kept = Kept();
+        Assert.Throws<FileNotFoundException>(() => LocalReadHandles.Rent(fs.FullPath("missing")));
+        Assert.Same(kept, Kept());
+
+        // A missing directory.
+        Assert.ThrowsAny<IOException>(() => LocalReadHandles.Rent(fs.FullPath("gone/missing")));
+        Assert.Same(kept, Kept());
+    }
+
     /// <summary>The spill root's exit cleanup drops the kept handles on its files before it deletes it.</summary>
     [Fact]
     public async Task TheSpillRootsExitCleanup_DropsItsHandles_AndDeletesIt()

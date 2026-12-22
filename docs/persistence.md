@@ -573,8 +573,9 @@ violation. Nothing changes on Unix.
 `LocalReadHandlesSharingTests` holds each point on the platform it runs on (on Windows: a held file deleted and
 its name reused, its directory deleted, a sync of it, a restored circuit's checkpoint directory deleted while
 the circuit lives, the handles under a directory closed and no others, invalidation across spellings, a
-respelling that cannot be opened, the spill root's cleanup, and a checkpoint replaced behind the store read as
-it is now, by a serial and a parallel restore and by a re-shard); its mutants are below, under "Test coverage".
+respelling that cannot be opened, a missing file leaving the idle handles open, the spill root's cleanup, and a
+checkpoint replaced behind the store read as it is now, by a serial and a parallel restore and by a re-shard);
+its mutants are below, under "Test coverage".
 
 ### What ships in (B)
 
