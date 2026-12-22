@@ -65,6 +65,9 @@ public class NullableNotInTests
     [InlineData("SELECT * FROM t WHERE x NOT IN (SELECT z FROM s WHERE s.k = t.y)", 2)]
     [InlineData("SELECT * FROM (SELECT * FROM t WHERE x NOT IN (SELECT z FROM s)) AS q", 2)]
     [InlineData("SELECT * FROM t WHERE x NOT IN (SELECT z FROM s) AND y NOT IN (SELECT k FROM s)", 2)]
+    [InlineData("SELECT * FROM t WHERE x NOT IN (SELECT z FROM s) GROUP BY x, y", 2)]
+    [InlineData("SELECT * FROM t WHERE x NOT IN (SELECT z FROM s WHERE s.k = t.y) GROUP BY x, y", 2)]
+    [InlineData("SELECT *, COUNT(*) AS n FROM t WHERE x NOT IN (SELECT z FROM s) GROUP BY x, y", 3)]
     [InlineData("SELECT *, x IN (SELECT z FROM s) AS f FROM t", 3)]
     [InlineData("SELECT *, x NOT IN (SELECT z FROM s) AS f FROM t", 3)]
     [InlineData("SELECT *, EXISTS (SELECT 1 FROM s WHERE s.k = t.y) AS f FROM t", 3)]
@@ -90,6 +93,30 @@ public class NullableNotInTests
         q.Table("s").Insert(6, null);
         q.Step();
         Assert.Equal(-1, WeightOf(q.Current, 1, 10));
+        Assert.Equal(1, q.Current.Count);
+    }
+
+    /// <summary>
+    /// With a GROUP BY the star is expanded separately (<c>ExpandStarsForGrouping</c>): a hidden count
+    /// there is a column outside the GROUP BY, so the query was refused.
+    /// </summary>
+    [Fact]
+    public void GroupedSelectStar_NotIn_RowsHaveTheTablesColumns()
+    {
+        var q = Compile(
+            StarTables, "SELECT *, COUNT(*) AS n FROM t WHERE x NOT IN (SELECT z FROM s) GROUP BY x, y");
+        q.Table("t").Insert(1, 10);
+        q.Table("t").Insert(1, 10);
+        q.Table("t").Insert(2, 20);
+        q.Table("s").Insert(5, 2);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 1, 10, 2L));
+        Assert.Equal(1, q.Current.Count);
+
+        // A NULL in the subquery: NOT IN is unknown for every row without a match.
+        q.Table("s").Insert(6, null);
+        q.Step();
+        Assert.Equal(-1, WeightOf(q.Current, 1, 10, 2L));
         Assert.Equal(1, q.Current.Count);
     }
 

@@ -839,6 +839,15 @@ replace = "|| c.Name.StartsWith(\"$bcount\", StringComparison.Ordinal) && c.Qual
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
 expect  = "killed"
 
+# ...also where a GROUP BY expands the star, which is a loop of its own.
+[[mutant]]
+id      = "grouped-star-expands-hidden-counts"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "foreach (var c in schema.Columns)\n            {\n                if (IsHiddenSubqueryColumn(c))"
+replace = "foreach (var c in schema.Columns)\n            {\n                if (IsHiddenSubqueryColumn(c) && c.Name.StartsWith(\"$sub\", StringComparison.Ordinal))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Optimizer gates (Optimizer/PlanOptimizer.cs, Optimizer/PlanWeightPositivity.cs)
 
