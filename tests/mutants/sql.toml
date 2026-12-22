@@ -860,6 +860,41 @@ replace = '''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NonLinearNarrowingTests|FullyQualifiedName~DbspNet.Tests.Sql.PlanOptimizerTests|FullyQualifiedName~SignedPresenceTests.Narrowing"
 expect  = "killed"
 
+# A conjunct on a NULL-padded side stays above the join: both sides of a FULL join...
+[[mutant]]
+id      = "optimizer-full-join-takes-left-conjuncts"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "var leftTakes = join.JoinType is JoinType.Inner or JoinType.LeftOuter;"
+replace = "var leftTakes = join.JoinType is JoinType.Inner or JoinType.LeftOuter or JoinType.FullOuter;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.OuterJoinFiltersDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "optimizer-full-join-takes-right-conjuncts"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "var rightTakes = join.JoinType is JoinType.Inner or JoinType.RightOuter;"
+replace = "var rightTakes = join.JoinType is JoinType.Inner or JoinType.RightOuter or JoinType.FullOuter;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.OuterJoinFiltersDuckDbTests"
+expect  = "killed"
+
+# ...the right side of a LEFT join...
+[[mutant]]
+id      = "optimizer-left-join-takes-right-conjuncts"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "var rightTakes = join.JoinType is JoinType.Inner or JoinType.RightOuter;"
+replace = "var rightTakes = join.JoinType is JoinType.Inner or JoinType.RightOuter or JoinType.LeftOuter;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.OuterJoinFiltersDuckDbTests"
+expect  = "killed"
+
+# ...and the left side of a RIGHT join.
+[[mutant]]
+id      = "optimizer-right-join-takes-left-conjuncts"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "var leftTakes = join.JoinType is JoinType.Inner or JoinType.LeftOuter;"
+replace = "var leftTakes = join.JoinType is JoinType.Inner or JoinType.LeftOuter or JoinType.RightOuter;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.OuterJoinFiltersDuckDbTests"
+expect  = "killed"
+
 [[mutant]]
 id      = "positivity-scan-ignores-append-only"
 file    = "src/DbspNet.Sql/Optimizer/PlanWeightPositivity.cs"
