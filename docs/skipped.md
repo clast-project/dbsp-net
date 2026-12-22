@@ -723,7 +723,7 @@ reflect that shape, not a backlog.
   Native arithmetic (`AddKernel` / `MultiplyKernel` / `DivideKernel`)
   with banker's rounding for division, scale-aware comparison, mixed-
   type promotion (INT + DECIMAL), CAST round-trips through string and
-  numeric, plus `ABS` / `FLOOR` / `CEIL` / `ROUND` (banker's rounding)
+  numeric, plus `ABS` / `FLOOR` / `CEIL` / `ROUND` (half away from zero)
   on the column scale. Per-operator result-type promotion follows
   SQL Server / Substrait rules via `DecimalTypeRules` (precision grows
   by 1 on add/sub for carry, scales add on multiply, scale extends on
@@ -918,6 +918,12 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   multi-arg string functions and the temporal functions fall back from the
   typed-row fast path to the structural compile (matching temporal
   arithmetic / comparison behaviour).
+  `ROUND(x, n)` rounds half away from zero to any number of digits `n`, negative
+  ones too (`ROUND(1234.5, -2)` is 1200); a DOUBLE or REAL with no digit that far
+  is its own value, and a DECIMAL rounded past 38 digits is 0. A BIGINT `n` past
+  INTEGER fails the step, as Feldera's cast of it does, and a NULL `n` gives NULL.
+  An integer `x` is returned as it is, whatever `n` is, as in Feldera
+  (PostgreSQL and DuckDB round `ROUND(15, -1)` to 20).
   `SIGN` takes its argument's type, as Calcite (`ReturnTypes.ARG0`) and Feldera
   do: -1, 0 or 1 as an INTEGER, BIGINT, REAL, DOUBLE or the argument's
   DECIMAL(p, s), and NaN for NaN (both zeros give 0.0). **Result-type change

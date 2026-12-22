@@ -644,8 +644,8 @@ expect  = "killed"
 [[mutant]]
 id      = "fn-round-double-bankers"
 file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
-find    = "public static double Round(double x, int digits) => Math.Round(x, digits, MidpointRounding.AwayFromZero);"
-replace = "public static double Round(double x, int digits) => Math.Round(x, digits);"
+find    = "return Math.Round(x, digits, MidpointRounding.AwayFromZero);"
+replace = "return Math.Round(x, digits);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundHalfAwayFromZeroTests"
 expect  = "killed"
 
@@ -661,6 +661,51 @@ replace = '''
         var isNull = Expression.Equal(args[0], NullObject);
         var unboxedX = Expression.Convert(args[0], clr);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundHalfAwayFromZeroTests"
+expect  = "killed"
+
+# ROUND of a DOUBLE took only 0 to 15 digits (Math.Round's range)...
+[[mutant]]
+id      = "round-double-digits-math-round"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "if (digits is >= 0 and <= 15)"
+replace = "if (digits is >= -400 and <= 400)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundDigitsTests"
+expect  = "killed"
+
+# ...and so did ROUND of a REAL.
+[[mutant]]
+id      = "round-real-digits-math-round"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "public static float Round(float x, int digits) => (float)Round((double)x, digits);"
+replace = "public static float Round(float x, int digits) => (float)Math.Round((double)x, digits, MidpointRounding.AwayFromZero);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundDigitsTests"
+expect  = "killed"
+
+# ROUND of a DECIMAL to 39 or more digits fewer than its scale indexed past the powers of ten.
+[[mutant]]
+id      = "round-decimal-past-38-digits"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = "if ((long)scale - digits > 38)"
+replace = "if ((long)scale - digits > 400)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundDigitsTests"
+expect  = "killed"
+
+# A BIGINT number of digits was narrowed to an int unchecked.
+[[mutant]]
+id      = "round-bigint-digits-narrowed"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "public static int RoundDigits(long digits) => checked((int)digits);"
+replace = "public static int RoundDigits(long digits) => unchecked((int)digits);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundDigitsTests"
+expect  = "killed"
+
+# NULL digits give NULL, so the result is nullable when they are.
+[[mutant]]
+id      = "round-type-ignores-null-digits"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "var type = args[0].Type is SqlIntegerType or SqlBigintType ? args[0].Type : args[0].Type.WithNullable(AnyNullable(args));"
+replace = "var type = args[0].Type;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundDigitsTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
