@@ -35,7 +35,7 @@
       <_EngineSourceState Condition="$(_EngineCommit.EndsWith('-dirty'))">dirty</_EngineSourceState>
       <_EngineCommit>$(_EngineCommit.Replace('-dirty', ''))</_EngineCommit>
     </PropertyGroup>
-    <Exec Command="git --no-optional-locks status --porcelain=v2 --branch --untracked-files=all -- src Directory.Build.props Directory.Packages.props global.json"
+    <Exec Command="git --no-optional-locks status --porcelain=v2 --branch --untracked-files=all -- src Directory.Build.props Directory.Build.targets Directory.Build.rsp Directory.Packages.props global.json &quot;:(icase)nuget.config&quot;"
           Condition="'$(DbspNetCommit)' == '' and Exists('$(_EngineRoot).git')"
           WorkingDirectory="$(_EngineRoot)" ConsoleToMSBuild="true" StandardOutputImportance="low" StandardErrorImportance="low"
           IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true">

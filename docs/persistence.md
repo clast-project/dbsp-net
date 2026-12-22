@@ -294,7 +294,7 @@ is one of:
 |---|---|
 | `release 1.2.0` | a release (`-p:DbspNetRelease=1.2.0`) from a clean checkout |
 | `commit <sha>` | a clean checkout of a commit |
-| `commit <sha>+dirty.<hash>` | that commit with uncommitted or untracked changes under `src/` or in the shared build files, or where git could not tell; the hash is of the engine's assemblies, so two different edits differ |
+| `commit <sha>+dirty.<hash>` | that commit with uncommitted or untracked changes under `src/` or in a root file the build picks up (`Directory.Build.props`, `Directory.Build.targets`, `Directory.Build.rsp`, `Directory.Packages.props`, `global.json`, `nuget.config`), or where git could not tell; the hash is of the engine's assemblies, the server's included, so two different edits differ |
 | `build <hash>` | no commit is known: a source archive, or a Docker context without `.git` |
 
 Builds are deterministic, so rebuilding the same source at the same path keeps the hash, and a dirty build
@@ -322,7 +322,8 @@ setting or compile option, and state is found by an operator's position, so the 
 `IFingerprintIdentity` (two operators with the same files) and `IFingerprintAlias` (an operator that reads
 its predecessor's files) apply to this check, as before: they are what lets one build restore its own state
 under another setting. The names it hashes no longer hold assembly versions, which would have made every
-new version number refuse every program.
+new version number refuse every program; they hold the assembly's simple name, since a hand-built circuit has
+no plan fingerprint and a host's assemblies may each have a type of the same name.
 
 **The WAL and the journal.** A WAL's own fingerprint covers only the input schemas, on purpose: recorded
 input may be replayed into a changed query or by another build, which computes the state afresh. The
@@ -387,8 +388,17 @@ before content checksums), none of whose versions is read.
 
 Entries are written and restored under a fixed stamp, `commit corpus` (`EngineStamp.Use`): a generation is
 written by one commit and read by every later one, and its bytes must not depend on which. The real stamp's
-check is tested by `StateVersioningTests`. The plan and operator fingerprints are the real ones, so a
-change that moves either for the recipe's programs fails the corpus test.
+check is tested by `StateVersioningTests`. The plan, operator and schema fingerprints are the real ones, so
+a change that moves one for the recipe's programs fails the corpus test.
+
+*A change of plan alone* (an optimizer rewrite, say) moves no format version, and may be right. It then
+gets a **revision**: `scripts/regen-checkpoint-corpus.sh` writes the same formats' next one,
+`m9-p4-r6-b3-j2-w3.2`, and leaves the older as it is. The newest revision at the formats this build writes is
+the current generation, and all of it must restore. An entry of an older one that this build plans or
+compiles to other fingerprints may be refused for that, as any build's state is by another build between
+releases, or restored (`IFingerprintAlias`) and match the oracle; its files must still be read by their
+formats' readers. Review a revision as a statement that the plan was meant to change. Whether a release's
+state survives the change is `migrate`'s question, not the corpus's.
 
 *Why version 8 is refused.* A version 8 manifest records neither the build nor the query, so nothing can
 tell right state from wrong. Builds since give other results for filters over a FULL JOIN (#97) and for
@@ -397,7 +407,8 @@ correlated scalar subqueries with no matching row (#98), and other columns for `
 
 **What the tests require** (`CheckpointCorpusTests`, in every PR run, about a second):
 
-- each entry whose formats this build all reads passes `DbspNet.Server verify` (full and
+- each entry of the current generation, and each older one whose formats this build all reads and whose
+  fingerprints have not moved, passes `DbspNet.Server verify` (full and
   `--quick`), restores, and the ticks after it match an uninterrupted run of the same recipe; a
   parallel entry is also re-sharded to 2 workers and does the same;
 - each entry with a format this build does not read is refused, saying to start from empty state
@@ -408,14 +419,15 @@ correlated scalar subqueries with no matching row (#98), and other columns for `
   it is read if its version is read and refused if not, across all six formats and the pointer;
 - a sealed file whose version field is damaged to an older version (one bit) is reported as damage,
   not refused as old: only a file with no checksum line predates checksums;
-- a generation exists for exactly the versions this build writes;
+- a generation exists for exactly the versions this build writes, and its newest revision holds the
+  fingerprints this build computes;
 - writing an entry twice gives the same bytes.
 
 Retiring each format's current version was tried, one at a time, against this corpus (bump it,
 write the new generation, run the tests): only the stores using that format were refused, each
 with its reader's message, and the rest of the older generation restored to the oracle.
 
-Must-kill mutants for each check are in `tests/mutants/compat.toml` (38, all killed): each version
+Must-kill mutants for each check are in `tests/mutants/compat.toml` (40, all killed): each version
 bumped with no generation; symmetric format changes that every round-trip test passes (the seal tag,
 the checksum seed, the run and block-set magic, a manifest property name, the journal's `ticks`
 property name, the WAL segment name); each old-version refusal dropped; the block set's taking a
