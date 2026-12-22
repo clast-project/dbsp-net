@@ -72,43 +72,35 @@ internal static class LocalReadHandles
     public static Lease Rent(string fullPath)
     {
         Entry? closeNow = null;
-        Entry? respelled = null;
         Lease lease;
-        try
+        lock (Gate)
         {
-            lock (Gate)
+            if (Open.TryGetValue(fullPath, out var entry) && string.Equals(entry.Path, fullPath, StringComparison.Ordinal))
             {
-                if (Open.TryGetValue(fullPath, out var entry) && string.Equals(entry.Path, fullPath, StringComparison.Ordinal))
-                {
-                    Lru.Remove(entry.Node!);
-                    Lru.AddFirst(entry.Node!);
-                }
-                else
-                {
-                    if (entry is not null)
-                    {
-                        // The slot holds another spelling of the path: never shared, replaced.
-                        respelled = Retire(entry);
-                    }
-
-                    entry = new Entry(fullPath, OpenOrShed(fullPath));
-                    entry.Node = Lru.AddFirst(entry);
-                    Open[fullPath] = entry;
-                    if (Open.Count > Capacity)
-                    {
-                        closeNow = Retire(Lru.Last!.Value);
-                    }
-                }
-
-                entry.Leases++;
-                lease = new Lease(entry);
+                Lru.Remove(entry.Node!);
+                Lru.AddFirst(entry.Node!);
             }
-        }
-        finally
-        {
-            // Retired before the new spelling opens: closed even when that open throws, since nothing tracks it
-            // any more.
-            respelled?.File.Dispose();
+            else
+            {
+                if (entry is not null)
+                {
+                    // The slot holds another spelling of the path: never shared, replaced. An idle handle closes
+                    // here, before the new spelling opens: nothing tracks it any more, so neither a failed open nor
+                    // OpenOrShed at the descriptor limit could close it.
+                    Retire(entry)?.File.Dispose();
+                }
+
+                entry = new Entry(fullPath, OpenOrShed(fullPath));
+                entry.Node = Lru.AddFirst(entry);
+                Open[fullPath] = entry;
+                if (Open.Count > Capacity)
+                {
+                    closeNow = Retire(Lru.Last!.Value);
+                }
+            }
+
+            entry.Leases++;
+            lease = new Lease(entry);
         }
 
         closeNow?.File.Dispose();

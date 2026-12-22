@@ -548,7 +548,8 @@ violation. Nothing changes on Unix.
   there is no public call to drop the handles under one first.
 - *Case.* Invalidation ignores case, on every OS. On a file system that ignores case (NTFS and APFS by
   default), two spellings of a path are one file, and a store opened under a differently cased root still
-  drops the other's handles. A handle is used only for the exact spelling it was opened under, so on a
+  drops the other's handles. A handle is used only for the exact spelling it was opened under (another
+  spelling replaces it; an idle one closes before the new spelling opens), so on a
   case-sensitive file system the rule at worst closes a handle early. Keys that ignore case outright would
   not be safe: in a case-sensitive directory (Linux, or a Windows directory with case sensitivity turned on)
   `a` and `A` are two files, and a shared handle would read the wrong one.
@@ -571,9 +572,9 @@ violation. Nothing changes on Unix.
 
 `LocalReadHandlesSharingTests` holds each point on the platform it runs on (on Windows: a held file deleted and
 its name reused, its directory deleted, a sync of it, a restored circuit's checkpoint directory deleted while
-the circuit lives, the handles under a directory closed and no others, invalidation across spellings, the
-spill root's cleanup, and a checkpoint replaced behind the store read as it is now, by a serial and a parallel
-restore and by a re-shard); its mutants are below, under "Test coverage".
+the circuit lives, the handles under a directory closed and no others, invalidation across spellings, a
+respelling that cannot be opened, the spill root's cleanup, and a checkpoint replaced behind the store read as
+it is now, by a serial and a parallel restore and by a re-shard); its mutants are below, under "Test coverage".
 
 ### What ships in (B)
 
