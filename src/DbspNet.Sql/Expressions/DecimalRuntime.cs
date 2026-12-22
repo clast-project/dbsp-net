@@ -302,13 +302,19 @@ internal static class DecimalRuntime
     /// the same as input — dropped digits are filled back with trailing zeros so
     /// <c>ROUND(1.236, 2)</c> at scale 3 returns mantissa 1240 (= 1.240).
     /// Negative <paramref name="digits"/> rounds before the decimal point
-    /// (e.g. <c>ROUND(123.4, -1)</c> → <c>120.0</c> at scale 1).
+    /// (e.g. <c>ROUND(123.4, -1)</c> → <c>120.0</c> at scale 1). Dropping more than 38
+    /// digits leaves 0: every mantissa is below 10^38, less than half of 10^39.
     /// </summary>
     public static Decimal128 Round(Decimal128 v, byte scale, int digits)
     {
         if (digits >= scale)
         {
             return v;
+        }
+
+        if ((long)scale - digits > 38)
+        {
+            return new Decimal128(Int128.Zero);
         }
 
         // Drop precision from `scale` to `digits`, rounding half away from zero.

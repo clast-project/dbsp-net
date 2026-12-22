@@ -78,6 +78,7 @@ and direct `PushArrow`/IPC unless the `object?[]` push is named.
 | `JSON_EXTRACT_STRING` on malformed JSON | **⚠ crash** (`JsonReaderException`) | `PARSE_JSON` errors, `TRY_PARSE_JSON` NULL | `FormatException`; JSON type/`PARSE_JSON` stay out of scope |
 | `REGEXP_*` with a bad pattern from a column | **⚠ crash** (`RegexParseException`) | error | `FormatException` naming the pattern |
 | An `AND` guard: `WHERE z<>0 AND i/z>0` | err (no short-circuit guarantee) | Calcite: same, no guarantee | keep (SQL leaves the order undefined); document `CASE`/`DIV_NULL` as the guards |
+| `ROUND(x, n)` of a DOUBLE or REAL with `n` outside 0–15, of a DECIMAL with `n` 39 or more below its scale, or with a BIGINT `n` past INTEGER (added 2026-12-22) | **⚠ crash** (`ArgumentOutOfRangeException` from `Math.Round`, `IndexOutOfRangeException`); a BIGINT `n` was narrowed unchecked, so `ROUND(x, 4294967298)` was `ROUND(x, 2)` | a value for any `n`; a BIGINT `n` is cast to INTEGER, which fails past it | **built**: a value for any INTEGER `n` (`SqlBuiltinRuntime.Round`, `DecimalRuntime.Round`); a BIGINT `n` past INTEGER is an `OverflowException` (`RoundDigitsTests`) |
 
 ### At ingest
 

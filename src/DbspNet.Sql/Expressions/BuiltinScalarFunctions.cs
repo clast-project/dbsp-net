@@ -554,7 +554,10 @@ internal static class BuiltinScalarFunctions
             throw new ResolveException("ROUND second argument must be an integer");
         }
 
-        return new ResolvedFunctionCall(name, args, args[0].Type);
+        // The value's type. NULL digits make a DOUBLE, REAL or DECIMAL NULL, so it is nullable when
+        // they are; an integer is returned as it is (nothing to round, as in Feldera).
+        var type = args[0].Type is SqlIntegerType or SqlBigintType ? args[0].Type : args[0].Type.WithNullable(AnyNullable(args));
+        return new ResolvedFunctionCall(name, args, type);
     }
 
     internal static ResolvedFunctionCall ResolveGreatestLeast(string name, IReadOnlyList<ResolvedExpression> args)
@@ -1026,10 +1029,7 @@ internal static class BuiltinScalarFunctions
                 Expression.Equal(args[0], NullObject),
                 Expression.Equal(args[1], NullObject));
             var unboxedXDec = Expression.Convert(args[0], typeof(Clast.DatabaseDecimal.Values.Decimal128));
-            var digitsClrDec = ClrOf(argTypes[1].Type);
-            var digitsAsIntDec = digitsClrDec == typeof(int)
-                ? Expression.Convert(args[1], typeof(int))
-                : Expression.Convert(Expression.Convert(args[1], digitsClrDec), typeof(int));
+            var digitsAsIntDec = RoundDigitsAsInt(args[1], argTypes[1].Type);
             var callDec = Expression.Call(typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.CheckPrecision))!, Expression.Call(roundMethod, unboxedXDec, scaleConst, digitsAsIntDec), Expression.Constant(decType.Precision));
             return Expression.Condition(isNullDec, NullObject, Expression.Convert(callDec, typeof(object)));
         }
@@ -1050,13 +1050,18 @@ internal static class BuiltinScalarFunctions
             Expression.Equal(args[0], NullObject),
             Expression.Equal(args[1], NullObject));
         var unboxedX = Expression.Convert(args[0], clr);
-        var digitsClr = ClrOf(argTypes[1].Type);
-        var digitsAsInt = digitsClr == typeof(int)
-            ? Expression.Convert(args[1], typeof(int))
-            : Expression.Convert(Expression.Convert(args[1], digitsClr), typeof(int));
-        var call = Expression.Call(method, unboxedX, digitsAsInt);
+        var call = Expression.Call(method, unboxedX, RoundDigitsAsInt(args[1], argTypes[1].Type));
         return Expression.Condition(isNull, NullObject, Expression.Convert(call, typeof(object)));
     }
+
+    /// <summary>ROUND's boxed number of digits, an INTEGER or a BIGINT, as an <see cref="int"/>
+    /// (<see cref="SqlBuiltinRuntime.RoundDigits"/>).</summary>
+    private static Expression RoundDigitsAsInt(Expression digits, SqlType digitsType) =>
+        ClrOf(digitsType) == typeof(int)
+            ? Expression.Convert(digits, typeof(int))
+            : Expression.Call(
+                typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.RoundDigits))!,
+                Expression.Convert(digits, typeof(long)));
 
     internal static Expression BuildPower(Expression x, Expression y, SqlType xType, SqlType yType) =>
         ExpressionCompiler.Once([x, y], o => BuildPowerOver(o[0], o[1], xType, yType));
@@ -2084,8 +2089,57 @@ internal static class SqlBuiltinRuntime
     // Server, Oracle, DuckDB and Spark. .NET's Math.Round defaults to banker's
     // (ToEven), so the midpoint mode must be set explicitly.
     public static decimal Round(decimal x, int digits) => Math.Round(x, digits, MidpointRounding.AwayFromZero);
-    public static double Round(double x, int digits) => Math.Round(x, digits, MidpointRounding.AwayFromZero);
-    public static float Round(float x, int digits) => (float)Math.Round((double)x, digits, MidpointRounding.AwayFromZero);
+
+    /// <summary>
+    /// <c>ROUND(x, digits)</c> of a DOUBLE: <c>x · 10^digits</c> rounded half away from zero and divided
+    /// by <c>10^digits</c>, as <see cref="Math.Round(double, int, MidpointRounding)"/> computes it for 0
+    /// to 15 digits, and Feldera's sqllib for any number. A negative number divides by
+    /// <c>10^-digits</c> and multiplies back instead, since that power is exact up to 10^22:
+    /// <c>ROUND(1234.5, -2)</c> is 1200, and 0 once the power is past what a DOUBLE holds. Where
+    /// <c>x · 10^digits</c> is 2^52 or more, every DOUBLE is a whole number, so x has no digit to round
+    /// and is its own value, as are NaN and the infinities.
+    /// </summary>
+    public static double Round(double x, int digits)
+    {
+        const double WholeNumbersFrom = 4503599627370496.0; // 2^52
+        if (digits is >= 0 and <= 15)
+        {
+            return Math.Round(x, digits, MidpointRounding.AwayFromZero);
+        }
+
+        if (!double.IsFinite(x))
+        {
+            return x;
+        }
+
+        if (digits < 0)
+        {
+            var unit = Math.Pow(10, -(double)digits);
+            if (double.IsInfinity(unit))
+            {
+                return 0.0;
+            }
+
+            var units = x / unit;
+            return Math.Abs(units) < WholeNumbersFrom ? Math.Round(units, MidpointRounding.AwayFromZero) * unit : x;
+        }
+
+        var scale = Math.Pow(10, digits);
+        var scaled = x * scale;
+        return double.IsFinite(scaled) && Math.Abs(scaled) < WholeNumbersFrom
+            ? Math.Round(scaled, MidpointRounding.AwayFromZero) / scale
+            : x;
+    }
+
+    /// <summary><c>ROUND(x, digits)</c> of a REAL: the DOUBLE's, as a REAL.</summary>
+    public static float Round(float x, int digits) => (float)Round((double)x, digits);
+
+    /// <summary>
+    /// A BIGINT number of digits for <c>ROUND</c>, as an <see cref="int"/>: one past INTEGER fails
+    /// the step, as Feldera's cast of it to INTEGER does. It was narrowed unchecked, so 4294967298
+    /// rounded to 2 digits.
+    /// </summary>
+    public static int RoundDigits(long digits) => checked((int)digits);
 
     // ---- GREATEST / LEAST (PG semantics: NULLs skipped, all-NULL → NULL) ----
 

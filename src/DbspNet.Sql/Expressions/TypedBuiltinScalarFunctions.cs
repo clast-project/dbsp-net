@@ -424,7 +424,7 @@ internal static class TypedBuiltinScalarFunctions
             // Two-arg: NULL on either propagates.
             return TypedExpressionCompiler.PropagateBinary(args[0], args[1], (xv, dv) =>
             {
-                var digits = dv.Type == typeof(int) ? dv : Expression.Convert(dv, typeof(int));
+                var digits = RoundDigitsAsInt(dv);
                 return Expression.Call(typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.CheckPrecision))!, Expression.Call(method, xv, scale, digits), Expression.Constant(decType.Precision));
             });
         }
@@ -441,11 +441,15 @@ internal static class TypedBuiltinScalarFunctions
         }
 
         return TypedExpressionCompiler.PropagateBinary(args[0], args[1], (xv, dv) =>
-        {
-            var digits = dv.Type == typeof(int) ? dv : Expression.Convert(dv, typeof(int));
-            return Expression.Call(runtimeMethod, xv, digits);
-        });
+            Expression.Call(runtimeMethod, xv, RoundDigitsAsInt(dv)));
     }
+
+    /// <summary>ROUND's number of digits, an INTEGER or a BIGINT, as an <see cref="int"/>
+    /// (<see cref="SqlBuiltinRuntime.RoundDigits"/>).</summary>
+    private static Expression RoundDigitsAsInt(Expression digits) =>
+        digits.Type == typeof(int)
+            ? digits
+            : Expression.Call(typeof(SqlBuiltinRuntime).GetMethod(nameof(SqlBuiltinRuntime.RoundDigits))!, digits);
 
     internal static Expression BuildPower(Expression x, Expression y)
     {
