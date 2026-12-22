@@ -530,3 +530,11 @@ find    = "            _heads.Enqueue(shard, ((ulong)block.Hashes[index] << 32) 
 replace = "            _heads.Enqueue(shard, (ulong)shard);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "stream-gathered-run-spilled-mid-write"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "        Compact(spill: false);"
+replace = "        Compact();"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.GatheredRunTests"
+expect  = "killed"

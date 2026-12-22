@@ -70,7 +70,8 @@ public class GatheredRunTests
     }
 
     // A streamed view write (issue #71) gathers batch after batch in ascending hash order: each extends the run
-    // the batch before made, with no merge. A batch whose hashes overlap the run's is a run of its own and merges
+    // the batch before made, with no merge, also with mid-batch spilling on (the forced suites): a gathered run is
+    // not spilled until its index commits. A batch whose hashes overlap the run's is a run of its own and merges
     // as usual. Either way the trace holds what the rows integrated in one go hold.
     [Theory]
     [InlineData(false)]
@@ -129,4 +130,37 @@ public class GatheredRunTests
 
     private static int Find(ITraceBlock[] blocks, int[] indexes, ITraceBlock b, int i) =>
         (int)((long)b.Value(i)[0]! / 7);
+}
+
+/// <summary>
+/// Issue #71: with mid-batch spilling on (a spiller that spills every run), gathered batches in hash order still
+/// extend one run: the run is not spilled until its index commits, so a later batch has a run to extend rather than
+/// a spilled one to merge with and read back.
+/// </summary>
+[Collection(nameof(BlockedCheckpointTests))] // sets the process-wide spiller
+public class GatheredRunTestsUnderSpill
+{
+    [Fact]
+    public void GatheredBatches_InHashOrder_ExtendOneRun_WhileSpillingIsOn()
+    {
+        var savedSpiller = BlockAccess.Spiller;
+        var savedBudget = BlockCache.Budget;
+        var dir = Path.Combine(Path.GetTempPath(), "dbspnet-gathered-spill-" + Guid.NewGuid().ToString("N"));
+        BlockCache.Budget = 1; // as the forced suites: every body evictable, every run spillable
+        BlockAccess.Spiller = new RunSpiller(dir, 0);
+        try
+        {
+            new GatheredRunTests().GatheredBatches_InHashOrder_ExtendOneRun(overlap: false);
+        }
+        finally
+        {
+            BlockAccess.Spiller = savedSpiller;
+            BlockCache.Budget = savedBudget;
+            BlockCache.Clear();
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
+    }
 }

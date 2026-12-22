@@ -639,8 +639,11 @@ internal sealed class BlockedIndexedTrace
             return true;
         }
 
+        // Not handed to the mid-batch spiller: a spilled run could not be extended, and every later batch would
+        // merge with it, reading it back. An output row index spills its runs at Commit (design-memory-limits.md
+        // §7.2, decision 5).
         _runs.Insert(0, new Run([.. blocks], count));
-        Compact();
+        Compact(spill: false);
         _gatheredRun = _runs.Count > 0 ? _runs[0] : null;
         return true;
     }
@@ -1736,7 +1739,7 @@ internal sealed class BlockedIndexedTrace
         floor != long.MinValue && _monotoneKey!(key) < floor;
 
     // Merge while the newest run is at least a quarter of the next: about log4 levels.
-    private void Compact()
+    private void Compact(bool spill = true)
     {
         while (_compact && _runs.Count >= 2 && _runs[0].Entries * 4 >= _runs[1].Entries)
         {
@@ -1751,7 +1754,7 @@ internal sealed class BlockedIndexedTrace
 
                 // A cascade of merges (adopted runs, §5.19) spills each output as it is made, so they
                 // do not all wait in memory for the cascade to end.
-                if (_runs.Count >= 2 && _runs[0].Entries * 4 >= _runs[1].Entries)
+                if (spill && _runs.Count >= 2 && _runs[0].Entries * 4 >= _runs[1].Entries)
                 {
                     BlockAccess.Spiller?.AfterCompact(this);
                 }
@@ -1759,7 +1762,10 @@ internal sealed class BlockedIndexedTrace
         }
 
         // Mid-batch spilling (docs/design-bounded-memory.md §5.9): large runs to files, evictable.
-        BlockAccess.Spiller?.AfterCompact(this);
+        if (spill)
+        {
+            BlockAccess.Spiller?.AfterCompact(this);
+        }
     }
 
     // A two-way merge in hash order. Entries of one hash from both runs are consolidated by key and

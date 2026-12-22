@@ -963,7 +963,9 @@ row-to-Arrow source, which is separate work (a later PR; they can stream through
   next write is a first one.
 - **The row index** gathers each batch's keys at once (`IntegrateGathered` copies them out of the view's blocks).
   A batch whose first hash follows the last batch's run extends that run, so a view's index is one run and nothing
-  is merged; copies of one entry across a batch boundary make the rare exception, a run merged as before. Nothing then references a batch's blocks after it is written, so a spilled view's blocks
+  is merged; copies of one entry across a batch boundary make the rare exception, a run merged as before. A
+  gathered run is not handed to the mid-batch spiller (with spilling on it was spilled after every batch, so the next
+  batch had a spilled run to merge with and read back; the forced suites found it): the index spills at `Commit`. Nothing then references a batch's blocks after it is written, so a spilled view's blocks
   can leave memory again during the write. The runs stay in memory until `Commit`, which spills them as before
   (decision 5).
 - **A refusal part way** abandons the session (nothing committed, its files deleted) and writes the view by rows,
