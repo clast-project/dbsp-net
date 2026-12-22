@@ -214,7 +214,7 @@ expect  = "killed"
 id      = "migrate-undurable-tree-deleted"
 file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
 find    = "        catch (Exception e) when (e is not MigrationNotDurableException)"
-replace = "        catch (Exception)"
+replace = "        catch (Exception e)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
 expect  = "killed"
 
