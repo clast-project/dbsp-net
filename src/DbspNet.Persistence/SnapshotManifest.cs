@@ -156,6 +156,7 @@ public sealed record SnapshotManifest(
                 "content checksums (docs/design-robustness.md, Phase 2), so start the program from empty state");
         }
 
+        json = Migration.MigrationRead.Upgrade(Migration.ManifestFormat.Snapshot, CurrentSchemaVersion, json);
         var manifest = JsonSerializer.Deserialize<SnapshotManifest>(json.Span, JsonOptions)
             ?? throw new InvalidDataException($"snapshot manifest at '{key}' is empty");
 

@@ -102,6 +102,9 @@ public sealed record TableIngestStat(string Table, long IngestErrors, long LateR
 /// <summary>Result of recover: the tick the program was restored to, and how long it took.</summary>
 public sealed record RecoverResult(long RestoredTick, double DurationS);
 
+/// <summary>Result of a checkpoint taken on request: the tick it holds, and how long it took.</summary>
+public sealed record CheckpointResult(long Tick, double DurationS);
+
 /// <summary>Dry-run compile check: the SQL program (CREATE TABLE + CREATE VIEW, in
 /// dependency order) and the output view names. No connectors / no Delta needed.</summary>
 public sealed record CompileSpec(IReadOnlyList<string> Program, IReadOnlyList<string> Outputs);

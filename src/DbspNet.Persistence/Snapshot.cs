@@ -582,12 +582,19 @@ public static class Snapshot
         var (manifest, _) = await SnapshotManifest.ReadCheckedAsync(fs, manifestKey, expectedChecksum, cancellationToken).ConfigureAwait(false);
         manifest.EnsureSchemaVersion();
 
-        if (EngineStamp.EnsureAccepted(manifest.Stamp, dir) && logAccepted)
+        // `migrate` has checked the program against the release that wrote this (StateMigration), and every
+        // manifest must be that release's, for that program.
+        var migration = Migration.MigrationRead.Current;
+        if (migration is not null)
+        {
+            migration.EnsureStamp(manifest.Stamp, dir);
+        }
+        else if (EngineStamp.EnsureAccepted(manifest.Stamp, dir) && logAccepted)
         {
             EngineStamp.LogAccepted(manifest.Stamp!, dir);
         }
 
-        if (manifest.PlanFingerprint != circuit.PlanFingerprint)
+        if (manifest.PlanFingerprint != (migration is null ? circuit.PlanFingerprint : migration.AcceptedPlan))
         {
             throw new InvalidDataException(
                 $"snapshot plan fingerprint mismatch: snapshot '{dir}' holds the state of another query. The program's " +
@@ -647,7 +654,8 @@ public static class Snapshot
         circuit.RestoreLogicalTime(manifest.LogicalTime);
 
         // Another build's state, restored by the override, stays marked as such in every later snapshot.
-        circuit.AcceptedStamps = manifest.Stamp is { } stamp && stamp != EngineStamp.Current
+        // Migrated state is this build's from here on.
+        circuit.AcceptedStamps = Migration.MigrationRead.Current is not null ? [] : manifest.Stamp is { } stamp && stamp != EngineStamp.Current
             ? [.. (manifest.AcceptedStamps ?? []).Where(s => s != stamp), stamp]
             : manifest.AcceptedStamps ?? [];
 

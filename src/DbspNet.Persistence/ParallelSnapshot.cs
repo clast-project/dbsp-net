@@ -515,6 +515,7 @@ public sealed record ParallelSnapshotManifest(
             throw;
         }
 
+        json = Migration.MigrationRead.Upgrade(Migration.ManifestFormat.Parallel, CurrentSchemaVersion, json);
         var manifest = JsonSerializer.Deserialize<ParallelSnapshotManifest>(json.Span, JsonOptions)
             ?? throw new InvalidDataException($"parallel snapshot manifest at '{key}' is empty");
 

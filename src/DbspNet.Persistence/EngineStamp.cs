@@ -41,6 +41,9 @@ internal static class EngineStamp
 
     private static readonly AsyncLocal<(string Stamp, string? Accept)?> Override = new();
 
+    /// <summary>The stamp of release <paramref name="version"/>.</summary>
+    internal static string OfRelease(string version) => ReleasePrefix + version;
+
     /// <summary>The stamp of this build.</summary>
     public static string Current => Override.Value?.Stamp ?? Built.Value;
 
@@ -95,8 +98,11 @@ internal static class EngineStamp
 
         throw new InvalidDataException(
             $"release stamp mismatch: snapshot '{snapshot}' was written by another build of the engine, whose results " +
-            $"may differ from this one's. Recorded: {recorded ?? "none"}; this build: {current}. Run the build that " +
-            "wrote it, or start the program from empty state." +
+            $"may differ from this one's. Recorded: {recorded ?? "none"}; this build: {current}. " +
+            (recorded is not null && recorded == Migration.ThisRelease.From?.Stamp
+                ? "Move it to this build with `DbspNet.Server migrate` (docs/persistence.md), run the build that " +
+                  "wrote it, or start the program from empty state."
+                : "Run the build that wrote it, or start the program from empty state.") +
             (release
                 ? accepted is null ? string.Empty : $" ({DbspNetSettings.Prefix}ACCEPT_STAMP is ignored by a release build.)"
                 : recorded is null ? string.Empty

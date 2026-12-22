@@ -11,6 +11,8 @@ using DbspNet.Arrow;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
 using DbspNet.Connectors.Abstractions;
+using DbspNet.Persistence;
+using DbspNet.Persistence.Migration;
 using DbspNet.Server;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Plan;
@@ -226,6 +228,97 @@ public sealed class DbspNetEngineTests : IDisposable
         Assert.Equal(after, resumed.Workers);
         Assert.True(resumed.RestoredTick > 0);
         await AssertMatchesFromScratch(prefix);
+    }
+
+    /// <summary>
+    /// A move to the next release as an operator does it (docs/persistence.md, "Migrating to the next
+    /// release"): the default policy leaves the batches in the journal alone, so `migrate` refuses until
+    /// a POST /checkpoint; then the next release's server goes on from the migrated directory, the old one
+    /// gone, and matches a from-scratch run.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(4, 4)]
+    [InlineData(4, 2)]
+    public async Task CheckpointThenMigrate_TheNextReleaseGoesOn(int before, int after)
+    {
+        var prefix = $"migrate{before}{after}";
+        var (oldDir, newDir) = (Path.Combine(_root, "old"), Path.Combine(_root, "new"));
+        var totals = Path.Combine(_root, prefix, "out_totals");
+        var specFile = Path.Combine(_root, "program.json");
+        var engine = new DbspNetEngine(before);
+        long tick;
+        using (EngineStamp.Use("release 1.0.0"))
+        {
+            await RunTwoBatches(engine, ProgramSql, prefix, snapshotDir: oldDir);
+        }
+
+        // The body as a client posts it.
+        await File.WriteAllTextAsync(specFile, System.Text.Json.JsonSerializer.Serialize(
+            SpecFor(prefix, totals, oldDir), System.Text.Json.JsonSerializerOptions.Web));
+
+        async Task<(int Exit, string Output)> MigrateAsync(params string[] options)
+        {
+            using var stamp = EngineStamp.Use("release 1.1.0");
+            using var from = ThisRelease.Use(new PreviousRelease("1.0.0"));
+            var output = new StringWriter();
+            return (await MigrateCommand.RunAsync([specFile, oldDir, newDir, .. options], output), output.ToString());
+        }
+
+        var (exit, said) = await MigrateAsync();
+        Assert.Equal(1, exit);
+        Assert.Contains("REFUSED", said, StringComparison.Ordinal);
+        Assert.Contains("POST /checkpoint", said, StringComparison.Ordinal);
+        Assert.Contains("Nothing was written.", said, StringComparison.Ordinal);
+
+        using (EngineStamp.Use("release 1.0.0"))
+        {
+            tick = (await engine.CheckpointAsync()).Tick;
+            Assert.Equal(engine.GetStats().TickCount, tick);
+
+            // Nothing new to write: the same checkpoint.
+            var pointer = await File.ReadAllTextAsync(Path.Combine(oldDir, "current.txt"));
+            Assert.Equal(tick, (await engine.CheckpointAsync()).Tick);
+            Assert.Equal(pointer, await File.ReadAllTextAsync(Path.Combine(oldDir, "current.txt")));
+        }
+
+        engine.DeployedParallel?.Dispose();
+        (exit, said) = await MigrateAsync("--check");
+        Assert.True(exit == 0, said);
+        Assert.Contains("OK, can be migrated", said, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(newDir));
+        (exit, said) = await MigrateAsync();
+        Assert.True(exit == 0, said);
+        Assert.Contains($"migrated: tick {tick}, {before} worker(s)", said, StringComparison.Ordinal);
+        Directory.Delete(oldDir, recursive: true);
+
+        using (EngineStamp.Use("release 1.1.0"))
+        {
+            var resumed = await AppendThenRedeploy(new DbspNetEngine(after), prefix, newDir);
+            Assert.Equal((after, tick), (resumed.Workers, resumed.RestoredTick));
+        }
+
+        await AssertMatchesFromScratch(prefix);
+    }
+
+    [Theory]
+    [InlineData]
+    [InlineData("a", "b")]
+    [InlineData("a", "b", "c", "d")]
+    [InlineData("a", "b", "c", "--chek")]
+    [InlineData("/no/such/file.json", "b", "c")]
+    public async Task Migrate_CalledWrongly_ExitsWith2(params string[] args)
+    {
+        Assert.Equal(2, await MigrateCommand.RunAsync(args, new StringWriter()));
+    }
+
+    [Fact]
+    public async Task Checkpoint_NeedsADeployedProgram_AndASnapshotDirectory()
+    {
+        var engine = new DbspNetEngine();
+        Assert.Contains("deploy a program", (await Assert.ThrowsAsync<InvalidOperationException>(() => engine.CheckpointAsync())).Message, StringComparison.Ordinal);
+        await RunTwoBatches(engine, ProgramSql, "nosnap");
+        Assert.Contains("no snapshot directory", (await Assert.ThrowsAsync<InvalidOperationException>(() => engine.CheckpointAsync())).Message, StringComparison.Ordinal);
     }
 
     private ProgramSpec SpecFor(string prefix, string totalsDir, string? snapshotDir) => new(

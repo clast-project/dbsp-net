@@ -826,6 +826,59 @@ public sealed class FailStopTests : IDisposable
         await engine.DeployAsync(spec);
     }
 
+    /// DbspNetEngine: while a checkpoint reads the operators, nothing may change them, and /stats leaves
+    /// out what it would read from them; everything works again once it returns.
+    [Fact]
+    public async Task DbspNetEngine_CheckpointInFlight_RefusesEverythingElse()
+    {
+        var (engine, spec) = await EngineWithOneBatch("engine-checkpoint-in-flight");
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.PauseForTest = step => step == "checkpoint" ? hold.Task : Task.CompletedTask;
+
+        using var gaveUp = new CancellationTokenSource();
+        var cancelled = engine.CheckpointAsync(gaveUp.Token);
+        await gaveUp.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+
+        // The caller is gone; the checkpoint is not.
+        foreach (var refused in new Func<Task>[]
+                 {
+                     () => engine.CheckpointAsync(), () => engine.WaitAsync(), () => engine.DeployAsync(spec), () => engine.RecoverAsync(),
+                     () => { engine.Resume(); return Task.CompletedTask; },
+                 })
+        {
+            // One that is not refused would wait for the checkpoint held here.
+            var e = await Assert.ThrowsAsync<InvalidOperationException>(() => refused().WaitAsync(TimeSpan.FromSeconds(30)));
+            Assert.Contains("checkpoint is running", e.Message, StringComparison.Ordinal);
+        }
+
+        Assert.Null(engine.GetStats().Memory);
+        hold.SetResult();
+        for (var i = 0; engine.GetStats().Memory is null; i++)
+        {
+            Assert.True(i < 1000, "the checkpoint did not end");
+            await Task.Delay(10);
+        }
+
+        engine.Resume();
+        await engine.WaitAsync();
+        await engine.DeployAsync(spec);
+    }
+
+    /// DbspNetEngine: no checkpoint during a batch or a recovery.
+    [Fact]
+    public async Task DbspNetEngine_Checkpoint_IsRefusedDuringARecovery()
+    {
+        var (engine, _) = await EngineWithOneBatch("engine-checkpoint-during-recovery");
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.PauseForTest = step => step == "recover" ? hold.Task : Task.CompletedTask;
+        var recovery = engine.RecoverAsync();
+        Assert.Contains("a batch or a recovery is running", (await Assert.ThrowsAsync<InvalidOperationException>(() => engine.CheckpointAsync())).Message, StringComparison.Ordinal);
+        hold.SetResult();
+        await recovery;
+        await engine.CheckpointAsync();
+    }
+
     /// DbspNetEngine: a recovery that starts while a deploy is compiling keeps the runner; the deploy
     /// is refused when it would publish its own, and the engine stays on the recovered program.
     [Fact]

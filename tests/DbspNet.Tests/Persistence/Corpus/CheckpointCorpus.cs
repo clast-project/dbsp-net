@@ -406,11 +406,11 @@ internal static class CheckpointCorpus
         _ => throw new ArgumentException("no codec " + codec, nameof(codec)),
     };
 
-    /// <summary>Write <paramref name="entry"/>'s store; returns every file, by path.</summary>
-    public static async Task<SortedDictionary<string, byte[]>> WriteEntryAsync(CorpusEntry entry)
+    /// <summary>Write <paramref name="entry"/>'s store, stamped <paramref name="writtenBy"/>; returns every file, by path.</summary>
+    public static async Task<SortedDictionary<string, byte[]>> WriteEntryAsync(CorpusEntry entry, string writtenBy = Stamp)
     {
         BlockCache.Clear();
-        using var stamp = EngineStamp.Use(Stamp);
+        using var stamp = EngineStamp.Use(writtenBy);
         using var compaction = RunCheckpoint.UseCompaction(false); // chains stay as written: no background merge
         using var layout = StateLayout.Use(entry.Runs);
         var fs = new InMemoryTableFileSystem();

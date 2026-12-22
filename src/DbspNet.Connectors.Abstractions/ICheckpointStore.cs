@@ -80,6 +80,27 @@ public sealed class SnapshotCheckpointStore : ICheckpointStore, IParallelCheckpo
     /// batch, so no journaled tick holds one) restores under either.</summary>
     public const string IngestErrorsMetadataKey = "ingest.errors";
 
+    /// <summary>The ingest-error policy a checkpoint's <paramref name="metadata"/> records, or null if it
+    /// records none.</summary>
+    public static IngestErrorPolicy? RecordedIngestErrors(IReadOnlyDictionary<string, string> metadata)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        if (!metadata.TryGetValue(IngestErrorsMetadataKey, out var name))
+        {
+            return null;
+        }
+
+        foreach (var policy in Enum.GetValues<IngestErrorPolicy>())
+        {
+            if (IngestErrorPolicyMode.Name(policy) == name)
+            {
+                return policy;
+            }
+        }
+
+        throw new InvalidDataException($"the checkpoint records an unknown ingest-error policy, '{name}'");
+    }
+
     private readonly ITableFileSystem _fs;
     private readonly int _retainCount;
 
@@ -119,6 +140,10 @@ public sealed class SnapshotCheckpointStore : ICheckpointStore, IParallelCheckpo
     /// when nothing needed moving.</summary>
     public ValueTask<int?> ReshardAsync(ParallelCompiledProgram program, CancellationToken cancellationToken = default) =>
         ParallelReshard.RewriteAsync(_fs, program, _retainCount, cancellationToken);
+
+    /// <summary>Wait for the pruning that follows a committed save, which otherwise runs on in the
+    /// background: a process stopped during it leaves an older snapshot partly deleted.</summary>
+    public ValueTask FinishCleanupAsync() => CheckpointCleanup.WaitAsync(_fs);
 
     public async ValueTask SaveAsync(
         RootCircuit circuit, IReadOnlyList<SourceCheckpoint> offsets, CancellationToken cancellationToken)
