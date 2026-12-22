@@ -21,6 +21,7 @@ using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Persistence;
 using DbspNet.Persistence.Blocks;
 using DbspNet.Persistence.IO;
+using DbspNet.Persistence.IO.Local;
 using DbspNet.Persistence.Runs;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Plan;
@@ -49,6 +50,14 @@ internal static class CheckpointCorpus
 {
     /// <summary>The recipe this file implements. Recorded in each generation's <c>generation.json</c>.</summary>
     public const int Recipe = 1;
+
+    /// <summary>
+    /// The release stamp entries are written and restored under, in place of the build's own
+    /// (docs/persistence.md, "Format compatibility"): a generation is written by one commit and read by
+    /// every later one, and its bytes must not depend on which. That a real stamp is checked is
+    /// StateVersioningTests' concern.
+    /// </summary>
+    public const string Stamp = "commit corpus";
 
     /// <summary>Corpus root, relative to the repository root.</summary>
     public const string RootRelative = "tests/checkpoint-corpus";
@@ -99,10 +108,58 @@ internal static class CheckpointCorpus
     /// <summary>What every refusal of a version this build does not read tells the operator.</summary>
     public const string RefusalText = "start the program from empty state";
 
-    /// <summary>A generation's directory name: each format's version, in a fixed order.</summary>
+    /// <summary>A generation's name: each format's version, in a fixed order (see <see cref="Revisions"/>).</summary>
     public static string GenerationName(IReadOnlyDictionary<string, int> formats) => string.Create(
         CultureInfo.InvariantCulture,
         $"m{formats["snapshot_manifest"]}-p{formats["parallel_manifest"]}-r{formats["run_file"]}-b{formats["block_set"]}-j{formats["journal"]}-w{formats["wal_manifest"]}");
+
+    /// <summary>
+    /// The directory names under <paramref name="corpusRoot"/> of the generations at <paramref name="formats"/>,
+    /// oldest first: the formats' name, then <c>name.2</c>, <c>name.3</c>, … A later one is a revision: the same
+    /// formats, written after the engine began to plan or compile a recipe program differently.
+    /// </summary>
+    public static List<string> Revisions(string corpusRoot, IReadOnlyDictionary<string, int> formats)
+    {
+        var found = new List<string>();
+        for (var name = GenerationName(formats); Directory.Exists(Path.Combine(corpusRoot, name)); name = RevisionName(formats, found.Count + 1))
+        {
+            found.Add(name);
+        }
+
+        return found;
+    }
+
+    private static string RevisionName(IReadOnlyDictionary<string, int> formats, int revision) =>
+        revision == 1 ? GenerationName(formats) : string.Create(CultureInfo.InvariantCulture, $"{GenerationName(formats)}.{revision}");
+
+    /// <summary>
+    /// The snapshot manifests of the entry at <paramref name="entryDir"/> whose plan, operator or schema
+    /// fingerprint is not what this build writes for the same entry: a restore may refuse the entry for them.
+    /// </summary>
+    public static async Task<List<string>> MovedFingerprintsAsync(CorpusEntry entry, string entryDir)
+    {
+        var onDisk = new LocalTableFileSystem(entryDir);
+        var written = await WriteEntryAsync(entry);
+        var fresh = new InMemoryTableFileSystem();
+        var moved = new List<string>();
+        foreach (var (path, bytes) in written)
+        {
+            if (!path.EndsWith("/" + Snapshot.ManifestFile, StringComparison.Ordinal) || path == WalDir + "/" + Snapshot.ManifestFile)
+            {
+                continue; // the WAL's own manifest is not a snapshot's
+            }
+
+            await fresh.WriteAllBytesAsync(path, bytes);
+            var now = await SnapshotManifest.ReadAsync(fresh, path);
+            var then = await SnapshotManifest.ReadAsync(onDisk, path);
+            if ((now.PlanFingerprint, now.OperatorFingerprint, now.SchemaFingerprint) != (then.PlanFingerprint, then.OperatorFingerprint, then.SchemaFingerprint))
+            {
+                moved.Add(entry.Name + "/" + path);
+            }
+        }
+
+        return moved;
+    }
 
     // ---------------------------------------------------------------- programs and inputs (recipe 1)
 
@@ -402,6 +459,7 @@ internal static class CheckpointCorpus
     public static async Task<SortedDictionary<string, byte[]>> WriteEntryAsync(CorpusEntry entry)
     {
         BlockCache.Clear();
+        using var stamp = EngineStamp.Use(Stamp);
         using var compaction = RunCheckpoint.UseCompaction(false); // chains stay as written: no background merge
         using var layout = StateLayout.Use(entry.Runs);
         var fs = new InMemoryTableFileSystem();
@@ -505,9 +563,10 @@ internal static class CheckpointCorpus
     // ---------------------------------------------------------------- writing a generation
 
     /// <summary>
-    /// Write the current generation under <paramref name="corpusRoot"/>. Refuses when it exists unless
-    /// <paramref name="force"/>: a committed generation is frozen, since its bytes are what later builds
-    /// must keep reading. Refuses with any <c>DBSPNET_*</c> variable set, which could change what is written.
+    /// Write the current generation under <paramref name="corpusRoot"/>: the first at these formats, or a
+    /// revision when the fingerprints of the last one have moved. Refuses when neither is needed, unless
+    /// <paramref name="force"/>, which rewrites the last one: a committed generation is frozen, since its
+    /// bytes are what later builds must keep reading. Refuses with any <c>DBSPNET_*</c> variable set, which could change what is written.
     /// </summary>
     public static async Task<string> WriteGenerationAsync(string corpusRoot, bool force, TextWriter log)
     {
@@ -517,18 +576,40 @@ internal static class CheckpointCorpus
             throw new InvalidOperationException("unset these before writing the corpus (they can change what is written): " + string.Join(", ", env));
         }
 
-        var formats = CurrentFormats();
-        var name = GenerationName(formats);
-        var dir = Path.Combine(corpusRoot, name);
-        if (Directory.Exists(dir))
-        {
-            if (!force)
-            {
-                throw new InvalidOperationException($"generation {name} exists; a committed generation is frozen (pass --force to rewrite it)");
-            }
+        return await WriteRevisionAsync(corpusRoot, force, log);
+    }
 
-            Directory.Delete(dir, recursive: true);
+    /// <summary><see cref="WriteGenerationAsync"/> after its check of the environment.</summary>
+    internal static async Task<string> WriteRevisionAsync(string corpusRoot, bool force, TextWriter log)
+    {
+        var formats = CurrentFormats();
+        var revisions = Revisions(corpusRoot, formats);
+        var name = RevisionName(formats, revisions.Count + 1);
+        if (revisions is [.., var last])
+        {
+            if (force)
+            {
+                name = last;
+                Directory.Delete(Path.Combine(corpusRoot, last), recursive: true);
+            }
+            else
+            {
+                var moved = new List<string>();
+                foreach (var entry in Entries)
+                {
+                    moved.AddRange(await MovedFingerprintsAsync(entry, Path.Combine(corpusRoot, last, entry.Name)));
+                }
+
+                if (moved.Count == 0)
+                {
+                    throw new InvalidOperationException($"generation {last} exists, and its fingerprints are what this build writes; a committed generation is frozen (pass --force to rewrite it)");
+                }
+
+                log.WriteLine($"{last}: other fingerprints than this build's in {string.Join(", ", moved)}; writing {name} beside it");
+            }
         }
+
+        var dir = Path.Combine(corpusRoot, name);
 
         long total = 0;
         foreach (var entry in Entries)

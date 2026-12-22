@@ -240,6 +240,10 @@ class DotnetToolchain:
 
     def build(self, no_incremental=False):
         args = ["dotnet", "build", TEST_PROJECT, "-c", self.config, "--nologo"]
+        # The release stamp says whether the source is clean (DbspNet.Persistence.csproj), and a mutant
+        # makes it dirty: unpinned, every mutant would change DbspNet.Persistence.dll, whatever it mutates,
+        # and a no-op mutant there would not be seen as one.
+        args.append("-p:DbspNetCommit=mutants")
         if no_incremental:
             args.append("--no-incremental")
         return run_cmd(args, self.root, 1800)

@@ -325,7 +325,7 @@ public static class ParallelSnapshot
         var workerManifests = new SnapshotManifest[replicas.Count];
         for (var w = 0; w < replicas.Count; w++)
         {
-            var m = await Snapshot.ReadManifestAsync(replicas[w], fs, WorkerDir(current, w), cancellationToken, manifest.WorkerChecksum(current, w))
+            var m = await Snapshot.ReadManifestAsync(replicas[w], fs, WorkerDir(current, w), cancellationToken, manifest.WorkerChecksum(current, w), logAccepted: w == 0)
                 .ConfigureAwait(false);
             if (m.Tick != manifest.Tick)
             {

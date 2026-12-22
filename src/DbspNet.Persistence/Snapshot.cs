@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using DbspNet.Core.Circuit;
+using DbspNet.Core.Configuration;
 using DbspNet.Core.IO;
 using DbspNet.Core.Operators.Stateful;
 using DbspNet.Persistence.IO.Local;
@@ -236,6 +237,8 @@ public static class Snapshot
 
         var manifest = new SnapshotManifest(
             SnapshotManifest.CurrentSchemaVersion,
+            EngineStamp.Current,
+            circuit.PlanFingerprint,
             SnapshotManifest.ComputeCircuitFingerprint(circuit),
             SnapshotManifest.ComputeSchemaFingerprint(circuit),
             circuit.TickCount,
@@ -243,7 +246,8 @@ public static class Snapshot
             snapshotted,
             circuit.LogicalTime,
             metadata,
-            files.Written);
+            files.Written,
+            circuit.AcceptedStamps is { Count: > 0 } accepted ? accepted : null);
         var manifestKey = dir + "/" + ManifestFile;
         var checksum = await manifest.WriteAsync(fs, manifestKey, cancellationToken).ConfigureAwait(false);
         if (durable is not null)
@@ -559,12 +563,17 @@ public static class Snapshot
         return loaded;
     }
 
+    private const string RestoreAdvice = "Run the program it was written with, or start the program from empty state.";
+
     /// <summary>
     /// Read the manifest under <paramref name="dir"/> and check it against <paramref name="circuit"/>
-    /// (schema version, plan and schema fingerprints, operator count), restoring nothing.
+    /// (schema version, release stamp, plan, operator and schema fingerprints, operator count), restoring
+    /// nothing. <paramref name="logAccepted"/>: log a stamp the override accepts (one worker of a parallel
+    /// snapshot speaks for all).
     /// </summary>
     internal static async ValueTask<SnapshotManifest> ReadManifestAsync(
-        RootCircuit circuit, ITableFileSystem fs, string dir, CancellationToken cancellationToken, ulong? expectedChecksum = null)
+        RootCircuit circuit, ITableFileSystem fs, string dir, CancellationToken cancellationToken, ulong? expectedChecksum = null,
+        bool logAccepted = true)
     {
         var manifestKey = dir + "/" + ManifestFile;
         if (!await fs.ExistsAsync(manifestKey, cancellationToken).ConfigureAwait(false))
@@ -578,33 +587,48 @@ public static class Snapshot
         var (manifest, _) = await SnapshotManifest.ReadCheckedAsync(fs, manifestKey, expectedChecksum, cancellationToken).ConfigureAwait(false);
         manifest.EnsureSchemaVersion();
 
-        var actual = SnapshotManifest.ComputeCircuitFingerprint(circuit);
-        if (manifest.PlanFingerprint != actual
-            && manifest.PlanFingerprint != SnapshotManifest.ComputeCircuitFingerprint(circuit, useAliases: true))
+        if (EngineStamp.EnsureAccepted(manifest.Stamp, dir) && logAccepted)
+        {
+            EngineStamp.LogAccepted(manifest.Stamp!, dir);
+        }
+
+        if (manifest.PlanFingerprint != circuit.PlanFingerprint)
         {
             throw new InvalidDataException(
-                "snapshot plan fingerprint mismatch — the circuit's operator " +
-                "structure differs from when this snapshot was written. " +
-                $"Recorded: {manifest.PlanFingerprint}; current: {actual}.");
+                $"snapshot plan fingerprint mismatch: snapshot '{dir}' holds the state of another query, or of this " +
+                "one planned differently. Either the program's tables, views, predicates, projections, constants or column " +
+                "names differ from those it was written with, or a setting or compile option that shapes the plan does, such " +
+                $"as {DbspNetSettings.Prefix}SIGNED_INPUTS or the SQL dialect. " +
+                $"Recorded: {manifest.PlanFingerprint ?? "none"}; current: {circuit.PlanFingerprint ?? "none"}. Run the " +
+                "program it was written with, under the settings it was written with, or start the program from empty state.");
+        }
+
+        var actual = SnapshotManifest.ComputeCircuitFingerprint(circuit);
+        if (manifest.OperatorFingerprint != actual
+            && manifest.OperatorFingerprint != SnapshotManifest.ComputeCircuitFingerprint(circuit, useAliases: true))
+        {
+            throw new InvalidDataException(
+                $"snapshot operator fingerprint mismatch: the query is the same but compiled to other operators than when " +
+                $"snapshot '{dir}' was written, so its state is laid out differently. A setting or compile option that " +
+                "selects operators is the usual cause. " +
+                $"Recorded: {manifest.OperatorFingerprint}; current: {actual}. Restore the settings it was written with, " +
+                "or start the program from empty state.");
         }
 
         var actualSchema = SnapshotManifest.ComputeSchemaFingerprint(circuit);
         if (manifest.SchemaFingerprint != actualSchema)
         {
             throw new InvalidDataException(
-                "snapshot schema fingerprint mismatch — operator types match " +
-                "but at least one stateful operator's row/key/value schemas " +
-                "differ from when this snapshot was written. Common causes: " +
-                "VARCHAR length change, DECIMAL precision/scale change, or an " +
-                "intermediate column rename/reorder. " +
-                $"Recorded: {manifest.SchemaFingerprint}; current: {actualSchema}.");
+                "snapshot schema fingerprint mismatch: the operators match but at least one stateful operator's " +
+                $"row, key or value schema differs from when snapshot '{dir}' was written. " +
+                $"Recorded: {manifest.SchemaFingerprint}; current: {actualSchema}. {RestoreAdvice}");
         }
 
         if (manifest.OperatorCount != circuit.Operators.Count)
         {
             throw new InvalidDataException(
-                $"snapshot operator count {manifest.OperatorCount} does not " +
-                $"match circuit's operator count {circuit.Operators.Count}");
+                $"snapshot operator count mismatch: snapshot '{dir}' recorded {manifest.OperatorCount} operators, this " +
+                $"circuit has {circuit.Operators.Count}. {RestoreAdvice}");
         }
 
         return manifest;
@@ -628,6 +652,11 @@ public static class Snapshot
         // end-of-tick value or the post-load delta would be wrong.
         circuit.RestoreTickCount(manifest.Tick);
         circuit.RestoreLogicalTime(manifest.LogicalTime);
+
+        // Another build's state, restored by the override, stays marked as such in every later snapshot.
+        circuit.AcceptedStamps = manifest.Stamp is { } stamp && stamp != EngineStamp.Current
+            ? [.. (manifest.AcceptedStamps ?? []).Where(s => s != stamp), stamp]
+            : manifest.AcceptedStamps ?? [];
 
         var restored = 0;
         var profile = ProfileLoad ? new List<(int, string, double)>(manifest.SnapshottedIndices.Count) : null;

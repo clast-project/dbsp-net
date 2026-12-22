@@ -5,15 +5,18 @@
 // generation.json (CheckpointCorpus.Reads), so a generation is never edited and a format whose version
 // did not move keeps being read from older generations. Required, for every entry of every generation
 // in tests/checkpoint-corpus/:
-//   1. an entry whose every format is read: it passes `DbspNet.Server verify` (full and --quick),
+//   1. an entry of the current generation, or of an older one whose every format is read: it passes `DbspNet.Server verify` (full and --quick),
 //      restores with the current code, and the ticks after it match an uninterrupted run (the
-//      oracle); a parallel entry also re-shards to another worker count and does the same;
+//      oracle); a parallel entry also re-shards to another worker count and does the same. Only an
+//      entry of an older generation, and only when this build plans or compiles its program to other
+//      fingerprints, may be refused instead, for that;
 //   2. an entry with a format not read: the restore is refused with an InvalidDataException saying
 //      to start from empty state (never a CorruptStateException), and verify flags it;
 //   3. every versioned file, through its own format's reader and version check: read if its version
 //      is read, refused if not, so each format's check is reached with real bytes of each version;
 //   4. the guard: a generation exists for exactly the formats this build writes, so a format version
-//      cannot move past the corpus without a new generation (scripts/regen-checkpoint-corpus.sh);
+//      cannot move past the corpus without a new generation, and its fingerprints are this build's, so
+//      neither can the plan of a recipe program without a revision (scripts/regen-checkpoint-corpus.sh);
 //   5. writing the corpus is deterministic: the same recipe writes the same bytes.
 using DbspNet.Connectors.Abstractions;
 using DbspNet.Core.IO;
@@ -71,16 +74,78 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
     {
         var current = CheckpointCorpus.CurrentFormats();
         var name = CheckpointCorpus.GenerationName(current);
-        var dir = Path.Combine(CorpusRoot, name);
         Assert.True(
-            Directory.Exists(dir),
+            CurrentGeneration() is not null,
             $"this build writes formats {name}, which the checkpoint corpus has no generation for. A persisted " +
             "format's version moved: run scripts/regen-checkpoint-corpus.sh to add the generation, and commit it " +
             "beside the older ones, as docs/persistence.md, \"Format compatibility\", says.");
-        var gen = GenerationFile.Load(dir);
+        var gen = GenerationFile.Load(Path.Combine(CorpusRoot, CurrentGeneration()!));
         Assert.Equal(current, gen.Formats);
         Assert.Equal(CheckpointCorpus.Recipe, gen.Recipe);
     }
+
+    [Theory]
+    [MemberData(nameof(RecipeEntries))]
+    public async Task TheCurrentGeneration_HoldsThisBuildsFingerprints(string name)
+    {
+        var current = CurrentGeneration();
+        Assert.NotNull(current);
+        var moved = await CheckpointCorpus.MovedFingerprintsAsync(
+            CheckpointCorpus.Entries.Single(e => e.Name == name), Path.Combine(CorpusRoot, current, name));
+        Assert.True(
+            moved.Count == 0,
+            $"this build plans or compiles a program of the checkpoint corpus differently than when {current} was " +
+            $"written ({string.Join(", ", moved)}), so it refuses that state. If you meant to change that, run " +
+            "scripts/regen-checkpoint-corpus.sh to add a revision, and commit it beside the older ones, as " +
+            "docs/persistence.md, \"Format compatibility\", says.");
+    }
+
+    // The newest generation at the formats this build writes, or null.
+    private static string? CurrentGeneration() =>
+        CheckpointCorpus.Revisions(CorpusRoot, CheckpointCorpus.CurrentFormats()).LastOrDefault();
+
+    /// <summary>
+    /// A change to a plan and to no format gets a revision beside the generation it replaces; a
+    /// generation whose fingerprints did not move is not written again, whatever its revision.
+    /// </summary>
+    [Fact]
+    public async Task ARevision_IsWritten_OnlyWhenTheFingerprintsMoved()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "dbspnet-corpus-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var name = CheckpointCorpus.GenerationName(CheckpointCorpus.CurrentFormats());
+            CopyDirectory(Path.Combine(CorpusRoot, CurrentGeneration()!), Path.Combine(root, name));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => CheckpointCorpus.WriteRevisionAsync(root, force: false, TextWriter.Null));
+
+            var fs = new LocalTableFileSystem(Path.Combine(root, name, "serial-runs"));
+            var manifest = await SnapshotManifest.ReadAsync(fs, "snap-6/manifest.json");
+            await (manifest with { PlanFingerprint = "another plan" }).WriteAsync(fs, "snap-6/manifest.json");
+            var old = Contents(Path.Combine(root, name));
+
+            var log = new StringWriter();
+            Assert.Equal(Path.Combine(root, name + ".2"), await CheckpointCorpus.WriteRevisionAsync(root, force: false, log));
+            Assert.Contains("serial-runs/snap-6/manifest.json", log.ToString(), StringComparison.Ordinal);
+            Assert.Equal([name, name + ".2"], CheckpointCorpus.Revisions(root, CheckpointCorpus.CurrentFormats()));
+            Assert.Equal(name + ".2", GenerationFile.Load(Path.Combine(root, name + ".2")).Generation);
+            Assert.Equal(old, Contents(Path.Combine(root, name)));
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => CheckpointCorpus.WriteRevisionAsync(root, force: false, TextWriter.Null));
+            Assert.Equal(Path.Combine(root, name + ".2"), await CheckpointCorpus.WriteRevisionAsync(root, force: true, TextWriter.Null));
+            Assert.Equal(old, Contents(Path.Combine(root, name)));
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
+
+    private static SortedDictionary<string, string> Contents(string dir) => new(
+        Directory.GetFiles(dir, "*", SearchOption.AllDirectories).ToDictionary(f => f, f => Convert.ToHexString(File.ReadAllBytes(f))),
+        StringComparer.Ordinal);
 
     [Fact]
     public void EveryGeneration_IsNamedByItsFormats_AndHoldsEveryEntryOfItsRecipe()
@@ -91,7 +156,7 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
         {
             var gen = GenerationFile.Load(dir);
             Assert.Equal(Path.GetFileName(dir), gen.Generation);
-            Assert.Equal(gen.Generation, CheckpointCorpus.GenerationName(gen.Formats));
+            Assert.Contains(gen.Generation, CheckpointCorpus.Revisions(CorpusRoot, gen.Formats)); // its formats' name, or a revision after it
             Assert.Equal(CheckpointCorpus.Recipe, gen.Recipe); // a recipe 2 would keep recipe 1 beside it
             Assert.Equal(CheckpointCorpus.CurrentFormats().Keys, gen.Formats.Keys);
             Assert.Equal(
@@ -154,7 +219,18 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
             }
 
             var unreadFormats = Unread(gen, copy);
-            if (unreadFormats.Count == 0)
+            if (unreadFormats.Count == 0 && generation != CurrentGeneration()
+                && await CheckpointCorpus.MovedFingerprintsAsync(entry, source) is { Count: > 0 } moved)
+            {
+                // Its bytes are read, but it is the state of a plan this build no longer makes. Either the
+                // restore says so, or it takes the state (IFingerprintAlias) and must match the oracle.
+                var e = await Record.ExceptionAsync(() => RestoreAndContinueAsync(entry, copy));
+                Assert.True(
+                    e is null || Refusal(e) is { } r && r.Message.Contains("fingerprint mismatch", StringComparison.Ordinal),
+                    $"{generation}/{name}: expected a restore or a refusal of its fingerprints ({string.Join(", ", moved)}), got {e}");
+                output.WriteLine($"{generation}/{name}: {(e is null ? "restored under other fingerprints" : "refused: " + Refusal(e)!.Message)}");
+            }
+            else if (unreadFormats.Count == 0)
             {
                 await RestoreAndContinueAsync(entry, copy);
                 if (entry.Workers > 1)
@@ -226,6 +302,27 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
 
             output.WriteLine($"{gen.Generation}: every versioned file read or refused by its own reader: {string.Join(", ", reached)}");
             Assert.Equal([.. gen.Formats.Keys.Append("pointer").Order(StringComparer.Ordinal)], reached);
+        }
+    }
+
+    /// <summary>
+    /// Version 8 recorded neither the build nor the query, so its refusal says what may be wrong with
+    /// the state and not only that the version is old (issue #105).
+    /// </summary>
+    [Fact]
+    public async Task AVersion8Snapshot_IsRefused_SayingWhatItsRowsMayHoldWrong()
+    {
+        var store = new LocalTableFileSystem(Path.Combine(CorpusRoot, "m8-p4-r6-b3-j2-w3", "serial-runs"));
+        using var stamp = EngineStamp.Use(CheckpointCorpus.Stamp);
+        var e = await Assert.ThrowsAsync<InvalidDataException>(
+            async () => await Snapshot.ReadAsync(CheckpointCorpus.Mixed.Compile().Circuit, store));
+        foreach (var part in new[]
+                 {
+                     "schema version 8", "FULL JOIN (#97)", "correlated scalar subqueries with no matching row (#98)", "NOT IN, IN or EXISTS subquery (#99)",
+                     "did not notice a changed predicate, projection or constant", CheckpointCorpus.RefusalText,
+                 })
+        {
+            Assert.Contains(part, e.Message, StringComparison.Ordinal);
         }
     }
 
@@ -384,6 +481,7 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
     // recipe's remaining ticks, comparing each with the oracle. Throws what the restore threw.
     private static async Task RestoreAndContinueAsync(CorpusEntry entry, string dir, int? restoreWorkers = null)
     {
+        using var stamp = EngineStamp.Use(CheckpointCorpus.Stamp);
         BlockCache.Clear(); // nothing an earlier test read may stand in for a block of this store
         switch (entry.Kind)
         {

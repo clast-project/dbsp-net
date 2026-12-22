@@ -449,7 +449,7 @@ public enum AggregateKind
     /// <summary>
     /// Exact <c>COUNT(DISTINCT x)</c> — the number of distinct non-NULL values
     /// of the argument in the group. Appended after the approximate kinds so the
-    /// existing ordinals (and thus persisted plan fingerprints) are unchanged.
+    /// existing ordinals (and thus persisted fingerprints) are unchanged.
     /// </summary>
     CountDistinct,
 

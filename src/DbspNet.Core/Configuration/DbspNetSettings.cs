@@ -168,6 +168,10 @@ public sealed record DbspNetSettings
     /// <summary><c>DBSPNET_SNAPSHOT_FSYNC</c>: fsync a checkpoint before it commits (default on).</summary>
     public bool SnapshotFsync { get; init; } = true;
 
+    /// <summary><c>DBSPNET_ACCEPT_STAMP</c>: development only. The release stamp of another build whose
+    /// snapshot this one may restore; null accepts only its own.</summary>
+    public string? AcceptStamp { get; init; }
+
     /// <summary><c>DBSPNET_CHECKPOINT_GC</c>: batch GC latency mode during checkpoint and restore
     /// (default on; process-wide, so an embedder may turn it off).</summary>
     public bool CheckpointGc { get; init; } = true;
@@ -469,6 +473,7 @@ public sealed record DbspNetSettings
         AtLeast("PROFILE_TOP", ProfileTop, 1);
         AtLeast("BLOCK_ACCESS_STACKS", BlockAccessStacks, -1);
         NotEmpty("SNAPSHOT_DIR", SnapshotDir);
+        NotEmpty("ACCEPT_STAMP", AcceptStamp);
         NotEmpty("BLOCK_SPILL_DIR", BlockSpillDir);
         NotEmpty("PROFILE_FILE", ProfileFile);
         NotEmpty("OUTPUT_TRACE", OutputTrace);
@@ -598,6 +603,8 @@ public sealed record DbspNetSettings
             (s, v) => s with { StateLayoutRuns = Choice(v, ("runs", true), ("stream", false)) }),
         S("SNAPSHOT_FSYNC", "on", "fsync a checkpoint before it commits; off survives a process crash but not power loss.",
             (s, v) => s with { SnapshotFsync = Bool(v) }),
+        S("ACCEPT_STAMP", "unset", "Development only: restore a snapshot another build wrote, whose release stamp is exactly this (the refusal quotes it). Its state holds that build's results. Logged, and recorded in later snapshots; a release build ignores it.",
+            (s, v) => s with { AcceptStamp = v }),
         S("CHECKPOINT_GC", "on", "Use the batch GC latency mode during checkpoint and restore. It is process-wide, so an embedding host may turn it off.",
             (s, v) => s with { CheckpointGc = Bool(v) }),
         S("RESTORE_PARALLEL", "clamp(cores/2, 1, 8)", "Operators restored at once: restore speed against peak memory.",

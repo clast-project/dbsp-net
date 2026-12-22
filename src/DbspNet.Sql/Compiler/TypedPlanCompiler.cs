@@ -102,6 +102,7 @@ public static partial class TypedPlanCompiler
                 (errorInput, var errorStream) = builder.ZSetInput<StructuralRow, Z64>();
                 errorOutput = builder.Output(errorStream);
             });
+            circuit.PlanFingerprint = PlanFingerprint.OfQuery(plan);
 
             errors.Push = errorInput!.Push;
             errors.Discard = errorInput.Discard;
@@ -192,6 +193,7 @@ public static partial class TypedPlanCompiler
                 builder.Output(errorStream, ErrorView.Name + ":out");
             });
             circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
+            circuit.PlanFingerprint = PlanFingerprint.OfQuery(plan);
 
             var errors = new IngestErrorSink(compileOptions.ResolvedIngestErrors);
             var errorInput = circuit.ShardedInput<StructuralRow, Z64>(

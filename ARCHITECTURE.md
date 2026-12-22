@@ -168,7 +168,7 @@ Other circuit-level features:
   never on the step path. `LastStepDuration` times the last tick.
   `ProfileOperators` / `CollectOperatorProfile` and `StepProfiler` give
   per-operator timings.
-- **Persistence hooks.** `Operators` (positional IDs plus a plan fingerprint)
+- **Persistence hooks.** `Operators` (positional IDs plus fingerprints)
   and `RestoreTickCount`.
 
 ### Data-parallel execution

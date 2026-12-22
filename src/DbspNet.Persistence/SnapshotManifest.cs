@@ -13,20 +13,24 @@ namespace DbspNet.Persistence;
 /// <summary>
 /// Top-level snapshot manifest. One per snapshot directory. Written via
 /// the small-file <see cref="ITableFileSystem.WriteAllBytesAsync"/>
-/// helper. The plan fingerprint is hashed over the circuit's operator
-/// types in order — adding, removing, or reordering operators changes
-/// the fingerprint and makes the snapshot refuse to load.
+/// helper. It says who computed the state (<see cref="Stamp"/>), from which
+/// plan (<see cref="PlanFingerprint"/>), and how it is laid out: the
+/// operator types in order (<see cref="OperatorFingerprint"/>) and their
+/// row schemas (<see cref="SchemaFingerprint"/>). A restore checks each.
 /// </summary>
 public sealed record SnapshotManifest(
     [property: JsonPropertyName("schema_version")] int SchemaVersion,
-    [property: JsonPropertyName("plan_fingerprint")] string PlanFingerprint,
+    [property: JsonPropertyName("stamp")] string? Stamp,
+    [property: JsonPropertyName("plan_fingerprint")] string? PlanFingerprint,
+    [property: JsonPropertyName("operator_fingerprint")] string OperatorFingerprint,
     [property: JsonPropertyName("schema_fingerprint")] string SchemaFingerprint,
     [property: JsonPropertyName("tick")] long Tick,
     [property: JsonPropertyName("operator_count")] int OperatorCount,
     [property: JsonPropertyName("snapshotted_indices")] IReadOnlyList<int> SnapshottedIndices,
     [property: JsonPropertyName("logical_time")] long LogicalTime = long.MinValue,
     [property: JsonPropertyName("metadata")] IReadOnlyDictionary<string, string>? Metadata = null,
-    [property: JsonPropertyName("files")] IReadOnlyDictionary<string, FileDigest>? Files = null)
+    [property: JsonPropertyName("files")] IReadOnlyDictionary<string, FileDigest>? Files = null,
+    [property: JsonPropertyName("accepted_stamps")] IReadOnlyList<string>? AcceptedStamps = null)
 {
     /// <summary>
     /// v1 → v2: added <see cref="SchemaFingerprint"/>. v1 caught operator-
@@ -83,8 +87,17 @@ public sealed record SnapshotManifest(
     /// linear aggregate's cell for it was a double running total (16 bytes) and is now an Int128 sum
     /// (24 bytes), which a v7 cell would be misread as. Refused in either layout, serial or parallel.
     /// </para>
+    /// <para>
+    /// v8 → v9: the release stamp (<see cref="Stamp"/>, <see cref="EngineStamp"/>) and the fingerprint of the
+    /// whole plan (<see cref="PlanFingerprint"/>). What v8 called its plan fingerprint covered the operator
+    /// types only, and is now <see cref="OperatorFingerprint"/>: a v8 snapshot of <c>WHERE g = 1</c> restored
+    /// into <c>WHERE g = 2</c>, and state computed before #99 (SELECT * beside a NOT IN), #97 (filters over a FULL JOIN) and #98 (correlated
+    /// scalar subqueries with no matching row) restored into builds that compute it differently. With
+    /// neither recorded, a v8 snapshot cannot be told right from wrong, so it is refused in either
+    /// layout, serial or parallel. A later change to results needs no bump of its own: the stamp covers it.
+    /// </para>
     /// </summary>
-    public const int CurrentSchemaVersion = 8;
+    public const int CurrentSchemaVersion = 9;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -107,6 +120,10 @@ public sealed record SnapshotManifest(
                          "NaN order, RANGE NULL keys; docs/persistence.md), so start the program from empty state",
                     6 => "; it predates content checksums (docs/design-robustness.md, Phase 2), so start the program from empty state",
                     7 => "; it predates exact AVG over integers (docs/design-data-errors.md), so start the program from empty state",
+                    8 => "; it does not record which build or query wrote it, and its rows may be wrong for this one: builds since " +
+                         "give other results for filters over a FULL JOIN (#97), for correlated scalar subqueries with no " +
+                         "matching row (#98) and for SELECT * beside a NOT IN, IN or EXISTS subquery (#99), and version 8 did not notice a changed predicate, projection or constant " +
+                         "(docs/persistence.md, \"Format compatibility\"), so start the program from empty state",
                     _ => FormatAge.Advice(SchemaVersion, CurrentSchemaVersion),
                 });
         }
@@ -196,10 +213,11 @@ public sealed record SnapshotManifest(
     }
 
     /// <summary>
-    /// Hash the operator list's runtime types. Captures structural
-    /// position drift: same plan → same operator order → same
-    /// fingerprint. Generic operators include their type arguments in
-    /// <see cref="Type.FullName"/>, so e.g. an aggregate over
+    /// Hash the operator list's runtime types: how the state is laid out. The
+    /// same plan can compile to other operators, by a setting or a compiler
+    /// change, and an operator's files are found by its position, so this is
+    /// checked beside <see cref="PlanFingerprint"/>. Generic operators include their type arguments in
+    /// <see cref="StableTypeName"/>, so e.g. an aggregate over
     /// <c>(int, decimal, decimal)</c> hashes differently from one over
     /// <c>(long, decimal, decimal)</c>. With <paramref name="useAliases"/>, operators
     /// implementing <see cref="IFingerprintAlias"/> hash as the type they replaced — the
@@ -214,7 +232,7 @@ public sealed record SnapshotManifest(
             var type = op is IFingerprintIdentity identity ? identity.FingerprintType
                 : useAliases && op is IFingerprintAlias alias ? alias.FingerprintAliasType
                 : op.GetType();
-            sb.Append(i).Append(':').Append(type.FullName).Append(';');
+            sb.Append(i).Append(':').Append(StableTypeName.Of(type)).Append(';');
         }
 
         var bytes = Encoding.UTF8.GetBytes(sb.ToString());
