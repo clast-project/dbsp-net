@@ -117,15 +117,82 @@ internal static class DecimalRuntime
 
     /// <summary>
     /// Convert a <see cref="Decimal128"/> to <see cref="double"/> at
-    /// <paramref name="scale"/> — <c>CAST(DECIMAL(p, s) AS DOUBLE/REAL)</c>.
-    /// Divides the mantissa by <c>10^s</c> so the fractional digits are
-    /// preserved: <c>CAST(60.7834 AS DOUBLE)</c> yields <c>60.7834</c>, not
-    /// the integer part. Only the double's ~15–16 significant digits survive
-    /// (a 38-digit decimal never fit), the same lossy contract as
-    /// Spark / DuckDB / Feldera and the inverse of <see cref="FromDouble"/>.
+    /// <paramref name="scale"/> — <c>CAST(DECIMAL(p, s) AS DOUBLE)</c>: the
+    /// double nearest the decimal's value, ties to even, rounded once, as
+    /// PostgreSQL and DuckDB convert it. <c>CAST(60.7834 AS DOUBLE)</c> is
+    /// <c>60.7834</c>. Only the double's ~15–16 significant digits survive (a
+    /// 38-digit decimal never fit). A mantissa past 2^53 is not rounded to a
+    /// double and then divided, which rounds twice:
+    /// <c>CAST(53916259696419.7995 AS DOUBLE)</c> is 53916259696419.8, not
+    /// 53916259696419.805. <see cref="SqlDialect.Feldera"/> divides
+    /// (<see cref="ToDoubleByDivision"/>).
     /// </summary>
-    public static double ToDouble(Decimal128 value, int scale) =>
+    public static double ToDouble(Decimal128 value, int scale)
+    {
+        var m = value.Mantissa;
+
+        // Both exact doubles (|m| <= 2^53, 10^s <= 10^22): one division, one rounding.
+        if (scale <= 22 && m >= -(1L << 53) && m <= 1L << 53)
+        {
+            return (long)m / DoublePowersOfTen[scale];
+        }
+
+        // Otherwise the decimal's digits, which parsing rounds once (IEEE 754).
+        Span<char> text = stackalloc char[ScientificLength];
+        return double.Parse(Scientific(m, scale, text), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// <c>CAST(DECIMAL(p, s) AS REAL)</c>: the REAL nearest the decimal's value,
+    /// ties to even, rounded once. Not through <see cref="ToDouble"/>, which would
+    /// round twice: <c>16777217.000000001</c> is 16777218, where the DOUBLE
+    /// 16777217 is a tie that rounds to 16777216. <see cref="SqlDialect.Feldera"/>
+    /// rounds <see cref="ToDoubleByDivision"/> to a REAL.
+    /// </summary>
+    public static float ToSingle(Decimal128 value, int scale)
+    {
+        var m = value.Mantissa;
+
+        // Both exact REALs (|m| <= 2^24, 10^s <= 10^10): one division, one rounding.
+        if (scale <= 10 && m >= -(1 << 24) && m <= 1 << 24)
+        {
+            return (int)m / SinglePowersOfTen[scale];
+        }
+
+        Span<char> text = stackalloc char[ScientificLength];
+        return float.Parse(Scientific(m, scale, text), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// <c>CAST(DECIMAL(p, s) AS DOUBLE)</c> as Feldera computes it
+    /// (<see cref="SqlDialect.Feldera"/>; the <c>fxp</c> crate): the mantissa as a
+    /// double divided by <c>10^s</c> as a double. Past 2^53 that rounds twice; a
+    /// REAL rounds this quotient once more.
+    /// </summary>
+    public static double ToDoubleByDivision(Decimal128 value, int scale) =>
         (double)value.Mantissa / Math.Pow(10, scale);
+
+    /// <summary>A sign, 39 digits, <c>E-</c> and two digits.</summary>
+    private const int ScientificLength = 48;
+
+    /// <summary><paramref name="mantissa"/><c>E-</c><paramref name="scale"/>, in <paramref name="buffer"/>.</summary>
+    private static ReadOnlySpan<char> Scientific(Int128 mantissa, int scale, Span<char> buffer)
+    {
+        mantissa.TryFormat(buffer, out var n, default, System.Globalization.CultureInfo.InvariantCulture);
+        buffer[n++] = 'E';
+        buffer[n++] = '-';
+        scale.TryFormat(buffer[n..], out var k, default, System.Globalization.CultureInfo.InvariantCulture);
+        return buffer[..(n + k)];
+    }
+
+    /// <summary>10^0 … 10^22, each an exact double.</summary>
+    private static readonly double[] DoublePowersOfTen =
+    [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    ];
+
+    /// <summary>10^0 … 10^10, each an exact REAL.</summary>
+    private static readonly float[] SinglePowersOfTen = [1e0f, 1e1f, 1e2f, 1e3f, 1e4f, 1e5f, 1e6f, 1e7f, 1e8f, 1e9f, 1e10f];
 
     /// <summary>DECIMAL → VARCHAR formatted straight to UTF-8 bytes; no intermediate string.</summary>
     public static Utf8String ToUtf8(Decimal128 value, DecimalType type)

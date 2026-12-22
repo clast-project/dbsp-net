@@ -91,6 +91,15 @@ public sealed record ResolvedCast(ResolvedExpression Operand, SqlType Type, bool
     /// from the dialect in force during resolve, like <see cref="NumericEpochMillis"/>.
     /// </summary>
     public bool StrictIntegerText { get; init; } = SqlDialectMode.IsFeldera;
+
+    /// <summary>
+    /// A DECIMAL-to-DOUBLE or REAL cast divides the mantissa, as a double, by 10^scale, and a
+    /// REAL rounds that quotient again, as Feldera's <c>fxp</c> does (<see cref="SqlDialect.Feldera"/>).
+    /// Otherwise (the default dialect) the result is the DOUBLE or REAL nearest the decimal's value,
+    /// rounded once, as in PostgreSQL and DuckDB. Captured from the dialect in force during resolve,
+    /// like <see cref="NumericEpochMillis"/>.
+    /// </summary>
+    public bool DecimalToFloatByDivision { get; init; } = SqlDialectMode.IsFeldera;
 }
 
 /// <summary>

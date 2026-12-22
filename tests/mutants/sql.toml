@@ -521,6 +521,36 @@ tests   = "FullyQualifiedName~RandomProgramFindingsTests.Sign_"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# DECIMAL to DOUBLE and REAL (Expressions/DecimalRuntime.cs, used by both expression compilers)
+
+# The cast rounded twice: a mantissa past 2^53 converted to a double, then divided by 10^scale.
+[[mutant]]
+id      = "decimal-to-double-rounds-twice"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = "return double.Parse(Scientific(m, scale, text), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);"
+replace = "return text.Length > 0 ? ToDoubleByDivision(value, scale) : 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalToDoubleCastTests"
+expect  = "killed"
+
+# A REAL rounded the DOUBLE again.
+[[mutant]]
+id      = "decimal-to-real-through-double"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = "return float.Parse(Scientific(m, scale, text), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);"
+replace = "return text.Length > 0 ? (float)ToDouble(value, scale) : 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalToDoubleCastTests"
+expect  = "killed"
+
+# SqlDialect.Feldera divides, as Feldera does.
+[[mutant]]
+id      = "decimal-to-float-ignores-feldera"
+file    = "src/DbspNet.Sql/Plan/ResolvedExpression.cs"
+find    = "public bool DecimalToFloatByDivision { get; init; } = SqlDialectMode.IsFeldera;"
+replace = "public bool DecimalToFloatByDivision { get; init; }"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalToDoubleCastTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Typed expression compiler (Expressions/TypedExpressionCompiler.cs)
 
 [[mutant]]

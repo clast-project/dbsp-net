@@ -800,7 +800,7 @@ public static class TypedExpressionCompiler
 
         if (srcType is SqlDecimalType sourceDec)
         {
-            return PropagateUnary(operand, op => BuildCastFromDecimal(op, sourceDec, dstType));
+            return PropagateUnary(operand, op => BuildCastFromDecimal(op, sourceDec, dstType, cast.DecimalToFloatByDivision));
         }
 
         var srcClr = UnderlyingType(operand.Type);
@@ -988,7 +988,7 @@ public static class TypedExpressionCompiler
     }
 
     private static Expression BuildCastFromDecimal(
-        Expression operand, SqlDecimalType src, SqlType dstType)
+        Expression operand, SqlDecimalType src, SqlType dstType, bool byDivision)
     {
         var dstClr = dstType.ClrType;
         if (dstType is SqlVarcharType)
@@ -1004,15 +1004,9 @@ public static class TypedExpressionCompiler
 
         if (dstClr == typeof(float) || dstClr == typeof(double))
         {
-            // Float targets keep the fractional part (mantissa / 10^scale);
-            // rescaling to scale 0 would drop it. See DecimalRuntime.ToDouble.
-            var toDouble = Expression.Call(
-                typeof(DecimalRuntime).GetMethod(nameof(DecimalRuntime.ToDouble))!,
-                operand,
-                Expression.Constant(src.Scale));
-            return dstClr == typeof(float)
-                ? Expression.Convert(toDouble, typeof(float))
-                : toDouble;
+            // Float targets keep the fractional part; rescaling to scale 0 would drop it.
+            // See DecimalRuntime.ToDouble.
+            return ExpressionCompiler.DecimalToFloat(operand, src.Scale, dstClr, byDivision);
         }
 
         return Expression.Call(
