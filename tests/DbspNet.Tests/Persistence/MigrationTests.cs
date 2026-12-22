@@ -212,7 +212,8 @@ public sealed class MigrationTests : IDisposable
     [InlineData("double", 1)]
     [InlineData("varchar", 2)]
     [InlineData("temporal", 1)]
-    public async Task RandomPrograms_Migrate_AndGoOn(string family, int workers)
+    [InlineData("int", 1, true)] // a parallel program of one worker, whose store has the parallel layout
+    public async Task RandomPrograms_Migrate_AndGoOn(string family, int workers, bool parallel = false)
     {
         const int Programs = 25;
         var migrated = 0;
@@ -223,7 +224,7 @@ public sealed class MigrationTests : IDisposable
             var views = new HashSet<string>(program.Views.Select(v => v.Name), StringComparer.Ordinal);
             (IProgramEngine Engine, Func<ValueTask<int>> Save, Func<ValueTask<int>> Restore)? Start()
             {
-                if (workers == 1)
+                if (workers == 1 && !parallel)
                 {
                     var serial = SqlProgram.Compile(statements, views, ArrowSqlSnapshotCodecs.Instance);
                     return (new SerialProgramEngine(serial), () => Snapshot.WriteAsync(serial.Circuit, Old), () => Snapshot.ReadAsync(serial.Circuit, New));
@@ -580,6 +581,42 @@ public sealed class MigrationTests : IDisposable
         await RefusedAsync(Program(Totals), Unchanged, "holds only a journal", "POST /checkpoint");
     }
 
+    /// <summary>A WalRecorder's log may share the directory with its snapshots. Input it holds past the
+    /// checkpoint is refused, not dropped; a log the checkpoint covers does not matter.</summary>
+    [Fact]
+    public async Task InputPastTheCheckpointInASharedLog_IsRefused()
+    {
+        async Task Record(int from, bool snapshot)
+        {
+            using var stamp = EngineStamp.Use(N);
+            var p = Compile(Program(Totals));
+            await using var wal = await WalRecorder.CreateAsync(p, Old, Old);
+            for (var i = from; i < from + 3; i++)
+            {
+                p.Table("a").Insert(i % 2, i);
+                p.Table("b").Insert(i % 3, i, null);
+            }
+
+            await wal.StepAsync();
+            if (snapshot)
+            {
+                await wal.WriteSnapshotAsync();
+            }
+        }
+
+        await Record(1, snapshot: true);
+        await MigrateAsync(Program(Totals), Unchanged, check: true);
+        await Record(4, snapshot: false);
+        await RefusedAsync(Program(Totals), Unchanged, "holds input up to tick 2, after the checkpoint at tick 1", "WriteSnapshotAsync");
+        await Record(7, snapshot: true);
+        Assert.Equal(3, (await MigrateAsync(Program(Totals), Unchanged)).Tick);
+
+        // A log that cannot be read may hold anything.
+        Directory.Delete(New, recursive: true);
+        await File.WriteAllTextAsync(Path.Combine(Old, "manifest.json"), "{}");
+        await RefusedAsync(Program(Totals), Unchanged, "manifest.json");
+    }
+
     [Fact]
     public async Task AStoreWithNoCheckpoint_IsRefused()
     {
@@ -624,6 +661,26 @@ public sealed class MigrationTests : IDisposable
         }
 
         await RefusedAsync(Program(Totals), Unchanged, "accepted by a development override: commit aaaa");
+    }
+
+    /// <summary>Each worker's manifest answers for its own state.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task OneWorkersStateAcceptedFromAnotherBuild_IsRefused(int worker)
+    {
+        var program = Program(Totals);
+        Assert.True(SqlProgram.TryCompileParallel(program.Statements, program.OutputViews, 2, out var p, ArrowSqlSnapshotCodecs.Instance));
+        using (p)
+        {
+            p!.Table("a").Push([(new object?[] { 1, 1 }, 1L), (new object?[] { 2, 1 }, 1L)]);
+            p.Step();
+            p.Circuit.Replicas[worker].AcceptedStamps = ["commit aaaa"];
+            using var stamp = EngineStamp.Use(N);
+            await ParallelSnapshot.WriteAsync(p.Circuit, Old);
+        }
+
+        await RefusedAsync(program, Unchanged, "accepted by a development override: commit aaaa");
     }
 
     [Fact]
@@ -689,6 +746,11 @@ public sealed class MigrationTests : IDisposable
         await Refused(Path.Combine(Old, "x"), "is inside the old one");
         await Refused(Directory.CreateDirectory(New).FullName, "exists");
         await Refused(Path.Combine(_root, "no", "where"), "does not exist");
+
+        // Everything is inside the root, whose name already ends in a separator.
+        var e = await Assert.ThrowsAsync<MigrationRefusedException>(
+            () => StateMigration.RunAsync(Program(Totals), Path.GetPathRoot(_root)!, Old + "3", check: false));
+        Assert.Contains("is inside the old one", e.Message, StringComparison.Ordinal);
         await StateMigration.RunAsync(Program(Totals), Old, Old + "2", check: false); // beside it, by a longer name
         Assert.True((await CheckpointVerifier.VerifyAsync(Old + "2")).Ok);
     }
@@ -727,14 +789,16 @@ public sealed class MigrationTests : IDisposable
         Assert.True((await CheckpointVerifier.VerifyAsync(Path.Combine(_root, "volume", "new"))).Ok);
     }
 
-    /// <summary>The rename into place that cannot be made durable is undone; when it cannot be undone either, the
-    /// failure says the directory is there.</summary>
+    /// <summary>The rename into place that cannot be made durable is undone; when that fails, or cannot be made
+    /// durable either, the migrated checkpoint stays and the failure says where it is.</summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ARenameThatCannotBeMadeDurable_IsUndone_OrReported(bool undoFailsToo)
+    [InlineData("undone")]
+    [InlineData("rename back fails")]
+    [InlineData("rename back not durable")]
+    public async Task ARenameThatCannotBeMadeDurable_IsUndone_OrReported(string undo)
     {
         await WriteAsync(Totals);
+        var said = "";
         var renamed = false;
         LocalFileFaults.Mutating = (op, path) =>
         {
@@ -744,16 +808,18 @@ public sealed class MigrationTests : IDisposable
                 throw new IOException("sync failed");
             }
 
-            if (undoFailsToo && renamed && op == LocalFileOp.Rename && path.StartsWith(New, StringComparison.Ordinal))
+            if (renamed && path.StartsWith(New, StringComparison.Ordinal)
+                && ((undo == "rename back fails" && op == LocalFileOp.Rename) || (undo == "rename back not durable" && op == LocalFileOp.Sync)))
             {
-                throw new IOException("rename failed");
+                throw new IOException("undo failed");
             }
         };
         try
         {
             var e = await Assert.ThrowsAnyAsync<IOException>(() => MigrateAsync(Program(Totals), Unchanged));
             Assert.Contains("sync failed", e.Message, StringComparison.Ordinal);
-            Assert.Equal(undoFailsToo, e is MigrationNotDurableException);
+            Assert.Equal(undo != "undone", e is MigrationNotDurableException);
+            said = e.Message;
         }
         finally
         {
@@ -761,9 +827,18 @@ public sealed class MigrationTests : IDisposable
         }
 
         Assert.True(renamed);
-        Assert.Equal(undoFailsToo ? [New, Old] : [Old], Directory.EnumerateFileSystemEntries(_root).Order(StringComparer.Ordinal));
-        if (undoFailsToo)
+        var left = Directory.EnumerateDirectories(_root).SingleOrDefault(d => d != Old);
+        Assert.Equal(undo switch { "undone" => null, "rename back fails" => New, _ => left }, left);
+        Assert.Equal(undo == "undone", left is null);
+        if (left is not null)
         {
+            Assert.Contains($"'{left}'", said, StringComparison.Ordinal);
+            Assert.Contains($"'{New}'", said, StringComparison.Ordinal);
+            if (left != New)
+            {
+                Directory.Move(left, New);
+            }
+
             await GoesOnAsync(Program(Totals)); // whole, as the message says
         }
     }

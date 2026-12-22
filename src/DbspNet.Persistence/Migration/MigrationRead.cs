@@ -27,13 +27,21 @@ internal sealed class MigrationRead(PreviousRelease release)
         return new Restore(previous);
     }
 
-    /// <summary>Throws unless the previous release wrote <paramref name="snapshot"/>.</summary>
-    public void EnsureStamp(string? recorded, string snapshot)
+    /// <summary>Throws unless the previous release wrote <paramref name="snapshot"/>, and all the state in
+    /// it. Each worker's manifest answers for its own.</summary>
+    public void EnsureStamp(SnapshotManifest manifest, string snapshot)
     {
+        var recorded = manifest.Stamp;
         if (recorded != release.Stamp)
         {
             throw new InvalidDataException(
                 $"snapshot '{snapshot}' was written by {recorded ?? "an unknown build"}; this build migrates only from {release.Stamp}");
+        }
+
+        if (manifest.AcceptedStamps is { Count: > 0 } mixed)
+        {
+            throw new InvalidDataException(
+                $"snapshot '{snapshot}' holds state of other builds too, accepted by a development override: {string.Join(", ", mixed)}");
         }
     }
 

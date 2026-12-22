@@ -35,11 +35,12 @@ internal sealed class MigrationRefusedException(IReadOnlyList<string> reasons)
     public IReadOnlyList<string> Reasons { get; } = reasons;
 }
 
-/// <summary>The migrated checkpoint is in the new directory, whole and verified, but could be neither made
-/// durable nor taken away again.</summary>
-internal sealed class MigrationNotDurableException(string newDir, Exception cause) : IOException(
-    $"'{newDir}' holds the migrated checkpoint, but it could not be made durable, so a power failure may damage it, " +
-    $"nor removed. Delete it and migrate again. {cause.Message}", cause);
+/// <summary>The migrated checkpoint is on disk, whole and verified, but could be neither made durable under
+/// the new directory's name nor safely taken away again.</summary>
+/// <param name="at">Where it is: the new directory, or the temporary one beside it.</param>
+internal sealed class MigrationNotDurableException(string at, string newDir, Exception cause) : IOException(
+    $"'{at}' holds the migrated checkpoint, but it could be neither made durable nor safely removed, so after a power " +
+    $"failure it may be damaged{(at == newDir ? "" : $", or be at '{newDir}'")}. Delete it and migrate again. {cause.Message}", cause);
 
 /// <summary>
 /// Moves a checkpoint of the previous release to this build (docs/persistence.md, "Migrating to the next
@@ -89,27 +90,23 @@ internal static class StateMigration
         CancellationToken cancellationToken)
     {
         // Cheap checks first: the store's shape and stamp, the journal, the program. Then every byte.
-        var (current, workers, manifest, metadata) = await ReadRecordedAsync(old, cancellationToken).ConfigureAwait(false);
+        var (current, parallelWorkers, manifest, metadata) = await ReadRecordedAsync(old, cancellationToken).ConfigureAwait(false);
         if (manifest.Stamp == EngineStamp.Current)
         {
             throw Refused($"{current} was written by this build ({manifest.Stamp}), which restores it directly: there is nothing to migrate");
         }
 
-        read.EnsureStamp(manifest.Stamp, current);
-        if (manifest.AcceptedStamps is { Count: > 0 } mixed)
-        {
-            throw Refused($"{current} holds state of other builds too, accepted by a development override: {string.Join(", ", mixed)}");
-        }
-
+        read.EnsureStamp(manifest, current);
         await EnsureNoJournalPastAsync(old, manifest.Tick, cancellationToken).ConfigureAwait(false);
+        await EnsureNoLogPastAsync(old, manifest.Tick, cancellationToken).ConfigureAwait(false);
         var options = program.Options(metadata);
         var replanned = CheckProgram(release, program, options, manifest.PlanFingerprint, current);
         read.AcceptedPlan = manifest.PlanFingerprint;
 
         await EnsureIntactAsync(old, cancellationToken).ConfigureAwait(false);
 
-        var result = new MigrationResult(release.Stamp, EngineStamp.Current, manifest.Tick, workers, 0, replanned, !check);
-        if (workers == 1)
+        var result = new MigrationResult(release.Stamp, EngineStamp.Current, manifest.Tick, parallelWorkers ?? 1, 0, replanned, !check);
+        if (parallelWorkers is not { } workers)
         {
             var p = SqlProgram.Compile(
                 program.Statements, program.OutputViews, ArrowSqlSnapshotCodecs.Instance, options,
@@ -157,7 +154,7 @@ internal static class StateMigration
 
         var (realOld, realNew) = (RealPath(oldDir), RealPath(newDir));
         if (realNew.Equals(realOld, StringComparison.OrdinalIgnoreCase)
-            || realNew.StartsWith(Path.TrimEndingDirectorySeparator(realOld) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            || realNew.StartsWith(Path.EndsInDirectorySeparator(realOld) ? realOld : realOld + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
         {
             throw Refused($"the new directory '{newDir}' is inside the old one, which is only read");
         }
@@ -188,9 +185,9 @@ internal static class StateMigration
             : here;
     }
 
-    // The committed snapshot: its directory, worker count, (worker 0's) manifest and metadata. The restore
-    // checks the other workers' manifests the same way.
-    private static async Task<(string Current, int Workers, SnapshotManifest Manifest, IReadOnlyDictionary<string, string> Metadata)>
+    // The committed snapshot: its directory, worker count (null: a serial program's; a parallel one's may be 1),
+    // (worker 0's) manifest and metadata. The restore checks the other workers' manifests the same way.
+    private static async Task<(string Current, int? Workers, SnapshotManifest Manifest, IReadOnlyDictionary<string, string> Metadata)>
         ReadRecordedAsync(LocalTableFileSystem old, CancellationToken cancellationToken)
     {
         if (await Snapshot.TryReadPointerAsync(old, cancellationToken).ConfigureAwait(false) is not var (current, marker))
@@ -209,7 +206,7 @@ internal static class StateMigration
             var (serial, _) = await SnapshotManifest.ReadCheckedAsync(old, current + "/" + Snapshot.ManifestFile, marker, cancellationToken)
                 .ConfigureAwait(false);
             serial.EnsureSchemaVersion();
-            return (current, 1, serial, serial.Metadata ?? new Dictionary<string, string>());
+            return (current, null, serial, serial.Metadata ?? new Dictionary<string, string>());
         }
 
         var parallel = await ParallelSnapshotManifest.ReadCheckedAsync(old, parallelKey, marker, cancellationToken).ConfigureAwait(false);
@@ -233,6 +230,26 @@ internal static class StateMigration
             throw Refused(string.Create(
                 CultureInfo.InvariantCulture,
                 $"the journal holds {past.Count} batch(es) after the checkpoint at tick {tick}, up to tick {past[^1]}. {FinalCheckpoint}"));
+        }
+    }
+
+    // A WalRecorder's log may share the directory. What it holds past the checkpoint is input this would drop.
+    private static async Task EnsureNoLogPastAsync(LocalTableFileSystem old, long tick, CancellationToken cancellationToken)
+    {
+        if (!await old.ExistsAsync(WalRecorder.ManifestKey, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        var log = await WalManifest.ReadAsync(old, WalRecorder.ManifestKey, cancellationToken).ConfigureAwait(false);
+        log.EnsureSchemaVersion();
+        var end = log.Segments.Select(s => s.StartTick + s.Ticks).DefaultIfEmpty().Max();
+        if (end > tick)
+        {
+            throw Refused(string.Create(
+                CultureInfo.InvariantCulture,
+                $"the write-ahead log holds input up to tick {end}, after the checkpoint at tick {tick}. Open it on the release that " +
+                $"wrote it, take a snapshot (WalRecorder.WriteSnapshotAsync), close it and run migrate again."));
         }
     }
 
@@ -323,7 +340,7 @@ internal static class StateMigration
             Directory.Move(partial, newDir);
             MakeRenameDurable(partial, newDir);
         }
-        catch
+        catch (Exception e) when (e is not MigrationNotDurableException)
         {
             LocalReadHandles.InvalidateUnder(partial);
             if (Directory.Exists(partial))
@@ -336,7 +353,8 @@ internal static class StateMigration
     }
 
     // Sync the directory newDir was renamed into. If that fails, rename it back, for the caller to delete: a
-    // delete under its own name could stop half-way and leave what deploys as an empty store.
+    // delete under its own name could stop half-way and leave what deploys as an empty store. So could a power
+    // failure that undoes the rename back but not the delete: the rename back must be durable before it.
     private static void MakeRenameDurable(string partial, string newDir)
     {
         if (!Snapshot.Durable || Path.GetDirectoryName(newDir) is not { } parent)
@@ -346,23 +364,31 @@ internal static class StateMigration
 
         try
         {
-            LocalFileFaults.Before(LocalFileOp.Sync, newDir);
-            LocalDurability.SyncDirectory(parent);
-            LocalDurability.Barrier(parent);
+            SyncRename(newDir);
         }
         catch (Exception e)
         {
+            var at = newDir;
             try
             {
                 LocalFileFaults.Before(LocalFileOp.Rename, partial);
                 Directory.Move(newDir, partial);
+                at = partial;
+                SyncRename(partial);
             }
             catch (Exception undo) when (undo is IOException or UnauthorizedAccessException)
             {
-                throw new MigrationNotDurableException(newDir, e);
+                throw new MigrationNotDurableException(at, newDir, e);
             }
 
             throw;
+        }
+
+        void SyncRename(string renamed)
+        {
+            LocalFileFaults.Before(LocalFileOp.Sync, renamed);
+            LocalDurability.SyncDirectory(parent);
+            LocalDurability.Barrier(parent);
         }
     }
 }

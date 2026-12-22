@@ -375,8 +375,10 @@ build's `migrate` refuses with "no earlier release".
 1. On N, wait for the batch, then `POST /checkpoint`. The default policy checkpoints every 60 s and leaves
    the batches since then in the journal alone, and `migrate` refuses a journal with batches past the
    checkpoint: it says which source versions were read, not what N made of them. The call returns when the
-   checkpoint is committed and cleaned up. It answers with an error during a batch, a recovery or another
-   checkpoint, and for a program with no `snapshotDir`; while it runs the other calls are refused.
+   checkpoint is committed and cleaned up. It answers with an error during a deploy, a batch, a recovery or
+   another checkpoint, and for a program with no `snapshotDir`; while it runs the other calls are refused. It
+   is also refused while a sink may be behind the engine: after a batch that failed before all its outputs
+   were written, until another batch succeeds.
 2. Stop N.
 3. With N+1, under the same `DBSPNET_*` settings:
 
@@ -384,7 +386,7 @@ build's `migrate` refuses with "no earlier release".
 
    `<program.json>` is the body the program was deployed with. `<new-dir>` must not exist (inside a mounted
    volume, name a new subdirectory). `--check` does everything but write. Exit code 0: migrated; 1: refused
-   or failed, each reason on its own line, and nothing written; 2: called wrongly.
+   or failed, each reason on its own line, and nothing written unless it names what it left; 2: called wrongly.
 4. Deploy on N+1 with `snapshotDir` set to `<new-dir>`. The worker count stays the snapshot's; a deploy
    re-shards it as any other.
 
@@ -392,15 +394,18 @@ build's `migrate` refuses with "no earlier release".
 
 **What it checks** (`StateMigration`). There is one path whether or not a format changed: load, then save.
 
-- The snapshot carries N's stamp, holds nothing accepted by `DBSPNET_ACCEPT_STAMP`, and every byte of it
-  passes its checksum. An older snapshot in the directory, and a run only it names, is not looked at.
+- The snapshot carries N's stamp and holds nothing accepted by `DBSPNET_ACCEPT_STAMP`, in every worker's
+  manifest, and every byte of it passes its checksum. An older snapshot in the directory, and a run only it names, is not looked at.
+- Nothing past the checkpoint is left behind: no batch in the journal, and no input in a `WalRecorder`'s log
+  that shares the directory. A log kept elsewhere is not seen: end it with `WriteSnapshotAsync`.
 - No listed change to results affects the program.
 - The program, planned *as N planned it*, has the recorded plan fingerprint. So the state is this
   program's, and every difference in how N+1 plans it is one somebody listed as leaving state alone. The
   operator and schema fingerprints must match N+1's own plan, as in any restore.
 - The new checkpoint is written beside `<new-dir>`, verified, and renamed into place. A directory without a
   pointer would deploy as an empty store and silently start over, so a failure leaves none. If the rename
-  cannot be made durable it is undone; if that fails too, the message says that `<new-dir>` is there.
+  cannot be made durable it is undone. If that fails, or cannot be made durable either, the checkpoint is
+  kept and the message says where it is and that it must be deleted.
 - `<new-dir>` is not inside `<old-dir>`, symbolic links followed.
 
 **The list** (`src/DbspNet.Persistence/Migration/ThisRelease.cs`) says what changed since release N. The PR

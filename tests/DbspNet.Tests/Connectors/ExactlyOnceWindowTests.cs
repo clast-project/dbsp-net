@@ -501,6 +501,44 @@ public sealed class ExactlyOnceWindowTests : IDisposable
         Assert.Equal(await OracleAsync("u"), await ChangeRows(sinkDir, withBatch: true));
     }
 
+    // With a changelog output the journal is written before any output, so the last batch a restore replays may
+    // have reached the changelog sink and not the one after it: no checkpoint until a batch has written both.
+    [Fact]
+    public async Task Changelog_CheckpointAfterARestore_WaitsForTheOtherOutputs()
+    {
+        using var sources = await Sources.CreateAsync(Path.Combine(_root, "src"));
+        await sources.AppendAsync(0);
+        var sinkDir = Path.Combine(_root, "sink");
+        Directory.CreateDirectory(sinkDir);
+        var store = new SnapshotCheckpointStore(new InMemoryTableFileSystem());
+        var policy = new CheckpointPolicy { Journal = true, SnapshotEveryBatches = 10 };
+        async Task Run(FakeOutputConnector other, Func<ProgramRunner, Task> body)
+        {
+            var program = SqlProgram.Compile(Sql, new HashSet<string>(["u", "g"], StringComparer.Ordinal), ArrowSqlSnapshotCodecs.Instance);
+            var inputs = sources.Connectors();
+            await using var sink = new DeltaOutputConnector("u", sinkDir, OutputMode.Changelog);
+            await body(await ProgramRunner.CreateAsync(program, inputs, [sink, other], store, policy));
+            foreach (var c in inputs)
+            {
+                await c.DisposeAsync();
+            }
+        }
+
+        await Run(new FakeOutputConnector("g", OutputMode.Truncate) { FailAt = 1 }, async r =>
+            await Assert.ThrowsAsync<IOException>(async () => await r.RunBatchAsync()));
+
+        var other = new FakeOutputConnector("g", OutputMode.Truncate);
+        await Run(other, async r =>
+        {
+            var tick = await r.RestoreAsync();
+            Assert.True(tick > 0);
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await r.CheckpointAsync());
+            await r.RunBatchAsync();
+            Assert.Equal(tick, other.Writes.Single().Tick);
+            await r.CheckpointAsync();
+        });
+    }
+
     // A runner started without a restore drops the sink's earlier rows at its first write. It must
     // do so before it journals that batch: a crash in between, then a restore that finds the batch
     // journaled, would resume the sink as it is and keep an earlier run's rows.

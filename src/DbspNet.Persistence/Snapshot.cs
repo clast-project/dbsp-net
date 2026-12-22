@@ -592,7 +592,7 @@ public static class Snapshot
         var migration = Migration.MigrationRead.Current;
         if (migration is not null)
         {
-            migration.EnsureStamp(manifest.Stamp, dir);
+            migration.EnsureStamp(manifest, dir);
         }
         else
         {

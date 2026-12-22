@@ -67,6 +67,7 @@ public sealed class DbspNetEngine
     private Task<long>? _batch;
     private Task<long>? _recovery;
     private Task<long>? _checkpointing;
+    private int _deploying; // deploys in progress, from their first look at the store to their publication or failure
     private long _resumedAtEpochS;
 
     /// <summary>Test hook: awaited by a recovery before it rebuilds the program, and by a deploy
@@ -137,7 +138,34 @@ public sealed class DbspNetEngine
     public async Task<DeployResult> DeployAsync(ProgramSpec spec, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(spec);
-        ThrowIfBusy();
+
+        // A deploy reads the store, perhaps the one the running program writes, and publishes what it restored.
+        // A checkpoint in between would delete what it reads, or leave it behind the store: they exclude each other.
+        lock (_gate)
+        {
+            if (IsBusy() is { } busy)
+            {
+                throw new InvalidOperationException(busy);
+            }
+
+            _deploying++;
+        }
+
+        try
+        {
+            return await DeployCoreAsync(spec, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _deploying--;
+            }
+        }
+    }
+
+    private async Task<DeployResult> DeployCoreAsync(ProgramSpec spec, CancellationToken cancellationToken)
+    {
         var sw = Stopwatch.StartNew();
 
         var snapshotDir = spec.SnapshotDir is { Length: > 0 } d
@@ -501,6 +529,10 @@ public sealed class DbspNetEngine
             }
 
             ThrowIfCheckpointing();
+            if (_deploying > 0)
+            {
+                throw new InvalidOperationException("a deploy is running; wait for POST /deploy to return");
+            }
 
             // The caller giving up does not cancel it: a half-done checkpoint helps nobody.
             _checkpointing = checkpoint = Task.Run(() => CheckpointTask(runner, store), CancellationToken.None);
