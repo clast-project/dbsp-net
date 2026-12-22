@@ -849,6 +849,18 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# GROUP BY positions (Plan/Resolver.cs)
+
+# GROUP BY n names the n-th item of the select list, not the constant n.
+[[mutant]]
+id      = "group-by-position-is-a-constant"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (!keys.Any(k => k is LiteralExpression { Kind: LiteralKind.Integer }))"
+replace = "if (keys.Count >= 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByPositionTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Optimizer gates (Optimizer/PlanOptimizer.cs, Optimizer/PlanWeightPositivity.cs)
 
 # Random-program fix 9, undone: anything may be narrowed away under signed inputs.

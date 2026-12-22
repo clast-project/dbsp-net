@@ -894,7 +894,10 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   structural `AstEqual`), and `PlanToCircuit` / `BatchPlanEvaluator` rekey by
   running compiled key delegates. A monotone key (e.g. `CAST(ts AS DATE)`) picks
   up a temporal filter's day-space GC frontier directly — no derived-table
-  workaround.
+  workaround. An integer literal is a position in the select list, counted after
+  a star is expanded (`SELECT k, COUNT(*) FROM t GROUP BY 1` groups by `k`), as
+  in PostgreSQL and Calcite; one past the list, or naming an aggregate, is
+  refused. As in `ORDER BY`, any other expression (`-1`, `1 + 0`) is a key.
 - ~~Outer joins require an equi-key~~ — **lifted.** `LEFT` / `RIGHT` / `FULL`
   joins accept a non-equi residual and need no equi-key at all (see the
   `[DONE]` outer-join entry under SQL surface → Query constructs).

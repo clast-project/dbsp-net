@@ -437,6 +437,10 @@ public sealed class Resolver
         // key (PostgreSQL accepts the star when every column is grouped).
         stmt = stmt with { Items = ExpandStarsForGrouping(stmt.Items, plan.Schema) };
 
+        // GROUP BY n names the n-th item of the select list, as in PostgreSQL and Calcite (so
+        // Feldera); read as the constant n, it would put every row into one group.
+        stmt = stmt with { GroupBy = GroupByPositions(stmt.GroupBy, stmt.Items) };
+
         var groupKeyExprs = new List<ResolvedExpression>();
         var groupKeyAstItems = new List<(Expression Ast, int OutputIndex)>();
         var groupCols = new List<SchemaColumn>();
@@ -6307,6 +6311,36 @@ public sealed class Resolver
             || c.Name.StartsWith("$nullcnt", StringComparison.Ordinal)
             || c.Name.StartsWith("$bcount", StringComparison.Ordinal)
             || c.Name.StartsWith("$nincnt", StringComparison.Ordinal));
+
+    /// <summary>The keys of a GROUP BY with each integer literal replaced by the expression of the select
+    /// item it numbers, counted from 1 after the stars are expanded. An integer literal is a position
+    /// as in ORDER BY; any other expression, a negative number or <c>1 + 0</c> too, stays a key.</summary>
+    private static IReadOnlyList<Expression> GroupByPositions(IReadOnlyList<Expression> keys, IReadOnlyList<SelectItem> items)
+    {
+        if (!keys.Any(k => k is LiteralExpression { Kind: LiteralKind.Integer }))
+        {
+            return keys;
+        }
+
+        var result = new List<Expression>(keys.Count);
+        foreach (var key in keys)
+        {
+            if (key is not LiteralExpression { Kind: LiteralKind.Integer, Value: long position })
+            {
+                result.Add(key);
+                continue;
+            }
+
+            if (position < 1 || position > items.Count)
+            {
+                throw new ResolveException($"GROUP BY position {position} is out of range (1..{items.Count})");
+            }
+
+            result.Add(((ExpressionSelectItem)items[(int)(position - 1)]).Expression);
+        }
+
+        return result;
+    }
 
     /// <summary>A grouped SELECT's items with each star replaced by a reference to every column it names
     /// (the hidden subquery-join columns excepted, as <c>ResolveProjections</c> does).</summary>
