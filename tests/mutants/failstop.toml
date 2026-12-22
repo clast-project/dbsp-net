@@ -72,7 +72,7 @@ replace = """
                 _fault = fault;
             }
 """
-tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests|FullyQualifiedName~DbspNet.Tests.Circuit.ExchangeOpTests|FullyQualifiedName~DbspNet.Tests.Circuit.ParallelCircuitTests"
 expect  = "killed"
 
 [[mutant]]
