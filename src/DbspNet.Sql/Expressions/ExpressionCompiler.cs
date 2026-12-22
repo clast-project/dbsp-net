@@ -1141,10 +1141,13 @@ internal static class SqlCasts
         return negative ? -value : value;
     }
 
-    public static float ParseSingle(string s) => float.Parse(s, CultureInfo.InvariantCulture);
+    // A REAL or DOUBLE is read in plain or exponent notation, with no group separators: '1,5' is a
+    // FormatException, as in PostgreSQL, DuckDB and Feldera, not 15 (NumberStyles.Float, where
+    // float.Parse and double.Parse default to Float | AllowThousands).
+    public static float ParseSingle(string s) => float.Parse(s, NumberStyles.Float, CultureInfo.InvariantCulture);
 
     // VARCHAR casts parse the UTF-8 bytes directly with the same NumberStyles the string parsers
-    // default to, and fall back to the string path whenever the fast parse fails, so every value it
+    // use, and fall back to the string path whenever the fast parse fails, so every value it
     // accepts and every error it raises (rounded integers, exponents, overflow, FormatException) stays
     // the string path's. Invalid UTF-8 fails both ways: the string path sees U+FFFD, this one a byte
     // at or above 0x80, neither of which is a digit, sign or separator.
@@ -1157,11 +1160,11 @@ internal static class SqlCasts
             ? value : ParseInt64(s.ToStringDecoded());
 
     public static float ParseSingleUtf8(Utf8String s) =>
-        float.TryParse(s.Span, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out var value)
+        float.TryParse(s.Span, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
             ? value : ParseSingle(s.ToStringDecoded());
 
     public static double ParseDoubleUtf8(Utf8String s) =>
-        double.TryParse(s.Span, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out var value)
+        double.TryParse(s.Span, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
             ? value : ParseDouble(s.ToStringDecoded());
 
     /// <summary>CAST(varchar AS DECIMAL) straight from the UTF-8 bytes. Since Clast.DatabaseDecimal 0.4.0
@@ -1283,7 +1286,7 @@ internal static class SqlCasts
         }
     }
 
-    public static double ParseDouble(string s) => double.Parse(s, CultureInfo.InvariantCulture);
+    public static double ParseDouble(string s) => double.Parse(s, NumberStyles.Float, CultureInfo.InvariantCulture);
 
     public static decimal ParseDecimal(string s) => decimal.Parse(s, CultureInfo.InvariantCulture);
 
