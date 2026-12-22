@@ -624,17 +624,37 @@ expect  = "killed"
 [[mutant]]
 id      = "dred-rederives-over-deleted-edges"
 file    = "src/DbspNet.Core/Operators/Nested/SemiNaiveFixpointOperator.cs"
-find    = "rfront = SetIntersection(StepOnly(SetUnion(survivors, rederived), surviving), overDeleted);"
-replace = "rfront = SetIntersection(StepOnly(SetUnion(survivors, rederived), old), overDeleted);"
+find    = "Evaluate(SetUnion(survivors, rederived), surviving, withBase: false)"
+replace = "Evaluate(SetUnion(survivors, rederived), old, withBase: false)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.FixpointOperatorTests|FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RecursiveCtePbtTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "dred-over-delete-not-transitive"
 file    = "src/DbspNet.Core/Operators/Nested/SemiNaiveFixpointOperator.cs"
-find    = "frontier = SetIntersection(StepOnly(frontier, old), _r);"
+find    = "frontier = SetIntersection(Change(new(_r, old), new(_r, old), new(frontier, _unchanged)), _r);"
 replace = "frontier = ZSet<TRow, Z64>.Empty;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.FixpointOperatorTests|FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RecursiveCtePbtTests"
+expect  = "killed"
+
+# The change of the body, one occurrence at a time: an occurrence before the changing one reads the
+# state after the change (else R ⋈ R misses Δ ⋈ Δ), and only the changing occurrence reads the delta
+# (else a second occurrence of the same source reads it too: Δ ⋈ Δ for R ⋈ R, ΔE ⋈ ΔE for E ⋈ E).
+
+[[mutant]]
+id      = "seminaive-change-reads-only-before"
+file    = "src/DbspNet.Core/Operators/Nested/SemiNaiveFixpointOperator.cs"
+find    = ": (j < k ? high : low).Of(_ports[j].Source);"
+replace = ": low.Of(_ports[j].Source);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.SemiNaiveFixpointOperatorTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RecursiveCtePbtTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "seminaive-delta-at-every-occurrence-of-a-source"
+file    = "src/DbspNet.Core/Operators/Nested/SemiNaiveFixpointOperator.cs"
+find    = "var value = j == k ? d"
+replace = "var value = _ports[j].Source == _ports[k].Source ? d"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.SemiNaiveFixpointOperatorTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RecursiveCtePbtTests"
 expect  = "killed"
 
 [[mutant]]

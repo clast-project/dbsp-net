@@ -4,6 +4,7 @@ using CsCheck;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
 using DbspNet.Sql.Compiler;
+using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
 
@@ -103,6 +104,134 @@ public class RecursiveCtePbtTests
 
             return true;
         }, iter: 2000);
+    }
+
+    // Recursions whose body reads an occurrence more than once, each with the
+    // tables its ticks change. Every one of them is maintained wrongly by a
+    // driver that binds all occurrences of a source to the same value: the
+    // frontier joined with itself misses frontier ⋈ R, and a branch evaluated
+    // with every input set to its delta misses ΔA ⋈ B.
+    public static TheoryData<string, string[], string> Shapes => new()
+    {
+        // Non-linear transitive closure: tc ⋈ tc.
+        {
+            "nonlinear",
+            ["edges"],
+            "WITH RECURSIVE tc AS ( " +
+            "    SELECT src, dst FROM edges " +
+            "    UNION ALL " +
+            "    SELECT a.src, b.dst FROM tc a JOIN tc b ON a.dst = b.src) " +
+            "SELECT src, dst FROM tc"
+        },
+        // Same generation: the step reads two inputs around the self-reference.
+        {
+            "same-generation",
+            ["flat", "up", "down"],
+            "WITH RECURSIVE sg AS ( " +
+            "    SELECT src, dst FROM flat " +
+            "    UNION ALL " +
+            "    SELECT u.src, d.dst FROM up u JOIN sg ON u.dst = sg.src JOIN down d ON sg.dst = d.src) " +
+            "SELECT src, dst FROM sg"
+        },
+        // One table twice in the base (paths of length two or more).
+        {
+            "self-join-base",
+            ["edges"],
+            "WITH RECURSIVE p AS ( " +
+            "    SELECT a.src, b.dst FROM edges a JOIN edges b ON a.dst = b.src " +
+            "    UNION ALL " +
+            "    SELECT p.src, e.dst FROM p JOIN edges e ON p.dst = e.src) " +
+            "SELECT src, dst FROM p"
+        },
+        // Two self-references and an input in one branch.
+        {
+            "nonlinear-through-edge",
+            ["edges", "links"],
+            "WITH RECURSIVE r AS ( " +
+            "    SELECT src, dst FROM links " +
+            "    UNION ALL " +
+            "    SELECT a.src, b.dst FROM r a JOIN edges e ON a.dst = e.src JOIN r b ON e.dst = b.src) " +
+            "SELECT src, dst FROM r"
+        },
+    };
+
+    [Theory]
+    [MemberData(nameof(Shapes))]
+    public void Shape_RandomInsertDeleteTicks_EqualsBatchEachTick_Flat(string name, string[] tables, string sql) =>
+        RunShapeProperty(name, tables, sql, TraceFamily.Flat, optimize: false);
+
+    [Theory]
+    [MemberData(nameof(Shapes))]
+    public void Shape_RandomInsertDeleteTicks_EqualsBatchEachTick_SpineOptimized(string name, string[] tables, string sql) =>
+        RunShapeProperty(name, tables, sql, TraceFamily.Spine, optimize: true);
+
+    // The batch side evaluates the recursive CTE as its least fixpoint by naive
+    // iteration (BatchPlanEvaluator), which shares no code with the circuit.
+    private static void RunShapeProperty(string name, string[] tables, string sql, TraceFamily traceFamily, bool optimize)
+    {
+        var genTable = Gen.Int[0, tables.Length - 1];
+        var genNode = Gen.Int[0, 4];
+        var genIsInsert = Gen.Int[0, 4].Select(n => n < 3); // ~3/5 inserts, 2/5 deletes
+        var genOp = Gen.Select(genTable, genNode, genNode, genIsInsert);
+        var genPlan = genOp.Array[0, 6].Array[1, 8];
+
+        genPlan.Sample(plan =>
+        {
+            var catalog = new Catalog();
+            var resolver = new Resolver(catalog);
+            foreach (var table in tables)
+            {
+                resolver.Resolve(Parser.ParseStatement($"CREATE TABLE {table} (src INT NOT NULL, dst INT NOT NULL)"));
+            }
+
+            var logical = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(sql))).Query;
+            var q = PlanToCircuit.Compile(
+                optimize ? PlanOptimizer.Optimize(logical) : logical,
+                snapshotCodecs: null,
+                new CompileOptions { TraceFamily = traceFamily });
+
+            var contents = tables.ToDictionary(t => t, _ => new HashSet<(int Src, int Dst)>(), StringComparer.Ordinal);
+            var accumulated = ZSet<StructuralRow, Z64>.Empty;
+            foreach (var tick in plan)
+            {
+                foreach (var (t, src, dst, insert) in tick)
+                {
+                    var table = tables[t];
+                    if (insert)
+                    {
+                        if (contents[table].Add((src, dst)))
+                        {
+                            q.Table(table).Insert(src, dst);
+                        }
+                    }
+                    else if (contents[table].Remove((src, dst)))
+                    {
+                        q.Table(table).Delete(src, dst);
+                    }
+                }
+
+                q.Step();
+                accumulated += q.Current;
+
+                var states = contents.ToDictionary(
+                    kv => kv.Key,
+                    kv => ZSet.FromEntries(kv.Value.Select(e => (new StructuralRow([e.Src, e.Dst]), Z64.One))),
+                    StringComparer.Ordinal);
+                var batch = BatchPlanEvaluator.Evaluate(
+                    logical, new BatchEvalContext(states, new Dictionary<CteRef, ZSet<StructuralRow, Z64>>()));
+                if (!accumulated.Equals(batch))
+                {
+                    Console.Error.WriteLine($"{name} ({traceFamily}, optimize={optimize})");
+                    Console.Error.WriteLine("tables: " + string.Join("; ", contents.Select(kv =>
+                        kv.Key + " " + string.Join(" ", kv.Value.Order().Select(e => $"{e.Src}->{e.Dst}")))));
+                    Console.Error.WriteLine("accumulated (circuit): " + accumulated);
+                    Console.Error.WriteLine("batch       (oracle):  " + batch);
+                    return false;
+                }
+            }
+
+            return true;
+        }, iter: 500);
     }
 
     private static HashSet<(int, int)> BatchTransitiveClosure(IEnumerable<(int Src, int Dst)> edges)
