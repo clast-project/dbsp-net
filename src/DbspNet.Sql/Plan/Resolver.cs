@@ -3781,6 +3781,8 @@ public sealed class Resolver
             return (subPlan, Array.Empty<SemiJoinEqui>());
         }
 
+        RejectLimitOverCorrelation(subPlan);
+
         // Find a FilterPlan in the subquery — must be the outermost wrapper
         // (or one wrapped by a single ProjectPlan, which the resolver always
         // emits at the SELECT boundary).
@@ -4043,6 +4045,8 @@ public sealed class Resolver
     private (LogicalPlan Plan, IReadOnlyList<SemiJoinEqui> CorrelationKeys, int ScalarColumnIndex, ResolvedExpression? EmptyValue)
         DecorrelateScalarSubqueryPlan(LogicalPlan subPlan, Schema outerSchema)
     {
+        RejectLimitOverCorrelation(subPlan);
+
         // v1 only handles Project(Aggregate(Filter(...))) shape. Unwrap the
         // outer Project and find an AggregatePlan above a FilterPlan.
         if (subPlan is not ProjectPlan outerProject)
@@ -4304,8 +4308,80 @@ public sealed class Resolver
                 WalkResolvedExpressions(sj.Input, action);
                 WalkResolvedExpressions(sj.Subquery, action);
                 break;
-            // Scan / CteScan / RecursiveCte: no resolved expressions to walk
-            // (they're handled by their own machinery).
+            case CorrelatedScalarSubqueryJoinPlan cs:
+                foreach (var k in cs.CorrelationKeys) action(k.OuterKey);
+                if (cs.EmptyValue is { } empty) action(empty);
+                WalkResolvedExpressions(cs.Input, action);
+                WalkResolvedExpressions(cs.Subquery, action);
+                break;
+            case TemporalFilterPlan tf:
+                action(tf.TimeKey);
+                WalkResolvedExpressions(tf.Input, action);
+                break;
+            case TopKPlan tk:
+                foreach (var k in tk.SortKeys) action(k.Expression);
+                WalkResolvedExpressions(tk.Input, action);
+                break;
+            case PartitionedTopKPlan pt:
+                foreach (var k in pt.PartitionKeys) action(k);
+                foreach (var k in pt.SortKeys) action(k.Expression);
+                WalkResolvedExpressions(pt.Input, action);
+                break;
+            case PartitionedRankPlan pr:
+                foreach (var k in pr.PartitionKeys) action(k);
+                foreach (var k in pr.SortKeys) action(k.Expression);
+                WalkResolvedExpressions(pr.Input, action);
+                break;
+            case WindowAggregatePlan wa:
+                foreach (var k in wa.PartitionKeys) action(k);
+                if (wa.OrderKey is { } order) action(order.Expression);
+                foreach (var c in wa.Aggregates)
+                {
+                    if (c.Argument is { } arg) action(arg);
+                }
+
+                WalkResolvedExpressions(wa.Input, action);
+                break;
+            case WindowOffsetPlan wo:
+                foreach (var k in wo.PartitionKeys) action(k);
+                foreach (var k in wo.OrderKeys) action(k.Expression);
+                foreach (var fn in wo.Functions) action(fn.Value);
+
+                WalkResolvedExpressions(wo.Input, action);
+                break;
+            case ScanPlan or CteScanPlan or RecursiveCtePlan:
+                // Nothing to walk: a CTE's body cannot refer to the outer query.
+                break;
+            default:
+                // A node missing here hides a correlation from the decorrelator, and the reference
+                // fails in the compiler instead (LIMIT did, before TopKPlan was listed).
+                throw new InvalidOperationException($"internal: no expression walk for {plan.GetType().Name}");
+        }
+    }
+
+    /// <summary>
+    /// Refuse a correlated subquery with a LIMIT or OFFSET over the correlation. Decorrelating lifts the
+    /// correlation out of the subquery, so the bound would count the rows of every outer row together
+    /// instead of each one's. A bound that does not depend on the outer row (in a derived table the
+    /// subquery reads) is not affected.
+    /// </summary>
+    private static void RejectLimitOverCorrelation(LogicalPlan subPlan)
+    {
+        for (var plan = subPlan; ;)
+        {
+            switch (plan)
+            {
+                case TopKPlan topK when FindAllCorrelations(topK).Count > 0:
+                    throw new ResolveException(
+                        "LIMIT / OFFSET inside a correlated subquery is not supported: " +
+                        "it would have to apply to each outer row's matches separately");
+                case ProjectPlan p:
+                    // ORDER BY a column that is not selected: the hidden column is projected away above.
+                    plan = p.Input;
+                    break;
+                default:
+                    return;
+            }
         }
     }
 

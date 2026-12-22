@@ -159,8 +159,8 @@ internal sealed class QueryGenerator(Random r, TypeFamily f)
         5 => GroupByExpression(),
         6 => "SELECT k, COUNT(DISTINCT x) AS cd, COUNT(*) AS c, COUNT(y) AS cy FROM a GROUP BY k",
         7 => f.Orderable ? "SELECT COUNT(*) AS k, MIN(x) AS mn, MAX(x) AS mx, COUNT(x) AS cx FROM a" : null,
-        8 => $"SELECT a.k, a.x, b.x AS bx, b.w FROM a {Pick("JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN")} b ON a.x = b.x",
-        9 => $"SELECT a.k, a.x, b.x AS bx FROM a {Pick("JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN")} b ON a.k = b.k AND {Pick(f.XPairPredicates)(r, "a.x", "b.x")}",
+        8 => Joined("SELECT a.k, a.x, b.x AS bx, b.w", "a.x = b.x"),
+        9 => Joined("SELECT a.k, a.x, b.x AS bx", $"a.k = b.k AND {Pick(f.XPairPredicates)(r, "a.x", "b.x")}"),
         10 => $"SELECT a.k, COUNT(*) AS c, COUNT(b.x) AS cb, COUNT(DISTINCT b.w) AS dw FROM a {Pick("JOIN", "LEFT JOIN")} b ON a.x = b.x GROUP BY a.k",
         11 => $"SELECT k, x FROM a WHERE x {Pick("IN", "NOT IN")} (SELECT x FROM b)",
         12 => $"SELECT k, x FROM a WHERE x {Pick("IN", "NOT IN")} ({XLit()}, {XLit()})",
@@ -201,6 +201,29 @@ internal sealed class QueryGenerator(Random r, TypeFamily f)
         _ => f.SummableY
             ? $"SELECT a.k, SUM(a.y) AS s, COUNT(*) AS c FROM a JOIN b ON a.k = b.k GROUP BY a.k"
             : $"SELECT a.k, COUNT(*) AS c FROM a JOIN b ON a.k = b.k WHERE {Pred("a.x", "a.y")} GROUP BY a.k",
+    };
+
+    // a joined to b, two outer joins in three with a WHERE over the join. Where a filter may go below an
+    // outer join depends on which side's rows it pads, so the conjuncts read either side, both, or whether
+    // a side was padded (#97: a FULL JOIN's filter pushed below it, which no template had).
+    private string Joined(string select, string on)
+    {
+        var join = Pick("JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN");
+        var where = join == "JOIN" || r.Next(3) == 0
+            ? string.Empty
+            : " WHERE " + JoinConjunct() + (r.Next(3) == 0 ? $" {Pick("AND", "OR")} {JoinConjunct()}" : string.Empty);
+        return $"{select} FROM a {join} b ON {on}{where}";
+    }
+
+    private string JoinConjunct() => r.Next(8) switch
+    {
+        0 or 1 => $"({Pred("a.x", "a.y")})",
+        2 => $"a.k = {r.Next(0, 3)}",
+        3 => $"b.k = {r.Next(0, 3)}",
+        4 => $"b.w >= {r.Next(0, 3)}",
+        5 => Pick("a.k", "a.x", "b.k", "b.x") + Pick(" IS NULL", " IS NOT NULL"),
+        6 => $"COALESCE(a.k, b.k) = {r.Next(0, 3)}",
+        _ => $"({Pick(f.XPairPredicates)(r, "a.x", "b.x")})",
     };
 
     // The same expression text in SELECT and GROUP BY.
