@@ -165,8 +165,8 @@ expect  = "killed"
 [[mutant]]
 id      = "migrate-older-snapshots-verified"
 file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
-find    = "            dirs.RemoveAll(d => d != current);"
-replace = "            _ = current;"
+find    = "            await List(committed + \"/\").ConfigureAwait(false);"
+replace = "            await List(string.Empty).ConfigureAwait(false);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
 expect  = "killed"
 
@@ -259,14 +259,6 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
 expect  = "killed"
 
 [[mutant]]
-id      = "checkpoint-after-a-replay-before-the-outputs"
-file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
-find    = "if (journaled.Count > 0 && _changelog.Count > 0 && _outputs.Count > _changelog.Count)"
-replace = "if (journaled.Count > 0 && _changelog.Count > 0 && _outputs.Count < _changelog.Count)"
-tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.ExactlyOnceWindowTests"
-expect  = "killed"
-
-[[mutant]]
 id      = "checkpoint-during-a-deploy"
 file    = "src/DbspNet.Server/DbspNetEngine.cs"
 find    = "            if (_deploying > 0)"
@@ -285,8 +277,8 @@ expect  = "killed"
 [[mutant]]
 id      = "migrate-log-without-manifest-ignored"
 file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
-find    = "if (CheckpointVerifier.MayHoldWalInput(file.Path, file.Size))"
-replace = "if (CheckpointVerifier.MayHoldWalInput(file.Path, 0))"
+find    = "if (CheckpointVerifier.MayHoldWalInput(file.Name, file.Length))"
+replace = "if (CheckpointVerifier.MayHoldWalInput(file.Name, 0))"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
 expect  = "killed"
 
@@ -328,4 +320,44 @@ file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
 find    = "        ThrowIfOutputsBehind();\n        if (_program.TickCount == _checkpointedTick)"
 replace = "        if (_program.TickCount != _checkpointedTick) { ThrowIfOutputsBehind(); }\n        if (_program.TickCount == _checkpointedTick)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-unclosed-log-passed"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "if (new FileInfo(Path.Combine(old.RootPath, name)) is { Exists: true, Length: > 0 })"
+replace = "if (new FileInfo(Path.Combine(old.RootPath, name)) is { Exists: true, Length: < 0 })"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-unlistable-parent-trusted"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "            throw Refused($\"cannot tell where '{here}' really is, so whether the new directory is inside the old one: '{parent}' cannot be listed ({e.Message})\");"
+replace = "            return here + e.Message[..0];"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-undo-deletes-on-other-errors"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "            catch (Exception)\n#pragma warning restore CA1031\n            {\n                throw new MigrationNotDurable"
+replace = "            catch (IOException)\n#pragma warning restore CA1031\n            {\n                throw new MigrationNotDurable"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-staging-named-after-the-target"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "StagingPrefix + Guid.NewGuid()"
+replace = "StagingPrefix + Path.GetFileName(newDir) + Guid.NewGuid()"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "list-enters-excluded-directories"
+file    = "src/DbspNet.Persistence/IO/Local/LocalTableFileSystem.cs"
+find    = "prefix[..(prefix.LastIndexOf('/') + 1)]"
+replace = "prefix[..0]"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
 expect  = "killed"

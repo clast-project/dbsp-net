@@ -502,22 +502,27 @@ public sealed class ExactlyOnceWindowTests : IDisposable
     }
 
     // With a changelog output the journal is written before any output, so the last batch a restore replays may
-    // have reached the changelog sink and not the one after it: no checkpoint until a batch has written both.
-    [Fact]
-    public async Task Changelog_CheckpointAfterARestore_WaitsForTheOtherOutputs()
+    // have reached the changelog sink and not the one after it. A checkpoint does not wait for that, and loses
+    // nothing: the next batch, by whichever process and with nothing to read, writes the other output whole.
+    [Theory]
+    [InlineData(OutputMode.Truncate)]
+    [InlineData(OutputMode.Incremental)]
+    public async Task Changelog_CheckpointAfterARestore_LeavesTheOtherOutputToTheNextBatch(OutputMode mode)
     {
         using var sources = await Sources.CreateAsync(Path.Combine(_root, "src"));
         await sources.AppendAsync(0);
-        var sinkDir = Path.Combine(_root, "sink");
-        Directory.CreateDirectory(sinkDir);
+        var (uDir, gDir) = (Path.Combine(_root, "sink"), Path.Combine(_root, "g"));
+        Directory.CreateDirectory(uDir);
+        Directory.CreateDirectory(gDir);
         var store = new SnapshotCheckpointStore(new InMemoryTableFileSystem());
         var policy = new CheckpointPolicy { Journal = true, SnapshotEveryBatches = 10 };
-        async Task Run(FakeOutputConnector other, Func<ProgramRunner, Task> body)
+        async Task Run(IOutputConnector other, Func<ProgramRunner, Task> body)
         {
             var program = SqlProgram.Compile(Sql, new HashSet<string>(["u", "g"], StringComparer.Ordinal), ArrowSqlSnapshotCodecs.Instance);
             var inputs = sources.Connectors();
-            await using var sink = new DeltaOutputConnector("u", sinkDir, OutputMode.Changelog);
-            await body(await ProgramRunner.CreateAsync(program, inputs, [sink, other], store, policy));
+            await using var sink = new DeltaOutputConnector("u", uDir, OutputMode.Changelog);
+            await using var g = other;
+            await body(await ProgramRunner.CreateAsync(program, inputs, [sink, g], store, policy));
             foreach (var c in inputs)
             {
                 await c.DisposeAsync();
@@ -527,15 +532,28 @@ public sealed class ExactlyOnceWindowTests : IDisposable
         await Run(new FakeOutputConnector("g", OutputMode.Truncate) { FailAt = 1 }, async r =>
             await Assert.ThrowsAsync<IOException>(async () => await r.RunBatchAsync()));
 
-        var other = new FakeOutputConnector("g", OutputMode.Truncate);
-        await Run(other, async r =>
+        long tick = 0;
+        await Run(new DeltaOutputConnector("g", gDir, mode), async r =>
         {
-            var tick = await r.RestoreAsync();
+            tick = await r.RestoreAsync();
             Assert.True(tick > 0);
-            await Assert.ThrowsAsync<InvalidOperationException>(async () => await r.CheckpointAsync());
-            await r.RunBatchAsync();
-            Assert.Equal(tick, other.Writes.Single().Tick);
             await r.CheckpointAsync();
+        });
+
+        await Run(new DeltaOutputConnector("g", gDir, mode), async r =>
+        {
+            Assert.Equal(tick, await r.RestoreAsync());
+            await r.RunBatchAsync();
+            Assert.Equal(tick, r.TickCount);
+            using var table = await DeltaTable.OpenAsync(new EwLocalFs(gDir));
+            long rows = 0;
+            await foreach (var batch in table.ReadAllAsync(null, CancellationToken.None))
+            {
+                rows += batch.Length;
+            }
+
+            Assert.True(rows > 0);
+            Assert.Equal(r.ViewRowCounts().Single(v => v.Key == "g").Value, rows);
         });
     }
 

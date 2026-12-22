@@ -40,12 +40,16 @@ public sealed class LocalTableFileSystem : IDurableTableFileSystem
         if (!Directory.Exists(_rootPath))
             yield break;
 
-        // Enumerate every file under the root, then filter by full-relative-path
-        // prefix. This is correct for both filename prefixes ("table_part_") and
+        // Enumerate every file under the directory the prefix names, then filter by
+        // full-relative-path prefix. This is correct for both filename prefixes ("table_part_") and
         // directory prefixes ("snap-5/", "snap-") — the upstream's search-pattern
-        // approach only handles the filename case. Persistence-layer file counts
-        // are small enough that the full-tree walk is negligible.
-        var entries = Directory.EnumerateFiles(_rootPath, "*", SearchOption.AllDirectories)
+        // approach only handles the filename case. Directories the prefix excludes are
+        // not entered, so one that cannot be read matters only to a listing of it.
+        var under = Path.Combine(_rootPath, prefix[..(prefix.LastIndexOf('/') + 1)]);
+        if (!Directory.Exists(under))
+            yield break;
+
+        var entries = Directory.EnumerateFiles(under, "*", SearchOption.AllDirectories)
             .OrderBy(p => p, StringComparer.Ordinal);
 
         foreach (string fullPath in entries)

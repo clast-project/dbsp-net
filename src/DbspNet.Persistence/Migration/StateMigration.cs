@@ -174,8 +174,8 @@ internal static class StateMigration
     }
 
     // The path with every symbolic link (or junction) in it followed, and every name as its directory lists it: so
-    // two paths to one directory are equal exactly, whether or not the file system tells case apart. What does not
-    // exist stays as it is named.
+    // two paths to one directory are equal exactly, whether or not the file system tells case or Unicode forms
+    // apart. What does not exist stays as it is named.
     private static string RealPath(string path)
     {
         if (Path.GetDirectoryName(path) is not { } parent)
@@ -190,8 +190,8 @@ internal static class StateMigration
             : here;
     }
 
-    // A directory's path under the name its parent lists it by, which on a file system that ignores case may differ
-    // from the name it was found by.
+    // A directory's path under the name its parent lists it by, which on a file system that ignores case or Unicode
+    // form may differ from the name it was found by. Refused if that cannot be told: it might be in the old store.
     private static string AsListed(string parent, string name)
     {
         var here = Path.Combine(parent, name);
@@ -200,15 +200,42 @@ internal static class StateMigration
             return here;
         }
 
+        List<string> names;
         try
         {
-            var similar = Directory.EnumerateFileSystemEntries(parent).Select(e => Path.GetFileName(e)!)
-                .Where(e => e.Equals(name, StringComparison.OrdinalIgnoreCase)).ToList();
-            return similar.Count == 0 || similar.Contains(name) ? here : Path.Combine(parent, similar[0]);
+            names = [.. Directory.EnumerateFileSystemEntries(parent).Select(e => Path.GetFileName(e)!)];
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            return here; // a parent that may be passed through but not listed
+            throw Refused($"cannot tell where '{here}' really is, so whether the new directory is inside the old one: '{parent}' cannot be listed ({e.Message})");
+        }
+
+        if (names.Contains(name))
+        {
+            return here;
+        }
+
+        var wanted = Composed(name);
+        var same = names.Where(n => Composed(n).Equals(wanted, StringComparison.Ordinal)).ToList();
+        if (same.Count == 0)
+        {
+            same = [.. names.Where(n => Composed(n).Equals(wanted, StringComparison.OrdinalIgnoreCase))];
+        }
+
+        return same.Count == 1
+            ? Path.Combine(parent, same[0])
+            : throw Refused($"cannot tell where '{here}' really is, so whether the new directory is inside the old one: '{parent}' does not list it by that name. Name it as it is listed");
+
+        static string Composed(string s)
+        {
+            try
+            {
+                return s.Normalize(System.Text.NormalizationForm.FormC);
+            }
+            catch (ArgumentException)
+            {
+                return s; // not valid Unicode
+            }
         }
     }
 
@@ -265,12 +292,13 @@ internal static class StateMigration
     {
         if (!await old.ExistsAsync(WalRecorder.ManifestKey, cancellationToken).ConfigureAwait(false))
         {
-            await foreach (var file in old.ListAsync(string.Empty, cancellationToken).ConfigureAwait(false))
+            // The top level alone: a log has no directories.
+            foreach (var file in new DirectoryInfo(old.RootPath).EnumerateFiles())
             {
-                if (CheckpointVerifier.MayHoldWalInput(file.Path, file.Size))
+                if (CheckpointVerifier.MayHoldWalInput(file.Name, file.Length))
                 {
                     throw Refused(
-                        $"there are write-ahead log segments ('{file.Path}', ...) but no {WalRecorder.ManifestKey} to say what input they hold, " +
+                        $"there are write-ahead log segments ('{file.Name}', ...) but no {WalRecorder.ManifestKey} to say what input they hold, " +
                         "which may be after the checkpoint");
                 }
             }
@@ -280,6 +308,22 @@ internal static class StateMigration
 
         var log = await WalManifest.ReadAsync(old, WalRecorder.ManifestKey, cancellationToken).ConfigureAwait(false);
         log.EnsureSchemaVersion();
+
+        // A segment that was never closed: its process ended, or is still running. The log counts none of its ticks,
+        // but what was recorded is in its files.
+        foreach (var name in log.Segments.Where(s => s.Files is null)
+                     .SelectMany(s => log.Tables.Select(t => string.Create(CultureInfo.InvariantCulture, $"{t}.{s.Id}.arrows"))))
+        {
+            if (new FileInfo(Path.Combine(old.RootPath, name)) is { Exists: true, Length: > 0 })
+            {
+                throw Refused(
+                    $"the write-ahead log was not closed, and '{name}' holds input it does not count, which may be after the checkpoint. If " +
+                    "the program that writes it is running, stop it cleanly. If it crashed, open the log on the release that wrote it: that " +
+                    "does not replay this input, so push it again. Then take a snapshot (WalRecorder.WriteSnapshotAsync), close it and run " +
+                    "migrate again.");
+            }
+        }
+
         var end = log.Segments.Select(s => s.StartTick + s.Ticks).DefaultIfEmpty().Max();
         if (end > tick)
         {
@@ -353,10 +397,14 @@ internal static class StateMigration
         }
     }
 
+    /// <summary>What the name of a checkpoint being written begins with, until it is renamed into place.</summary>
+    internal const string StagingPrefix = "dbspnet-migrating-";
+
     // Write beside the target, verify, then rename into place.
     private static async Task WriteAsync(string newDir, Func<ITableFileSystem, Task> write, CancellationToken cancellationToken)
     {
-        var partial = $"{newDir}.migrating-{Guid.NewGuid():N}";
+        // Not named after newDir, whose name may be as long as names can be.
+        var partial = Path.Combine(Path.GetDirectoryName(newDir)!, StagingPrefix + Guid.NewGuid().ToString("N"));
         try
         {
             var fs = new LocalTableFileSystem(partial);
@@ -422,7 +470,9 @@ internal static class StateMigration
                 at = partial;
                 SyncRename(partial);
             }
-            catch (Exception undo) when (undo is IOException or UnauthorizedAccessException)
+#pragma warning disable CA1031 // whatever it was: the caller deletes on any other exception
+            catch (Exception)
+#pragma warning restore CA1031
             {
                 throw new MigrationNotDurableException(at, newDir, e);
             }

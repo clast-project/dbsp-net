@@ -423,12 +423,9 @@ public sealed class ProgramRunner
             : await _journal.BatchEndsAfterAsync(state?.Tick ?? 0, cancellationToken).ConfigureAwait(false);
         await ReplayAsync(journaled, [.. batchEnds], cancellationToken).ConfigureAwait(false);
 
-        // With a changelog output the journal goes first, so the last replayed batch may never have reached the
-        // other outputs. (The changelog sinks know what they hold: CheckpointAsync checks them itself.)
-        if (journaled.Count > 0 && _changelog.Count > 0 && _outputs.Count > _changelog.Count)
-        {
-            _outputsBehind = true;
-        }
+        // A sink may be behind what was restored, if the process ended during a write. That holds up no checkpoint:
+        // the first batch after a restore writes every ordinary output whole, whatever was checkpointed before it,
+        // and a changelog sink has said which batches it lacks (CheckpointAsync waits for those).
 
         _batchesSinceSnapshot = 0;
         _sinceSnapshot.Restart();
@@ -1242,8 +1239,7 @@ public sealed class ProgramRunner
     }
 
     // The engine holds ticks that some sink may not, and no WriteOutputsAsync has succeeded since: an output
-    // write failed, a drain failed after some of its ticks, or a restore replayed a journal written before its
-    // batches' outputs. Outputs are written before the batch's commit (docs/persistence.md, "Crash recovery"), so
+    // write failed, or a drain failed after some of its ticks. Outputs are written before the batch's commit (docs/persistence.md, "Crash recovery"), so
     // no commit or checkpoint may record cursors past what they hold until a write succeeds.
     private bool _outputsBehind;
 

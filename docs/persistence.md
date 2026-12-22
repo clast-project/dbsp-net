@@ -378,7 +378,8 @@ build's `migrate` refuses with "no earlier release".
    checkpoint is committed and cleaned up. It answers with an error during a deploy, a batch, a recovery or
    another checkpoint, and for a program with no `snapshotDir`; while it runs the other calls are refused. It
    is also refused while a sink may be behind the engine: after a batch that failed before all its outputs
-   were written, until another batch succeeds.
+   were written, until another batch succeeds. After a restart or a recovery it is not: the first batch then
+   writes every output whole, whatever was checkpointed before it.
 2. Stop N.
 3. With N+1, under the same `DBSPNET_*` settings:
 
@@ -397,7 +398,7 @@ build's `migrate` refuses with "no earlier release".
 - The snapshot carries N's stamp and holds nothing accepted by `DBSPNET_ACCEPT_STAMP`, in every worker's
   manifest, and every byte of it passes its checksum. An older snapshot in the directory, and a run only it names, is not looked at.
 - Nothing past the checkpoint is left behind: no batch in the journal, and no input in a `WalRecorder`'s log
-  that shares the directory (log segments without a manifest are refused too). A log kept elsewhere is not seen: end it with `WriteSnapshotAsync`.
+  that shares the directory (log segments without a manifest, and an unclosed log with input in it, are refused too). A log kept elsewhere is not seen: end it with `WriteSnapshotAsync`.
 - No listed change to results affects the program.
 - The program, planned *as N planned it*, has the recorded plan fingerprint. So the state is this
   program's, and every difference in how N+1 plans it is one somebody listed as leaving state alone. The
@@ -407,7 +408,8 @@ build's `migrate` refuses with "no earlier release".
   cannot be made durable it is undone. If that fails, or cannot be made durable either, the checkpoint is
   kept and the message says where it is and that it must be deleted. So does the message when what a failed
   write left cannot be removed.
-- `<new-dir>` is not inside `<old-dir>`, symbolic links followed and case told apart as the file system does.
+- `<new-dir>` is not inside `<old-dir>`, symbolic links followed, and case and Unicode forms told apart as the
+  file system does. If a parent directory cannot be listed, that cannot be told, and it is refused.
 
 **The list** (`src/DbspNet.Persistence/Migration/ThisRelease.cs`) says what changed since release N. The PR
 that makes a change adds its entry:

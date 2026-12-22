@@ -72,10 +72,24 @@ public static class CheckpointVerifier
         var report = new VerifyReport();
         var all = new List<string>();
         var sizes = new Dictionary<string, long>(StringComparer.Ordinal);
-        await foreach (var e in fs.ListAsync(string.Empty, cancellationToken).ConfigureAwait(false))
+        async Task List(string prefix)
         {
-            all.Add(e.Path);
-            sizes[e.Path] = e.Size;
+            await foreach (var e in fs.ListAsync(prefix, cancellationToken).ConfigureAwait(false))
+            {
+                all.Add(e.Path);
+                sizes[e.Path] = e.Size;
+            }
+        }
+
+        if (currentOnly && await Snapshot.TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false) is var (committed, _))
+        {
+            // Nothing else is even listed: what cannot be read there does not matter here.
+            all.Add(Pointer);
+            await List(committed + "/").ConfigureAwait(false);
+        }
+        else
+        {
+            await List(string.Empty).ConfigureAwait(false);
         }
 
         if (all.Contains("manifest.json") && !all.Contains(Pointer))
@@ -154,11 +168,6 @@ public static class CheckpointVerifier
         if (current is not null && !dirs.Contains(current))
         {
             report.Problems.Add(new VerifyProblem(Pointer, $"names '{current}', which does not exist"));
-        }
-
-        if (currentOnly)
-        {
-            dirs.RemoveAll(d => d != current);
         }
 
         var referencedRuns = new HashSet<string>(StringComparer.Ordinal);

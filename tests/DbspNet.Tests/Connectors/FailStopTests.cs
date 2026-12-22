@@ -579,6 +579,15 @@ public sealed class FailStopTests : IDisposable
         await Assert.ThrowsAsync<InvalidOperationException>(async () => await r.CheckpointAsync());
         await r.RunBatchAsync();
         await r.CheckpointAsync();
+
+        // A recovery starts over, as a restart does: the first batch after it writes the output whole.
+        sink.FailAt = 4;
+        await Assert.ThrowsAsync<IOException>(async () => await r.RunBatchAsync());
+        await r.RecoverAsync();
+        await r.CheckpointAsync();
+        var writes = sink.Writes.Count;
+        await r.RunBatchAsync();
+        Assert.Equal((writes + 1, sink.Writes[0]), (sink.Writes.Count, sink.Writes[^1]));
     }
 
     /// <summary>After an output write fails, the sinks are behind the engine: a commit or checkpoint

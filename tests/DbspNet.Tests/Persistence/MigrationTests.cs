@@ -39,6 +39,11 @@ public sealed class MigrationTests : IDisposable
 
     private string New => Path.Combine(_root, "new");
 
+    // Where the new checkpoint is written before it is renamed.
+    private string Staging => Path.Combine(_root, StateMigration.StagingPrefix);
+
+    private const string StagingDirs = StateMigration.StagingPrefix + "*";
+
     public void Dispose() => Directory.Delete(_root, recursive: true);
 
     // ---------------------------------------------------------------- the small program
@@ -632,6 +637,48 @@ public sealed class MigrationTests : IDisposable
         await MigrateAsync(Program(Totals), Unchanged);
     }
 
+    /// <summary>A log whose process ended without closing it counts no ticks of its last segment, whose files may
+    /// hold input all the same.</summary>
+    [Fact]
+    public async Task ALogThatWasNotClosed_IsRefusedIfItHoldsInput()
+    {
+        using (EngineStamp.Use(N))
+        {
+            var p = Compile(Program(Totals));
+            await using var wal = await WalRecorder.CreateAsync(p, Old, Old);
+            p.Table("a").Insert(1, 1);
+            await wal.StepAsync();
+            await wal.WriteSnapshotAsync();
+
+            // The store as a crash now would leave it: the new segment is open and empty.
+            await MigrateAsync(Program(Totals), Unchanged, check: true);
+
+            // And as a crash after another tick would, had its input reached the disk.
+            var segment = Directory.EnumerateFiles(Old, "a.*.arrows").Single();
+            var crashed = Path.Combine(_root, "crashed");
+            foreach (var file in Directory.EnumerateFiles(Old, "*", SearchOption.AllDirectories))
+            {
+                var to = Path.Combine(crashed, Path.GetRelativePath(Old, file));
+                Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+                if (new FileInfo(file).Length == 0)
+                {
+                    await File.WriteAllBytesAsync(to, []); // the open segment's, which the log holds locked
+                }
+                else
+                {
+                    File.Copy(file, to);
+                }
+            }
+
+            await File.WriteAllTextAsync(Path.Combine(crashed, Path.GetFileName(segment)), "input");
+            await wal.DisposeAsync();
+            Directory.Delete(Old, recursive: true);
+            Directory.Move(crashed, Old);
+        }
+
+        await RefusedAsync(Program(Totals), Unchanged, "was not closed", "push it again");
+    }
+
     [Fact]
     public async Task AStoreWithNoCheckpoint_IsRefused()
     {
@@ -804,19 +851,24 @@ public sealed class MigrationTests : IDisposable
         Assert.True((await CheckpointVerifier.VerifyAsync(Path.Combine(_root, "volume", "new"))).Ok);
     }
 
-    /// <summary>A name that differs only in case is the old directory where the file system says so, and another
-    /// one where it does not.</summary>
-    [Fact]
-    public async Task ANameThatDiffersInCase_IsTheOldDirectory_OnlyIfTheFileSystemSaysSo()
+    /// <summary>A name that differs only in case or in Unicode form is the old directory where the file system says
+    /// so, and another one where it does not.</summary>
+    [Theory]
+    [InlineData("store", "STORE")]
+    [InlineData("caf\u00e9", "cafe\u0301")]
+    [InlineData("caf\u00e9", "CAFE\u0301")]
+    public async Task ANameThatDiffersInCaseOrForm_IsTheOldDirectory_OnlyIfTheFileSystemSaysSo(string name, string alias)
     {
         await WriteAsync(Totals);
         using var stamp = EngineStamp.Use(Next);
         using var from = ThisRelease.Use(Unchanged);
-        var upper = Path.Combine(_root, "OLD");
+        var old = Path.Combine(_root, name);
+        Directory.Move(Old, old);
+        var upper = Path.Combine(_root, alias);
         var newDir = Path.Combine(upper, "new");
         if (Directory.Exists(upper))
         {
-            foreach (var (oldDir, inside) in new[] { (Old, newDir), (upper, Path.Combine(Old, "new")), (Old, upper) })
+            foreach (var (oldDir, inside) in new[] { (old, newDir), (upper, Path.Combine(old, "new")), (old, upper) })
             {
                 var e = await Assert.ThrowsAsync<MigrationRefusedException>(() => StateMigration.RunAsync(Program(Totals), oldDir, inside, check: false));
                 Assert.Contains("is inside the old one", e.Message, StringComparison.Ordinal);
@@ -826,6 +878,73 @@ public sealed class MigrationTests : IDisposable
         }
 
         Directory.CreateDirectory(upper);
+        await StateMigration.RunAsync(Program(Totals), old, newDir, check: false);
+        Assert.True((await CheckpointVerifier.VerifyAsync(newDir)).Ok);
+    }
+
+    /// <summary>A parent that may be passed through but not listed hides which directory a name is.</summary>
+    [Fact]
+    public async Task AParentThatCannotBeListed_IsRefused()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        await WriteAsync(Totals);
+        using var stamp = EngineStamp.Use(Next);
+        using var from = ThisRelease.Use(Unchanged);
+        File.SetUnixFileMode(_root, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        try
+        {
+            var e = await Assert.ThrowsAsync<MigrationRefusedException>(() => StateMigration.RunAsync(Program(Totals), Old, New, check: false));
+            Assert.Contains("cannot be listed", e.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.SetUnixFileMode(_root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    /// <summary>What migrating does not need, it does not enter: an old snapshot nobody can read is no reason to
+    /// refuse.</summary>
+    [Fact]
+    public async Task AnUnreadableOlderSnapshot_DoesNotMatter()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        await WriteAsync(Totals);
+        var unreadable = new[] { Path.Combine(Old, "snap-0"), Path.Combine(Old, "runs", "snap-0") };
+        foreach (var dir in unreadable)
+        {
+            Directory.CreateDirectory(dir);
+            File.SetUnixFileMode(dir, UnixFileMode.None);
+        }
+
+        try
+        {
+            Assert.Equal(1, (await MigrateAsync(Program(Totals), Unchanged)).Tick);
+        }
+        finally
+        {
+            foreach (var dir in unreadable)
+            {
+                File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+        }
+    }
+
+    /// <summary>Any name the file system takes will do, however long.</summary>
+    [Fact]
+    public async Task ANewDirectoryWithALongName_IsWritten()
+    {
+        await WriteAsync(Totals);
+        using var stamp = EngineStamp.Use(Next);
+        using var from = ThisRelease.Use(Unchanged);
+        var newDir = Path.Combine(_root, new string('n', OperatingSystem.IsWindows() ? 100 : 250));
         await StateMigration.RunAsync(Program(Totals), Old, newDir, check: false);
         Assert.True((await CheckpointVerifier.VerifyAsync(newDir)).Ok);
     }
@@ -836,6 +955,7 @@ public sealed class MigrationTests : IDisposable
     [InlineData("undone")]
     [InlineData("rename back fails")]
     [InlineData("rename back not durable")]
+    [InlineData("rename back not durable, by another error")]
     public async Task ARenameThatCannotBeMadeDurable_IsUndone_OrReported(string undo)
     {
         await WriteAsync(Totals);
@@ -849,7 +969,12 @@ public sealed class MigrationTests : IDisposable
                 throw new IOException("sync failed");
             }
 
-            if (renamed && path.StartsWith(New, StringComparison.Ordinal)
+            if (renamed && undo == "rename back not durable, by another error" && op == LocalFileOp.Sync && path.StartsWith(Staging, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("not an I/O error");
+            }
+
+            if (renamed && path.StartsWith(Staging, StringComparison.Ordinal)
                 && ((undo == "rename back fails" && op == LocalFileOp.Rename) || (undo == "rename back not durable" && op == LocalFileOp.Sync)))
             {
                 throw new IOException("undo failed");
@@ -894,7 +1019,7 @@ public sealed class MigrationTests : IDisposable
         var writes = 0;
         LocalFileFaults.Mutating = (_, path) =>
         {
-            if (path.StartsWith(New, StringComparison.Ordinal) && ++writes == 4)
+            if (path.StartsWith(Staging, StringComparison.Ordinal) && ++writes == 4)
             {
                 throw new IOException("disk full");
             }
@@ -922,7 +1047,7 @@ public sealed class MigrationTests : IDisposable
         var writes = 0;
         LocalFileFaults.Mutating = (op, path) =>
         {
-            if (path.StartsWith(New, StringComparison.Ordinal) && ++writes >= 4)
+            if (path.StartsWith(Staging, StringComparison.Ordinal) && ++writes >= 4)
             {
                 throw new IOException(op == LocalFileOp.Delete ? "no permission" : "disk full");
             }
@@ -949,10 +1074,10 @@ public sealed class MigrationTests : IDisposable
         LocalFileFaults.Mutating = (_, path) =>
         {
             // The state files are complete once the pointer is written.
-            if (path.StartsWith(New, StringComparison.Ordinal) && path.Contains("current.txt", StringComparison.Ordinal)
+            if (path.StartsWith(Staging, StringComparison.Ordinal) && path.Contains("current.txt", StringComparison.Ordinal)
                 && Interlocked.Exchange(ref damaged, 1) == 0)
             {
-                var partial = Directory.EnumerateDirectories(_root, "new.migrating-*").Single();
+                var partial = Directory.EnumerateDirectories(_root, StagingDirs).Single();
                 var run = Directory.EnumerateFiles(Path.Combine(partial, "runs"), "*", SearchOption.AllDirectories).First();
                 var bytes = File.ReadAllBytes(run);
                 bytes[bytes.Length / 2] ^= 1;
