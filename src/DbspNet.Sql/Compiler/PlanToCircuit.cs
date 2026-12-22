@@ -2255,8 +2255,8 @@ public static partial class PlanToCircuit
     /// for a join to safely GC (no future delta arrives below the frontier on
     /// either input) — returns the min frontier over its sources and an
     /// extractor for the monotone value from the join-key row (which stores the
-    /// equi-key columns in EquiKeys order). Stricter than the analyzer's output
-    /// marking, which for outer joins flags only the preserved side.
+    /// equi-key columns in EquiKeys order). The analyzer's output marking asks
+    /// the same of a key, and for outer joins flags only the preserved side's.
     /// </summary>
     private static (IFrontier? Frontier, Func<StructuralRow, long>? MonotoneKey) ResolveJoinKeyFrontier(
         JoinPlan plan, CompileContext ctx)
