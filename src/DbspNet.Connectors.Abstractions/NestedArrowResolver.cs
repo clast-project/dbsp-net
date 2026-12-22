@@ -124,25 +124,16 @@ public static class NestedArrowResolver
                     $"path segment {k} is not a struct; cannot descend to extract the leaf");
             }
 
-            // Offset handling for nested slices is not needed for Delta CDF / Parquet
-            // batches (they arrive at offset 0). Guard rather than risk misaligning a
-            // rebuilt validity bitmap against offset value buffers.
-            if (sa.Offset != 0)
-            {
-                throw new NotSupportedException(
-                    "nested struct extraction over a non-zero array offset is not supported");
-            }
-
+            // A sliced batch (engineered-wood returns the rows a deletion vector keeps as
+            // slices, #1193) puts the struct at a non-zero offset. Apache.Arrow's
+            // StructArray.Fields slices each child to the struct's window, so row r of a
+            // child is row r of the struct at every level, and IsValid(r) reads each
+            // array's own offset.
             structs[k] = sa;
             current = sa.Fields[path[k + 1]];
         }
 
         var leaf = current;
-        if (leaf.Data.Offset != 0)
-        {
-            throw new NotSupportedException(
-                "nested leaf extraction over a non-zero array offset is not supported");
-        }
 
         // If no ancestor struct has nulls, the leaf's own validity already tells the whole
         // story — return it as-is (zero-copy).
@@ -162,8 +153,11 @@ public static class NestedArrowResolver
         }
 
         // Rebuild the leaf with validity = AND(all ancestor structs, leaf). Values are
-        // shared with the original leaf (only buffer 0, the validity bitmap, is replaced).
-        var validity = new byte[BitUtility.ByteCount(length)];
+        // shared with the original leaf (only buffer 0, the validity bitmap, is replaced),
+        // so the result keeps the leaf's offset and the bitmap is written at the leaf's
+        // bit positions: row r is bit offset + r, as in the value buffers.
+        var offset = leaf.Data.Offset;
+        var validity = new byte[BitUtility.ByteCount(offset + length)];
         var nullCount = 0;
         for (var r = 0; r < length; r++)
         {
@@ -182,7 +176,7 @@ public static class NestedArrowResolver
 
             if (valid)
             {
-                BitUtility.SetBit(validity, r);
+                BitUtility.SetBit(validity, offset + r);
             }
             else
             {
@@ -192,7 +186,7 @@ public static class NestedArrowResolver
 
         var buffers = leaf.Data.Buffers.ToArray();
         buffers[0] = new ArrowBuffer(validity);
-        var data = new ArrayData(leaf.Data.DataType, length, nullCount, 0, buffers, leaf.Data.Children);
+        var data = new ArrayData(leaf.Data.DataType, length, nullCount, offset, buffers, leaf.Data.Children);
         return ArrowArrayFactory.BuildArray(data);
     }
 
