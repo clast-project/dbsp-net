@@ -230,7 +230,7 @@ expect  = "killed"
 id      = "migrate-mixed-state-passed"
 file    = "src/DbspNet.Persistence/Migration/MigrationRead.cs"
 find    = "if (manifest.AcceptedStamps is { Count: > 0 } mixed)"
-replace = "if (manifest.AcceptedStamps is { Count: < 0 } mixed)"
+replace = "if (manifest.AcceptedStamps is { Count: > 99 } mixed)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
 expect  = "killed"
 
