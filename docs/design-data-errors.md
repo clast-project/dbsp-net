@@ -68,6 +68,7 @@ and direct `PushArrow`/IPC unless the `object?[]` push is named.
 | DOUBLE `/ %` by 0 | ±Inf / NaN | same (IEEE) | keep |
 | `CAST(VARCHAR AS INT)` malformed | err; `'12.5'`→13 and `'1e3'`→1000 (DuckDB-style) | error on both | Feldera dialect: error; Default dialect keeps DuckDB's (the existing `SqlDialect` split) |
 | `CAST(VARCHAR AS DOUBLE/DATE/TIMESTAMP/TIME)` malformed | err (`FormatException`) | error | keep |
+| `CAST(VARCHAR AS DOUBLE/REAL)` with a group separator (`'1,5'`, `'1,000.5'`) (added 2026-12-22) | **⚠ silent**: 15 and 1000.5 (.NET's `AllowThousands`, the default of `double.Parse`) | error | **built**: a `FormatException`, as other malformed text; `TRY_CAST` gives NULL (`FloatTextCastTests`) |
 | `CAST(VARCHAR AS BOOLEAN)` | `InvalidOperationException` at **compile** | supported, error on bad text | out of scope (a missing cast, not a data error): a clean compile error |
 | `TRY_CAST` | NULL on failure; operand errors still raise | `SAFE_CAST`/`TRY_CAST` the same | add `SAFE_CAST` as an alias |
 | Invalid UTF-8 | no expression can produce it | none can (VARBINARY→VARCHAR is hex) | nothing to do |

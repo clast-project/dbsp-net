@@ -576,6 +576,35 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# Text to DOUBLE and REAL (Expressions/ExpressionCompiler.cs, SqlCasts; both expression compilers)
+
+# A group separator was allowed anywhere in the integer part: CAST('1,5' AS DOUBLE) was 15.
+[[mutant]]
+id      = "text-to-double-allows-thousands"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "double.TryParse(s.Span, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)"
+replace = "double.TryParse(s.Span, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out var value)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FloatTextCastTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "text-to-real-allows-thousands"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "float.TryParse(s.Span, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)"
+replace = "float.TryParse(s.Span, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out var value)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FloatTextCastTests"
+expect  = "killed"
+
+# The string parser the UTF-8 one falls back to: double.Parse's default styles allow the separator.
+[[mutant]]
+id      = "text-to-double-string-path-allows-thousands"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "public static double ParseDouble(string s) => double.Parse(s, NumberStyles.Float, CultureInfo.InvariantCulture);"
+replace = "public static double ParseDouble(string s) => double.Parse(s, CultureInfo.InvariantCulture);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FloatTextCastTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Scalar functions (Expressions/BuiltinScalarFunctions.cs)
 
 # #24: SIGN of a DECIMAL is 1 in the argument's scale (1.00 at scale 2), not a raw mantissa of 1.

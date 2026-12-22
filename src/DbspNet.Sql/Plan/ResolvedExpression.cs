@@ -86,7 +86,8 @@ public sealed record ResolvedCast(ResolvedExpression Operand, SqlType Type, bool
     /// A VARCHAR-to-integer cast accepts only an optionally signed run of digits, with ASCII
     /// whitespace around it, as Feldera's sqllib does (<see cref="SqlDialect.Feldera"/>); a
     /// fraction or an exponent is a <see cref="FormatException"/>. Otherwise (the default
-    /// dialect) the text is read as a number and rounded half-even, as DuckDB does. Captured
+    /// dialect) the text is read as a number and rounded half away from zero (<c>'12.5'</c> is 13,
+    /// <c>'-12.5'</c> is -13), as DuckDB does. Captured
     /// from the dialect in force during resolve, like <see cref="NumericEpochMillis"/>.
     /// </summary>
     public bool StrictIntegerText { get; init; } = SqlDialectMode.IsFeldera;
