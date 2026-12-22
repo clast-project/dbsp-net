@@ -164,7 +164,7 @@ public sealed class HangDetectionTests : IDisposable
             HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(30);
             var batch = Task.Run(async () => await r.RunBatchAsync());
             block.WaitEntered();
-            HangHarness.WaitUntil(() => p.Circuit.Progress.Take(workers - 1).All(HangHarness.Waiting), "the peers to wait");
+            HangHarness.WaitForPeers(p.Circuit, Enumerable.Range(0, workers - 1), "the peers to wait");
             _harness.MoveClock();
 
             var e = await Assert.ThrowsAnyAsync<Exception>(() => HangHarness.Bounded(batch));
@@ -205,7 +205,7 @@ public sealed class HangDetectionTests : IDisposable
             HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(5);
             var batch = Task.Run(async () => await r.RunBatchAsync());
             block.WaitEntered();
-            HangHarness.WaitUntil(() => HangHarness.Waiting(p.Circuit.Progress[0]), "the peer to wait");
+            HangHarness.WaitForPeers(p.Circuit, [0], "the peer to wait");
             _harness.MoveClock();
             Assert.IsType<DbspHangException>(Root(await Assert.ThrowsAnyAsync<Exception>(() => HangHarness.Bounded(batch))));
 
@@ -237,7 +237,7 @@ public sealed class HangDetectionTests : IDisposable
             block.Arm(tick: 0, FirstExchange(p.Circuit.Replicas[0]), worker: 1, StepFaultPoint.BeforeOperator);
             var batch = Task.Run(async () => await r.RunBatchAsync());
             block.WaitEntered();
-            HangHarness.WaitUntil(() => HangHarness.Waiting(p.Circuit.Progress[0]), "the peer to wait");
+            HangHarness.WaitForPeers(p.Circuit, [0], "the peer to wait");
             _harness.MoveClock();
             var looks = HangWatch.Looks;
             HangHarness.WaitUntil(() => HangWatch.Looks >= looks + 5, "the watch to look several times");
@@ -270,7 +270,7 @@ public sealed class HangDetectionTests : IDisposable
             HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(1);
             var batch = Task.Run(async () => await r.RunBatchAsync());
             block.WaitEntered();
-            HangHarness.WaitUntil(() => HangHarness.Waiting(p.Circuit.Progress[0]), "the peer to wait");
+            HangHarness.WaitForPeers(p.Circuit, [0], "the peer to wait");
             var looks = HangWatch.Looks;
             HangHarness.WaitUntil(() => HangWatch.Looks >= looks + 5, "the watch to look several times");
             Assert.False(batch.IsCompleted);
@@ -410,7 +410,7 @@ public sealed class HangDetectionTests : IDisposable
         var weak = p.Circuit.Replicas.Select(c => new WeakReference(c)).ToArray();
         var batch = Task.Run(async () => await r.RunBatchAsync());
         block.WaitEntered();
-        HangHarness.WaitUntil(() => p.Circuit.Progress.Take(2).All(HangHarness.Waiting), "the peers to wait");
+        HangHarness.WaitForPeers(p.Circuit, Enumerable.Range(0, 2), "the peers to wait");
         _harness.MoveClock();
         Assert.IsType<DbspHangException>(Root(await Assert.ThrowsAnyAsync<Exception>(() => HangHarness.Bounded(batch))));
         await HangHarness.Bounded(r.RecoverAsync().AsTask());
@@ -463,7 +463,7 @@ public sealed class HangDetectionTests : IDisposable
             var batch = Task.Run(async () => await r.RunBatchAsync());
             stuck.WaitEntered();
             later.WaitEntered();
-            HangHarness.WaitUntil(() => HangHarness.Waiting(p.Circuit.Progress[0]), "worker 0 to wait");
+            HangHarness.WaitForPeers(p.Circuit, [0], "worker 0 to wait");
             _harness.MoveClock();
             Assert.True(first.Wait(TimeSpan.FromMinutes(2)), "the first stall was never detected");
             Assert.False(batch.IsCompleted); // worker 1 is still in its operator
@@ -523,7 +523,7 @@ public sealed class HangDetectionTests : IDisposable
             slow.WaitEntered();
             spill.WaitEntered();
             slow.Release();
-            HangHarness.WaitUntil(() => HangHarness.Waiting(p.Circuit.Progress[1]), "worker 1 to wait");
+            HangHarness.WaitForPeers(p.Circuit, [1], "worker 1 to wait");
             _harness.MoveClock();
 
             var hang = Assert.IsType<DbspHangException>(Root(await Assert.ThrowsAnyAsync<Exception>(() => HangHarness.Bounded(batch))));
@@ -913,10 +913,16 @@ internal sealed class HangHarness : IDisposable
 
     public static async Task<T> Bounded<T>(Task<T> task) => await task.WaitAsync(TimeSpan.FromMinutes(2));
 
-    /// <summary>The worker waits at a rendezvous (an exchange, or "done"): it will not move again until
-    /// its peers do. Move the test clock only when every peer of a stuck worker is here, or a peer still
-    /// working (a first step's JIT) looks stalled too.</summary>
-    public static bool Waiting(WorkerPosition p) => p.State is WorkerState.AtExchange or WorkerState.AtDone;
+    /// <summary>Wait until each of <paramref name="workers"/> waits at a rendezvous (an exchange, or "done")
+    /// that its peers have not completed: it will not move again until they do. Move the test clock only when
+    /// every peer of a stuck worker is here, or a peer still working (a first step's JIT) looks stalled too.
+    /// This reads the live wait, not <see cref="ParallelCircuit.Progress"/>: a peer released from an earlier
+    /// exchange shows AtExchange there until its thread runs again, and then looks stalled (#127).</summary>
+    public static void WaitForPeers(ParallelCircuit circuit, IEnumerable<int> workers, string what)
+    {
+        var peers = workers.Select(w => circuit.Replicas[w].Progress).ToArray();
+        WaitUntil(() => peers.All(p => p.LiveWait() is { State: WorkerState.AtExchange or WorkerState.AtDone }), what);
+    }
 
     /// <summary>Collect until <paramref name="done"/> (a few rounds at most).</summary>
     public static void Collect(Func<bool> done)
