@@ -810,10 +810,11 @@ reflect that shape, not a backlog.
   column declared `LATENESS d` in `CREATE TABLE` is lifted to
   `ScanPlan.ColumnLateness`; `MonotonicityAnalyzer`
   (`DbspNet.Sql/Plan/MonotonicityAnalyzer.cs`) propagates monotonicity through
-  filters / projections / equi-joins / group keys / set ops — including monotone
-  scalar functions (`date_trunc`, `dateadd`) and forward-shift arithmetic
-  (`ts + interval`), carrying a frontier transform so a `date_trunc` group key is
-  GC'd against the truncated bound; a per-column
+  filters / projections / equi-joins (a join key, an outer join's preserved
+  key included, is bounded by both sides' frontiers) / group keys / set ops —
+  including monotone scalar functions (`date_trunc`, `dateadd`) and
+  forward-shift arithmetic (`ts + interval`), carrying a frontier transform so a
+  `date_trunc` group key is GC'd against the truncated bound; a per-column
   `LatenessOperator` drops late rows at the input and advertises a
   `max_seen − d` frontier; and the keyed stateful operators
   (`IncrementalAggregateOp`, inner / `LEFT` / `RIGHT` join, `DistinctOp`, and

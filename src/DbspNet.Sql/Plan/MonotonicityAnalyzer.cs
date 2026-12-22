@@ -461,19 +461,28 @@ public static class MonotonicityAnalyzer
 
                 case JoinType.LeftOuter:
                     // Preserved side = left: its key carries the real value even
-                    // for unmatched (NULL-padded) rows. The right key is NULL for
-                    // unmatched rows ⇒ not monotone.
-                    if (left[eq.LeftIndex] is { FrontierTransform: null } ls)
+                    // for unmatched (NULL-padded) rows. But a right row of key k
+                    // still changes the output rows of key k: it retracts the
+                    // NULL-padded row of each left row it matches (or brings it
+                    // back), however far the left frontier has moved. So the key
+                    // is bounded only by both frontiers, as for an inner join
+                    // (Feldera bounds the antijoin half by the same minimum). The
+                    // right key is NULL for unmatched rows ⇒ not monotone.
+                    if (left[eq.LeftIndex] is { FrontierTransform: null } ls
+                        && right[eq.RightIndex] is { FrontierTransform: null } lr)
                     {
-                        cols[leftOut] = new MonotoneColumn(ls.Sources, null);
+                        cols[leftOut] = new MonotoneColumn(Union(ls.Sources, lr.Sources), null);
                     }
 
                     break;
 
                 case JoinType.RightOuter:
-                    if (right[eq.RightIndex] is { FrontierTransform: null } rs)
+                    // Mirror of LeftOuter: a left row of key k changes the
+                    // preserved right rows of key k.
+                    if (right[eq.RightIndex] is { FrontierTransform: null } rs
+                        && left[eq.LeftIndex] is { FrontierTransform: null } rl)
                     {
-                        cols[rightOut] = new MonotoneColumn(rs.Sources, null);
+                        cols[rightOut] = new MonotoneColumn(Union(rs.Sources, rl.Sources), null);
                     }
 
                     break;

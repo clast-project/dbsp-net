@@ -982,6 +982,43 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests.ParallelBlocke
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# LATENESS monotonicity (Plan/MonotonicityAnalyzer.cs)
+
+# An outer join's preserved key bounded by its own side alone: a row of the other side still
+# changes the preserved rows of its key, and a GROUP BY over the key loses the change.
+[[mutant]]
+id      = "left-join-key-bounded-by-the-left-alone"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "cols[leftOut] = new MonotoneColumn(Union(ls.Sources, lr.Sources), null);"
+replace = "cols[leftOut] = new MonotoneColumn(ls.Sources, null);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "left-join-key-monotone-without-the-right"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "&& right[eq.RightIndex] is { FrontierTransform: null } lr)"
+replace = "&& (right[eq.RightIndex] ?? ls) is { FrontierTransform: null } lr)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "right-join-key-bounded-by-the-right-alone"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "cols[rightOut] = new MonotoneColumn(Union(rs.Sources, rl.Sources), null);"
+replace = "cols[rightOut] = new MonotoneColumn(rs.Sources, null);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "right-join-key-monotone-without-the-left"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "&& left[eq.LeftIndex] is { FrontierTransform: null } rl)"
+replace = "&& (left[eq.LeftIndex] ?? rs) is { FrontierTransform: null } rl)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinLatenessTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Per-value presence under DBSPNET_SIGNED_INPUTS (#25, decided 2026-12-10;
 # Compiler/SignedPresenceAggregators.cs and the compilers' switches). Each reverts one path to
 # the per-row rule, or bends the per-value rule; SignedPresenceTests compares the plain and the
