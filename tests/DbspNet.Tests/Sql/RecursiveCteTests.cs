@@ -419,6 +419,55 @@ public class RecursiveCteTests
         Assert.Equal(3, q.Current.Count);
     }
 
+    private const string NullStepCte =
+        "WITH RECURSIVE r AS (SELECT x AS n, x AS d FROM t UNION ALL " +
+        "SELECT n + 1, NULL FROM r WHERE n < 3) ";
+
+    /// <summary>
+    /// <c>x + 5 NOT IN (SELECT d FROM r)</c> with t = {1}: <c>d</c> holds 1 and NULL, so the test is
+    /// unknown and no row comes out. With <c>d</c> declared NOT NULL, the NULL was not looked for and the
+    /// row came out on both paths. Over <c>n</c>, which holds no NULL, the row comes out.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NotIn_OverANullableColumnOfTheRecursion_SeesItsNull(bool structural)
+    {
+        string[] ddl = ["CREATE TABLE t (x INT NOT NULL)"];
+        var options = new CompileOptions { ShareArrangements = structural };
+
+        var overD = Compile(ddl, NullStepCte + "SELECT x FROM t WHERE x + 5 NOT IN (SELECT d FROM r)", options);
+        overD.Table("t").Insert(1);
+        overD.Step();
+        Assert.Equal(0, overD.Current.Count);
+
+        var overN = Compile(ddl, NullStepCte + "SELECT x FROM t WHERE x + 5 NOT IN (SELECT n FROM r)", options);
+        overN.Table("t").Insert(1);
+        overN.Step();
+        Assert.Equal(1, WeightOf(overN.Current, 1));
+        Assert.Equal(1, overN.Current.Count);
+    }
+
+    /// <summary>
+    /// A self-join of the recursion on <c>d</c> with t = {1}: only the row whose <c>d</c> is 1 meets
+    /// itself. With <c>d</c> declared NOT NULL, the structural path matched NULL with NULL and gave four
+    /// more rows.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ASelfJoinOnANullableColumnOfTheRecursion_MatchesNoNull(bool structural)
+    {
+        var q = Compile(
+            ["CREATE TABLE t (x INT NOT NULL)"],
+            NullStepCte + "SELECT a.n, b.n FROM r a JOIN r b ON a.d = b.d",
+            new CompileOptions { ShareArrangements = structural });
+        q.Table("t").Insert(1);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Current, 1, 1));
+        Assert.Equal(1, q.Current.Count);
+    }
+
     // ---- Non-recursive CTE still works ----
 
     [Fact]
