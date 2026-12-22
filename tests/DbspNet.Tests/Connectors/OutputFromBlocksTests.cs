@@ -199,6 +199,94 @@ public sealed class OutputFromBlocksTests : IDisposable
     }
 
     /// <summary>
+    /// Issue #71: a stream merges the workers' entries in hash order, so its batches cover ascending hash ranges
+    /// (the output row index appends each batch's keys to one run instead of merging runs). Every entry comes out,
+    /// each count's copies included, whatever the batch limit.
+    /// </summary>
+    [Theory]
+    [InlineData(5)]
+    [InlineData(64)]
+    public void AStream_MergesTheWorkers_InHashOrder(int batchRows)
+    {
+        var keySchema = new SqlSchema([
+            new SchemaColumn("k", new SqlIntegerType(false)),
+            new SchemaColumn("s", new SqlVarcharType(null, true)),
+        ]);
+        var layout = DbspNet.Persistence.Blocks.BlockSchema.TryCreate(keySchema, new SqlSchema([]))!;
+        var rng = new Random(5);
+        var expected = new Dictionary<(int, string?), long>();
+        var shards = new List<BlockedIndexedTrace>();
+        for (var w = 0; w < 3; w++)
+        {
+            var rows = Enumerable.Range(0, 200).Select(i => (Row: new DbspNet.Core.Collections.StructuralRow([(w * 1000) + i, i % 7 == 0 ? null : (object)Utf8String.Of("v" + i)]), Weight: (long)rng.Next(1, 3))).ToArray();
+            var trace = new BlockedIndexedTrace(layout, blockEntries: 16, blockBytes: 4096);
+            trace.IntegrateEntries(rows.Length, i => rows[i].Row, _ => new DbspNet.Core.Collections.StructuralRow([]), i => rows[i].Weight);
+            shards.Add(trace);
+            foreach (var (row, weight) in rows)
+            {
+                expected[((int)row[0]!, row[1]?.ToString())] = weight;
+            }
+        }
+
+        var arrow = new Apache.Arrow.Schema.Builder()
+            .Field(f => f.Name("k").DataType(Apache.Arrow.Types.Int32Type.Default).Nullable(false))
+            .Field(f => f.Name("s").DataType(Apache.Arrow.Types.StringType.Default).Nullable(true))
+            .Build();
+        using var stream = DbspNet.Persistence.Blocks.ViewStream.Open(arrow, shards, batchRows: batchRows)!;
+        var seen = new Dictionary<(int, string?), long>();
+        uint last = 0;
+        while (stream.Next() is { } batch)
+        {
+            Assert.True(batch.Batch.Length <= batchRows);
+            var e = batch.Entries;
+            for (var i = 0; i < e.Count; i++)
+            {
+                var hash = e.Blocks[i].Hashes[e.Indexes[i]];
+                Assert.True(hash >= last, $"hash {hash} after {last}");
+                last = hash;
+                var key = e.Blocks[i].Key(e.Indexes[i]);
+                var k = ((int)key[0]!, key[1]?.ToString());
+                seen[k] = seen.GetValueOrDefault(k) + 1;
+            }
+        }
+
+        Assert.False(stream.Refused);
+        Assert.Equal(expected.OrderBy(p => p.Key), seen.OrderBy(p => p.Key));
+    }
+
+    /// <summary>
+    /// Issue #71: managed output buffers are reused best-fit, whatever order a batch asks for them in (views of
+    /// other shapes share them), each comes back zeroed, and a batch that needs more replaces arrays instead of
+    /// adding to them.
+    /// </summary>
+    [Fact]
+    public void OutputBuffers_AreReusedBestFit_Zeroed_AndBounded()
+    {
+        using var buffers = new DbspNet.Persistence.Blocks.ViewArrow.OutputBuffers(native: false);
+        static byte[] ArrayOf(Memory<byte> m) =>
+            System.Runtime.InteropServices.MemoryMarshal.TryGetArray<byte>(m, out var segment) ? segment.Array! : throw new InvalidOperationException();
+
+        buffers.NextBatch();
+        var first = new[] { 100, 50, 10 }.Select(n => buffers.Allocate(n)).ToArray();
+        foreach (var m in first)
+        {
+            m.Span.Fill(0xAB);
+        }
+
+        var arrays = first.Select(ArrayOf).ToHashSet();
+        buffers.NextBatch();
+        var second = new[] { 10, 100, 50 }.Select(n => buffers.Allocate(n)).ToArray();
+        Assert.All(second, m => Assert.Contains(ArrayOf(m), arrays));
+        Assert.Equal(new[] { 10, 100, 50 }, second.Select(m => ArrayOf(m).Length));
+        Assert.All(second, m => Assert.True(m.Span.IndexOfAnyExcept((byte)0) < 0, "a reused buffer was not cleared"));
+
+        buffers.NextBatch();
+        _ = buffers.Allocate(400);
+        _ = buffers.Allocate(5);
+        Assert.Equal(400 + 10 + 50, buffers.HeldBytes);
+    }
+
+    /// <summary>
     /// Issue #71: a view found unreadable from its blocks after batches were written (a negative count on some worker,
     /// simulated at the second batch) is written by rows instead, as a first write. The abandoned session's files are
     /// deleted, not left behind uncommitted, and the table is the row path's, as are the incremental batches after it.

@@ -626,10 +626,30 @@ internal sealed class BlockedIndexedTrace
         }
 
         _materialized = null;
+
+        // Gathered batches that arrive in ascending hash order (a streamed view write, issue #71) extend the run
+        // the previous one made: its blocks are still in hash order, and nothing is merged. A batch whose first hash
+        // does not follow (copies of one entry across a batch boundary) is a run of its own, compacted as usual.
+        if (_runs.Count > 0 && ReferenceEquals(_runs[0], _gatheredRun)
+            && _gatheredRun.Persisted is null && _gatheredRun.Lease is null && _gatheredRun.Floor == long.MinValue
+            && blocks[0].FirstHash > _gatheredRun.Blocks[^1].LastHash)
+        {
+            _runs[0] = _gatheredRun = new Run([.. _gatheredRun.Blocks, .. blocks], _gatheredRun.Entries + count);
+            GatheredAppends++;
+            return true;
+        }
+
         _runs.Insert(0, new Run([.. blocks], count));
         Compact();
+        _gatheredRun = _runs.Count > 0 ? _runs[0] : null;
         return true;
     }
+
+    // The run the last IntegrateGathered left newest, which the next may extend.
+    private Run? _gatheredRun;
+
+    /// <summary>Gathered batches that extended the previous batch's run instead of adding one (tests).</summary>
+    internal int GatheredAppends { get; private set; }
 
     // A batch below this many entries is sorted and encoded on the calling thread.
     private const int ParallelEntries = 1 << 16;

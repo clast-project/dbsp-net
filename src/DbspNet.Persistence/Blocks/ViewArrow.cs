@@ -17,9 +17,30 @@ internal sealed class ViewEntries(TraceBlock[] blocks, int[] indexes, int count)
     {
     }
 
-    public TraceBlock[] Blocks { get; } = blocks;
+    public TraceBlock[] Blocks { get; private set; } = blocks;
 
-    public int[] Indexes { get; } = indexes;
+    public int[] Indexes { get; private set; } = indexes;
+
+    /// <summary>Lets the arrays go (and the blocks they name).</summary>
+    internal void Release()
+    {
+        (Blocks, Indexes, Count) = ([], [], 0);
+    }
+
+    /// <summary>Room for at least <paramref name="capacity"/> entries, the first <see cref="Count"/> kept.</summary>
+    internal void Grow(int capacity)
+    {
+        if (capacity <= Blocks.Length)
+        {
+            return;
+        }
+
+        var blocks = new TraceBlock[capacity];
+        var indexes = new int[capacity];
+        Blocks.AsSpan(0, Count).CopyTo(blocks);
+        Indexes.AsSpan(0, Count).CopyTo(indexes);
+        (Blocks, Indexes) = (blocks, indexes);
+    }
 
     public int Count { get; internal set; } = count;
 }
@@ -31,8 +52,10 @@ internal sealed record ViewBatch(RecordBatch Batch, ViewEntries Entries, long By
 /// <summary>
 /// A stored view's full contents as Arrow batches built from its blocks, one at a time (issue #71,
 /// docs/design-bounded-memory.md §3h): a block's columns already are Arrow buffers, so each output column
-/// is copied from them, a run of consecutive entries at a time, and no row is decoded. Each worker's
-/// entries are read in turn; a row a worker holds n times is written n times. A batch is cut at
+/// is copied from them, a run of consecutive entries at a time, and no row is decoded. The workers' entries
+/// are merged in hash order, so consecutive batches cover ascending hash ranges and the output row index
+/// appends each batch's keys to one run instead of merging runs; a row a worker holds n times is written n
+/// times. A batch is cut at
 /// <see cref="ViewArrow.BatchRows"/> rows or <see cref="ViewArrow.BatchBytes"/> of Arrow bytes, whichever
 /// comes first, and its buffers and entries are reused by the next one, so a write holds one batch,
 /// whatever the view's size.
@@ -46,7 +69,10 @@ internal sealed class ViewStream : IDisposable
     private readonly int _batchRows;
     private readonly long _batchBytes;
     private readonly ViewEntries _entries;
-    private int _shard;
+
+    // The workers whose next entry is waiting, by that entry's hash (ties by worker): a merge in hash order.
+    private readonly PriorityQueue<int, ulong> _heads = new();
+    private bool _started;
 
     // An entry whose copies did not all fit the last batch: the rest start the next one.
     private TraceBlock? _carry;
@@ -64,7 +90,10 @@ internal sealed class ViewStream : IDisposable
         _buffers = buffers ?? new ViewArrow.OutputBuffers(ViewArrow.Native);
         _batchRows = batchRows;
         _batchBytes = batchBytes;
-        _entries = new ViewEntries(new TraceBlock[batchRows], new int[batchRows], 0);
+        // The buffers' entries, grown with the batch up to the row limit and kept for the next view: a small view
+        // does not pay for a full batch, and a write grows them once.
+        _entries = _buffers.Entries;
+        _entries.Count = 0;
     }
 
     /// <summary>
@@ -124,8 +153,6 @@ internal sealed class ViewStream : IDisposable
         }
 
         _buffers.NextBatch();
-        var blocks = _entries.Blocks;
-        var indexes = _entries.Indexes;
         var n = 0;
         long bytes = 0;
         while (n < _batchRows && (n == 0 || bytes < _batchBytes))
@@ -147,6 +174,14 @@ internal sealed class ViewStream : IDisposable
                 take = Math.Max(1, Math.Min(take, (long)Math.Ceiling((_batchBytes - bytes) / (double)_carryBytes)));
             }
 
+            if (n + take > _entries.Blocks.Length)
+            {
+                _entries.Count = n;
+                _entries.Grow((int)Math.Min(_batchRows, Math.Max(Math.Max(n + take, 1024L), 2L * _entries.Blocks.Length)));
+            }
+
+            var blocks = _entries.Blocks;
+            var indexes = _entries.Indexes;
             for (var k = 0; k < take; k++)
             {
                 blocks[n] = _carry!;
@@ -181,30 +216,44 @@ internal sealed class ViewStream : IDisposable
         return new ViewBatch(new RecordBatch(_schema, arrays, n), _entries, bytes);
     }
 
-    // The next entry with a positive count into the carry; false at the end, or with Refused set.
+    // The next entry in hash order, over all workers, into the carry; false at the end, or with Refused set.
     private bool Advance()
     {
-        while (_shard < _shards.Count)
+        if (!_started)
         {
-            var shard = _shards[_shard];
-            if (!shard.MoveNext())
+            _started = true;
+            for (var s = 0; s < _shards.Count; s++)
             {
-                _shard++;
-                continue;
+                Push(s);
             }
-
-            var (block, index, weight) = shard.Current;
-            if (weight < 0 || block is not TraceBlock body || body.Schema.KeyKinds.Length != _schema.FieldsList.Count || body.Schema.ValueKinds.Length != 0)
-            {
-                Refused = true;
-                return false;
-            }
-
-            (_carry, _carryIndex, _carryLeft, _carryBytes) = (body, index, weight, ViewArrow.RowBytes(body, index));
-            return true;
         }
 
-        return false;
+        if (!_heads.TryDequeue(out var shard, out _))
+        {
+            return false;
+        }
+
+        var (block, index, weight) = _shards[shard].Current;
+        if (weight < 0 || block is not TraceBlock body || body.Schema.KeyKinds.Length != _schema.FieldsList.Count || body.Schema.ValueKinds.Length != 0)
+        {
+            Refused = true;
+            return false;
+        }
+
+        (_carry, _carryIndex, _carryLeft, _carryBytes) = (body, index, weight, ViewArrow.RowBytes(body, index));
+        Push(shard);
+        return true;
+    }
+
+    // The worker's next entry, if any, queued by its hash. The entry taken from it before stays readable: the
+    // carry holds its block, and the enumerator only moves on to the next entry.
+    private void Push(int shard)
+    {
+        if (_shards[shard].MoveNext())
+        {
+            var (block, index, _) = _shards[shard].Current;
+            _heads.Enqueue(shard, ((ulong)block.Hashes[index] << 32) | (uint)shard);
+        }
     }
 
     /// <summary>Frees the stream's own buffers (native ones at once) and its readers.</summary>
@@ -340,9 +389,11 @@ internal static class ViewArrow
     internal sealed class OutputBuffers : IDisposable
     {
         private readonly bool _native;
-        private readonly List<byte[]> _arrays = [];
+
+        // Managed arrays: those the current batch uses, and those free for it.
+        private readonly List<byte[]> _used = [];
+        private readonly List<byte[]> _free = [];
         private readonly List<System.Buffers.IMemoryOwner<byte>> _owners = [];
-        private int _next;
 
         public OutputBuffers(bool native) => _native = native;
 
@@ -350,12 +401,16 @@ internal static class ViewArrow
         public bool IsNative => _native;
 
         /// <summary>The managed bytes held for reuse (tests).</summary>
-        internal long HeldBytes => _arrays.Sum(a => (long)a.Length);
+        internal long HeldBytes => _used.Sum(a => (long)a.Length) + _free.Sum(a => (long)a.Length);
+
+        /// <summary>The batch's entries, reused by every stream these buffers serve, grown to the largest batch.</summary>
+        internal ViewEntries Entries { get; } = new([], [], 0);
 
         /// <summary>Starts a batch: the last batch's buffers are reused (managed) or freed (native).</summary>
         public void NextBatch()
         {
-            _next = 0;
+            _free.AddRange(_used);
+            _used.Clear();
             FreeNative();
         }
 
@@ -371,18 +426,43 @@ internal static class ViewArrow
                 return native;
             }
 
-            // The buffers come in the same order every batch (column by column), so slot i is the same buffer of
-            // the same column each time, and grows to that buffer's largest size.
-            if (_next == _arrays.Count)
+            // The smallest free array that fits, whatever buffer it held before: views of other shapes reuse one
+            // another's arrays too. None fits: a new one replaces the largest free array (too small), so no more
+            // arrays are held than one batch uses.
+            var fit = -1;
+            var largest = -1;
+            for (var i = 0; i < _free.Count; i++)
             {
-                _arrays.Add(new byte[length]);
-            }
-            else if (_arrays[_next].Length < length)
-            {
-                _arrays[_next] = new byte[length];
+                var a = _free[i].Length;
+                if (a >= length && (fit < 0 || a < _free[fit].Length))
+                {
+                    fit = i;
+                }
+
+                if (largest < 0 || a > _free[largest].Length)
+                {
+                    largest = i;
+                }
             }
 
-            var memory = _arrays[_next++].AsMemory(0, checked((int)length));
+            byte[] array;
+            if (fit >= 0)
+            {
+                array = _free[fit];
+                _free.RemoveAt(fit);
+            }
+            else
+            {
+                if (largest >= 0)
+                {
+                    _free.RemoveAt(largest);
+                }
+
+                array = new byte[length];
+            }
+
+            _used.Add(array);
+            var memory = array.AsMemory(0, checked((int)length));
             memory.Span.Clear();
             return memory;
         }
@@ -401,8 +481,9 @@ internal static class ViewArrow
         public void Dispose()
         {
             FreeNative();
-            _arrays.Clear();
-            _next = 0;
+            _used.Clear();
+            _free.Clear();
+            Entries.Release();
         }
     }
 

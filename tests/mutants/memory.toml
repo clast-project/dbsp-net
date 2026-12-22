@@ -343,8 +343,8 @@ expect  = "killed"
 [[mutant]]
 id      = "stream-buffers-not-reused"
 file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
-find    = "            if (_next == _arrays.Count)"
-replace = "            if (_next == _arrays.Count || Environment.ProcessorCount > 0)"
+find    = "            if (fit >= 0)"
+replace = "            if (fit >= 0 && length < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"
 
@@ -352,11 +352,11 @@ expect  = "killed"
 id      = "stream-reused-buffer-not-cleared"
 file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
 find    = """
-            var memory = _arrays[_next++].AsMemory(0, checked((int)length));
+            var memory = array.AsMemory(0, checked((int)length));
             memory.Span.Clear();
 """
 replace = """
-            var memory = _arrays[_next++].AsMemory(0, checked((int)length));
+            var memory = array.AsMemory(0, checked((int)length));
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"
@@ -546,4 +546,28 @@ find    = """
 """
 replace = ""
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests|FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops.CrashStorageTests.Kill_AtTheCheckpointMarker"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-gathered-batch-not-appended"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "            && blocks[0].FirstHash > _gatheredRun.Blocks[^1].LastHash)"
+replace = "            && blocks[0].FirstHash > _gatheredRun.Blocks[^1].LastHash && count < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.GatheredRunTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-gathered-append-ignores-overlap"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "            && blocks[0].FirstHash > _gatheredRun.Blocks[^1].LastHash)"
+replace = "            )"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.GatheredRunTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-not-in-hash-order"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "            _heads.Enqueue(shard, ((ulong)block.Hashes[index] << 32) | (uint)shard);"
+replace = "            _heads.Enqueue(shard, (ulong)shard);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"

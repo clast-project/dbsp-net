@@ -69,6 +69,57 @@ public class GatheredRunTests
         }
     }
 
+    // A streamed view write (issue #71) gathers batch after batch in ascending hash order: each extends the run
+    // the batch before made, with no merge. A batch whose hashes overlap the run's is a run of its own and merges
+    // as usual. Either way the trace holds what the rows integrated in one go hold.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GatheredBatches_InHashOrder_ExtendOneRun(bool overlap)
+    {
+        var view = BlockSchema.TryCreate(Key, new Schema([]))!;
+        var index = BlockSchema.TryCreate(Key, Address)!;
+        var rng = new Random(3);
+        var rows = Enumerable.Range(0, 2000)
+            .Select(i => new StructuralRow([i, Utf8String.Of(new string('x', rng.Next(0, 20)))]))
+            .GroupBy(r => (uint)r.GetHashCode()).Select(g => g.First())
+            .OrderBy(r => (uint)r.GetHashCode())
+            .ToList();
+        var source = view.Encode([.. rows], [.. rows.Select(_ => new StructuralRow([]))], [.. rows.Select(_ => 1L)], [.. rows.Select(r => r.GetHashCode())], rows.Count);
+
+        var trace = new BlockedIndexedTrace(index, blockEntries: 64, blockBytes: 4096);
+        const int Batches = 4;
+        var size = rows.Count / Batches;
+        for (var b = 0; b < Batches; b++)
+        {
+            // With overlap, the third batch starts back inside the second's hashes.
+            var from = overlap && b == 2 ? (b * size) - (size / 2) : b * size;
+            var to = b == Batches - 1 ? rows.Count : (b + 1) * size;
+            var indexes = Enumerable.Range(from, to - from).ToArray();
+            var blocks = indexes.Select(_ => (ITraceBlock)source).ToArray();
+            Assert.True(trace.IntegrateGathered(blocks, indexes, [.. indexes.Select(i => (long)i)]));
+        }
+
+        var expected = new BlockedIndexedTrace(index, blockEntries: 64, blockBytes: 4096);
+        var all = Enumerable.Range(0, rows.Count).ToList();
+        if (overlap)
+        {
+            all.AddRange(Enumerable.Range((2 * size) - (size / 2), size / 2));
+        }
+
+        expected.IntegrateEntries(all.Count, i => rows[all[i]], i => new StructuralRow([(long)all[i]]), _ => 1);
+        Assert.True(trace.Materialize().Equals(expected.Materialize()), "the gathered batches hold other entries than the rows");
+        if (overlap)
+        {
+            Assert.True(trace.GatheredAppends < Batches - 1, "an overlapping batch extended a run");
+        }
+        else
+        {
+            Assert.Equal(Batches - 1, trace.GatheredAppends);
+            Assert.Single(trace.Runs);
+        }
+    }
+
     // The source entry of gathered block b's entry i: matched by key and address order.
     private static ITraceBlock Source(ITraceBlock[] blocks, int[] indexes, ITraceBlock b, int i) =>
         blocks[Find(blocks, indexes, b, i)];

@@ -938,13 +938,18 @@ row-to-Arrow source, which is separate work (a later PR; they can stream through
 
 ### 7.3 Built (PR 2)
 
-- **`ViewStream`** reads the workers' `StreamEntries` and builds one batch at a time: at most `ViewArrow.BatchRows`
-  (1M) rows or `ViewArrow.BatchBytes` (64 MiB) of Arrow bytes, whichever comes first. An entry of count n is n rows,
-  which may span batches. Whether a worker can stream (a managed level, a GC floor) is decided for every worker
+- **`ViewStream`** merges the workers' `StreamEntries` in hash order and builds one batch at a time: at most
+  `ViewArrow.BatchRows` (1M) rows or `ViewArrow.BatchBytes` (64 MiB) of Arrow bytes, whichever comes first. An entry
+  of count n is n rows, which may span batches. Hash order is for the row index (below): read worker by worker, each
+  batch's keys spanned the whole hash range, so every batch was a run of its own and the trace merged them as they
+  came, the binary-counter way (log2 of the batches in extra copies of every key). The first A/B (§7.4) showed it:
+  the two SF=3 views of more than one batch took 2.6× and 3.4× main's index time. Whether a worker can stream (a managed level, a GC floor) is decided for every worker
   before any batch is built. A negative count, or a block of another layout, can only be found part way: the
   stream reports it as refused.
-- **Buffers** (`ViewArrow.OutputBuffers`): managed arrays reused batch after batch, slot by slot, each growing to
-  its largest batch, so a write allocates about one batch, once. One set serves every full write of one
+- **Buffers** (`ViewArrow.OutputBuffers`): managed arrays reused batch after batch, best fit by size whatever the
+  view's shape, a new one replacing the largest free array when none fits, so a write allocates about one batch,
+  once, and holds no more arrays than one batch uses. The entries (a block and an index per row) are kept with
+  them, grown to the largest batch, not allocated at the row limit per view. One set serves every full write of one
   `WriteOutputsAsync` and is let go after it, so delta writes hold none. `DBSPNET_OUTPUT_NATIVE=on` takes native
   buffers per batch instead, freed when the next batch starts.
 - **The session** (`IBlockOutputConnector.BeginViewAsync` → `IViewWriteSession`). In `DeltaOutputConnector`:
@@ -954,8 +959,9 @@ row-to-Arrow source, which is separate work (a later PR; they can stream through
   one version, as before (exactly-once, #39). Disposed without Complete, or after any call failed, the writer
   and the transaction delete the files written (the leak is gone), and the connector forgets its writes, so the
   next write is a first one.
-- **The row index** gathers each batch's keys into a run of their own at once (`IntegrateGathered` copies them out
-  of the view's blocks). Nothing then references a batch's blocks after it is written, so a spilled view's blocks
+- **The row index** gathers each batch's keys at once (`IntegrateGathered` copies them out of the view's blocks).
+  A batch whose first hash follows the last batch's run extends that run, so a view's index is one run and nothing
+  is merged; copies of one entry across a batch boundary make the rare exception, a run merged as before. Nothing then references a batch's blocks after it is written, so a spilled view's blocks
   can leave memory again during the write. The runs stay in memory until `Commit`, which spills them as before
   (decision 5).
 - **A refusal part way** abandons the session (nothing committed, its files deleted) and writes the view by rows,
@@ -966,7 +972,9 @@ row-to-Arrow source, which is separate work (a later PR; they can stream through
 - **The output-write budget error** names the batch in flight (its number, rows and Arrow bytes) when a streamed
   write fails part way, and its advice says what a write now holds: one batch and the row index it builds for a
   write from blocks; still the whole view for a write by rows and for truncate writes. It still poisons nothing.
-- **Tests** (`OutputFromBlocksTests`): the oracle is still the row path, now with batch limits of 1 and 7 rows (an
+- **Tests** (`OutputFromBlocksTests`, `GatheredRunTests`): a stream over three workers comes out in hash order
+  with every copy; batches in hash order extend one run, an overlapping one merges; buffers come back best fit
+  and zeroed. The oracle is still the row path, now with batch limits of 1 and 7 rows (an
   entry's copies cut across batches, batches ending mid-run) and of 1 byte (every row its own batch by bytes),
   managed and native, W=1 and W=3, through incremental batches after the full write; buffers reused (a 3-row
   stream holds a small fraction of a one-batch write); a refusal at the second batch (the row path's table, no
