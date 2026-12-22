@@ -754,6 +754,28 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQ
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# NULLIF under numeric-string coercion (Expressions/BuiltinScalarFunctions.cs)
+
+# The compilers asked for NULLIF's comparison type again, after Resolve had restored the coercion
+# switch: NULLIF(s, 5) failed to compile.
+[[mutant]]
+id      = "nullif-asks-the-coercion-switch-at-compile"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "var common = TypeInference.CommonComparableType(a.Type, b.Type, numericStringCoercion: true);"
+replace = "var common = NullIfComparisonType(a.Type, b.Type);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullIfCoercionTests"
+expect  = "killed"
+
+# The text's cast follows the dialect stamped at resolve (Feldera reads an integer strictly).
+[[mutant]]
+id      = "nullif-text-cast-not-stamped"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "Dialect = casts ? SqlDialectMode.Dialect : SqlDialect.Default,"
+replace = "Dialect = SqlDialect.Default,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullIfCoercionTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Join and aggregate emission (Compiler/PlanToCircuit.cs)
 
 # DuckDB fix 4, undone: the anti-join under NOT IN / NOT EXISTS dropped NULL-keyed outer rows.

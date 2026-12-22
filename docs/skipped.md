@@ -1136,7 +1136,8 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   TPC-DI temporal-validity `BETWEEN` joins. **Numeric ↔ string** comparison
   coercion (`BIGINT = VARCHAR`) is available as an **opt-in seam**
   (`NumericStringCoercionMode`, default OFF = PostgreSQL-faithful): when enabled,
-  the string operand coerces to the numeric type. Off by default because PG
+  the string operand coerces to the numeric type, in a comparison and in `NULLIF`
+  (which compares as `=` does and returns its first argument as written). Off by default because PG
   *rejects* the pair for a column comparison, but SQL Server / Oracle / MySQL /
   DuckDB / Spark / Calcite (Feldera) all coerce — all three ivm-bench engines do,
   so the benchmark harness turns it on (`dim_account`'s `USING (broker_id)`).

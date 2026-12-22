@@ -119,9 +119,9 @@ internal static class TypedBuiltinScalarFunctions
         // (a BIGINT beside a DOUBLE is compared as DOUBLE but returned exactly).
         var xLocal = Expression.Variable(x.Type, "x");
         var yLocal = Expression.Variable(y.Type, "y");
-        var common = BuiltinScalarFunctions.NullIfComparisonType(a.Type, b.Type);
-        var xC = Lift(TypedExpressionCompiler.StrictCast(new ResolvedCast(a, common), xLocal));
-        var yC = Lift(TypedExpressionCompiler.StrictCast(new ResolvedCast(b, common), yLocal));
+        var (xCast, yCast) = BuiltinScalarFunctions.NullIfComparison(fn);
+        var xC = Lift(TypedExpressionCompiler.StrictCast(xCast, xLocal));
+        var yC = Lift(TypedExpressionCompiler.StrictCast(yCast, yLocal));
         var equal = Expression.AndAlso(
             Expression.AndAlso(
                 Expression.Property(xC, nameof(Nullable<int>.HasValue)),

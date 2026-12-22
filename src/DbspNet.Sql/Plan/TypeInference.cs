@@ -96,7 +96,15 @@ internal static class TypeInference
         };
     }
 
-    public static SqlType CommonComparableType(SqlType a, SqlType b)
+    public static SqlType CommonComparableType(SqlType a, SqlType b) =>
+        CommonComparableType(a, b, NumericStringCoercionMode.Enabled);
+
+    /// <summary>
+    /// <see cref="CommonComparableType(SqlType, SqlType)"/> with numeric-string coercion given, not
+    /// read from <see cref="NumericStringCoercionMode"/>: for a caller that runs after
+    /// <c>SqlProgram.Resolve</c> has restored the thread's switch.
+    /// </summary>
+    public static SqlType CommonComparableType(SqlType a, SqlType b, bool numericStringCoercion)
     {
         // An untyped NULL is comparable to anything and adopts the peer type
         // (nullable). Two untyped NULLs stay untyped.
@@ -174,7 +182,7 @@ internal static class TypeInference
         // the string to the numeric type. Opt in via NumericStringCoercionMode
         // (used by ivm-bench's dim_account USING(broker_id)). MaybeCast then casts
         // the string operand — a non-numeric string fails on the runtime parse.
-        if (NumericStringCoercionMode.Enabled)
+        if (numericStringCoercion)
         {
             if (IsNumeric(a) && IsString(b))
             {
