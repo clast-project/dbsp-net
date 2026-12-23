@@ -830,7 +830,9 @@ reflect that shape, not a backlog.
   `ScanPlan.ColumnLateness`; `MonotonicityAnalyzer`
   (`DbspNet.Sql/Plan/MonotonicityAnalyzer.cs`) propagates monotonicity through
   filters / projections / equi-joins (a join key, an outer join's preserved
-  key included, is bounded by both sides' frontiers) / group keys / set ops —
+  key included, is bounded by both sides' frontiers, as is the match key of a
+  semi-join, anti-join or correlated scalar subquery) / the partition key and
+  some order keys of a window / group keys / set ops —
   including monotone scalar functions (`date_trunc`, `dateadd`) and
   forward-shift arithmetic (`ts + interval`), carrying a frontier transform so a
   `date_trunc` group key is GC'd against the truncated bound; a per-column
@@ -840,6 +842,9 @@ reflect that shape, not a backlog.
   their spine siblings) garbage-collect sub-frontier trace state. GC reduces
   state, never output. The frontier source is persisted across snapshot. See
   ARCHITECTURE.md *LATENESS / bounded-history trace GC* and `README.md`.
+  Not bounded: a `GROUP BY` on a `LATENESS` column above a `LEAD`, an
+  uncorrelated scalar subquery, or a temporal filter with no disappear bound on
+  that column. Rows of an old key still change there.
   Deferred follow-ons: duration-literal sugar (`'1' HOUR`) and a first-class
   `INTERVAL` type (the bound is written today as a plain integer in native
   units); GC on the typed-row fast path (`LATENESS` forces the structural

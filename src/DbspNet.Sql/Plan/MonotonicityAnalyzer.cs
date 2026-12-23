@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Collections.Generic;
 using System.Linq;
+using DbspNet.Core.Operators.Stateful;
 using DbspNet.Sql.Expressions;
 using DbspNet.Sql.Parser.Ast;
 using DbspNet.Sql.TypeSystem;
@@ -99,6 +100,11 @@ public sealed class MonotonicityInfo
 /// when it is provably non-decreasing with a known frontier; everything
 /// unproven is left unmarked (no GC, always correct). A false positive would
 /// collect live state and corrupt output, so every rule is conservative.</para>
+/// <para>The bound is on the <em>changes</em>: a mark says that no later step
+/// inserts or deletes an output row whose value is below the frontier. An operator
+/// may change the output row of an old input row when another row, or the clock,
+/// moves (an outer or semi-join, a window, a scalar subquery, a temporal filter).
+/// Such an operator keeps the mark only of a column that bounds those changes too.</para>
 /// <para>Run this on the final (post-optimizer) plan that will be compiled.</para>
 /// </remarks>
 public static class MonotonicityAnalyzer
@@ -198,16 +204,17 @@ public static class MonotonicityAnalyzer
 
             case TemporalFilterPlan tf:
             {
-                // Schema is the input's; monotonicity passes through. A disappear
-                // (upper) bound additionally means the advancing clock bounds the
-                // time-key column from below — rows whose key falls below
-                // clock − offset are expired and never re-emitted — so mark that
-                // column monotone, whatever the input is: the bound comes from the
-                // clock alone. Its source is the filter's window
-                // (TemporalSource); PlanToCircuit registers the matching clock-driven
-                // frontier so downstream GROUP BY / join / DISTINCT can GC.
-                var input = Visit(tf.Input, memo);
-                var cols = (MonotoneColumn?[])input.Clone();
+                // The advancing clock alone brings an old row into the window or
+                // takes it out, however far the input's frontiers have moved, so
+                // the input's marks do not hold here (#131). With a disappear
+                // (upper) bound the clock itself bounds the time-key column from
+                // below — rows whose key falls below clock − offset are expired and
+                // never re-emitted — so mark that column monotone, whatever the
+                // input is. Its source is the filter's window (TemporalSource);
+                // PlanToCircuit registers the matching clock-driven frontier so
+                // downstream GROUP BY / join / DISTINCT can GC.
+                Visit(tf.Input, memo);
+                var cols = new MonotoneColumn?[tf.Schema.Count];
                 if (TemporalSourceOf(tf) is { } source && source.Column < cols.Length)
                 {
                     // Mark the *source* column monotone (identity transform); the
@@ -257,42 +264,52 @@ public static class MonotonicityAnalyzer
                 return Visit(d.Input, memo);
 
             case DifferencePlan diff:
-                return Visit(diff.Left, memo);
+                return ComputeDifference(diff, memo);
 
             case CteScanPlan c:
                 // Same arity as the CTE plan (qualifier-only schema differences).
                 return ResizeTo(Visit(c.Cte.Plan, memo), c.Schema.Count);
 
             case ScalarSubqueryJoinPlan s:
-                // Input columns pass through; appended subquery columns are null.
-                return ResizeTo(Visit(s.Input, memo), s.Schema.Count);
+                // A change of a subquery's value re-emits every input row, however
+                // old: no column is bounded.
+                Visit(s.Input, memo);
+                foreach (var subquery in s.Subqueries)
+                {
+                    Visit(subquery, memo);
+                }
+
+                return new MonotoneColumn?[s.Schema.Count];
 
             case SemiJoinPlan sj:
-                // Semi-join's output schema is the input's, unchanged — the
-                // subquery side is consumed by the match. Outer monotonicity
-                // carries through.
-                return Visit(sj.Input, memo);
+                return ComputeSubqueryMatch(sj.Input, sj.Subquery, sj.EquiKeys, sj.Schema.Count, memo);
 
             case CorrelatedScalarSubqueryJoinPlan csp:
-                // Input columns pass through; the appended scalar column is
-                // non-monotone (LEFT JOIN — value can become NULL or change
-                // arbitrarily as the inner aggregate updates).
-                return ResizeTo(Visit(csp.Input, memo), csp.Schema.Count);
+                // The appended scalar column is non-monotone.
+                return ComputeSubqueryMatch(csp.Input, csp.Subquery, csp.CorrelationKeys, csp.Schema.Count, memo);
 
             // Recursion + frontier is unsolved here; conservatively not monotone.
             case RecursiveCtePlan r:
                 return new MonotoneColumn?[r.Schema.Count];
 
             case WindowAggregatePlan wa:
-                // Base (input) columns pass through unchanged — including a
-                // monotone ORDER BY key, which the operator GCs against and which
-                // a downstream operator can keep GCing. The appended window-result
-                // columns are non-monotone.
-                return ResizeTo(Visit(wa.Input, memo), wa.Schema.Count);
+                // Every ordered frame ends at the current row, so a changed row
+                // changes the results of the rows that sort at or after it: with
+                // an ascending key, rows whose key is no smaller. A partition-wide
+                // frame has no order key.
+                return ComputeWindow(
+                    wa.Input, wa.PartitionKeys, wa.OrderKey is { Descending: false } key ? key.Expression : null, wa.Schema.Count, memo);
 
             case WindowOffsetPlan wo:
-                // Base columns pass through; appended LAG/LEAD columns are non-monotone.
-                return ResizeTo(Visit(wo.Input, memo), wo.Schema.Count);
+            {
+                // LAG reads an earlier row of the order, LEAD a later one, so a
+                // changed row changes only rows on the other side of it. FIRST_VALUE
+                // and LAST_VALUE read across the whole partition.
+                var first = wo.OrderKeys[0];
+                var reads = first.Descending ? OffsetKind.Lead : OffsetKind.Lag;
+                return ComputeWindow(
+                    wo.Input, wo.PartitionKeys, wo.Functions.All(f => f.Kind == reads) ? first.Expression : null, wo.Schema.Count, memo);
+            }
 
             default:
                 return new MonotoneColumn?[node.Schema.Count];
@@ -497,6 +514,88 @@ public static class MonotonicityAnalyzer
         }
 
         return cols;
+    }
+
+    /// <summary>
+    /// A semi-join, anti-join or correlated scalar subquery. A change of the subquery at key k
+    /// changes the output of the input rows of key k, so, as for an outer join's preserved key, an
+    /// input column keeps its mark only as an equi-key that is monotone on both sides, bounded by
+    /// both. Any other input column pairs with arbitrarily old rows.
+    /// </summary>
+    private static MonotoneColumn?[] ComputeSubqueryMatch(
+        LogicalPlan input, LogicalPlan subquery, IReadOnlyList<SemiJoinEqui> equiKeys, int width, AnalysisMemo memo)
+    {
+        var outer = Visit(input, memo);
+        var inner = Visit(subquery, memo);
+        var cols = new MonotoneColumn?[width];
+        foreach (var eq in equiKeys)
+        {
+            if (eq.OuterKey is ResolvedColumn rc
+                && outer[rc.Index] is { FrontierTransform: null } o
+                && inner[eq.InnerColumnIndex] is { FrontierTransform: null } i)
+            {
+                cols[rc.Index] = new MonotoneColumn(Union(o.Sources, i.Sources), null);
+            }
+        }
+
+        return cols;
+    }
+
+    /// <summary>
+    /// A − B changes when either side does, and a row of B is a whole output row: a column is
+    /// monotone when it is on both sides, bounded by both.
+    /// </summary>
+    private static MonotoneColumn?[] ComputeDifference(DifferencePlan diff, AnalysisMemo memo)
+    {
+        var left = Visit(diff.Left, memo);
+        var right = Visit(diff.Right, memo);
+        var cols = new MonotoneColumn?[diff.Schema.Count];
+        for (var i = 0; i < cols.Length; i++)
+        {
+            if (left[i] is { FrontierTransform: null } l && right[i] is { FrontierTransform: null } r)
+            {
+                cols[i] = new MonotoneColumn(Union(l.Sources, r.Sources), null);
+            }
+        }
+
+        return cols;
+    }
+
+    /// <summary>
+    /// A window: a changed input row changes the results of other rows of its partition. A partition
+    /// key has the same value in all of them, so it keeps its mark. So does
+    /// <paramref name="boundingKey"/>, the first order key when the window changes only rows whose
+    /// key is no smaller than the changed row's (null when it does not). Any other column may be
+    /// arbitrarily old in the rows it changes, and the appended results are non-monotone.
+    /// </summary>
+    private static MonotoneColumn?[] ComputeWindow(
+        LogicalPlan input,
+        IReadOnlyList<ResolvedExpression> partitionKeys,
+        ResolvedExpression? boundingKey,
+        int width,
+        AnalysisMemo memo)
+    {
+        var source = Visit(input, memo);
+        var cols = new MonotoneColumn?[width];
+        foreach (var key in partitionKeys)
+        {
+            Keep(key);
+        }
+
+        if (boundingKey is not null)
+        {
+            Keep(boundingKey);
+        }
+
+        return cols;
+
+        void Keep(ResolvedExpression key)
+        {
+            if (key is ResolvedColumn rc)
+            {
+                cols[rc.Index] = source[rc.Index];
+            }
+        }
     }
 
     private static MonotoneColumn?[] ComputeUnion(

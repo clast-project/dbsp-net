@@ -109,7 +109,7 @@ public class OuterJoinLatenessTests
         Assert.True(expected.Equals(actual), $"{name} on {path}: expected {expected}, got {actual}");
     }
 
-    private static LogicalPlan Plan(string[] ddl, string sql)
+    internal static LogicalPlan Plan(string[] ddl, string sql)
     {
         var resolver = new Resolver(new Catalog());
         foreach (var s in ddl)
@@ -120,9 +120,12 @@ public class OuterJoinLatenessTests
         return ((SelectPlan)resolver.Resolve(Parser.ParseStatement(sql))).Query;
     }
 
-    private static ZSet<StructuralRow, Z64> Batch(string[] ddl, string sql, InputEvent[][] ticks)
+    private static ZSet<StructuralRow, Z64> Batch(string[] ddl, string sql, InputEvent[][] ticks) =>
+        Batch(ddl, sql, ticks.SelectMany(t => t).ToList());
+
+    /// <summary>The batch answer over <paramref name="events"/>, which leaves the late rows out.</summary>
+    internal static ZSet<StructuralRow, Z64> Batch(string[] ddl, string sql, IReadOnlyList<InputEvent> events)
     {
-        var events = ticks.SelectMany(t => t).ToList();
         var tables = new Dictionary<string, ZSet<StructuralRow, Z64>>(StringComparer.Ordinal)
         {
             ["a"] = IncrementalOracle.NetTable(events, "a"),
@@ -133,7 +136,7 @@ public class OuterJoinLatenessTests
             Plan(ddl, sql), new BatchEvalContext(tables, new Dictionary<CteRef, ZSet<StructuralRow, Z64>>()));
     }
 
-    private static ZSet<StructuralRow, Z64> Run(string[] ddl, string sql, InputEvent[][] ticks, StepPath path)
+    internal static ZSet<StructuralRow, Z64> Run(string[] ddl, string sql, InputEvent[][] ticks, StepPath path)
     {
         var spine = new CompileOptions { TraceFamily = TraceFamily.Spine };
         var outputs = new HashSet<string>(StringComparer.Ordinal) { "v" };
