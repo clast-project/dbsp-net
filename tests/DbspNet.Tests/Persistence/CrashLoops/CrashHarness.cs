@@ -721,8 +721,9 @@ internal sealed class CrashLoopException(string message) : Exception(message);
 /// A small real volume for the full-disk test, made without root where the platform allows: a disk
 /// image on macOS (<c>hdiutil</c>), a tmpfs on Linux when <c>sudo -n</c> works (as on the GitHub
 /// runners). Null where neither does. Disposal unmounts it (retrying, then forcing) and deletes its
-/// directory, never through a mount that is still there; directories an earlier run left behind (a
-/// killed test host, a detach that failed) are swept when the next volume is made.
+/// directory, never through a mount that is still there. Volumes are made in this user's private root
+/// (<see cref="PrivateRoot"/>), and what an earlier run left there (a killed test host, a detach that
+/// failed) is swept when the next volume is made.
 /// </summary>
 internal sealed class SmallVolume : IDisposable
 {
@@ -731,12 +732,7 @@ internal sealed class SmallVolume : IDisposable
     // A volume's directory this old is no running test's: the full-disk tests hold one for minutes.
     private static readonly TimeSpan StaleAfter = TimeSpan.FromHours(12);
 
-    /// <summary>The file in a volume's directory naming the user who made it: the sweep releases only its own user's
-    /// volumes (on Linux the temp folder is shared, and the release unmounts with sudo).</summary>
-    internal const string OwnerFile = "owner";
-
-    /// <summary>What <see cref="OwnerFile"/> holds for volumes this user makes.</summary>
-    internal static string Owner => System.Environment.UserName;
+    private const UnixFileMode OwnerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
 
     private SmallVolume(string mount) => Mount = mount;
 
@@ -744,10 +740,16 @@ internal sealed class SmallVolume : IDisposable
 
     public static SmallVolume? TryCreate(int mib, out string why)
     {
-        SweepStale(Path.GetTempPath(), DateTime.UtcNow);
-        var dir = Path.Combine(Path.GetTempPath(), Prefix + Guid.NewGuid().ToString("N")[..12]);
+        // In this user's private root, swept of what earlier runs left; without one (not made, or not safe), in the
+        // temp folder, unswept.
+        var root = PrivateRoot(Path.GetTempPath());
+        if (root is not null)
+        {
+            SweepStale(root, DateTime.UtcNow);
+        }
+
+        var dir = Path.Combine(root ?? Path.GetTempPath(), Prefix + Guid.NewGuid().ToString("N")[..12]);
         Directory.CreateDirectory(dir);
-        File.WriteAllText(Path.Combine(dir, OwnerFile), Owner);
         var mount = Path.Combine(dir, "mnt");
         Directory.CreateDirectory(mount);
         if (OperatingSystem.IsMacOS())
@@ -853,17 +855,57 @@ internal sealed class SmallVolume : IDisposable
         return true;
     }
 
-    /// <summary>Releases the volumes earlier runs of this user left in <paramref name="temp"/>: directories whose
-    /// <see cref="OwnerFile"/> names <see cref="Owner"/>, older than <see cref="StaleAfter"/> at <paramref name="now"/>
-    /// by their last write (set when their entries were made, with the volume; creation times are not kept
-    /// everywhere). A directory that fails (another test host releasing it, one not readable) is passed over and the
-    /// sweep goes on, in name order. Returns how many it released.</summary>
-    internal static int SweepStale(string temp, DateTime now)
+    /// <summary>
+    /// This user's directory for volumes in <paramref name="temp"/> (<c>dbspnet-vols-&lt;user&gt;</c>), made owner-only,
+    /// or null where there is none to trust (Windows, which makes no volume; or a path that is a link, is open to
+    /// others, or is not writable). The temp folder can be shared (Linux <c>/tmp</c>), and the sweep unmounts with
+    /// sudo and deletes: it trusts only a directory no one else can have put anything in. A directory that is not a
+    /// link, has mode 0700 and that this process can write in is its user's (or root's).
+    /// </summary>
+    internal static string? PrivateRoot(string temp)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return null;
+        }
+
+        var user = string.Concat(System.Environment.UserName.Select(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' ? c : '_'));
+        var root = Path.Combine(temp, "dbspnet-vols-" + user);
+        try
+        {
+            if (!Directory.Exists(root))
+            {
+                Directory.CreateDirectory(root, OwnerOnly); // fails, as it should, on a dangling link or a file
+            }
+
+            var info = new DirectoryInfo(root);
+            if (info.LinkTarget is not null || info.UnixFileMode != OwnerOnly)
+            {
+                return null;
+            }
+
+            var probe = Path.Combine(root, ".probe-" + Guid.NewGuid().ToString("N"));
+            File.WriteAllBytes(probe, []);
+            File.Delete(probe);
+            return root;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Releases the volumes earlier runs left in <paramref name="root"/> (a <see cref="PrivateRoot"/>):
+    /// directories older than <see cref="StaleAfter"/> at <paramref name="now"/> by their last write (set when their
+    /// entries were made, with the volume; creation times are not kept everywhere). One that cannot be released is
+    /// passed over and the sweep goes on, in name order. Returns how many it released. <paramref name="wait"/> stands
+    /// in for the release's backoff (tests).</summary>
+    internal static int SweepStale(string root, DateTime now, Action<int>? wait = null)
     {
         string[] dirs;
         try
         {
-            dirs = Directory.GetDirectories(temp, Prefix + "*");
+            dirs = Directory.GetDirectories(root, Prefix + "*");
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -876,16 +918,14 @@ internal sealed class SmallVolume : IDisposable
         {
             try
             {
-                if (now - Directory.GetLastWriteTimeUtc(dir) > StaleAfter
-                    && File.ReadAllText(Path.Combine(dir, OwnerFile)) == Owner
-                    && Release(dir, out _))
+                if (now - Directory.GetLastWriteTimeUtc(dir) > StaleAfter && Release(dir, out _, wait: wait))
                 {
                     released++;
                 }
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
-                // No owner file (not one of ours, or made before it was written), or gone or unreadable meanwhile.
+                // Gone or unreadable meanwhile: the next sweep tries again.
             }
         }
 

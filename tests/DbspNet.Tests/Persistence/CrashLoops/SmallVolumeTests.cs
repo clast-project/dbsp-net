@@ -6,8 +6,8 @@ namespace DbspNet.Tests.Persistence.CrashLoops;
 
 /// <summary>
 /// The full-disk test's volume cleanup, on plain directories (no image or mount needed): disposal deletes a volume's
-/// directory, and making a volume sweeps the directories earlier runs left behind once they are stale, keeping
-/// recent ones (another test host may be using them).
+/// directory, and making a volume sweeps the directories earlier runs left behind in this user's private root once
+/// they are stale, keeping recent ones (another test host may be using them).
 /// </summary>
 public sealed class SmallVolumeTests : IDisposable
 {
@@ -45,36 +45,83 @@ public sealed class SmallVolumeTests : IDisposable
         Assert.True(Directory.Exists(other));
     }
 
-    // The temp folder can be shared (Linux /tmp): a volume another user made, or one with no owner file, is not
-    // released, however old.
+    // The temp folder can be shared (Linux /tmp): volumes go in this user's own directory, made owner-only, and the
+    // sweep runs only there. One that is open to others, or is a link, is not trusted.
     [Fact]
-    public void SweepStale_ReleasesOnlyThisUsersVolumes()
+    public void PrivateRoot_IsOwnerOnly_AndReused()
     {
-        var now = DateTime.UtcNow;
-        var theirs = Leftover("dbspnet-vol-111111111111", now.AddHours(-48), owner: SmallVolume.Owner + "-not");
-        var unmarked = Leftover("dbspnet-vol-222222222222", now.AddHours(-48), owner: null);
-        var ours = Leftover("dbspnet-vol-333333333333", now.AddHours(-48));
+        if (OperatingSystem.IsWindows())
+        {
+            return; // no volumes there
+        }
 
-        Assert.Equal(1, SmallVolume.SweepStale(_temp, now));
-        Assert.True(Directory.Exists(theirs));
-        Assert.True(Directory.Exists(unmarked));
-        Assert.False(Directory.Exists(ours));
+        var root = SmallVolume.PrivateRoot(_temp);
+        Assert.NotNull(root);
+        Assert.StartsWith(Path.Combine(_temp, "dbspnet-vols-"), root, StringComparison.Ordinal);
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, new DirectoryInfo(root).UnixFileMode);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(root)); // the write probe is gone
+        Assert.Equal(root, SmallVolume.PrivateRoot(_temp));
     }
 
-    // A candidate that fails (here an owner "file" that is a directory, unreadable as text) is passed over: the
+    [Theory]
+    [InlineData("open")]
+    [InlineData("link")]
+    [InlineData("file")]
+    public void PrivateRoot_TrustsNoDirectoryOthersCouldHaveMade(string kind)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var root = SmallVolume.PrivateRoot(_temp)!;
+        Directory.Delete(root);
+        switch (kind)
+        {
+            case "open":
+                Directory.CreateDirectory(root);
+                File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute | UnixFileMode.OtherRead);
+                break;
+            case "link":
+                var target = Directory.CreateDirectory(Path.Combine(_temp, "elsewhere")).FullName;
+                File.SetUnixFileMode(target, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                Directory.CreateSymbolicLink(root, target);
+                break;
+            default:
+                File.WriteAllText(root, "not a directory");
+                break;
+        }
+
+        Assert.Null(SmallVolume.PrivateRoot(_temp));
+    }
+
+    // A candidate that cannot be released (here a directory whose contents cannot be deleted) is passed over: the
     // sweep goes on to the ones after it (in name order).
     [Fact]
-    public void SweepStale_GoesOnPastACandidateThatFails()
+    public void SweepStale_GoesOnPastACandidateItCannotRelease()
     {
-        var now = DateTime.UtcNow;
-        var broken = Leftover("dbspnet-vol-000000000000", now.AddHours(-48), owner: null);
-        Directory.CreateDirectory(Path.Combine(broken, SmallVolume.OwnerFile));
-        Directory.SetLastWriteTimeUtc(broken, now.AddHours(-48));
-        var later = Leftover("dbspnet-vol-999999999999", now.AddHours(-48));
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
 
-        Assert.Equal(1, SmallVolume.SweepStale(_temp, now));
-        Assert.True(Directory.Exists(broken));
-        Assert.False(Directory.Exists(later));
+        var now = DateTime.UtcNow;
+        var stuck = Leftover("dbspnet-vol-000000000000", now.AddHours(-48));
+        var locked = Path.Combine(stuck, "mnt");
+        File.WriteAllText(Path.Combine(locked, "kept"), "x");
+        File.SetUnixFileMode(locked, UnixFileMode.UserRead | UnixFileMode.UserExecute); // its entries cannot be removed
+        Directory.SetLastWriteTimeUtc(stuck, now.AddHours(-48));
+        var later = Leftover("dbspnet-vol-999999999999", now.AddHours(-48));
+        try
+        {
+            Assert.Equal(1, SmallVolume.SweepStale(_temp, now, wait: _ => { }));
+            Assert.True(Directory.Exists(stuck));
+            Assert.False(Directory.Exists(later));
+        }
+        finally
+        {
+            File.SetUnixFileMode(locked, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
     }
 
     // A mount query that fails (hdiutil info cannot run, /proc/mounts unreadable) counts as mounted: nothing is
@@ -111,16 +158,12 @@ public sealed class SmallVolumeTests : IDisposable
         Assert.Equal(path, SmallVolume.UnescapeMountField(field));
 
     // A volume's directory as a run leaves it after a detach that worked and a delete that did not: an empty mount
-    // point, the image file and the owner file (this user's by default; null: none).
-    private string Leftover(string name, DateTime created, string? owner = "")
+    // point and the image file.
+    private string Leftover(string name, DateTime created)
     {
         var dir = Path.Combine(_temp, name);
         Directory.CreateDirectory(Path.Combine(dir, "mnt"));
         File.WriteAllBytes(Path.Combine(dir, "vol.dmg"), new byte[16]);
-        if (owner is not null)
-        {
-            File.WriteAllText(Path.Combine(dir, SmallVolume.OwnerFile), owner.Length == 0 ? SmallVolume.Owner : owner);
-        }
 
         Directory.SetLastWriteTimeUtc(dir, created); // entries added or removed set it: about when the volume was made
         return dir;
