@@ -246,8 +246,8 @@ expect  = "killed"
 [[mutant]]
 id      = "verify-wal-without-manifest-ok"
 file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
-find    = "if (!all.Contains(Pointer) && segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0)) is { } segment)"
-replace = "if (Environment.ProcessorCount < 0 && segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0)) is { } segment)"
+find    = "if (!all.Contains(Pointer) && segments.FirstOrDefault(p => MayHoldWalInput(p, sizes[p])) is { } segment)"
+replace = "if (Environment.ProcessorCount < 0 && segments.FirstOrDefault(p => MayHoldWalInput(p, sizes[p])) is { } segment)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.EveryFlippedByte_InAWal"
 expect  = "killed"
 
@@ -256,16 +256,16 @@ expect  = "killed"
 [[mutant]]
 id      = "verify-wal-leftover-with-bytes-ok"
 file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
-find    = "segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0))"
-replace = "segments.FirstOrDefault(p => !(SegmentId(p) == 0))"
+find    = "IsWalSegment(path) && !(SegmentId(path) == 0 && size == 0)"
+replace = "IsWalSegment(path) && !(SegmentId(path) == 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.Verify_AFirstStartStoppedBeforeItsManifest"
 expect  = "killed"
 
 [[mutant]]
 id      = "verify-wal-leftover-past-segment-0-ok"
 file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
-find    = "segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0))"
-replace = "segments.FirstOrDefault(p => !(sizes[p] == 0))"
+find    = "IsWalSegment(path) && !(SegmentId(path) == 0 && size == 0)"
+replace = "IsWalSegment(path) && !(size == 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.Verify_AFirstStartStoppedBeforeItsManifest"
 expect  = "killed"
 

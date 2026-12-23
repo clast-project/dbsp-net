@@ -332,9 +332,10 @@ snapshot it starts from gets every check above. The tick journal likewise holds 
 **Policy (decided 2026-12-21; replaces that of 2026-12-11).**
 
 - *Builds between releases*, and everything before the first release: a build restores the snapshots its
-  own stamp wrote and no other. Nothing is migrated.
+  own stamp wrote and no other. One built after release N may `migrate` N's state, which is then that
+  build's alone.
 - *Releases:* release N+1 restores its own state directly, and release N's only through an explicit
-  `migrate` command (issue #105, section 3; not built yet). Nothing is migrated on the way by, at a restore
+  `migrate` command ("Migrating to the next release", below). Nothing is migrated on the way by, at a restore
   or at the next checkpoint. There is no going back to N once N+1 has written to an external sink.
 - *One release at a time.* Going from N to N+3 means running the `migrate` of N+1, N+2 and N+3 in turn. A
   release does not support several older ones.
@@ -358,8 +359,88 @@ snapshot it starts from gets every check above. The tick journal likewise holds 
    Uncommitted changes make the stamp `commit …+dirty…`, so check it before publishing.
 3. Keep every release's build available for good. An upgrade goes through each release in between, and
    going back needs the old one.
-4. The release notes list which programs the release refuses to migrate and why. An upgrade over several
-   releases can be refused at its last step, so read all of them first.
+4. The release notes list which programs the release refuses to migrate and why (the `StateChanges` of
+   `ThisRelease`). An upgrade over several releases can be refused at its last step, so read all of them
+   first.
+5. Straight after the tag, on `main`: set `ThisRelease.Shipped` to the new release with empty lists, and
+   delete the old entries with the plan switches and old-version readers they used.
+
+### Migrating to the next release
+
+Release N+1 reads release N's checkpoint only through `migrate`. No release exists yet, so today every
+build's `migrate` refuses with "no earlier release".
+
+**What the operator does.**
+
+1. On N, wait for the batch, then `POST /checkpoint`. The default policy checkpoints every 60 s and leaves
+   the batches since then in the journal alone, and `migrate` refuses a journal with batches past the
+   checkpoint: it says which source versions were read, not what N made of them. The call returns when the
+   checkpoint is committed and cleaned up. It answers with an error during a deploy, a batch, a recovery or
+   another checkpoint, and for a program with no `snapshotDir`; while it runs the other calls are refused. It
+   is also refused while a sink may be behind the engine: after a batch that failed before all its outputs
+   were written, until another batch succeeds. After a restart or a recovery it is not: the first batch then
+   writes every output whole, whatever was checkpointed before it.
+2. Stop N.
+3. With N+1, under the same `DBSPNET_*` settings:
+
+       DbspNet.Server migrate <program.json> <old-dir> <new-dir> [--check]
+
+   `<program.json>` is the body the program was deployed with. `<new-dir>` must not exist (inside a mounted
+   volume, name a new subdirectory). `--check` does everything but write. Exit code 0: migrated; 1: refused
+   or failed, each reason on its own line, and nothing written unless it names what it left; 2: called wrongly.
+4. Deploy on N+1 with `snapshotDir` set to `<new-dir>`. The worker count stays the snapshot's; a deploy
+   re-shards it as any other.
+
+`<old-dir>` is only read, so N can go back to it, until N+1 has written to an external sink.
+
+**What it checks** (`StateMigration`). There is one path whether or not a format changed: load, then save.
+
+- The snapshot carries N's stamp and holds nothing accepted by `DBSPNET_ACCEPT_STAMP`, in every worker's
+  manifest, and every byte of it passes its checksum. An older snapshot in the directory, and a run only it names, is not looked at.
+- Nothing past the checkpoint is left behind: no batch in the journal, and no input in a `WalRecorder`'s log
+  that shares the directory (log segments without a manifest, and input in a segment the log does not count, are refused too). A log kept elsewhere is not seen: end it with `WriteSnapshotAsync`.
+- No listed change to results affects the program.
+- The program, planned *as N planned it*, has the recorded plan fingerprint. So the state is this
+  program's, and every difference in how N+1 plans it is one somebody listed as leaving state alone. The
+  operator and schema fingerprints must match N+1's own plan, as in any restore.
+- The new checkpoint is written beside `<new-dir>`, verified, and renamed into place. A directory without a
+  pointer would deploy as an empty store and silently start over, so a failure leaves none. If the rename
+  cannot be made durable it is undone. If that fails, or cannot be made durable either, the checkpoint is
+  kept and the message says where it is and that it must be deleted. So does the message when what a failed
+  write left cannot be removed.
+- `<new-dir>` is not inside `<old-dir>`, by the directories' identity on disk and not their names. A directory of
+  the store that is a link, or is mounted elsewhere as well, counts there too.
+
+**The list** (`src/DbspNet.Persistence/Migration/ThisRelease.cs`) says what changed since release N. The PR
+that makes a change adds its entry:
+
+| The change | Entry | If it is forgotten |
+|---|---|---|
+| gives other results | `StateChange`: the PR, what changed, and which programs it affects | **wrong state gets through**, unless the plan changed too |
+| plans a program differently, with the same state | `PlanRewrite`: why state is unchanged, and a switch that plans the old way | the programs it touches are refused |
+| gives a plan or expression record a property | `AddedPlanField`: the values that mean what N meant | the programs that use the record are refused |
+| moves the version of `manifest.json` or `parallel.json` | `OldManifest`: how the old JSON becomes the new | everything is refused |
+
+A `StateChange` must say yes when it cannot tell: a program refused in error starts from empty state, one
+passed in error stays wrong. It sees each view's syntax tree and optimized plan. Run files, block sets,
+the journal and the WAL have no hook for an old version yet: a change to a run file or block set must keep
+its old reader, used only while `MigrationRead.Current` is set.
+
+**How it is tested without a second release.**
+
+- `MigrationTests` runs a synthetic pair, 1.0.0 and 1.1.0 (injected stamps and a test's own list): every
+  corpus shape and random programs at one and two workers go on from the migrated store, the old one
+  deleted, exactly as an uninterrupted run; and each refusal leaves the old store byte-identical and writes
+  nothing. `DbspNetEngineTests` does the operator's steps above through the server.
+- `scripts/migration-history.sh` checks real entries against real history. `MigrationHistory` lists #97,
+  #98 and #99 as a release would have, and the script runs the same programs on the build from before them
+  and on this one. Of 42,000 programs 5,780 gave other results, and every one was flagged; 9,931 more were
+  flagged though their results were the same on those inputs. With any one entry removed, the script fails.
+  Run by hand, in about ten seconds.
+- `tests/mutants/migrate.toml` has the must-kill mutants.
+- *Once release N exists*, a nightly should run random programs half-way on N's published build, migrate,
+  finish on `main` and compare with a run of `main` alone. A difference nobody listed fails it. That is the
+  only check that finds a forgotten `StateChange`.
 
 **The corpus.** `tests/checkpoint-corpus/<generation>/` holds one directory per entry, each a store
 as the engine leaves it, and a `generation.json` (its versions and the recipe that wrote it). A
@@ -403,7 +484,8 @@ state survives the change is `migrate`'s question, not the corpus's.
 *Why version 8 is refused.* A version 8 manifest records neither the build nor the query, so nothing can
 tell right state from wrong. Builds since give other results for filters over a FULL JOIN (#97) and for
 correlated scalar subqueries with no matching row (#98), and other columns for `SELECT *` beside a
-`NOT IN`, `IN` or `EXISTS` subquery (#99). A version 8 checkpoint of `WHERE g = 1` also restored into `WHERE g = 2`.
+`NOT IN`, `IN` or `EXISTS` subquery (#99). A query compiled on its own (not a program) counted a row on which
+`COUNT`'s argument fails, as in `COUNT(i / z)`, where the step now fails (#102). A version 8 checkpoint of `WHERE g = 1` also restored into `WHERE g = 2`.
 
 **What the tests require** (`CheckpointCorpusTests`, in every PR run, about a second):
 

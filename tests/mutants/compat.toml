@@ -215,8 +215,8 @@ expect  = "killed"
 [[mutant]]
 id      = "compat-plan-fingerprint-not-checked"
 file    = "src/DbspNet.Persistence/Snapshot.cs"
-find    = "if (manifest.PlanFingerprint != circuit.PlanFingerprint)"
-replace = "if (Environment.ProcessorCount < 0 && manifest.PlanFingerprint != circuit.PlanFingerprint)"
+find    = "if (manifest.PlanFingerprint != (migration is null ? circuit.PlanFingerprint : migration.AcceptedPlan))"
+replace = "if (Environment.ProcessorCount < 0 && manifest.PlanFingerprint != (migration is null ? circuit.PlanFingerprint : migration.AcceptedPlan))"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
 expect  = "killed"
 

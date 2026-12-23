@@ -50,7 +50,7 @@ namespace DbspNet.Persistence;
 /// </remarks>
 public sealed class WalRecorder : IAsyncDisposable, IDisposable
 {
-    private const string ManifestKey = "manifest.json";
+    internal const string ManifestKey = "manifest.json";
 
     private readonly ICompiledCircuit _compiled;
     private readonly ITableFileSystem _fs;

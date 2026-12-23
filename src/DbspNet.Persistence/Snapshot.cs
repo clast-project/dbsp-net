@@ -558,6 +558,7 @@ public static class Snapshot
         }
 
         var manifest = await ReadManifestAsync(circuit, fs, current, cancellationToken, markerChecksum).ConfigureAwait(false);
+        EngineStamp.LogIfAccepted(manifest.Stamp, current);
         var loaded = await LoadDirAsync(circuit, fs, current, manifest, parallelism, cancellationToken).ConfigureAwait(false);
         CheckpointGcMode.AfterLazyRestore();
         return loaded;
@@ -568,12 +569,11 @@ public static class Snapshot
     /// <summary>
     /// Read the manifest under <paramref name="dir"/> and check it against <paramref name="circuit"/>
     /// (schema version, release stamp, plan, operator and schema fingerprints, operator count), restoring
-    /// nothing. <paramref name="logAccepted"/>: log a stamp the override accepts (one worker of a parallel
-    /// snapshot speaks for all).
+    /// nothing. The caller logs a stamp the override accepted (<see cref="EngineStamp.LogIfAccepted"/>), once
+    /// its own checks have passed too.
     /// </summary>
     internal static async ValueTask<SnapshotManifest> ReadManifestAsync(
-        RootCircuit circuit, ITableFileSystem fs, string dir, CancellationToken cancellationToken, ulong? expectedChecksum = null,
-        bool logAccepted = true)
+        RootCircuit circuit, ITableFileSystem fs, string dir, CancellationToken cancellationToken, ulong? expectedChecksum = null)
     {
         var manifestKey = dir + "/" + ManifestFile;
         if (!await fs.ExistsAsync(manifestKey, cancellationToken).ConfigureAwait(false))
@@ -587,12 +587,19 @@ public static class Snapshot
         var (manifest, _) = await SnapshotManifest.ReadCheckedAsync(fs, manifestKey, expectedChecksum, cancellationToken).ConfigureAwait(false);
         manifest.EnsureSchemaVersion();
 
-        if (EngineStamp.EnsureAccepted(manifest.Stamp, dir) && logAccepted)
+        // `migrate` has checked the program against the release that wrote this (StateMigration), and every
+        // manifest must be that release's, for that program.
+        var migration = Migration.MigrationRead.Current;
+        if (migration is not null)
         {
-            EngineStamp.LogAccepted(manifest.Stamp!, dir);
+            migration.EnsureStamp(manifest, dir);
+        }
+        else
+        {
+            EngineStamp.EnsureAccepted(manifest.Stamp, dir);
         }
 
-        if (manifest.PlanFingerprint != circuit.PlanFingerprint)
+        if (manifest.PlanFingerprint != (migration is null ? circuit.PlanFingerprint : migration.AcceptedPlan))
         {
             throw new InvalidDataException(
                 $"snapshot plan fingerprint mismatch: snapshot '{dir}' holds the state of another query, or of this " +
@@ -654,7 +661,8 @@ public static class Snapshot
         circuit.RestoreLogicalTime(manifest.LogicalTime);
 
         // Another build's state, restored by the override, stays marked as such in every later snapshot.
-        circuit.AcceptedStamps = manifest.Stamp is { } stamp && stamp != EngineStamp.Current
+        // Migrated state is this build's from here on.
+        circuit.AcceptedStamps = Migration.MigrationRead.Current is not null ? [] : manifest.Stamp is { } stamp && stamp != EngineStamp.Current
             ? [.. (manifest.AcceptedStamps ?? []).Where(s => s != stamp), stamp]
             : manifest.AcceptedStamps ?? [];
 

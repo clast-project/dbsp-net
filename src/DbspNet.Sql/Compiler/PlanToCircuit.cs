@@ -783,6 +783,7 @@ public static partial class PlanToCircuit
         {
             ErrorInput = errorInput,
             ErrorSink = errors,
+            Plans = prepared,
         };
     }
 

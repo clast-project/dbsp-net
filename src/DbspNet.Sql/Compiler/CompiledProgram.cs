@@ -39,6 +39,10 @@ public sealed class CompiledProgram : ICompiledCircuit
     /// program compiled from plans directly.</summary>
     internal Func<CompiledProgram>? Rebuild { get; set; }
 
+    /// <summary>The views compiled in and their optimized plans, in dependency order: what the plan
+    /// fingerprint covers, and what <c>migrate</c>'s checks read.</summary>
+    internal IReadOnlyList<(ProgramView View, LogicalPlan Optimized)> Plans { get; init; } = [];
+
     /// <summary>Input handle per source (<c>CREATE TABLE</c>) — push INSERT/DELETE deltas.</summary>
     public IReadOnlyDictionary<string, TableInput> Inputs { get; }
 

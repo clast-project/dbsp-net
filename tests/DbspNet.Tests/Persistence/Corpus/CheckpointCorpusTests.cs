@@ -318,7 +318,7 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
             async () => await Snapshot.ReadAsync(CheckpointCorpus.Mixed.Compile().Circuit, store));
         foreach (var part in new[]
                  {
-                     "schema version 8", "FULL JOIN (#97)", "correlated scalar subqueries with no matching row (#98)", "NOT IN, IN or EXISTS subquery (#99)",
+                     "schema version 8", "FULL JOIN (#97)", "correlated scalar subqueries with no matching row (#98)", "NOT IN, IN or EXISTS subquery (#99)", "COUNT(i / z) (#102)",
                      "did not notice a changed predicate, projection or constant", CheckpointCorpus.RefusalText,
                  })
         {

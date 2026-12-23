@@ -78,7 +78,7 @@ internal static class PlanFingerprint
     private static string Hash(string text) =>
         XxHash3.HashToUInt64(Encoding.UTF8.GetBytes(text)).ToString("x16", CultureInfo.InvariantCulture);
 
-    private static PropertyInfo[] PropertiesOf(Type type) => Properties.GetOrAdd(type, static t =>
+    internal static PropertyInfo[] PropertiesOf(Type type) => Properties.GetOrAdd(type, static t =>
     [
         .. t.GetProperties(BindingFlags.Public | BindingFlags.Instance)
             .Where(static p => p.GetIndexParameters().Length == 0 && p.Name != nameof(ProjectionItem.Qualifier))
@@ -214,8 +214,14 @@ internal static class PlanFingerprint
             _text.Append(type.Name).Append('{');
             foreach (var property in PropertiesOf(type))
             {
+                var value = property.GetValue(node);
+                if (EarlierPlans.Omits(type, property.Name, value))
+                {
+                    continue;
+                }
+
                 _text.Append(property.Name).Append('=');
-                Value(property.GetValue(node));
+                Value(value);
             }
 
             _text.Append('}');

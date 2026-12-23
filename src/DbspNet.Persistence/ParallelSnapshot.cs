@@ -325,7 +325,7 @@ public static class ParallelSnapshot
         var workerManifests = new SnapshotManifest[replicas.Count];
         for (var w = 0; w < replicas.Count; w++)
         {
-            var m = await Snapshot.ReadManifestAsync(replicas[w], fs, WorkerDir(current, w), cancellationToken, manifest.WorkerChecksum(current, w), logAccepted: w == 0)
+            var m = await Snapshot.ReadManifestAsync(replicas[w], fs, WorkerDir(current, w), cancellationToken, manifest.WorkerChecksum(current, w))
                 .ConfigureAwait(false);
             if (m.Tick != manifest.Tick)
             {
@@ -336,6 +336,8 @@ public static class ParallelSnapshot
 
             workerManifests[w] = m;
         }
+
+        EngineStamp.LogIfAccepted(workerManifests[0].Stamp, current);
 
         // The replicas are already W-way concurrent, so each one restores its own operators with a
         // SHARE of Snapshot.DefaultRestoreParallelism rather than all of it: the product is what
@@ -519,6 +521,7 @@ public sealed record ParallelSnapshotManifest(
             throw;
         }
 
+        json = Migration.MigrationRead.Upgrade(Migration.ManifestFormat.Parallel, CurrentSchemaVersion, json);
         var manifest = JsonSerializer.Deserialize<ParallelSnapshotManifest>(json.Span, JsonOptions)
             ?? throw new InvalidDataException($"parallel snapshot manifest at '{key}' is empty");
 

@@ -56,17 +56,40 @@ public static class CheckpointVerifier
 
     /// <summary>Check <paramref name="fs"/>. With <paramref name="quick"/>, manifests, run footers
     /// and cross-references only: no op file or run block is read.</summary>
-    public static async ValueTask<VerifyReport> VerifyAsync(
-        ITableFileSystem fs, bool quick = false, CancellationToken cancellationToken = default)
+    public static ValueTask<VerifyReport> VerifyAsync(
+        ITableFileSystem fs, bool quick = false, CancellationToken cancellationToken = default) =>
+        VerifyAsync(fs, quick, currentOnly: false, cancellationToken);
+
+    /// <summary>Check only the committed snapshot and what it names: not an older snapshot, a run only an
+    /// older one names, or the journal.</summary>
+    internal static ValueTask<VerifyReport> VerifyCurrentAsync(ITableFileSystem fs, CancellationToken cancellationToken) =>
+        VerifyAsync(fs, quick: false, currentOnly: true, cancellationToken);
+
+    private static async ValueTask<VerifyReport> VerifyAsync(
+        ITableFileSystem fs, bool quick, bool currentOnly, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fs);
         var report = new VerifyReport();
         var all = new List<string>();
         var sizes = new Dictionary<string, long>(StringComparer.Ordinal);
-        await foreach (var e in fs.ListAsync(string.Empty, cancellationToken).ConfigureAwait(false))
+        async Task List(string prefix)
         {
-            all.Add(e.Path);
-            sizes[e.Path] = e.Size;
+            await foreach (var e in fs.ListAsync(prefix, cancellationToken).ConfigureAwait(false))
+            {
+                all.Add(e.Path);
+                sizes[e.Path] = e.Size;
+            }
+        }
+
+        if (currentOnly && await Snapshot.TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false) is var (committed, _))
+        {
+            // Nothing else is even listed: what cannot be read there does not matter here.
+            all.Add(Pointer);
+            await List(committed + "/").ConfigureAwait(false);
+        }
+        else
+        {
+            await List(string.Empty).ConfigureAwait(false);
         }
 
         if (all.Contains("manifest.json") && !all.Contains(Pointer))
@@ -82,7 +105,7 @@ public static class CheckpointVerifier
         // recorded, and the next start begins fresh over them: a note, and the rest of the store is
         // still checked.
         var segments = all.Where(IsWalSegment).ToList();
-        if (!all.Contains(Pointer) && segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0)) is { } segment)
+        if (!all.Contains(Pointer) && segments.FirstOrDefault(p => MayHoldWalInput(p, sizes[p])) is { } segment)
         {
             report.Problems.Add(new VerifyProblem("manifest.json", $"missing: WAL segment files exist ('{segment}', ...) but no WAL manifest"));
             return report;
@@ -186,7 +209,7 @@ public static class CheckpointVerifier
 
         // The journal: every committed file sealed, and contiguous past the current snapshot (from
         // tick zero when nothing is committed: that is where recovery replays from).
-        if (all.Any(p => p.StartsWith(TickJournal.Prefix, StringComparison.Ordinal)))
+        if (!currentOnly && all.Any(p => p.StartsWith(TickJournal.Prefix, StringComparison.Ordinal)))
         {
             var temporaries = all.Count(p => p.StartsWith(TickJournal.Prefix, StringComparison.Ordinal) && TickJournal.TryParseKey(p) is null);
             if (temporaries > 0)
@@ -511,13 +534,22 @@ public static class CheckpointVerifier
         }
     }
 
+    /// <summary>Whether a file is a WAL segment that may hold input: any but an empty one of segment 0, which a
+    /// first start that stopped before its first manifest leaves.</summary>
+    internal static bool MayHoldWalInput(string path, long size) => IsWalSegment(path) && !(SegmentId(path) == 0 && size == 0);
+
     // A WAL segment's name: <table>.<segment id>.arrows, at the top level.
     private static bool IsWalSegment(string path) =>
         !path.Contains('/', StringComparison.Ordinal) && path.EndsWith(".arrows", StringComparison.Ordinal) && SegmentId(path) is not null;
 
-    // The id of a <table>.<segment id>.arrows name, or null.
-    private static int? SegmentId(string path)
+    /// <summary>The id of a <c>&lt;table&gt;.&lt;segment id&gt;.arrows</c> name, or null.</summary>
+    internal static int? SegmentId(string path)
     {
+        if (!path.EndsWith(".arrows", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
         var stem = path[..^".arrows".Length];
         var dot = stem.LastIndexOf('.');
         return dot > 0 && int.TryParse(stem.AsSpan(dot + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var id) ? id : null;

@@ -549,7 +549,7 @@ timeout = 60
 id      = "hang-stats-read-outputs-during-batch"
 file    = "src/DbspNet.Server/DbspNetEngine.cs"
 find    = """
-                Outputs: readable && !batchRunning ? OutputStats() : [],
+                Outputs: readable && !busy ? OutputStats() : [],
 """
 replace = """
                 Outputs: readable ? OutputStats() : [],
