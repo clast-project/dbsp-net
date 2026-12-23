@@ -744,7 +744,13 @@ reflect that shape, not a backlog.
   on the column scale. Per-operator result-type promotion follows
   SQL Server / Substrait rules via `DecimalTypeRules` (precision grows
   by 1 on add/sub for carry, scales add on multiply, scale extends on
-  divide; clamped to 38 with scale-borrowing). SUM / AVG accumulators
+  divide; clamped to 38 with scale-borrowing). The common type of two
+  DECIMALs (a comparison, `CASE`, `COALESCE`, `UNION`, `IN`, a join key) has
+  the larger scale and room for the larger integer part, so it holds both
+  (`DECIMAL(5,2)` and `DECIMAL(4,3)` make `DECIMAL(6,3)`, as in Calcite); past
+  38 digits it is `DECIMAL(38, s)` with the larger scale, and a value whose
+  integer part doesn't fit fails the step. An integer beside a `DECIMAL(p,s)`
+  makes a `DECIMAL(38,s)`. SUM / AVG accumulators
   are widened to `Int256` so per-row mantissa × weight cannot silently
   wrap; output is narrowed to `Decimal128` with an explicit overflow
   check. The remaining hard upper bound is ~10^38 at the result column
