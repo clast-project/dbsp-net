@@ -60,20 +60,14 @@ public static class ContentChecksum
     /// <summary>
     /// Read all of <paramref name="file"/> (the store's <paramref name="path"/>), in pooled chunks, and
     /// throw <see cref="CorruptStateException"/> unless it is <paramref name="length"/> bytes with
-    /// checksum <paramref name="expected"/>: a whole-file check before any of it is decoded. With
-    /// <paramref name="allowLonger"/>, only its first <paramref name="length"/> bytes: more may follow.
+    /// checksum <paramref name="expected"/>: a whole-file check before any of it is decoded.
     /// </summary>
     public static async ValueTask VerifyFileAsync(
-        IRandomAccessFile file, string path, long length, ulong expected, CancellationToken cancellationToken = default) =>
-        await VerifyFileAsync(file, path, length, expected, allowLonger: false, cancellationToken).ConfigureAwait(false);
-
-    /// <inheritdoc cref="VerifyFileAsync(IRandomAccessFile, string, long, ulong, CancellationToken)"/>
-    public static async ValueTask VerifyFileAsync(
-        IRandomAccessFile file, string path, long length, ulong expected, bool allowLonger, CancellationToken cancellationToken = default)
+        IRandomAccessFile file, string path, long length, ulong expected, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(file);
         var actualLength = await file.GetLengthAsync(cancellationToken).ConfigureAwait(false);
-        if (allowLonger ? actualLength < length : actualLength != length)
+        if (actualLength != length)
         {
             throw CorruptStateException.LengthMismatch(path, length, actualLength);
         }
@@ -91,6 +85,42 @@ public static class ContentChecksum
         if (actual != expected)
         {
             throw CorruptStateException.Mismatch(path, 0, length, expected, actual, "file");
+        }
+    }
+
+    /// <summary>
+    /// Read all of <paramref name="file"/> and throw <see cref="CorruptStateException"/> unless its first
+    /// <paramref name="length"/> bytes have checksum <paramref name="expected"/>. More may follow: returns
+    /// the length and checksum of the whole file.
+    /// </summary>
+    public static async ValueTask<(long Length, ulong Checksum)> VerifyPrefixAsync(
+        IRandomAccessFile file, string path, long length, ulong expected, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+        var actualLength = await file.GetLengthAsync(cancellationToken).ConfigureAwait(false);
+        if (actualLength < length)
+        {
+            throw CorruptStateException.LengthMismatch(path, length, actualLength);
+        }
+
+        var hasher = NewHasher();
+        const int chunk = 1 << 16; // under the large-object threshold
+        for (long at = 0; ;)
+        {
+            if (at == length && hasher.GetCurrentHashAsUInt64() is var actual && actual != expected)
+            {
+                throw CorruptStateException.Mismatch(path, 0, length, expected, actual, "file");
+            }
+
+            if (at == actualLength)
+            {
+                return (actualLength, hasher.GetCurrentHashAsUInt64());
+            }
+
+            var n = (int)Math.Min(chunk, (at < length ? length : actualLength) - at);
+            using var bytes = await file.ReadAsync(new FileRange(at, n), cancellationToken).ConfigureAwait(false);
+            hasher.Append(bytes.Memory.Span[..n]);
+            at += n;
         }
     }
 }

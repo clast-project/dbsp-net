@@ -88,43 +88,38 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
 
         public HashingSequentialFile File { get; } = file;
 
-        // The file as of the last tick every table recorded: what a segment is cut to when a later write fails.
+        // The file as of the last tick every table recorded: what must be there when a later write fails.
         public FileDigest LastTick { get; set; } = FileDigest.Of(0, file.Checksum);
-
-        // The whole file, its end marker included; null until that is written, or if writing it failed.
-        public FileDigest? Whole { get; set; }
 
         public bool EndTried { get; set; }
 
-        // A write, flush or close of this file failed: what it holds is read back before it is recorded.
+        // A write, flush or close of this file failed: it is read back before it is recorded.
         public bool Suspect { get; set; }
+
+        public bool Closed { get; set; }
+
+        // The whole file as closed, for the manifest; null until then, or while it cannot be read back.
+        public FileDigest? Digest { get; set; }
     }
 
-    // The current segment's files, by table; each leaves as it is closed.
+    // The current segment's files, by table. They stay here once closed, until the next segment is open.
     private Dictionary<string, TableLog> _writers = new(StringComparer.Ordinal);
-
-    // The current segment's table files, once closed: their lengths and checksums (manifest v3).
-    private readonly Dictionary<string, FileDigest> _closedDigests = new(StringComparer.Ordinal);
-
-    // A closed file is longer than its digest says (WalSegment.Cut).
-    private bool _currentCut;
-
-    // Why the current segment's recorded ticks cannot be read back, until a snapshot covers them.
-    private Exception? _currentLost;
 
     // Closed segment files not synced yet: the next manifest write does it first.
     private readonly List<string> _unsynced = new();
 
-    // The current segment takes no more ticks: a write to it failed, or a snapshot began to close it.
-    // Only a finished rotation (WriteSnapshotAsync) clears it; until then no tick may be stepped, as it
-    // would not be recorded.
+    // Files of segments the manifest no longer names, to be deleted.
+    private readonly List<string> _orphans = new();
+
+    // The current segment takes no more ticks: a write to it failed, or a snapshot or dispose began to
+    // close it. Only a finished rotation (WriteSnapshotAsync) clears it; until then no tick may be
+    // stepped, as it would not be recorded.
     private bool _needsRotation;
 
-    // The current segment is closed and not rotated yet: a retry must not close or record it again.
-    // _currentInSegments: it had ticks, so it is already in _segments with its digests.
-    private bool _currentClosed;
-    private bool _currentInSegments;
+    // A step's write to the current segment failed: the tables may differ by a tick.
+    private bool _stepFailed;
 
+    // The segments before the current one.
     private List<WalSegment> _segments = new();
     private int _currentSegmentTicks;
     private int _currentSegmentId;
@@ -298,6 +293,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
                     // Some tables may have this tick and others not, and this one may have a part of it: the
                     // segment ends at the tick before. The buffers are kept, as the circuit's queued input is.
                     next.Log.Suspect = true;
+                    _stepFailed = true;
                     _needsRotation = true;
                     throw;
                 }
@@ -354,19 +350,10 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         }
 
         // Close current segment writers — IPC streams need the trailer
-        // before they can be replayed by another reader — and move the
-        // just-closed segment into _segments so the prune step can drop it
-        // (its end-tick equals snapshotTick). Once only: a retry after a
-        // failed snapshot finds it closed, its digests kept.
-        if (!_currentClosed)
-        {
-            await CloseWritersAsync().ConfigureAwait(false);
-            if (_currentSegmentTicks > 0)
-            {
-                _segments.Add(CurrentSegment());
-                _currentInSegments = true;
-            }
-        }
+        // before they can be replayed by another reader. A file that cannot
+        // be read back after a failed write does not stop the snapshot,
+        // which covers its ticks.
+        await CloseWritersAsync().ConfigureAwait(false);
 
         // Record the closed segment before the snapshot commits. The two stores commit separately,
         // so a crash between them leaves one ahead: a WAL that covers ticks the old snapshot does not
@@ -380,11 +367,10 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
             await Snapshot.WriteAsync(_compiled.Circuit, _snapshotFs, snapshotRetainCount, cancellationToken).ConfigureAwait(false);
         }
         var snapshotTick = _compiled.Circuit.TickCount;
-        _currentLost = null; // the snapshot covers its ticks
 
         var keepers = new List<WalSegment>();
         var pruned = new List<WalSegment>();
-        foreach (var seg in _segments)
+        foreach (var seg in RecordedSegments())
         {
             if (seg.StartTick + seg.Ticks <= snapshotTick)
             {
@@ -419,27 +405,33 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         _currentSegmentId = nextId;
         _currentSegmentStartTick = snapshotTick;
         _currentSegmentTicks = 0;
-        _closedDigests.Clear();
-        _currentCut = false;
-        _currentClosed = false;
-        _currentInSegments = false;
+        _stepFailed = false;
         _needsRotation = false;
 
         // Manifest committed without the pruned segments. Best-effort
-        // cleanup of the orphan files.
-        foreach (var seg in pruned)
+        // cleanup of the orphan files: the rotation is done, so a failure
+        // here (or a cancellation) must not say otherwise. What is left is
+        // tried again after the next snapshot.
+        _orphans.AddRange(pruned.SelectMany(seg => _inputs.Keys.Select(table => SegmentKey(table, seg.Id))));
+        foreach (var key in _orphans.ToArray())
         {
-            foreach (var table in _inputs.Keys)
+            try
             {
-                await _fs.DeleteAsync(SegmentKey(table, seg.Id), cancellationToken).ConfigureAwait(false);
+                await _fs.DeleteAsync(key, CancellationToken.None).ConfigureAwait(false);
+                _orphans.Remove(key);
+            }
+            catch (Exception)
+            {
             }
         }
     }
 
     /// <summary>
     /// Close the current segment and record it in the manifest. If this
-    /// throws, the ticks since the last snapshot may not be recorded: call
-    /// it again to retry.
+    /// throws, the ticks since the last snapshot may not be recorded, and the
+    /// recorder is not disposed: call it again to retry, or call
+    /// <see cref="WriteSnapshotAsync"/>, which covers them. It keeps throwing
+    /// for as long as they are not recorded.
     /// </summary>
     public async ValueTask DisposeAsync()
     {
@@ -449,8 +441,16 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         }
 
         _needsRotation = true;
-        await CloseWritersAsync().ConfigureAwait(false); // nothing left to do if a failed snapshot closed it
+        var unreadable = await CloseWritersAsync().ConfigureAwait(false);
         await WriteManifestAsync(default).ConfigureAwait(false);
+        if (unreadable is not null)
+        {
+            // The manifest says so too: a reopen reports the damage instead of losing the ticks silently.
+            throw new IOException(
+                $"the WAL's segment {_currentSegmentId} could not be read back after a failed write, so its {_currentSegmentTicks} " +
+                "tick(s) are not recorded, and opening this WAL now would report it as damaged; retry the dispose" +
+                (_snapshotFs is null ? "" : ", or call WriteSnapshotAsync, which covers them"), unreadable);
+        }
 
         // Only now: after a dispose that failed, a WriteSnapshotAsync lets steps go on, and what is pushed
         // for them must still be recorded.
@@ -461,115 +461,103 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         }
 
         _disposed = true;
-        if (_currentLost is { } lost)
-        {
-            throw new IOException(
-                $"the WAL's segment {_currentSegmentId} could not be read back after a failed write: its {_currentSegmentTicks} " +
-                "tick(s) are lost, and opening this WAL will report it as damaged", lost);
-        }
     }
 
-    // Close the current segment's files and record each one's length and checksum. A failed flush throws
-    // with the file still open, so that a retry can write what is buffered. Otherwise a file that a write
-    // failed on is read back, and recorded up to the last tick every table has.
-    private async ValueTask CloseWritersAsync()
+    // Close the current segment's files, and take each one's length and checksum. A failed flush throws
+    // with the file still open, so that a retry can write what is buffered. A file that a write failed on
+    // is read back, and must hold every accepted tick. Returns why one could not be, if ticks depend on it;
+    // a retry reads it again. Files done by an earlier call are left alone.
+    private async ValueTask<Exception?> CloseWritersAsync()
     {
-        // After a failed step the tables may differ by a tick: end no file, and cut each at the last whole one.
-        var stepFailed = _writers.Values.Any(l => l.Suspect && !l.EndTried);
-        foreach (var (table, log) in _writers.ToArray())
+        Exception? unreadable = null;
+        foreach (var (table, log) in _writers)
         {
-            if (!log.EndTried)
-            {
-                log.EndTried = true;
-                if (!stepFailed)
-                {
-                    try
-                    {
-                        log.Writer.Dispose(); // the end marker; it leaves the file open
-                        log.Whole = FileDigest.Of(log.File.BytesWritten, log.File.Checksum);
-                    }
-                    catch (Exception)
-                    {
-                        log.Suspect = true; // every tick may still be there: read back below
-                    }
-                }
-            }
-
-            try
-            {
-                await log.File.FlushAsync().ConfigureAwait(false);
-            }
-            catch
-            {
-                log.Suspect = true;
-                throw;
-            }
-
-            Exception? closeFailed = null;
-            try
-            {
-                await log.File.DisposeAsync().ConfigureAwait(false);
-            }
-            catch (Exception e)
-            {
-                log.Suspect = true;
-                closeFailed = e;
-            }
-
-            _writers.Remove(table);
             var key = SegmentKey(table, _currentSegmentId);
-            if (log.Whole is { } whole && (!log.Suspect || await ReadBackAsync(key, whole, cut: false).ConfigureAwait(false) is null))
+            if (!log.Closed)
             {
-                _closedDigests[table] = whole;
+                await CloseAsync(log).ConfigureAwait(false);
             }
-            else if (await ReadBackAsync(key, log.LastTick, cut: true).ConfigureAwait(false) is not { } unreadable)
-            {
-                _closedDigests[table] = log.LastTick;
-                _currentCut = true;
-            }
-            else
-            {
-                if (_currentSegmentTicks > 0)
-                {
-                    _currentLost ??= closeFailed ?? unreadable;
-                }
 
+            if (log.Digest is not null)
+            {
                 continue;
             }
 
-            _unsynced.Add(key);
+            try
+            {
+                log.Digest = log.Suspect
+                    ? await ReadBackAsync(key, log.LastTick).ConfigureAwait(false)
+                    : FileDigest.Of(log.File.BytesWritten, log.File.Checksum);
+                _unsynced.Add(key);
+            }
+            catch (Exception e)
+            {
+                unreadable ??= e;
+            }
         }
 
-        _currentClosed = true;
+        return _currentSegmentTicks > 0 ? unreadable : null;
     }
 
-    // Null if the closed file holds what the digest says; else why not.
-    private async ValueTask<Exception?> ReadBackAsync(string key, FileDigest digest, bool cut)
+    private async ValueTask CloseAsync(TableLog log)
     {
+        if (!log.EndTried)
+        {
+            log.EndTried = true;
+            if (!_stepFailed) // else one table may have a tick another has not: no file is complete
+            {
+                try
+                {
+                    log.Writer.Dispose(); // the end marker; it leaves the file open
+                }
+                catch (Exception)
+                {
+                    log.Suspect = true; // every tick may still be there
+                }
+            }
+        }
+
         try
         {
-            await using var file = await _fs.OpenReadAsync(key).ConfigureAwait(false);
-            await ContentChecksum.VerifyFileAsync(file, key, digest.Length, digest.Checksum, allowLonger: cut).ConfigureAwait(false);
-            return null;
+            await log.File.FlushAsync().ConfigureAwait(false);
         }
-        catch (Exception e)
+        catch
         {
-            return e;
+            log.Suspect = true;
+            throw;
         }
+
+        try
+        {
+            await log.File.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            log.Suspect = true;
+        }
+
+        log.Closed = true;
     }
+
+    // The closed file's digest as it is now, if it still starts with what the accepted ticks wrote.
+    private async ValueTask<FileDigest> ReadBackAsync(string key, FileDigest accepted)
+    {
+        await using var file = await _fs.OpenReadAsync(key).ConfigureAwait(false);
+        var (length, checksum) = await ContentChecksum.VerifyPrefixAsync(file, key, accepted.Length, accepted.Checksum).ConfigureAwait(false);
+        return FileDigest.Of(length, checksum);
+    }
+
+    private List<WalSegment> RecordedSegments() => [.. _segments, CurrentSegment()];
 
     // The current segment as the manifest records it. Without digests: open, or (closed, with ticks) one
     // that could not be read back, which a replay that needs it refuses.
-    private WalSegment CurrentSegment()
-    {
-        var recorded = _currentClosed && _closedDigests.Count == _inputs.Count;
-        return new WalSegment(
-            _currentSegmentId,
-            _currentClosed ? _currentSegmentTicks : 0,
-            _currentSegmentStartTick,
-            recorded ? new Dictionary<string, FileDigest>(_closedDigests, StringComparer.Ordinal) : null,
-            recorded && _currentCut);
-    }
+    private WalSegment CurrentSegment() => new(
+        _currentSegmentId,
+        _writers.Values.All(l => l.Closed) ? _currentSegmentTicks : 0,
+        _currentSegmentStartTick,
+        _writers.Values.All(l => l.Digest is not null)
+            ? _writers.ToDictionary(w => w.Key, w => w.Value.Digest!, StringComparer.Ordinal)
+            : null);
 
     /// <summary>
     /// Synchronous fallback for callers that haven't migrated to
@@ -721,7 +709,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
                     var digest = segment.Files is { } files && files.TryGetValue(table, out var d)
                         ? d
                         : throw new CorruptStateException(key, 0, -1, $"WAL segment file '{key}' has no checksum in the manifest; not decoded");
-                    await ContentChecksum.VerifyFileAsync(file, key, digest.Length, digest.Checksum, segment.Cut, cancellationToken).ConfigureAwait(false);
+                    await ContentChecksum.VerifyFileAsync(file, key, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -829,7 +817,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         // would see an empty manifest and falsely conclude the WAL is
         // older than the snapshot. An empty segment file is fine: replay
         // opens it, reads 0 batches, closes.
-        return WriteManifestAsync(_currentInSegments ? _segments : [.. _segments, CurrentSegment()], cancellationToken);
+        return WriteManifestAsync(RecordedSegments(), cancellationToken);
     }
 
     private async ValueTask WriteManifestAsync(IReadOnlyList<WalSegment> segments, CancellationToken cancellationToken)
@@ -837,7 +825,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         // What the manifest records must be durable before the manifest is.
         if (_unsynced.Count > 0)
         {
-            if (_fs is IDurableTableFileSystem durable)
+            if (Snapshot.DurableStore(_fs) is { } durable)
             {
                 await durable.SyncAsync(_unsynced, cancellationToken).ConfigureAwait(false);
             }

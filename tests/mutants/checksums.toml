@@ -112,7 +112,7 @@ expect  = "killed"
 [[mutant]]
 id      = "whole-file-length-unchecked"
 file    = "src/DbspNet.Core/IO/ContentChecksum.cs"
-find    = "        if (allowLonger ? actualLength < length : actualLength != length)"
+find    = "        if (actualLength != length)"
 replace = "        if (Environment.ProcessorCount < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
 expect  = "killed"
@@ -152,8 +152,8 @@ expect  = "killed"
 [[mutant]]
 id      = "wal-segment-unchecked"
 file    = "src/DbspNet.Persistence/WalRecorder.cs"
-find    = "                    await ContentChecksum.VerifyFileAsync(file, key, digest.Length, digest.Checksum, segment.Cut, cancellationToken).ConfigureAwait(false);"
-replace = "                    if (Environment.ProcessorCount < 0) await ContentChecksum.VerifyFileAsync(file, key, digest.Length, digest.Checksum, segment.Cut, cancellationToken).ConfigureAwait(false);"
+find    = "                    await ContentChecksum.VerifyFileAsync(file, key, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);"
+replace = "                    if (Environment.ProcessorCount < 0) await ContentChecksum.VerifyFileAsync(file, key, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.EveryFlippedByte_InAWal"
 expect  = "killed"
 
@@ -288,7 +288,7 @@ expect  = "killed"
 [[mutant]]
 id      = "verify-wal-quick-length-unchecked"
 file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
-find    = "                        if (segment.Cut ? length < digest.Length : length != digest.Length)"
+find    = "                        if (length != digest.Length)"
 replace = "                        if (Environment.ProcessorCount < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.EveryFlippedByte_InAWal"
 expect  = "killed"
@@ -332,14 +332,6 @@ find    = "ParallelSnapshotManifest.ReadCheckedAsync(fs, key, marker, cancellati
 replace = "ParallelSnapshotManifest.ReadCheckedAsync(fs, key, null, cancellationToken)"
 count   = 2
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.AManifestItsParentDidNotRecord"
-expect  = "killed"
-
-[[mutant]]
-id      = "wal-failed-snapshot-recloses-segment"
-file    = "src/DbspNet.Persistence/WalRecorder.cs"
-find    = "        if (!_currentClosed)"
-replace = "        if (Environment.ProcessorCount > 0)"
-tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.AWalSnapshotThatFails"
 expect  = "killed"
 
 [[mutant]]
@@ -495,11 +487,13 @@ id      = "wal-failed-step-write-goes-on"
 file    = "src/DbspNet.Persistence/WalRecorder.cs"
 find    = """
                     next.Log.Suspect = true;
+                    _stepFailed = true;
                     _needsRotation = true;
                     throw;
 """
 replace = """
                     next.Log.Suspect = true;
+                    _stepFailed = true;
                     throw;
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
@@ -508,24 +502,24 @@ expect  = "killed"
 [[mutant]]
 id      = "wal-suspect-file-not-read-back"
 file    = "src/DbspNet.Persistence/WalRecorder.cs"
-find    = "if (log.Whole is { } whole && (!log.Suspect ||"
-replace = "if (log.Whole is { } whole && (Environment.ProcessorCount > 0 ||"
+find    = "log.Digest = log.Suspect"
+replace = "log.Digest = Environment.ProcessorCount < 0"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "wal-segment-not-synced"
 file    = "src/DbspNet.Persistence/WalRecorder.cs"
-find    = "if (_fs is IDurableTableFileSystem durable)"
-replace = "if (Environment.ProcessorCount < 0 && _fs is IDurableTableFileSystem durable)"
+find    = "if (Snapshot.DurableStore(_fs) is { } durable)"
+replace = "if (Environment.ProcessorCount < 0 && Snapshot.DurableStore(_fs) is { } durable)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
 expect  = "killed"
 
 [[mutant]]
-id      = "wal-cut-segment-any-length"
-file    = "src/DbspNet.Core/IO/ContentChecksum.cs"
-find    = "if (allowLonger ? actualLength < length : actualLength != length)"
-replace = "if (actualLength < length)"
+id      = "wal-unread-segment-hidden-from-dispose"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "if (unreadable is not null)"
+replace = "if (unreadable is not null && Environment.ProcessorCount < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
 expect  = "killed"
 
@@ -542,7 +536,7 @@ id      = "wal-failed-dispose-stops-listening"
 file    = "src/DbspNet.Persistence/WalRecorder.cs"
 find    = """
         _needsRotation = true;
-        await CloseWritersAsync()"""
+        var unreadable = await CloseWritersAsync()"""
 replace = """
         foreach (var (input, handler, _) in _subscriptions)
         {
@@ -550,6 +544,30 @@ replace = """
         }
 
         _needsRotation = true;
-        await CloseWritersAsync()"""
+        var unreadable = await CloseWritersAsync()"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-failed-tick-recorded-by-prefix"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "return FileDigest.Of(length, checksum);"
+replace = "return length < 0 ? FileDigest.Of(length, checksum) : accepted;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-unfinished-delete-forgotten"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "        _orphans.AddRange("
+replace = "        _orphans.Clear(); _orphans.AddRange("
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-manifest-ignores-fsync-off"
+file    = "src/DbspNet.Persistence/WalManifest.cs"
+find    = "return Snapshot.DurableStore(fs) is { } durable"
+replace = "return fs is IDurableTableFileSystem durable"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
 expect  = "killed"

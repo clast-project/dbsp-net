@@ -22,22 +22,22 @@ namespace DbspNet.Persistence;
 /// fast-skip whole segments whose entire range was already captured by a
 /// snapshot. Schema-version 1 manifests didn't carry it; on read it's
 /// reconstructed cumulatively.</para>
-/// <para><see cref="Cut"/>: a write to the segment failed, so its files may go on past the length
-/// recorded for them; only the bytes up to it are checked and read. Written only when true: every
-/// other segment file must be exactly as long as its digest says.</para>
+/// <para><see cref="Files"/> are the files as they were closed. After a failed write, a file may hold
+/// more than <see cref="Ticks"/> batches, or a part of one, at its end: replay reads
+/// <see cref="Ticks"/> batches and no further.</para>
 /// </remarks>
 public sealed record WalSegment(
     [property: JsonPropertyName("id")] int Id,
     [property: JsonPropertyName("ticks")] int Ticks,
     [property: JsonPropertyName("start_tick")] long StartTick,
-    [property: JsonPropertyName("files")] IReadOnlyDictionary<string, FileDigest>? Files = null,
-    [property: JsonPropertyName("cut"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Cut = false);
+    [property: JsonPropertyName("files")] IReadOnlyDictionary<string, FileDigest>? Files = null);
 
 /// <summary>
 /// Top-level WAL manifest. Pinned to a schema-version + plan-fingerprint;
 /// the recorder verifies these match on reopen. Written via
-/// <see cref="IDurableTableFileSystem.WriteAllBytesDurableAsync"/> where the store has it: a snapshot
-/// that survives a power loss must not find an older manifest beside it.
+/// <see cref="IDurableTableFileSystem.WriteAllBytesDurableAsync"/> where the store has it (and
+/// <see cref="Snapshot.Durable"/> is on): a snapshot that survives a power loss must not find an older
+/// manifest beside it.
 /// </summary>
 public sealed record WalManifest(
     [property: JsonPropertyName("schema_version")] int SchemaVersion,
@@ -100,7 +100,7 @@ public sealed record WalManifest(
         ArgumentNullException.ThrowIfNull(fs);
         ArgumentNullException.ThrowIfNull(key);
         var bytes = SealedFile.Seal(JsonSerializer.SerializeToUtf8Bytes(this, JsonOptions));
-        return fs is IDurableTableFileSystem durable
+        return Snapshot.DurableStore(fs) is { } durable
             ? durable.WriteAllBytesDurableAsync(key, bytes, cancellationToken)
             : fs.WriteAllBytesAsync(key, bytes, cancellationToken);
     }

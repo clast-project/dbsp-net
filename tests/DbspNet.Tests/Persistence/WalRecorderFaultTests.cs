@@ -92,6 +92,13 @@ public sealed class WalRecorderFaultTests : IDisposable
         }
     }
 
+    // The log holds one segment's files and no older one's (null: whichever segment that is).
+    private void AssertOnlySegment(int? id, string context)
+    {
+        var ids = Directory.GetFiles(Wal, "*.arrows").Select(f => Path.GetFileName(f).Split('.')[1]).ToArray();
+        Assert.True(ids.Length == 2 && ids[0] == ids[1] && (id is null || ids[0] == $"{id}"), $"{context}: segments {string.Join(",", ids)}");
+    }
+
     // Fail the k-th mutation under the root (only it, or it and every later one); null: none was reached.
     private async Task<string?> FaultedAsync(int k, bool andLater, Func<Task> action)
     {
@@ -151,20 +158,18 @@ public sealed class WalRecorderFaultTests : IDisposable
             var wal = await WalRecorder.CreateAsync(q, Wal, Snap);
             await TickAsync(q, wal);
             await TickAsync(q, wal);
-            var hit = await FaultedAsync(k, andLater, async () => await wal.WriteSnapshotAsync());
+            var failed = true;
+            var hit = await FaultedAsync(k, andLater, async () =>
+            {
+                await wal.WriteSnapshotAsync();
+                failed = false;
+            });
 
             // The caller pushes its next input before it learns whether the recorder takes it.
             Push(q, 3);
-            if (retry)
+            if (retry && failed)
             {
-                // Unless the failed call had already rotated (its last deletes): then the push is an ordinary one.
-                try
-                {
-                    await wal.WriteSnapshotAsync();
-                }
-                catch (InvalidOperationException e) when (e.Message.Contains("pending input", StringComparison.Ordinal))
-                {
-                }
+                await wal.WriteSnapshotAsync(); // which takes pending input only if the call before did not rotate
             }
 
             try
@@ -172,9 +177,15 @@ public sealed class WalRecorderFaultTests : IDisposable
                 await wal.StepAsync();
                 await TickAsync(q, wal);
             }
-            catch (InvalidOperationException) when (!retry)
+            catch (InvalidOperationException) when (!retry && failed)
             {
                 Assert.Equal(2, q.Circuit.TickCount);
+            }
+
+            if (retry)
+            {
+                await wal.WriteSnapshotAsync();
+                AssertOnlySegment(failed ? null : 2, $"k={k} [{hit}]");
             }
 
             await wal.DisposeAsync();
@@ -255,6 +266,7 @@ public sealed class WalRecorderFaultTests : IDisposable
             if (failed)
             {
                 await wal.WriteSnapshotAsync();
+                AssertOnlySegment(1, $"k={k} [{hit}]");
                 await TickAsync(q, wal);
                 await TickAsync(q, wal);
                 Assert.Equal(3, q.Circuit.TickCount);
@@ -346,6 +358,29 @@ public sealed class WalRecorderFaultTests : IDisposable
         LocalFileFaults.Mutating = null;
         Assert.StartsWith("Sync wal/", ops[^2], StringComparison.Ordinal);
         Assert.Equal("WriteFileDurable wal/manifest.json", ops[^1]);
+
+        // DBSPNET_SNAPSHOT_FSYNC=off covers the log as it does the snapshots.
+        Clear();
+        ops.Clear();
+        Snapshot.Durable = false;
+        try
+        {
+            q = Compile();
+            Record();
+            wal = await WalRecorder.CreateAsync(q, Wal, Snap);
+            await TickAsync(q, wal);
+            await wal.WriteSnapshotAsync();
+            await TickAsync(q, wal);
+            await wal.DisposeAsync();
+        }
+        finally
+        {
+            LocalFileFaults.Mutating = null;
+            Snapshot.Durable = true;
+        }
+
+        Assert.NotEmpty(ops);
+        Assert.DoesNotContain(ops, o => o.StartsWith("Sync ", StringComparison.Ordinal) || o.StartsWith("WriteFileDurable ", StringComparison.Ordinal));
     }
 
     /// <summary>A file whose close fails and leaves nothing behind (an upload that did not complete).</summary>
@@ -379,55 +414,113 @@ public sealed class WalRecorderFaultTests : IDisposable
             return;
         }
 
-        var e = await Assert.ThrowsAsync<IOException>(async () => await wal.DisposeAsync());
-        Assert.Contains("are lost", e.Message, StringComparison.Ordinal);
+        // Not only the first time: a dispose that returns says the ticks are recorded.
+        for (var i = 0; i < 2; i++)
+        {
+            var e = await Assert.ThrowsAsync<IOException>(async () => await wal.DisposeAsync());
+            Assert.Contains("not recorded", e.Message, StringComparison.Ordinal);
+        }
+
         LocalFileFaults.Mutating = null;
         Assert.False((await CheckpointVerifier.VerifyAsync(Wal)).Ok);
         await Assert.ThrowsAsync<CorruptStateException>(async () => await WalRecorder.CreateAsync(Compile(), Wal, Snap));
+
+        // The circuit still has them.
+        await wal.WriteSnapshotAsync();
+        await wal.DisposeAsync();
+        await AssertHoldsAsync(1, "covered later");
     }
 
-    /// <summary>Only a segment cut at a failed write may be longer than recorded, and its recorded part is still checked.</summary>
-    [Fact]
-    public async Task OnlyACutSegmentMayBeLongerThanRecorded()
+    /// <summary>A segment that could not be read back for a while is read again by the next dispose.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AReadBackThatFailsForAWhile_IsRetried(bool snapshots)
     {
-        var file = Path.Combine(Wal, "a.0.arrows");
-        foreach (var cut in new[] { false, true })
+        var q = Compile();
+        var store = new UnreadableStore(new LocalTableFileSystem(Wal));
+        var wal = await WalRecorder.CreateAsync(q, store, snapshots ? new LocalTableFileSystem(Snap) : null);
+        await TickAsync(q, wal);
+        Push(q, 2);
+        Assert.NotNull(await FaultedAsync(0, andLater: false, async () => await wal.StepAsync()));
+        store.Unreadable = true;
+        for (var i = 0; i < 2; i++)
         {
-            Clear();
-            var q = Compile();
-            var wal = await WalRecorder.CreateAsync(q, Wal);
-            await TickAsync(q, wal);
-            if (cut)
-            {
-                Push(q, 2);
-                Assert.NotNull(await FaultedAsync(2, andLater: false, async () => await wal.StepAsync()));
-            }
+            var e = await Assert.ThrowsAsync<IOException>(async () => await wal.DisposeAsync());
+            Assert.Equal("cannot be read (injected)", e.InnerException?.Message);
+        }
 
-            await wal.DisposeAsync();
-            var manifest = await File.ReadAllTextAsync(Path.Combine(Wal, "manifest.json"));
-            Assert.Equal(cut, manifest.Contains("\"cut\"", StringComparison.Ordinal));
-            var clean = await File.ReadAllBytesAsync(file);
-            await File.WriteAllBytesAsync(file, [.. clean, 1, 2, 3]);
-            foreach (var quick in new[] { false, true })
-            {
-                Assert.Equal(cut, (await CheckpointVerifier.VerifyAsync(Wal, quick)).Ok);
-            }
+        store.Unreadable = false;
+        await wal.DisposeAsync();
+        await AssertHoldsAsync(1, "read again", snapshots: snapshots);
+    }
 
-            if (!cut)
+    /// <summary>
+    /// After a failed step a file may hold more than the accepted ticks. It is recorded as it is, so that a build
+    /// that knows nothing of failed writes reads the log too (WAL manifest 3), and any later change is still found.
+    /// </summary>
+    [Fact]
+    public async Task ASegmentWithAPartOfAFailedTick_IsRecordedAsItIs()
+    {
+        var q = Compile();
+        var wal = await WalRecorder.CreateAsync(q, Wal);
+        await TickAsync(q, wal);
+        Push(q, 2);
+        LocalFileFaults.Mutating = (_, path) =>
+        {
+            if (Path.GetFileName(path) == "b.0.arrows")
             {
-                await Assert.ThrowsAsync<CorruptStateException>(async () => await WalRecorder.CreateAsync(Compile(), Wal));
-                continue;
+                throw new IOException("disk full (injected)");
             }
+        };
+        await Assert.ThrowsAsync<IOException>(async () => await wal.StepAsync());
+        LocalFileFaults.Mutating = null;
+        await wal.DisposeAsync();
+        var file = Path.Combine(Wal, "a.0.arrows");
+        var clean = await File.ReadAllBytesAsync(file);
+        Assert.True(clean.Length > new FileInfo(Path.Combine(Wal, "b.0.arrows")).Length, "table a should have the failed tick too");
+        var segment = Assert.Single((await WalManifest.ReadAsync(Path.Combine(Wal, "manifest.json"))).Segments);
+        Assert.Equal((1, clean.LongLength), (segment.Ticks, segment.Files!["a"].Length));
 
-            var damaged = clean.ToArray();
-            damaged[40] ^= 1;
+        var last = clean.ToArray();
+        last[^1] ^= 1;
+        foreach (var damaged in new[] { [.. clean, 1, 2, 3], clean[..^1], last })
+        {
             await File.WriteAllBytesAsync(file, damaged);
             Assert.False((await CheckpointVerifier.VerifyAsync(Wal)).Ok);
             await Assert.ThrowsAsync<CorruptStateException>(async () => await WalRecorder.CreateAsync(Compile(), Wal));
-            await File.WriteAllBytesAsync(file, clean[..100]);
-            Assert.False((await CheckpointVerifier.VerifyAsync(Wal, quick: true)).Ok);
-            await Assert.ThrowsAsync<CorruptStateException>(async () => await WalRecorder.CreateAsync(Compile(), Wal));
         }
+
+        await File.WriteAllBytesAsync(file, clean);
+        await AssertHoldsAsync(1, "clean", snapshots: false);
+    }
+
+    // A store that can write but, for a while, not read.
+    private sealed class UnreadableStore(LocalTableFileSystem inner) : ITableFileSystem
+    {
+        public bool Unreadable { get; set; }
+
+        public ValueTask<IRandomAccessFile> OpenReadAsync(string path, CancellationToken cancellationToken = default) =>
+            Unreadable ? throw new IOException("cannot be read (injected)") : inner.OpenReadAsync(path, cancellationToken);
+
+        public IAsyncEnumerable<TableFileInfo> ListAsync(string prefix, CancellationToken cancellationToken = default) =>
+            inner.ListAsync(prefix, cancellationToken);
+
+        public ValueTask<ISequentialFile> CreateAsync(string path, bool overwrite = false, CancellationToken cancellationToken = default) =>
+            inner.CreateAsync(path, overwrite, cancellationToken);
+
+        public ValueTask<bool> RenameAsync(string sourcePath, string targetPath, CancellationToken cancellationToken = default) =>
+            inner.RenameAsync(sourcePath, targetPath, cancellationToken);
+
+        public ValueTask DeleteAsync(string path, CancellationToken cancellationToken = default) => inner.DeleteAsync(path, cancellationToken);
+
+        public ValueTask<bool> ExistsAsync(string path, CancellationToken cancellationToken = default) => inner.ExistsAsync(path, cancellationToken);
+
+        public ValueTask<byte[]> ReadAllBytesAsync(string path, CancellationToken cancellationToken = default) =>
+            inner.ReadAllBytesAsync(path, cancellationToken);
+
+        public ValueTask WriteAllBytesAsync(string path, ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default) =>
+            inner.WriteAllBytesAsync(path, data, cancellationToken);
     }
 
     // As a crash leaves it: what has reached the OS. An open segment is locked against another FileStream, so on
