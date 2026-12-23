@@ -60,14 +60,20 @@ public static class ContentChecksum
     /// <summary>
     /// Read all of <paramref name="file"/> (the store's <paramref name="path"/>), in pooled chunks, and
     /// throw <see cref="CorruptStateException"/> unless it is <paramref name="length"/> bytes with
-    /// checksum <paramref name="expected"/>: a whole-file check before any of it is decoded.
+    /// checksum <paramref name="expected"/>: a whole-file check before any of it is decoded. With
+    /// <paramref name="allowLonger"/>, only its first <paramref name="length"/> bytes: more may follow.
     /// </summary>
     public static async ValueTask VerifyFileAsync(
-        IRandomAccessFile file, string path, long length, ulong expected, CancellationToken cancellationToken = default)
+        IRandomAccessFile file, string path, long length, ulong expected, CancellationToken cancellationToken = default) =>
+        await VerifyFileAsync(file, path, length, expected, allowLonger: false, cancellationToken).ConfigureAwait(false);
+
+    /// <inheritdoc cref="VerifyFileAsync(IRandomAccessFile, string, long, ulong, CancellationToken)"/>
+    public static async ValueTask VerifyFileAsync(
+        IRandomAccessFile file, string path, long length, ulong expected, bool allowLonger, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(file);
         var actualLength = await file.GetLengthAsync(cancellationToken).ConfigureAwait(false);
-        if (actualLength != length)
+        if (allowLonger ? actualLength < length : actualLength != length)
         {
             throw CorruptStateException.LengthMismatch(path, length, actualLength);
         }
@@ -162,6 +168,9 @@ public sealed class HashingSequentialFile : ISequentialFile
         BytesWritten += data.Length;
         await _inner.WriteAsync(data, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>The checksum of the bytes written since the last cut (or the start), without cutting.</summary>
+    public ulong Checksum => _hasher.GetCurrentHashAsUInt64();
 
     /// <summary>The checksum of the bytes written since the last cut (or the start); starts the next range here.</summary>
     public ulong Cut()
