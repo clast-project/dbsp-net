@@ -437,6 +437,10 @@ public sealed class Resolver
         // key (PostgreSQL accepts the star when every column is grouped).
         stmt = stmt with { Items = ExpandStarsForGrouping(stmt.Items, plan.Schema) };
 
+        // GROUP BY n names the n-th item of the select list, as in PostgreSQL and Calcite (so
+        // Feldera); read as the constant n, it would put every row into one group.
+        stmt = stmt with { GroupBy = GroupByPositions(stmt.GroupBy, stmt.Items, plan.Schema, scope) };
+
         var groupKeyExprs = new List<ResolvedExpression>();
         var groupKeyAstItems = new List<(Expression Ast, int OutputIndex)>();
         var groupCols = new List<SchemaColumn>();
@@ -6410,6 +6414,194 @@ public sealed class Resolver
             || c.Name.StartsWith("$nullcnt", StringComparison.Ordinal)
             || c.Name.StartsWith("$bcount", StringComparison.Ordinal)
             || c.Name.StartsWith("$nincnt", StringComparison.Ordinal));
+
+    /// <summary>The keys of a GROUP BY with each integer literal replaced by the expression of the select
+    /// item it numbers, counted from 1 after the stars are expanded. An integer literal is a position
+    /// as in ORDER BY; any other expression, a negative number or <c>1 + 0</c> too, stays a key.</summary>
+    /// <remarks>A key cannot hold a subquery, so a position that names an item with one (and no aggregate,
+    /// which is refused as a key) stays the constant n, as before positions were read. That groups the rows
+    /// as the item would when the item reads no column but the column keys, a subquery's correlations
+    /// included: its value is then the same for every row of a group, for every row of the query when it
+    /// reads no column at all (<c>SELECT (SELECT MAX(k) FROM t), COUNT(*) FROM t GROUP BY 1</c>). An item
+    /// that reads another column is refused (<see cref="CheckSubqueryPositions"/>).</remarks>
+    private IReadOnlyList<Expression> GroupByPositions(
+        IReadOnlyList<Expression> keys,
+        IReadOnlyList<SelectItem> items,
+        Schema schema,
+        IReadOnlyDictionary<string, CteRef> cteScope)
+    {
+        if (!keys.Any(k => k is LiteralExpression { Kind: LiteralKind.Integer }))
+        {
+            return keys;
+        }
+
+        var result = new List<Expression>(keys.Count);
+        List<(long Position, Expression Item)>? withSubqueries = null;
+        foreach (var key in keys)
+        {
+            if (key is not LiteralExpression { Kind: LiteralKind.Integer, Value: long position })
+            {
+                result.Add(key);
+                continue;
+            }
+
+            if (position < 1 || position > items.Count)
+            {
+                throw new ResolveException($"GROUP BY position {position} is out of range (1..{items.Count})");
+            }
+
+            var item = ((ExpressionSelectItem)items[(int)(position - 1)]).Expression;
+            if (HasSubquery(item) && !HasAggregate(item))
+            {
+                (withSubqueries ??= []).Add((position, item));
+                result.Add(key);
+                continue;
+            }
+
+            result.Add(item);
+        }
+
+        if (withSubqueries is not null)
+        {
+            CheckSubqueryPositions(result, withSubqueries, schema, cteScope);
+        }
+
+        return result;
+    }
+
+    /// <summary>Refuses a position kept as a constant whose item reads a column of <paramref name="schema"/>
+    /// (the FROM, where the keys are resolved) that is not a column key: a column the item names outside
+    /// its subqueries and outside a part that is a key, or one a subquery is correlated with. A subquery is
+    /// resolved against the FROM as the select list's subqueries are, and its correlations are those
+    /// <see cref="FindAllCorrelations"/> finds. An item the check cannot resolve is left to the select
+    /// list, which resolves it against the groups and refuses there a column that is not a key, as before
+    /// positions were read.</summary>
+    private void CheckSubqueryPositions(
+        IReadOnlyList<Expression> keys,
+        IReadOnlyList<(long Position, Expression Item)> positions,
+        Schema schema,
+        IReadOnlyDictionary<string, CteRef> cteScope)
+    {
+        var keyColumns = new HashSet<int>();
+        foreach (var key in keys)
+        {
+            if (key is ColumnReference c)
+            {
+                keyColumns.Add(schema.Resolve(c.Qualifier, c.Name));
+            }
+        }
+
+        foreach (var (position, item) in positions)
+        {
+            var reads = new HashSet<int>();
+            try
+            {
+                CollectColumnReads(item, keys, schema, cteScope, reads);
+            }
+            catch (ResolveException)
+            {
+                continue;
+            }
+
+            if (!reads.IsSubsetOf(keyColumns))
+            {
+                throw new ResolveException(
+                    $"GROUP BY position {position} names a select item with a subquery that reads a column outside GROUP BY "
+                    + "(v1 groups by such an item only when every column it reads is a GROUP BY key)");
+            }
+        }
+    }
+
+    /// <summary>Adds to <paramref name="reads"/> the columns of <paramref name="schema"/> an expression
+    /// reads: the columns it names outside its subqueries, and those its subqueries are correlated with. A
+    /// part that is a key reads the key, as in the select list, and adds nothing; nor does a window
+    /// function, which is refused over a grouped query.</summary>
+    private void CollectColumnReads(
+        Expression expr,
+        IReadOnlyList<Expression> keys,
+        Schema schema,
+        IReadOnlyDictionary<string, CteRef> cteScope,
+        HashSet<int> reads)
+    {
+        if (keys.Any(k => AstEqual(expr, k)))
+        {
+            return;
+        }
+
+        switch (expr)
+        {
+            case ColumnReference c:
+                reads.Add(schema.Resolve(c.Qualifier, c.Name));
+                break;
+            case SubqueryExpression sq:
+                reads.UnionWith(FindAllCorrelations(ResolveQuery(sq.Query, cteScope, outerSchema: schema)));
+                break;
+            case ExistsExpression e:
+                reads.UnionWith(FindAllCorrelations(ResolveQuery(e.Subquery.Query, cteScope, outerSchema: schema)));
+                break;
+            case InSubqueryExpression isq:
+                CollectColumnReads(isq.Probe, keys, schema, cteScope, reads);
+                reads.UnionWith(FindAllCorrelations(ResolveQuery(isq.Subquery.Query, cteScope, outerSchema: schema)));
+                break;
+            case BinaryExpression b:
+                CollectColumnReads(b.Left, keys, schema, cteScope, reads);
+                CollectColumnReads(b.Right, keys, schema, cteScope, reads);
+                break;
+            case UnaryExpression u:
+                CollectColumnReads(u.Operand, keys, schema, cteScope, reads);
+                break;
+            case IsNullExpression isn:
+                CollectColumnReads(isn.Operand, keys, schema, cteScope, reads);
+                break;
+            case CastExpression cast:
+                CollectColumnReads(cast.Operand, keys, schema, cteScope, reads);
+                break;
+            case FunctionCallExpression fn:
+                foreach (var a in fn.Arguments)
+                {
+                    CollectColumnReads(a, keys, schema, cteScope, reads);
+                }
+
+                break;
+            case InListExpression il:
+                CollectColumnReads(il.Probe, keys, schema, cteScope, reads);
+                foreach (var v in il.Values)
+                {
+                    CollectColumnReads(v, keys, schema, cteScope, reads);
+                }
+
+                break;
+            case CaseExpression ce:
+                foreach (var w in ce.Whens)
+                {
+                    CollectColumnReads(w.Condition, keys, schema, cteScope, reads);
+                    CollectColumnReads(w.Result, keys, schema, cteScope, reads);
+                }
+
+                if (ce.ElseResult is not null)
+                {
+                    CollectColumnReads(ce.ElseResult, keys, schema, cteScope, reads);
+                }
+
+                break;
+        }
+    }
+
+    /// <summary>Whether an expression holds a subquery (scalar, <c>EXISTS</c> or <c>IN</c>) at this query
+    /// level.</summary>
+    private static bool HasSubquery(Expression expr) => expr switch
+    {
+        SubqueryExpression or ExistsExpression or InSubqueryExpression => true,
+        BinaryExpression b => HasSubquery(b.Left) || HasSubquery(b.Right),
+        UnaryExpression u => HasSubquery(u.Operand),
+        IsNullExpression isn => HasSubquery(isn.Operand),
+        CastExpression c => HasSubquery(c.Operand),
+        FunctionCallExpression fn => fn.Arguments.Any(HasSubquery),
+        InListExpression il => HasSubquery(il.Probe) || il.Values.Any(HasSubquery),
+        CaseExpression ce => ce.Whens.Any(w => HasSubquery(w.Condition) || HasSubquery(w.Result))
+            || (ce.ElseResult is not null && HasSubquery(ce.ElseResult)),
+        _ => false,
+    };
 
     /// <summary>A grouped SELECT's items with each star replaced by a reference to every column it names
     /// (the hidden subquery-join columns excepted, as <c>ResolveProjections</c> does).</summary>

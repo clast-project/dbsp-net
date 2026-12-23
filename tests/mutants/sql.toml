@@ -1072,6 +1072,45 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# GROUP BY positions (Plan/Resolver.cs)
+
+# GROUP BY n names the n-th item of the select list, not the constant n.
+[[mutant]]
+id      = "group-by-position-is-a-constant"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (!keys.Any(k => k is LiteralExpression { Kind: LiteralKind.Integer }))"
+replace = "if (keys.Count >= 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByPositionTests"
+expect  = "killed"
+
+# A position that names an item with a subquery stays the constant n: a key cannot hold a subquery.
+[[mutant]]
+id      = "group-by-position-subquery-is-the-item"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (HasSubquery(item) && !HasAggregate(item))"
+replace = "if (HasSubquery(item) && HasAggregate(item))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByPositionTests"
+expect  = "killed"
+
+# ... when the item reads no column but the column keys, a subquery's correlations included.
+[[mutant]]
+id      = "group-by-position-subquery-reads-no-key"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (!reads.IsSubsetOf(keyColumns))"
+replace = "if (reads.Count > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByPositionTests"
+expect  = "killed"
+
+# An item that reads another column is refused with its position.
+[[mutant]]
+id      = "group-by-position-subquery-not-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (!reads.IsSubsetOf(keyColumns))"
+replace = "if (!reads.IsSubsetOf(reads))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByPositionTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Optimizer gates (Optimizer/PlanOptimizer.cs, Optimizer/PlanWeightPositivity.cs)
 
 # Random-program fix 9, undone: anything may be narrowed away under signed inputs.

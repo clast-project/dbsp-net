@@ -115,8 +115,8 @@ behaviour, such as NULL collation and numeric↔string coercion.
   arithmetic.
 
 **Queries**
-- `SELECT [DISTINCT]`, `WHERE`, `GROUP BY` (on any expression), `HAVING`, and
-  derived tables.
+- `SELECT [DISTINCT]`, `WHERE`, `GROUP BY` (on any expression, or a position in
+  the select list: `GROUP BY 1`), `HAVING`, and derived tables.
 - CTEs: a CTE used twice is built once. `WITH RECURSIVE` is fully incremental:
   semi-naive on inserts, delete-and-re-derive on deletes, linear or not (a body
   may join the recursive relation with itself, or read a table twice).
