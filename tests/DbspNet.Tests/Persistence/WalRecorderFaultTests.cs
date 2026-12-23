@@ -30,9 +30,15 @@ public sealed class WalRecorderFaultTests : IDisposable
 
     private string Snap => Path.Combine(_root, "snap");
 
+    // The sync checks need fsync on, whatever DBSPNET_SNAPSHOT_FSYNC says; the tests that turn it off turn it on again.
+    private readonly bool _durable = Snapshot.Durable;
+
+    public WalRecorderFaultTests() => Snapshot.Durable = true;
+
     public void Dispose()
     {
         LocalFileFaults.Mutating = null;
+        Snapshot.Durable = _durable;
         Clear();
     }
 

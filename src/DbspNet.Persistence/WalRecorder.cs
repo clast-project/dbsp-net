@@ -436,16 +436,18 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         // here (or a cancellation) must not say otherwise. What is left is
         // tried again after the next snapshot, by this process or (FindOrphansAsync) a later one.
         _orphans.AddRange(pruned.SelectMany(seg => _inputs.Keys.Select(table => SegmentKey(table, seg.Id))));
-        _unsynced.RemoveAll(_orphans.Contains);
-        foreach (var key in _orphans.ToArray())
+        var orphans = _orphans.ToHashSet(StringComparer.Ordinal);
+        _unsynced.RemoveAll(orphans.Contains);
+        _orphans.Clear();
+        foreach (var key in orphans)
         {
             try
             {
                 await _fs.DeleteAsync(key, CancellationToken.None).ConfigureAwait(false);
-                _orphans.Remove(key);
             }
             catch (Exception)
             {
+                _orphans.Add(key);
             }
         }
     }
@@ -900,7 +902,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         if (known.Length > 0)
         {
             await durable.SyncAsync(known, cancellationToken).ConfigureAwait(false);
-            _unsynced.RemoveAll(known.Contains);
+            _unsynced.RemoveAll(key => !unread.Contains(key));
         }
     }
 
