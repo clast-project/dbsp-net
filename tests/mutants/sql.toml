@@ -1532,3 +1532,38 @@ find    = "if (!seen.Add(plan))"
 replace = "if (!seen.Add(plan) && Environment.ProcessorCount < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Shared plan nodes stay shared (issue #129)
+
+[[mutant]]
+id      = "optimizer-rebuilds-shared-node-per-path"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "memo[plan] = optimized;"
+replace = ""
+tests   = "FullyQualifiedName~SharedPlanNodeTests.OptimizingDoesNotDuplicate|FullyQualifiedName~SharedPlanNodeTests.AGuardedSubquery"
+expect  = "killed"
+
+[[mutant]]
+id      = "cse-rebuilds-shared-node-per-path"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = "seen[plan] = result;"
+replace = ""
+tests   = "FullyQualifiedName~SharedPlanNodeTests.OptimizingDoesNotDuplicate|FullyQualifiedName~SharedPlanNodeTests.AGuardedSubquery"
+expect  = "killed"
+
+[[mutant]]
+id      = "reference-count-visits-shared-node-once"
+file    = "src/DbspNet.Sql/Plan/SharedNodeVisits.cs"
+find    = "return n < 2;"
+replace = "return n < 1;"
+tests   = "FullyQualifiedName~SharedPlanNodeTests.AReferenceUnderASharedNode"
+expect  = "killed"
+
+[[mutant]]
+id      = "liveness-skips-new-demand-on-shared-node"
+file    = "src/DbspNet.Sql/Optimizer/PlanColumnLiveness.cs"
+find    = "else if (liveOut.IsSubsetOf(before))"
+replace = "else if (before.Count > 0)"
+tests   = "FullyQualifiedName~SharedPlanNodeTests.ColumnLiveness"
+expect  = "killed"

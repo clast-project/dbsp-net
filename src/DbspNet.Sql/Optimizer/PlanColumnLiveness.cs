@@ -85,7 +85,7 @@ public static class PlanColumnLiveness
         System.ArgumentNullException.ThrowIfNull(liveOut);
 
         var acc = new Dictionary<string, HashSet<int>>(System.StringComparer.Ordinal);
-        Walk(plan, new HashSet<int>(liveOut), acc, new HashSet<CteRef>());
+        Walk(plan, new HashSet<int>(liveOut), acc, new HashSet<CteRef>(), NewDemanded());
         return acc;
     }
 
@@ -106,12 +106,17 @@ public static class PlanColumnLiveness
         System.ArgumentNullException.ThrowIfNull(plan);
         System.ArgumentNullException.ThrowIfNull(liveOut);
         var refCount = new Dictionary<CteRef, int>();
-        CountCteRefs(plan, refCount);
+        CountCteRefs(plan, refCount, new SharedNodeVisits());
         return Prune(plan, new HashSet<int>(liveOut), refCount);
     }
 
-    private static void CountCteRefs(LogicalPlan p, Dictionary<CteRef, int> refCount)
+    private static void CountCteRefs(LogicalPlan p, Dictionary<CteRef, int> refCount, SharedNodeVisits visits)
     {
+        if (!visits.Enter(p))
+        {
+            return;
+        }
+
         if (p is CteScanPlan c)
         {
             if (refCount.TryGetValue(c.Cte, out var n))
@@ -121,13 +126,13 @@ public static class PlanColumnLiveness
             }
 
             refCount[c.Cte] = 1;
-            CountCteRefs(c.Cte.Plan, refCount);
+            CountCteRefs(c.Cte.Plan, refCount, visits);
             return;
         }
 
         foreach (var child in Children(p))
         {
-            CountCteRefs(child, refCount);
+            CountCteRefs(child, refCount, visits);
         }
     }
 
@@ -397,11 +402,30 @@ public static class PlanColumnLiveness
 
     // Push the set of live output columns of `p` down to its inputs, accumulating
     // per-scan-name demand into `acc`. `active` guards against CTE self-reference
-    // cycles (recursive CTEs).
+    // cycles (recursive CTEs). `demanded` holds the columns each node was already walked with, by
+    // reference: a shared node is walked again only for columns that are new to it, or nested scalar
+    // subqueries take exponential time (issue #129). Each CTE body gets its own, so what is skipped
+    // was walked under the same `active`.
+    private static Dictionary<LogicalPlan, HashSet<int>> NewDemanded() => new(ReferenceEqualityComparer.Instance);
+
     private static void Walk(
         LogicalPlan p, HashSet<int> liveOut,
-        Dictionary<string, HashSet<int>> acc, HashSet<CteRef> active)
+        Dictionary<string, HashSet<int>> acc, HashSet<CteRef> active,
+        Dictionary<LogicalPlan, HashSet<int>> demanded)
     {
+        if (!demanded.TryGetValue(p, out var before))
+        {
+            demanded[p] = new HashSet<int>(liveOut);
+        }
+        else if (liveOut.IsSubsetOf(before))
+        {
+            return;
+        }
+        else
+        {
+            before.UnionWith(liveOut);
+        }
+
         switch (p)
         {
             case ScanPlan s:
@@ -414,7 +438,7 @@ public static class PlanColumnLiveness
                 // into `acc` yields exactly that. Skip on cycle (recursive back-edge).
                 if (active.Add(c.Cte))
                 {
-                    Walk(c.Cte.Plan, new HashSet<int>(liveOut), acc, active);
+                    Walk(c.Cte.Plan, new HashSet<int>(liveOut), acc, active, NewDemanded());
                     active.Remove(c.Cte);
                 }
 
@@ -431,7 +455,7 @@ public static class PlanColumnLiveness
                     }
                 }
 
-                Walk(pr.Input, liveIn, acc, active);
+                Walk(pr.Input, liveIn, acc, active, demanded);
                 break;
             }
 
@@ -441,7 +465,7 @@ public static class PlanColumnLiveness
                 // predicate reads columns that must stay live.
                 var liveIn = new HashSet<int>(liveOut);
                 liveIn.UnionWith(ExpressionRewriter.CollectColumnIndices(f.Predicate));
-                Walk(f.Input, liveIn, acc, active);
+                Walk(f.Input, liveIn, acc, active, demanded);
                 break;
             }
 
@@ -485,8 +509,8 @@ public static class PlanColumnLiveness
                     }
                 }
 
-                Walk(j.Left, leftLive, acc, active);
-                Walk(j.Right, rightLive, acc, active);
+                Walk(j.Left, leftLive, acc, active, demanded);
+                Walk(j.Right, rightLive, acc, active, demanded);
                 break;
             }
 
@@ -509,7 +533,7 @@ public static class PlanColumnLiveness
                     }
                 }
 
-                Walk(a.Input, liveIn, acc, active);
+                Walk(a.Input, liveIn, acc, active, demanded);
                 break;
             }
 
@@ -546,7 +570,7 @@ public static class PlanColumnLiveness
                     }
                 }
 
-                Walk(wa.Input, liveIn, acc, active);
+                Walk(wa.Input, liveIn, acc, active, demanded);
                 break;
             }
 
@@ -579,7 +603,7 @@ public static class PlanColumnLiveness
                     }
                 }
 
-                Walk(wo.Input, liveIn, acc, active);
+                Walk(wo.Input, liveIn, acc, active, demanded);
                 break;
             }
 
@@ -588,54 +612,54 @@ public static class PlanColumnLiveness
                 // set applies to every branch.
                 foreach (var branch in u.Branches)
                 {
-                    Walk(branch, new HashSet<int>(liveOut), acc, active);
+                    Walk(branch, new HashSet<int>(liveOut), acc, active, demanded);
                 }
 
                 break;
 
             case DistinctPlan d:
                 // Every input column is part of the dedup key — all live.
-                Walk(d.Input, FullSet(d.Input.Schema.Count), acc, active);
+                Walk(d.Input, FullSet(d.Input.Schema.Count), acc, active, demanded);
                 break;
 
             case DifferencePlan diff:
-                Walk(diff.Left, FullSet(diff.Left.Schema.Count), acc, active);
-                Walk(diff.Right, FullSet(diff.Right.Schema.Count), acc, active);
+                Walk(diff.Left, FullSet(diff.Left.Schema.Count), acc, active, demanded);
+                Walk(diff.Right, FullSet(diff.Right.Schema.Count), acc, active, demanded);
                 break;
 
             // --- conservative (all-input-live) for node kinds not yet modelled ---
             case TemporalFilterPlan tf:
-                MarkAllLive(tf.Input, acc, active);
+                MarkAllLive(tf.Input, acc, active, demanded);
                 break;
             case SemiJoinPlan sj:
-                MarkAllLive(sj.Input, acc, active);
-                MarkAllLive(sj.Subquery, acc, active);
+                MarkAllLive(sj.Input, acc, active, demanded);
+                MarkAllLive(sj.Subquery, acc, active, demanded);
                 break;
             case ScalarSubqueryJoinPlan s:
-                MarkAllLive(s.Input, acc, active);
+                MarkAllLive(s.Input, acc, active, demanded);
                 foreach (var sub in s.Subqueries)
                 {
-                    MarkAllLive(sub, acc, active);
+                    MarkAllLive(sub, acc, active, demanded);
                 }
 
                 break;
             case CorrelatedScalarSubqueryJoinPlan csp:
-                MarkAllLive(csp.Input, acc, active);
-                MarkAllLive(csp.Subquery, acc, active);
+                MarkAllLive(csp.Input, acc, active, demanded);
+                MarkAllLive(csp.Subquery, acc, active, demanded);
                 break;
             case TopKPlan t:
-                MarkAllLive(t.Input, acc, active);
+                MarkAllLive(t.Input, acc, active, demanded);
                 break;
             case PartitionedTopKPlan pt:
-                MarkAllLive(pt.Input, acc, active);
+                MarkAllLive(pt.Input, acc, active, demanded);
                 break;
             case PartitionedRankPlan prk:
-                MarkAllLive(prk.Input, acc, active);
+                MarkAllLive(prk.Input, acc, active, demanded);
                 break;
             case RecursiveCtePlan r:
                 active.Add(r.SelfRef);
-                MarkAllLive(r.BasePlan, acc, active);
-                MarkAllLive(r.RecursivePlan, acc, active);
+                MarkAllLive(r.BasePlan, acc, active, demanded);
+                MarkAllLive(r.RecursivePlan, acc, active, demanded);
                 break;
 
             default:
@@ -645,8 +669,9 @@ public static class PlanColumnLiveness
 
     // Walk `p` with every one of its output columns live — the conservative path.
     private static void MarkAllLive(
-        LogicalPlan p, Dictionary<string, HashSet<int>> acc, HashSet<CteRef> active) =>
-        Walk(p, FullSet(p.Schema.Count), acc, active);
+        LogicalPlan p, Dictionary<string, HashSet<int>> acc, HashSet<CteRef> active,
+        Dictionary<LogicalPlan, HashSet<int>> demanded) =>
+        Walk(p, FullSet(p.Schema.Count), acc, active, demanded);
 
     private static void AddWindowKeys(
         HashSet<int> liveIn,

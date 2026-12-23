@@ -1255,7 +1255,7 @@ public static partial class PlanToCircuit
     /// filter — is refused so the caller falls back to the serial single circuit.
     /// </summary>
     private static bool CanCompileParallel(LogicalPlan plan) =>
-        CollectParallelBlockers(plan, blockers: null, new Dictionary<CteRef, bool>(ReferenceEqualityComparer.Instance));
+        CollectParallelBlockers(plan, blockers: null, new Dictionary<object, bool>(ReferenceEqualityComparer.Instance));
 
     /// <summary>
     /// Every construct in <paramref name="plan"/> (an optimized view plan) that keeps the
@@ -1266,16 +1266,16 @@ public static partial class PlanToCircuit
     internal static IReadOnlyList<string> ParallelBlockers(LogicalPlan plan)
     {
         var blockers = new List<string>();
-        CollectParallelBlockers(plan, blockers, new Dictionary<CteRef, bool>(ReferenceEqualityComparer.Instance));
+        CollectParallelBlockers(plan, blockers, new Dictionary<object, bool>(ReferenceEqualityComparer.Instance));
         return blockers;
     }
 
     // With blockers == null this short-circuits on the first blocker (CanCompileParallel);
     // with a list it records each blocker and keeps walking. `seen` holds the verdict of each CTE
-    // already walked: a CTE read twice is walked once, and the self-reference inside a recursive
+    // and plan node already walked: one read twice is walked once, and the self-reference inside a recursive
     // CTE's step, whose plan is the recursive CTE itself, stops there (the walk used to go round
     // the recursion until the stack overflowed).
-    private static bool CollectParallelBlockers(LogicalPlan plan, List<string>? blockers, Dictionary<CteRef, bool> seen)
+    private static bool CollectParallelBlockers(LogicalPlan plan, List<string>? blockers, Dictionary<object, bool> seen)
     {
         bool Block(string why)
         {
@@ -1283,7 +1283,17 @@ public static partial class PlanToCircuit
             return false;
         }
 
-        bool Walk(LogicalPlan child) => CollectParallelBlockers(child, blockers, seen);
+        // The verdict of a shared node walked before: its blockers are already listed.
+        bool Walk(LogicalPlan child)
+        {
+            if (!seen.TryGetValue(child, out var verdict))
+            {
+                verdict = CollectParallelBlockers(child, blockers, seen);
+                seen[child] = verdict;
+            }
+
+            return verdict;
+        }
 
         // The verdict of a CTE walked before; one in progress (a cycle back into it) adds nothing.
         bool Once(CteRef cte)
@@ -2352,7 +2362,8 @@ public static partial class PlanToCircuit
     /// Counts references under <paramref name="root"/>: each scanned name, and each CTE
     /// (a CTE's body is walked once, at its first reference). Scans of a view in
     /// <paramref name="inlineViews"/> also count that view's body, which compiles in place.
-    /// Self-references of recursive CTEs are reported separately: never inlinable.
+    /// Self-references of recursive CTEs are reported separately: never inlinable. A count under a
+    /// shared node is only told apart as 1 or more (<see cref="SharedNodeVisits"/>).
     /// </summary>
     internal static (Dictionary<string, int> Scans, Dictionary<CteRef, int> Ctes, HashSet<CteRef> Recursive)
         CountReferences(LogicalPlan root, IReadOnlyDictionary<string, LogicalPlan>? inlineViews = null)
@@ -2360,11 +2371,17 @@ public static partial class PlanToCircuit
         var scans = new Dictionary<string, int>(StringComparer.Ordinal);
         var ctes = new Dictionary<CteRef, int>();
         var recursive = new HashSet<CteRef>();
+        var visits = new SharedNodeVisits();
         Walk(root);
         return (scans, ctes, recursive);
 
         void Walk(LogicalPlan p)
         {
+            if (!visits.Enter(p))
+            {
+                return;
+            }
+
             switch (p)
             {
                 case ScanPlan s:
@@ -2541,11 +2558,18 @@ public static partial class PlanToCircuit
         var result = new Dictionary<string, ScanInfo>(StringComparer.Ordinal);
         var temporal = new List<TemporalFrontierSpec>();
         var visitedCtes = new HashSet<CteRef>();
+        var seen = new HashSet<LogicalPlan>(ReferenceEqualityComparer.Instance);
         Walk(plan);
         return (result, temporal);
 
         void Walk(LogicalPlan p)
         {
+            // A shared node registers the same scans and frontiers each time.
+            if (!seen.Add(p))
+            {
+                return;
+            }
+
             switch (p)
             {
                 case ScanPlan s:
@@ -2692,6 +2716,7 @@ public static partial class PlanToCircuit
     {
         var counts = new Dictionary<ArrangementKey, int>();
         var visitedCtes = new HashSet<CteRef>();
+        var visits = new SharedNodeVisits();
         Walk(plan);
 
         var shareable = new HashSet<ArrangementKey>();
@@ -2724,6 +2749,11 @@ public static partial class PlanToCircuit
 
         void Walk(LogicalPlan p)
         {
+            if (!visits.Enter(p))
+            {
+                return;
+            }
+
             switch (p)
             {
                 case ScanPlan:

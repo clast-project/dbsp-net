@@ -66,7 +66,7 @@ public static class PlanOptimizer
         }
 
         // Final pass: common-subexpression elimination by hash-consing. The rewrite
-        // rules above produce fresh instances each iteration and never share, so CSE
+        // rules above keep the sharing a plan arrives with but add none, so CSE
         // runs once at the fixed point — it collapses structurally-identical subtrees
         // (e.g. a subquery spelled twice, like Nexmark q5's windowed count) to a
         // single shared instance the plan→circuit compiler compiles once.
@@ -92,7 +92,10 @@ public static class PlanOptimizer
         var current = plan;
         for (var i = 0; i < MaxIterations; i++)
         {
-            var next = OptimizeNode(current);
+            // This pass's result for each node, by reference: a node with two parents is optimized
+            // once and stays shared, instead of once per path to it (issue #129).
+            var memo = new Dictionary<LogicalPlan, LogicalPlan>(ReferenceEqualityComparer.Instance);
+            var next = OptimizeNode(current, memo);
             if (ReferenceEquals(next, current))
             {
                 current = next;
@@ -105,63 +108,42 @@ public static class PlanOptimizer
         return current;
     }
 
-    private static LogicalPlan OptimizeNode(LogicalPlan plan)
+    private static LogicalPlan OptimizeNode(LogicalPlan plan, Dictionary<LogicalPlan, LogicalPlan> memo)
     {
-        // Bottom-up: optimize children first, then apply local rules at this node.
+        if (!memo.TryGetValue(plan, out var optimized))
+        {
+            optimized = OptimizeNodeOnce(plan, memo);
+            memo[plan] = optimized;
+        }
+
+        return optimized;
+    }
+
+    private static LogicalPlan OptimizeNodeOnce(LogicalPlan plan, Dictionary<LogicalPlan, LogicalPlan> memo)
+    {
+        // Bottom-up: optimize children first, then apply local rules at this node. A node whose
+        // children are unchanged is kept as it is, which is how Fixpoint sees that it is done.
+        //
+        // No rule moves a filter or projection across a TOP-K, a partitioned TOP-K, a window
+        // aggregate or LAG/LEAD (it would change which rows fall inside the [offset, offset+limit)
+        // window, the per-partition rank, the frame membership or the row positions), but the
+        // subtree below each is optimized.
         var withOptChildren = plan switch
         {
-            FilterPlan f => new FilterPlan(OptimizeNode(f.Input), f.Predicate),
-            ProjectPlan p => new ProjectPlan(OptimizeNode(p.Input), p.Projections, p.Schema),
-            JoinPlan j => j with
-            {
-                Left = OptimizeNode(j.Left),
-                Right = OptimizeNode(j.Right),
-            },
-            AggregatePlan a => a with { Input = OptimizeNode(a.Input) },
-            UnionAllPlan u => u with { Branches = OptimizeBranches(u.Branches) },
-            DistinctPlan d => new DistinctPlan(OptimizeNode(d.Input)),
-            // TOP-K is a pushdown barrier: optimize the subtree below it, but no
-            // rule ever moves a filter/projection across it (that would change
-            // which rows fall inside the [offset, offset+limit) window).
-            TopKPlan t => t with { Input = OptimizeNode(t.Input) },
-            // Partitioned TOP-K is likewise a pushdown barrier — a filter or
-            // projection moved across it would change per-partition rank.
-            PartitionedTopKPlan pt => pt with { Input = OptimizeNode(pt.Input) },
-            // Window aggregate is likewise a pushdown barrier — a filter or
-            // projection moved across it would change frame membership.
-            WindowAggregatePlan wa => wa with { Input = OptimizeNode(wa.Input) },
-            // LAG/LEAD is likewise a pushdown barrier — a filter or projection
-            // moved across it would change per-partition row positions.
-            WindowOffsetPlan wo => wo with { Input = OptimizeNode(wo.Input) },
-            DifferencePlan diff => new DifferencePlan(
-                OptimizeNode(diff.Left), OptimizeNode(diff.Right)),
-            ScalarSubqueryJoinPlan s => s with
-            {
-                Input = OptimizeNode(s.Input),
-                Subqueries = OptimizeBranches(s.Subqueries),
-            },
-            SemiJoinPlan sj => sj with
-            {
-                Input = OptimizeNode(sj.Input),
-                Subquery = OptimizeNode(sj.Subquery),
-            },
-            CorrelatedScalarSubqueryJoinPlan csp => csp with
-            {
-                Input = OptimizeNode(csp.Input),
-                Subquery = OptimizeNode(csp.Subquery),
-            },
-            // ScanPlan / CteScanPlan: leaves (CTE body was already optimized
-            // at its defining site or we skip to avoid breaking sharing).
-            // RecursiveCtePlan: the base/step subplans are executed by a
-            // dedicated runtime that handles its own semantics; leaving them
-            // unoptimized is the safe default for v1.
-            _ => plan,
+            // Not optimized, inputs included.
+            PartitionedRankPlan or TemporalFilterPlan => plan,
+
+            // ScanPlan / CteScanPlan are leaves of MapChildren (a CTE body was already optimized at
+            // its defining site, or we skip it to avoid breaking sharing). So is RecursiveCtePlan:
+            // the base/step subplans are executed by a dedicated runtime that handles its own
+            // semantics; leaving them unoptimized is the safe default for v1.
+            _ => RankTopK.MapChildren(plan, child => OptimizeNode(child, memo)),
         };
 
         return withOptChildren switch
         {
-            FilterPlan f => SimplifyFilter(f),
-            ProjectPlan p => PruneJoinInputs(SimplifyProject(p)),
+            FilterPlan f => SimplifyFilter(f, memo),
+            ProjectPlan p => PruneJoinInputs(SimplifyProject(p, memo)),
             AggregatePlan a => PruneJoinInputs(NarrowAggregateInput(a)),
             SemiJoinPlan sj => NarrowSemiJoinSubquery(sj),
             _ => withOptChildren,
@@ -225,20 +207,9 @@ public static class PlanOptimizer
         return sj with { Subquery = new ProjectPlan(innerSemi, p.Projections, p.Schema) };
     }
 
-    private static List<LogicalPlan> OptimizeBranches(IReadOnlyList<LogicalPlan> branches)
-    {
-        var result = new List<LogicalPlan>(branches.Count);
-        foreach (var b in branches)
-        {
-            result.Add(OptimizeNode(b));
-        }
-
-        return result;
-    }
-
     // ---------- Filter simplification ----------
 
-    private static LogicalPlan SimplifyFilter(FilterPlan filter)
+    private static LogicalPlan SimplifyFilter(FilterPlan filter, Dictionary<LogicalPlan, LogicalPlan> memo)
     {
         switch (filter.Input)
         {
@@ -246,7 +217,7 @@ public static class PlanOptimizer
                 // Filter(Filter(x, p2), p1) → Filter(x, p1 AND p2).
                 return OptimizeNode(new FilterPlan(
                     inner.Input,
-                    ExpressionRewriter.AndAll(new[] { filter.Predicate, inner.Predicate })));
+                    ExpressionRewriter.AndAll(new[] { filter.Predicate, inner.Predicate })), memo);
 
             case ProjectPlan proj:
                 // Push past a projection via expression substitution. We can
@@ -256,42 +227,43 @@ public static class PlanOptimizer
                 var pushed = ExpressionRewriter.SubstituteViaProjection(filter.Predicate, proj.Projections);
                 return OptimizeNode(proj with
                 {
-                    Input = OptimizeNode(new FilterPlan(proj.Input, pushed)),
-                });
+                    Input = OptimizeNode(new FilterPlan(proj.Input, pushed), memo),
+                }, memo);
 
             case JoinPlan join:
-                return PushFilterPastJoin(filter.Predicate, join);
+                return PushFilterPastJoin(filter.Predicate, join, memo);
 
             case UnionAllPlan union:
                 var newBranches = new List<LogicalPlan>(union.Branches.Count);
                 foreach (var b in union.Branches)
                 {
-                    newBranches.Add(OptimizeNode(new FilterPlan(b, filter.Predicate)));
+                    newBranches.Add(OptimizeNode(new FilterPlan(b, filter.Predicate), memo));
                 }
 
                 return union with { Branches = newBranches };
 
             case DistinctPlan dist:
                 // Filter(Distinct(x), p) ≡ Distinct(Filter(x, p)).
-                return new DistinctPlan(OptimizeNode(new FilterPlan(dist.Input, filter.Predicate)));
+                return new DistinctPlan(OptimizeNode(new FilterPlan(dist.Input, filter.Predicate), memo));
 
             case PartitionedRankPlan rank when RankTopK.TryRewrite(filter.Predicate, rank) is { } topK:
                 // σ[rn = 1](rank) / σ[rn <= k](rank) → a TOP-K (§5.51).
-                return OptimizeNode(topK);
+                return OptimizeNode(topK, memo);
 
             case DifferencePlan diff:
                 // Filter is linear over Z-set subtraction:
                 //   filter(a − b, p) = filter(a, p) − filter(b, p).
                 return new DifferencePlan(
-                    OptimizeNode(new FilterPlan(diff.Left, filter.Predicate)),
-                    OptimizeNode(new FilterPlan(diff.Right, filter.Predicate)));
+                    OptimizeNode(new FilterPlan(diff.Left, filter.Predicate), memo),
+                    OptimizeNode(new FilterPlan(diff.Right, filter.Predicate), memo));
 
             default:
                 return filter;
         }
     }
 
-    private static LogicalPlan PushFilterPastJoin(ResolvedExpression predicate, JoinPlan join)
+    private static LogicalPlan PushFilterPastJoin(
+        ResolvedExpression predicate, JoinPlan join, Dictionary<LogicalPlan, LogicalPlan> memo)
     {
         // Decompose the predicate on AND and classify each conjunct by which
         // side's columns it references. Push side-only conjuncts down;
@@ -349,7 +321,7 @@ public static class PlanOptimizer
         var newLeft = join.Left;
         if (pushLeft.Count > 0)
         {
-            newLeft = OptimizeNode(new FilterPlan(newLeft, ExpressionRewriter.AndAll(pushLeft)));
+            newLeft = OptimizeNode(new FilterPlan(newLeft, ExpressionRewriter.AndAll(pushLeft)), memo);
         }
 
         var newRight = join.Right;
@@ -364,7 +336,7 @@ public static class PlanOptimizer
                 shifted.Add(ExpressionRewriter.ShiftColumnIndices(c, -leftCount));
             }
 
-            newRight = OptimizeNode(new FilterPlan(newRight, ExpressionRewriter.AndAll(shifted)));
+            newRight = OptimizeNode(new FilterPlan(newRight, ExpressionRewriter.AndAll(shifted)), memo);
         }
 
         var newJoin = join with { Left = newLeft, Right = newRight };
@@ -395,7 +367,7 @@ public static class PlanOptimizer
 
     // ---------- Project simplification ----------
 
-    private static LogicalPlan SimplifyProject(ProjectPlan plan)
+    private static LogicalPlan SimplifyProject(ProjectPlan plan, Dictionary<LogicalPlan, LogicalPlan> memo)
     {
         if (plan.Input is ProjectPlan inner)
         {
@@ -410,7 +382,7 @@ public static class PlanOptimizer
                 composed.Add(new ProjectionItem(substExpr, outer.Name, outer.Qualifier));
             }
 
-            return OptimizeNode(new ProjectPlan(inner.Input, composed, plan.Schema));
+            return OptimizeNode(new ProjectPlan(inner.Input, composed, plan.Schema), memo);
         }
 
         return plan;
