@@ -45,6 +45,39 @@ public sealed class SmallVolumeTests : IDisposable
         Assert.True(Directory.Exists(other));
     }
 
+    // A mount query that fails (hdiutil info cannot run, /proc/mounts unreadable) counts as mounted: nothing is
+    // deleted through a mount whose state was not established.
+    [Fact]
+    public void Release_WhenTheMountStateIsUnknown_DeletesNothing()
+    {
+        var dir = Leftover("dbspnet-vol-eeeeeeeeeeee", DateTime.UtcNow);
+        var waits = 0;
+        Assert.False(SmallVolume.Release(dir, out var why, mounted: (_, _) => null, wait: _ => waits++));
+        Assert.Contains("unknown", why, StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(dir, "vol.dmg")));
+        Assert.Equal(4, waits);
+    }
+
+    // Still mounted after the first detaches: the directory goes once the volume is known unmounted.
+    [Fact]
+    public void Release_DeletesOnceTheVolumeIsKnownUnmounted()
+    {
+        var dir = Leftover("dbspnet-vol-ffffffffffff", DateTime.UtcNow);
+        var queries = 0;
+        Assert.True(SmallVolume.Release(dir, out var why, mounted: (_, _) => ++queries <= 2 ? true : false, wait: _ => { }), why);
+        Assert.Equal(3, queries);
+        Assert.False(Directory.Exists(dir));
+    }
+
+    [Theory]
+    [InlineData("/tmp/plain/mnt", "/tmp/plain/mnt")]
+    [InlineData(@"/tmp/with\040space/mnt", "/tmp/with space/mnt")]
+    [InlineData(@"/tmp/tab\011and\012newline", "/tmp/tab\tand\nnewline")]
+    [InlineData(@"/tmp/back\134slash", @"/tmp/back\slash")]
+    [InlineData(@"/tmp/not\08octal\", @"/tmp/not\08octal\")]
+    public void MountTableFields_AreUnescaped(string field, string path) =>
+        Assert.Equal(path, SmallVolume.UnescapeMountField(field));
+
     // A volume's directory as a run leaves it after a detach that worked and a delete that did not: an empty mount
     // point and the image file.
     private string Leftover(string name, DateTime created)

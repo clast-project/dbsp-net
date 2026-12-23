@@ -791,26 +791,30 @@ internal sealed class SmallVolume : IDisposable
     }
 
     /// <summary>Unmounts the volume in <paramref name="dir"/> if it is mounted, then deletes the directory. False,
-    /// with the reason, if either is still there after the retries.</summary>
-    internal static bool Release(string dir, out string why)
+    /// with the reason, if either is still there after the retries, or if whether it is mounted cannot be told.
+    /// <paramref name="mounted"/> and <paramref name="wait"/> stand in for the mount query and the backoff (tests).</summary>
+    internal static bool Release(string dir, out string why, Func<string, string, bool?>? mounted = null, Action<int>? wait = null)
     {
         var mount = Path.Combine(dir, "mnt");
         var image = Path.Combine(dir, "vol.dmg");
+        mounted ??= Mounted;
+        wait ??= Thread.Sleep;
 
         // A detach right after the test can find the volume busy (the child's files just closed, Spotlight): retry,
         // forcing after the first try. Never delete through a mount: that would delete the volume's files and fail.
+        // A mount query that fails counts as mounted, so the directory is deleted only once it is known unmounted.
         why = string.Empty;
-        for (var attempt = 0; IsMounted(mount, image); attempt++)
+        for (var attempt = 0; mounted(mount, image) is not false; attempt++)
         {
             if (attempt == 5)
             {
-                why = $"{dir} is still mounted ({why})";
+                why = $"{dir} is still mounted, or its mount state is unknown ({why})";
                 return false;
             }
 
             if (attempt > 0)
             {
-                Thread.Sleep(250 << attempt);
+                wait(250 << attempt);
             }
 
             var force = attempt > 0;
@@ -834,7 +838,7 @@ internal sealed class SmallVolume : IDisposable
                     return false;
                 }
 
-                Thread.Sleep(250 << attempt);
+                wait(250 << attempt);
             }
         }
 
@@ -865,9 +869,9 @@ internal sealed class SmallVolume : IDisposable
         return released;
     }
 
-    // Whether the volume is mounted: macOS lists an attached image's path in `hdiutil info`, Linux lists mounts in
-    // /proc/mounts.
-    private static bool IsMounted(string mount, string image)
+    // Whether the volume is mounted, or null when that cannot be told: macOS lists an attached image's path in
+    // `hdiutil info`, Linux lists mounts in /proc/mounts. No small volume is made elsewhere.
+    private static bool? Mounted(string mount, string image)
     {
         if (!Directory.Exists(mount))
         {
@@ -876,11 +880,50 @@ internal sealed class SmallVolume : IDisposable
 
         if (OperatingSystem.IsMacOS())
         {
-            return Output("hdiutil", "info") is { } info && info.Contains(image, StringComparison.Ordinal);
+            return Output("hdiutil", "info") is { } info ? info.Contains(image, StringComparison.Ordinal) : null;
         }
 
-        return OperatingSystem.IsLinux()
-            && File.ReadLines("/proc/mounts").Any(l => l.Split(' ') is [_, var at, ..] && at == mount);
+        if (!OperatingSystem.IsLinux())
+        {
+            return false;
+        }
+
+        try
+        {
+            return File.ReadLines("/proc/mounts").Any(l => l.Split(' ') is [_, var at, ..] && UnescapeMountField(at) == mount);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>A /proc/mounts field as the path it names: the kernel writes space, tab, newline and backslash as
+    /// three-digit octal escapes (<c>\040</c>, <c>\011</c>, <c>\012</c>, <c>\134</c>).</summary>
+    internal static string UnescapeMountField(string field)
+    {
+        if (!field.Contains('\\', StringComparison.Ordinal))
+        {
+            return field;
+        }
+
+        var text = new StringBuilder(field.Length);
+        for (var i = 0; i < field.Length; i++)
+        {
+            if (field[i] == '\\' && i + 3 < field.Length && IsOctal(field[i + 1]) && IsOctal(field[i + 2]) && IsOctal(field[i + 3]))
+            {
+                text.Append((char)(((field[i + 1] - '0') << 6) | ((field[i + 2] - '0') << 3) | (field[i + 3] - '0')));
+                i += 3;
+            }
+            else
+            {
+                text.Append(field[i]);
+            }
+        }
+
+        return text.ToString();
+
+        static bool IsOctal(char c) => c is >= '0' and <= '7';
     }
 
     private static string? Output(string file, params string[] args)
