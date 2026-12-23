@@ -517,10 +517,15 @@ public static class CheckpointVerifier
                     if (quick)
                     {
                         var length = await file.GetLengthAsync(cancellationToken).ConfigureAwait(false);
-                        if (length != digest.Length)
+                        if (segment.Unverified ? length < digest.Length : length != digest.Length)
                         {
                             throw CorruptStateException.LengthMismatch(key, digest.Length, length);
                         }
+                    }
+                    else if (segment.Unverified)
+                    {
+                        await ContentChecksum.VerifyPrefixAsync(file, key, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);
+                        report.Bytes += digest.Length;
                     }
                     else
                     {

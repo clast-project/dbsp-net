@@ -435,6 +435,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         // here (or a cancellation) must not say otherwise. What is left is
         // tried again after the next snapshot, by this process or (FindOrphansAsync) a later one.
         _orphans.AddRange(pruned.SelectMany(seg => _inputs.Keys.Select(table => SegmentKey(table, seg.Id))));
+        _unsynced.RemoveAll(_orphans.Contains);
         foreach (var key in _orphans.ToArray())
         {
             try
@@ -467,10 +468,11 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         await WriteManifestAsync(default).ConfigureAwait(false);
         if (unreadable is not null)
         {
-            // The manifest says so too: a reopen reports the damage instead of losing the ticks silently.
+            // The manifest names them all the same: a reopen replays them if it can read the files, and
+            // else fails instead of losing the ticks silently.
             throw new IOException(
                 $"the WAL's segment {_currentSegmentId} could not be read back after a failed write, so its {_currentSegmentTicks} " +
-                "tick(s) are not recorded, and opening this WAL now would report it as damaged; retry the dispose" +
+                "tick(s) may not be recorded, and opening this WAL fails unless the files can be read then; retry the dispose" +
                 (_snapshotFs is null ? "" : ", or call WriteSnapshotAsync, which covers them"), unreadable);
         }
 
@@ -571,15 +573,21 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
 
     private List<WalSegment> RecordedSegments() => [.. _segments, CurrentSegment()];
 
-    // The current segment as the manifest records it. Without digests: open, or (closed, with ticks) one
-    // that could not be read back, which a replay that needs it refuses.
-    private WalSegment CurrentSegment() => new(
-        _currentSegmentId,
-        _writers.Values.All(l => l.Closed) ? _currentSegmentTicks : 0,
-        _currentSegmentStartTick,
-        _writers.Values.All(l => l.Digest is not null)
-            ? _writers.ToDictionary(w => w.Key, w => w.Value.Digest!, StringComparer.Ordinal)
-            : null);
+    // The current segment as the manifest records it: without digests while it is open, or if it has no ticks
+    // and could not be read back. One with ticks that could not is recorded by what its files must start with.
+    private WalSegment CurrentSegment()
+    {
+        var closed = _writers.Values.All(l => l.Closed);
+        var verified = _writers.Values.All(l => l.Digest is not null);
+        var ticks = closed ? _currentSegmentTicks : 0;
+        var recorded = verified || ticks > 0;
+        return new WalSegment(
+            _currentSegmentId,
+            ticks,
+            _currentSegmentStartTick,
+            recorded ? _writers.ToDictionary(w => w.Key, w => w.Value.Digest ?? w.Value.LastTick, StringComparer.Ordinal) : null,
+            recorded && !verified);
+    }
 
     /// <summary>
     /// Synchronous fallback for callers that haven't migrated to
@@ -731,7 +739,14 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
                     var digest = segment.Files is { } files && files.TryGetValue(table, out var d)
                         ? d
                         : throw new CorruptStateException(key, 0, -1, $"WAL segment file '{key}' has no checksum in the manifest; not decoded");
-                    await ContentChecksum.VerifyFileAsync(file, key, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);
+                    if (segment.Unverified)
+                    {
+                        await ContentChecksum.VerifyPrefixAsync(file, key, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await ContentChecksum.VerifyFileAsync(file, key, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);
+                    }
                 }
                 catch
                 {
@@ -850,9 +865,8 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
             if (Snapshot.DurableStore(_fs) is { } durable)
             {
                 await durable.SyncAsync(_unsynced, cancellationToken).ConfigureAwait(false);
+                _unsynced.Clear(); // else kept: Snapshot.Durable may be on at the next write
             }
-
-            _unsynced.Clear();
         }
 
         var manifest = new WalManifest(

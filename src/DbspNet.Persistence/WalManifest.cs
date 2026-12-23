@@ -25,12 +25,17 @@ namespace DbspNet.Persistence;
 /// <para><see cref="Files"/> are the files as they were closed. After a failed write, a file may hold
 /// more than <see cref="Ticks"/> batches, or a part of one, at its end: replay reads
 /// <see cref="Ticks"/> batches and no further.</para>
+/// <para><see cref="Unverified"/>: after a failed write, a file could not be read back yet when this was
+/// written, so <see cref="Files"/> may say only how it must start; it may be longer. Whoever reads it finds
+/// out. Written only when true, and only until a retried dispose has read the file or a snapshot covers the
+/// segment. A build that does not know the field refuses such a file if it is longer.</para>
 /// </remarks>
 public sealed record WalSegment(
     [property: JsonPropertyName("id")] int Id,
     [property: JsonPropertyName("ticks")] int Ticks,
     [property: JsonPropertyName("start_tick")] long StartTick,
-    [property: JsonPropertyName("files")] IReadOnlyDictionary<string, FileDigest>? Files = null);
+    [property: JsonPropertyName("files")] IReadOnlyDictionary<string, FileDigest>? Files = null,
+    [property: JsonPropertyName("unverified"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Unverified = false);
 
 /// <summary>
 /// Top-level WAL manifest. Pinned to a schema-version + plan-fingerprint;

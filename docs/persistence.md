@@ -208,7 +208,7 @@ use XxHash3, which is already a dependency, vectorizes, and gives 64 bits.
 | Block set (`.manifest`, version 3) | sealed; each block's index entry carries its checksum |
 | Op files of a stream-layout snapshot, `runs.txt` | listed in the snapshot's manifest (`files`: path → length and `xxh3`), checked whole before decode; a file not listed is refused |
 | `manifest.json` (since v7), `parallel.json` (v4), `runs.txt`, `current.txt`, journal files (v2), WAL `manifest.json` (v3) | **sealed**: a last line `xxh3:<16 lowercase hex>` over everything before it |
-| WAL segment files | length and checksum recorded in the WAL manifest when the segment closes (with ticks or without); checked whole before replay. After a failed write a file may hold more than the segment's `ticks` at its end; it is recorded as it is, and replay reads only `ticks` batches |
+| WAL segment files | length and checksum recorded in the WAL manifest when the segment closes (with ticks or without); checked whole before replay. After a failed write a file may hold more than the segment's `ticks` at its end; it is recorded as it is, and replay reads only `ticks` batches. If it cannot be read back yet, the segment is marked `unverified`: its checksums cover what each file must start with, which a reader checks |
 | Spine spill files | length and checksum recorded as written (in process), checked whole on every reload |
 | Step-spill runs (`DBSPNET_BLOCK_SPILL_DIR`) | run files, so per block as above |
 
@@ -961,8 +961,9 @@ accepted unrecorded:
   and the manifest names it. Input pushed meanwhile goes into the new segment's first tick.
 - A dispose that throws is to be retried too, or followed by a `WriteSnapshotAsync`: until one of them
   succeeds, the ticks since the last snapshot may not be recorded. It throws for as long as the segment
-  cannot be read back after a failed write (each call reads it again); a store left so reports the damage
-  when it is opened.
+  cannot be read back after a failed write (each call reads it again). If the process ends there, or in a
+  snapshot not committed yet, the next open reads the files itself: it replays the ticks if they are
+  whole, and else reports the damage.
 
 A crash during step 1 or 2 leaves the old snapshot, and a WAL that covers every tick past it;
 during step 3, the snapshot is committed and the WAL manifest still references the segments it

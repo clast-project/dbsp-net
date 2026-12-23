@@ -152,8 +152,8 @@ expect  = "killed"
 [[mutant]]
 id      = "wal-segment-unchecked"
 file    = "src/DbspNet.Persistence/WalRecorder.cs"
-find    = "                    await ContentChecksum.VerifyFileAsync(file, key, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);"
-replace = "                    if (Environment.ProcessorCount < 0) await ContentChecksum.VerifyFileAsync(file, key, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);"
+find    = "                        await ContentChecksum.VerifyFileAsync(file, key, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);"
+replace = "                        if (Environment.ProcessorCount < 0) await ContentChecksum.VerifyFileAsync(file, key, digest.Length, digest.Checksum, cancellationToken).ConfigureAwait(false);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.EveryFlippedByte_InAWal"
 expect  = "killed"
 
@@ -288,7 +288,7 @@ expect  = "killed"
 [[mutant]]
 id      = "verify-wal-quick-length-unchecked"
 file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
-find    = "                        if (length != digest.Length)"
+find    = "                        if (segment.Unverified ? length < digest.Length : length != digest.Length)"
 replace = "                        if (Environment.ProcessorCount < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.EveryFlippedByte_InAWal"
 expect  = "killed"
@@ -578,4 +578,36 @@ file    = "src/DbspNet.Persistence/WalRecorder.cs"
 find    = "if (CheckpointVerifier.SegmentId(file.Path) is { } id && id < _currentSegmentId &&"
 replace = "if (CheckpointVerifier.SegmentId(file.Path) is { } id && id < 0 &&"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.PrunedFiles"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-unread-segment-not-marked"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "recorded && !verified);"
+replace = "recorded && !verified && ticks < 0);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.AProcessThatEnds"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-unverified-segment-unchecked"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "await ContentChecksum.VerifyPrefixAsync(file, key, digest.Length, digest.Checksum, cancellationToken)"
+replace = "if (Environment.ProcessorCount < 0) await ContentChecksum.VerifyPrefixAsync(file, key, digest.Length, digest.Checksum, cancellationToken)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.AnUnverifiedSegment"
+expect  = "killed"
+
+[[mutant]]
+id      = "verify-wal-unverified-segment-unchecked"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "await ContentChecksum.VerifyPrefixAsync(file, key, digest.Length, digest.Checksum, cancellationToken)"
+replace = "if (Environment.ProcessorCount < 0) await ContentChecksum.VerifyPrefixAsync(file, key, digest.Length, digest.Checksum, cancellationToken)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.AnUnverifiedSegment"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-unsynced-files-forgotten"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "        // What the manifest records must be durable before the manifest is."
+replace = "        if (!Snapshot.Durable) _unsynced.Clear();"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.FilesClosedWithFsyncOff"
 expect  = "killed"
