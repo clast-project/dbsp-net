@@ -74,7 +74,8 @@ public class DecimalCommonTypeTests
             ("SELECT a, a > b AS g, a = b AS e FROM c", [[D("817.74", 2), true, false], [D("1.5", 2), false, true]]),
             ("SELECT CASE WHEN a > 100 THEN a ELSE b END AS v FROM c", [[D("817.74", 3)], [D("1.5", 3)]]),
             ("SELECT a AS v FROM c UNION ALL SELECT b FROM c", [[D("817.74", 3)], [D("1.234", 3)], [D("1.5", 3)], [D("1.5", 3)]]),
-            ("SELECT a FROM c WHERE a IN (b, 2)", [[D("1.5", 2)]]),
+            // No integer in the list: it would make the common type DECIMAL(38,3), which holds 817.74 anyway.
+            ("SELECT a FROM c WHERE a IN (b, CAST(2 AS DECIMAL(4,3)))", [[D("1.5", 2)]]),
             ("SELECT x.a, y.b FROM c x JOIN c y ON x.a = y.b", [[D("1.5", 2), D("1.5", 3)]]),
         ];
 
