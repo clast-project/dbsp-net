@@ -215,6 +215,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
             _currentSegmentStartTick = _segments.Count == 0
                 ? 0
                 : _segments[^1].StartTick + _segments[^1].Ticks;
+            await FindOrphansAsync(cancellationToken).ConfigureAwait(false);
         }
         else
         {
@@ -236,6 +237,27 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         }
 
         SubscribeToInputs();
+    }
+
+    // Segment files an earlier process pruned and did not delete (it ended first, or the delete failed): the
+    // next snapshot deletes them. Best effort, as the delete is: a store that cannot be listed still opens.
+    private async ValueTask FindOrphansAsync(CancellationToken cancellationToken)
+    {
+        var named = _segments.Select(s => s.Id).ToHashSet();
+        try
+        {
+            await foreach (var file in _fs.ListAsync("", cancellationToken).ConfigureAwait(false))
+            {
+                if (CheckpointVerifier.SegmentId(file.Path) is { } id && id < _currentSegmentId && !named.Contains(id) &&
+                    _inputs.Keys.Any(table => SegmentKey(table, id) == file.Path))
+                {
+                    _orphans.Add(file.Path);
+                }
+            }
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+        }
     }
 
     /// <summary>
@@ -411,7 +433,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         // Manifest committed without the pruned segments. Best-effort
         // cleanup of the orphan files: the rotation is done, so a failure
         // here (or a cancellation) must not say otherwise. What is left is
-        // tried again after the next snapshot.
+        // tried again after the next snapshot, by this process or (FindOrphansAsync) a later one.
         _orphans.AddRange(pruned.SelectMany(seg => _inputs.Keys.Select(table => SegmentKey(table, seg.Id))));
         foreach (var key in _orphans.ToArray())
         {

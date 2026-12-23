@@ -431,6 +431,41 @@ public sealed class WalRecorderFaultTests : IDisposable
         await AssertHoldsAsync(1, "covered later");
     }
 
+    /// <summary>Pruned files whose delete failed are found by a later process, which touches no other file.</summary>
+    [Fact]
+    public async Task PrunedFilesThatWereNotDeleted_AreDeletedByALaterSnapshot_AfterAReopen()
+    {
+        var q = Compile();
+        var wal = await WalRecorder.CreateAsync(q, Wal, Snap);
+        await TickAsync(q, wal);
+        LocalFileFaults.Mutating = (op, path) =>
+        {
+            if (op == LocalFileOp.Delete && path.StartsWith(Wal, StringComparison.Ordinal))
+            {
+                throw new IOException("cannot delete (injected)");
+            }
+        };
+        await wal.WriteSnapshotAsync();
+        LocalFileFaults.Mutating = null;
+        await TickAsync(q, wal);
+        await wal.DisposeAsync();
+        string[] others = ["other.0.arrows", "a.x.arrows", "a.00.arrows", "notes.txt"];
+        foreach (var name in others)
+        {
+            await File.WriteAllTextAsync(Path.Combine(Wal, name), "");
+        }
+
+        q = Compile();
+        wal = await WalRecorder.CreateAsync(q, Wal, Snap);
+        Assert.Equal(2, q.Circuit.TickCount);
+        Assert.True(File.Exists(Path.Combine(Wal, "a.0.arrows")));
+        await wal.WriteSnapshotAsync();
+        await wal.DisposeAsync();
+        Assert.Equal(
+            others.Concat(["a.3.arrows", "b.3.arrows", "manifest.json"]).Order(StringComparer.Ordinal),
+            Directory.GetFiles(Wal).Select(f => Path.GetFileName(f)!).Order(StringComparer.Ordinal));
+    }
+
     /// <summary>A segment that could not be read back for a while is read again by the next dispose.</summary>
     [Theory]
     [InlineData(true)]

@@ -967,8 +967,8 @@ accepted unrecorded:
 A crash during step 1 or 2 leaves the old snapshot, and a WAL that covers every tick past it;
 during step 3, the snapshot is committed and the WAL manifest still references the segments it
 covers, and replay just skips already-applied ticks; during step 4, the manifest no longer
-references the orphan files so replay never opens them, and the next `WriteSnapshot` cleans the
-leftovers. Step 1 came first only after the crash loops (below, "Crash recovery"): with the
+references the orphan files so replay never opens them, and the next `WriteSnapshotAsync` cleans the
+leftovers, after a reopen too (opening lists the segment files that the manifest does not name). Step 1 came first only after the crash loops (below, "Crash recovery"): with the
 manifest rewritten only in step 3, a kill between the snapshot's commit and that rewrite left a
 snapshot ahead of every tick the WAL recorded, which the next open refused as another session's.
 

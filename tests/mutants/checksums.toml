@@ -571,3 +571,11 @@ find    = "return Snapshot.DurableStore(fs) is { } durable"
 replace = "return fs is IDurableTableFileSystem durable"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "wal-orphans-not-found-on-reopen"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "if (CheckpointVerifier.SegmentId(file.Path) is { } id && id < _currentSegmentId &&"
+replace = "if (CheckpointVerifier.SegmentId(file.Path) is { } id && id < 0 &&"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.PrunedFiles"
+expect  = "killed"
