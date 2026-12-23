@@ -97,6 +97,22 @@ public sealed class SmallVolumeTests : IDisposable
 
     // A candidate that cannot be released (here a directory whose contents cannot be deleted) is passed over: the
     // sweep goes on to the ones after it (in name order).
+    // A 0700 directory this process can write may still be another user's when it runs as root: one whose owner is
+    // not this process's effective user, or whose owner cannot be told, is not trusted.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public void PrivateRoot_TrustsNoDirectoryOwnedByAnother(bool? owned)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        Assert.Null(SmallVolume.PrivateRoot(_temp, ownedByMe: _ => owned));
+        Assert.NotNull(SmallVolume.PrivateRoot(_temp)); // the real owner check passes on the directory just made
+    }
+
     [Fact]
     public void SweepStale_GoesOnPastACandidateItCannotRelease()
     {

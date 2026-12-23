@@ -862,8 +862,9 @@ internal sealed class SmallVolume : IDisposable
     /// sudo and deletes: it trusts only a directory no one else can have put anything in. A directory that is not a
     /// link, has mode 0700 and that this process can write in is its user's (or root's).
     /// </summary>
-    internal static string? PrivateRoot(string temp)
+    internal static string? PrivateRoot(string temp, Func<string, bool?>? ownedByMe = null)
     {
+        ownedByMe ??= OwnedByMe;
         if (OperatingSystem.IsWindows())
         {
             return null;
@@ -879,7 +880,9 @@ internal sealed class SmallVolume : IDisposable
             }
 
             var info = new DirectoryInfo(root);
-            if (info.LinkTarget is not null || info.UnixFileMode != OwnerOnly)
+            // The mode and the write probe do not show who made it: root can write a 0700 directory another user
+            // made, so its owner must be this process's effective user too.
+            if (info.LinkTarget is not null || info.UnixFileMode != OwnerOnly || ownedByMe(root) is not true)
             {
                 return null;
             }
@@ -1000,6 +1003,15 @@ internal sealed class SmallVolume : IDisposable
         return text.ToString();
 
         static bool IsOctal(char c) => c is >= '0' and <= '7';
+    }
+
+    // Whether the path's owner is this process's effective user, or null when either cannot be told.
+    private static bool? OwnedByMe(string path)
+    {
+        // macOS: the system's BSD stat, not a GNU one on PATH, where -f means something else.
+        var owner = (OperatingSystem.IsMacOS() ? Output("/usr/bin/stat", "-f", "%u", path) : Output("stat", "-c", "%u", path))?.Trim();
+        var me = Output("id", "-u")?.Trim();
+        return owner is { Length: > 0 } && me is { Length: > 0 } ? owner == me : null;
     }
 
     private static string? Output(string file, params string[] args)
