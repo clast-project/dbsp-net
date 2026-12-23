@@ -720,23 +720,25 @@ internal sealed class CrashLoopException(string message) : Exception(message);
 /// <summary>
 /// A small real volume for the full-disk test, made without root where the platform allows: a disk
 /// image on macOS (<c>hdiutil</c>), a tmpfs on Linux when <c>sudo -n</c> works (as on the GitHub
-/// runners). Null where neither does.
+/// runners). Null where neither does. Disposal unmounts it (retrying, then forcing) and deletes its
+/// directory, never through a mount that is still there; directories an earlier run left behind (a
+/// killed test host, a detach that failed) are swept when the next volume is made.
 /// </summary>
 internal sealed class SmallVolume : IDisposable
 {
-    private readonly string _image;
+    private const string Prefix = "dbspnet-vol-";
 
-    private SmallVolume(string mount, string image)
-    {
-        Mount = mount;
-        _image = image;
-    }
+    // A volume's directory this old is no running test's: the full-disk tests hold one for minutes.
+    private static readonly TimeSpan StaleAfter = TimeSpan.FromHours(12);
+
+    private SmallVolume(string mount) => Mount = mount;
 
     public string Mount { get; }
 
     public static SmallVolume? TryCreate(int mib, out string why)
     {
-        var dir = Path.Combine(Path.GetTempPath(), "dbspnet-vol-" + Guid.NewGuid().ToString("N")[..12]);
+        SweepStale(Path.GetTempPath(), DateTime.UtcNow);
+        var dir = Path.Combine(Path.GetTempPath(), Prefix + Guid.NewGuid().ToString("N")[..12]);
         Directory.CreateDirectory(dir);
         var mount = Path.Combine(dir, "mnt");
         Directory.CreateDirectory(mount);
@@ -746,14 +748,14 @@ internal sealed class SmallVolume : IDisposable
             if (Run("hdiutil", out why, "create", "-size", $"{mib}m", "-fs", "HFS+", "-volname", "dbspnetcrash", "-o", image)
                 && Run("hdiutil", out why, "attach", "-nobrowse", "-mountpoint", mount, image))
             {
-                return new SmallVolume(mount, image);
+                return new SmallVolume(mount);
             }
         }
         else if (OperatingSystem.IsLinux())
         {
             if (Run("sudo", out why, "-n", "mount", "-t", "tmpfs", "-o", $"size={mib}m,mode=0777", "tmpfs", mount))
             {
-                return new SmallVolume(mount, string.Empty);
+                return new SmallVolume(mount);
             }
         }
         else
@@ -782,24 +784,125 @@ internal sealed class SmallVolume : IDisposable
 
     public void Dispose()
     {
-        if (OperatingSystem.IsMacOS())
+        if (!Release(Path.GetDirectoryName(Mount)!, out var why))
         {
-            Run("hdiutil", out _, "detach", Mount, "-force");
+            Console.Error.WriteLine($"SmallVolume: {why}; the next volume made sweeps it once it is {StaleAfter.TotalHours:F0} h old");
         }
-        else
+    }
+
+    /// <summary>Unmounts the volume in <paramref name="dir"/> if it is mounted, then deletes the directory. False,
+    /// with the reason, if either is still there after the retries.</summary>
+    internal static bool Release(string dir, out string why)
+    {
+        var mount = Path.Combine(dir, "mnt");
+        var image = Path.Combine(dir, "vol.dmg");
+
+        // A detach right after the test can find the volume busy (the child's files just closed, Spotlight): retry,
+        // forcing after the first try. Never delete through a mount: that would delete the volume's files and fail.
+        why = string.Empty;
+        for (var attempt = 0; IsMounted(mount, image); attempt++)
         {
-            Run("sudo", out _, "-n", "umount", Mount);
+            if (attempt == 5)
+            {
+                why = $"{dir} is still mounted ({why})";
+                return false;
+            }
+
+            if (attempt > 0)
+            {
+                Thread.Sleep(250 << attempt);
+            }
+
+            var force = attempt > 0;
+            _ = OperatingSystem.IsMacOS()
+                ? Run("hdiutil", out why, force ? ["detach", mount, "-force"] : ["detach", mount])
+                : Run("sudo", out why, force ? ["-n", "umount", "-l", mount] : ["-n", "umount", mount]);
         }
 
+        // The image can stay open a moment after its detach returns.
+        for (var attempt = 0; Directory.Exists(dir); attempt++)
+        {
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                if (attempt == 4)
+                {
+                    why = $"{dir} could not be deleted: {e.Message}";
+                    return false;
+                }
+
+                Thread.Sleep(250 << attempt);
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Releases the volumes earlier runs left in <paramref name="temp"/>: directories older than
+    /// <see cref="StaleAfter"/> at <paramref name="now"/>, by their last write (set when their entries were made,
+    /// with the volume; creation times are not kept everywhere). Returns how many it released.</summary>
+    internal static int SweepStale(string temp, DateTime now)
+    {
+        var released = 0;
         try
         {
-            Directory.Delete(Path.GetDirectoryName(Mount)!, recursive: true);
+            foreach (var dir in Directory.EnumerateDirectories(temp, Prefix + "*"))
+            {
+                if (now - Directory.GetLastWriteTimeUtc(dir) > StaleAfter && Release(dir, out _))
+                {
+                    released++;
+                }
+            }
         }
-        catch (IOException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
+            // Another user's directory, or one being released by another test host: not ours to clean.
         }
 
-        _ = _image;
+        return released;
+    }
+
+    // Whether the volume is mounted: macOS lists an attached image's path in `hdiutil info`, Linux lists mounts in
+    // /proc/mounts.
+    private static bool IsMounted(string mount, string image)
+    {
+        if (!Directory.Exists(mount))
+        {
+            return false;
+        }
+
+        if (OperatingSystem.IsMacOS())
+        {
+            return Output("hdiutil", "info") is { } info && info.Contains(image, StringComparison.Ordinal);
+        }
+
+        return OperatingSystem.IsLinux()
+            && File.ReadLines("/proc/mounts").Any(l => l.Split(' ') is [_, var at, ..] && at == mount);
+    }
+
+    private static string? Output(string file, params string[] args)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(file) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+            foreach (var a in args)
+            {
+                psi.ArgumentList.Add(a);
+            }
+
+            using var p = Process.Start(psi)!;
+            var stdout = p.StandardOutput.ReadToEnd();
+            p.StandardError.ReadToEnd();
+            p.WaitForExit();
+            return p.ExitCode == 0 ? stdout : null;
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return null;
+        }
     }
 
     private static bool Run(string file, out string why, params string[] args)
