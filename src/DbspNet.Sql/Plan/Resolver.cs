@@ -4012,8 +4012,9 @@ public sealed class Resolver
     }
 
     // The integer digits a value of an exact numeric type can have. The common numeric type takes an
-    // integer as DECIMAL(38,0) and the larger precision and scale apart, so it alone calls BIGINT to
-    // DECIMAL(38,37) or DECIMAL(9,2) to DECIMAL(10,5) a widening: both overflow on a valid value.
+    // integer beside a DECIMAL(p,s) as DECIMAL(38,s), and stops two DECIMALs at 38 digits with the
+    // larger scale, so it alone calls BIGINT to DECIMAL(38,37) or DECIMAL(30,0) to DECIMAL(38,15) a
+    // widening: both overflow on a valid value.
     private static int? IntegerDigits(SqlType t) => t switch
     {
         SqlIntegerType => 10, // 2,147,483,647
