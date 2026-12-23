@@ -1071,8 +1071,8 @@ Copilot's second review, of `0d128088`, found seven more. All seven were real; e
   partitioned table, and has since before this PR: `WriteDataFilesAsync` splits rows by partition, so the positions
   the connector records (row i at file position i − rows in earlier files) name other rows, and deletes remove them.
   **Decision (Curt, 2026-12-23):** an existing partitioned table is refused at bind in Incremental mode, as one
-  without deletion vectors is ("remove it, or use Truncate mode"). Real support would need each row's file and
-  position after the split from engineered-wood; not planned.
+  without deletion vectors is ("remove it, or use Truncate mode"). Real support needs each row's file and position
+  after the split (#146; engineered-wood#1275 asks `DeltaDataFileWriter` for partitioned tables with bounded memory).
 - **The budget error named the wrong batch** when building batch N+1 ran out of memory: it reported batch N, already
   written, with its sizes. The runner now records the batch it is building, sizes unknown, and the report says it was
   being built.
