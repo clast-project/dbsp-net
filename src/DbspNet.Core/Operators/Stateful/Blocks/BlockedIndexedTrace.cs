@@ -627,32 +627,20 @@ internal sealed class BlockedIndexedTrace
 
         _materialized = null;
 
-        // Gathered batches that arrive in ascending hash order (a streamed view write, issue #71) extend the run
-        // the previous one made: its blocks are still in hash order, and nothing is merged. A batch whose first hash
-        // does not follow (copies of one entry across a batch boundary) is a run of its own, compacted as usual.
-        if (_runs.Count > 0 && ReferenceEquals(_runs[0], _gatheredRun)
-            && _gatheredRun.Persisted is null && _gatheredRun.Lease is null && _gatheredRun.Floor == long.MinValue
-            && blocks[0].FirstHash > _gatheredRun.Blocks[^1].LastHash)
-        {
-            _runs[0] = _gatheredRun = new Run([.. _gatheredRun.Blocks, .. blocks], _gatheredRun.Entries + count);
-            GatheredAppends++;
-            return true;
-        }
-
-        // Not handed to the mid-batch spiller: a spilled run could not be extended, and every later batch would
+        // Not handed to the mid-batch spiller: a spilled run could not be concatenated, and every later batch would
         // merge with it, reading it back. An output row index spills its runs at Commit (design-memory-limits.md
-        // §7.2, decision 5).
+        // §7.2, decision 5). Gathered batches that arrive in ascending hash order (a streamed view write, issue #71)
+        // are concatenated rather than merged: see Compact.
         _runs.Insert(0, new Run([.. blocks], count));
-        Compact(spill: false);
-        _gatheredRun = _runs.Count > 0 ? _runs[0] : null;
+        Compact(spill: false, concatenate: true);
         return true;
     }
 
-    // The run the last IntegrateGathered left newest, which the next may extend.
-    private Run? _gatheredRun;
+    /// <summary>Runs Compact joined by concatenation instead of a merge (tests).</summary>
+    internal int Concatenations { get; private set; }
 
-    /// <summary>Gathered batches that extended the previous batch's run instead of adding one (tests).</summary>
-    internal int GatheredAppends { get; private set; }
+    /// <summary>Block references copied by those concatenations (tests).</summary>
+    internal long ConcatenatedBlocks { get; private set; }
 
     // A batch below this many entries is sorted and encoded on the calling thread.
     private const int ParallelEntries = 1 << 16;
@@ -1738,12 +1726,25 @@ internal sealed class BlockedIndexedTrace
     private bool Dropped(StructuralRow key, long floor) =>
         floor != long.MinValue && _monotoneKey!(key) < floor;
 
-    // Merge while the newest run is at least a quarter of the next: about log4 levels.
-    private void Compact(bool spill = true)
+    // Merge while the newest run is at least a quarter of the next: about log4 levels. With concatenate (gathered
+    // batches), two in-memory runs whose hashes do not overlap, the newer above the older, are concatenated: their
+    // blocks are already in hash order and no hash is in both, so nothing would consolidate. The levels bound the
+    // copying of block references as they bound a merge's copying of entries; one run extended batch by batch would
+    // copy them all at every batch.
+    private void Compact(bool spill = true, bool concatenate = false)
     {
         while (_compact && _runs.Count >= 2 && _runs[0].Entries * 4 >= _runs[1].Entries)
         {
             var (newer, older) = (_runs[0], _runs[1]);
+            if (concatenate && Concatenable(older, newer))
+            {
+                _runs.RemoveAt(0);
+                _runs[0] = new Run([.. older.Blocks, .. newer.Blocks], older.Entries + newer.Entries);
+                Concatenations++;
+                ConcatenatedBlocks += older.Blocks.Length + newer.Blocks.Length;
+                continue;
+            }
+
             var merged = Merge(newer, older);
             _runs.RemoveRange(0, 2);
             Retire(newer);
@@ -1767,6 +1768,12 @@ internal sealed class BlockedIndexedTrace
             BlockAccess.Spiller?.AfterCompact(this);
         }
     }
+
+    private static bool Concatenable(Run older, Run newer) =>
+        older.Persisted is null && older.Lease is null && older.Floor == long.MinValue
+        && newer.Persisted is null && newer.Lease is null && newer.Floor == long.MinValue
+        && older.Blocks.Length > 0 && newer.Blocks.Length > 0
+        && newer.Blocks[0].FirstHash > older.Blocks[^1].LastHash;
 
     // A two-way merge in hash order. Entries of one hash from both runs are consolidated by key and
     // value (weights summed, zeros dropped); entries under a floor are dropped.

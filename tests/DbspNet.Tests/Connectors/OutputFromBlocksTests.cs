@@ -201,12 +201,14 @@ public sealed class OutputFromBlocksTests : IDisposable
     /// <summary>
     /// Issue #71: a stream merges the workers' entries in hash order, so its batches cover ascending hash ranges
     /// (the output row index appends each batch's keys to one run instead of merging runs). Every entry comes out,
-    /// each count's copies included, whatever the batch limit.
+    /// each count's copies included, whatever the batch limit. A batch keeps to the byte limit (only a row larger
+    /// than it would make a larger one), and the entries past a shorter batch name no block of an earlier one.
     /// </summary>
     [Theory]
-    [InlineData(5)]
-    [InlineData(64)]
-    public void AStream_MergesTheWorkers_InHashOrder(int batchRows)
+    [InlineData(5, 0L)]
+    [InlineData(64, 0L)]
+    [InlineData(1000, 100L)]
+    public void AStream_MergesTheWorkers_InHashOrder(int batchRows, long batchBytes)
     {
         var keySchema = new SqlSchema([
             new SchemaColumn("k", new SqlIntegerType(false)),
@@ -232,13 +234,15 @@ public sealed class OutputFromBlocksTests : IDisposable
             .Field(f => f.Name("k").DataType(Apache.Arrow.Types.Int32Type.Default).Nullable(false))
             .Field(f => f.Name("s").DataType(Apache.Arrow.Types.StringType.Default).Nullable(true))
             .Build();
-        using var stream = DbspNet.Persistence.Blocks.ViewStream.Open(arrow, shards, batchRows: batchRows)!;
+        using var stream = DbspNet.Persistence.Blocks.ViewStream.Open(arrow, shards, batchRows: batchRows, batchBytes: batchBytes)!;
         var seen = new Dictionary<(int, string?), long>();
         uint last = 0;
         while (stream.Next() is { } batch)
         {
             Assert.True(batch.Batch.Length <= batchRows);
+            Assert.True(batchBytes == 0 || batch.Bytes <= batchBytes, $"a batch of {batch.Batch.Length} rows holds {batch.Bytes} bytes");
             var e = batch.Entries;
+            Assert.All(e.Blocks.Skip(e.Count), b => Assert.Null(b));
             for (var i = 0; i < e.Count; i++)
             {
                 var hash = e.Blocks[i].Hashes[e.Indexes[i]];
@@ -256,8 +260,8 @@ public sealed class OutputFromBlocksTests : IDisposable
 
     /// <summary>
     /// Issue #71: managed output buffers are reused best-fit, whatever order a batch asks for them in (views of
-    /// other shapes share them), each comes back zeroed, and a batch that needs more replaces arrays instead of
-    /// adding to them.
+    /// other shapes share them), each comes back zeroed, no request takes an array more than twice its size, and
+    /// what is held is what the last batch used and this one's new arrays: memory bounded by bytes, not counts.
     /// </summary>
     [Fact]
     public void OutputBuffers_AreReusedBestFit_Zeroed_AndBounded()
@@ -280,10 +284,16 @@ public sealed class OutputFromBlocksTests : IDisposable
         Assert.Equal(new[] { 10, 100, 50 }, second.Select(m => ArrayOf(m).Length));
         Assert.All(second, m => Assert.True(m.Span.IndexOfAnyExcept((byte)0) < 0, "a reused buffer was not cleared"));
 
+        // A request takes no array more than twice its size: 20 takes neither the 50 nor the 100 (a new one), 40 takes the 50.
+        buffers.NextBatch();
+        var third = new[] { 20, 40 }.Select(n => buffers.Allocate(n)).ToArray();
+        Assert.Equal(new[] { 20, 50 }, third.Select(m => ArrayOf(m).Length));
+
+        // Arrays the last batch did not use go at the next: held is what the last batch used, and this one's new arrays.
         buffers.NextBatch();
         _ = buffers.Allocate(400);
         _ = buffers.Allocate(5);
-        Assert.Equal(400 + 10 + 50, buffers.HeldBytes);
+        Assert.Equal(20 + 50 + 400 + 5, buffers.HeldBytes);
     }
 
     /// <summary>
@@ -424,6 +434,45 @@ public sealed class OutputFromBlocksTests : IDisposable
         versions.Add(new[] { (new object?[] { 101, 3L, "b" }, 1L), (new object?[] { 102, null, null }, 1L) });
         await runner.RunBatchAsync();
         Assert.Equal(new Dictionary<string, long> { ["101|'b'"] = 1, ["102|<null>"] = 1 }, await ReadSink(dir));
+        await output.DisposeAsync();
+    }
+
+    /// <summary>
+    /// Issue #71: a failure after a streamed write's commit but before it counts as done (an out-of-memory error
+    /// writing the output trace, say) leaves the write unstarted: the runner's retry is a first write again, which
+    /// replaces what the commit wrote, rather than a refusal to begin one.
+    /// </summary>
+    [Fact]
+    public async Task AFailureAfterTheCommit_LeavesTheWriteToRedo()
+    {
+        using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 8, blockEntries: 4, view: true);
+        string[] sql = ["CREATE TABLE r (k INT NOT NULL, b BIGINT, s VARCHAR)", "CREATE VIEW v AS SELECT k, s FROM r"];
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>> { new[] { (new object?[] { 1, 2L, "a" }, 1L) } };
+        var dir = Dir("aftercommit", "v");
+        var armed = true;
+        var output = new DeltaOutputConnector("v", dir, OutputMode.Incremental)
+        {
+            AfterViewCommit = () =>
+            {
+                if (armed)
+                {
+                    armed = false;
+#pragma warning disable CA2201 // an injected out-of-memory, as the memory-limit tests raise
+                    throw new OutOfMemoryException("injected: out of memory after the commit");
+#pragma warning restore CA2201
+                }
+            },
+        };
+        var program = SqlProgram.Compile(sql, new HashSet<string>(["v"], StringComparer.Ordinal));
+        var runner = await ProgramRunner.CreateAsync(program, [new FakeInputConnector("r", Input(), versions)], [output]);
+        var e = await Assert.ThrowsAsync<DbspNet.Core.Circuit.DbspMemoryBudgetException>(async () => await runner.RunBatchAsync());
+        Assert.Equal(DbspNet.Core.Circuit.MemoryBudgetPhase.OutputWrite, e.Phase);
+
+        versions.Add(new[] { (new object?[] { 3, 4L, "b" }, 1L) });
+        await runner.RunBatchAsync();
+        Assert.Equal(1, runner.ViewBlockWrites);
+        Assert.Equal(new Dictionary<string, long> { ["1|'a'"] = 1, ["3|'b'"] = 1 }, await ReadSink(dir));
+        Assert.Empty(await UncommittedFiles(dir));
         await output.DisposeAsync();
     }
 

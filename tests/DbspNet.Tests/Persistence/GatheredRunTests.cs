@@ -69,19 +69,46 @@ public class GatheredRunTests
         }
     }
 
-    // A streamed view write (issue #71) gathers batch after batch in ascending hash order: each extends the run
-    // the batch before made, with no merge, also with mid-batch spilling on (the forced suites): a gathered run is
-    // not spilled until its index commits. A batch whose hashes overlap the run's is a run of its own and merges
-    // as usual. Either way the trace holds what the rows integrated in one go hold.
+    // A streamed view write (issue #71) gathers batch after batch in ascending hash order: runs are concatenated,
+    // with no merge, also with mid-batch spilling on (the forced suites): a gathered run is not spilled until its
+    // index commits. A batch whose hashes overlap a run's merges with it as usual. Either way the trace holds what
+    // the rows integrated in one go hold.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void GatheredBatches_InHashOrder_ExtendOneRun(bool overlap)
     {
+        var trace = GatherInBatches(4, overlap, out var batches);
+        if (overlap)
+        {
+            Assert.True(trace.Concatenations < batches - 1, "an overlapping batch was concatenated");
+        }
+        else
+        {
+            Assert.Equal(batches - 1, trace.Concatenations);
+            Assert.Single(trace.Runs);
+        }
+    }
+
+    // Many batches: concatenating at Compact's levels copies each block reference a few times, not once per later
+    // batch as extending one run batch by batch would (about 32 times each at 64 batches).
+    [Fact]
+    public void ManyGatheredBatches_CopyBlockReferences_AFewTimesEach()
+    {
+        var trace = GatherInBatches(64, overlap: false, out _);
+        var blocks = trace.Runs.Sum(r => r.Blocks.Length);
+        Assert.True(trace.ConcatenatedBlocks <= 10L * blocks, $"{trace.ConcatenatedBlocks} block references copied for {blocks} blocks");
+        Assert.True(trace.Runs.Count <= 4, $"{trace.Runs.Count} runs after 64 batches");
+    }
+
+    // Rows gathered in batches in hash order (with overlap, the third starts back inside the second's hashes),
+    // checked against the same rows integrated in one go.
+    private static BlockedIndexedTrace GatherInBatches(int batches, bool overlap, out int count)
+    {
         var view = BlockSchema.TryCreate(Key, new Schema([]))!;
         var index = BlockSchema.TryCreate(Key, Address)!;
         var rng = new Random(3);
-        var rows = Enumerable.Range(0, 2000)
+        var rows = Enumerable.Range(0, 2000 * Math.Max(1, batches / 4))
             .Select(i => new StructuralRow([i, Utf8String.Of(new string('x', rng.Next(0, 20)))]))
             .GroupBy(r => (uint)r.GetHashCode()).Select(g => g.First())
             .OrderBy(r => (uint)r.GetHashCode())
@@ -89,13 +116,11 @@ public class GatheredRunTests
         var source = view.Encode([.. rows], [.. rows.Select(_ => new StructuralRow([]))], [.. rows.Select(_ => 1L)], [.. rows.Select(r => r.GetHashCode())], rows.Count);
 
         var trace = new BlockedIndexedTrace(index, blockEntries: 64, blockBytes: 4096);
-        const int Batches = 4;
-        var size = rows.Count / Batches;
-        for (var b = 0; b < Batches; b++)
+        var size = rows.Count / batches;
+        for (var b = 0; b < batches; b++)
         {
-            // With overlap, the third batch starts back inside the second's hashes.
             var from = overlap && b == 2 ? (b * size) - (size / 2) : b * size;
-            var to = b == Batches - 1 ? rows.Count : (b + 1) * size;
+            var to = b == batches - 1 ? rows.Count : (b + 1) * size;
             var indexes = Enumerable.Range(from, to - from).ToArray();
             var blocks = indexes.Select(_ => (ITraceBlock)source).ToArray();
             Assert.True(trace.IntegrateGathered(blocks, indexes, [.. indexes.Select(i => (long)i)]));
@@ -110,15 +135,8 @@ public class GatheredRunTests
 
         expected.IntegrateEntries(all.Count, i => rows[all[i]], i => new StructuralRow([(long)all[i]]), _ => 1);
         Assert.True(trace.Materialize().Equals(expected.Materialize()), "the gathered batches hold other entries than the rows");
-        if (overlap)
-        {
-            Assert.True(trace.GatheredAppends < Batches - 1, "an overlapping batch extended a run");
-        }
-        else
-        {
-            Assert.Equal(Batches - 1, trace.GatheredAppends);
-            Assert.Single(trace.Runs);
-        }
+        count = batches;
+        return trace;
     }
 
     // The source entry of gathered block b's entry i: matched by key and address order.
@@ -133,9 +151,9 @@ public class GatheredRunTests
 }
 
 /// <summary>
-/// Issue #71: with mid-batch spilling on (a spiller that spills every run), gathered batches in hash order still
-/// extend one run: the run is not spilled until its index commits, so a later batch has a run to extend rather than
-/// a spilled one to merge with and read back.
+/// Issue #71: with mid-batch spilling on (a spiller that spills every run), gathered batches in hash order are still
+/// concatenated into one run: no run is spilled until its index commits, so a later batch has a run to join rather
+/// than a spilled one to merge with and read back.
 /// </summary>
 [Collection(nameof(BlockedCheckpointTests))] // sets the process-wide spiller
 public class GatheredRunTestsUnderSpill

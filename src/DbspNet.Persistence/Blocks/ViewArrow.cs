@@ -153,9 +153,10 @@ internal sealed class ViewStream : IDisposable
         }
 
         _buffers.NextBatch();
+        var previous = _entries.Count;
         var n = 0;
         long bytes = 0;
-        while (n < _batchRows && (n == 0 || bytes < _batchBytes))
+        while (n < _batchRows)
         {
             if (_carryLeft == 0 && !Advance())
             {
@@ -167,11 +168,23 @@ internal sealed class ViewStream : IDisposable
                 break;
             }
 
-            // As many copies of the entry as fit the batch's rows and bytes (at least one).
+            // As many copies of the entry as fit the batch's rows and bytes. None fits: the batch ends here, unless
+            // it is empty, when the one row is a batch of its own, whatever its size.
             var take = Math.Min(_carryLeft, _batchRows - n);
             if (_carryBytes > 0)
             {
-                take = Math.Max(1, Math.Min(take, (long)Math.Ceiling((_batchBytes - bytes) / (double)_carryBytes)));
+                var fits = (_batchBytes - bytes) / _carryBytes;
+                if (fits <= 0)
+                {
+                    if (n > 0)
+                    {
+                        break;
+                    }
+
+                    fits = 1;
+                }
+
+                take = Math.Min(take, fits);
             }
 
             if (n + take > _entries.Blocks.Length)
@@ -193,12 +206,19 @@ internal sealed class ViewStream : IDisposable
             _carryLeft -= take;
         }
 
+        // The last batch's entries past this one's would keep their blocks alive (an evicted body, a finished view's
+        // blocks while the next view streams): the arrays stay, the references go.
+        if (previous > n)
+        {
+            System.Array.Clear(_entries.Blocks, n, previous - n);
+        }
+
+        _entries.Count = n;
         if (n == 0)
         {
             return null;
         }
 
-        _entries.Count = n;
         var arrays = new IArrowArray[_schema.FieldsList.Count];
         for (var c = 0; c < arrays.Length; c++)
         {
@@ -282,7 +302,8 @@ internal static class ViewArrow
     internal const int BatchRows = 1 << 20;
 
     /// <summary>The most Arrow bytes in one output batch (each column's fixed width, strings' bytes; validity
-    /// left out): wide rows cut a batch before <see cref="BatchRows"/> does.</summary>
+    /// left out): wide rows cut a batch before <see cref="BatchRows"/> does. Only a row larger than this on its
+    /// own makes a larger batch, of that one row.</summary>
     internal const long BatchBytes = 64L << 20;
 
     private static readonly AsyncLocal<(int Rows, long Bytes)?> BatchOverride = new();
@@ -346,8 +367,8 @@ internal static class ViewArrow
         private readonly bool _native;
 
         // Managed arrays: those the current batch uses, and those free for it.
-        private readonly List<byte[]> _used = [];
-        private readonly List<byte[]> _free = [];
+        private List<byte[]> _used = [];
+        private List<byte[]> _free = [];
         private readonly List<System.Buffers.IMemoryOwner<byte>> _owners = [];
 
         public OutputBuffers(bool native) => _native = native;
@@ -361,11 +382,12 @@ internal static class ViewArrow
         /// <summary>The batch's entries, reused by every stream these buffers serve, grown to the largest batch.</summary>
         internal ViewEntries Entries { get; } = new([], [], 0);
 
-        /// <summary>Starts a batch: the last batch's buffers are reused (managed) or freed (native).</summary>
+        /// <summary>Starts a batch: the last batch's buffers are reused (managed) or freed (native). Arrays the last
+        /// batch did not use go, so what is held stays within what two batches ask for (see <see cref="Allocate"/>).</summary>
         public void NextBatch()
         {
-            _free.AddRange(_used);
-            _used.Clear();
+            _free.Clear();
+            (_free, _used) = (_used, _free);
             FreeNative();
         }
 
@@ -382,21 +404,17 @@ internal static class ViewArrow
             }
 
             // The smallest free array that fits, whatever buffer it held before: views of other shapes reuse one
-            // another's arrays too. None fits: a new one replaces the largest free array (too small), so no more
-            // arrays are held than one batch uses.
+            // another's arrays too. One more than twice the length is no fit: a large string column's array would
+            // otherwise serve a small offsets buffer, and the string column take a second large array. So a batch
+            // holds at most twice what it asks for, and the arrays the batch before used, which are themselves
+            // within twice what it asked for (NextBatch lets the rest go).
             var fit = -1;
-            var largest = -1;
             for (var i = 0; i < _free.Count; i++)
             {
                 var a = _free[i].Length;
-                if (a >= length && (fit < 0 || a < _free[fit].Length))
+                if (a >= length && a <= 2 * length && (fit < 0 || a < _free[fit].Length))
                 {
                     fit = i;
-                }
-
-                if (largest < 0 || a > _free[largest].Length)
-                {
-                    largest = i;
                 }
             }
 
@@ -408,11 +426,6 @@ internal static class ViewArrow
             }
             else
             {
-                if (largest >= 0)
-                {
-                    _free.RemoveAt(largest);
-                }
-
                 array = new byte[length];
             }
 

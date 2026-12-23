@@ -57,6 +57,9 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
 
     /// <summary>Changes the table options before the table is opened (tests: small files and row groups, so a
     /// streamed write has files on disk before it completes).</summary>
+    /// <summary>Runs after a streamed view write commits, before the write counts as done (tests: a failure there).</summary>
+    internal Action? AfterViewCommit { get; init; }
+
     internal Func<DeltaTableOptions, DeltaTableOptions>? AdjustOptions { get; init; }
 
     private long Address(string path, long position)
@@ -479,8 +482,6 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
             Mark("addresses");
             await _txn!.CommitAsync(cancellationToken).ConfigureAwait(false);
             Mark("commit");
-            _completed = true;
-            owner._incrementalStarted = true;
             if (PhaseTrace is { } trace)
             {
                 var phases = string.Join(' ', new[] { "truncate", "write_files", "addresses", "commit" }
@@ -491,6 +492,13 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
                         trace, $"{owner.ViewName} first=True blocks={_batches} rows={_rows} {phases}\n");
                 }
             }
+
+            owner.AfterViewCommit?.Invoke();
+
+            // Last, after everything that can throw: a failure the runner sees (an out-of-memory error tracing, say)
+            // must leave the write unstarted, so disposal forgets it and the retry's BeginViewAsync rewrites the view.
+            _completed = true;
+            owner._incrementalStarted = true;
         }
 
         public async ValueTask DisposeAsync()

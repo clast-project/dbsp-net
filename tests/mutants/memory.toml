@@ -312,8 +312,30 @@ expect  = "killed"
 [[mutant]]
 id      = "stream-ignores-the-byte-cut"
 file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
-find    = "        while (n < _batchRows && (n == 0 || bytes < _batchBytes))"
-replace = "        while (n < _batchRows)"
+find    = "                take = Math.Min(take, fits);"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-byte-cut-rounds-up"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = """
+                    if (n > 0)
+                    {
+                        break;
+                    }
+
+"""
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-stale-entries-kept"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "            System.Array.Clear(_entries.Blocks, n, previous - n);"
+replace = ""
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"
 
@@ -334,6 +356,40 @@ find    = """
 """
 replace = """
             var memory = array.AsMemory(0, checked((int)length));
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-buffer-fit-unbounded"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "a >= length && a <= 2 * length && "
+replace = "a >= length && "
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-unused-buffers-kept"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = """
+            _free.Clear();
+            (_free, _used) = (_used, _free);
+"""
+replace = """
+            _free.AddRange(_used);
+            _used.Clear();
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-session-done-before-trace"
+file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
+find    = "            owner.AfterViewCommit?.Invoke();"
+replace = """
+            _completed = true;
+            owner._incrementalStarted = true;
+            owner.AfterViewCommit?.Invoke();
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"
@@ -508,18 +564,34 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.MemoryBudgetTests|FullyQu
 expect  = "killed"
 
 [[mutant]]
-id      = "stream-gathered-batch-not-appended"
+id      = "stream-gathered-runs-not-concatenated"
 file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
-find    = "            && blocks[0].FirstHash > _gatheredRun.Blocks[^1].LastHash)"
-replace = "            && blocks[0].FirstHash > _gatheredRun.Blocks[^1].LastHash && count < 0)"
+find    = "            if (concatenate && Concatenable(older, newer))"
+replace = "            if (concatenate && Concatenable(older, newer) && spill)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.GatheredRunTests"
 expect  = "killed"
 
 [[mutant]]
-id      = "stream-gathered-append-ignores-overlap"
+id      = "stream-concatenation-ignores-overlap"
 file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
-find    = "            && blocks[0].FirstHash > _gatheredRun.Blocks[^1].LastHash)"
-replace = "            )"
+find    = "        && newer.Blocks[0].FirstHash > older.Blocks[^1].LastHash;"
+replace = "        ;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.GatheredRunTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-concatenation-not-levelled"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = """
+        while (_compact && _runs.Count >= 2 && _runs[0].Entries * 4 >= _runs[1].Entries)
+        {
+            var (newer, older) = (_runs[0], _runs[1]);
+"""
+replace = """
+        while (_compact && _runs.Count >= 2 && (concatenate || _runs[0].Entries * 4 >= _runs[1].Entries))
+        {
+            var (newer, older) = (_runs[0], _runs[1]);
+"""
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.GatheredRunTests"
 expect  = "killed"
 
@@ -534,7 +606,7 @@ expect  = "killed"
 [[mutant]]
 id      = "stream-gathered-run-spilled-mid-write"
 file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
-find    = "        Compact(spill: false);"
-replace = "        Compact();"
+find    = "        Compact(spill: false, concatenate: true);"
+replace = "        Compact(concatenate: true);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.GatheredRunTests"
 expect  = "killed"
