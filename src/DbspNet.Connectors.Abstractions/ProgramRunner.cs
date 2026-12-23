@@ -1120,9 +1120,11 @@ public sealed class ProgramRunner
             Poison(e);
             throw;
         }
-        catch (Exception e) when (writing is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)
+        catch (Exception e) when (_fault is null && writing is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)
         {
-            // §6.3: the budget error, without poisoning. The write changed no engine state; the sinks stay behind
+            // §6.3: the budget error, without poisoning. Not when the write poisoned the runner (a sink that could not
+            // be reset after the runner failed past its commit, §7.6): the error says nothing is poisoned, and the
+            // retry it suggests would be refused, so the original propagates and Poisoned says the rest. The write changed no engine state; the sinks stay behind
             // (no commit until a write succeeds), and the next WriteOutputsAsync retries it in place.
             if (OutputWriteBudget(e, writing, writingOutput!) is var fault && !ReferenceEquals(fault, e))
             {
@@ -1231,16 +1233,17 @@ public sealed class ProgramRunner
                     // change, say) keeps the change in Unsent instead: the sink saw nothing, and expects a
                     // delta next (docs/design-memory-limits.md §6.4).
                     incremental.Written = false;
-                    incremental.Pending = new ZSetBuilder<StructuralRow, Z64>();
-                    incremental.Unsent.Clear();
                     if (incremental.Committed)
                     {
                         // The sink's call succeeded and the runner failed after it: the sink counts the write done,
                         // and would take the whole view next as a change. Reset it, so the retry is its first write
-                        // (design-memory-limits.md §7.6).
+                        // (design-memory-limits.md §7.6). First, before the cleanup below allocates: an out-of-memory
+                        // there must not skip the reset.
                         await ResetAfterCommitAsync(connector, e).ConfigureAwait(false);
                     }
 
+                    incremental.Pending = new ZSetBuilder<StructuralRow, Z64>();
+                    incremental.Unsent.Clear();
                     throw;
                 }
 

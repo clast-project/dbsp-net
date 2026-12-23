@@ -1088,3 +1088,11 @@ Copilot's second review, of `0d128088`, found seven more. All seven were real; e
   its own. A rotation that used nothing now keeps the free arrays. Also fixed: the tests' parallel runners were never
   disposed, which left their worker threads running for the rest of the test process.
 
+A third review, of `2d35290d`, found two gaps in the first fix. Both were real:
+
+- **The reset came after the catch's cleanup allocated** a new pending builder: an out-of-memory there skipped the
+  reset and left the runner unpoisoned. The reset now comes first.
+- **A reset that failed poisoned the runner, but the output write's budget error still said nothing was poisoned**,
+  and suggested a retry in place that would be refused. A poisoned write is no longer mapped to that error: the
+  original propagates, and `Poisoned` is true (test `AFailureAfterTheCommit_WithASinkThatCannotReset_PoisonsTheRunner`).
+

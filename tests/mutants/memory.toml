@@ -461,6 +461,14 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"
 
 [[mutant]]
+id      = "stream-poisoned-write-mapped-to-budget-error"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "        catch (Exception e) when (_fault is null && writing is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)"
+replace = "        catch (Exception e) when (writing is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
 id      = "stream-refused-append-not-declined"
 file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
 find    = """

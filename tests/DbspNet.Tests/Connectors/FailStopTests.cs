@@ -1279,6 +1279,30 @@ public sealed class FailStopTests : IDisposable
         Assert.True(r.Poisoned);
     }
 
+    /// <summary>Issue #71 review (design-memory-limits.md §7.6): the runner fails after an Incremental sink committed
+    /// its write, and the sink cannot be reset, so it would take the retry's whole view as a change. The runner is
+    /// poisoned, and the out-of-memory is not mapped to the output write's budget error, which says nothing is
+    /// poisoned and suggests a retry in place.</summary>
+    [Fact]
+    public async Task AFailureAfterTheCommit_WithASinkThatCannotReset_PoisonsTheRunner()
+    {
+        var p = SqlProgram.Compile(ProgramSql, Views);
+        var r = await ProgramRunner.CreateAsync(p, [new FakeInputConnector("t", TwoInts(), Versions())], [new NoResetIncrementalSink("totals")]);
+        r.AfterSinkCommit = _ =>
+        {
+#pragma warning disable CA2201 // an injected out-of-memory, as the memory-limit tests raise
+            throw new OutOfMemoryException("injected: out of memory after the sink committed");
+#pragma warning restore CA2201
+        };
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(async () => await r.RunBatchAsync());
+        Assert.IsNotType<DbspNet.Core.Circuit.DbspMemoryBudgetException>(e);
+        Assert.NotNull(DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e));
+        Assert.True(r.Poisoned);
+        r.AfterSinkCommit = null;
+        await Assert.ThrowsAsync<DbspNet.Core.Circuit.DbspPoisonedException>(async () => await r.RunBatchAsync());
+    }
+
     private sealed class NoResetIncrementalSink(string view) : IOutputConnector
     {
         public string ViewName { get; } = view;
