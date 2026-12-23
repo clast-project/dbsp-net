@@ -54,7 +54,7 @@ internal sealed record ViewBatch(RecordBatch Batch, ViewEntries Entries, long By
 /// docs/design-bounded-memory.md §3h): a block's columns already are Arrow buffers, so each output column
 /// is copied from them, a run of consecutive entries at a time, and no row is decoded. The workers' entries
 /// are merged in hash order, so consecutive batches cover ascending hash ranges and the output row index
-/// appends each batch's keys to one run instead of merging runs; a row a worker holds n times is written n
+/// concatenates each batch's run instead of merging runs; a row a worker holds n times is written n
 /// times. A batch is cut at
 /// <see cref="ViewArrow.BatchRows"/> rows or <see cref="ViewArrow.BatchBytes"/> of Arrow bytes, whichever
 /// comes first, and its buffers and entries are reused by the next one, so a write holds one batch,

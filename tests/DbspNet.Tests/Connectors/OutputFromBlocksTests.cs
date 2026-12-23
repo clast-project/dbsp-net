@@ -200,7 +200,7 @@ public sealed class OutputFromBlocksTests : IDisposable
 
     /// <summary>
     /// Issue #71: a stream merges the workers' entries in hash order, so its batches cover ascending hash ranges
-    /// (the output row index appends each batch's keys to one run instead of merging runs). Every entry comes out,
+    /// (the output row index concatenates each batch's run instead of merging runs). Every entry comes out,
     /// each count's copies included, whatever the batch limit. A batch keeps to the byte limit (only a row larger
     /// than it would make a larger one), and the entries past a shorter batch name no block of an earlier one.
     /// </summary>

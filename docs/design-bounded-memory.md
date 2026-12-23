@@ -889,7 +889,7 @@ Batches 2 and 3 are level (output 33 / 19 ms in both). Peak working set is withi
 builds one batch at a time (at most 1M rows or 64 MiB of Arrow) into managed buffers reused batch after
 batch, and `DeltaOutputConnector` streams it through engineered-wood 0.5.0's `DeltaDataFileWriter`, one
 transaction and one commit as before. The row index gathers each batch's keys at once, so the view's
-blocks are not held past their batch. Design, decisions and tests: [design-memory-limits.md](design-memory-limits.md) §7.
+blocks are not held past their batch; batches in hash order are concatenated, not merged. Design, decisions and tests: [design-memory-limits.md](design-memory-limits.md) §7.
 
 ## 3i. The GC heap hard limit, again (2026-11-04)
 

@@ -941,16 +941,18 @@ row-to-Arrow source, which is separate work (a later PR; they can stream through
 ### 7.3 Built (PR 2)
 
 - **`ViewStream`** merges the workers' `StreamEntries` in hash order and builds one batch at a time: at most
-  `ViewArrow.BatchRows` (1M) rows or `ViewArrow.BatchBytes` (64 MiB) of Arrow bytes, whichever comes first. An entry
-  of count n is n rows, which may span batches. Hash order is for the row index (below): read worker by worker, each
+  `ViewArrow.BatchRows` (1M) rows or `ViewArrow.BatchBytes` (64 MiB) of Arrow bytes, whichever comes first; only a
+  row larger than the byte limit makes a larger batch, of that one row. An entry of count n is n rows, which may span
+  batches. Hash order is for the row index (below): read worker by worker, each
   batch's keys spanned the whole hash range, so every batch was a run of its own and the trace merged them as they
   came, the binary-counter way (log2 of the batches in extra copies of every key). The first A/B (§7.4) showed it:
   the two SF=3 views of more than one batch took 2.6× and 3.4× main's index time. Whether a worker can stream (a managed level, a GC floor) is decided for every worker
   before any batch is built. A negative count, or a block of another layout, can only be found part way: the
   stream reports it as refused.
 - **Buffers** (`ViewArrow.OutputBuffers`): managed arrays reused batch after batch, best fit by size whatever the
-  view's shape, a new one replacing the largest free array when none fits, so a write allocates about one batch,
-  once, and holds no more arrays than one batch uses. The entries (a block and an index per row) are kept with
+  view's shape. No request takes an array more than twice its size, and arrays a batch did not use are let go when
+  the next starts, so what is held is bounded by bytes: what the last batch used (within twice what it asked for)
+  and the current batch's own. A write allocates about one batch, once. The entries (a block and an index per row) are kept with
   them, grown to the largest batch, not allocated at the row limit per view. One set serves every full write of one
   `WriteOutputsAsync` and is let go after it, so delta writes hold none. `DBSPNET_OUTPUT_NATIVE=on` takes native
   buffers per batch instead, freed when the next batch starts.
@@ -962,9 +964,11 @@ row-to-Arrow source, which is separate work (a later PR; they can stream through
   and the transaction delete the files written (the leak is gone), and the connector forgets its writes, so the
   next write is a first one.
 - **The row index** gathers each batch's keys at once (`IntegrateGathered` copies them out of the view's blocks).
-  A batch whose first hash follows the last batch's run extends that run, so a view's index is one run and nothing
-  is merged; copies of one entry across a batch boundary make the rare exception, a run merged as before. A
-  gathered run is not handed to the mid-batch spiller (with spilling on it was spilled after every batch, so the next
+  Each batch is a run; where two runs' hashes do not overlap (the newer above the older, as hash order makes them)
+  the trace's compaction concatenates them instead of merging, at the same levels as a merge (the newer at least a
+  quarter of the older), so nothing is merged and each block reference is copied a few times (about 6.5 times at 64
+  batches), not once per later batch. Copies of one entry across a batch boundary make the rare exception, a run
+  merged as before. A gathered run is not handed to the mid-batch spiller (with spilling on it was spilled after every batch, so the next
   batch had a spilled run to merge with and read back; the forced suites found it): the index spills at `Commit`. Nothing then references a batch's blocks after it is written, so a spilled view's blocks
   can leave memory again during the write. The runs stay in memory until `Commit`, which spills them as before
   (decision 5).
@@ -977,8 +981,10 @@ row-to-Arrow source, which is separate work (a later PR; they can stream through
   write fails part way, and its advice says what a write now holds: one batch and the row index it builds for a
   write from blocks; still the whole view for a write by rows and for truncate writes. It still poisons nothing.
 - **Tests** (`OutputFromBlocksTests`, `GatheredRunTests`): a stream over three workers comes out in hash order
-  with every copy; batches in hash order extend one run, an overlapping one merges; buffers come back best fit
-  and zeroed. The oracle is still the row path, now with batch limits of 1 and 7 rows (an
+  with every copy, each batch within the byte limit, no entry past a shorter batch naming a block; batches in hash
+  order are concatenated into one run, an overlapping one merges, and 64 batches copy each block reference at most
+  10 times; buffers come back best fit, zeroed and bounded by bytes. A failure after the commit but before the
+  write counts as done (an out-of-memory error writing the output trace) leaves it to redo. The oracle is still the row path, now with batch limits of 1 and 7 rows (an
   entry's copies cut across batches, batches ending mid-run) and of 1 byte (every row its own batch by bytes),
   managed and native, W=1 and W=3, through incremental batches after the full write; buffers reused (a 3-row
   stream holds a small fraction of a one-batch write); a refusal at the second batch (the row path's table, no
@@ -1027,4 +1033,21 @@ hash order and each batch's keys extend one run (§7.3); the entries and buffers
 **Decision 3 applied:** output is managed. `ViewArrow.NativeFor`, `CgroupMemory.NativeFits`,
 `DBSPNET_OUTPUT_NATIVE_FACTOR` and `DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB` are deleted (docs/removed-settings.md);
 `DBSPNET_OUTPUT_NATIVE=on` stays, for native batches.
+
+### 7.5 Review fixes (#135, 2026-12-22)
+
+Copilot's review of #135 found six defects; all six were real and are fixed, each with a test and a mutant:
+
+- **The session counted as done before its trace line was written.** An out-of-memory error there left the
+  connector started while the runner saw a failure, so every retry's `BeginViewAsync` refused. The flags are now set
+  last, as `ApplyChangesAsync` already did.
+- **Extending one run per batch copied every earlier block reference at every batch** (quadratic in batches,
+  `Run` rebuilding its hash arrays each time), and **the run it extended stayed referenced after a spill or a merge
+  retired it**. Both are gone with the extension itself: compaction concatenates disjoint runs (§7.3).
+- **Entries past a shorter batch** kept an earlier batch's blocks alive, across views too (the entries are shared).
+  They are cleared.
+- **The byte limit was rounded up** (seven copies of a 10 MiB row made a 70 MiB batch under 64 MiB). It is now a
+  limit, except for one row larger than it.
+- **Buffers were bounded by count, not bytes:** a large string array could serve a small offsets request, and the
+  next string column take a second large array. Fits are now at most twice the request, and unused arrays go.
 
