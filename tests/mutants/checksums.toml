@@ -494,13 +494,13 @@ expect  = "killed"
 id      = "wal-failed-step-write-goes-on"
 file    = "src/DbspNet.Persistence/WalRecorder.cs"
 find    = """
-                log.Suspect = true;
-                _needsRotation = true;
-                throw;
+                    next.Log.Suspect = true;
+                    _needsRotation = true;
+                    throw;
 """
 replace = """
-                log.Suspect = true;
-                throw;
+                    next.Log.Suspect = true;
+                    throw;
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
 expect  = "killed"
@@ -534,5 +534,22 @@ id      = "wal-rotates-before-its-manifest"
 file    = "src/DbspNet.Persistence/WalRecorder.cs"
 find    = "        var nextId = _currentSegmentId + 1;"
 replace = "        var nextId = _currentSegmentId + 1; _needsRotation = false;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-failed-dispose-stops-listening"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = """
+        _needsRotation = true;
+        await CloseWritersAsync()"""
+replace = """
+        foreach (var (input, handler, _) in _subscriptions)
+        {
+            input.OnPushed -= handler;
+        }
+
+        _needsRotation = true;
+        await CloseWritersAsync()"""
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
 expect  = "killed"

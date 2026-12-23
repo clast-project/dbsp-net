@@ -279,21 +279,36 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
 
         // Build every table's batch before writing any, so that one that cannot be built leaves the
         // segment as it was.
-        var deltas = _writers.Keys.ToDictionary(
-            table => table, table => MaterialiseTickBuffer(_inputs[table].Schema, _tickBuffers[table]), StringComparer.Ordinal);
-        foreach (var (table, log) in _writers)
+        var deltas = new Queue<(TableLog Log, ArrowDelta Delta)>(_writers.Count);
+        try
         {
-            try
+            foreach (var (table, log) in _writers)
             {
-                log.Writer.WriteDelta(deltas[table]);
+                deltas.Enqueue((log, MaterialiseTickBuffer(_inputs[table].Schema, _tickBuffers[table])));
             }
-            catch
+
+            while (deltas.TryDequeue(out var next))
             {
-                // Some tables may have this tick and others not, and this one may have a part of it: the
-                // segment ends at the tick before. The buffers are kept, as the circuit's queued input is.
-                log.Suspect = true;
-                _needsRotation = true;
-                throw;
+                try
+                {
+                    next.Log.Writer.WriteDelta(next.Delta); // it disposes the batch's arrays
+                }
+                catch
+                {
+                    // Some tables may have this tick and others not, and this one may have a part of it: the
+                    // segment ends at the tick before. The buffers are kept, as the circuit's queued input is.
+                    next.Log.Suspect = true;
+                    _needsRotation = true;
+                    throw;
+                }
+            }
+        }
+        finally
+        {
+            // After a failure: the batches not handed to a writer.
+            foreach (var (_, delta) in deltas)
+            {
+                delta.Rows.Dispose();
             }
         }
 
@@ -433,15 +448,18 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
             return;
         }
 
+        _needsRotation = true;
+        await CloseWritersAsync().ConfigureAwait(false); // nothing left to do if a failed snapshot closed it
+        await WriteManifestAsync(default).ConfigureAwait(false);
+
+        // Only now: after a dispose that failed, a WriteSnapshotAsync lets steps go on, and what is pushed
+        // for them must still be recorded.
         foreach (var (input, handler, discarded) in _subscriptions)
         {
             input.OnPushed -= handler;
             input.OnDiscarded -= discarded;
         }
 
-        _needsRotation = true;
-        await CloseWritersAsync().ConfigureAwait(false); // nothing left to do if a failed snapshot closed it
-        await WriteManifestAsync(default).ConfigureAwait(false);
         _disposed = true;
         if (_currentLost is { } lost)
         {
