@@ -173,7 +173,8 @@ reflect that shape, not a backlog.
   - body must be a `UNION ALL` with at least one base case and one recursive branch
   - body may reference only tables, views and the self-reference (not other
     CTEs); a view the program inlines (no output, read once) compiles in front
-    of the loop, which imports it as it imports a table
+    of the loop, which imports it as it imports a table. LATENESS bounds the
+    view's own operators as anywhere else, but nothing in the loop
   - no aggregates, no subqueries, no outer joins inside the recursive body
   - no nested recursion (recursive CTE inside recursive CTE)
   - set semantics (duplicates collapsed per iteration) — deliberate

@@ -305,7 +305,7 @@ public static class PlanColumnLiveness
         }
     }
 
-    private static IEnumerable<LogicalPlan> Children(LogicalPlan p) => p switch
+    internal static IEnumerable<LogicalPlan> Children(LogicalPlan p) => p switch
     {
         ScanPlan => System.Array.Empty<LogicalPlan>(),
         CteScanPlan => System.Array.Empty<LogicalPlan>(), // body handled by the caller

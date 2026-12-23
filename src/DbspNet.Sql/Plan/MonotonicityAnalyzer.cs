@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using DbspNet.Core.Operators.Stateful;
 using DbspNet.Sql.Expressions;
+using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser.Ast;
 using DbspNet.Sql.TypeSystem;
 
@@ -288,8 +289,12 @@ public static class MonotonicityAnalyzer
                 // The appended scalar column is non-monotone.
                 return ComputeSubqueryMatch(csp.Input, csp.Subquery, csp.CorrelationKeys, csp.Schema.Count, memo);
 
-            // Recursion + frontier is unsolved here; conservatively not monotone.
+            // Recursion + frontier is unsolved here; conservatively not monotone, and the
+            // loop's own operators take no frontier. An inlined view the body reads compiles
+            // in front of the loop, under this analysis, so its operators get verdicts.
             case RecursiveCtePlan r:
+                VisitInlinedViews(r.BasePlan, memo);
+                VisitInlinedViews(r.RecursivePlan, memo);
                 return new MonotoneColumn?[r.Schema.Count];
 
             case WindowAggregatePlan wa:
@@ -313,6 +318,21 @@ public static class MonotonicityAnalyzer
 
             default:
                 return new MonotoneColumn?[node.Schema.Count];
+        }
+    }
+
+    /// <summary>Analyzes the inlined views that <paramref name="plan"/>, a recursive body, reads.</summary>
+    private static void VisitInlinedViews(LogicalPlan plan, AnalysisMemo memo)
+    {
+        if (plan is ScanPlan s && memo.InlineViews?.ContainsKey(s.TableName) == true)
+        {
+            Visit(plan, memo);
+            return;
+        }
+
+        foreach (var child in PlanColumnLiveness.Children(plan))
+        {
+            VisitInlinedViews(child, memo);
         }
     }
 

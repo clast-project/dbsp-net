@@ -1650,3 +1650,12 @@ find    = "builder, plan, LoopInputs(builder, plan, ctx), ctx.TableSchemas,"
 replace = "builder, plan, ctx.Scans, ctx.TableSchemas,"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RecursiveCtePbtTests.ProgramShape"
 expect  = "killed"
+
+# The inlined views a recursive body reads get no LATENESS verdicts: their operators keep all keys.
+[[mutant]]
+id      = "recursive-body-inlined-view-not-analyzed"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "if (plan is ScanPlan s && memo.InlineViews?.ContainsKey(s.TableName) == true)"
+replace = "if (plan is ScanPlan)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ProgramLatenessTests.JoinInAViewARecursionReads"
+expect  = "killed"

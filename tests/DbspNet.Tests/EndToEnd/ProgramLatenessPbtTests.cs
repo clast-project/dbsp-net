@@ -40,6 +40,20 @@ public class ProgramLatenessPbtTests
         ("SELECT ts, COUNT(*) AS c FROM a GROUP BY ts",
             "SELECT DISTINCT ts FROM mid"));
 
+    // A recursion reads mid once, in its step or in its base: the GC site is mid's own join, which
+    // compiles in front of the loop when mid is inlined. Serial arms only (a recursion does not
+    // compile in parallel).
+    private static readonly Gen<(string Mid, string Out)> GenRecursiveShape = Gen.OneOfConst(
+        ("SELECT a.v AS src, b.v AS dst FROM a JOIN b ON a.ts = b.ts",
+            "WITH RECURSIVE r AS (SELECT v AS src, v AS dst FROM a " +
+            "UNION ALL SELECT r.src, m.dst FROM r JOIN mid m ON r.dst = m.src) SELECT src, dst FROM r"),
+        ("SELECT a.v AS src, b.v + 1 AS dst FROM a JOIN b ON a.ts = b.ts",
+            "WITH RECURSIVE r AS (SELECT src, dst FROM mid " +
+            "UNION ALL SELECT r.src, b.v FROM r JOIN b ON r.dst = b.v + 1) SELECT src, dst FROM r"));
+
+    private static readonly Gen<(string Mid, string Out)> GenSerialShape =
+        Gen.Frequency((4, GenShape), (1, GenRecursiveShape));
+
     private static readonly Gen<InputEvent> GenEvent = Gen.OneOf(
         Gen.Select(Gen.Int[0, 30], Gen.Int[-2, 5]).Select(p => new InputEvent("a", [(long)p.Item1, p.Item2], 1L)),
         Gen.Select(Gen.Int[0, 30], Gen.Int[-2, 5]).Select(p => new InputEvent("b", [(long)p.Item1, p.Item2], 1L)));
@@ -53,14 +67,14 @@ public class ProgramLatenessPbtTests
     [Fact]
     public void ProgramLatenessIncrementalEqualsBatchOverAdmitted_Flat()
     {
-        Gen.Select(GenLateness, GenShape, Gen.Bool, GenTicks)
+        Gen.Select(GenLateness, GenSerialShape, Gen.Bool, GenTicks)
             .Sample((d, shape, midIsOutput, ticks) => CheckOne(d, shape, midIsOutput, ticks, options: null), iter: 1000);
     }
 
     [Fact]
     public void ProgramLatenessIncrementalEqualsBatchOverAdmitted_Spine()
     {
-        Gen.Select(GenLateness, GenShape, Gen.Bool, GenTicks)
+        Gen.Select(GenLateness, GenSerialShape, Gen.Bool, GenTicks)
             .Sample(
                 (d, shape, midIsOutput, ticks) => CheckOne(
                     d, shape, midIsOutput, ticks, new CompileOptions { TraceFamily = TraceFamily.Spine }),
