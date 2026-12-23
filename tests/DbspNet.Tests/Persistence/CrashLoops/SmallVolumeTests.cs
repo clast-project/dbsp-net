@@ -137,6 +137,33 @@ public sealed class SmallVolumeTests : IDisposable
         Assert.Equal(4, waits);
     }
 
+    // A mount point that cannot be inspected is in an unknown state, not an absent one; only an absent one is known
+    // to be unmounted.
+    [Fact]
+    public void AMountPointThatCannotBeInspected_IsInAnUnknownState()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var dir = Leftover("dbspnet-vol-cccccccccccc", DateTime.UtcNow);
+        Assert.False(SmallVolume.Mounted(Path.Combine(_temp, "absent", "mnt"), Path.Combine(_temp, "absent", "vol.dmg")));
+        File.SetUnixFileMode(dir, UnixFileMode.None); // its entries cannot be looked up
+        try
+        {
+            Assert.Null(SmallVolume.Mounted(Path.Combine(dir, "mnt"), Path.Combine(dir, "vol.dmg")));
+            Assert.False(SmallVolume.Release(dir, out var why, wait: _ => { }));
+            Assert.Contains("unknown", why, StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        Assert.True(File.Exists(Path.Combine(dir, "vol.dmg")));
+    }
+
     // Still mounted after the first detaches: the directory goes once the volume is known unmounted.
     [Fact]
     public void Release_DeletesOnceTheVolumeIsKnownUnmounted()

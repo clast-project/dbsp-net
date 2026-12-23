@@ -934,11 +934,24 @@ internal sealed class SmallVolume : IDisposable
 
     // Whether the volume is mounted, or null when that cannot be told: macOS lists an attached image's path in
     // `hdiutil info`, Linux lists mounts in /proc/mounts. No small volume is made elsewhere.
-    private static bool? Mounted(string mount, string image)
+    internal static bool? Mounted(string mount, string image)
     {
-        if (!Directory.Exists(mount))
+        // Only a mount point known to be absent is known to be unmounted: Directory.Exists also says false when the
+        // path cannot be inspected (a permission or I/O error), and that state is unknown.
+        try
+        {
+            if ((File.GetAttributes(mount) & FileAttributes.Directory) == 0)
+            {
+                return false;
+            }
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
         {
             return false;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
         }
 
         if (OperatingSystem.IsMacOS())
