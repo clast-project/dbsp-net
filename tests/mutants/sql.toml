@@ -1259,6 +1259,77 @@ replace = "&& (left[eq.LeftIndex] ?? rs) is { FrontierTransform: null } rl)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinLatenessTests"
 expect  = "killed"
 
+# An operator that changes the output rows of old keys passing its input's marks through (#131).
+[[mutant]]
+id      = "semi-join-key-bounded-by-the-outer-alone"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "cols[rc.Index] = new MonotoneColumn(Union(o.Sources, i.Sources), null);"
+replace = "cols[rc.Index] = new MonotoneColumn(o.Sources, null);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OldKeyLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "except-key-bounded-by-the-left-alone"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = '''
+if (left[i] is { FrontierTransform: null } l && right[i] is { FrontierTransform: null } r)
+            {
+                cols[i] = new MonotoneColumn(Union(l.Sources, r.Sources), null);'''
+replace = '''
+if (left[i] is { FrontierTransform: null } l)
+            {
+                cols[i] = new MonotoneColumn(l.Sources, null);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OldKeyLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-frame-key-bounded-descending"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "wa.OrderKey is { Descending: false } key"
+replace = "wa.OrderKey is { } key"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OldKeyLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-offset-bounded-whatever-it-reads"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "wo.Functions.All(f => f.Kind == reads)"
+replace = "wo.Functions.All(f => f.Kind == reads || f.Kind != reads)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OldKeyLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-key-loses-its-bound"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "cols[rc.Index] = source[rc.Index];"
+replace = "cols[rc.Index] = null;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OldKeyLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "scalar-subquery-passes-the-input-through"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = '''
+return new MonotoneColumn?[s.Schema.Count];
+
+            case SemiJoinPlan'''
+replace = '''
+return ResizeTo(Visit(s.Input, memo), s.Schema.Count);
+
+            case SemiJoinPlan'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OldKeyLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "temporal-filter-passes-the-input-through"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = '''
+Visit(tf.Input, memo);
+                var cols = new MonotoneColumn?[tf.Schema.Count];'''
+replace = "var cols = (MonotoneColumn?[])Visit(tf.Input, memo).Clone();"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OldKeyLatenessTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Per-value presence under DBSPNET_SIGNED_INPUTS (#25, decided 2026-12-10;
 # Compiler/SignedPresenceAggregators.cs and the compilers' switches). Each reverts one path to
