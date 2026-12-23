@@ -39,8 +39,16 @@ public sealed class OutputFromBlocksTests : IDisposable
 
     private readonly string _root = Path.Combine(Path.GetTempPath(), "dbspnet-outblocks-" + Guid.NewGuid().ToString("N"));
 
+    // Every runner a test made: a parallel program's workers stop when the test ends, whether it passed or not.
+    private readonly List<ProgramRunner> _runners = [];
+
     public void Dispose()
     {
+        foreach (var runner in _runners)
+        {
+            runner.ParallelProgram?.Dispose();
+        }
+
         if (Directory.Exists(_root))
         {
             Directory.Delete(_root, recursive: true);
@@ -291,9 +299,16 @@ public sealed class OutputFromBlocksTests : IDisposable
 
         // Arrays the last batch did not use go at the next: held is what the last batch used, and this one's new arrays.
         buffers.NextBatch();
-        _ = buffers.Allocate(400);
+        var large = ArrayOf(buffers.Allocate(400));
         _ = buffers.Allocate(5);
         Assert.Equal(20 + 50 + 400 + 5, buffers.HeldBytes);
+
+        // A rotation that used nothing (the Next that finds a view's end) keeps the arrays: the next view's first
+        // batch reuses them rather than allocating its own.
+        buffers.NextBatch();
+        buffers.NextBatch();
+        Assert.Equal(400 + 5, buffers.HeldBytes);
+        Assert.Same(large, ArrayOf(buffers.Allocate(300)));
     }
 
     /// <summary>
@@ -412,6 +427,168 @@ public sealed class OutputFromBlocksTests : IDisposable
     }
 
     /// <summary>
+    /// Issue #71 review: an out-of-memory building a batch, before any size is known, is the budget error naming
+    /// that batch as being built, not the batch before it with its sizes.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task AnOutOfMemoryBuildingABatch_NamesThatBatch(int workers)
+    {
+        using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 8, blockEntries: 4, view: true);
+        using var limits = DbspNet.Persistence.Blocks.ViewArrow.UseBatchLimits(5, 64L << 20);
+        var live = new List<object?[]>();
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>> { NextVersion(new Random(41), live, 60) };
+        var fromBlocks = await Runner("build", versions, workers);
+        DbspNet.Core.Circuit.DbspMemoryBudgetException e;
+        using (DbspNet.Persistence.Blocks.ViewArrow.UseOutOfMemoryAtBatch(3))
+        {
+            e = await Assert.ThrowsAsync<DbspNet.Core.Circuit.DbspMemoryBudgetException>(async () => await fromBlocks.Runner.RunBatchAsync());
+        }
+
+        Assert.Equal(DbspNet.Core.Circuit.MemoryBudgetPhase.OutputWrite, e.Phase);
+        Assert.Contains("In flight: batch 3 of its full write", e.Message, StringComparison.Ordinal);
+        var inFlight = e.Message.Split('\n').Single(l => l.StartsWith("In flight:", StringComparison.Ordinal));
+        Assert.EndsWith("being built (its size is not known yet).", inFlight, StringComparison.Ordinal);
+
+        // So is the first batch's, built before the sink is called.
+        var first = await Runner("build-first", versions, workers);
+        using (DbspNet.Persistence.Blocks.ViewArrow.UseOutOfMemoryAtBatch(1))
+        {
+            e = await Assert.ThrowsAsync<DbspNet.Core.Circuit.DbspMemoryBudgetException>(async () => await first.Runner.RunBatchAsync());
+        }
+
+        Assert.Contains("In flight: batch 1 of its full write", e.Message, StringComparison.Ordinal);
+        Assert.Contains("being built", e.Message, StringComparison.Ordinal);
+        foreach (var o in fromBlocks.Outputs.Concat(first.Outputs))
+        {
+            await o.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// Issue #71 review: the runner fails after a sink committed its write (its own bookkeeping, here an injected
+    /// out-of-memory). The sink holds the write and counted it done; the runner resets it, so the retry's whole view
+    /// is a first write (truncate) and not a change appended to what the sink holds. Both the streamed write and the
+    /// row path's.
+    /// </summary>
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(1, false)]
+    [InlineData(3, true)]
+    [InlineData(3, false)]
+    public async Task AFailureAfterTheSinkCommits_ResetsTheSink_AndTheRetryRewritesTheView(int workers, bool viewBlocks)
+    {
+        using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 8, blockEntries: 4, view: true);
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
+        var live = new List<object?[]>();
+        var rng = new Random(51);
+        versions.Add(NextVersion(rng, live, 40));
+        var failed = await Runner("failed", versions, workers);
+        var fromRows = await Runner("rows", versions, workers);
+        failed.Runner.ViewBlocks = viewBlocks;
+        fromRows.Runner.ViewBlocks = false;
+        var armed = true;
+        failed.Runner.AfterSinkCommit = view =>
+        {
+            if (armed && view == "bag")
+            {
+                armed = false;
+#pragma warning disable CA2201 // an injected out-of-memory, as the memory-limit tests raise
+                throw new OutOfMemoryException("injected: out of memory after the sink committed");
+#pragma warning restore CA2201
+            }
+        };
+
+        await Assert.ThrowsAsync<DbspNet.Core.Circuit.DbspMemoryBudgetException>(async () => await failed.Runner.RunBatchAsync());
+        Assert.False(failed.Runner.Poisoned);
+        await fromRows.Runner.RunBatchAsync();
+        for (var batch = 0; batch < 3; batch++)
+        {
+            versions.Add(NextVersion(rng, live, 15));
+            await failed.Runner.RunBatchAsync();
+            await fromRows.Runner.RunBatchAsync();
+            foreach (var view in Views)
+            {
+                var a = await ReadSink(Dir("failed", view));
+                Assert.True(Same(a, await ReadSink(Dir("rows", view))), $"batch {batch} view {view}: {Show(a)}");
+            }
+        }
+
+        foreach (var o in failed.Outputs.Concat(fromRows.Outputs))
+        {
+            await o.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// Issue #71 review: a sink that cannot take a streamed write (engineered-wood's streamed append refuses the table)
+    /// declines it before anything is staged, and the row path writes the view as a first write; the tables then hold
+    /// what the row path's hold, batch after batch.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task ARefusedStreamedAppend_IsDeclined_AndTheViewIsWrittenByRows(int workers)
+    {
+        using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 8, blockEntries: 4, view: true);
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
+        var live = new List<object?[]>();
+        var rng = new Random(61);
+        versions.Add(NextVersion(rng, live, 40));
+        var declined = await Runner("declined", versions, workers, refuseStreamed: true);
+        var fromRows = await Runner("rows", versions, workers);
+        fromRows.Runner.ViewBlocks = false;
+        for (var batch = 0; batch < 4; batch++)
+        {
+            await declined.Runner.RunBatchAsync();
+            await fromRows.Runner.RunBatchAsync();
+            foreach (var view in Views)
+            {
+                var a = await ReadSink(Dir("declined", view));
+                Assert.True(Same(a, await ReadSink(Dir("rows", view))), $"batch {batch} view {view}: {Show(a)}");
+                Assert.Empty(await UncommittedFiles(Dir("declined", view)));
+            }
+
+            versions.Add(NextVersion(rng, live, 15));
+        }
+
+        Assert.Equal(Views.Length, declined.Runner.ViewBlockDeclines);
+        Assert.Equal(0, declined.Runner.ViewBlockWrites);
+        foreach (var o in declined.Outputs.Concat(fromRows.Outputs))
+        {
+            await o.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// Issue #71 review: Incremental mode finds a row by where it was written, and a partitioned table's write splits
+    /// rows by partition, so its deletes would remove other rows. An existing partitioned table is refused at bind,
+    /// as one without deletion vectors is.
+    /// </summary>
+    [Fact]
+    public async Task APartitionedTable_IsRefusedInIncrementalMode()
+    {
+        var dir = Dir("partitioned", "pv");
+        var arrow = new Apache.Arrow.Schema.Builder()
+            .Field(new Field("s", Apache.Arrow.Types.StringType.Default, true))
+            .Field(new Field("k", Apache.Arrow.Types.Int32Type.Default, false))
+            .Build();
+        using (await DeltaTable.CreateAsync(new LocalTableFileSystem(dir), arrow, partitionColumns: ["k"], enableDeletionVectors: true))
+        {
+        }
+
+        var output = new DeltaOutputConnector("pv", dir, OutputMode.Incremental);
+        var schema = new SqlSchema([
+            new SchemaColumn("s", new SqlVarcharType(null, true)),
+            new SchemaColumn("k", new SqlIntegerType(false)),
+        ]);
+        var e = await Assert.ThrowsAsync<InvalidOperationException>(async () => await output.BindSchemaAsync(schema, CancellationToken.None));
+        Assert.Contains("is partitioned", e.Message, StringComparison.Ordinal);
+        await output.DisposeAsync();
+    }
+
+    /// <summary>
     /// Issue #71: a view with no rows at its first write still takes the streamed write: the session commits the
     /// truncate alone, with no data file, and the rows that come later arrive as incremental batches.
     /// </summary>
@@ -440,10 +617,13 @@ public sealed class OutputFromBlocksTests : IDisposable
     /// <summary>
     /// Issue #71: a failure after a streamed write's commit but before it counts as done (an out-of-memory error
     /// writing the output trace, say) leaves the write unstarted: the runner's retry is a first write again, which
-    /// replaces what the commit wrote, rather than a refusal to begin one.
+    /// replaces what the commit wrote, rather than a refusal to begin one. Retried by rows too: the row path's first
+    /// write truncates only if the connector forgot the failed write, else it appends the view to what the commit wrote.
     /// </summary>
-    [Fact]
-    public async Task AFailureAfterTheCommit_LeavesTheWriteToRedo()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AFailureAfterTheCommit_LeavesTheWriteToRedo(bool retryByRows)
     {
         using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 8, blockEntries: 4, view: true);
         string[] sql = ["CREATE TABLE r (k INT NOT NULL, b BIGINT, s VARCHAR)", "CREATE VIEW v AS SELECT k, s FROM r"];
@@ -469,8 +649,9 @@ public sealed class OutputFromBlocksTests : IDisposable
         Assert.Equal(DbspNet.Core.Circuit.MemoryBudgetPhase.OutputWrite, e.Phase);
 
         versions.Add(new[] { (new object?[] { 3, 4L, "b" }, 1L) });
+        runner.ViewBlocks = !retryByRows;
         await runner.RunBatchAsync();
-        Assert.Equal(1, runner.ViewBlockWrites);
+        Assert.Equal(retryByRows ? 0 : 1, runner.ViewBlockWrites);
         Assert.Equal(new Dictionary<string, long> { ["1|'a'"] = 1, ["3|'b'"] = 1 }, await ReadSink(dir));
         Assert.Empty(await UncommittedFiles(dir));
         await output.DisposeAsync();
@@ -504,21 +685,29 @@ public sealed class OutputFromBlocksTests : IDisposable
         o with { TargetFileSize = 1, ParquetWriteOptions = o.ParquetWriteOptions with { RowGroupMaxRows = 2 } };
 
     private async Task<(ProgramRunner Runner, List<IOutputConnector> Outputs)> Runner(
-        string arm, List<IReadOnlyList<(object?[] Row, long Weight)>> versions, int workers, bool smallFiles = false)
+        string arm, List<IReadOnlyList<(object?[] Row, long Weight)>> versions, int workers, bool smallFiles = false,
+        bool refuseStreamed = false)
     {
         var outputs = Views.Select(v => (IOutputConnector)new DeltaOutputConnector(v, Dir(arm, v), OutputMode.Incremental)
         {
             AdjustOptions = smallFiles ? SmallFiles : null,
+            RefuseStreamedAppend = refuseStreamed,
         }).ToList();
         IInputConnector[] inputs = [new FakeInputConnector("r", Input(), versions)];
+        ProgramRunner runner;
         if (workers == 1)
         {
             var program = SqlProgram.Compile(Sql, new HashSet<string>(Views, StringComparer.Ordinal));
-            return (await ProgramRunner.CreateAsync(program, inputs, outputs), outputs);
+            runner = await ProgramRunner.CreateAsync(program, inputs, outputs);
+        }
+        else
+        {
+            Assert.True(SqlProgram.TryCompileParallel(Sql, new HashSet<string>(Views, StringComparer.Ordinal), workers, out var parallel));
+            runner = await ProgramRunner.CreateAsync(parallel!, inputs, outputs);
         }
 
-        Assert.True(SqlProgram.TryCompileParallel(Sql, new HashSet<string>(Views, StringComparer.Ordinal), workers, out var parallel));
-        return (await ProgramRunner.CreateAsync(parallel!, inputs, outputs), outputs);
+        _runners.Add(runner);
+        return (runner, outputs);
     }
 
     // Each row of the table, every column formatted from its Arrow bytes, with its count.

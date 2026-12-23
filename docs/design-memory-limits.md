@@ -1051,3 +1051,40 @@ Copilot's review of #135 found six defects; all six were real and are fixed, eac
 - **Buffers were bounded by count, not bytes:** a large string array could serve a small offsets request, and the
   next string column take a second large array. Fits are now at most twice the request, and unused arrays go.
 
+### 7.6 Second review (#135, 2026-12-23, after merging main)
+
+Copilot's second review, of `0d128088`, found seven more. All seven were real; each fix has a test and a mutant.
+
+- **A runner failure after the sink committed left the sink ahead of it.** The runner's bookkeeping after a
+  successful `CompleteAsync` or `ApplyChangesAsync` (a trace line, say) can run out of memory. The runner then marks
+  the view unwritten and sends the whole view next, but the sink counted the write done: the streamed path's
+  `BeginViewAsync` refused every retry, and the row path, which predates this PR, would have appended the whole view
+  to what the table held. **Decision:** the runner, which knows the sink's call returned, resets the sink
+  (`ResetAsync`) before rethrowing, so the retry is a first write. An Incremental connector that cannot reset poisons
+  the runner instead, as `RecoverAsync` already fails loudly for one. `BeginViewAsync` is now defined as a first write
+  whatever came before (it truncates), so the Delta sink no longer refuses one on a started connector.
+- **engineered-wood's streamed append refuses some tables** (partitioned, IcebergCompat, identity columns), so the
+  first write to such an existing table failed. **Decision:** `BeginViewAsync` may return null, with nothing staged,
+  and the runner writes the view by rows (`ViewBlockDeclines`). Copilot suggested opening the writer lazily so an
+  empty view could still commit; declining covers every view, empty or not.
+- **Partitioned Incremental tables were already wrong.** The decline's test found that the row path corrupts a
+  partitioned table, and has since before this PR: `WriteDataFilesAsync` splits rows by partition, so the positions
+  the connector records (row i at file position i − rows in earlier files) name other rows, and deletes remove them.
+  **Decision (Curt, 2026-12-23):** an existing partitioned table is refused at bind in Incremental mode, as one
+  without deletion vectors is ("remove it, or use Truncate mode"). Real support would need each row's file and
+  position after the split from engineered-wood; not planned.
+- **The budget error named the wrong batch** when building batch N+1 ran out of memory: it reported batch N, already
+  written, with its sizes. The runner now records the batch it is building, sizes unknown, and the report says it was
+  being built.
+- **A row whose copies span two gathered batches** put its hash in both runs, in address order, so their merge fell
+  back to decoding the whole group (`TryMergeGiant` needs a key's entries in value-hash order). `IntegrateGathered`
+  now puts each hash's entries in canonical order: a key's entries together (told apart by source entry, and by key
+  where two source entries share a hash), sorted by value hash (`StructuralRowHash.OneInt64`, held to the row's own
+  hash by a test). Gathered runs are canonical now.
+- **That overlapping merge could stream its output to a file** (`RunBuilder(stream: true)`), and a persisted run
+  cannot be concatenated, so every later batch merged with it and read it back. A merge in a gathered batch's
+  compaction (`Compact(spill: false)`) now keeps its output in memory; the index spills at `Commit` as before.
+- **The call that finds a view's end rotated the buffers**, so the next view's first batch freed them and allocated
+  its own. A rotation that used nothing now keeps the free arrays. Also fixed: the tests' parallel runners were never
+  disposed, which left their worker threads running for the rest of the test process.
+

@@ -372,12 +372,12 @@ expect  = "killed"
 id      = "stream-unused-buffers-kept"
 file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
 find    = """
-            _free.Clear();
-            (_free, _used) = (_used, _free);
+                _free.Clear();
+                (_free, _used) = (_used, _free);
 """
 replace = """
-            _free.AddRange(_used);
-            _used.Clear();
+                _free.AddRange(_used);
+                _used.Clear();
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"
@@ -450,6 +450,80 @@ replace = """
             {
                 sb.Append"""
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-sink-not-reset-after-commit"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "                        await ResetAfterCommitAsync(connector, e).ConfigureAwait(false);"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-refused-append-not-declined"
+file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
+find    = """
+            catch (NotSupportedException)
+            {
+                return false;
+            }
+"""
+replace = """
+            catch (NotSupportedException)
+            {
+                throw;
+            }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-partitioned-table-accepted"
+file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
+find    = "            if (_table.CurrentSnapshot.Metadata.PartitionColumns.Count > 0)"
+replace = "            if (_table.CurrentSnapshot.Metadata.PartitionColumns.Count < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-building-batch-unnamed"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "                _writingBatch = (stream.Batches + 1, -1, -1);"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-buffers-dropped-at-a-views-end"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "            if (_used.Count > 0)"
+replace = "            if (_used.Count >= 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-gathered-hashes-in-input-order"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "        OrderGatheredHashes(order, sources, indexes, values, count);"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.GatheredRun"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-gathered-keys-by-entry-only"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "            if (block.KeyEquals(index, key))"
+replace = "            if (block.KeyEquals(index, key) && keys.Count < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.GatheredRun"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-gathered-merge-streams-to-a-file"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "            var merged = Merge(newer, older, stream: spill);"
+replace = "            var merged = Merge(newer, older);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.GatheredRun"
 expect  = "killed"
 
 [[mutant]]

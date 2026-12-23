@@ -464,7 +464,15 @@ internal sealed class MemoryBudgetReport
             sb.Append(inv, $"\nThe view being written: <{View}>, {Bytes(ViewBytes)} in memory or spilled (an estimate from counts, summed over the workers).");
             if (WritingBatch.Batch > 0)
             {
-                sb.Append(inv, $"\nIn flight: batch {WritingBatch.Batch} of its full write, streamed from its blocks one batch at a time: {WritingBatch.Rows} rows, {Bytes(WritingBatch.Bytes)} of Arrow.");
+                sb.Append(inv, $"\nIn flight: batch {WritingBatch.Batch} of its full write, streamed from its blocks one batch at a time: ");
+                if (WritingBatch.Rows < 0)
+                {
+                    sb.Append("being built (its size is not known yet).");
+                }
+                else
+                {
+                    sb.Append(inv, $"{WritingBatch.Rows} rows, {Bytes(WritingBatch.Bytes)} of Arrow.");
+                }
             }
         }
         else
@@ -555,7 +563,15 @@ internal sealed class MemoryBudgetReport
                 w.Put(" View <").Put(View ?? "?").Put("> ").Put(ViewBytes).Put(" B;");
                 if (WritingBatch.Batch > 0)
                 {
-                    w.Put(" batch ").Put(WritingBatch.Batch).Put(' ').Put(WritingBatch.Rows).Put(" rows ").Put(WritingBatch.Bytes).Put(" B;");
+                    w.Put(" batch ").Put(WritingBatch.Batch);
+                    if (WritingBatch.Rows < 0)
+                    {
+                        w.Put(" building;");
+                    }
+                    else
+                    {
+                        w.Put(' ').Put(WritingBatch.Rows).Put(" rows ").Put(WritingBatch.Bytes).Put(" B;");
+                    }
                 }
             }
             else

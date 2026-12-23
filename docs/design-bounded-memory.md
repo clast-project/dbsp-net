@@ -890,7 +890,11 @@ Batches 2 and 3 are level (output 33 / 19 ms in both). Peak working set is withi
 builds one batch at a time (at most 1M rows or 64 MiB of Arrow) into managed buffers reused batch after
 batch, and `DeltaOutputConnector` streams it through engineered-wood 0.5.0's `DeltaDataFileWriter`, one
 transaction and one commit as before. The row index gathers each batch's keys at once, so the view's
-blocks are not held past their batch; batches in hash order are concatenated, not merged. Design, decisions and tests: [design-memory-limits.md](design-memory-limits.md) §7.
+blocks are not held past their batch; batches in hash order are concatenated, not merged. A gathered run is in
+canonical order (§5.24), so a row whose copies span two batches merges streaming, and that merge stays in memory so
+later batches still concatenate. A sink that cannot stream (engineered-wood refuses the table) declines, and the row
+path writes the view; a partitioned table is refused in Incremental mode. Design, decisions and tests:
+[design-memory-limits.md](design-memory-limits.md) §7 (second review: §7.6).
 
 ## 3i. The GC heap hard limit, again (2026-11-04)
 

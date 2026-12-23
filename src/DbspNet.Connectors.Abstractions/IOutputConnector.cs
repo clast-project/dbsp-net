@@ -113,11 +113,14 @@ public interface IOutputConnector : IAsyncDisposable
 internal interface IBlockOutputConnector
 {
     /// <summary>
-    /// Starts the connector's first incremental write in this process: the sink is truncated, and the
-    /// whole view follows as batches (<see cref="IViewWriteSession.AddAsync"/>). Nothing is visible until
-    /// <see cref="IViewWriteSession.CompleteAsync"/> commits the truncate and every batch at once.
+    /// Starts a first incremental write, whatever the connector wrote before in this process: the sink is
+    /// truncated, and the whole view follows as batches (<see cref="IViewWriteSession.AddAsync"/>). Nothing
+    /// is visible until <see cref="IViewWriteSession.CompleteAsync"/> commits the truncate and every batch at
+    /// once. Null, with nothing staged, when the sink cannot take a streamed write (a Delta table with
+    /// identity columns, say): the caller writes the view by rows (<see cref="IOutputConnector.ApplyChangesAsync"/>),
+    /// which the connector takes as a first write.
     /// </summary>
-    ValueTask<IViewWriteSession> BeginViewAsync(long tick, CancellationToken cancellationToken);
+    ValueTask<IViewWriteSession?> BeginViewAsync(long tick, CancellationToken cancellationToken);
 }
 
 /// <summary>

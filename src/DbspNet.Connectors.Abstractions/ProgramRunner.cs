@@ -68,6 +68,10 @@ public sealed class ProgramRunner
 
         /// <summary>Whether the current write has called the sink: a failure after that leaves the sink unknown.</summary>
         public bool Handed { get; set; }
+
+        /// <summary>Whether the sink took the current write and committed it: a failure after that (the runner's own
+        /// bookkeeping) leaves a sink that holds the write and counts it done, so it is reset before the retry.</summary>
+        public bool Committed { get; set; }
     }
 
     // Changelog-mode outputs (docs/design-connectors.md, "Exactly-once"): each one's change since its
@@ -1050,6 +1054,13 @@ public sealed class ProgramRunner
     /// another layout found after batches were written (tests; issue #71).</summary>
     internal int ViewBlockFallbacks { get; private set; }
 
+    /// <summary>Full writes from a view's blocks the sink declined before anything was written, so the row path wrote
+    /// the view (tests; a Delta table the streamed append cannot write, design-memory-limits.md §7.6).</summary>
+    internal int ViewBlockDeclines { get; private set; }
+
+    /// <summary>Runs after a sink commits a write, before the runner counts it done (tests: a failure there).</summary>
+    internal Action<string>? AfterSinkCommit { get; set; }
+
     /// <summary>The batches of the last full write from a view's blocks (tests; issue #71).</summary>
     internal int LastViewBlockBatches { get; private set; }
 
@@ -1212,7 +1223,7 @@ public sealed class ProgramRunner
                 {
                     await WriteIncrementalAsync(connector, output, incremental, tick, cancellationToken).ConfigureAwait(false);
                 }
-                catch when (incremental.Handed)
+                catch (Exception e) when (incremental.Handed)
                 {
                     // The sink may hold part of the change: the next write carries the whole view, which the
                     // sink takes as a first write (IOutputConnector.ApplyChangesAsync). The engine's state is
@@ -1222,6 +1233,14 @@ public sealed class ProgramRunner
                     incremental.Written = false;
                     incremental.Pending = new ZSetBuilder<StructuralRow, Z64>();
                     incremental.Unsent.Clear();
+                    if (incremental.Committed)
+                    {
+                        // The sink's call succeeded and the runner failed after it: the sink counts the write done,
+                        // and would take the whole view next as a change. Reset it, so the retry is its first write
+                        // (design-memory-limits.md §7.6).
+                        await ResetAfterCommitAsync(connector, e).ConfigureAwait(false);
+                    }
+
                     throw;
                 }
 
@@ -1337,6 +1356,7 @@ public sealed class ProgramRunner
         CancellationToken cancellationToken)
     {
         incremental.Handed = false;
+        incremental.Committed = false;
 
         // The first write in this process carries the whole view (the connector truncates
         // the sink first); later writes carry the net change since the previous one.
@@ -1366,6 +1386,8 @@ public sealed class ProgramRunner
         incremental.Unsent.Clear();
         await connector.ApplyChangesAsync(changes.Inserts, changes.InsertKeys, changes.Deletes, tick, cancellationToken)
             .ConfigureAwait(false);
+        incremental.Committed = true;
+        AfterSinkCommit?.Invoke(connector.ViewName);
         if (OutputTrace is { } outputTrace)
         {
             var a3 = GC.GetTotalAllocatedBytes(precise: true);
@@ -1374,6 +1396,23 @@ public sealed class ProgramRunner
         incremental.Written = true;
         _profile?.Output(connector.ViewName).Add(
             matTicks, Stopwatch.GetTimestamp() - w0, changes.Inserts.Length + changes.Deletes.Count);
+    }
+
+    // The runner failed after the sink committed its write: reset the sink, so the retry's whole view is its first
+    // write. An Incremental connector that cannot reset would take that view as a change, so the runner is poisoned
+    // instead (RecoverAsync then fails too: create a new runner, whose first write truncates the sink).
+    private async ValueTask ResetAfterCommitAsync(IOutputConnector connector, Exception failure)
+    {
+        try
+        {
+            await connector.ResetAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+#pragma warning disable CA1031 // any reset failure leaves the sink ahead of the runner: poison, and rethrow the original
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            Poison(failure);
+        }
     }
 
     // A view's first write from its blocks, streamed (issue #71; docs/design-bounded-memory.md §3h): each batch is
@@ -1397,8 +1436,10 @@ public sealed class ProgramRunner
         }
 
         // The first batch is built before the sink is called: a view that cannot be read this way from the start
-        // (a block of another layout) touches no sink.
+        // (a block of another layout) touches no sink. A batch being built is named without sizes (not known yet).
+        _writingBatch = (1, -1, -1);
         var batch = stream.Next();
+        _writingBatch = default;
         buildTicks += Stopwatch.GetTimestamp() - b0;
         buildBytes += OutputTrace is null ? 0 : GC.GetTotalAllocatedBytes(precise: true) - ba0;
         if (stream.Refused)
@@ -1410,6 +1451,15 @@ public sealed class ProgramRunner
         BeforeSinkCall?.Invoke(connector.ViewName);
         incremental.Handed = true;
         var session = await blocks.BeginViewAsync(tick, cancellationToken).ConfigureAwait(false);
+        if (session is null)
+        {
+            // The sink cannot take a streamed write (engineered-wood refuses the table: identity columns, say): it staged nothing,
+            // and the row path writes the view as a first write (design-memory-limits.md §7.6).
+            incremental.Handed = false;
+            ViewBlockDeclines++;
+            return false;
+        }
+
         try
         {
             while (batch is not null)
@@ -1421,6 +1471,7 @@ public sealed class ProgramRunner
                 sinkTicks += Stopwatch.GetTimestamp() - w0;
                 var n0 = Stopwatch.GetTimestamp();
                 var nb0 = OutputTrace is null ? 0 : GC.GetTotalAllocatedBytes(precise: true);
+                _writingBatch = (stream.Batches + 1, -1, -1);
                 batch = stream.Next();
                 buildTicks += Stopwatch.GetTimestamp() - n0;
                 buildBytes += OutputTrace is null ? 0 : GC.GetTotalAllocatedBytes(precise: true) - nb0;
@@ -1437,6 +1488,8 @@ public sealed class ProgramRunner
 
             var c0 = Stopwatch.GetTimestamp();
             await session.CompleteAsync(cancellationToken).ConfigureAwait(false);
+            incremental.Committed = true;
+            AfterSinkCommit?.Invoke(connector.ViewName);
             sinkTicks += Stopwatch.GetTimestamp() - c0;
         }
         finally

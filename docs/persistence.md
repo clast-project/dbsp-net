@@ -628,7 +628,9 @@ Phase 2; `tests/DbspNet.Tests/Persistence/CrashLoops`):
   not poison; until a `WriteOutputsAsync` succeeds, a commit or checkpoint is refused (the sinks are
   behind, and outputs are written before the batch's commit): an Incremental sink whose write threw is sent the whole view by the next write, and
   takes it as a first write (truncate, and a new position index; the Delta sink forgets its index
-  when a write fails, since the index changes before the Delta commit). Each changelog batch is
+  when a write fails, since the index changes before the Delta commit). If the sink's call succeeded and
+  the runner failed after it, the runner resets the sink (`ResetAsync`) before the retry, so that whole
+  view is a first write too; an Incremental sink that cannot reset poisons the runner. Each changelog batch is
   queued under its id before any output is written, and leaves the queue only once written, so
   whichever write fails, every changelog output's batch is retried under its own id, before any
   later batch. A `PipelineRunner` whose output write failed (write-behind included) writes the

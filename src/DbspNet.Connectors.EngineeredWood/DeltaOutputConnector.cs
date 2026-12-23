@@ -55,11 +55,15 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
     // An address packs a file id (the index into _files) above a position within the file.
     private const int PositionBits = 40;
 
-    /// <summary>Changes the table options before the table is opened (tests: small files and row groups, so a
-    /// streamed write has files on disk before it completes).</summary>
     /// <summary>Runs after a streamed view write commits, before the write counts as done (tests: a failure there).</summary>
     internal Action? AfterViewCommit { get; init; }
 
+    /// <summary>A streamed view write is refused as engineered-wood refuses a table it cannot stream to (tests: the
+    /// decline and the row path's first write after it).</summary>
+    internal bool RefuseStreamedAppend { get; init; }
+
+    /// <summary>Changes the table options before the table is opened (tests: small files and row groups, so a
+    /// streamed write has files on disk before it completes).</summary>
     internal Func<DeltaTableOptions, DeltaTableOptions>? AdjustOptions { get; init; }
 
     private long Address(string path, long position)
@@ -169,6 +173,16 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
                 throw new InvalidOperationException(
                     $"DeltaOutputConnector '{ViewName}': the existing table at the output path does not have "
                     + "deletion vectors enabled, which Incremental mode needs. Remove it, or use Truncate mode.");
+            }
+
+            // Incremental mode finds a row by the file and position it was written at, assuming rows land in the order
+            // they were written; a partitioned table's write splits them by partition, so its deletes would remove
+            // other rows (design-memory-limits.md §7.6).
+            if (_table.CurrentSnapshot.Metadata.PartitionColumns.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    $"DeltaOutputConnector '{ViewName}': the existing table at the output path is partitioned, which "
+                    + "Incremental mode does not support. Remove it, or use Truncate mode.");
             }
 
             return;
@@ -346,17 +360,25 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
     }
 
     /// <inheritdoc/>
-    async ValueTask<IViewWriteSession> IBlockOutputConnector.BeginViewAsync(long tick, CancellationToken cancellationToken)
+    async ValueTask<IViewWriteSession?> IBlockOutputConnector.BeginViewAsync(long tick, CancellationToken cancellationToken)
     {
-        if (Mode != OutputMode.Incremental || _incrementalStarted)
+        if (Mode != OutputMode.Incremental)
         {
-            throw new InvalidOperationException("BeginViewAsync is an incremental sink's first write.");
+            throw new InvalidOperationException("BeginViewAsync is for Incremental mode.");
         }
 
+        // A first write, whatever was written before: the write truncates the table, and the session's begin clears the
+        // row index (design-memory-limits.md §7.6).
         var session = new ViewWriteSession(this);
         try
         {
-            await session.BeginAsync(cancellationToken).ConfigureAwait(false);
+            if (!await session.BeginAsync(cancellationToken).ConfigureAwait(false))
+            {
+                // A table the streamed append cannot write: nothing staged, and the row path's first write follows.
+                await session.DisposeAsync().ConfigureAwait(false);
+                return null;
+            }
+
             return session;
         }
         catch
@@ -408,7 +430,10 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
             }
         }
 
-        public async ValueTask BeginAsync(CancellationToken cancellationToken)
+        // False when engineered-wood's streamed append refuses the table (identity columns or IcebergCompat:
+        // DeltaTransaction.OpenDataFileWriter's NotSupportedException; a partitioned table is refused at bind), which
+        // the row path's WriteDataFilesAsync may write.
+        public async ValueTask<bool> BeginAsync(CancellationToken cancellationToken)
         {
             var table = owner.Table();
             await table.RefreshAsync(cancellationToken).ConfigureAwait(false);
@@ -419,8 +444,19 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
             owner._index!.Clear();
             owner._files.Clear();
             owner._fileIds.Clear();
-            _writer = _txn.OpenDataFileWriter();
+            try
+            {
+                _writer = owner.RefuseStreamedAppend
+                    ? throw new NotSupportedException("refused (tests)")
+                    : _txn.OpenDataFileWriter();
+            }
+            catch (NotSupportedException)
+            {
+                return false;
+            }
+
             Mark("truncate");
+            return true;
         }
 
         public async ValueTask AddAsync(RecordBatch batch, DbspNet.Persistence.Blocks.ViewEntries keys, CancellationToken cancellationToken)

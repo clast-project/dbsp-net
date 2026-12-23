@@ -152,6 +152,13 @@ internal sealed class ViewStream : IDisposable
             return null;
         }
 
+        if (ViewArrow.OutOfMemoryAtBatch == Batches + 1)
+        {
+#pragma warning disable CA2201 // an injected out-of-memory, as the memory-limit tests raise
+            throw new OutOfMemoryException("injected: out of memory building a batch");
+#pragma warning restore CA2201
+        }
+
         _buffers.NextBatch();
         var previous = _entries.Count;
         var n = 0;
@@ -326,6 +333,19 @@ internal static class ViewArrow
         return new Restore(() => RefuseAt.Value = previous);
     }
 
+    private static readonly AsyncLocal<int> OutOfMemoryAt = new();
+
+    internal static int OutOfMemoryAtBatch => OutOfMemoryAt.Value;
+
+    /// <summary>Streams run out of memory building their <paramref name="batch"/>th batch, in the current async
+    /// context until disposed (tests).</summary>
+    internal static IDisposable UseOutOfMemoryAtBatch(int batch)
+    {
+        var previous = OutOfMemoryAt.Value;
+        OutOfMemoryAt.Value = batch;
+        return new Restore(() => OutOfMemoryAt.Value = previous);
+    }
+
     /// <summary>Batch limits in the current async context until disposed (tests).</summary>
     internal static IDisposable UseBatchLimits(int rows, long bytes)
     {
@@ -383,11 +403,17 @@ internal static class ViewArrow
         internal ViewEntries Entries { get; } = new([], [], 0);
 
         /// <summary>Starts a batch: the last batch's buffers are reused (managed) or freed (native). Arrays the last
-        /// batch did not use go, so what is held stays within what two batches ask for (see <see cref="Allocate"/>).</summary>
+        /// batch did not use go, so what is held stays within what two batches ask for (see <see cref="Allocate"/>).
+        /// A batch that used none (the call that finds a stream's end) keeps them for the next, so the next view's
+        /// first batch reuses the last view's arrays.</summary>
         public void NextBatch()
         {
-            _free.Clear();
-            (_free, _used) = (_used, _free);
+            if (_used.Count > 0)
+            {
+                _free.Clear();
+                (_free, _used) = (_used, _free);
+            }
+
             FreeNative();
         }
 
