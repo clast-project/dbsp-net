@@ -898,6 +898,16 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   a star is expanded (`SELECT k, COUNT(*) FROM t GROUP BY 1` groups by `k`), as
   in PostgreSQL and Calcite; one past the list, or naming an aggregate, is
   refused. As in `ORDER BY`, any other expression (`-1`, `1 + 0`) is a key.
+  A key cannot hold a subquery, so a position naming a select item with one
+  (scalar, `EXISTS`, `IN`) stays the constant n when the item reads no column
+  but column keys, its subqueries' correlations included. Its value is then the
+  same for every row of a group, and the constant groups as the item would:
+  `SELECT (SELECT MAX(k) FROM t), COUNT(*) FROM t GROUP BY 1` has one group, and
+  `GROUP BY 1, 2` under
+  `SELECT k, (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k), COUNT(*) FROM t`
+  groups by `k`. A position naming an item with a subquery that reads another
+  column is refused with the position, e.g. `GROUP BY 1` under
+  `SELECT k + (SELECT MAX(k) FROM t), COUNT(*) FROM t`.
 - ~~Outer joins require an equi-key~~ — **lifted.** `LEFT` / `RIGHT` / `FULL`
   joins accept a non-equi residual and need no equi-key at all (see the
   `[DONE]` outer-join entry under SQL surface → Query constructs).

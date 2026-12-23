@@ -89,6 +89,95 @@ public class GroupByPositionTests
         Assert.Equal(expected.View, actual.View);
     }
 
+    /// <summary>Each query whose position names an item with a subquery, and the same query with a constant
+    /// key in its place. A key cannot hold a subquery, so the position stays the constant n; the item reads
+    /// no column, or only column keys, so it groups the rows as the item would.</summary>
+    private static readonly (string Positions, string Constant)[] SubqueryQueries =
+    [
+        ("SELECT (SELECT MAX(k) FROM t) AS m, COUNT(*) AS c FROM t GROUP BY 1",
+            "SELECT (SELECT MAX(k) FROM t) AS m, COUNT(*) AS c FROM t GROUP BY 'x'"),
+        ("SELECT EXISTS (SELECT 1 FROM t WHERE v > 25) AS e, COUNT(*) AS c FROM t GROUP BY 1",
+            "SELECT EXISTS (SELECT 1 FROM t WHERE v > 25) AS e, COUNT(*) AS c FROM t GROUP BY 'x'"),
+        ("SELECT k, (SELECT MAX(k) FROM t) AS m, COUNT(*) AS c FROM t GROUP BY k, 2",
+            "SELECT k, (SELECT MAX(k) FROM t) AS m, COUNT(*) AS c FROM t GROUP BY k, 'x'"),
+        ("SELECT k, (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k) AS m, COUNT(*) AS c FROM t GROUP BY 1, 2",
+            "SELECT k, (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k) AS m, COUNT(*) AS c FROM t GROUP BY k, 'x'"),
+        ("SELECT k, k IN (SELECT u.k FROM t AS u WHERE u.v > 21) AS i, COUNT(*) AS c FROM t GROUP BY 1, 2",
+            "SELECT k, k IN (SELECT u.k FROM t AS u WHERE u.v > 21) AS i, COUNT(*) AS c FROM t GROUP BY k, 'x'"),
+    ];
+
+    public static TheoryData<StepPath, int> SubqueryCases()
+    {
+        var data = new TheoryData<StepPath, int>();
+        for (var q = 0; q < SubqueryQueries.Length; q++)
+        {
+            foreach (var path in Enum.GetValues<StepPath>())
+            {
+                data.Add(path, q);
+            }
+        }
+
+        return data;
+    }
+
+    /// <summary>A position that names an item with a subquery gives the rows of the same query with a
+    /// constant key, step by step as rows come and go and the subqueries' values change, down to no row
+    /// over an empty table (a GROUP BY without keys would give one), on every path. The parallel compiles
+    /// take no subquery: there both queries are refused alike, and a caller runs them serially.</summary>
+    [Theory]
+    [MemberData(nameof(SubqueryCases))]
+    public void APositionOfASubquery_GroupsByAConstant_OnEveryPath(StepPath path, int query)
+    {
+        var (positions, constant) = SubqueryQueries[query];
+        if (path is StepPath.ParallelTyped or StepPath.ParallelStructural or StepPath.ParallelProgram)
+        {
+            Assert.False(CompilesInParallel(constant, path));
+            Assert.False(CompilesInParallel(positions, path));
+            return;
+        }
+
+        using var actual = Open(positions, path);
+        using var expected = Open(constant, path);
+        (object?[][] Rows, long Weight)[] steps =
+        [
+            ([[1, 10, "a"], [1, 13, "a"], [2, 20, "b"], [2, 23, null]], 1),
+            ([[3, 30, "a"], [1, 16, "a"]], 1),
+            ([[3, 30, "a"], [1, 10, "a"]], -1),
+            ([[1, 13, "a"], [2, 20, "b"], [2, 23, null], [1, 16, "a"]], -1),
+        ];
+
+        for (var i = 0; i < steps.Length; i++)
+        {
+            actual.Push(steps[i].Rows, steps[i].Weight);
+            expected.Push(steps[i].Rows, steps[i].Weight);
+            actual.Step();
+            expected.Step();
+            Assert.Equal(expected.View, actual.View);
+            if (i < steps.Length - 1)
+            {
+                Assert.NotEmpty(actual.View);
+            }
+        }
+
+        Assert.Empty(actual.View);
+    }
+
+    /// <summary>A position that names an item with a subquery reading a column that is not a column key, in
+    /// the subquery or beside it, is refused with the position: the constant would not group as the item.</summary>
+    [Theory]
+    [InlineData("SELECT (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k) AS m, COUNT(*) AS c FROM t GROUP BY 1", 1)]
+    [InlineData("SELECT k + (SELECT MAX(k) FROM t) AS m, COUNT(*) AS c FROM t GROUP BY 1", 1)]
+    [InlineData("SELECT k, EXISTS (SELECT 1 FROM t AS u WHERE u.k = t.k AND u.s = t.s) AS e, COUNT(*) AS c FROM t GROUP BY 1, 2", 2)]
+    [InlineData("SELECT k, s IN (SELECT u.s FROM t AS u) AS i, COUNT(*) AS c FROM t GROUP BY k, 2", 2)]
+    public void APositionOfASubquery_ThatReadsAnotherColumn_IsRefused(string query, int position)
+    {
+        var e = Assert.Throws<ResolveException>(() => Plan(query));
+        Assert.Contains(
+            $"GROUP BY position {position} names a select item with a subquery that reads a column outside GROUP BY",
+            e.Message,
+            StringComparison.Ordinal);
+    }
+
     [Fact]
     public void APosition_NamesTheItem_NotTheConstant()
     {
@@ -120,6 +209,40 @@ public class GroupByPositionTests
         }
 
         return ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
+    }
+
+    /// <summary>Whether a parallel path compiles the query (else a caller falls back to the serial one).</summary>
+    private static bool CompilesInParallel(string query, StepPath path)
+    {
+        IDisposable? compiled;
+        bool ok;
+        switch (path)
+        {
+            case StepPath.ParallelTyped:
+                {
+                    ok = TypedPlanCompiler.TryCompileParallel(Plan(query), 2, out var q);
+                    compiled = q;
+                    break;
+                }
+
+            case StepPath.ParallelStructural:
+                {
+                    ok = PlanToCircuit.TryCompileParallel(Plan(query), 2, out var q);
+                    compiled = q;
+                    break;
+                }
+
+            default:
+                {
+                    ok = SqlProgram.TryCompileParallel(
+                        [.. Ddl, "CREATE VIEW v AS " + query], new HashSet<string>(StringComparer.Ordinal) { "v" }, 2, out var p);
+                    compiled = p;
+                    break;
+                }
+        }
+
+        compiled?.Dispose();
+        return ok;
     }
 
     private static Run Open(string query, StepPath path)
