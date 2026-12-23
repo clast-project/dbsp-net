@@ -35,6 +35,8 @@ public class ProgramLatenessPbtTests
             "SELECT ts, COUNT(*) AS c FROM mid GROUP BY ts"),
         ("SELECT a.ts, a.v FROM a JOIN b ON a.ts = b.ts",
             "SELECT ts, SUM(v) AS s FROM mid GROUP BY ts"),
+        ("SELECT a.ts, b.v FROM a LEFT JOIN b ON a.ts = b.ts",
+            "SELECT ts, COUNT(*) AS c, SUM(v) AS s FROM mid GROUP BY ts"),
         ("SELECT ts, COUNT(*) AS c FROM a GROUP BY ts",
             "SELECT DISTINCT ts FROM mid"));
 

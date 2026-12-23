@@ -2,7 +2,13 @@
 # Feldera's pipeline-manager). Build from the REPO ROOT as context; engineered-wood is
 # restored from nuget.org during `dotnet publish` (no git submodule needed):
 #
-#   docker build -f src/DbspNet.Server/Dockerfile -t dbspnet-server .
+#   docker build -f src/DbspNet.Server/Dockerfile -t dbspnet-server \
+#     --build-arg SOURCE_COMMIT="$(scripts/source-commit.sh)" .
+#
+# SOURCE_COMMIT is what a checkpoint records as the build that wrote it (.git is not in the build
+# context). Without it the image is stamped with a hash of its assemblies: a rebuild from the same
+# source restores its checkpoints, any other build refuses them (docs/persistence.md, "Format
+# compatibility"). A release adds --build-arg RELEASE=<version>.
 #
 # At runtime it serves /deploy /resume /wait /pause /stats /healthz on :8080 and reads
 # input Delta tables + writes output Delta tables at the paths given in the deploy spec
@@ -13,6 +19,8 @@ FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 # docker build by default); the classic builder leaves it empty, so fall back to the build
 # stage's own architecture, which is the target's when not cross-building.
 ARG TARGETARCH
+ARG SOURCE_COMMIT=""
+ARG RELEASE=""
 WORKDIR /src
 COPY . .
 # ReadyToRun precompiles the engine to native code, so a fresh process (a restart included)
@@ -25,7 +33,8 @@ RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
       *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
     esac \
  && dotnet publish src/DbspNet.Server/DbspNet.Server.csproj -c Release -o /app \
-      -r "$rid" --self-contained false -p:PublishReadyToRun=true
+      -r "$rid" --self-contained false -p:PublishReadyToRun=true \
+      -p:DbspNetCommit="$SOURCE_COMMIT" -p:DbspNetRelease="$RELEASE"
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0
 WORKDIR /app

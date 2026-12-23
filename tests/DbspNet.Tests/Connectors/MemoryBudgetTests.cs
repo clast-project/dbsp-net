@@ -771,6 +771,10 @@ public sealed class MemoryBudgetTests : IDisposable
         }
         finally
         {
+            // The last checkpoint's cleanup runs in the background and reads the snapshots' runs.txt: wait for it, or
+            // the delete can meet the file open (seen once in a full run on Windows, 2026-12-20).
+            await DbspNet.Persistence.CheckpointCleanup.WaitAsync(
+                new DbspNet.Persistence.IO.Local.LocalTableFileSystem(Path.Combine(root, "snap")));
             if (Directory.Exists(root))
             {
                 Directory.Delete(root, recursive: true);

@@ -76,7 +76,20 @@ reflect that shape, not a backlog.
       `builder.Difference` Z-set subtraction.
     - `CorrelatedScalarSubqueryJoinPlan` for correlated scalar (the
       inner aggregate's GROUP BY is augmented with correlation
-      columns; multi-column-key LEFT JOIN appends the scalar value).
+      columns; multi-column-key LEFT JOIN appends the scalar value,
+      and to an outer row no inner row matches, also one whose key is
+      NULL, the subquery's value over no rows: the scalar over the
+      aggregate's empty-set row, COUNT 0 and the rest NULL, or NULL
+      when the subquery groups by a key of its own. Before 2026-12-21
+      it appended NULL there, so `(SELECT COUNT(*) …) = 0` dropped the
+      rows it should keep, the decorrelation "COUNT bug"; the batch
+      oracle did the same).
+      The value is a joined column, so it is computed for every outer
+      row, matched or not, even when a `CASE` around the subquery never
+      reads it. `CASE WHEN a.k = 1 THEN (SELECT 100 / COUNT(*) FROM b
+      WHERE b.k = a.k) END` therefore fails the step on an unmatched row
+      the `CASE` excludes; guard inside the subquery instead:
+      `100 / NULLIF(COUNT(*), 0)`.
   All shapes share the same `outerSchema: Schema?` plumbing,
   `ResolvedCorrelationRef` expression node, and
   `TryMatchEquiCorrelation` / `FindAllCorrelations` helpers. `NOT IN`
@@ -117,6 +130,10 @@ reflect that shape, not a backlog.
       themselves (`SELECT MAX(outer.k + y) FROM t WHERE ...`).
       Rejected today as "unknown column" via the existing
       column-resolution path.
+    - **[P2]** `LIMIT` / `OFFSET` over the correlation, in any of the
+      forms above. It would have to bound each outer row's matches
+      separately. Rejected as "not supported"; a bound in a derived table
+      that does not refer to the outer row works.
     - **[P2]** Nested correlation (subquery inside subquery
       referencing grand-outer columns). v1 supports a single level.
     - **[P2]** Non-equi correlation (`outer.col > inner.col`) and
@@ -487,7 +504,8 @@ reflect that shape, not a backlog.
   moment form is the only one that inverts under arbitrary signed retraction
   (Welford's online update can't remove an arbitrary element), at the cost of
   floating-point cancellation, guarded by clamping negative variance to zero.
-  Result is nullable DOUBLE; empty/all-NULL → NULL, and the sample forms are
+  Result is nullable DOUBLE, a DECIMAL argument read as its DOUBLE (the resolver
+  casts it); empty/all-NULL → NULL, and the sample forms are
   also NULL for a single row (`n < 2`). Bare `STDDEV`/`VARIANCE` are the SAMPLE
   forms, matching PostgreSQL/Spark/DuckDB (the ivm-bench participants).
   Structural + spine + batch-oracle; the typed fast path falls back to
@@ -716,8 +734,9 @@ reflect that shape, not a backlog.
   `SemiNaiveFixpointOperator` (recursive CTEs) —
   implements `ISnapshotable` and round-trips its trace(s) as Arrow IPC
   via the `ArrowSqlSnapshotCodecs` registry. Snapshot manifests carry
-  both a plan fingerprint (operator-type sequence with generic args)
-  and a schema fingerprint (per-op column names + `SqlType.Display`)
+  a release stamp, a fingerprint of the whole optimized plan, an operator
+  fingerprint (operator-type sequence with generic args) and a schema
+  fingerprint (per-op column names + `SqlType.Display`)
   so VARCHAR-length / DECIMAL-precision / NULLability drift is
   detected on `Load`. See `docs/persistence.md` for the full design.
 - DECIMAL is stored as `Decimal128` (Arrow-aligned `Int128` mantissa with
@@ -725,7 +744,7 @@ reflect that shape, not a backlog.
   Native arithmetic (`AddKernel` / `MultiplyKernel` / `DivideKernel`)
   with banker's rounding for division, scale-aware comparison, mixed-
   type promotion (INT + DECIMAL), CAST round-trips through string and
-  numeric, plus `ABS` / `FLOOR` / `CEIL` / `ROUND` (banker's rounding)
+  numeric, plus `ABS` / `FLOOR` / `CEIL` / `ROUND` (half away from zero)
   on the column scale. Per-operator result-type promotion follows
   SQL Server / Substrait rules via `DecimalTypeRules` (precision grows
   by 1 on add/sub for carry, scales add on multiply, scale extends on
@@ -814,16 +833,22 @@ reflect that shape, not a backlog.
   column declared `LATENESS d` in `CREATE TABLE` is lifted to
   `ScanPlan.ColumnLateness`; `MonotonicityAnalyzer`
   (`DbspNet.Sql/Plan/MonotonicityAnalyzer.cs`) propagates monotonicity through
-  filters / projections / equi-joins / group keys / set ops — including monotone
-  scalar functions (`date_trunc`, `dateadd`) and forward-shift arithmetic
-  (`ts + interval`), carrying a frontier transform so a `date_trunc` group key is
-  GC'd against the truncated bound; a per-column
+  filters / projections / equi-joins (a join key, an outer join's preserved
+  key included, is bounded by both sides' frontiers, as is the match key of a
+  semi-join, anti-join or correlated scalar subquery) / the partition key and
+  some order keys of a window / group keys / set ops —
+  including monotone scalar functions (`date_trunc`, `dateadd`) and
+  forward-shift arithmetic (`ts + interval`), carrying a frontier transform so a
+  `date_trunc` group key is GC'd against the truncated bound; a per-column
   `LatenessOperator` drops late rows at the input and advertises a
   `max_seen − d` frontier; and the keyed stateful operators
   (`IncrementalAggregateOp`, inner / `LEFT` / `RIGHT` join, `DistinctOp`, and
   their spine siblings) garbage-collect sub-frontier trace state. GC reduces
   state, never output. The frontier source is persisted across snapshot. See
   ARCHITECTURE.md *LATENESS / bounded-history trace GC* and `README.md`.
+  Not bounded: a `GROUP BY` on a `LATENESS` column above a `LEAD`, an
+  uncorrelated scalar subquery, or a temporal filter with no disappear bound on
+  that column. Rows of an old key still change there.
   Deferred follow-ons: duration-literal sugar (`'1' HOUR`) and a first-class
   `INTERVAL` type (the bound is written today as a plain integer in native
   units); GC on the typed-row fast path (`LATENESS` forces the structural
@@ -915,10 +940,17 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   `MD5` (32-char lowercase hex over the UTF-8 bytes, PG/Spark-compatible) and
   `CONCAT_WS(sep, …)` (separator-join skipping NULL values; NULL sep → NULL)
   are structural-only.
-  `LN`/`LOG`/`EXP` cast the operand to DOUBLE in the resolver; the
+  `LN`/`LOG`/`EXP` cast the operand to DOUBLE in the resolver, and so do
+  `POWER` and `SQRT` a DECIMAL operand; the
   multi-arg string functions and the temporal functions fall back from the
   typed-row fast path to the structural compile (matching temporal
   arithmetic / comparison behaviour).
+  `ROUND(x, n)` rounds half away from zero to any number of digits `n`, negative
+  ones too (`ROUND(1234.5, -2)` is 1200); a DOUBLE or REAL with no digit that far
+  is its own value, and a DECIMAL rounded past 38 digits is 0. A BIGINT `n` past
+  INTEGER fails the step, as Feldera's cast of it does, and a NULL `n` gives NULL.
+  An integer `x` is returned as it is, whatever `n` is, as in Feldera
+  (PostgreSQL and DuckDB round `ROUND(15, -1)` to 20).
   `SIGN` takes its argument's type, as Calcite (`ReturnTypes.ARG0`) and Feldera
   do: -1, 0 or 1 as an INTEGER, BIGINT, REAL, DOUBLE or the argument's
   DECIMAL(p, s), and NaN for NaN (both zeros give 0.0). **Result-type change
@@ -1075,7 +1107,12 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
 
 - **[P1]** Logical-plan optimizer — partial. <c>DbspNet.Sql.Optimizer.PlanOptimizer</c>
   does predicate pushdown (through Project, InnerJoin + outer-join-safe,
-  UnionAll, Distinct, Difference; adjacent-filter merging), projection
+  UnionAll, Distinct, Difference; adjacent-filter merging; a conjunct on a
+  side the join pads with NULLs stays above the join, which for a FULL join is
+  every side-only conjunct: before 2026-12-21 a FULL join took them below it,
+  and the optimized path, so every program, returned the other side's unmatched
+  rows padded; the join is not reduced to an inner or one-sided one under a
+  conjunct that rejects its padded rows, as a fuller optimizer would), projection
   composition, and aggregate-input column pruning (inserts a narrowing
   <c>ProjectPlan</c> between <c>AggregatePlan</c> and its input when
   the input carries more columns than the aggregate references). Still
@@ -1134,7 +1171,8 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   TPC-DI temporal-validity `BETWEEN` joins. **Numeric ↔ string** comparison
   coercion (`BIGINT = VARCHAR`) is available as an **opt-in seam**
   (`NumericStringCoercionMode`, default OFF = PostgreSQL-faithful): when enabled,
-  the string operand coerces to the numeric type. Off by default because PG
+  the string operand coerces to the numeric type, in a comparison and in `NULLIF`
+  (which compares as `=` does and returns its first argument as written). Off by default because PG
   *rejects* the pair for a column comparison, but SQL Server / Oracle / MySQL /
   DuckDB / Spark / Calcite (Feldera) all coerce — all three ivm-bench engines do,
   so the benchmark harness turns it on (`dim_account`'s `USING (broker_id)`).

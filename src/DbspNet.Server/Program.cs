@@ -8,6 +8,12 @@ if (args is ["verify", ..])
     return await VerifyCommand.RunAsync(args[1..], Console.Out);
 }
 
+// `migrate <program.json> <old-dir> <new-dir> [--check]`: move the previous release's checkpoint to this one.
+if (args is ["migrate", ..])
+{
+    return await MigrateCommand.RunAsync(args[1..], Console.Out);
+}
+
 // Fail at startup, naming every problem, on an unknown DBSPNET_* name, a bad value or a combination
 // that cannot work (docs/settings.md) — not at the first deploy.
 DbspNet.Core.Configuration.DbspNetSettings.Validate();
@@ -68,6 +74,10 @@ app.MapPost("/wait", async (DbspNetEngine engine, CancellationToken ct) =>
 // replayed), so the next /resume runs. Until then /resume answers 409.
 app.MapPost("/recover", async (DbspNetEngine engine, CancellationToken ct) =>
     Results.Ok(await engine.RecoverAsync(ct)));
+
+// Take a checkpoint now, between batches: before stopping this server to migrate its state to the next release.
+app.MapPost("/checkpoint", async (DbspNetEngine engine, CancellationToken ct) =>
+    Results.Ok(await engine.CheckpointAsync(ct)));
 
 // Pause is a no-op: a DbspNet batch drains to completion, so there is nothing to stop.
 app.MapPost("/pause", () => Results.Ok(new { status = "ok" }));

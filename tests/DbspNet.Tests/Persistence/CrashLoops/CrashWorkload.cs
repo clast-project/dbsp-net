@@ -1,6 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
-using System.Text;
+using System.Globalization;
 using DbspNet.Connectors.Abstractions;
 using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Sql.Compiler;
@@ -134,16 +134,28 @@ internal sealed class CrashProgram(
     /// <summary>A view's contents in canonical form, one line per row: <c>view</c>, row, weight.</summary>
     public string Dump(Func<string, SortedDictionary<string, long>> view)
     {
-        var sb = new StringBuilder();
+        using var writer = new StringWriter(CultureInfo.InvariantCulture);
+        Dump(writer, view);
+        return writer.ToString();
+    }
+
+    /// <summary><see cref="Dump(Func{string, SortedDictionary{string, long}})"/> row by row to
+    /// <paramref name="writer"/>. A child under a heap limit writes its views this way: the whole dump as
+    /// one string ran out of memory after the engine had finished.</summary>
+    public void Dump(TextWriter writer, Func<string, SortedDictionary<string, long>> view)
+    {
         foreach (var v in views.Order(StringComparer.Ordinal))
         {
             foreach (var (row, weight) in view(v))
             {
-                sb.Append(v).Append('\t').Append(row).Append('\t').Append(weight).Append('\n');
+                writer.Write(v);
+                writer.Write('\t');
+                writer.Write(row);
+                writer.Write('\t');
+                writer.Write(weight.ToString(CultureInfo.InvariantCulture)); // whatever culture the writer has
+                writer.Write('\n');
             }
         }
-
-        return sb.ToString();
     }
 
     /// <summary>The oracle: the stream run uninterrupted by a serial runner with no store.</summary>

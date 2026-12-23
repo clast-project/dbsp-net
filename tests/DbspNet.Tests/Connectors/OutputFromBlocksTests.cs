@@ -287,7 +287,7 @@ public sealed class OutputFromBlocksTests : IDisposable
                         BooleanArray a => a.GetValue(i)!.Value ? "T" : "F",
                         Date32Array a => "d" + a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
                         TimestampArray a => "t" + a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                        Decimal128Array a => "x" + Convert.ToHexString(a.ValueBuffer.Span.Slice(i * 16, 16)),
+                        Decimal128Array a => "x" + Convert.ToHexString(a.ValueBuffer.Span.Slice((a.Offset + i) * 16, 16)),
                         var other => throw new InvalidOperationException($"unexpected column type {other.GetType().Name}"),
                     };
                 }

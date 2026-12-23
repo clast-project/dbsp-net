@@ -471,6 +471,15 @@ public sealed class RandomProgramOracleTests
         }
     }
 
+    /// <summary>The random programs' join filters put each predicate in parentheses, which stay outside
+    /// the rewritten call.</summary>
+    [Fact]
+    public void Reference_SimilarTo_InParentheses_IsRewritten()
+    {
+        var program = Reference("varchar", "SELECT a.k FROM a WHERE (a.x SIMILAR TO '(a|b)%') AND (a.k = 1)", [1, "ab", "b", 0]);
+        Assert.Null(DuckDbReference.Run(program).Divergence);
+    }
+
     /// <summary>REGEXP_REPLACE without the 'g' flag replaces the first match, ours and DuckDB's alike
     /// (PostgreSQL's rule), so the comparison takes it untranslated. Feldera replaces every match: an
     /// open question in docs/design-robustness.md.</summary>

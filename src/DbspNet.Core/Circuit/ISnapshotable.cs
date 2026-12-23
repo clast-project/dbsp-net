@@ -13,7 +13,7 @@ namespace DbspNet.Core.Circuit;
 /// </summary>
 /// <remarks>
 /// Operator identity is positional: the snapshot is keyed by the
-/// operator's index in <c>RootCircuit.Operators</c>. A plan fingerprint
+/// operator's index in <c>RootCircuit.Operators</c>. An operator fingerprint
 /// stored alongside the snapshot guards against structural drift —
 /// adding, removing, or reordering operators changes the fingerprint and
 /// makes old snapshots refuse to load.

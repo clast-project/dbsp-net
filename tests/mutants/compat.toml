@@ -7,6 +7,9 @@
 #   - an old-version refusal that is dropped, so an old store is read as damage, or read at all;
 #   - an old-version refusal that also takes a sealed file with a damaged version field for old;
 #   - a writer that stops being deterministic (a timestamp in a manifest).
+# StateVersioningTests must kill the mutants of the release stamp and the plan fingerprint (issue #105): a
+# check dropped, a part of the plan left out, a fingerprint that depends on the process or the worker
+# count, and an override that accepts more than it names or hides that it was used.
 
 # ---------------------------------------------------------------------------------------------
 # The guard: a version moves, no generation is added
@@ -14,8 +17,8 @@
 [[mutant]]
 id      = "compat-snapshot-manifest-version-bumped"
 file    = "src/DbspNet.Persistence/SnapshotManifest.cs"
-find    = "public const int CurrentSchemaVersion = 8;"
-replace = "public const int CurrentSchemaVersion = 9;"
+find    = "public const int CurrentSchemaVersion = 9;"
+replace = "public const int CurrentSchemaVersion = 10;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
 expect  = "killed"
 
@@ -204,4 +207,148 @@ file    = "src/DbspNet.Connectors.Abstractions/ICheckpointStore.cs"
 find    = "[OffsetsMetadataKey] = JsonSerializer.Serialize(offsets),"
 replace = "[OffsetsMetadataKey] = JsonSerializer.Serialize(offsets), [\"written_at\"] = System.Diagnostics.Stopwatch.GetTimestamp().ToString(System.Globalization.CultureInfo.InvariantCulture),"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# The release stamp and the plan fingerprint (issue #105)
+
+[[mutant]]
+id      = "compat-plan-fingerprint-not-checked"
+file    = "src/DbspNet.Persistence/Snapshot.cs"
+find    = "if (manifest.PlanFingerprint != (migration is null ? circuit.PlanFingerprint : migration.AcceptedPlan))"
+replace = "if (Environment.ProcessorCount < 0 && manifest.PlanFingerprint != (migration is null ? circuit.PlanFingerprint : migration.AcceptedPlan))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-operator-fingerprint-not-checked"
+file    = "src/DbspNet.Persistence/Snapshot.cs"
+find    = '''if (manifest.OperatorFingerprint != actual
+'''
+replace = '''if (Environment.ProcessorCount < 0 && manifest.OperatorFingerprint != actual
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-plan-constants-not-fingerprinted"
+file    = "src/DbspNet.Sql/Plan/PlanFingerprint.cs"
+find    = '''_text.Append(type.Name).Append(':').Append(text).Append(';');'''
+replace = '''_text.Append(type.Name).Append(':').Append(text.Length).Append(';');'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-plan-column-names-not-fingerprinted"
+file    = "src/DbspNet.Sql/Plan/PlanFingerprint.cs"
+find    = "p.Name != nameof(ProjectionItem.Qualifier)"
+replace = "p.Name != nameof(ProjectionItem.Qualifier) && p.Name != nameof(ProjectionItem.Name)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-plan-aliases-fingerprinted"
+file    = "src/DbspNet.Sql/Plan/PlanFingerprint.cs"
+find    = " && p.Name != nameof(ProjectionItem.Qualifier)"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-plan-cte-body-unoptimized"
+file    = "src/DbspNet.Sql/Plan/PlanFingerprint.cs"
+find    = "Value(PlanOptimizer.OptimizeCteBody(cte.Plan));"
+replace = "Value(cte.Plan);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-plan-fingerprint-per-process"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "PlanFingerprint.OfProgram(tables, prepared, errorViewOutput);"
+replace = "PlanFingerprint.OfProgram(tables, prepared, errorViewOutput) + Environment.ProcessId;"
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-plan-fingerprint-per-worker-count"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''StablePartitionHash.Fingerprint;
+            circuit.PlanFingerprint = PlanFingerprint.OfProgram(tables, prepared, errorViewOutput);'''
+replace = '''StablePartitionHash.Fingerprint;
+            circuit.PlanFingerprint = PlanFingerprint.OfProgram(tables, prepared, errorViewOutput) + workers;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-operator-names-with-assembly-versions"
+file    = "src/DbspNet.Persistence/SnapshotManifest.cs"
+find    = "Append(StableTypeName.Of(type))"
+replace = "Append(type.FullName)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-stamp-not-checked"
+file    = "src/DbspNet.Persistence/EngineStamp.cs"
+find    = "if (recorded == current)"
+replace = "if (Environment.ProcessorCount > 0 || recorded == current)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-stamp-dirty-build-reads-as-its-commit"
+file    = "src/DbspNet.Persistence/EngineStamp.cs"
+find    = 'var clean = sourceState == "clean";'
+replace = 'var clean = sourceState != "absent";'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-override-accepts-any-stamp"
+file    = "src/DbspNet.Persistence/EngineStamp.cs"
+find    = "!release && accepted == recorded"
+replace = "!release && accepted is not null"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-override-honoured-by-a-release"
+file    = "src/DbspNet.Persistence/EngineStamp.cs"
+find    = "!release && accepted == recorded"
+replace = "accepted == recorded"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-override-not-recorded"
+file    = "src/DbspNet.Persistence/Snapshot.cs"
+find    = "circuit.AcceptedStamps is { Count: > 0 } accepted ? accepted : null);"
+replace = "null);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-version-8-refused-without-its-reason"
+file    = "src/DbspNet.Persistence/SnapshotManifest.cs"
+find    = '                    8 => "; it does not record'
+replace = '                    -8 => "; it does not record'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.Corpus.CheckpointCorpusTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-operator-names-without-assembly"
+file    = "src/DbspNet.Core/Circuit/StableTypeName.cs"
+find    = "sb.Append('[').Append(type.Assembly.GetName().Name).Append(']').Append(type.FullName ?? type.Name);"
+replace = "sb.Append(type.FullName ?? type.Name);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "compat-stamp-hash-omits-the-server"
+file    = "src/DbspNet.Persistence/EngineStamp.cs"
+find    = '"DbspNet.Connectors.EngineeredWood", "DbspNet.Server",'
+replace = '"DbspNet.Connectors.EngineeredWood",'
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
 expect  = "killed"

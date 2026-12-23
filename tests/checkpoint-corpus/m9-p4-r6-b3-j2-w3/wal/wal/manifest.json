@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "plan_fingerprint": "6eb56d80d1c4061e",
+  "tables": [
+    "a",
+    "b"
+  ],
+  "segments": [
+    {
+      "id": 1,
+      "ticks": 3,
+      "start_tick": 3,
+      "files": {
+        "a": {
+          "length": 4448,
+          "xxh3": "5a98474c8c327773"
+        },
+        "b": {
+          "length": 1760,
+          "xxh3": "966aa55c34fe1144"
+        }
+      }
+    }
+  ]
+}
+xxh3:619e36acf2b91ae0

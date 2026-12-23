@@ -400,6 +400,10 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
                     var bytes = await File.ReadAllBytesAsync(victim);
                     var offset = r.Next(bytes.Length);
                     bytes[offset] ^= (byte)(1 << r.Next(8));
+
+                    // Rewritten in place, behind the store: its kept read handle goes first, so the next
+                    // read opens the damaged file afresh, whatever the handle shares.
+                    LocalReadHandles.Invalidate(victim);
                     await File.WriteAllBytesAsync(victim, bytes);
                     BlockCache.Clear();
 
@@ -438,6 +442,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
                     BlockCache.Clear();
                     GC.Collect();
                     GC.WaitForPendingFinalizers();
+                    LocalReadHandles.InvalidateUnder(dir);
                     try
                     {
                         Directory.Delete(dir, recursive: true);

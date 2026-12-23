@@ -194,14 +194,15 @@ public static class TypedRowEmitter
 
     /// <summary>
     /// The emitted type's name, derived only from its column types, so the same schema gets
-    /// the same name in every process. Snapshot plan fingerprints hash operator
+    /// the same name in every process. Snapshot operator fingerprints hash operator
     /// <see cref="Type.FullName"/>s, whose generic arguments include this name; a random
-    /// name made every typed-path snapshot unrestorable outside the process that wrote it.
+    /// name made every typed-path snapshot unrestorable outside the process that wrote it. The
+    /// column types are named without assembly versions, so an upgrade does not rename them either.
     /// A (vanishingly unlikely) hash collision gets a numeric suffix.
     /// </summary>
     private static string StableTypeName(Fingerprint fp)
     {
-        var desc = string.Join(";", fp.Columns.Select(static c => c.FullName));
+        var desc = string.Join(";", fp.Columns.Select(DbspNet.Core.Circuit.StableTypeName.Of));
         var hash = XxHash3.HashToUInt64(System.Text.Encoding.UTF8.GetBytes(desc));
         var name = "TypedRow_" + hash.ToString("x16", System.Globalization.CultureInfo.InvariantCulture);
         var candidate = name;

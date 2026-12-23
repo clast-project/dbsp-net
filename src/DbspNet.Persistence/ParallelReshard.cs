@@ -5,6 +5,7 @@ using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful;
 using DbspNet.Core.IO;
+using DbspNet.Persistence.IO.Local;
 using DbspNet.Sql.Compiler;
 
 namespace DbspNet.Persistence;
@@ -47,6 +48,10 @@ public static class ParallelReshard
         ArgumentNullException.ThrowIfNull(program);
         using var gcMode = CheckpointGcMode.Enter();
         await CheckpointCleanup.WaitAsync(fs).ConfigureAwait(false);
+
+        // As a restore: the committed checkpoint's files are read as they are now (a window operator's store is
+        // read through the kept handles), not through a handle kept on a file replaced since.
+        LocalReadHandles.InvalidateStore(fs);
 
         var pointer = await Snapshot.TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false);
         if (pointer is not var (current, markerChecksum))
@@ -110,6 +115,8 @@ public static class ParallelReshard
             CheckFilesCovered(persisted, oldW, i, spec);
             specs.Add((i, spec));
         }
+
+        EngineStamp.LogIfAccepted(workerManifests[0].Stamp, current);
 
         var (tick, generation) = await Snapshot.NextSnapDirAsync(fs, manifest.Tick, cancellationToken).ConfigureAwait(false);
         var snapName = Snapshot.SnapDirName(tick, generation);

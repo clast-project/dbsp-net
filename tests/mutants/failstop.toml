@@ -72,7 +72,7 @@ replace = """
                 _fault = fault;
             }
 """
-tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests|FullyQualifiedName~DbspNet.Tests.Circuit.ExchangeOpTests|FullyQualifiedName~DbspNet.Tests.Circuit.ParallelCircuitTests"
 expect  = "killed"
 
 [[mutant]]
@@ -455,11 +455,11 @@ id      = "failstop-commit-after-failed-output-write"
 file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
 find    = """
         // setup, so that a failure there (an out-of-memory included) blocks commits too.
-        _outputWriteFailed = true;
+        _outputsBehind = true;
 """
 replace = """
         // setup, so that a failure there (an out-of-memory included) blocks commits too.
-        _outputWriteFailed = Environment.ProcessorCount < 0;
+        _outputsBehind = Environment.ProcessorCount < 0;
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
 expect  = "killed"
@@ -468,10 +468,10 @@ expect  = "killed"
 id      = "failstop-outputs-behind-not-checked"
 file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
 find    = """
-        if (_outputWriteFailed)
+        if (_outputsBehind)
 """
 replace = """
-        if (_outputWriteFailed && Environment.ProcessorCount < 0)
+        if (_outputsBehind && Environment.ProcessorCount < 0)
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
 expect  = "killed"

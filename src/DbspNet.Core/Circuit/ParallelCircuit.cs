@@ -187,6 +187,19 @@ public sealed class ParallelCircuit : IDisposable
     /// </summary>
     public int? PartitionFingerprint { get; set; }
 
+    /// <summary>Every replica's <see cref="RootCircuit.PlanFingerprint"/>: they are compiled from one plan.</summary>
+    internal string? PlanFingerprint
+    {
+        get => _replicas[0].PlanFingerprint;
+        set
+        {
+            foreach (var replica in _replicas)
+            {
+                replica.PlanFingerprint = value;
+            }
+        }
+    }
+
     /// <summary>
     /// The <c>W</c> replica circuits, in worker order. Exposed to the persistence
     /// layer so it can snapshot/restore each replica's operator state into a

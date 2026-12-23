@@ -31,6 +31,20 @@ internal static class Program
             return await DbspNet.Tests.Persistence.CrashLoops.CrashChild.MainAsync(spec);
         }
 
+        // Restores a snapshot another process wrote (Persistence/StateVersioningTests.cs).
+        if (args is ["restore-child", var dir, var workers])
+        {
+            return await DbspNet.Tests.Persistence.StateVersioningTests.RestoreChildAsync(
+                dir, int.Parse(workers, System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        // The programs of scripts/migration-history.sh.
+        if (args is ["migration-history-cases", var cases, var seeds])
+        {
+            await DbspNet.Tests.Persistence.MigrationHistoryCases.WriteAsync(cases, int.Parse(seeds, System.Globalization.CultureInfo.InvariantCulture));
+            return 0;
+        }
+
         // The real pressure sentinel with a failing re-arm (#92, MemoryPressureTests).
         if (args is ["sentinel-oom-child"])
         {

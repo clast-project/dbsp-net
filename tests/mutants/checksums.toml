@@ -246,8 +246,8 @@ expect  = "killed"
 [[mutant]]
 id      = "verify-wal-without-manifest-ok"
 file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
-find    = "if (!all.Contains(Pointer) && segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0)) is { } segment)"
-replace = "if (Environment.ProcessorCount < 0 && segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0)) is { } segment)"
+find    = "if (!all.Contains(Pointer) && segments.FirstOrDefault(p => MayHoldWalInput(p, sizes[p])) is { } segment)"
+replace = "if (Environment.ProcessorCount < 0 && segments.FirstOrDefault(p => MayHoldWalInput(p, sizes[p])) is { } segment)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.EveryFlippedByte_InAWal"
 expect  = "killed"
 
@@ -256,16 +256,16 @@ expect  = "killed"
 [[mutant]]
 id      = "verify-wal-leftover-with-bytes-ok"
 file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
-find    = "segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0))"
-replace = "segments.FirstOrDefault(p => !(SegmentId(p) == 0))"
+find    = "IsWalSegment(path) && !(SegmentId(path) == 0 && size == 0)"
+replace = "IsWalSegment(path) && !(SegmentId(path) == 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.Verify_AFirstStartStoppedBeforeItsManifest"
 expect  = "killed"
 
 [[mutant]]
 id      = "verify-wal-leftover-past-segment-0-ok"
 file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
-find    = "segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0))"
-replace = "segments.FirstOrDefault(p => !(sizes[p] == 0))"
+find    = "IsWalSegment(path) && !(SegmentId(path) == 0 && size == 0)"
+replace = "IsWalSegment(path) && !(size == 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.Verify_AFirstStartStoppedBeforeItsManifest"
 expect  = "killed"
 
@@ -348,4 +348,141 @@ file    = "src/DbspNet.Persistence/WalRecorder.cs"
 find    = "        if (_currentClosed)"
 replace = "        if (Environment.ProcessorCount < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.AWalSnapshotThatFails"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# A checkpoint replaced behind the store in the same process (a restore from a backup) is read as it is now, not
+# reported corrupt through a handle kept on a replaced file (docs/persistence.md, "Open read handles", 2026-12-20).
+
+# A restore drops the read handles under its store's root...
+[[mutant]]
+id      = "restore-keeps-stale-read-handles"
+file    = "src/DbspNet.Persistence/Snapshot.cs"
+find    = "        LocalReadHandles.InvalidateStore(fs);"
+replace = "        GC.KeepAlive(fs);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...a parallel restore too...
+[[mutant]]
+id      = "parallel-restore-keeps-stale-read-handles"
+file    = "src/DbspNet.Persistence/ParallelSnapshot.cs"
+find    = "        LocalReadHandles.InvalidateStore(fs);"
+replace = "        GC.KeepAlive(fs);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...and so does a re-shard, which reads the committed checkpoint before a restore at another worker count (a
+# window operator's store through the kept handles; 2026-12-22)...
+[[mutant]]
+id      = "reshard-keeps-stale-read-handles"
+file    = "src/DbspNet.Persistence/ParallelReshard.cs"
+find    = "        LocalReadHandles.InvalidateStore(fs);"
+replace = "        GC.KeepAlive(fs);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...every handle under the root...
+[[mutant]]
+id      = "invalidate-store-drops-nothing"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = "            InvalidateUnder(local.RootPath);"
+replace = "            GC.KeepAlive(local);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# The kept read handles themselves (LocalReadHandles; docs/persistence.md, "Open read handles", "Test coverage").
+# The three that share a kept handle's file for reading only, without deletion or without writing are not here:
+# they change nothing on Unix.
+
+# Code that removes a directory drops the handles under it first: the spill root's exit cleanup...
+[[mutant]]
+id      = "spill-root-cleanup-keeps-read-handles"
+file    = "src/DbspNet.Persistence/Blocks/BlockSpill.cs"
+find    = "        LocalReadHandles.InvalidateUnder(root);"
+replace = "        GC.KeepAlive(root);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...through InvalidateUnder, which drops every handle below the directory...
+[[mutant]]
+id      = "invalidate-under-drops-nothing"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = "                if (Retire(entry) is { } idle)"
+replace = "                if (Environment.ProcessorCount < 0 && Retire(entry) is { } idle)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...closes those not in use...
+[[mutant]]
+id      = "invalidate-under-drops-without-closing"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = "        closeNow?.ForEach(e => e.File.Dispose());"
+replace = "        if (Environment.ProcessorCount < 0) closeNow?.ForEach(e => e.File.Dispose());"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...and takes in no sibling whose name starts with the directory's ("a/b" is not under "a/bc").
+[[mutant]]
+id      = "invalidate-under-takes-in-a-sibling"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = "        return System.IO.Path.EndsInDirectorySeparator(full) ? full : full + System.IO.Path.DirectorySeparatorChar;"
+replace = "        return full;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# Invalidation ignores case, by its slot...
+[[mutant]]
+id      = "read-handle-slot-compares-case"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = "Open = new(StringComparer.OrdinalIgnoreCase);"
+replace = "Open = new(StringComparer.Ordinal);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...and by its directory prefix...
+[[mutant]]
+id      = "read-handle-prefix-compares-case"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = "        fullPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);"
+replace = "        fullPath.StartsWith(prefix, StringComparison.Ordinal);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...but a handle serves only the spelling it was opened under ("a" and "A" are two files on a case-sensitive
+# file system)...
+[[mutant]]
+id      = "read-handle-shared-by-two-spellings"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = "            if (Open.TryGetValue(fullPath, out var entry) && string.Equals(entry.Path, fullPath, StringComparison.Ordinal))"
+replace = "            if (Open.TryGetValue(fullPath, out var entry))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...and the idle handle another spelling replaces closes before the new spelling opens: nothing tracks it after,
+# so an open that fails would leave it open (the review of #103; at the descriptor limit, of #104).
+[[mutant]]
+id      = "read-handle-respelled-closed-after-the-open"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = '''
+                    Retire(entry)?.File.Dispose();
+                }
+
+                entry = new Entry(fullPath, OpenOrShed(fullPath));'''
+replace = '''
+                    closeNow = Retire(entry);
+                }
+
+                entry = new Entry(fullPath, OpenOrShed(fullPath));'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# Only a shortage of descriptors closes the idle handles: a missing file or directory fails at once.
+[[mutant]]
+id      = "read-handle-missing-file-sheds-idle-handles"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = "        catch (IOException error) when (Open.Count > 0 && error is not (FileNotFoundException or DirectoryNotFoundException))"
+replace = "        catch (IOException) when (Open.Count > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
 expect  = "killed"

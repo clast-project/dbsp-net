@@ -207,7 +207,7 @@ use XxHash3, which is already a dependency, vectorizes, and gives 64 bits.
 | Run file (format 6, magic `DBSPRUN2`) | a checksum per block in the footer's block index (44-byte entries); header (Arrow schema) and tail (end-of-stream marker) checksums in the footer; the footer's own in a 24-byte trailer `[footer length 8][footer checksum 8][magic 8]`. Blocks must lie end to end from the header to the tail, so every byte is in exactly one checked range. |
 | Block set (`.manifest`, version 3) | sealed; each block's index entry carries its checksum |
 | Op files of a stream-layout snapshot, `runs.txt` | listed in the snapshot's manifest (`files`: path → length and `xxh3`), checked whole before decode; a file not listed is refused |
-| `manifest.json` (v7), `parallel.json` (v4), `runs.txt`, `current.txt`, journal files (v2), WAL `manifest.json` (v3) | **sealed**: a last line `xxh3:<16 lowercase hex>` over everything before it |
+| `manifest.json` (since v7), `parallel.json` (v4), `runs.txt`, `current.txt`, journal files (v2), WAL `manifest.json` (v3) | **sealed**: a last line `xxh3:<16 lowercase hex>` over everything before it |
 | WAL segment files | length and checksum recorded in the WAL manifest when the segment closes (with ticks or without); checked whole before replay |
 | Spine spill files | length and checksum recorded as written (in process), checked whole on every reload |
 | Step-spill runs (`DBSPNET_BLOCK_SPILL_DIR`) | run files, so per block as above |
@@ -265,45 +265,182 @@ the uncorrupted run. Must-kill mutants for each check are in `tests/mutants/chec
 
 ### Format compatibility
 
-What a build reads, what it migrates, and when it stops reading a format. The six persisted formats
-are versioned independently: snapshot manifest (`manifest.json`), parallel manifest
-(`parallel.json`), run file, block set, tick journal and WAL manifest. A **generation** is one
-combination of their versions, named after them: `m8-p4-r6-b3-j2-w3` is snapshot manifest 8,
-parallel 4, run 6, block set 3, journal 2, WAL 3. Files without a version of their own (`runs.txt`,
-stream-layout op files, WAL segments) are covered by the manifest that lists them.
+What a build restores, what it refuses, and how state moves from one release to the next (issue
+#105). A snapshot answers three separate questions, and a restore checks each:
 
-**Policy (decided 2026-12-11).**
+| Question | Recorded in each `manifest.json` | A restore refuses when |
+|---|---|---|
+| How are the bytes parsed? | the **format versions** | a format's version is not the one this build reads |
+| Which engine computed them? | the **release stamp** (`stamp`) | another build wrote the snapshot |
+| For which query, laid out how? | the **plan fingerprint** (`plan_fingerprint`), the operator fingerprint (`operator_fingerprint`) and the schema fingerprint | the program, or the operators it compiles to, differ |
 
-- *Until the first tagged release:* a build reads each format at the version it writes and no
-  other, so it reads the generation it writes, and of an older generation only the stores whose
-  formats have not moved since. That keeps the freedom to change formats before anything is
-  released; every break must be deliberate:
-  - a change to what a format means bumps that format's version (as every bump so far did), and
-    adds a corpus generation for the new versions;
-  - the replaced generation stays in the corpus unchanged; its stores that use the bumped format
-    become refusal tests, and the rest keep being restored;
-  - a refusal is an `InvalidDataException`, raised before the program runs, saying why and that the
-    program must start from empty state (every reader's message for a version it does not read
-    ends that way). The restore and the deploy fail; the operator removes the store. The engine
-    never discards state on its own, since re-ingesting from the sources could duplicate output
-    into a sink that does not truncate.
-- *From the first tagged release:*
-  - release N reads its own generation and release N−1's;
-  - it migrates by reading the old format and writing the current one at its next checkpoint (as a
-    stream-layout snapshot becomes runs today); old files are never rewritten in place;
-  - once N has written a checkpoint there is no rollback to N−1, which cannot read it; release
-    notes say so;
-  - support for a format version is dropped no earlier than the release after the last one that
-    wrote it, and dropping it turns the corpus entries that use it into refusal tests.
-- *Never:* an older build reading a newer generation. Every reader checks for its exact version.
-  A field may be added without a bump only where an older reader that ignores it stays correct (the
-  manifest's `metadata` is the precedent).
-- *Plan drift counts as a break.* A checkpoint also pins the plan fingerprint (operator types in
-  order), the schema fingerprint and the partition and row hashes. If a compiler change makes the
-  same SQL compile to different operators or state, an old checkpoint is refused just as for a
-  format change. The corpus catches this: such a change either makes the new operator restore the
-  old one's state (`IFingerprintAlias` / `IFingerprintIdentity`) or is a deliberate break, with a
-  bump. This may be revisited if checkpoints come to store their plans as well as their state.
+A refusal is an `InvalidDataException`, raised before the program runs, that names the check, what was
+recorded, what was expected and what to do. The restore and the deploy fail, and the operator removes
+the store. The engine never discards state on its own, since re-ingesting from the sources could
+duplicate output into a sink that does not truncate.
+
+**Format versions.** The six persisted formats are versioned independently: snapshot manifest
+(`manifest.json`), parallel manifest (`parallel.json`), run file, block set, tick journal and WAL
+manifest. A version changes only when the meaning of the bytes does. A **generation** is one
+combination of their versions, named after them: `m9-p4-r6-b3-j2-w3` is snapshot manifest 9, parallel
+4, run 6, block set 3, journal 2, WAL 3. Files without a version of their own (`runs.txt`, stream-layout
+op files, WAL segments) are covered by the manifest that lists them.
+
+**The release stamp** (`EngineStamp`) says whose results the state holds, so a change to results needs
+no format bump of its own. The build of `DbspNet.Persistence` records its source's state, and the stamp
+is one of:
+
+| Stamp | Build |
+|---|---|
+| `release 1.2.0` | a release (`-p:DbspNetRelease=1.2.0`) from a clean checkout |
+| `commit <sha>` | a clean checkout of a commit |
+| `commit <sha>+dirty.<hash>` | that commit with uncommitted or untracked changes under `src/` or in a root file the build picks up (`Directory.Build.props`, `Directory.Build.targets`, `Directory.Build.rsp`, `Directory.Packages.props`, `global.json`, `nuget.config`), or where git could not tell; the hash is of the engine's assemblies, the server's included, so two different edits differ |
+| `build <hash>` | no commit is known: a source archive, or a Docker context without `.git` |
+
+Builds are deterministic, so rebuilding the same source at the same path keeps the hash, and a dirty build
+restores its own checkpoints. The server image has no `.git` to ask; pass
+`--build-arg SOURCE_COMMIT="$(scripts/source-commit.sh)"`, which marks
+untracked engine files too (`git describe --dirty` does not).
+
+*The development override.* `DBSPNET_ACCEPT_STAMP='<stamp>'` restores a snapshot another build wrote. It
+must name exactly the recorded stamp, which the refusal quotes, so a value left set accepts nothing else.
+It skips only the stamp's check. Each use is logged, and every later snapshot of that state lists the
+stamps it accepted (`accepted_stamps`), since its rows are still partly the other build's. A release build
+ignores it.
+
+**The plan fingerprint** (`PlanFingerprint`) covers the program's tables and every compiled view's whole
+optimized plan, CTE bodies included: predicates, projections, constants, keys, aggregate arguments,
+frames, padding values, types and column names. It is strict: nothing is normalized, so reordering a
+`WHERE`'s conjuncts is a change. Only names that guide name lookup and nothing else do not count: table
+aliases and CTE names. The plan is walked by reflection, so a field added to a plan record is covered from
+the start. The fingerprint is taken before the plan is lowered, so it is the same in every process, on
+every platform and at every worker count, serial included; re-sharding relies on that.
+
+The **operator fingerprint** (operator types in order; before manifest 9 this alone was the "plan
+fingerprint") stays beside it, for a different question. One plan can compile to other operators by a
+setting or compile option, and state is found by an operator's position, so the layout must match too.
+`IFingerprintIdentity` (two operators with the same files) and `IFingerprintAlias` (an operator that reads
+its predecessor's files) apply to this check, as before: they are what lets one build restore its own state
+under another setting. The names it hashes no longer hold assembly versions, which would have made every
+new version number refuse every program; they hold the assembly's simple name, since a hand-built circuit has
+no plan fingerprint and a host's assemblies may each have a type of the same name.
+
+**The WAL and the journal.** A WAL's own fingerprint covers only the input schemas, on purpose: recorded
+input may be replayed into a changed query or by another build, which computes the state afresh. The
+snapshot it starts from gets every check above. The tick journal likewise holds source offsets, not state.
+
+**Policy (decided 2026-12-21; replaces that of 2026-12-11).**
+
+- *Builds between releases*, and everything before the first release: a build restores the snapshots its
+  own stamp wrote and no other. One built after release N may `migrate` N's state, which is then that
+  build's alone.
+- *Releases:* release N+1 restores its own state directly, and release N's only through an explicit
+  `migrate` command ("Migrating to the next release", below). Nothing is migrated on the way by, at a restore
+  or at the next checkpoint. There is no going back to N once N+1 has written to an external sink.
+- *One release at a time.* Going from N to N+3 means running the `migrate` of N+1, N+2 and N+3 in turn. A
+  release does not support several older ones.
+- *Refuse only affected programs.* An upgrade must not refuse a program whose state is still right.
+- *A change of encoding is migrated; a wrong result is refused.* The rows needed to correct it may never
+  have been stored, and everything downstream, external sinks included, would need correcting too.
+- *Never:* an older build reading a newer generation. Every reader checks for its exact version. A field
+  may be added without a bump only where an older reader that ignores it stays correct (the manifest's
+  `metadata` is the precedent).
+- *A format change is deliberate.* It bumps that format's version and adds a corpus generation. The
+  replaced generation stays in the corpus unchanged: its stores that use the bumped format become refusal
+  tests, and the rest keep being restored. Every reader's message for a version it does not read ends by
+  saying to start from empty state.
+
+**Making a release.** No release has been made yet. When one is:
+
+1. Its version is `MAJOR.MINOR.PATCH`. Every published version, a patch included, is a release of its own
+   for state: it has its own stamp and its own migration step.
+2. Tag the commit on `main` `v<version>`, and build from a clean checkout of the tag with
+   `-p:DbspNetRelease=<version>`. The image takes `--build-arg RELEASE=<version>` beside `SOURCE_COMMIT`.
+   Uncommitted changes make the stamp `commit …+dirty…`, so check it before publishing.
+3. Keep every release's build available for good. An upgrade goes through each release in between, and
+   going back needs the old one.
+4. The release notes list which programs the release refuses to migrate and why (the `StateChanges` of
+   `ThisRelease`). An upgrade over several releases can be refused at its last step, so read all of them
+   first.
+5. Straight after the tag, on `main`: set `ThisRelease.Shipped` to the new release with empty lists, and
+   delete the old entries with the plan switches and old-version readers they used.
+
+### Migrating to the next release
+
+Release N+1 reads release N's checkpoint only through `migrate`. No release exists yet, so today every
+build's `migrate` refuses with "no earlier release".
+
+**What the operator does.**
+
+1. On N, wait for the batch, then `POST /checkpoint`. The default policy checkpoints every 60 s and leaves
+   the batches since then in the journal alone, and `migrate` refuses a journal with batches past the
+   checkpoint: it says which source versions were read, not what N made of them. The call returns when the
+   checkpoint is committed and cleaned up. It answers with an error during a deploy, a batch, a recovery or
+   another checkpoint, and for a program with no `snapshotDir`; while it runs the other calls are refused. It
+   is also refused while a sink may be behind the engine: after a batch that failed before all its outputs
+   were written, until another batch succeeds. After a restart or a recovery it is not: the first batch then
+   writes every output whole, whatever was checkpointed before it.
+2. Stop N.
+3. With N+1, under the same `DBSPNET_*` settings:
+
+       DbspNet.Server migrate <program.json> <old-dir> <new-dir> [--check]
+
+   `<program.json>` is the body the program was deployed with. `<new-dir>` must not exist (inside a mounted
+   volume, name a new subdirectory). `--check` does everything but write. Exit code 0: migrated; 1: refused
+   or failed, each reason on its own line, and nothing written unless it names what it left; 2: called wrongly.
+4. Deploy on N+1 with `snapshotDir` set to `<new-dir>`. The worker count stays the snapshot's; a deploy
+   re-shards it as any other.
+
+`<old-dir>` is only read, so N can go back to it, until N+1 has written to an external sink.
+
+**What it checks** (`StateMigration`). There is one path whether or not a format changed: load, then save.
+
+- The snapshot carries N's stamp and holds nothing accepted by `DBSPNET_ACCEPT_STAMP`, in every worker's
+  manifest, and every byte of it passes its checksum. An older snapshot in the directory, and a run only it names, is not looked at.
+- Nothing past the checkpoint is left behind: no batch in the journal, and no input in a `WalRecorder`'s log
+  that shares the directory (log segments without a manifest, and input in a segment the log does not count, are refused too). A log kept elsewhere is not seen: end it with `WriteSnapshotAsync`.
+- No listed change to results affects the program.
+- The program, planned *as N planned it*, has the recorded plan fingerprint. So the state is this
+  program's, and every difference in how N+1 plans it is one somebody listed as leaving state alone. The
+  operator and schema fingerprints must match N+1's own plan, as in any restore.
+- The new checkpoint is written beside `<new-dir>`, verified, and renamed into place. A directory without a
+  pointer would deploy as an empty store and silently start over, so a failure leaves none. If the rename
+  cannot be made durable it is undone. If that fails, or cannot be made durable either, the checkpoint is
+  kept and the message says where it is and that it must be deleted. So does the message when what a failed
+  write left cannot be removed.
+- `<new-dir>` is not inside `<old-dir>`, by the directories' identity on disk and not their names. A directory of
+  the store that is a link, or is mounted elsewhere as well, counts there too.
+
+**The list** (`src/DbspNet.Persistence/Migration/ThisRelease.cs`) says what changed since release N. The PR
+that makes a change adds its entry:
+
+| The change | Entry | If it is forgotten |
+|---|---|---|
+| gives other results | `StateChange`: the PR, what changed, and which programs it affects | **wrong state gets through**, unless the plan changed too |
+| plans a program differently, with the same state | `PlanRewrite`: why state is unchanged, and a switch that plans the old way | the programs it touches are refused |
+| gives a plan or expression record a property | `AddedPlanField`: the values that mean what N meant | the programs that use the record are refused |
+| moves the version of `manifest.json` or `parallel.json` | `OldManifest`: how the old JSON becomes the new | everything is refused |
+
+A `StateChange` must say yes when it cannot tell: a program refused in error starts from empty state, one
+passed in error stays wrong. It sees each view's syntax tree and optimized plan. Run files, block sets,
+the journal and the WAL have no hook for an old version yet: a change to a run file or block set must keep
+its old reader, used only while `MigrationRead.Current` is set.
+
+**How it is tested without a second release.**
+
+- `MigrationTests` runs a synthetic pair, 1.0.0 and 1.1.0 (injected stamps and a test's own list): every
+  corpus shape and random programs at one and two workers go on from the migrated store, the old one
+  deleted, exactly as an uninterrupted run; and each refusal leaves the old store byte-identical and writes
+  nothing. `DbspNetEngineTests` does the operator's steps above through the server.
+- `scripts/migration-history.sh` checks real entries against real history. `MigrationHistory` lists #97,
+  #98 and #99 as a release would have, and the script runs the same programs on the build from before them
+  and on this one. Of 42,000 programs 5,780 gave other results, and every one was flagged; 9,931 more were
+  flagged though their results were the same on those inputs. With any one entry removed, the script fails.
+  Run by hand, in about ten seconds.
+- `tests/mutants/migrate.toml` has the must-kill mutants.
+- *Once release N exists*, a nightly should run random programs half-way on N's published build, migrate,
+  finish on `main` and compare with a run of `main` alone. A difference nobody listed fails it. That is the
+  only check that finds a forgotten `StateChange`.
 
 **The corpus.** `tests/checkpoint-corpus/<generation>/` holds one directory per entry, each a store
 as the engine leaves it, and a `generation.json` (its versions and the recipe that wrote it). A
@@ -324,14 +461,36 @@ entries, written by recipe 1 (`tests/DbspNet.Tests/Persistence/Corpus/Checkpoint
 
 The mixed program has a block-held join, GROUP BY with exact and DOUBLE aggregates (whose per-group
 state is persisted), DISTINCT and TOP-K; the window program LAG, RANK and a framed SUM. A generation
-is about 360 KiB. Three generations are checked in: `m8-p4-r6-b3-j2-w3`, the current one;
-`m7-p4-r6-b3-j2-w3`, whose snapshot manifest is no longer read (exact AVG over integers, below),
-so each of its entries is a refusal test; and `m6-p3-r5-b2-j1-w2`, written by the same recipe
-on `b287f16` (the last build before content checksums), none of whose versions is read.
+is about 360 KiB. Four generations are checked in: `m9-p4-r6-b3-j2-w3`, the current one;
+`m8-p4-r6-b3-j2-w3` (no stamp and no plan fingerprint, below) and `m7-p4-r6-b3-j2-w3` (from before exact
+AVG over integers, design-data-errors.md), whose snapshot manifests are no longer read, so each of their
+entries is a refusal test; and `m6-p3-r5-b2-j1-w2`, written by the same recipe on `b287f16` (the last build
+before content checksums), none of whose versions is read.
+
+Entries are written and restored under a fixed stamp, `commit corpus` (`EngineStamp.Use`): a generation is
+written by one commit and read by every later one, and its bytes must not depend on which. The real stamp's
+check is tested by `StateVersioningTests`. The plan, operator and schema fingerprints are the real ones, so
+a change that moves one for the recipe's programs fails the corpus test.
+
+*A change of plan alone* (an optimizer rewrite, say) moves no format version, and may be right. It then
+gets a **revision**: `scripts/regen-checkpoint-corpus.sh` writes the same formats' next one,
+`m9-p4-r6-b3-j2-w3.2`, and leaves the older as it is. The newest revision at the formats this build writes is
+the current generation, and all of it must restore. An entry of an older one that this build plans or
+compiles to other fingerprints may be refused for that, as any build's state is by another build between
+releases, or restored (`IFingerprintAlias`) and match the oracle; its files must still be read by their
+formats' readers. Review a revision as a statement that the plan was meant to change. Whether a release's
+state survives the change is `migrate`'s question, not the corpus's.
+
+*Why version 8 is refused.* A version 8 manifest records neither the build nor the query, so nothing can
+tell right state from wrong. Builds since give other results for filters over a FULL JOIN (#97) and for
+correlated scalar subqueries with no matching row (#98), and other columns for `SELECT *` beside a
+`NOT IN`, `IN` or `EXISTS` subquery (#99). A query compiled on its own (not a program) counted a row on which
+`COUNT`'s argument fails, as in `COUNT(i / z)`, where the step now fails (#102). A version 8 checkpoint of `WHERE g = 1` also restored into `WHERE g = 2`.
 
 **What the tests require** (`CheckpointCorpusTests`, in every PR run, about a second):
 
-- each entry whose formats this build all reads passes `DbspNet.Server verify` (full and
+- each entry of the current generation, and each older one whose formats this build all reads and whose
+  fingerprints have not moved, passes `DbspNet.Server verify` (full and
   `--quick`), restores, and the ticks after it match an uninterrupted run of the same recipe; a
   parallel entry is also re-sharded to 2 workers and does the same;
 - each entry with a format this build does not read is refused, saying to start from empty state
@@ -342,19 +501,22 @@ on `b287f16` (the last build before content checksums), none of whose versions i
   it is read if its version is read and refused if not, across all six formats and the pointer;
 - a sealed file whose version field is damaged to an older version (one bit) is reported as damage,
   not refused as old: only a file with no checksum line predates checksums;
-- a generation exists for exactly the versions this build writes;
+- a generation exists for exactly the versions this build writes, and its newest revision holds the
+  fingerprints this build computes;
 - writing an entry twice gives the same bytes.
 
 Retiring each format's current version was tried, one at a time, against this corpus (bump it,
 write the new generation, run the tests): only the stores using that format were refused, each
 with its reader's message, and the rest of the older generation restored to the oracle.
 
-Must-kill mutants for each check are in `tests/mutants/compat.toml` (23, all killed): each version
+Must-kill mutants for each check are in `tests/mutants/compat.toml` (40, all killed): each version
 bumped with no generation; symmetric format changes that every round-trip test passes (the seal tag,
 the checksum seed, the run and block-set magic, a manifest property name, the journal's `ticks`
 property name, the WAL segment name); each old-version refusal dropped; the block set's taking a
 sealed file with a damaged version for old, and the JSON formats' version sniff reading a sealed
-file; a timestamp in a manifest.
+file; a timestamp in a manifest; and for the stamp and the plan fingerprint, a check dropped, a part of the
+plan left out, a fingerprint that depends on the process or the worker count, and an override that accepts
+more than it names or leaves no record.
 
 **Changing a format.** Bump its version; run `scripts/regen-checkpoint-corpus.sh` (it refuses with
 any `DBSPNET_*` variable set, naming them, and refuses to overwrite a generation unless given
@@ -520,6 +682,64 @@ Built-in stores, all in `DbspNet.Persistence/IO/`: `LocalTableFileSystem`,
 (a sub-tree view of another store). Most entry points also have a
 `string`-path overload that opens a `LocalTableFileSystem`.
 
+### Open read handles
+
+A block read from a local run file goes through a kept-open handle: `LocalReadHandles`, an LRU of up to 512
+open files (`DBSPNET_READ_HANDLES`; [design-bounded-memory.md](design-bounded-memory.md) §3.6). The cache is
+process-wide, so it outlives the circuits and stores that filled it. Every create, rename, write and delete
+through `LocalTableFileSystem` drops the handle on its path first.
+
+**Decided 2026-12-20: a kept handle does not hold its file in place.** A handle shares its file for reading,
+writing and deletion (`FileShare.ReadWrite | FileShare.Delete`), as a Unix descriptor does. It used to share it
+for reading only, so on Windows nothing could delete, rewrite or sync a file the cache held: a spill directory
+was left behind at every clean exit (the forced-spill crash loops reported "spill directories left behind"), a
+process could not delete a checkpoint it had restored from, and a sync of a held file failed with a sharing
+violation. Nothing changes on Unix.
+
+- *Deleting.* On Unix and on NTFS (which deletes with POSIX semantics) a held file can be deleted, a new file
+  written under its name, and its directory deleted, while the handle stays open. The handle goes on reading
+  the deleted file.
+- *Syncing.* `LocalDurability.SyncFile` opens the file for writing on Windows; a held file can be synced.
+- *What Windows still refuses* while a handle under them is open, whatever it shares: renaming or moving a
+  directory, and renaming another file onto a held one. The store's own renames drop the handle first.
+- *File systems that delete a file only when its last handle closes* (FAT, SMB shares, older Windows): the
+  name stays until then, so the directory cannot be removed. Code that removes a directory first drops every
+  handle under it (`LocalReadHandles.InvalidateUnder`): handles not in use close at once, the others when
+  their read ends. The spill root's cleanup at exit does this (`BlockSpill.DeleteRoot`). The only other
+  directories DbspNet removes of its own are the spill roots of processes that died without that cleanup
+  (`BlockSpill.SweepStale`), where this process holds no handles. A store or checkpoint directory is removed by
+  its owner, and there is no public call to drop the handles under one first.
+- *Case.* Invalidation ignores case, on every OS. On a file system that ignores case (NTFS and APFS by
+  default), two spellings of a path are one file, and a store opened under a differently cased root still
+  drops the other's handles. A handle is used only for the exact spelling it was opened under (another
+  spelling replaces it; an idle one closes before the new spelling opens), so on a
+  case-sensitive file system the rule at worst closes a handle early. Keys that ignore case outright would
+  not be safe: in a case-sensitive directory (Linux, or a Windows directory with case sensitivity turned on)
+  `a` and `A` are two files, and a shared handle would read the wrong one.
+- *Changes behind the store's back* (another process, or code that does not go through
+  `LocalTableFileSystem`) do not drop a handle. A file rewritten in place is read anew through it; a file
+  deleted and written again is still read as it was, until the handle is evicted. Every block is checksummed,
+  so a block that no longer matches its index fails as corrupt instead of being used. This was already so on
+  Unix; Windows used to refuse the change instead. The rule above stands: keep the snapshot directory in
+  place while a circuit restored from it runs.
+- *A restore drops the handles under its store's root first* (2026-12-20). `Snapshot.ReadAsync`,
+  `ParallelSnapshot.ReadAsync` and `ParallelReshard.RewriteAsync` (2026-12-22: it reads the committed checkpoint
+  before a restore at another worker count, a window operator's store through the kept handles) call
+  `LocalReadHandles.InvalidateStore`, which drops every handle under the root
+  of a `LocalTableFileSystem`: handles not in use close at once, the others when their read ends. So a checkpoint directory replaced in the same process (a
+  restore from a backup: the directory deleted and the backup copied in, its files under the same names) is
+  read as it is now. Before, a handle kept from the replaced directory's run file went on reading the deleted
+  file, and the restored circuit failed its first step with `CorruptStateException` ("checksum mismatch in
+  'runs/snap-1/…'") although the new checkpoint was sound. A circuit that still reads the old directory then
+  opens the new files, whose blocks do not match its index, and fails as corrupt: the rule above.
+
+`LocalReadHandlesSharingTests` holds each point on the platform it runs on (on Windows: a held file deleted and
+its name reused, its directory deleted, a sync of it, a restored circuit's checkpoint directory deleted while
+the circuit lives, the handles under a directory closed and no others, invalidation across spellings, a
+respelling that cannot be opened, a missing file leaving the idle handles open, the spill root's cleanup, and a
+checkpoint replaced behind the store read as it is now, by a serial and a parallel restore and by a re-shard);
+its mutants are below, under "Test coverage".
+
 ### What ships in (B)
 
 Every stateful operator implements `ISnapshotable` (about 26 classes:
@@ -534,8 +754,8 @@ fingerprint), and on `Load` re-advances the shared `MutableFrontier` to
 sub-frontier trace state the other operators GC'd away. Codecs are wired via
 `PlanToCircuit.Compile(plan, ArrowSqlSnapshotCodecs.Instance)`; on-disk
 format is Arrow IPC under per-operator `op-{i}/` subdirectories with a
-top-level `manifest.json` recording schema version, plan fingerprint
-(operator type sequence), and tick.
+top-level `manifest.json` recording schema version, release stamp, plan and
+operator fingerprints ("Format compatibility"), and tick.
 
 The `_aggCache` / `_stateCache` problem from the original B sketch was
 originally solved by *not* serialising them: on `Load` the operator walked
@@ -661,7 +881,7 @@ joins broadcast. A broadcast side's state is replicated, so the choice is part o
 server records `{max_rows, row_counts}` under `compile.broadcast` in every snapshot's metadata
 (`SnapshotCheckpointStore.ProgramMetadata`), and a restore compiles with the recorded values, never
 fresh counts. Without that, a dimension grown past the threshold would compile a hash join and the
-restore would refuse the snapshot (plan fingerprint mismatch). A snapshot with no key restores
+restore would refuse the snapshot (operator fingerprint mismatch). A snapshot with no key restores
 without broadcast. Re-sharding copies the metadata forward, and broadcast state is placed
 `OnEveryWorker`.
 
@@ -767,7 +987,7 @@ supply a `StructuralRowComparer` for the sorted batches; the snapshot
 story lined up for free because `DistinctOp` ↔ `SpineDistinctOp` etc.
 speak the same `IZSetTraceCodec` / `IIndexedZSetTraceCodec` interface.
 A flat snapshot and a spine snapshot are not cross-loadable — the
-operator-type plan fingerprint differs, so a mismatched load is
+operator fingerprint differs, so a mismatched load is
 rejected. Validation: the random-query equivalence PBT runs a spine
 pass against the batch oracle, and the persistence suite covers spine
 snapshot round-trips for distinct / aggregate / inner / left-join
@@ -785,7 +1005,7 @@ side instead, through the run-file layout and block-held traces.
 
 The persistence test suite (under `tests/DbspNet.Tests/Persistence/`)
 covers each stateful operator's snapshot round-trip in isolation, the
-snapshot-foundation contracts (manifest, plan fingerprint, schema
+snapshot-foundation contracts (manifest, fingerprints, schema
 version), the WAL recorder's input-replay path, the snapshot+WAL
 hybrid (snapshot-only, WAL-only, both, mid-session checkpoints, prune
 behavior, error paths), crash safety (`CrashSafeCheckpointTests` and
@@ -800,3 +1020,15 @@ recursive CTE+GROUP BY, plus a manifest assertion that
 `SnapshottedIndices` records every stateful op in plan order).
 Format compatibility is tested against the checked-in corpus (`CheckpointCorpusTests`; see
 "Format compatibility").
+
+The kept read handles ("Open read handles" above) are tested by `LocalReadHandlesSharingTests` and
+`LocalReadHandlesTests`. Ten mutants, run on Windows one at a time (2026-12-20), were all killed: the handle
+shared for reading only, without deletion, or without writing; the spill root's cleanup not dropping its
+handles; `InvalidateUnder` dropping nothing, dropping without closing, or taking in a sibling directory whose
+name starts with the same text; invalidation comparing case, by its slot or by its directory prefix; and one
+handle shared by two spellings of a path. The three share-mode ones change nothing on Unix, where CI runs, so
+they are not in `tests/mutants/`; the other seven are in `tests/mutants/checksums.toml` (2026-12-22; they are
+killed on macOS too). So are the mutants of the invalidation before a read of the committed checkpoint (neither
+restore nor the re-shard drops the handles, or `InvalidateStore` drops none: 2026-12-20, the re-shard's
+2026-12-22), of the handle another spelling replaces (closed only after the new spelling opened) and of a
+missing file (it closes the idle handles). `LocalReadHandlesSharingTests` kills each.
