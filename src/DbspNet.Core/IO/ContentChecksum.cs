@@ -98,7 +98,7 @@ public static class ContentChecksum
     {
         ArgumentNullException.ThrowIfNull(file);
         var actualLength = await file.GetLengthAsync(cancellationToken).ConfigureAwait(false);
-        if (actualLength < length)
+        if (length < 0 || actualLength < length)
         {
             throw CorruptStateException.LengthMismatch(path, length, actualLength);
         }

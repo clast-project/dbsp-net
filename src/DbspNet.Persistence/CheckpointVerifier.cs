@@ -517,7 +517,7 @@ public static class CheckpointVerifier
                     if (quick)
                     {
                         var length = await file.GetLengthAsync(cancellationToken).ConfigureAwait(false);
-                        if (segment.Unverified ? length < digest.Length : length != digest.Length)
+                        if (segment.Unverified ? digest.Length < 0 || length < digest.Length : length != digest.Length)
                         {
                             throw CorruptStateException.LengthMismatch(key, digest.Length, length);
                         }

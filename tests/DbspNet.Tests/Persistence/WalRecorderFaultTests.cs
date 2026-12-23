@@ -620,6 +620,17 @@ public sealed class WalRecorderFaultTests : IDisposable
         }
 
         Assert.False((await CheckpointVerifier.VerifyAsync(Wal, quick: true)).Ok); // too short
+
+        // A length no file can have, with the file whole: it must not pass as a prefix nobody checks.
+        await File.WriteAllBytesAsync(file, clean);
+        var manifest = await WalManifest.ReadAsync(Path.Combine(Wal, "manifest.json"));
+        var files = manifest.Segments[0].Files!.ToDictionary(f => f.Key, f => f.Value, StringComparer.Ordinal);
+        files["a"] = files["a"] with { Length = -1 };
+        await (manifest with { Segments = [manifest.Segments[0] with { Files = files }] })
+            .WriteAsync(new LocalTableFileSystem(Wal), "manifest.json", default);
+        Assert.False((await CheckpointVerifier.VerifyAsync(Wal)).Ok);
+        Assert.False((await CheckpointVerifier.VerifyAsync(Wal, quick: true)).Ok);
+        await Assert.ThrowsAsync<CorruptStateException>(async () => await WalRecorder.CreateAsync(Compile(), Wal));
     }
 
     /// <summary>A dispose retried with fsync turned on since syncs what the failed one did not.</summary>
