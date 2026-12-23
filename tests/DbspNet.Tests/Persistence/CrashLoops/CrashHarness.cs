@@ -731,6 +731,13 @@ internal sealed class SmallVolume : IDisposable
     // A volume's directory this old is no running test's: the full-disk tests hold one for minutes.
     private static readonly TimeSpan StaleAfter = TimeSpan.FromHours(12);
 
+    /// <summary>The file in a volume's directory naming the user who made it: the sweep releases only its own user's
+    /// volumes (on Linux the temp folder is shared, and the release unmounts with sudo).</summary>
+    internal const string OwnerFile = "owner";
+
+    /// <summary>What <see cref="OwnerFile"/> holds for volumes this user makes.</summary>
+    internal static string Owner => System.Environment.UserName;
+
     private SmallVolume(string mount) => Mount = mount;
 
     public string Mount { get; }
@@ -740,6 +747,7 @@ internal sealed class SmallVolume : IDisposable
         SweepStale(Path.GetTempPath(), DateTime.UtcNow);
         var dir = Path.Combine(Path.GetTempPath(), Prefix + Guid.NewGuid().ToString("N")[..12]);
         Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, OwnerFile), Owner);
         var mount = Path.Combine(dir, "mnt");
         Directory.CreateDirectory(mount);
         if (OperatingSystem.IsMacOS())
@@ -845,25 +853,40 @@ internal sealed class SmallVolume : IDisposable
         return true;
     }
 
-    /// <summary>Releases the volumes earlier runs left in <paramref name="temp"/>: directories older than
-    /// <see cref="StaleAfter"/> at <paramref name="now"/>, by their last write (set when their entries were made,
-    /// with the volume; creation times are not kept everywhere). Returns how many it released.</summary>
+    /// <summary>Releases the volumes earlier runs of this user left in <paramref name="temp"/>: directories whose
+    /// <see cref="OwnerFile"/> names <see cref="Owner"/>, older than <see cref="StaleAfter"/> at <paramref name="now"/>
+    /// by their last write (set when their entries were made, with the volume; creation times are not kept
+    /// everywhere). A directory that fails (another test host releasing it, one not readable) is passed over and the
+    /// sweep goes on, in name order. Returns how many it released.</summary>
     internal static int SweepStale(string temp, DateTime now)
     {
-        var released = 0;
+        string[] dirs;
         try
         {
-            foreach (var dir in Directory.EnumerateDirectories(temp, Prefix + "*"))
+            dirs = Directory.GetDirectories(temp, Prefix + "*");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
+
+        Array.Sort(dirs, StringComparer.Ordinal);
+        var released = 0;
+        foreach (var dir in dirs)
+        {
+            try
             {
-                if (now - Directory.GetLastWriteTimeUtc(dir) > StaleAfter && Release(dir, out _))
+                if (now - Directory.GetLastWriteTimeUtc(dir) > StaleAfter
+                    && File.ReadAllText(Path.Combine(dir, OwnerFile)) == Owner
+                    && Release(dir, out _))
                 {
                     released++;
                 }
             }
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            // Another user's directory, or one being released by another test host: not ours to clean.
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // No owner file (not one of ours, or made before it was written), or gone or unreadable meanwhile.
+            }
         }
 
         return released;
