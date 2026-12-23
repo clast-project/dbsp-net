@@ -1683,9 +1683,10 @@ public static partial class PlanToCircuit
         public IReadOnlyDictionary<string, Stream<ZSet<StructuralRow, Z64>>> Scans { get; }
 
         /// <summary>
-        /// Schema per declared base table — used when constructing per-table
-        /// snapshot codecs at compile time (e.g. a recursive CTE's imported
-        /// base tables in <see cref="CompileRecursiveCteFixpoint"/>).
+        /// Schema per name a scan can read: every table and, in a program, every view
+        /// compiled before this one, inlined or not. Used when constructing snapshot
+        /// codecs at compile time (e.g. for what a recursive CTE imports, in
+        /// <see cref="CompileRecursiveCteFixpoint"/>).
         /// </summary>
         public IReadOnlyDictionary<string, Schema> TableSchemas { get; }
 
@@ -5336,7 +5337,7 @@ public static partial class PlanToCircuit
     /// <summary>
     /// Wire one recursive-body subplan (base or step) into the nested scope,
     /// reproducing the structural-compile row semantics: <see cref="ScanPlan"/>
-    /// imports a base table (once, via <paramref name="imports"/>), the self-ref
+    /// imports a table or view (once, via <paramref name="imports"/>), the self-ref
     /// <see cref="CteScanPlan"/> resolves to <paramref name="recRef"/>, and
     /// Filter / Project / Inner-Join / UnionAll map to the scope's operators.
     /// </summary>

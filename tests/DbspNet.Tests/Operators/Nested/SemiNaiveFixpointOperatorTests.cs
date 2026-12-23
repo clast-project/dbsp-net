@@ -214,11 +214,29 @@ public class SemiNaiveFixpointOperatorTests
     }
 
     [Fact]
+    public void AnInputRow_IsPresentWhileItsSummedWeightIsPositive()
+    {
+        // The hop's weight after each tick: -1, 0, 1, -1, 1, 0. (0, 2) needs it.
+        var (circuit, edges, hops, output) = BuildReach();
+        var accumulated = new Dictionary<(int, int), long>();
+        edges.Push(One((0, 1), 1));
+        foreach (var (change, present) in new[] { (-1, false), (1, false), (1, true), (-2, false), (2, true), (-1, false) })
+        {
+            hops.Push(One((1, 2), change));
+            circuit.Step();
+            Accumulate(accumulated, output.Current);
+            Assert.Equal(1, accumulated[(0, 1)]);
+            Assert.Equal(present ? 1 : 0, accumulated.GetValueOrDefault((0, 2)));
+        }
+    }
+
+    [Fact]
     public void MultisetInputs_RandomWeightChanges_EqualsBatchEachTick()
     {
-        // Each op changes a row's count in one input by -2, -1, +1 or +2 (never below 0):
-        // a tick may raise or lower a weight without changing the support, and deltas of
-        // weight 2 are as common as deltas of weight 1.
+        // Each op changes a row's count in one input by -2, -1, +1 or +2, below 0 too (a
+        // delete before its insert): a tick may raise or lower a weight without changing the
+        // support, and deltas of weight 2 are as common as deltas of weight 1. A row is
+        // present while its count is positive.
         var genOp = Gen.Select(Gen.Int[0, 1], Gen.Int[0, 3], Gen.Int[0, 3], Gen.OneOfConst(-2, -1, 1, 2));
         var genPlan = genOp.Array[0, 8].Array[1, 8];
 
@@ -232,10 +250,8 @@ public class SemiNaiveFixpointOperatorTests
                 var deltas = new[] { new Dictionary<(int, int), long>(), new Dictionary<(int, int), long>() };
                 foreach (var (input, src, dst, change) in tick)
                 {
-                    var before = counts[input].GetValueOrDefault((src, dst));
-                    var after = Math.Max(0, before + change);
-                    counts[input][(src, dst)] = after;
-                    deltas[input][(src, dst)] = deltas[input].GetValueOrDefault((src, dst)) + (after - before);
+                    counts[input][(src, dst)] = counts[input].GetValueOrDefault((src, dst)) + change;
+                    deltas[input][(src, dst)] = deltas[input].GetValueOrDefault((src, dst)) + change;
                 }
 
                 edgesInput.Push(ZSet.FromEntries(deltas[0].Where(kv => kv.Value != 0).Select(kv => (kv.Key, new Z64(kv.Value)))));

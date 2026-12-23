@@ -160,7 +160,11 @@ reflect that shape, not a backlog.
   so a tick changes an input where it changes the input's support: a row of a
   view with duplicate rows whose weight changes and stays positive is neither
   inserted nor deleted (before, it counted as inserted and DRED's over-deletion
-  missed what was derived through it).
+  missed what was derived through it). A row of an input is present while its
+  summed weight is positive, the rule of #25 for MIN, MAX and COUNT(DISTINCT), and
+  here with `DBSPNET_SIGNED_INPUTS` on or off: the result depends on the sums
+  alone, not on how the changes are split into ticks. Fixpoints over the raw
+  weights need not exist.
   <br/>
   The body may read the self-reference more than once (non-linear, `tc ⋈ tc`)
   and a table more than once (`e1 ⋈ e2`, `edges a JOIN edges b`): every read is
