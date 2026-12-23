@@ -91,12 +91,3 @@ replace = """
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops"
 expect  = "killed"
 
-[[mutant]]
-id      = "crash-wal-retry-records-segment-twice"
-file    = "src/DbspNet.Persistence/WalRecorder.cs"
-find    = "if (!_currentClosed)"
-replace = "if (!_currentClosed || Environment.ProcessorCount > 0)"
-# The loops retry a WAL snapshot after a full disk, but the doubled segment only shows as a checksum
-# mismatch the corruption suite's WAL retry test pins.
-tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops|FullyQualifiedName~AWalSnapshotThatFails_KeepsTheClosedSegmentsChecksums"
-expect  = "killed"

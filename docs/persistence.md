@@ -208,7 +208,7 @@ use XxHash3, which is already a dependency, vectorizes, and gives 64 bits.
 | Block set (`.manifest`, version 3) | sealed; each block's index entry carries its checksum |
 | Op files of a stream-layout snapshot, `runs.txt` | listed in the snapshot's manifest (`files`: path → length and `xxh3`), checked whole before decode; a file not listed is refused |
 | `manifest.json` (since v7), `parallel.json` (v4), `runs.txt`, `current.txt`, journal files (v2), WAL `manifest.json` (v3) | **sealed**: a last line `xxh3:<16 lowercase hex>` over everything before it |
-| WAL segment files | length and checksum recorded in the WAL manifest when the segment closes (with ticks or without); checked whole before replay |
+| WAL segment files | length and checksum recorded in the WAL manifest when the segment closes (with ticks or without); checked whole before replay. After a failed write a file may hold more than the segment's `ticks` at its end; it is recorded as it is, and replay reads only `ticks` batches. If it cannot be read back yet, the segment is marked `unverified`: its checksums cover what each file must start with, which a reader checks |
 | Spine spill files | length and checksum recorded as written (in process), checked whole on every reload |
 | Step-spill runs (`DBSPNET_BLOCK_SPILL_DIR`) | run files, so per block as above |
 
@@ -550,7 +550,8 @@ Phase 2; `tests/DbspNet.Tests/Persistence/CrashLoops`):
   or the step; nothing reports it as damage, and the last commit still passes `verify`. A failed
   commit can be retried in the same process once there is room: the runner keeps the batch's
   journal ticks and its traces' pending changes until a commit succeeds, and the WAL keeps the
-  segment it closed. A step that failed in a spill fails like any other step (below). A background
+  segment it closed and takes no tick until a retry of `WriteSnapshotAsync` succeeds ("What ships in
+  (C)"). A step that failed in a spill fails like any other step (below). A background
   compaction that fails is dropped at the next checkpoint.
 - **A failed step is fail-stop** (docs/design-robustness.md, Phase 3). The operators before the
   fault have stepped and the rest have not, and the tick's input is consumed, so the circuit (serial,
@@ -941,11 +942,35 @@ with the current WAL. Operations are ordered for crash safety:
    (tmp+rename atomic at the manifest level).
 4. Best-effort delete of the now-orphaned `.arrows` files.
 
+**What is durable, and when.** Input is durable once a `WriteSnapshotAsync` or a dispose after it has
+succeeded (on a store that can sync, and unless `DBSPNET_SNAPSHOT_FSYNC=off`, through a power loss too: the
+closed segment's files and the manifest are synced, before the snapshot commits). A `StepAsync` alone
+promises nothing: a process that ends without a snapshot or a dispose reopens, without an error, at the last
+one that succeeded, and every tick since is lost, even where its bytes had reached the segment's file. This
+is a choice (#136): durable steps would need a sync per tick and per-tick checksums, and so another format.
+A host that cannot push its input again should snapshot as often as the input it can afford to lose, or use
+a `ProgramRunner` with the tick journal over sources that can be read again.
+
+**When a write to the log fails** (#136), every tick a step accepted stays recorded, and no later one is
+accepted unrecorded:
+- `StepAsync` throws before the circuit steps, and then refuses until a `WriteSnapshotAsync` succeeds.
+  The failed tick's input stays queued: after the snapshot, step again without pushing it again. A
+  recorder with no snapshot store must be disposed and reopened with a new circuit, and the failed
+  tick's input pushed to that one.
+- `WriteSnapshotAsync` that throws is to be retried; `StepAsync` refuses until the new segment is open
+  and the manifest names it. Input pushed meanwhile goes into the new segment's first tick.
+- A dispose that throws is to be retried too, or followed by a `WriteSnapshotAsync`: until one of them
+  succeeds, the ticks since the last snapshot may not be recorded. It throws for as long as the segment
+  cannot be read back after a failed write (each call reads it again). If the process ends there, or in a
+  snapshot not committed yet, the next open reads the files itself: it replays the ticks if they are
+  whole, and else reports the damage. Files that cannot be read back are still synced before the manifest
+  names them, if they can be; an open syncs the files it replayed before it writes its own manifest.
+
 A crash during step 1 or 2 leaves the old snapshot, and a WAL that covers every tick past it;
 during step 3, the snapshot is committed and the WAL manifest still references the segments it
 covers, and replay just skips already-applied ticks; during step 4, the manifest no longer
-references the orphan files so replay never opens them, and the next `WriteSnapshot` cleans the
-leftovers. Step 1 came first only after the crash loops (below, "Crash recovery"): with the
+references the orphan files so replay never opens them, and the next `WriteSnapshotAsync` cleans the
+leftovers, after a reopen too (opening lists the segment files that the manifest does not name). Step 1 came first only after the crash loops (below, "Crash recovery"): with the
 manifest rewritten only in step 3, a kill between the snapshot's commit and that rewrite left a
 snapshot ahead of every tick the WAL recorded, which the next open refused as another session's.
 
