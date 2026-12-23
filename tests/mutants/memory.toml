@@ -456,7 +456,7 @@ expect  = "killed"
 id      = "stream-sink-not-reset-after-commit"
 file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
 find    = "                        await ResetAfterCommitAsync(connector, e).ConfigureAwait(false);"
-replace = ""
+replace = "                        _ = e;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"
 
