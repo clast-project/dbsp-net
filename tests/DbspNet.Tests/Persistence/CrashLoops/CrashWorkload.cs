@@ -152,7 +152,7 @@ internal sealed class CrashProgram(
                 writer.Write('\t');
                 writer.Write(row);
                 writer.Write('\t');
-                writer.Write(weight);
+                writer.Write(weight.ToString(CultureInfo.InvariantCulture)); // whatever culture the writer has
                 writer.Write('\n');
             }
         }
