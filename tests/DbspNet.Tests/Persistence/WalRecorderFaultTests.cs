@@ -655,10 +655,79 @@ public sealed class WalRecorderFaultTests : IDisposable
         await AssertHoldsAsync(1, "synced");
     }
 
+    /// <summary>
+    /// The files of a segment that cannot be read back are synced before a manifest names them, and a process
+    /// that replays a segment syncs its files before its own manifest: the one that wrote them may not have.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AnUnverifiedSegment_IsSyncedBeforeAManifestNamesIt_AndAfterAReplay(bool snapshot)
+    {
+        var q = Compile();
+        var store = new UnreadableStore(new LocalTableFileSystem(Wal));
+        var wal = await WalRecorder.CreateAsync(q, store, new LocalTableFileSystem(Snap));
+        await TickAsync(q, wal);
+        Push(q, 2);
+        Assert.NotNull(await FaultedAsync(0, andLater: false, async () => await wal.StepAsync()));
+        store.Unreadable = true;
+        void AssertSyncedFirst()
+        {
+            var manifest = store.Durable.IndexOf("manifest.json");
+            foreach (var table in new[] { "a", "b" })
+            {
+                Assert.True(store.Durable.IndexOf($"{table}.0.arrows") is var i && i >= 0 && i < manifest, string.Join("\n", store.Durable));
+            }
+
+            store.Durable.Clear();
+        }
+
+        store.Durable.Clear();
+        LocalFileFaults.Mutating = (_, path) =>
+        {
+            if (path.StartsWith(Snap, StringComparison.Ordinal))
+            {
+                throw new IOException("disk full (injected)");
+            }
+        };
+        try
+        {
+            await Assert.ThrowsAsync<IOException>(async () =>
+            {
+                if (snapshot)
+                {
+                    await wal.WriteSnapshotAsync();
+                }
+                else
+                {
+                    await wal.DisposeAsync();
+                }
+            });
+        }
+        finally
+        {
+            LocalFileFaults.Mutating = null;
+        }
+
+        Assert.True((await WalManifest.ReadAsync(Path.Combine(Wal, "manifest.json"))).Segments[0].Unverified);
+        AssertSyncedFirst();
+
+        store.Unreadable = false;
+        await using (await WalRecorder.CreateAsync(Compile(), store, new LocalTableFileSystem(Snap)))
+        {
+            AssertSyncedFirst();
+        }
+
+        await AssertHoldsAsync(1, "synced");
+    }
+
     // A store that can write but, for a while, not read.
-    private sealed class UnreadableStore(LocalTableFileSystem inner) : ITableFileSystem
+    private sealed class UnreadableStore(LocalTableFileSystem inner) : IDurableTableFileSystem
     {
         public bool Unreadable { get; set; }
+
+        /// <summary>What was made durable, in order.</summary>
+        public List<string> Durable { get; } = [];
 
         public ValueTask<IRandomAccessFile> OpenReadAsync(string path, CancellationToken cancellationToken = default) =>
             Unreadable ? throw new IOException("cannot be read (injected)") : inner.OpenReadAsync(path, cancellationToken);
@@ -681,6 +750,18 @@ public sealed class WalRecorderFaultTests : IDisposable
 
         public ValueTask WriteAllBytesAsync(string path, ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default) =>
             inner.WriteAllBytesAsync(path, data, cancellationToken);
+
+        public ValueTask SyncAsync(IReadOnlyCollection<string> paths, CancellationToken cancellationToken = default)
+        {
+            Durable.AddRange(paths);
+            return inner.SyncAsync(paths, cancellationToken);
+        }
+
+        public ValueTask WriteAllBytesDurableAsync(string path, ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default)
+        {
+            Durable.Add(path);
+            return inner.WriteAllBytesDurableAsync(path, data, cancellationToken);
+        }
     }
 
     // As a crash leaves it: what has reached the OS. An open segment is locked against another FileStream, so on

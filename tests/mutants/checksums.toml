@@ -611,3 +611,27 @@ find    = "        // What the manifest records must be durable before the manif
 replace = "        if (!Snapshot.Durable) _unsynced.Clear();"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.FilesClosedWithFsyncOff"
 expect  = "killed"
+
+[[mutant]]
+id      = "wal-unread-file-not-synced"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "foreach (var key in _unsynced.Where(unread.Contains).ToArray())"
+replace = "foreach (var key in _unsynced.Where(k => unread.Contains(k) && k.Length < 0).ToArray())"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.AnUnverifiedSegment_IsSynced"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-replayed-files-not-synced"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "_unsynced.AddRange(_inputs.Keys.Select(table => SegmentKey(table, segment.Id)));"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.AnUnverifiedSegment_IsSynced"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-missing-file-stops-snapshot"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "_unsynced.Where(key => !unread.Contains(key)).ToArray()"
+replace = "_unsynced.ToArray()"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.ASegmentThatCannotBeReadBack"
+expect  = "killed"

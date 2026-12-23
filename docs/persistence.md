@@ -963,7 +963,8 @@ accepted unrecorded:
   succeeds, the ticks since the last snapshot may not be recorded. It throws for as long as the segment
   cannot be read back after a failed write (each call reads it again). If the process ends there, or in a
   snapshot not committed yet, the next open reads the files itself: it replays the ticks if they are
-  whole, and else reports the damage.
+  whole, and else reports the damage. Files that cannot be read back are still synced before the manifest
+  names them, if they can be; an open syncs the files it replayed before it writes its own manifest.
 
 A crash during step 1 or 2 leaves the old snapshot, and a WAL that covers every tick past it;
 during step 3, the snapshot is committed and the WAL manifest still references the segments it

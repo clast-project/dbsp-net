@@ -105,7 +105,8 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
     // The current segment's files, by table. They stay here once closed, until the next segment is open.
     private Dictionary<string, TableLog> _writers = new(StringComparer.Ordinal);
 
-    // Closed segment files not synced yet: the next manifest write does it first.
+    // Segment files the manifest names or is about to, not known to be synced: the next manifest write does
+    // it first. Closed ones, and those replayed on open (the process that wrote them may not have synced them).
     private readonly List<string> _unsynced = new();
 
     // Files of segments the manifest no longer names, to be deleted.
@@ -500,6 +501,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
             if (!log.Closed)
             {
                 await CloseAsync(log).ConfigureAwait(false);
+                _unsynced.Add(key); // read back or not: the manifest names it either way
             }
 
             if (log.Digest is not null)
@@ -512,7 +514,6 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
                 log.Digest = log.Suspect
                     ? await ReadBackAsync(key, log.LastTick).ConfigureAwait(false)
                     : FileDigest.Of(log.File.BytesWritten, log.File.Checksum);
-                _unsynced.Add(key);
             }
             catch (Exception e)
             {
@@ -714,6 +715,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
             }
 
             await ReplaySegmentAsync(segment, snapshotTick, cancellationToken).ConfigureAwait(false);
+            _unsynced.AddRange(_inputs.Keys.Select(table => SegmentKey(table, segment.Id)));
         }
     }
 
@@ -862,10 +864,9 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         // What the manifest records must be durable before the manifest is.
         if (_unsynced.Count > 0)
         {
-            if (Snapshot.DurableStore(_fs) is { } durable)
+            if (Snapshot.DurableStore(_fs) is { } durable) // else kept: Snapshot.Durable may be on at the next write
             {
-                await durable.SyncAsync(_unsynced, cancellationToken).ConfigureAwait(false);
-                _unsynced.Clear(); // else kept: Snapshot.Durable may be on at the next write
+                await SyncSegmentsAsync(durable, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -875,6 +876,32 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
             _inputs.Keys.OrderBy(k => k, StringComparer.Ordinal).ToArray(),
             segments);
         await manifest.WriteAsync(_fs, ManifestKey, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async ValueTask SyncSegmentsAsync(IDurableTableFileSystem durable, CancellationToken cancellationToken)
+    {
+        // A file that could not be read back may be missing, and must not stop a snapshot that covers its
+        // ticks (a dispose throws for it anyway): each is synced if it can be, and else stays in the list.
+        var unread = _writers.Where(w => w.Value is { Closed: true, Digest: null })
+            .Select(w => SegmentKey(w.Key, _currentSegmentId)).ToHashSet(StringComparer.Ordinal);
+        foreach (var key in _unsynced.Where(unread.Contains).ToArray())
+        {
+            try
+            {
+                await durable.SyncAsync([key], cancellationToken).ConfigureAwait(false);
+                _unsynced.Remove(key);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+            }
+        }
+
+        var known = _unsynced.Where(key => !unread.Contains(key)).ToArray();
+        if (known.Length > 0)
+        {
+            await durable.SyncAsync(known, cancellationToken).ConfigureAwait(false);
+            _unsynced.RemoveAll(known.Contains);
+        }
     }
 
     private static ArrowDelta MaterialiseTickBuffer(
