@@ -326,7 +326,7 @@ public static class MonotonicityAnalyzer
     {
         if (plan is ScanPlan s && memo.InlineViews?.ContainsKey(s.TableName) == true)
         {
-            Visit(plan, memo);
+            Visit(s, memo);
             return;
         }
 
