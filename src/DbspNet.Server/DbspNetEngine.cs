@@ -37,6 +37,17 @@ public sealed class DbspNetEngine
     // Feldera's Delta connector; DBSPNET_OUTPUT_MODE=truncate rewrites every view each batch.
     private static OutputMode OutputModeSetting => Settings.OutputTruncate ? OutputMode.Truncate : OutputMode.Incremental;
 
+    // How every program is compiled, here and by `migrate` (MigrateCommand): the plan depends on them.
+    internal const bool NumericStringCoercion = true;
+    internal const NullCollation Nulls = NullCollation.Low;
+    internal const SqlDialect Dialect = SqlDialect.Feldera;
+
+    /// <summary>The views a deploy of <paramref name="spec"/> computes: the written ones and the stored ones.</summary>
+    internal static HashSet<string> ComputedViews(ProgramSpec spec) =>
+        spec.Outputs.Select(o => o.View)
+            .Concat(spec.StoredViews ?? Array.Empty<string>())
+            .ToHashSet(StringComparer.Ordinal);
+
     private readonly int _workers;
     private readonly ProgramClock _clock;
     private readonly CheckpointPolicy? _checkpointPolicy;
@@ -55,6 +66,8 @@ public sealed class DbspNetEngine
     private SnapshotCheckpointStore? _checkpointStore;
     private Task<long>? _batch;
     private Task<long>? _recovery;
+    private Task<long>? _checkpointing;
+    private int _deploying; // deploys in progress, from their first look at the store to their publication or failure
     private long _resumedAtEpochS;
 
     /// <summary>Test hook: awaited by a recovery before it rebuilds the program, and by a deploy
@@ -125,7 +138,34 @@ public sealed class DbspNetEngine
     public async Task<DeployResult> DeployAsync(ProgramSpec spec, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(spec);
-        ThrowIfBusy();
+
+        // A deploy reads the store, perhaps the one the running program writes, and publishes what it restored.
+        // A checkpoint in between would delete what it reads, or leave it behind the store: they exclude each other.
+        lock (_gate)
+        {
+            if (IsBusy() is { } busy)
+            {
+                throw new InvalidOperationException(busy);
+            }
+
+            _deploying++;
+        }
+
+        try
+        {
+            return await DeployCoreAsync(spec, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _deploying--;
+            }
+        }
+    }
+
+    private async Task<DeployResult> DeployCoreAsync(ProgramSpec spec, CancellationToken cancellationToken)
+    {
         var sw = Stopwatch.StartNew();
 
         var snapshotDir = spec.SnapshotDir is { Length: > 0 } d
@@ -136,9 +176,7 @@ public sealed class DbspNetEngine
         // Everything the program must COMPUTE: the written views plus any stored-but-unwritten
         // ones. A view missing from this set is dead-view-pruned along with its upstream chain,
         // so leaving StoredViews out silently deletes work the benchmark is measuring.
-        var outputViews = spec.Outputs.Select(o => o.View)
-            .Concat(spec.StoredViews ?? Array.Empty<string>())
-            .ToHashSet(StringComparer.Ordinal);
+        var outputViews = ComputedViews(spec);
         // ivm-bench / Spark / DuckDB / Feldera all coerce numeric<->string comparisons,
         // and Feldera (Calcite) sorts NULLs low by default (last under DESC).
         // The snapshot codecs are registered at construction and touched only by
@@ -206,10 +244,10 @@ public sealed class DbspNetEngine
                 spec.Program, outputViews, workers, out parallel,
                 snapshotCodecs: snapshotCodecs,
                 options: compileOptions,
-                numericStringCoercion: true, nullCollation: NullCollation.Low, dialect: SqlDialect.Feldera))
+                numericStringCoercion: NumericStringCoercion, nullCollation: Nulls, dialect: Dialect))
         {
             var blockers = SqlProgram.ParallelBlockers(
-                spec.Program, outputViews, numericStringCoercion: true, nullCollation: NullCollation.Low, dialect: SqlDialect.Feldera);
+                spec.Program, outputViews, numericStringCoercion: NumericStringCoercion, nullCollation: Nulls, dialect: Dialect);
             fallback = "views that do not shard: " + (blockers.Count == 0
                 ? "(none reported)"
                 : string.Join("; ", blockers.Select(b => b.View + " [" + string.Join(", ", b.Blockers) + "]")));
@@ -231,7 +269,7 @@ public sealed class DbspNetEngine
             ? SqlProgram.Compile(
                 spec.Program, outputViews,
                 snapshotCodecs: snapshotCodecs,
-                numericStringCoercion: true, nullCollation: NullCollation.Low, dialect: SqlDialect.Feldera)
+                numericStringCoercion: NumericStringCoercion, nullCollation: Nulls, dialect: Dialect)
             : null;
 
         // Smallest first (InputOrder): dimensions are loaded before the facts that join to them.
@@ -340,6 +378,8 @@ public sealed class DbspNetEngine
                 throw new InvalidOperationException("a recovery is running; wait for POST /recover to return");
             }
 
+            ThrowIfCheckpointing();
+
             // Fail-stop (docs/design-robustness.md, Phase 3): after a failed step no batch runs until
             // POST /recover restores the last checkpoint.
             if (runner.Fault is { } fault)
@@ -375,6 +415,7 @@ public sealed class DbspNetEngine
                 throw new InvalidOperationException("a recovery is running; wait for POST /recover to return");
             }
 
+            ThrowIfCheckpointing();
             _batchTimer.Stop();
             var gc = BatchGcStats.Since(_batchGcStart);
             Console.Error.WriteLine($"dbspnet: batch drained in {_batchTimer.Elapsed.TotalSeconds:F2} s; GC {gc}");
@@ -401,6 +442,8 @@ public sealed class DbspNetEngine
             {
                 throw new InvalidOperationException("a batch or a recovery is running; wait for it first");
             }
+
+            ThrowIfCheckpointing();
 
             // The old program goes now: the recovery releases it before building the new one, and a
             // recovery that fails must not keep it reachable either.
@@ -450,7 +493,66 @@ public sealed class DbspNetEngine
     private string? IsBusy() =>
         _batch is { IsCompleted: false } ? "a batch is running; wait for it before deploying"
         : _recovery is { IsCompleted: false } ? "a recovery is running; wait for POST /recover to return before deploying"
+        : _checkpointing is { IsCompleted: false } ? Checkpointing
         : null;
+
+    private const string Checkpointing = "a checkpoint is running; wait for POST /checkpoint to return";
+
+    // Call under _gate.
+    private void ThrowIfCheckpointing()
+    {
+        if (_checkpointing is { IsCompleted: false })
+        {
+            throw new InvalidOperationException(Checkpointing);
+        }
+    }
+
+    /// <summary>
+    /// Take a checkpoint now, between batches: what to do before stopping a server whose state the next
+    /// release will migrate (docs/persistence.md, "Migrating to the next release"), since the checkpoint
+    /// interval usually leaves batches in the journal alone. Returns once it is committed, the journal it
+    /// covers is dropped and older snapshots are pruned, so the process can be stopped. Nothing is written
+    /// when no batch ran since the last checkpoint.
+    /// </summary>
+    public async Task<CheckpointResult> CheckpointAsync(CancellationToken cancellationToken = default)
+    {
+        var sw = Stopwatch.StartNew();
+        Task<long> checkpoint;
+        lock (_gate)
+        {
+            var runner = _runner ?? throw new InvalidOperationException("deploy a program before checkpointing");
+            var store = _checkpointStore ?? throw new InvalidOperationException(
+                "the deployed program has no snapshot directory, so there is nowhere to write a checkpoint");
+            if (_batch is { IsCompleted: false } || _recovery is { IsCompleted: false })
+            {
+                throw new InvalidOperationException("a batch or a recovery is running; wait for it first");
+            }
+
+            ThrowIfCheckpointing();
+            if (_deploying > 0)
+            {
+                throw new InvalidOperationException("a deploy is running; wait for POST /deploy to return");
+            }
+
+            // The caller giving up does not cancel it: a half-done checkpoint helps nobody.
+            _checkpointing = checkpoint = Task.Run(() => CheckpointTask(runner, store), CancellationToken.None);
+        }
+
+        var tick = await checkpoint.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return new CheckpointResult(tick, sw.Elapsed.TotalSeconds);
+    }
+
+    private async Task<long> CheckpointTask(ProgramRunner runner, SnapshotCheckpointStore store)
+    {
+        if (PauseForTest is { } pause)
+        {
+            await pause("checkpoint").ConfigureAwait(false);
+        }
+
+        await runner.CheckpointAsync().ConfigureAwait(false);
+        await store.FinishCleanupAsync().ConfigureAwait(false);
+        return runner.TickCount;
+    }
 
     public static CompileResult Compile(CompileSpec spec)
     {
@@ -459,7 +561,7 @@ public sealed class DbspNetEngine
         {
             var program = SqlProgram.Compile(
                 spec.Program, spec.Outputs.ToHashSet(StringComparer.Ordinal),
-                numericStringCoercion: true, nullCollation: NullCollation.Low, dialect: SqlDialect.Feldera);
+                numericStringCoercion: NumericStringCoercion, nullCollation: Nulls, dialect: Dialect);
             return new CompileResult(true, program.Outputs.Count, null);
         }
         catch (Exception ex)
@@ -480,7 +582,10 @@ public sealed class DbspNetEngine
 
             // Nothing is read from a poisoned program, or one a recovery is still building.
             var readable = fault is null && _recovery is not { IsCompleted: false };
+
+            // Nor are views and operators read while a batch changes them or a checkpoint reads them.
             var batchRunning = _batch is { IsCompleted: false };
+            var busy = batchRunning || _checkpointing is { IsCompleted: false };
             return new EngineStats(
                 Deployed: _runner is not null,
                 BatchRunning: batchRunning,
@@ -488,7 +593,7 @@ public sealed class DbspNetEngine
 
                 // Not during a batch: a parallel output's first count runs a job on the workers, which
                 // are stepping (or hung, which /stats is how to see).
-                Outputs: readable && !batchRunning ? OutputStats() : [],
+                Outputs: readable && !busy ? OutputStats() : [],
                 Poisoned: fault is not null,
                 Fault: fault?.Message,
 
@@ -504,7 +609,7 @@ public sealed class DbspNetEngine
 
                 // The largest operators by resident bytes (docs/design-memory-limits.md, D4): between batches
                 // only, as the outputs, since the estimate reads the state the step changes.
-                Memory: readable && !batchRunning ? _runner?.OperatorMemory().Take(StatsTopOperators).ToList() : null,
+                Memory: readable && !busy ? _runner?.OperatorMemory().Take(StatsTopOperators).ToList() : null,
 
                 // D2's startup check (an explicit heap limit above 85% of the cgroup's), and D5's markers left
                 // by a process that ended during a checkpoint or restore, as the deployed store's restores found them.

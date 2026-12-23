@@ -275,6 +275,10 @@ public static class ParallelSnapshot
         ArgumentNullException.ThrowIfNull(fs);
         await CheckpointCleanup.WaitAsync(fs).ConfigureAwait(false);
 
+        // As Snapshot.ReadAsync: the store's files are read as they are now, not through a handle kept on a
+        // file replaced since.
+        LocalReadHandles.InvalidateStore(fs);
+
         var pointer = await Snapshot.TryReadPointerAsync(fs, cancellationToken).ConfigureAwait(false);
         if (pointer is not var (current, markerChecksum))
         {
@@ -332,6 +336,8 @@ public static class ParallelSnapshot
 
             workerManifests[w] = m;
         }
+
+        EngineStamp.LogIfAccepted(workerManifests[0].Stamp, current);
 
         // The replicas are already W-way concurrent, so each one restores its own operators with a
         // SHARE of Snapshot.DefaultRestoreParallelism rather than all of it: the product is what
@@ -515,6 +521,7 @@ public sealed record ParallelSnapshotManifest(
             throw;
         }
 
+        json = Migration.MigrationRead.Upgrade(Migration.ManifestFormat.Parallel, CurrentSchemaVersion, json);
         var manifest = JsonSerializer.Deserialize<ParallelSnapshotManifest>(json.Span, JsonOptions)
             ?? throw new InvalidDataException($"parallel snapshot manifest at '{key}' is empty");
 

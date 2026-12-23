@@ -8,13 +8,13 @@ using DbspNet.Sql.Plan;
 namespace DbspNet.Tests.Persistence;
 
 /// <summary>
-/// Schema-fingerprint coverage. The plan fingerprint
-/// (<c>SnapshotManifest.PlanFingerprint</c>) catches operator-type
-/// drift; the schema fingerprint
-/// (<c>SnapshotManifest.SchemaFingerprint</c>) catches drift in row /
-/// key / value schemas that operator types don't see — VARCHAR length
-/// changes, DECIMAL precision/scale changes, intermediate column
-/// reorders, etc.
+/// Schema-fingerprint coverage. The operator fingerprint
+/// (<c>SnapshotManifest.OperatorFingerprint</c>) catches operator-type drift; the schema fingerprint
+/// (<c>SnapshotManifest.SchemaFingerprint</c>) catches drift in row / key / value schemas that
+/// operator types don't see: VARCHAR length, DECIMAL precision and scale, column names and order.
+/// The plan fingerprint covers all of these too and is checked first, so <see cref="ReadPastThePlanCheckAsync"/>
+/// gives the consumer the producer's: the schema check must hold on its own, for circuits built
+/// without a plan and for a codec whose schema changes under an unchanged query.
 /// </summary>
 public class SchemaDriftTests : IDisposable
 {
@@ -47,6 +47,17 @@ public class SchemaDriftTests : IDisposable
 
         var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
         return PlanToCircuit.Compile(plan, ArrowSqlSnapshotCodecs.Instance);
+    }
+
+    /// <summary>The plan check refuses the changed query; past it, the returned error is the next check's.</summary>
+    private async Task<InvalidDataException> ReadPastThePlanCheckAsync(CompiledQuery producer, CompiledQuery consumer)
+    {
+        var plan = await Assert.ThrowsAsync<InvalidDataException>(async () =>
+            await Snapshot.ReadAsync(consumer.Circuit, _snapshotDir));
+        Assert.Contains("plan fingerprint mismatch", plan.Message, StringComparison.Ordinal);
+        consumer.Circuit.PlanFingerprint = producer.Circuit.PlanFingerprint;
+        return await Assert.ThrowsAsync<InvalidDataException>(async () =>
+            await Snapshot.ReadAsync(consumer.Circuit, _snapshotDir));
     }
 
     [Fact]
@@ -84,8 +95,7 @@ public class SchemaDriftTests : IDisposable
             ["CREATE TABLE sales (cat VARCHAR(16) NOT NULL, amt BIGINT NOT NULL)"],
             "SELECT cat, SUM(amt) FROM sales GROUP BY cat");
 
-        var ex = await Assert.ThrowsAsync<InvalidDataException>(async () =>
-            await Snapshot.ReadAsync(consumer.Circuit, _snapshotDir));
+        var ex = await ReadPastThePlanCheckAsync(producer, consumer);
         Assert.Contains("schema fingerprint mismatch", ex.Message,
             StringComparison.OrdinalIgnoreCase);
     }
@@ -104,8 +114,7 @@ public class SchemaDriftTests : IDisposable
             ["CREATE TABLE t (id INT NOT NULL, amt DECIMAL(12,2) NOT NULL)"],
             "SELECT id, SUM(amt) FROM t GROUP BY id");
 
-        var ex = await Assert.ThrowsAsync<InvalidDataException>(async () =>
-            await Snapshot.ReadAsync(consumer.Circuit, _snapshotDir));
+        var ex = await ReadPastThePlanCheckAsync(producer, consumer);
         Assert.Contains("schema fingerprint mismatch", ex.Message,
             StringComparison.OrdinalIgnoreCase);
     }
@@ -125,8 +134,7 @@ public class SchemaDriftTests : IDisposable
             ["CREATE TABLE t (id INT NOT NULL, amt DECIMAL(10,4) NOT NULL)"],
             "SELECT id, SUM(amt) FROM t GROUP BY id");
 
-        var ex = await Assert.ThrowsAsync<InvalidDataException>(async () =>
-            await Snapshot.ReadAsync(consumer.Circuit, _snapshotDir));
+        var ex = await ReadPastThePlanCheckAsync(producer, consumer);
         Assert.Contains("schema fingerprint mismatch", ex.Message,
             StringComparison.OrdinalIgnoreCase);
     }
@@ -145,7 +153,7 @@ public class SchemaDriftTests : IDisposable
         // SqlType.Display differs. Note: nullability also flips the
         // SQL compiler from the typed fast path to the structural
         // fallback (typed-row gate rejects nullable columns), so the
-        // operator graph itself changes and "plan fingerprint
+        // operator graph itself changes and "operator fingerprint
         // mismatch" fires before the schema-level check is reached.
         // Either drift signal is acceptable here — both correctly
         // refuse to load the snapshot.
@@ -153,8 +161,7 @@ public class SchemaDriftTests : IDisposable
             ["CREATE TABLE t (id INT NOT NULL, amt BIGINT)"],
             "SELECT id, SUM(amt) FROM t GROUP BY id");
 
-        var ex = await Assert.ThrowsAsync<InvalidDataException>(async () =>
-            await Snapshot.ReadAsync(consumer.Circuit, _snapshotDir));
+        var ex = await ReadPastThePlanCheckAsync(producer, consumer);
         Assert.Contains("fingerprint mismatch", ex.Message,
             StringComparison.OrdinalIgnoreCase);
     }
@@ -176,8 +183,7 @@ public class SchemaDriftTests : IDisposable
             ["CREATE TABLE t (id INT NOT NULL, amt BIGINT NOT NULL)"],
             "SELECT id, SUM(amt) FROM t GROUP BY id");
 
-        var ex = await Assert.ThrowsAsync<InvalidDataException>(async () =>
-            await Snapshot.ReadAsync(consumer.Circuit, _snapshotDir));
+        var ex = await ReadPastThePlanCheckAsync(producer, consumer);
         Assert.Contains("schema fingerprint mismatch", ex.Message,
             StringComparison.OrdinalIgnoreCase);
     }

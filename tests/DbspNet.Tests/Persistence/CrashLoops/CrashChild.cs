@@ -463,7 +463,7 @@ internal static class CrashChild
         }
 
         // A recovery replaces the runner's program, so the views are read from the runner.
-        await WriteDumpAsync(spec, w.Dump(v => Cells.Canonical(runner.ParallelProgram is { } p ? p.Outputs[v].CurrentView : runner.Program!.Outputs[v].CurrentView)));
+        await WriteDumpAsync(spec, w, v => Cells.Canonical(runner.ParallelProgram is { } p ? p.Outputs[v].CurrentView : runner.Program!.Outputs[v].CurrentView));
         runner.ParallelProgram?.Dispose();
         return ExitDone;
 
@@ -566,16 +566,21 @@ internal static class CrashChild
             Out($"committed {program.Circuit.TickCount}");
         }
 
-        await WriteDumpAsync(spec, w.Dump(v => Cells.Canonical(program.Outputs[v].CurrentView)));
+        await WriteDumpAsync(spec, w, v => Cells.Canonical(program.Outputs[v].CurrentView));
         return ExitDone;
     }
 
-    private static async Task WriteDumpAsync(CrashSpec spec, string dump)
+    private static async Task WriteDumpAsync(
+        CrashSpec spec, CrashProgram program, Func<string, SortedDictionary<string, long>> view)
     {
         // Not through a LocalTableFileSystem: the dump is the harness's, not the engine's.
         LocalFileFaults.Mutating = null;
         var tmp = spec.Dump + ".tmp";
-        await File.WriteAllTextAsync(tmp, dump);
+        await using (var writer = new StreamWriter(tmp))
+        {
+            program.Dump(writer, view);
+        }
+
         File.Move(tmp, spec.Dump, overwrite: true);
         Out("done");
     }

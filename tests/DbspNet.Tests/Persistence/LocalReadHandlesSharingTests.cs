@@ -192,6 +192,28 @@ public sealed class LocalReadHandlesSharingTests : IDisposable
         Assert.False(LocalReadHandles.HoldsUnder(_root));
     }
 
+    /// <summary>A file or directory that is not there fails its open at once. It is not a shortage of descriptors,
+    /// so the idle handles stay open (they used to be closed, as on "too many open files").</summary>
+    [Fact]
+    public async Task OpeningAFileThatIsNotThere_KeepsTheIdleHandles()
+    {
+        var fs = new LocalTableFileSystem(_root);
+        await fs.WriteAllBytesAsync("a", new byte[] { 1 });
+        LocalRandomAccessFile Kept()
+        {
+            using var lease = LocalReadHandles.Rent(fs.FullPath("a"));
+            return lease.File;
+        }
+
+        var kept = Kept();
+        Assert.Throws<FileNotFoundException>(() => LocalReadHandles.Rent(fs.FullPath("missing")));
+        Assert.Same(kept, Kept());
+
+        // A missing directory.
+        Assert.ThrowsAny<IOException>(() => LocalReadHandles.Rent(fs.FullPath("gone/missing")));
+        Assert.Same(kept, Kept());
+    }
+
     /// <summary>The spill root's exit cleanup drops the kept handles on its files before it deletes it.</summary>
     [Fact]
     public async Task TheSpillRootsExitCleanup_DropsItsHandles_AndDeletesIt()
@@ -236,6 +258,133 @@ public sealed class LocalReadHandlesSharingTests : IDisposable
         Directory.Delete(dir, recursive: true);
         Assert.False(Directory.Exists(dir));
         GC.KeepAlive(consumer);
+    }
+
+    /// <summary>
+    /// A checkpoint directory replaced behind the store in the same process, as a restore from a backup does: a
+    /// restore drops the kept handles under the store's root first (docs/persistence.md, "Open read handles"),
+    /// so it reads the files as they are now. Before, the handles kept from the replaced directory's files went
+    /// on reading those, and the checksums reported the new checkpoint corrupt.
+    /// </summary>
+    [Fact]
+    public async Task ACheckpointReplacedBehindTheStore_IsRestoredAsItIsNow()
+    {
+        var dir = Path.Combine(_root, "checkpoint");
+        var backup = Path.Combine(_root, "backup");
+
+        // Two runs, each checkpointed at its first tick: the same file names, other rows.
+        await Checkpoint(dir, Enumerable.Range(1, 50));
+        await Checkpoint(backup, Enumerable.Range(101, 40));
+
+        var first = Compile();
+        await Snapshot.ReadAsync(first.Circuit, dir);
+        first.Table("t").Delete(2, 20);
+        first.Step();
+        Assert.Equal(49, first.CurrentView.Count);
+        Assert.True(LocalReadHandles.HoldsUnder(dir), "the restored circuit read no file through a kept handle");
+
+        Directory.Delete(dir, recursive: true);
+        CopyDirectory(backup, dir);
+
+        var second = Compile();
+        await Snapshot.ReadAsync(second.Circuit, dir);
+        second.Table("t").Delete(102, 1020);
+        second.Step();
+        Assert.Equal(39, second.CurrentView.Count);
+        Assert.Equal(1, second.CurrentView.WeightOf(new StructuralRow(new object?[] { 140, 1400 })).Value);
+        GC.KeepAlive(first);
+
+        // The parallel restore drops them too.
+        Assert.True(LocalReadHandles.HoldsUnder(dir));
+        Assert.True(SqlProgram.TryCompileParallel(
+            ["CREATE TABLE t (a INT NOT NULL, b INT NOT NULL)", "CREATE VIEW v AS SELECT a, b FROM t WHERE b > 0"],
+            new HashSet<string>(["v"]), 2, out var parallel, ArrowSqlSnapshotCodecs.Instance));
+        using (parallel)
+        {
+            await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelSnapshot.ReadAsync(parallel!.Circuit, dir));
+        }
+
+        Assert.False(LocalReadHandles.HoldsUnder(dir));
+    }
+
+    /// <summary>
+    /// A re-shard reads the committed checkpoint itself (<see cref="ParallelReshard.RewriteAsync"/>, which runs before
+    /// the restore when the worker count changes), a window operator's store through the kept handles: it drops the
+    /// handles under the store's root first too. A plain GROUP BY's files are read through fresh handles, so the test
+    /// needs the window.
+    /// </summary>
+    [Fact]
+    public async Task ACheckpointReplacedBehindTheStore_IsReshardedAsItIsNow()
+    {
+        var dir = Path.Combine(_root, "checkpoint");
+        var backup = Path.Combine(_root, "backup");
+        await WindowCheckpoint(dir, Enumerable.Range(1, 50));
+        await WindowCheckpoint(backup, Enumerable.Range(101, 40));
+
+        using var first = CompileWindow(2);
+        await ParallelSnapshot.ReadAsync(first.Circuit, dir);
+        foreach (var i in Enumerable.Range(1, 10))
+        {
+            first.Table("t").Delete(i, i * 10);
+        }
+
+        first.Step();
+        Assert.Equal(40, first.Outputs["v"].CurrentView.Count);
+        Assert.True(LocalReadHandles.HoldsUnder(dir), "the restored circuit read no file through a kept handle");
+
+        Directory.Delete(dir, recursive: true);
+        CopyDirectory(backup, dir);
+
+        using var resharded = CompileWindow(3);
+        var fs = new LocalTableFileSystem(dir);
+        Assert.Equal(2, await ParallelReshard.RewriteAsync(fs, resharded));
+        await ParallelSnapshot.ReadAsync(resharded.Circuit, fs);
+        resharded.Table("t").Delete(102, 1020);
+        resharded.Step();
+        Assert.Equal(39, resharded.Outputs["v"].CurrentView.Count);
+        Assert.Equal(1, resharded.Outputs["v"].CurrentView.WeightOf(new StructuralRow(new object?[] { 140, 1400, 1400L })).Value);
+    }
+
+    private static async Task WindowCheckpoint(string dir, IEnumerable<int> rows)
+    {
+        using var producer = CompileWindow(2);
+        foreach (var i in rows)
+        {
+            producer.Table("t").Insert(i, i * 10);
+        }
+
+        producer.Step();
+        await ParallelSnapshot.WriteAsync(producer.Circuit, dir);
+    }
+
+    private static ParallelCompiledProgram CompileWindow(int workers)
+    {
+        Assert.True(SqlProgram.TryCompileParallel(
+            ["CREATE TABLE t (a INT NOT NULL, b INT NOT NULL)", "CREATE VIEW v AS SELECT a, b, SUM(b) OVER (PARTITION BY a ORDER BY b) AS s FROM t"],
+            new HashSet<string>(["v"]), workers, out var program, ArrowSqlSnapshotCodecs.Instance));
+        return program!;
+    }
+
+    private static async Task Checkpoint(string dir, IEnumerable<int> rows)
+    {
+        var producer = Compile();
+        foreach (var i in rows)
+        {
+            producer.Table("t").Insert(i, i * 10);
+        }
+
+        producer.Step();
+        await Snapshot.WriteAsync(producer.Circuit, dir);
+    }
+
+    private static void CopyDirectory(string from, string to)
+    {
+        foreach (var file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
+        {
+            var target = Path.Combine(to, Path.GetRelativePath(from, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(file, target);
+        }
     }
 
     private static CompiledQuery Compile()

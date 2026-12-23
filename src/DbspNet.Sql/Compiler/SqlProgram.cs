@@ -128,7 +128,8 @@ public static class SqlProgram
     /// coercion for the whole program (the ivm-bench / Spark / DuckDB / Feldera behaviour;
     /// off = PostgreSQL-faithful). <paramref name="nullCollation"/> selects the default NULL
     /// placement for a bare <c>ORDER BY</c> key (<see cref="NullCollation.High"/> =
-    /// PostgreSQL/DuckDB default; <see cref="NullCollation.Low"/> = Calcite/Feldera).
+    /// PostgreSQL's default; <see cref="NullCollation.Low"/> = Calcite/Feldera;
+    /// <see cref="NullCollation.Last"/> = DuckDB's).
     /// <paramref name="dialect"/> selects the implementation-defined behaviours (epoch-cast
     /// unit, DECIMAL division rounding, AVG of an integer); see <see cref="SqlDialect"/>.
     /// </summary>

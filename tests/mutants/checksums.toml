@@ -246,8 +246,8 @@ expect  = "killed"
 [[mutant]]
 id      = "verify-wal-without-manifest-ok"
 file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
-find    = "if (!all.Contains(Pointer) && segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0)) is { } segment)"
-replace = "if (Environment.ProcessorCount < 0 && segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0)) is { } segment)"
+find    = "if (!all.Contains(Pointer) && segments.FirstOrDefault(p => MayHoldWalInput(p, sizes[p])) is { } segment)"
+replace = "if (Environment.ProcessorCount < 0 && segments.FirstOrDefault(p => MayHoldWalInput(p, sizes[p])) is { } segment)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.EveryFlippedByte_InAWal"
 expect  = "killed"
 
@@ -256,16 +256,16 @@ expect  = "killed"
 [[mutant]]
 id      = "verify-wal-leftover-with-bytes-ok"
 file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
-find    = "segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0))"
-replace = "segments.FirstOrDefault(p => !(SegmentId(p) == 0))"
+find    = "IsWalSegment(path) && !(SegmentId(path) == 0 && size == 0)"
+replace = "IsWalSegment(path) && !(SegmentId(path) == 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.Verify_AFirstStartStoppedBeforeItsManifest"
 expect  = "killed"
 
 [[mutant]]
 id      = "verify-wal-leftover-past-segment-0-ok"
 file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
-find    = "segments.FirstOrDefault(p => !(SegmentId(p) == 0 && sizes[p] == 0))"
-replace = "segments.FirstOrDefault(p => !(sizes[p] == 0))"
+find    = "IsWalSegment(path) && !(SegmentId(path) == 0 && size == 0)"
+replace = "IsWalSegment(path) && !(size == 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.Verify_AFirstStartStoppedBeforeItsManifest"
 expect  = "killed"
 
@@ -288,7 +288,7 @@ expect  = "killed"
 [[mutant]]
 id      = "verify-wal-quick-length-unchecked"
 file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
-find    = "                        if (length != digest.Length)"
+find    = "                        if (segment.Unverified ? digest.Length < 0 || length < digest.Length : length != digest.Length)"
 replace = "                        if (Environment.ProcessorCount < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.EveryFlippedByte_InAWal"
 expect  = "killed"
@@ -296,8 +296,8 @@ expect  = "killed"
 [[mutant]]
 id      = "wal-replay-skips-closed-empty-segment"
 file    = "src/DbspNet.Persistence/WalRecorder.cs"
-find    = "if (segment.Ticks > 0 || segment.Files is not null)"
-replace = "if (segment.Ticks > 0)"
+find    = "if (segment.Ticks == 0 && segment.Files is null)"
+replace = "if (segment.Ticks == 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.Verify_"
 expect  = "killed"
 
@@ -335,17 +335,319 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.
 expect  = "killed"
 
 [[mutant]]
-id      = "wal-failed-snapshot-recloses-segment"
+id      = "wal-steps-unrecorded-after-failed-snapshot"
 file    = "src/DbspNet.Persistence/WalRecorder.cs"
-find    = "        if (!_currentClosed)"
-replace = "        if (Environment.ProcessorCount > 0)"
+find    = "        if (_needsRotation)"
+replace = "        if (Environment.ProcessorCount < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.AWalSnapshotThatFails"
 expect  = "killed"
 
+# ---------------------------------------------------------------------------------------------
+# A checkpoint replaced behind the store in the same process (a restore from a backup) is read as it is now, not
+# reported corrupt through a handle kept on a replaced file (docs/persistence.md, "Open read handles", 2026-12-20).
+
+# A restore drops the read handles under its store's root...
 [[mutant]]
-id      = "wal-steps-unrecorded-after-failed-snapshot"
+id      = "restore-keeps-stale-read-handles"
+file    = "src/DbspNet.Persistence/Snapshot.cs"
+find    = "        LocalReadHandles.InvalidateStore(fs);"
+replace = "        GC.KeepAlive(fs);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...a parallel restore too...
+[[mutant]]
+id      = "parallel-restore-keeps-stale-read-handles"
+file    = "src/DbspNet.Persistence/ParallelSnapshot.cs"
+find    = "        LocalReadHandles.InvalidateStore(fs);"
+replace = "        GC.KeepAlive(fs);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...and so does a re-shard, which reads the committed checkpoint before a restore at another worker count (a
+# window operator's store through the kept handles; 2026-12-22)...
+[[mutant]]
+id      = "reshard-keeps-stale-read-handles"
+file    = "src/DbspNet.Persistence/ParallelReshard.cs"
+find    = "        LocalReadHandles.InvalidateStore(fs);"
+replace = "        GC.KeepAlive(fs);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...every handle under the root...
+[[mutant]]
+id      = "invalidate-store-drops-nothing"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = "            InvalidateUnder(local.RootPath);"
+replace = "            GC.KeepAlive(local);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# The kept read handles themselves (LocalReadHandles; docs/persistence.md, "Open read handles", "Test coverage").
+# The three that share a kept handle's file for reading only, without deletion or without writing are not here:
+# they change nothing on Unix.
+
+# Code that removes a directory drops the handles under it first: the spill root's exit cleanup...
+[[mutant]]
+id      = "spill-root-cleanup-keeps-read-handles"
+file    = "src/DbspNet.Persistence/Blocks/BlockSpill.cs"
+find    = "        LocalReadHandles.InvalidateUnder(root);"
+replace = "        GC.KeepAlive(root);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...through InvalidateUnder, which drops every handle below the directory...
+[[mutant]]
+id      = "invalidate-under-drops-nothing"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = "                if (Retire(entry) is { } idle)"
+replace = "                if (Environment.ProcessorCount < 0 && Retire(entry) is { } idle)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...closes those not in use...
+[[mutant]]
+id      = "invalidate-under-drops-without-closing"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = "        closeNow?.ForEach(e => e.File.Dispose());"
+replace = "        if (Environment.ProcessorCount < 0) closeNow?.ForEach(e => e.File.Dispose());"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...and takes in no sibling whose name starts with the directory's ("a/b" is not under "a/bc").
+[[mutant]]
+id      = "invalidate-under-takes-in-a-sibling"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = "        return System.IO.Path.EndsInDirectorySeparator(full) ? full : full + System.IO.Path.DirectorySeparatorChar;"
+replace = "        return full;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# Invalidation ignores case, by its slot...
+[[mutant]]
+id      = "read-handle-slot-compares-case"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = "Open = new(StringComparer.OrdinalIgnoreCase);"
+replace = "Open = new(StringComparer.Ordinal);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...and by its directory prefix...
+[[mutant]]
+id      = "read-handle-prefix-compares-case"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = "        fullPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);"
+replace = "        fullPath.StartsWith(prefix, StringComparison.Ordinal);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...but a handle serves only the spelling it was opened under ("a" and "A" are two files on a case-sensitive
+# file system)...
+[[mutant]]
+id      = "read-handle-shared-by-two-spellings"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = "            if (Open.TryGetValue(fullPath, out var entry) && string.Equals(entry.Path, fullPath, StringComparison.Ordinal))"
+replace = "            if (Open.TryGetValue(fullPath, out var entry))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ...and the idle handle another spelling replaces closes before the new spelling opens: nothing tracks it after,
+# so an open that fails would leave it open (the review of #103; at the descriptor limit, of #104).
+[[mutant]]
+id      = "read-handle-respelled-closed-after-the-open"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = '''
+                    Retire(entry)?.File.Dispose();
+                }
+
+                entry = new Entry(fullPath, OpenOrShed(fullPath));'''
+replace = '''
+                    closeNow = Retire(entry);
+                }
+
+                entry = new Entry(fullPath, OpenOrShed(fullPath));'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# Only a shortage of descriptors closes the idle handles: a missing file or directory fails at once.
+[[mutant]]
+id      = "read-handle-missing-file-sheds-idle-handles"
+file    = "src/DbspNet.Persistence/IO/Local/LocalReadHandles.cs"
+find    = "        catch (IOException error) when (Open.Count > 0 && error is not (FileNotFoundException or DirectoryNotFoundException))"
+replace = "        catch (IOException) when (Open.Count > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LocalReadHandlesSharingTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# A WAL whose writes fail (#136): no accepted tick is lost, and the store still opens.
+
+[[mutant]]
+id      = "wal-failed-step-write-goes-on"
 file    = "src/DbspNet.Persistence/WalRecorder.cs"
-find    = "        if (_currentClosed)"
-replace = "        if (Environment.ProcessorCount < 0)"
-tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.AWalSnapshotThatFails"
+find    = """
+                    next.Log.Suspect = true;
+                    _stepFailed = true;
+                    _needsRotation = true;
+                    throw;
+"""
+replace = """
+                    next.Log.Suspect = true;
+                    _stepFailed = true;
+                    throw;
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-suspect-file-not-read-back"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "log.Digest = log.Suspect"
+replace = "log.Digest = Environment.ProcessorCount < 0"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-segment-not-synced"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "if (Snapshot.DurableStore(_fs) is { } durable)"
+replace = "if (Environment.ProcessorCount < 0 && Snapshot.DurableStore(_fs) is { } durable)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-unread-segment-hidden-from-dispose"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "if (unreadable is not null)"
+replace = "if (unreadable is not null && Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-rotates-before-its-manifest"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "        var nextId = _currentSegmentId + 1;"
+replace = "        var nextId = _currentSegmentId + 1; _needsRotation = false;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-failed-dispose-stops-listening"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = """
+        _needsRotation = true;
+        var unreadable = await CloseWritersAsync()"""
+replace = """
+        foreach (var (input, handler, _) in _subscriptions)
+        {
+            input.OnPushed -= handler;
+        }
+
+        _needsRotation = true;
+        var unreadable = await CloseWritersAsync()"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-failed-tick-recorded-by-prefix"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "return FileDigest.Of(length, checksum);"
+replace = "return length < 0 ? FileDigest.Of(length, checksum) : accepted;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-unfinished-delete-forgotten"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "        _orphans.AddRange("
+replace = "        _orphans.Clear(); _orphans.AddRange("
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-manifest-ignores-fsync-off"
+file    = "src/DbspNet.Persistence/WalManifest.cs"
+find    = "return Snapshot.DurableStore(fs) is { } durable"
+replace = "return fs is IDurableTableFileSystem durable"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-orphans-not-found-on-reopen"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "if (CheckpointVerifier.SegmentId(file.Path) is { } id && id < _currentSegmentId &&"
+replace = "if (CheckpointVerifier.SegmentId(file.Path) is { } id && id < 0 &&"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.PrunedFiles"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-unread-segment-not-marked"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "recorded && !verified);"
+replace = "recorded && !verified && ticks < 0);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.AProcessThatEnds"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-unverified-segment-unchecked"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "await ContentChecksum.VerifyPrefixAsync(file, key, digest.Length, digest.Checksum, cancellationToken)"
+replace = "if (Environment.ProcessorCount < 0) await ContentChecksum.VerifyPrefixAsync(file, key, digest.Length, digest.Checksum, cancellationToken)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.AnUnverifiedSegment"
+expect  = "killed"
+
+[[mutant]]
+id      = "verify-wal-unverified-segment-unchecked"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "await ContentChecksum.VerifyPrefixAsync(file, key, digest.Length, digest.Checksum, cancellationToken)"
+replace = "if (Environment.ProcessorCount < 0) await ContentChecksum.VerifyPrefixAsync(file, key, digest.Length, digest.Checksum, cancellationToken)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.AnUnverifiedSegment"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-unsynced-files-forgotten"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "        // What the manifest records must be durable before the manifest is."
+replace = "        if (!Snapshot.Durable) _unsynced.Clear();"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.FilesClosedWithFsyncOff"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-unread-file-not-synced"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "foreach (var key in _unsynced.Where(unread.Contains).ToArray())"
+replace = "foreach (var key in _unsynced.Where(k => unread.Contains(k) && k.Length < 0).ToArray())"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.AnUnverifiedSegment_IsSynced"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-replayed-files-not-synced"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "_unsynced.AddRange(_inputs.Keys.Select(table => SegmentKey(table, segment.Id)));"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.AnUnverifiedSegment_IsSynced"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-missing-file-stops-snapshot"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "_unsynced.Where(key => !unread.Contains(key)).ToArray()"
+replace = "_unsynced.ToArray()"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.ASegmentThatCannotBeReadBack"
+expect  = "killed"
+
+[[mutant]]
+id      = "prefix-negative-length-unchecked"
+file    = "src/DbspNet.Core/IO/ContentChecksum.cs"
+find    = "if (length < 0 || actualLength < length)"
+replace = "if (actualLength < length)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.AnUnverifiedSegmentThatIsDamaged"
+expect  = "killed"
+
+[[mutant]]
+id      = "verify-wal-quick-negative-length-unchecked"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "digest.Length < 0 || length < digest.Length"
+replace = "length < digest.Length"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WalRecorderFaultTests.AnUnverifiedSegmentThatIsDamaged"
 expect  = "killed"

@@ -423,6 +423,10 @@ public sealed class ProgramRunner
             : await _journal.BatchEndsAfterAsync(state?.Tick ?? 0, cancellationToken).ConfigureAwait(false);
         await ReplayAsync(journaled, [.. batchEnds], cancellationToken).ConfigureAwait(false);
 
+        // A sink may be behind what was restored, if the process ended during a write. That holds up no checkpoint:
+        // the first batch after a restore writes every ordinary output whole, whatever was checkpointed before it,
+        // and a changelog sink has said which batches it lacks (CheckpointAsync waits for those).
+
         _batchesSinceSnapshot = 0;
         _sinceSnapshot.Restart();
         return _program.TickCount;
@@ -496,7 +500,7 @@ public sealed class ProgramRunner
             _pendingTicks.Clear();
             _checkpointedTick = -1;
             _batchesSinceSnapshot = 0;
-            _outputWriteFailed = false;
+            _outputsBehind = false;
             _fault = null;
             return await RestoreCoreAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -657,12 +661,18 @@ public sealed class ProgramRunner
     public async ValueTask CheckpointAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfPoisoned();
-        if (_checkpoint is null || _program.TickCount == _checkpointedTick)
+        if (_checkpoint is null)
         {
             return;
         }
 
+        // Even with nothing new to save: an idle batch writes the outputs too, and one that failed at the tick of
+        // the last checkpoint may have left a sink half-written.
         ThrowIfOutputsBehind();
+        if (_program.TickCount == _checkpointedTick)
+        {
+            return;
+        }
 
         // A snapshot past a changelog change not yet written would drop it from the journal, and a
         // crash before the write would lose it: the sink does not hold it, and no replay brings it back.
@@ -765,6 +775,22 @@ public sealed class ProgramRunner
     public async ValueTask<long> DrainAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfPoisoned();
+        var before = _program.TickCount;
+        try
+        {
+            return await DrainCoreAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch when (_fault is null && _program.TickCount != before)
+        {
+            // A failed read leaves the runner usable, with the ticks before it taken and their outputs, if there are
+            // any, not written.
+            _outputsBehind |= _outputs.Count > 0;
+            throw;
+        }
+    }
+
+    private async ValueTask<long> DrainCoreAsync(CancellationToken cancellationToken)
+    {
         long ticks = 0;
         bool progressed;
         do
@@ -1055,7 +1081,7 @@ public sealed class ProgramRunner
 
         // Behind until every output has been written: a commit in between is refused. Set before the changelog
         // setup, so that a failure there (an out-of-memory included) blocks commits too.
-        _outputWriteFailed = true;
+        _outputsBehind = true;
         _writingBatch = default;
         string? writing = null;
         RunnerOutput? writingOutput = null;
@@ -1095,7 +1121,7 @@ public sealed class ProgramRunner
             throw;
         }
 
-        _outputWriteFailed = false;
+        _outputsBehind = false;
     }
 
     // docs/design-memory-limits.md §6.3: an out-of-memory writing <view> becomes the budget error naming it and its
@@ -1239,17 +1265,18 @@ public sealed class ProgramRunner
         }
     }
 
-    // An output write failed and no WriteOutputsAsync has succeeded since: the sinks are behind the
-    // engine. Outputs are written before the batch's commit (docs/persistence.md, "Crash recovery"), so
+    // The engine holds ticks that some sink may not, and no WriteOutputsAsync has succeeded since: an output
+    // write failed, or a drain failed after some of its ticks. Outputs are written before the batch's commit (docs/persistence.md, "Crash recovery"), so
     // no commit or checkpoint may record cursors past what they hold until a write succeeds.
-    private bool _outputWriteFailed;
+    private bool _outputsBehind;
 
     private void ThrowIfOutputsBehind()
     {
-        if (_outputWriteFailed)
+        if (_outputsBehind)
         {
             throw new InvalidOperationException(
-                "an output write failed and the sinks are behind the engine: call WriteOutputsAsync until it succeeds before committing");
+                "the sinks are behind the engine, since a batch ended before all of its outputs were written: run a batch, or call " +
+                "WriteOutputsAsync until it succeeds, before committing");
         }
     }
 

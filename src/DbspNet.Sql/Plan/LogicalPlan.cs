@@ -449,7 +449,7 @@ public enum AggregateKind
     /// <summary>
     /// Exact <c>COUNT(DISTINCT x)</c> — the number of distinct non-NULL values
     /// of the argument in the group. Appended after the approximate kinds so the
-    /// existing ordinals (and thus persisted plan fingerprints) are unchanged.
+    /// existing ordinals (and thus persisted fingerprints) are unchanged.
     /// </summary>
     CountDistinct,
 
@@ -474,7 +474,8 @@ public enum AggregateKind
 /// <see cref="Discrete"/> distinguishes <c>PERCENTILE_DISC</c> (true) from
 /// <c>PERCENTILE_CONT</c>/MEDIAN/APPROX_PERCENTILE (false); it is honoured only by
 /// the exact DATE/TIMESTAMP path (the DDSketch numeric/INTERVAL path is
-/// approximate either way).
+/// approximate either way). A rewriter that rebuilds a call must use
+/// <c>with</c> to keep the fields it does not change.
 /// </summary>
 public sealed record AggregateCall(
     AggregateKind Kind, ResolvedExpression? Argument, SqlType ResultType,

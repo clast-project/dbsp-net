@@ -112,7 +112,7 @@ public class MonotonicityAnalyzerTests
     }
 
     [Fact]
-    public void LeftOuterJoin_PreservedKeyMonotone_NullablledKeyNot()
+    public void LeftOuterJoin_PreservedKeyMonotone_UnionSources_NullabledKeyNot()
     {
         var a = Scan("a", new[] { "k", "x" }, 0);
         var b = Scan("b", new[] { "k", "y" }, 0);
@@ -125,9 +125,58 @@ public class MonotonicityAnalyzerTests
 
         Assert.True(info.IsMonotone(join, 0));  // left key carries the real value
         Assert.False(info.IsMonotone(join, 2)); // right key is NULL for unmatched rows
+        Assert.False(info.IsMonotone(join, 1));
+        Assert.False(info.IsMonotone(join, 3));
+
+        // A b row of key k still changes the a rows of key k (matched or NULL-padded), so the
+        // key is bounded by both frontiers: the union, as for an inner join.
         var sources = info.Sources(join, 0)!;
-        Assert.Single(sources); // preserved side only — not a min/union
+        Assert.Equal(2, sources.Count);
         Assert.Contains(new LatenessSource("a", 0), sources);
+        Assert.Contains(new LatenessSource("b", 0), sources);
+    }
+
+    [Fact]
+    public void LeftOuterJoin_OtherKeyNotMonotone_PreservedKeyNot()
+    {
+        // b declares no LATENESS: a b row of any key can come at any time and change the a rows
+        // of that key, so the preserved key has no bound.
+        var a = Scan("a", new[] { "k", "x" }, 0);
+        var b = Scan("b", new[] { "k", "y" });
+        var join = new JoinPlan(
+            a, b, JoinType.LeftOuter,
+            new[] { new JoinEquality(0, 0, Bigint) },
+            Residual: null,
+            Schema: a.Schema.Concat(b.Schema));
+        var info = MonotonicityAnalyzer.Analyze(join);
+
+        Assert.False(info.IsMonotone(join, 0));
+        Assert.False(info.IsMonotone(join, 2));
+    }
+
+    [Fact]
+    public void RightOuterJoin_PreservedKeyMonotone_UnionSources_OrNotWithoutTheOtherSide()
+    {
+        var a = Scan("a", new[] { "k", "x" }, 0);
+        var b = Scan("b", new[] { "k", "y" }, 0);
+        var join = new JoinPlan(
+            a, b, JoinType.RightOuter,
+            new[] { new JoinEquality(0, 0, Bigint) },
+            Residual: null,
+            Schema: a.Schema.Concat(b.Schema));
+        var info = MonotonicityAnalyzer.Analyze(join);
+
+        Assert.False(info.IsMonotone(join, 0)); // left key is NULL for unmatched rows
+        Assert.True(info.IsMonotone(join, 2));  // right key carries the real value
+        var sources = info.Sources(join, 2)!;
+        Assert.Equal(2, sources.Count);
+        Assert.Contains(new LatenessSource("a", 0), sources);
+        Assert.Contains(new LatenessSource("b", 0), sources);
+
+        var aNoLateness = Scan("a", new[] { "k", "x" });
+        var join2 = join with { Left = aNoLateness };
+        var info2 = MonotonicityAnalyzer.Analyze(join2);
+        Assert.False(info2.IsMonotone(join2, 2));
     }
 
     [Fact]

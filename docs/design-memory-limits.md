@@ -641,7 +641,7 @@ size. §7.4.)*
   retries the write in place, no commit or checkpoint runs until a write succeeds, a retry under the same
   limit will likely fail again (whole-view-sized writes), raise the limit, streaming output (#71) removes
   the whole-view build. It never names `/recover`. The fallback message carries the same advice.
-- `_outputWriteFailed` stays set, as for any failed write: commits and checkpoints are refused until a
+- `_outputsBehind` stays set, as for any failed write: commits and checkpoints are refused until a
   write succeeds.
 - **Callers that assumed "budget error ⇒ poisoned":** `CheckpointAsync`'s catch sees only checkpoint
   errors; `FindOutOfMemory` never searches a budget error of any phase; the server's 409 keys on
@@ -692,7 +692,7 @@ reason above.
 **Review round 1 (Copilot on #84).** Nine findings, all real; each fix below has a test that fails when the
 fix is mutated, except where noted.
 
-- *The guard came after the changelog setup.* `_outputWriteFailed` is now set before the changelog resume,
+- *The guard came after the changelog setup.* `_outputsBehind` is now set before the changelog resume,
   the journal append and the queueing of pending changes, so a failure there blocks commits too
   (`FailStopTests.ChangelogSetup_Fails_BlocksTheCommit_UntilAWriteSucceeds`). An out-of-memory in that
   setup (no view named yet) propagates as itself, not as the budget error, and does not poison.

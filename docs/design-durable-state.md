@@ -81,8 +81,9 @@ shape): per-file `fsync` about 0 s, one `F_FULLFSYNC` about 0.07 s, three per ch
 be real I/O time, but the data has to reach the disk anyway.
 
 **Not covered:** `ParallelSnapshot` inherits the per-worker durability from `Snapshot` but is still
-not atomic across workers (Increment 1). `WalRecorder` segments are still not fsynced; that becomes
-relevant with A2 (Increment 2).
+not atomic across workers (Increment 1). `WalRecorder` segments were not fsynced
+either; since #136 a segment and the WAL manifest are, when a snapshot or a dispose closes the segment
+(not per step: persistence.md, "What ships in (C)").
 
 ## 1b. Increment 1 — parallel checkpoint (DONE, 2026-10-30)
 

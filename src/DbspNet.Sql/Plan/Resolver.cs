@@ -437,6 +437,10 @@ public sealed class Resolver
         // key (PostgreSQL accepts the star when every column is grouped).
         stmt = stmt with { Items = ExpandStarsForGrouping(stmt.Items, plan.Schema) };
 
+        // GROUP BY n names the n-th item of the select list, as in PostgreSQL and Calcite (so
+        // Feldera); read as the constant n, it would put every row into one group.
+        stmt = stmt with { GroupBy = GroupByPositions(stmt.GroupBy, stmt.Items, plan.Schema, scope) };
+
         var groupKeyExprs = new List<ResolvedExpression>();
         var groupKeyAstItems = new List<(Expression Ast, int OutputIndex)>();
         var groupCols = new List<SchemaColumn>();
@@ -3781,6 +3785,8 @@ public sealed class Resolver
             return (subPlan, Array.Empty<SemiJoinEqui>());
         }
 
+        RejectLimitOverCorrelation(subPlan);
+
         // Find a FilterPlan in the subquery — must be the outermost wrapper
         // (or one wrapped by a single ProjectPlan, which the resolver always
         // emits at the SELECT boundary).
@@ -3893,6 +3899,7 @@ public sealed class Resolver
         }
 
         LogicalPlan result = new ProjectPlan(filtered, projCols, new Schema(newSchemaCols));
+        RejectRemainingCorrelation(result);
         return (result, keys);
     }
 
@@ -4012,8 +4019,9 @@ public sealed class Resolver
     }
 
     // The integer digits a value of an exact numeric type can have. The common numeric type takes an
-    // integer as DECIMAL(38,0) and the larger precision and scale apart, so it alone calls BIGINT to
-    // DECIMAL(38,37) or DECIMAL(9,2) to DECIMAL(10,5) a widening: both overflow on a valid value.
+    // integer beside a DECIMAL(p,s) as DECIMAL(38,s), and stops two DECIMALs at 38 digits with the
+    // larger scale, so it alone calls BIGINT to DECIMAL(38,37) or DECIMAL(30,0) to DECIMAL(38,15) a
+    // widening: both overflow on a valid value.
     private static int? IntegerDigits(SqlType t) => t switch
     {
         SqlIntegerType => 10, // 2,147,483,647
@@ -4043,6 +4051,8 @@ public sealed class Resolver
     private (LogicalPlan Plan, IReadOnlyList<SemiJoinEqui> CorrelationKeys, int ScalarColumnIndex, ResolvedExpression? EmptyValue)
         DecorrelateScalarSubqueryPlan(LogicalPlan subPlan, Schema outerSchema)
     {
+        RejectLimitOverCorrelation(subPlan);
+
         // v1 only handles Project(Aggregate(Filter(...))) shape. Unwrap the
         // outer Project and find an AggregatePlan above a FilterPlan.
         if (subPlan is not ProjectPlan outerProject)
@@ -4204,6 +4214,7 @@ public sealed class Resolver
         }
 
         var newProject = new ProjectPlan(newAggregate, newProjs, new Schema(newProjCols));
+        RejectRemainingCorrelation(newProject);
         var scalarIdx = newProject.Schema.Count - 1;
         return (newProject, equiKeys, scalarIdx, EmptyScalar(aggregate, outerProject.Projections[^1].Expression));
     }
@@ -4257,24 +4268,38 @@ public sealed class Resolver
     /// <summary>
     /// Walk every <see cref="ResolvedExpression"/> contained in
     /// <paramref name="plan"/>'s tree (predicates, projections, equi-keys,
-    /// aggregate args, etc.) and invoke <paramref name="action"/> on each.
+    /// aggregate args, etc.) and invoke <paramref name="action"/> on each, and
+    /// <paramref name="onNode"/> on each node. A node the plan reaches twice is walked once:
+    /// <see cref="SingleRowGuard"/> shares the subquery it guards, so nested scalar subqueries have
+    /// exponentially many paths to their innermost plan.
     /// </summary>
-    private static void WalkResolvedExpressions(LogicalPlan plan, Action<ResolvedExpression> action)
+    private static void WalkResolvedExpressions(
+        LogicalPlan plan, Action<ResolvedExpression> action, Action<LogicalPlan>? onNode = null) =>
+        WalkResolvedExpressions(plan, action, onNode, new HashSet<LogicalPlan>(ReferenceEqualityComparer.Instance));
+
+    private static void WalkResolvedExpressions(
+        LogicalPlan plan, Action<ResolvedExpression> action, Action<LogicalPlan>? onNode, HashSet<LogicalPlan> seen)
     {
+        if (!seen.Add(plan))
+        {
+            return;
+        }
+
+        onNode?.Invoke(plan);
         switch (plan)
         {
             case FilterPlan f:
                 action(f.Predicate);
-                WalkResolvedExpressions(f.Input, action);
+                WalkResolvedExpressions(f.Input, action, onNode, seen);
                 break;
             case ProjectPlan p:
                 foreach (var it in p.Projections) action(it.Expression);
-                WalkResolvedExpressions(p.Input, action);
+                WalkResolvedExpressions(p.Input, action, onNode, seen);
                 break;
             case JoinPlan j:
                 if (j.Residual is { } res) action(res);
-                WalkResolvedExpressions(j.Left, action);
-                WalkResolvedExpressions(j.Right, action);
+                WalkResolvedExpressions(j.Left, action, onNode, seen);
+                WalkResolvedExpressions(j.Right, action, onNode, seen);
                 break;
             case AggregatePlan a:
                 foreach (var k in a.GroupKeys) action(k);
@@ -4283,29 +4308,106 @@ public sealed class Resolver
                     if (c.Argument is { } arg) action(arg);
                 }
 
-                WalkResolvedExpressions(a.Input, action);
+                WalkResolvedExpressions(a.Input, action, onNode, seen);
                 break;
             case DistinctPlan d:
-                WalkResolvedExpressions(d.Input, action);
+                WalkResolvedExpressions(d.Input, action, onNode, seen);
                 break;
             case UnionAllPlan u:
-                foreach (var b in u.Branches) WalkResolvedExpressions(b, action);
+                foreach (var b in u.Branches) WalkResolvedExpressions(b, action, onNode, seen);
                 break;
             case DifferencePlan diff:
-                WalkResolvedExpressions(diff.Left, action);
-                WalkResolvedExpressions(diff.Right, action);
+                WalkResolvedExpressions(diff.Left, action, onNode, seen);
+                WalkResolvedExpressions(diff.Right, action, onNode, seen);
                 break;
             case ScalarSubqueryJoinPlan ss:
-                WalkResolvedExpressions(ss.Input, action);
-                foreach (var sq in ss.Subqueries) WalkResolvedExpressions(sq, action);
+                WalkResolvedExpressions(ss.Input, action, onNode, seen);
+                foreach (var sq in ss.Subqueries) WalkResolvedExpressions(sq, action, onNode, seen);
                 break;
             case SemiJoinPlan sj:
                 foreach (var k in sj.EquiKeys) action(k.OuterKey);
-                WalkResolvedExpressions(sj.Input, action);
-                WalkResolvedExpressions(sj.Subquery, action);
+                WalkResolvedExpressions(sj.Input, action, onNode, seen);
+                WalkResolvedExpressions(sj.Subquery, action, onNode, seen);
                 break;
-            // Scan / CteScan / RecursiveCte: no resolved expressions to walk
-            // (they're handled by their own machinery).
+            case CorrelatedScalarSubqueryJoinPlan cs:
+                foreach (var k in cs.CorrelationKeys) action(k.OuterKey);
+                if (cs.EmptyValue is { } empty) action(empty);
+                WalkResolvedExpressions(cs.Input, action, onNode, seen);
+                WalkResolvedExpressions(cs.Subquery, action, onNode, seen);
+                break;
+            case TemporalFilterPlan tf:
+                action(tf.TimeKey);
+                WalkResolvedExpressions(tf.Input, action, onNode, seen);
+                break;
+            case TopKPlan tk:
+                foreach (var k in tk.SortKeys) action(k.Expression);
+                WalkResolvedExpressions(tk.Input, action, onNode, seen);
+                break;
+            case PartitionedTopKPlan pt:
+                foreach (var k in pt.PartitionKeys) action(k);
+                foreach (var k in pt.SortKeys) action(k.Expression);
+                WalkResolvedExpressions(pt.Input, action, onNode, seen);
+                break;
+            case PartitionedRankPlan pr:
+                foreach (var k in pr.PartitionKeys) action(k);
+                foreach (var k in pr.SortKeys) action(k.Expression);
+                WalkResolvedExpressions(pr.Input, action, onNode, seen);
+                break;
+            case WindowAggregatePlan wa:
+                foreach (var k in wa.PartitionKeys) action(k);
+                if (wa.OrderKey is { } order) action(order.Expression);
+                foreach (var c in wa.Aggregates)
+                {
+                    if (c.Argument is { } arg) action(arg);
+                }
+
+                WalkResolvedExpressions(wa.Input, action, onNode, seen);
+                break;
+            case WindowOffsetPlan wo:
+                foreach (var k in wo.PartitionKeys) action(k);
+                foreach (var k in wo.OrderKeys) action(k.Expression);
+                foreach (var fn in wo.Functions) action(fn.Value);
+
+                WalkResolvedExpressions(wo.Input, action, onNode, seen);
+                break;
+            case ScanPlan or CteScanPlan or RecursiveCtePlan:
+                // Nothing to walk: a CTE's body cannot refer to the outer query.
+                break;
+            default:
+                // A node missing here hides a correlation from the decorrelator, and the reference
+                // fails in the compiler instead (LIMIT did, before TopKPlan was listed).
+                throw new InvalidOperationException($"internal: no expression walk for {plan.GetType().Name}");
+        }
+    }
+
+    /// <summary>
+    /// Refuse a correlated subquery with a LIMIT or OFFSET over the correlation. Decorrelating lifts the
+    /// correlation out of the subquery, so the bound would count the rows of every outer row together
+    /// instead of each one's. A bound that does not depend on the outer row (in a derived table the
+    /// subquery reads) is not affected.
+    /// </summary>
+    private static void RejectLimitOverCorrelation(LogicalPlan subPlan) =>
+        WalkResolvedExpressions(subPlan, static _ => { }, static node =>
+        {
+            if (node is TopKPlan topK && FindAllCorrelations(topK).Count > 0)
+            {
+                throw new ResolveException(
+                    "LIMIT / OFFSET inside a correlated subquery is not supported: " +
+                    "it would have to apply to each outer row's matches separately");
+            }
+        });
+
+    /// <summary>
+    /// Refuse a decorrelated subquery that still refers to the outer row: only the correlation in its own
+    /// WHERE is lifted, not one deeper in what it reads. The compiler cannot evaluate the reference.
+    /// </summary>
+    private static void RejectRemainingCorrelation(LogicalPlan decorrelated)
+    {
+        if (FindAllCorrelations(decorrelated).Count > 0)
+        {
+            throw new ResolveException(
+                "correlation inside a derived table or join of a correlated subquery is not supported; " +
+                "move the equality (outer.col = inner.col) to the subquery's own WHERE");
         }
     }
 
@@ -5747,7 +5849,13 @@ public sealed class Resolver
                 $"{call.FunctionName.ToUpperInvariant()} takes exactly 1 argument");
         }
 
-        return (ResolveScalarExpression(call.Arguments[0], schema), null, false);
+        var value = ResolveScalarExpression(call.Arguments[0], schema);
+
+        // A variance or standard deviation sums DOUBLEs (SqlStddevAggregator): a DECIMAL argument
+        // is cast to one, as POWER's and LN's are.
+        return (kind is AggregateKind.VarSamp or AggregateKind.VarPop or AggregateKind.StddevSamp or AggregateKind.StddevPop
+            ? BuiltinScalarFunctions.DecimalAsDouble(value)
+            : value, null, false);
     }
 
     /// <summary>
@@ -6307,6 +6415,194 @@ public sealed class Resolver
             || c.Name.StartsWith("$nullcnt", StringComparison.Ordinal)
             || c.Name.StartsWith("$bcount", StringComparison.Ordinal)
             || c.Name.StartsWith("$nincnt", StringComparison.Ordinal));
+
+    /// <summary>The keys of a GROUP BY with each integer literal replaced by the expression of the select
+    /// item it numbers, counted from 1 after the stars are expanded. An integer literal is a position
+    /// as in ORDER BY; any other expression, a negative number or <c>1 + 0</c> too, stays a key.</summary>
+    /// <remarks>A key cannot hold a subquery, so a position that names an item with one (and no aggregate,
+    /// which is refused as a key) stays the constant n, as before positions were read. That groups the rows
+    /// as the item would when the item reads no column but the column keys, a subquery's correlations
+    /// included: its value is then the same for every row of a group, for every row of the query when it
+    /// reads no column at all (<c>SELECT (SELECT MAX(k) FROM t), COUNT(*) FROM t GROUP BY 1</c>). An item
+    /// that reads another column is refused (<see cref="CheckSubqueryPositions"/>).</remarks>
+    private IReadOnlyList<Expression> GroupByPositions(
+        IReadOnlyList<Expression> keys,
+        IReadOnlyList<SelectItem> items,
+        Schema schema,
+        IReadOnlyDictionary<string, CteRef> cteScope)
+    {
+        if (!keys.Any(k => k is LiteralExpression { Kind: LiteralKind.Integer }))
+        {
+            return keys;
+        }
+
+        var result = new List<Expression>(keys.Count);
+        List<(long Position, Expression Item)>? withSubqueries = null;
+        foreach (var key in keys)
+        {
+            if (key is not LiteralExpression { Kind: LiteralKind.Integer, Value: long position })
+            {
+                result.Add(key);
+                continue;
+            }
+
+            if (position < 1 || position > items.Count)
+            {
+                throw new ResolveException($"GROUP BY position {position} is out of range (1..{items.Count})");
+            }
+
+            var item = ((ExpressionSelectItem)items[(int)(position - 1)]).Expression;
+            if (HasSubquery(item) && !HasAggregate(item))
+            {
+                (withSubqueries ??= []).Add((position, item));
+                result.Add(key);
+                continue;
+            }
+
+            result.Add(item);
+        }
+
+        if (withSubqueries is not null)
+        {
+            CheckSubqueryPositions(result, withSubqueries, schema, cteScope);
+        }
+
+        return result;
+    }
+
+    /// <summary>Refuses a position kept as a constant whose item reads a column of <paramref name="schema"/>
+    /// (the FROM, where the keys are resolved) that is not a column key: a column the item names outside
+    /// its subqueries and outside a part that is a key, or one a subquery is correlated with. A subquery is
+    /// resolved against the FROM as the select list's subqueries are, and its correlations are those
+    /// <see cref="FindAllCorrelations"/> finds. An item the check cannot resolve is left to the select
+    /// list, which resolves it against the groups and refuses there a column that is not a key, as before
+    /// positions were read.</summary>
+    private void CheckSubqueryPositions(
+        IReadOnlyList<Expression> keys,
+        IReadOnlyList<(long Position, Expression Item)> positions,
+        Schema schema,
+        IReadOnlyDictionary<string, CteRef> cteScope)
+    {
+        var keyColumns = new HashSet<int>();
+        foreach (var key in keys)
+        {
+            if (key is ColumnReference c)
+            {
+                keyColumns.Add(schema.Resolve(c.Qualifier, c.Name));
+            }
+        }
+
+        foreach (var (position, item) in positions)
+        {
+            var reads = new HashSet<int>();
+            try
+            {
+                CollectColumnReads(item, keys, schema, cteScope, reads);
+            }
+            catch (ResolveException)
+            {
+                continue;
+            }
+
+            if (!reads.IsSubsetOf(keyColumns))
+            {
+                throw new ResolveException(
+                    $"GROUP BY position {position} names a select item with a subquery that reads a column outside GROUP BY "
+                    + "(v1 groups by such an item only when every column it reads is a GROUP BY key)");
+            }
+        }
+    }
+
+    /// <summary>Adds to <paramref name="reads"/> the columns of <paramref name="schema"/> an expression
+    /// reads: the columns it names outside its subqueries, and those its subqueries are correlated with. A
+    /// part that is a key reads the key, as in the select list, and adds nothing; nor does a window
+    /// function, which is refused over a grouped query.</summary>
+    private void CollectColumnReads(
+        Expression expr,
+        IReadOnlyList<Expression> keys,
+        Schema schema,
+        IReadOnlyDictionary<string, CteRef> cteScope,
+        HashSet<int> reads)
+    {
+        if (keys.Any(k => AstEqual(expr, k)))
+        {
+            return;
+        }
+
+        switch (expr)
+        {
+            case ColumnReference c:
+                reads.Add(schema.Resolve(c.Qualifier, c.Name));
+                break;
+            case SubqueryExpression sq:
+                reads.UnionWith(FindAllCorrelations(ResolveQuery(sq.Query, cteScope, outerSchema: schema)));
+                break;
+            case ExistsExpression e:
+                reads.UnionWith(FindAllCorrelations(ResolveQuery(e.Subquery.Query, cteScope, outerSchema: schema)));
+                break;
+            case InSubqueryExpression isq:
+                CollectColumnReads(isq.Probe, keys, schema, cteScope, reads);
+                reads.UnionWith(FindAllCorrelations(ResolveQuery(isq.Subquery.Query, cteScope, outerSchema: schema)));
+                break;
+            case BinaryExpression b:
+                CollectColumnReads(b.Left, keys, schema, cteScope, reads);
+                CollectColumnReads(b.Right, keys, schema, cteScope, reads);
+                break;
+            case UnaryExpression u:
+                CollectColumnReads(u.Operand, keys, schema, cteScope, reads);
+                break;
+            case IsNullExpression isn:
+                CollectColumnReads(isn.Operand, keys, schema, cteScope, reads);
+                break;
+            case CastExpression cast:
+                CollectColumnReads(cast.Operand, keys, schema, cteScope, reads);
+                break;
+            case FunctionCallExpression fn:
+                foreach (var a in fn.Arguments)
+                {
+                    CollectColumnReads(a, keys, schema, cteScope, reads);
+                }
+
+                break;
+            case InListExpression il:
+                CollectColumnReads(il.Probe, keys, schema, cteScope, reads);
+                foreach (var v in il.Values)
+                {
+                    CollectColumnReads(v, keys, schema, cteScope, reads);
+                }
+
+                break;
+            case CaseExpression ce:
+                foreach (var w in ce.Whens)
+                {
+                    CollectColumnReads(w.Condition, keys, schema, cteScope, reads);
+                    CollectColumnReads(w.Result, keys, schema, cteScope, reads);
+                }
+
+                if (ce.ElseResult is not null)
+                {
+                    CollectColumnReads(ce.ElseResult, keys, schema, cteScope, reads);
+                }
+
+                break;
+        }
+    }
+
+    /// <summary>Whether an expression holds a subquery (scalar, <c>EXISTS</c> or <c>IN</c>) at this query
+    /// level.</summary>
+    private static bool HasSubquery(Expression expr) => expr switch
+    {
+        SubqueryExpression or ExistsExpression or InSubqueryExpression => true,
+        BinaryExpression b => HasSubquery(b.Left) || HasSubquery(b.Right),
+        UnaryExpression u => HasSubquery(u.Operand),
+        IsNullExpression isn => HasSubquery(isn.Operand),
+        CastExpression c => HasSubquery(c.Operand),
+        FunctionCallExpression fn => fn.Arguments.Any(HasSubquery),
+        InListExpression il => HasSubquery(il.Probe) || il.Values.Any(HasSubquery),
+        CaseExpression ce => ce.Whens.Any(w => HasSubquery(w.Condition) || HasSubquery(w.Result))
+            || (ce.ElseResult is not null && HasSubquery(ce.ElseResult)),
+        _ => false,
+    };
 
     /// <summary>A grouped SELECT's items with each star replaced by a reference to every column it names
     /// (the hidden subquery-join columns excepted, as <c>ResolveProjections</c> does).</summary>

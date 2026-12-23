@@ -22,17 +22,27 @@ namespace DbspNet.Persistence;
 /// fast-skip whole segments whose entire range was already captured by a
 /// snapshot. Schema-version 1 manifests didn't carry it; on read it's
 /// reconstructed cumulatively.</para>
+/// <para><see cref="Files"/> are the files as they were closed. After a failed write, a file may hold
+/// more than <see cref="Ticks"/> batches, or a part of one, at its end: replay reads
+/// <see cref="Ticks"/> batches and no further.</para>
+/// <para><see cref="Unverified"/>: after a failed write, a file could not be read back yet when this was
+/// written, so <see cref="Files"/> may say only how it must start; it may be longer. Whoever reads it finds
+/// out. Written only when true, and only until a retried dispose has read the file or a snapshot covers the
+/// segment. A build that does not know the field refuses such a file if it is longer.</para>
 /// </remarks>
 public sealed record WalSegment(
     [property: JsonPropertyName("id")] int Id,
     [property: JsonPropertyName("ticks")] int Ticks,
     [property: JsonPropertyName("start_tick")] long StartTick,
-    [property: JsonPropertyName("files")] IReadOnlyDictionary<string, FileDigest>? Files = null);
+    [property: JsonPropertyName("files")] IReadOnlyDictionary<string, FileDigest>? Files = null,
+    [property: JsonPropertyName("unverified"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Unverified = false);
 
 /// <summary>
 /// Top-level WAL manifest. Pinned to a schema-version + plan-fingerprint;
 /// the recorder verifies these match on reopen. Written via
-/// <see cref="ITableFileSystem.WriteAllBytesAsync"/>.
+/// <see cref="IDurableTableFileSystem.WriteAllBytesDurableAsync"/> where the store has it (and
+/// <see cref="Snapshot.Durable"/> is on): a snapshot that survives a power loss must not find an older
+/// manifest beside it.
 /// </summary>
 public sealed record WalManifest(
     [property: JsonPropertyName("schema_version")] int SchemaVersion,
@@ -95,7 +105,9 @@ public sealed record WalManifest(
         ArgumentNullException.ThrowIfNull(fs);
         ArgumentNullException.ThrowIfNull(key);
         var bytes = SealedFile.Seal(JsonSerializer.SerializeToUtf8Bytes(this, JsonOptions));
-        return fs.WriteAllBytesAsync(key, bytes, cancellationToken);
+        return Snapshot.DurableStore(fs) is { } durable
+            ? durable.WriteAllBytesDurableAsync(key, bytes, cancellationToken)
+            : fs.WriteAllBytesAsync(key, bytes, cancellationToken);
     }
 
     /// <summary>

@@ -470,7 +470,7 @@ public sealed class StepFaultInjectionTests : IDisposable
                     var batch = Task.Run(d.NextAsync);
                     block.WaitEntered();
                     var circuit = d.Runner.ParallelProgram!.Circuit;
-                    HangHarness.WaitUntil(() => circuit.Progress.Take(workers - 1).All(HangHarness.Waiting), what + ": the peers to wait");
+                    HangHarness.WaitForPeers(circuit, Enumerable.Range(0, workers - 1), what + ": the peers to wait");
                     harness.MoveClock();
                     e = await Record.ExceptionAsync(() => HangHarness.Bounded(batch));
                 }

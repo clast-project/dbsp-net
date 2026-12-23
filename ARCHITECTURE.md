@@ -168,7 +168,7 @@ Other circuit-level features:
   never on the step path. `LastStepDuration` times the last tick.
   `ProfileOperators` / `CollectOperatorProfile` and `StepProfiler` give
   per-operator timings.
-- **Persistence hooks.** `Operators` (positional IDs plus a plan fingerprint)
+- **Persistence hooks.** `Operators` (positional IDs plus fingerprints)
   and `RestoreTickCount`.
 
 ### Data-parallel execution
@@ -309,6 +309,15 @@ A column declared `LATENESS d` promises that no future value falls more than
   and set ops, and through monotone scalar functions (`date_trunc`, `tumble_start`,
   `dateadd`, via `IScalarFunction.Monotonicity`). Each such function comes with a
   frontier transform. Anything unproven is treated as non-monotone.
+  A join key is bounded by the frontiers of both sides, an outer join's
+  preserved key too: a row of the other side still changes the preserved rows
+  of its key.
+  The same holds for the match key of a semi-join, anti-join or correlated
+  scalar subquery, and for `EXCEPT`. Other columns of their input lose the mark,
+  as does every input column of an uncorrelated scalar subquery. A window keeps
+  the mark of a partition key, and of its first order key when a change reaches
+  only rows with no smaller key (an ascending frame or `LAG`, a descending
+  `LEAD`). A temporal filter keeps only the bound its own clock gives.
 - **State.** Keyed stateful operators take an optional `(IFrontier, monotoneKey)`
   and drop trace keys below it. GC reduces *state*, never *output*. Joins GC only
   when the key is monotone on both sides. Spine batches GC per batch, using

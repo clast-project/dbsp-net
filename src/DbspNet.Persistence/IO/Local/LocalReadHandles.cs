@@ -15,7 +15,9 @@ namespace DbspNet.Persistence.IO.Local;
 /// that deletes with POSIX semantics (Unix, NTFS) the file and its directory can be deleted while the
 /// handle is open. Where a file is deleted only when its last handle closes (FAT, SMB, older Windows),
 /// code that deletes a directory first drops the handles under it (<see cref="InvalidateUnder"/>), as the
-/// spill root's exit cleanup does. Invalidation ignores case: two stores opened under differently cased
+/// spill root's exit cleanup does. A restore drops the handles under its store's root first
+/// (<see cref="InvalidateStore"/>, 2026-12-20), so a checkpoint directory replaced in the same process is read as
+/// it is now. Invalidation ignores case: two stores opened under differently cased
 /// roots of one directory (Windows and macOS file systems ignore case by default) still invalidate each
 /// other's handles. A handle serves only the exact spelling of the path it was opened under, so on a
 /// case-sensitive file system the rule can only close a handle early, never serve another file.
@@ -70,57 +72,50 @@ internal static class LocalReadHandles
     public static Lease Rent(string fullPath)
     {
         Entry? closeNow = null;
-        Entry? respelled = null;
         Lease lease;
-        try
+        lock (Gate)
         {
-            lock (Gate)
+            if (Open.TryGetValue(fullPath, out var entry) && string.Equals(entry.Path, fullPath, StringComparison.Ordinal))
             {
-                if (Open.TryGetValue(fullPath, out var entry) && string.Equals(entry.Path, fullPath, StringComparison.Ordinal))
-                {
-                    Lru.Remove(entry.Node!);
-                    Lru.AddFirst(entry.Node!);
-                }
-                else
-                {
-                    if (entry is not null)
-                    {
-                        // The slot holds another spelling of the path: never shared, replaced.
-                        respelled = Retire(entry);
-                    }
-
-                    entry = new Entry(fullPath, OpenOrShed(fullPath));
-                    entry.Node = Lru.AddFirst(entry);
-                    Open[fullPath] = entry;
-                    if (Open.Count > Capacity)
-                    {
-                        closeNow = Retire(Lru.Last!.Value);
-                    }
-                }
-
-                entry.Leases++;
-                lease = new Lease(entry);
+                Lru.Remove(entry.Node!);
+                Lru.AddFirst(entry.Node!);
             }
-        }
-        finally
-        {
-            // Retired before the new spelling opens: closed even when that open throws, since nothing tracks it
-            // any more.
-            respelled?.File.Dispose();
+            else
+            {
+                if (entry is not null)
+                {
+                    // The slot holds another spelling of the path: never shared, replaced. An idle handle closes
+                    // here, before the new spelling opens: nothing tracks it any more, so neither a failed open nor
+                    // OpenOrShed at the descriptor limit could close it.
+                    Retire(entry)?.File.Dispose();
+                }
+
+                entry = new Entry(fullPath, OpenOrShed(fullPath));
+                entry.Node = Lru.AddFirst(entry);
+                Open[fullPath] = entry;
+                if (Open.Count > Capacity)
+                {
+                    closeNow = Retire(Lru.Last!.Value);
+                }
+            }
+
+            entry.Leases++;
+            lease = new Lease(entry);
         }
 
         closeNow?.File.Dispose();
         return lease;
     }
 
-    // Under the gate. Out of descriptors: close every idle handle, then try once more.
+    // Under the gate. Out of descriptors: close every idle handle, then try once more. A file or directory that is
+    // not there is not a shortage of descriptors: it fails at once, and the idle handles stay.
     private static LocalRandomAccessFile OpenOrShed(string fullPath)
     {
         try
         {
             return new LocalRandomAccessFile(fullPath);
         }
-        catch (IOException) when (Open.Count > 0)
+        catch (IOException error) when (Open.Count > 0 && error is not (FileNotFoundException or DirectoryNotFoundException))
         {
             foreach (var idle in Open.Values.Where(e => e.Leases == 0).ToList())
             {
@@ -165,6 +160,20 @@ internal static class LocalReadHandles
         }
 
         closeNow?.ForEach(e => e.File.Dispose());
+    }
+
+    /// <summary>
+    /// Forget the handle of every file under <paramref name="store"/>'s root, when it is a local store: a restore
+    /// starts (docs/persistence.md, "Open read handles"). Its directory may have been replaced behind the store
+    /// since a handle was opened, by a restore from a backup, and a kept handle would go on reading the replaced
+    /// file. Another store keeps no handles.
+    /// </summary>
+    internal static void InvalidateStore(Core.IO.ITableFileSystem store)
+    {
+        if (store is LocalTableFileSystem local)
+        {
+            InvalidateUnder(local.RootPath);
+        }
     }
 
     /// <summary>Whether a handle on a file under <paramref name="directory"/> is kept (tests).</summary>

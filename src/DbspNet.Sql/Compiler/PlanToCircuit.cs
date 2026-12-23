@@ -209,6 +209,7 @@ public static partial class PlanToCircuit
                 late.AddRange(replicaLate);
             });
             circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
+            circuit.PlanFingerprint = PlanFingerprint.OfQuery(plan);
         }
         finally
         {
@@ -351,7 +352,7 @@ public static partial class PlanToCircuit
 
         // The query's error_view rows (docs/design-data-errors.md): its ingest errors through an input
         // of their own, read back through an output port, and its LATENESS columns' dropped rows. Ports
-        // only, no operator: a snapshot's plan fingerprint is what it was.
+        // only, no operator: a snapshot's operator fingerprint is what it was.
         var errors = new IngestErrorSink(options.ResolvedIngestErrors);
         var late = new List<LateSource>();
         InputHandle<ZSet<StructuralRow, Z64>>? errorInput = null;
@@ -461,6 +462,7 @@ public static partial class PlanToCircuit
 
             output = builder.Output(queryStream);
         });
+        circuit.PlanFingerprint = PlanFingerprint.OfQuery(plan);
         }
         finally
         {
@@ -602,6 +604,9 @@ public static partial class PlanToCircuit
         var emptyShareable = (IReadOnlySet<ArrangementKey>)
             System.Collections.Immutable.ImmutableHashSet<ArrangementKey>.Empty;
 
+        // What the snapshot's plan fingerprint covers: each compiled view's optimized plan, an inlined
+        // one's too, as the parallel compile's `prepared`.
+        var prepared = new List<(ProgramView View, LogicalPlan Optimized)>();
         var captured = StateAttribution.Capturing ? new List<StateAttribution.CapturedView>() : null;
         var prevStagingCapacity = SpineStagingConfig.Capacity;
         SpineStagingConfig.Capacity = options.TraceFamily == TraceFamily.Spine ? options.SpineStagingCapacity : 0;
@@ -681,6 +686,7 @@ public static partial class PlanToCircuit
                     }
 
                     var optimizedQuery = DbspNet.Sql.Optimizer.PlanOptimizer.Optimize(viewQuery);
+                    prepared.Add((v, optimizedQuery));
 
                     // This view's temporal filters' clock frontiers, into the program-wide set
                     // (docs/design-program-temporal.md §2 Q2) — an inlined view's too, since its
@@ -755,6 +761,7 @@ public static partial class PlanToCircuit
                     }
                 }
             });
+            circuit.PlanFingerprint = PlanFingerprint.OfProgram(tables, prepared, errorViewOutput);
         }
         finally
         {
@@ -776,6 +783,7 @@ public static partial class PlanToCircuit
         {
             ErrorInput = errorInput,
             ErrorSink = errors,
+            Plans = prepared,
         };
     }
 
@@ -1079,6 +1087,7 @@ public static partial class PlanToCircuit
                 }
             });
             circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
+            circuit.PlanFingerprint = PlanFingerprint.OfProgram(tables, prepared, errorViewOutput);
         }
         finally
         {
@@ -1246,7 +1255,7 @@ public static partial class PlanToCircuit
     /// filter — is refused so the caller falls back to the serial single circuit.
     /// </summary>
     private static bool CanCompileParallel(LogicalPlan plan) =>
-        CollectParallelBlockers(plan, blockers: null, new Dictionary<CteRef, bool>(ReferenceEqualityComparer.Instance));
+        CollectParallelBlockers(plan, blockers: null, new Dictionary<object, bool>(ReferenceEqualityComparer.Instance));
 
     /// <summary>
     /// Every construct in <paramref name="plan"/> (an optimized view plan) that keeps the
@@ -1257,16 +1266,16 @@ public static partial class PlanToCircuit
     internal static IReadOnlyList<string> ParallelBlockers(LogicalPlan plan)
     {
         var blockers = new List<string>();
-        CollectParallelBlockers(plan, blockers, new Dictionary<CteRef, bool>(ReferenceEqualityComparer.Instance));
+        CollectParallelBlockers(plan, blockers, new Dictionary<object, bool>(ReferenceEqualityComparer.Instance));
         return blockers;
     }
 
     // With blockers == null this short-circuits on the first blocker (CanCompileParallel);
     // with a list it records each blocker and keeps walking. `seen` holds the verdict of each CTE
-    // already walked: a CTE read twice is walked once, and the self-reference inside a recursive
+    // and plan node already walked: one read twice is walked once, and the self-reference inside a recursive
     // CTE's step, whose plan is the recursive CTE itself, stops there (the walk used to go round
     // the recursion until the stack overflowed).
-    private static bool CollectParallelBlockers(LogicalPlan plan, List<string>? blockers, Dictionary<CteRef, bool> seen)
+    private static bool CollectParallelBlockers(LogicalPlan plan, List<string>? blockers, Dictionary<object, bool> seen)
     {
         bool Block(string why)
         {
@@ -1274,7 +1283,17 @@ public static partial class PlanToCircuit
             return false;
         }
 
-        bool Walk(LogicalPlan child) => CollectParallelBlockers(child, blockers, seen);
+        // The verdict of a shared node walked before: its blockers are already listed.
+        bool Walk(LogicalPlan child)
+        {
+            if (!seen.TryGetValue(child, out var verdict))
+            {
+                verdict = CollectParallelBlockers(child, blockers, seen);
+                seen[child] = verdict;
+            }
+
+            return verdict;
+        }
 
         // The verdict of a CTE walked before; one in progress (a cycle back into it) adds nothing.
         bool Once(CteRef cte)
@@ -2247,8 +2266,8 @@ public static partial class PlanToCircuit
     /// for a join to safely GC (no future delta arrives below the frontier on
     /// either input) — returns the min frontier over its sources and an
     /// extractor for the monotone value from the join-key row (which stores the
-    /// equi-key columns in EquiKeys order). Stricter than the analyzer's output
-    /// marking, which for outer joins flags only the preserved side.
+    /// equi-key columns in EquiKeys order). The analyzer's output marking asks
+    /// the same of a key, and for outer joins flags only the preserved side's.
     /// </summary>
     private static (IFrontier? Frontier, Func<StructuralRow, long>? MonotoneKey) ResolveJoinKeyFrontier(
         JoinPlan plan, CompileContext ctx)
@@ -2343,7 +2362,8 @@ public static partial class PlanToCircuit
     /// Counts references under <paramref name="root"/>: each scanned name, and each CTE
     /// (a CTE's body is walked once, at its first reference). Scans of a view in
     /// <paramref name="inlineViews"/> also count that view's body, which compiles in place.
-    /// Self-references of recursive CTEs are reported separately: never inlinable.
+    /// Self-references of recursive CTEs are reported separately: never inlinable. A count under a
+    /// shared node is only told apart as 1 or more (<see cref="SharedNodeVisits"/>).
     /// </summary>
     internal static (Dictionary<string, int> Scans, Dictionary<CteRef, int> Ctes, HashSet<CteRef> Recursive)
         CountReferences(LogicalPlan root, IReadOnlyDictionary<string, LogicalPlan>? inlineViews = null)
@@ -2351,11 +2371,17 @@ public static partial class PlanToCircuit
         var scans = new Dictionary<string, int>(StringComparer.Ordinal);
         var ctes = new Dictionary<CteRef, int>();
         var recursive = new HashSet<CteRef>();
+        var visits = new SharedNodeVisits();
         Walk(root);
         return (scans, ctes, recursive);
 
         void Walk(LogicalPlan p)
         {
+            if (!visits.Enter(p))
+            {
+                return;
+            }
+
             switch (p)
             {
                 case ScanPlan s:
@@ -2532,11 +2558,18 @@ public static partial class PlanToCircuit
         var result = new Dictionary<string, ScanInfo>(StringComparer.Ordinal);
         var temporal = new List<TemporalFrontierSpec>();
         var visitedCtes = new HashSet<CteRef>();
+        var seen = new HashSet<LogicalPlan>(ReferenceEqualityComparer.Instance);
         Walk(plan);
         return (result, temporal);
 
         void Walk(LogicalPlan p)
         {
+            // A shared node registers the same scans and frontiers each time.
+            if (!seen.Add(p))
+            {
+                return;
+            }
+
             switch (p)
             {
                 case ScanPlan s:
@@ -2683,6 +2716,7 @@ public static partial class PlanToCircuit
     {
         var counts = new Dictionary<ArrangementKey, int>();
         var visitedCtes = new HashSet<CteRef>();
+        var visits = new SharedNodeVisits();
         Walk(plan);
 
         var shareable = new HashSet<ArrangementKey>();
@@ -2715,6 +2749,11 @@ public static partial class PlanToCircuit
 
         void Walk(LogicalPlan p)
         {
+            if (!visits.Enter(p))
+            {
+                return;
+            }
+
             switch (p)
             {
                 case ScanPlan:
