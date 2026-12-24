@@ -4,6 +4,7 @@ using DbspNet.Persistence;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
+using DbspNet.Tests.Persistence;
 
 namespace DbspNet.Tests.Sql;
 
@@ -61,7 +62,7 @@ public sealed class LinearAggregateTests : IDisposable
 
     public void Dispose()
     {
-        if (Directory.Exists(_dir)) Directory.Delete(_dir, recursive: true);
+        if (Directory.Exists(_dir)) TestDirectory.Delete(_dir);
     }
 
     private static CompiledQuery Compile(string query, bool linear, CompileOptions? options = null)

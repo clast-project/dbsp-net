@@ -445,7 +445,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
                     LocalReadHandles.InvalidateUnder(dir);
                     try
                     {
-                        Directory.Delete(dir, recursive: true);
+                        TestDirectory.Delete(dir);
                     }
                     catch (IOException)
                     {
@@ -657,7 +657,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         }
         finally
         {
-            Directory.Delete(dir, recursive: true);
+            TestDirectory.Delete(dir);
         }
     }
 
@@ -753,7 +753,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
                 {
                     if (Directory.Exists(copy))
                     {
-                        Directory.Delete(copy, recursive: true);
+                        TestDirectory.Delete(copy);
                     }
 
                     Directory.CreateDirectory(copy);
@@ -785,7 +785,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
             {
                 if (Directory.Exists(d))
                 {
-                    Directory.Delete(d, recursive: true);
+                    TestDirectory.Delete(d);
                 }
             }
         }
@@ -799,7 +799,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         {
             if (Directory.Exists(copy))
             {
-                Directory.Delete(copy, recursive: true);
+                TestDirectory.Delete(copy);
             }
 
             Directory.CreateDirectory(copy);
@@ -930,7 +930,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         {
             if (Directory.Exists(dir))
             {
-                Directory.Delete(dir, recursive: true);
+                TestDirectory.Delete(dir);
             }
         }
     }

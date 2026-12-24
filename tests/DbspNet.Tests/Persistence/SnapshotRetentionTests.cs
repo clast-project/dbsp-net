@@ -31,7 +31,7 @@ public class SnapshotRetentionTests : IDisposable
     {
         if (Directory.Exists(_snapshotDir))
         {
-            Directory.Delete(_snapshotDir, recursive: true);
+            TestDirectory.Delete(_snapshotDir);
         }
 
         GC.SuppressFinalize(this);
@@ -230,7 +230,7 @@ public class SnapshotRetentionTests : IDisposable
         {
             if (Directory.Exists(walDir))
             {
-                Directory.Delete(walDir, recursive: true);
+                TestDirectory.Delete(walDir);
             }
         }
     }

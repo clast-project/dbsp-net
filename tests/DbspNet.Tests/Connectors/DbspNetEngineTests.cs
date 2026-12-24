@@ -17,6 +17,7 @@ using DbspNet.Server;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
+using DbspNet.Tests.Persistence;
 using EngineeredWood.DeltaLake.Table;
 using EngineeredWood.IO.Local;
 using SqlSchema = DbspNet.Sql.Plan.Schema;
@@ -38,7 +39,7 @@ public sealed class DbspNetEngineTests : IDisposable
     {
         if (Directory.Exists(_root))
         {
-            Directory.Delete(_root, recursive: true);
+            TestDirectory.Delete(_root);
         }
     }
 
@@ -293,7 +294,7 @@ public sealed class DbspNetEngineTests : IDisposable
         Assert.True(exit == 0, said);
         Assert.Contains($"migrated: tick {tick}, {before} worker(s)", said, StringComparison.Ordinal);
         Assert.Contains($"snapshotDir '{newDir}'. Keep '{oldDir}'", said, StringComparison.Ordinal);
-        Directory.Delete(oldDir, recursive: true);
+        TestDirectory.Delete(oldDir);
 
         using (EngineStamp.Use("release 1.1.0"))
         {

@@ -7,6 +7,7 @@ using DbspNet.Persistence;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
+using DbspNet.Tests.Persistence;
 
 namespace DbspNet.Tests.Operators;
 
@@ -28,7 +29,7 @@ public class BlockedAggregateCacheTests : IDisposable
     {
         if (Directory.Exists(_snapshotDir))
         {
-            Directory.Delete(_snapshotDir, recursive: true);
+            TestDirectory.Delete(_snapshotDir);
         }
 
         GC.SuppressFinalize(this);

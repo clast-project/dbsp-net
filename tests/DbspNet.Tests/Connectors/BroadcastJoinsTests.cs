@@ -12,6 +12,7 @@ using DbspNet.Connectors.Abstractions;
 using DbspNet.Server;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
+using DbspNet.Tests.Persistence;
 using EngineeredWood.DeltaLake.Table;
 using EngineeredWood.IO.Local;
 using SqlSchema = DbspNet.Sql.Plan.Schema;
@@ -31,7 +32,7 @@ public sealed class BroadcastJoinsTests : IDisposable
     {
         if (Directory.Exists(_root))
         {
-            Directory.Delete(_root, recursive: true);
+            TestDirectory.Delete(_root);
         }
     }
 

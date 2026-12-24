@@ -15,6 +15,7 @@ using DbspNet.Core.IO;
 using DbspNet.Persistence;
 using DbspNet.Persistence.IO;
 using DbspNet.Sql.Compiler;
+using DbspNet.Tests.Persistence;
 using static DbspNet.Tests.Connectors.FailStopTests;
 
 // The tests inject the runtime's own out-of-memory, which only the runtime normally throws.
@@ -771,13 +772,9 @@ public sealed class MemoryBudgetTests : IDisposable
         }
         finally
         {
-            // The last checkpoint's cleanup runs in the background and reads the snapshots' runs.txt: wait for it, or
-            // the delete can meet the file open (seen once in a full run on Windows, 2026-12-20).
-            await DbspNet.Persistence.CheckpointCleanup.WaitAsync(
-                new DbspNet.Persistence.IO.Local.LocalTableFileSystem(Path.Combine(root, "snap")));
             if (Directory.Exists(root))
             {
-                Directory.Delete(root, recursive: true);
+                TestDirectory.Delete(root);
             }
         }
     }
@@ -831,7 +828,7 @@ public sealed class MemoryBudgetTests : IDisposable
         {
             if (Directory.Exists(root))
             {
-                Directory.Delete(root, recursive: true);
+                TestDirectory.Delete(root);
             }
         }
     }

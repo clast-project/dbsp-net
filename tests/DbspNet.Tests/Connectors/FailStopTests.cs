@@ -18,6 +18,7 @@ using DbspNet.Persistence.IO;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
+using DbspNet.Tests.Persistence;
 using SqlSchema = DbspNet.Sql.Plan.Schema;
 
 namespace DbspNet.Tests.Connectors;
@@ -62,7 +63,7 @@ public sealed class FailStopTests : IDisposable
                 }
             }
 
-            Directory.Delete(_root, recursive: true);
+            TestDirectory.Delete(_root);
         }
     }
 
@@ -876,7 +877,7 @@ public sealed class FailStopTests : IDisposable
 
         Assert.False(old.IsAlive, "a failed recovery keeps the old parallel program reachable");
 
-        Directory.Delete(snap, recursive: true);
+        TestDirectory.Delete(snap);
         Assert.Equal(0, (await engine.RecoverAsync()).RestoredTick);
         Assert.False(engine.GetStats().Poisoned);
         engine.DeployedParallel?.Dispose();

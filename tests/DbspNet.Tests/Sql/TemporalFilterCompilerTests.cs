@@ -10,6 +10,7 @@ using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
+using DbspNet.Tests.Persistence;
 
 namespace DbspNet.Tests.Sql;
 
@@ -30,7 +31,7 @@ public class TemporalFilterCompilerTests : IDisposable
     {
         if (Directory.Exists(_snapshotDir))
         {
-            Directory.Delete(_snapshotDir, recursive: true);
+            TestDirectory.Delete(_snapshotDir);
         }
 
         GC.SuppressFinalize(this);

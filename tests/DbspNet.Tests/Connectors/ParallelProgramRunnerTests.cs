@@ -9,6 +9,7 @@ using DbspNet.Core.Collections;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
+using DbspNet.Tests.Persistence;
 using EngineeredWood.DeltaLake.Table;
 using EngineeredWood.IO.Local;
 using Xunit;
@@ -55,7 +56,7 @@ public sealed class ParallelProgramRunnerTests : IDisposable
     {
         if (Directory.Exists(_root))
         {
-            Directory.Delete(_root, recursive: true);
+            TestDirectory.Delete(_root);
         }
     }
 
