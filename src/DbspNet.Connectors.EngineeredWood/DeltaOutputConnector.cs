@@ -541,13 +541,11 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
         {
             try
             {
-                // Without completion the writer deletes its files and stages nothing; the transaction, never
-                // committed, aborts. After completion both are no-ops.
-                if (_writer is not null)
-                {
-                    await _writer.DisposeAsync().ConfigureAwait(false);
-                }
-
+                // The transaction only: never committed, it aborts, disposing its open writer first (which deletes the
+                // writer's files and stages nothing) and then deleting the files it staged; after a commit it does
+                // nothing. Its abort never throws, where the writer's own disposal can (closing its open file): from
+                // here, the runner's finally, that would replace the error being unwound and skip the abort
+                // (design-memory-limits.md §7.6).
                 if (_txn is not null)
                 {
                     await _txn.DisposeAsync().ConfigureAwait(false);

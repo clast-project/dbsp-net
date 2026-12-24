@@ -419,11 +419,6 @@ expect  = "killed"
 id      = "stream-abandoned-session-keeps-its-files"
 file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
 find    = """
-                if (_writer is not null)
-                {
-                    await _writer.DisposeAsync().ConfigureAwait(false);
-                }
-
                 if (_txn is not null)
                 {
                     await _txn.DisposeAsync().ConfigureAwait(false);
@@ -507,6 +502,22 @@ id      = "stream-buffers-dropped-at-a-views-end"
 file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
 find    = "            if (_used.Count > 0)"
 replace = "            if (_used.Count >= 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-batch-bytes-estimated"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "_entries, ViewArrow.BufferBytes(arrays));"
+replace = "_entries, bytes);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-batch-cut-ignores-validity"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "        long bytes = (kinds.Length + 7) / 8;"
+replace = "        long bytes = 0;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"
 

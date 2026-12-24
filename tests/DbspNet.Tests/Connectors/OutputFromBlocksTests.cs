@@ -209,8 +209,9 @@ public sealed class OutputFromBlocksTests : IDisposable
     /// <summary>
     /// Issue #71: a stream merges the workers' entries in hash order, so its batches cover ascending hash ranges
     /// (the output row index concatenates each batch's run instead of merging runs). Every entry comes out,
-    /// each count's copies included, whatever the batch limit. A batch keeps to the byte limit (only a row larger
-    /// than it would make a larger one), and the entries past a shorter batch name no block of an earlier one.
+    /// each count's copies included, whatever the batch limit. A batch keeps to the byte limit, counted as the
+    /// buffers it built, validity included (only a row larger than it would make a larger one), and the entries
+    /// past a shorter batch name no block of an earlier one.
     /// </summary>
     [Theory]
     [InlineData(5, 0L)]
@@ -248,6 +249,7 @@ public sealed class OutputFromBlocksTests : IDisposable
         while (stream.Next() is { } batch)
         {
             Assert.True(batch.Batch.Length <= batchRows);
+            Assert.Equal(batch.Batch.Arrays.Sum(a => a.Data.Buffers.Sum(b => (long)b.Length)), batch.Bytes);
             Assert.True(batchBytes == 0 || batch.Bytes <= batchBytes, $"a batch of {batch.Batch.Length} rows holds {batch.Bytes} bytes");
             var e = batch.Entries;
             Assert.All(e.Blocks.Skip(e.Count), b => Assert.Null(b));
@@ -264,6 +266,42 @@ public sealed class OutputFromBlocksTests : IDisposable
 
         Assert.False(stream.Refused);
         Assert.Equal(expected.OrderBy(p => p.Key), seen.OrderBy(p => p.Key));
+    }
+
+    /// <summary>
+    /// Issue #71: a batch's byte cut counts the validity bitmaps. Eight nullable int columns, each with nulls in
+    /// every batch: left out, their bits (a byte per row) would take a 4,000-byte batch past its limit
+    /// (design-memory-limits.md §7.6).
+    /// </summary>
+    [Fact]
+    public void ABatchsByteCut_CountsItsValidityBitmaps()
+    {
+        const int columns = 8;
+        var keySchema = new SqlSchema([.. Enumerable.Range(0, columns).Select(c => new SchemaColumn("c" + c, new SqlIntegerType(true)))]);
+        var layout = DbspNet.Persistence.Blocks.BlockSchema.TryCreate(keySchema, new SqlSchema([]))!;
+        var rows = Enumerable.Range(0, 2000)
+            .Select(i => new DbspNet.Core.Collections.StructuralRow([.. Enumerable.Range(0, columns).Select(c => (i + c) % 5 == 0 ? null : (object)(i * columns + c))]))
+            .ToArray();
+        var trace = new BlockedIndexedTrace(layout, blockEntries: 64, blockBytes: 16384);
+        trace.IntegrateEntries(rows.Length, i => rows[i], _ => new DbspNet.Core.Collections.StructuralRow([]), _ => 1L);
+        var builder = new Apache.Arrow.Schema.Builder();
+        for (var c = 0; c < columns; c++)
+        {
+            builder.Field(f => f.Name("c" + c).DataType(Apache.Arrow.Types.Int32Type.Default).Nullable(true));
+        }
+
+        using var stream = DbspNet.Persistence.Blocks.ViewStream.Open(builder.Build(), [trace], batchRows: 1 << 20, batchBytes: 4000)!;
+        long total = 0;
+        while (stream.Next() is { } batch)
+        {
+            Assert.Equal(batch.Batch.Arrays.Sum(a => a.Data.Buffers.Sum(b => (long)b.Length)), batch.Bytes);
+            Assert.True(batch.Bytes <= 4000, $"a batch of {batch.Batch.Length} rows holds {batch.Bytes} bytes");
+            Assert.All(batch.Batch.Arrays, a => Assert.True(a.NullCount > 0));
+            total += batch.Batch.Length;
+        }
+
+        Assert.False(stream.Refused);
+        Assert.Equal(rows.Length, total);
     }
 
     /// <summary>

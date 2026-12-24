@@ -162,7 +162,7 @@ internal sealed class ViewStream : IDisposable
         _buffers.NextBatch();
         var previous = _entries.Count;
         var n = 0;
-        long bytes = 0;
+        long bytes = ViewArrow.BatchOverhead(_schema.FieldsList.Count);
         while (n < _batchRows)
         {
             if (_carryLeft == 0 && !Advance())
@@ -240,7 +240,7 @@ internal sealed class ViewStream : IDisposable
 
         Batches++;
         Rows += n;
-        return new ViewBatch(new RecordBatch(_schema, arrays, n), _entries, bytes);
+        return new ViewBatch(new RecordBatch(_schema, arrays, n), _entries, ViewArrow.BufferBytes(arrays));
     }
 
     // The next entry in hash order, over all workers, into the carry; false at the end, or with Refused set.
@@ -308,9 +308,9 @@ internal static class ViewArrow
     /// the Parquet write (§3h).</summary>
     internal const int BatchRows = 1 << 20;
 
-    /// <summary>The most Arrow bytes in one output batch (each column's fixed width, strings' bytes; validity
-    /// left out): wide rows cut a batch before <see cref="BatchRows"/> does. Only a row larger than this on its
-    /// own makes a larger batch, of that one row.</summary>
+    /// <summary>The most Arrow bytes in one output batch, buffers (validity included) as built: wide rows cut a batch
+    /// before <see cref="BatchRows"/> does. The cut uses an upper bound (<see cref="RowBytes"/>, <see
+    /// cref="BatchOverhead"/>). Only a row larger than this on its own makes a larger batch, of that one row.</summary>
     internal const long BatchBytes = 64L << 20;
 
     private static readonly AsyncLocal<(int Rows, long Bytes)?> BatchOverride = new();
@@ -608,12 +608,14 @@ internal static class ViewArrow
         }
     }
 
-    // Entry i's bytes in the Arrow output: each column's fixed width (a string's offset, a boolean as a byte),
-    // plus its strings' lengths. Validity bits are left out.
+    // A bound on entry i's bytes in the Arrow output: each column's fixed width (a string's offset, a boolean as a
+    // byte), its strings' lengths, and a validity bit per column, rounded up to whole bytes. With BatchOverhead it
+    // bounds a batch's buffers from above, so a batch cut by it holds at most the batch bytes (design-memory-limits.md
+    // §7.6).
     internal static long RowBytes(TraceBlock block, int i)
     {
-        long bytes = 0;
         var kinds = block.Schema.KeyKinds;
+        long bytes = (kinds.Length + 7) / 8;
         for (var c = 0; c < kinds.Length; c++)
         {
             bytes += kinds[c] switch
@@ -624,6 +626,25 @@ internal static class ViewArrow
                 CellKind.Bool => 1,
                 _ => 4,
             };
+        }
+
+        return bytes;
+    }
+
+    // What a batch's buffers hold beyond its rows' RowBytes: per column, a validity bitmap's last partial byte, and a
+    // string column's offset past its last row.
+    internal static long BatchOverhead(int columns) => 5L * columns;
+
+    // The bytes of a batch's Arrow buffers, as built (flat columns: no children).
+    internal static long BufferBytes(IArrowArray[] arrays)
+    {
+        long bytes = 0;
+        foreach (var array in arrays)
+        {
+            foreach (var buffer in array.Data.Buffers)
+            {
+                bytes += buffer.Length;
+            }
         }
 
         return bytes;

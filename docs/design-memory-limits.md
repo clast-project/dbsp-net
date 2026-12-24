@@ -1096,3 +1096,18 @@ A third review, of `2d35290d`, found two gaps in the first fix. Both were real:
   and suggested a retry in place that would be refused. A poisoned write is no longer mapped to that error: the
   original propagates, and `Poisoned` is true (test `AFailureAfterTheCommit_WithASinkThatCannotReset_PoisonsTheRunner`).
 
+A fourth review, of `ed640433`, left no comments, but its summary named two concerns: skipped transaction cleanup
+and understated Arrow buffer sizes. Both were real:
+
+- **The session's disposal could skip the transaction's abort.** It disposed the writer, then the transaction, in
+  one `try`. The writer's own disposal can throw (closing its open file), which skipped the abort. It runs in the
+  runner's `finally`, so the throw also replaced the error being unwound (an out-of-memory error, say, which would
+  then not become the budget error). The session now disposes only the transaction: engineered-wood's abort disposes
+  its open writer first, deletes the files, and never throws.
+- **A batch's size left out its validity bitmaps.** The cut used a per-row estimate without them, so a batch could
+  exceed `BatchBytes` (by at most a bit per column per row), and the budget error reported that estimate as the
+  batch's Arrow bytes. The estimate now bounds the buffers from above (a validity bit per column per row, rounded up
+  to whole bytes, plus 5 bytes per column per batch for a bitmap's last byte and a string column's last offset). The
+  batch's reported size is now the bytes its buffers hold. `ABatchsByteCut_CountsItsValidityBitmaps` checks both, eight nullable columns with nulls in every batch
+  (mutants `stream-batch-bytes-estimated`, `stream-batch-cut-ignores-validity`). The arrays held for reuse can be
+  larger than a batch asks for (at most twice, plus the last batch's): the runner records them in `LastOutputBufferBytes`.
