@@ -1375,9 +1375,9 @@ expect  = "killed"
 id      = "temporal-filter-passes-the-input-through"
 file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
 find    = '''
-Visit(tf.Input, memo);
+var input = Visit(tf.Input, memo);
                 var cols = new MonotoneColumn?[tf.Schema.Count];'''
-replace = "var cols = (MonotoneColumn?[])Visit(tf.Input, memo).Clone();"
+replace = "var input = Visit(tf.Input, memo); var cols = (MonotoneColumn?[])input.Clone();"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OldKeyLatenessTests"
 expect  = "killed"
 
