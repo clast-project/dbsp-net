@@ -633,7 +633,7 @@ Phase 2; `tests/DbspNet.Tests/Persistence/CrashLoops`):
   view is a first write too; an Incremental sink that cannot reset poisons the runner. Each changelog batch is
   queued under its id before any output is written, and leaves the queue only once written, so
   whichever write fails, every changelog output's batch is retried under its own id, before any
-  later batch. A `PipelineRunner` whose output write failed (write-behind included) writes the
+  later batch. A `PipelineRunner` whose output write failed writes the
   current view before its next drain or checkpoint, so a retry with no new input catches the sinks
   up, and no checkpoint records cursors past what they hold. A recovery resets every output
   connector; an Incremental connector must implement `ResetAsync`, or the recovery fails with

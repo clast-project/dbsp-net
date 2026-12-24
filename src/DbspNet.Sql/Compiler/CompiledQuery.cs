@@ -47,6 +47,10 @@ public sealed class CompiledQuery : ICompiledCircuit
     /// </summary>
     public bool HasStoredOutput => _view is not null;
 
+    /// <summary>The stored view's handle (null without <see cref="CompileOptions.StoredOutput"/>): a full write streams
+    /// from its blocks or rows (docs/design-memory-limits.md §7.8).</summary>
+    internal IntegratedViewHandle<StructuralRow>? View => _view;
+
     /// <summary>
     /// Convenience: push the queued deltas on every input, then commit one tick.
     /// </summary>

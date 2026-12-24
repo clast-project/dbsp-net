@@ -14,6 +14,8 @@
 #     cleared), a refusal part way, the placements' positions, an abandoned session's files, the batch in the report,
 #     the workers merged in hash order, a gathered batch appended to the run (and not over an overlap);
 #   - D5: a checkpoint or restore marker not written or not removed, a leftover not reported, recounted or not removed.
+#   - issue #148's PipelineRunner truncate writes: not streamed, written behind the next step, an out-of-memory not mapped
+#     or poisoning, the batch buffers kept, the report without its batch or the view's size.
 # The unit tests (MemoryBudgetTests, CgroupMemoryTests, OutputFromBlocksTests) inject the out-of-memory; MemoryLimitTests
 # raises a real one under DOTNET_GCHeapHardLimit in a crash child; the startup check's wiring reads the real process
 # settings (no seam), so only the cgroup recovery test sees it: the mutation job sets DBSPNET_CGROUP_TESTS=on.
@@ -384,7 +386,7 @@ expect  = "killed"
 
 [[mutant]]
 id      = "stream-refusal-commits-part-of-the-view"
-file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+file    = "src/DbspNet.Connectors.Abstractions/FullViewWriter.cs"
 find    = """
                 // the view another way, as a first write.
                 return StreamOutcome.Refused;
@@ -481,7 +483,7 @@ expect  = "killed"
 
 [[mutant]]
 id      = "stream-building-batch-unnamed"
-file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+file    = "src/DbspNet.Connectors.Abstractions/FullViewWriter.cs"
 find    = "                _writingBatch = (source.Batches + 1, -1, -1);"
 replace = ""
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
@@ -794,8 +796,8 @@ expect  = "killed"
 [[mutant]]
 id      = "rows-truncate-not-streamed"
 file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
-find    = "            if (await WriteFullStreamedAsync(connector, output, incremental: null, tick, cancellationToken).ConfigureAwait(false))"
-replace = "            if (ViewBlocks && !ViewBlocks && await WriteFullStreamedAsync(connector, output, incremental: null, tick, cancellationToken).ConfigureAwait(false))"
+find    = "            if (await _fullWriter.WriteFullStreamedAsync(connector, output, incremental: null, tick, cancellationToken).ConfigureAwait(false))"
+replace = "            if (ViewBlocks && !ViewBlocks && await _fullWriter.WriteFullStreamedAsync(connector, output, incremental: null, tick, cancellationToken).ConfigureAwait(false))"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
 expect  = "killed"
 
@@ -817,7 +819,7 @@ expect  = "killed"
 
 [[mutant]]
 id      = "rows-refused-counted-written"
-file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+file    = "src/DbspNet.Connectors.Abstractions/FullViewWriter.cs"
 find    = "        if (rowOutcome == StreamOutcome.Written)"
 replace = "        if (rowOutcome is StreamOutcome.Written or StreamOutcome.Refused)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
@@ -825,7 +827,7 @@ expect  = "killed"
 
 [[mutant]]
 id      = "rows-contract-not-detected"
-file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+file    = "src/DbspNet.Connectors.Abstractions/FullViewWriter.cs"
 find    = "            return map.TargetMethods[at].DeclaringType != typeof(IOutputConnector);"
 replace = "            return true;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
@@ -930,4 +932,78 @@ replace = """
 
         var rows = built.Where"""
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests.StreamRows_"
+expect  = "killed"
+
+# Issue #148 (docs/design-memory-limits.md §7.8): PipelineRunner's truncate writes stream through the shared FullViewWriter.
+
+[[mutant]]
+id      = "pipeline-truncate-not-streamed"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = "                    if (await _fullWriter.WriteFullStreamedAsync(o, view, incremental: null, tick, cancellationToken).ConfigureAwait(false))"
+replace = "                    if (tick < 0 && await _fullWriter.WriteFullStreamedAsync(o, view, incremental: null, tick, cancellationToken).ConfigureAwait(false))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "pipeline-write-behind"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = """
+                // On the engine thread, before the next Step: the write streams the view, which the next Step changes.
+                await WriteOutputsAsync(cancellationToken).ConfigureAwait(false);
+"""
+replace = """
+                // On the engine thread, before the next Step: the write streams the view, which the next Step changes.
+                _ = Task.Run(async () => await WriteOutputsAsync(cancellationToken).ConfigureAwait(false), cancellationToken);
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "pipeline-output-oom-not-mapped"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = "        catch (Exception e) when (writing is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)"
+replace = "        catch (Exception e) when (writing is null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "pipeline-output-budget-error-poisons"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = """
+            if (OutputWriteBudget(e, writing) is var fault && !ReferenceEquals(fault, e))
+"""
+replace = """
+            Poison(e);
+            if (OutputWriteBudget(e, writing) is var fault && !ReferenceEquals(fault, e))
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "pipeline-buffers-kept"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = """
+                // The batch buffers of this write's streamed full writes go with it.
+                _fullWriter.EndOutputWrite();
+"""
+replace = """
+                // The batch buffers of this write's streamed full writes go with it.
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "pipeline-budget-batch-unnamed"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = "_query.Circuit.OutputBudgetExceeded(oom, view, bytes, _fullWriter.WritingBatch)"
+replace = "_query.Circuit.OutputBudgetExceeded(oom, view, bytes, default)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "pipeline-budget-view-unsized"
+file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
+find    = "                bytes = _view!.ViewBytes;"
+replace = "                bytes = 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
 expect  = "killed"

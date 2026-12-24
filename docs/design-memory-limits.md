@@ -1430,7 +1430,9 @@ step changes the view. Options:
 **What stays whole after this.**
 - A connector that does not implement `BeginViewWriteAsync` (the tests' `FakeOutputConnector`, any third-party sink)
   gets the whole-view `WriteViewAsync`, as in `ProgramRunner`. It is built from `EnumerateView` (not `CurrentView`) one
-  output at a time, inside the loop, and disposed after the call, so no N or 2N copies wait for finalization.
+  output at a time, inside the loop. It is not disposed after the call: `WriteViewAsync`'s contract lets a sink keep the
+  batch (the tests' fake does), so, as in `ProgramRunner`, its native buffers go when it is finalized. With O1 there is
+  no longer a second tick's set of batches in flight.
 - At W=1 the row stream drops a negative count (§7.7), so it never refuses part way. The block stream refuses (a GC
   floor) before its first batch, and the row stream takes over. So only a connector without the contract writes whole.
 - With O2 instead of O1: a managed view, or one with a GC floor, in the pipelined drain.
@@ -1440,3 +1442,8 @@ step changes the view. Options:
 2. Share the streamed core (**recommended**), and do not route through `ProgramRunner`?
 3. Deprecate `PipelineRunner`: **no, not in this PR** (recommended; a separate issue if wanted), or mark it `[Obsolete]`
    now?
+
+**Decisions (Curt, 2026-12-24).**
+1. **O1:** the pipelined drain drops write-behind; read-ahead stays.
+2. **Share the streamed core;** `PipelineRunner` is not routed through `ProgramRunner`.
+3. **No deprecation** in this PR.
