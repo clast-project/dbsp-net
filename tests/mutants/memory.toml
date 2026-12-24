@@ -911,3 +911,23 @@ find    = "        _managed.Any(l => l.Floor != long.MinValue || l.Rows is null)
 replace = "        _managed.Count > 0 ? null : StreamRunsCore(Captured(WithPendingRun()));"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
 expect  = "killed"
+
+[[mutant]]
+id      = "rows-pending-overflow-thrown"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = """
+        catch (OverflowException)
+        {
+            return null;
+        }
+
+        var rows = built.Where"""
+replace = """
+        catch (OverflowException)
+        {
+            throw;
+        }
+
+        var rows = built.Where"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests.StreamRows_"
+expect  = "killed"

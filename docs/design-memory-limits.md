@@ -1316,6 +1316,14 @@ no positions for an index, and a partitioned table is refused at bind (#146).
   `rows-contract-not-detected`: a runner that took every sink for a streaming one still wrote the whole view (the
   default declines), only after building a batch for nothing; `ViewRowDeclines` now counts it, and a sink without the
   contract must show none.
+- **Copilot's review** (at `2f599ec6`) found two real issues:
+  - *A pending-run overflow.* The rows not yet frozen were summed on their own (`WithPendingRun`), which overflowed
+    when their subtotal passed a long but the total over the frozen runs fit. `ZSetBuilder` requires only the total
+    to fit, and `MaterializeRows` sums everything at once. This came into `StreamRows` with this PR, and was already
+    in PR 2's `StreamEntries`. Both now decline (null) on that overflow, and their callers read the trace whole,
+    exactly. Test: `StreamRows_WhenTheUnfrozenRowsAloneOverflow_Declines`; mutant: `rows-pending-overflow-thrown`.
+  - *A test read a batch after the next `Next()`,* which frees native buffers under `DBSPNET_OUTPUT_NATIVE=on`. It now
+    checks the batch first.
 - **Linux A/B** (TPC-DI SF=3 W=12, harness limits, DATAS off, 10 GiB heap hard limit, 5 interleaved rounds, medians;
   main `9f661f62` vs branch `2f599ec6`; `~/tpcdi-ab/stream71r-ab.sh`). Truncate mode: output 1367 → 1061 ms (−22%),
   output GC 357 → 191 ms, output peak RSS 10883 → 10613 MiB (−270 MiB, every branch round below every main round),

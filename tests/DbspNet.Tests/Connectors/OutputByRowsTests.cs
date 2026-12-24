@@ -465,7 +465,6 @@ public sealed class OutputByRowsTests : IDisposable
         var expected = DbspNet.Arrow.ArrowExtensions.ToArrowView(AllKinds, rows.Select(r => new KeyValuePair<StructuralRow, Z64>(r, new Z64(1)))).Rows;
         using var stream = RowStream.Open(AllKinds, arrow, [rows.Select(r => new KeyValuePair<StructuralRow, Z64>(r, new Z64(1)))], batchRows: 1 << 20);
         var batch = stream.Next()!;
-        Assert.Null(stream.Next());
         Assert.Equal(rows.Count, batch.Batch.Length);
         for (var i = 0; i < rows.Count; i++)
         {
@@ -473,6 +472,9 @@ public sealed class OutputByRowsTests : IDisposable
         }
 
         Assert.Equal(ViewArrow.BufferBytes([.. Enumerable.Range(0, batch.Batch.ColumnCount).Select(batch.Batch.Column)]), batch.Bytes);
+
+        // Last: the next batch reuses this one's buffers (native ones are freed).
+        Assert.Null(stream.Next());
     }
 
     /// <summary>
@@ -648,6 +650,29 @@ public sealed class OutputByRowsTests : IDisposable
         Assert.All(expected, e => Assert.Equal(e.Value, seen[e.Key]));
         Assert.Equal(2, seen[new StructuralRow(5L)]);
         Assert.False(seen.ContainsKey(new StructuralRow(6L)));
+    }
+
+    /// <summary>
+    /// Review of #147: the rows not yet frozen may sum past a long on their own while the total over the frozen runs
+    /// fits (a frozen weight cancels the excess). Streaming declines (null), and the whole read gives the exact total,
+    /// rather than the stream throwing on a weight the trace holds validly.
+    /// </summary>
+    [Fact]
+    public void StreamRows_WhenTheUnfrozenRowsAloneOverflow_Declines()
+    {
+        var schema = BlockSchema.TryCreate(
+            new SqlSchema([new SchemaColumn("k", new SqlBigintType(false))]), new SqlSchema([]))!;
+        var trace = new BlockedIndexedTrace(schema, freezeEntries: 64, blockEntries: 8);
+        trace.IntegrateRows(Z([(1L, long.MinValue), (2L, 1L)]));
+        trace.Freeze();
+        trace.IntegrateRows(Z([(1L, long.MaxValue)]));
+        trace.IntegrateRows(Z([(1L, 2L)]));
+        Assert.True(trace.ManagedLevels > 0, "the later integrations should wait in managed levels");
+        Assert.Null(trace.StreamRows());
+        Assert.Null(trace.StreamEntries());
+        var whole = trace.MaterializeRows().ToDictionary(e => e.Key, e => e.Value.Value);
+        Assert.Equal(1L, whole[new StructuralRow(1L)]);
+        Assert.Equal(1L, whole[new StructuralRow(2L)]);
     }
 
     private static ZSet<StructuralRow, Z64> Z(IEnumerable<(long Key, long Weight)> rows)

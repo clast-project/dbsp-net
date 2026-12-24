@@ -1421,12 +1421,14 @@ internal sealed class BlockedIndexedTrace
             return null;
         }
 
-        return StreamEntriesCore(Captured(WithPendingRun()));
+        return WithPendingRun() is { } runs ? StreamEntriesCore(Captured(runs)) : null;
     }
 
     // The runs, with the rows not yet frozen encoded into one scratch run before them, as a freeze would, but the
-    // trace left as it is: a reader must not change what the next tick or checkpoint sees.
-    private Run[] WithPendingRun()
+    // trace left as it is: a reader must not change what the next tick or checkpoint sees. Null when the rows not yet
+    // frozen sum past a long on their own: only the total over every level and run need fit (ZSetBuilder), so a frozen
+    // weight may cancel the excess, and the caller reads the trace whole instead (MaterializeRows, exact).
+    private Run[]? WithPendingRun()
     {
         if (_managed.Count == 0)
         {
@@ -1442,7 +1444,17 @@ internal sealed class BlockedIndexedTrace
             }
         }
 
-        var rows = pending.Build().Where(e => e.Value.Value != 0).Select(e => (Hash: (uint)_hash(e.Key), e.Key, e.Value.Value)).ToArray();
+        ZSet<StructuralRow, Z64> built;
+        try
+        {
+            built = pending.Build();
+        }
+        catch (OverflowException)
+        {
+            return null;
+        }
+
+        var rows = built.Where(e => e.Value.Value != 0).Select(e => (Hash: (uint)_hash(e.Key), e.Key, e.Value.Value)).ToArray();
         Array.Sort(rows, static (a, b) => a.Hash.CompareTo(b.Hash));
         var builder = new RunBuilder(this);
         foreach (var (hash, row, weight) in rows)
@@ -1537,7 +1549,9 @@ internal sealed class BlockedIndexedTrace
     /// scratch run first (issue #71: a full write by rows then streams rather than materializing the view). Null when
     /// a managed level carries a GC floor or holds no rows: read the materialized set instead.</summary>
     public IEnumerable<KeyValuePair<StructuralRow, Z64>>? StreamRows() =>
-        _managed.Any(l => l.Floor != long.MinValue || l.Rows is null) ? null : StreamRunsCore(Captured(WithPendingRun()));
+        _managed.Any(l => l.Floor != long.MinValue || l.Rows is null) || WithPendingRun() is not { } runs
+            ? null
+            : StreamRunsCore(Captured(runs));
 
     private IEnumerable<KeyValuePair<StructuralRow, Z64>> StreamRunsCore(Run[] runs)
     {
