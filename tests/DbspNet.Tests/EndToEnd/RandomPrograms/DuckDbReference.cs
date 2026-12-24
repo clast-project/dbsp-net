@@ -124,7 +124,7 @@ internal static class DuckDbReference
             "A table property; DuckDB has no table properties. The contract it states is checked by the engine oracles, and the rejected pushes never reach either side."),
         new("regexp-like", null, new Regex(@"\bREGEXP_LIKE\("), "regexp_matches(",
             "REGEXP_LIKE(s, p) (a match anywhere in s) is DuckDB's regexp_matches(s, p)."),
-        new("similar-to", null, new Regex(@"(\S+) SIMILAR TO '\(a\|b\)%'"), "regexp_full_match($1, '(?s)(a|b).*')",
+        new("similar-to", null, new Regex(@"([\w.]+) SIMILAR TO '\(a\|b\)%'"), "regexp_full_match($1, '(?s)(a|b).*')",
             "DuckDB's SIMILAR TO reads its pattern as a regular expression, where % is a literal. The SQL pattern (a|b)% is the full-match regular expression (a|b).* ((?s): . matches a newline too, as % does)."),
         new("integer-division", ["int"], new Regex(@" / NULLIF\("), " // NULLIF(",
             "INTEGER / INTEGER is an integer, truncated toward zero; DuckDB's / on integers gives a DOUBLE, and // is its truncating integer division."),

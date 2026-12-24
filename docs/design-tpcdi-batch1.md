@@ -547,7 +547,7 @@ ivm-bench stages batch 1 before it starts the engine, so deploy sees the real si
 The choice is part of the plan's state layout, so a persistent deploy records `{max_rows, row_counts}`
 under `compile.broadcast` in every snapshot's metadata. A restore compiles with the recorded values.
 Without them, a dimension grown past the threshold compiles a hash join, and the restore fails with
-"snapshot plan fingerprint mismatch". That is a loud failure, not wrong results, but the deploy is
+"snapshot operator fingerprint mismatch". That is a loud failure, not wrong results, but the deploy is
 blocked. `DeployResult` reports `BroadcastMaxRows` and `BroadcastInputs`. Tests are in
 `BroadcastJoinsTests`; four mutants (ignore the recorded choice, count empty tables as small, drop the
 metadata, drop the compile options) each fail them.

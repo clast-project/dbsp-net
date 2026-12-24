@@ -97,40 +97,6 @@ public sealed class CgroupMemoryTests : IDisposable
     }
 
     /// <summary>
-    /// The margin's edge: estimate × factor + headroom against the free room. Exactly fitting is native; a
-    /// byte more is managed. Outside a cgroup, and without a heap hard limit, the choice is as before; an
-    /// explicit on or off is not second-guessed.
-    /// </summary>
-    [Fact]
-    public void NativeOrManaged_AtTheMarginsEdge()
-    {
-        // 1256 MiB free (4000 max, 3000 charged, 256 reclaimable).
-        Files((4000 * Mib).ToString(System.Globalization.CultureInfo.InvariantCulture), 3000 * Mib, 256 * Mib);
-        const double factor = 1.25;
-        var headroom = 256 * Mib;
-
-        // 800 MiB × 1.25 + 256 MiB = 1256 MiB: exactly the free room, so native; a byte more is managed.
-        var fits = 800 * Mib;
-        Assert.True(ViewArrow.NativeFor(fits, forced: null, heapLimit: true, _dir, factor, headroom));
-        Assert.False(ViewArrow.NativeFor(fits + 1, forced: null, heapLimit: true, _dir, factor, headroom));
-
-        // The working set grows (less reclaimable cache): the same view no longer fits.
-        Files((4000 * Mib).ToString(System.Globalization.CultureInfo.InvariantCulture), 3000 * Mib, 255 * Mib);
-        Assert.False(ViewArrow.NativeFor(fits, forced: null, heapLimit: true, _dir, factor, headroom));
-
-        // No limited cgroup: native under a heap hard limit, as before; managed without one.
-        Assert.True(ViewArrow.NativeFor(long.MaxValue / 4, forced: null, heapLimit: true, cgroup: null, factor, headroom));
-        Files("max", 3000 * Mib, 0);
-        Assert.True(ViewArrow.NativeFor(long.MaxValue / 4, forced: null, heapLimit: true, _dir, factor, headroom));
-        Assert.False(ViewArrow.NativeFor(0, forced: null, heapLimit: false, _dir, factor, headroom));
-
-        // DBSPNET_OUTPUT_NATIVE=on|off wins.
-        Files((4000 * Mib).ToString(System.Globalization.CultureInfo.InvariantCulture), 4000 * Mib, 0);
-        Assert.True(ViewArrow.NativeFor(fits, forced: true, heapLimit: true, _dir, factor, headroom));
-        Assert.False(ViewArrow.NativeFor(0, forced: false, heapLimit: true, cgroup: null, factor, headroom));
-    }
-
-    /// <summary>
     /// The process's directory is its <c>0::</c> path resolved against the cgroup2 mount in mountinfo: under a
     /// private namespace the path is "/" at the mount; a container that shares the host's namespace but mounts
     /// only its own subtree sees its full path, whose mount root is stripped; a mount of the whole hierarchy
@@ -148,15 +114,15 @@ public sealed class CgroupMemoryTests : IDisposable
             CgroupMemory.ResolveDirectory(["0::/system.slice/docker-ab.scope"], [Mount("/system.slice/docker-ab.scope", "/sys/fs/cgroup")]));
         Assert.Equal("/sys/fs/cgroup/inner",
             CgroupMemory.ResolveDirectory(["0::/system.slice/docker-ab.scope/inner"], [Mount("/system.slice/docker-ab.scope", "/sys/fs/cgroup")]));
-        Assert.Equal(Path.Combine("/sys/fs/cgroup", "system.slice/dbspnet.service"),
+        Assert.Equal("/sys/fs/cgroup/system.slice/dbspnet.service",
             CgroupMemory.ResolveDirectory(["1:name=systemd:/x", "0::/system.slice/dbspnet.service"], [Mount("/", "/sys/fs/cgroup")]));
         Assert.Null(CgroupMemory.ResolveDirectory(["0::/other.slice/x"], [Mount("/system.slice/docker-ab.scope", "/sys/fs/cgroup")]));
         Assert.Null(CgroupMemory.ResolveDirectory(["0::/system.slice/docker-abc"], [Mount("/system.slice/docker-ab", "/sys/fs/cgroup")]));
-        Assert.Equal(Path.Combine("/sys/fs/cgroup", "a"), CgroupMemory.ResolveDirectory(["0::/a"], [v1]));
+        Assert.Equal("/sys/fs/cgroup/a", CgroupMemory.ResolveDirectory(["0::/a"], [v1]));
         Assert.Null(CgroupMemory.ResolveDirectory(["1:memory:/a"], [Mount("/", "/sys/fs/cgroup")]));
 
         // mountinfo escapes a space, tab, newline or backslash in its fields as octal.
-        Assert.Equal(Path.Combine("/mnt/my cgroup", "x"),
+        Assert.Equal("/mnt/my cgroup/x",
             CgroupMemory.ResolveDirectory(["0::/my slice/x"], [Mount(@"/my\040slice", @"/mnt/my\040cgroup")]));
         Assert.Equal(@"a\b c", CgroupMemory.Unescape(@"a\134b\040c"));
         Assert.Equal(@"\04", CgroupMemory.Unescape(@"\04"));

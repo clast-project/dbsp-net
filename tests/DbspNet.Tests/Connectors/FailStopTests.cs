@@ -510,6 +510,86 @@ public sealed class FailStopTests : IDisposable
         Assert.True(Oracle()["totals"].Equals(r2.Query.CurrentView), Show(r2.Query.CurrentView));
     }
 
+    /// <summary>A read that fails after some versions were stepped leaves the runner usable, its cursors past what
+    /// the sinks hold: a commit or checkpoint is refused until a batch has written the outputs. One that fails
+    /// before any step changed nothing, and refuses nothing.</summary>
+    [Theory]
+    [InlineData("batch")]
+    [InlineData("journal")]
+    public async Task FailedDrain_RefusesCommit_OnceItHasStepped(string policy)
+    {
+        var store = new SnapshotCheckpointStore(new InMemoryTableFileSystem());
+        var checkpointPolicy = policy == "batch" ? CheckpointPolicy.EveryBatch : new CheckpointPolicy { Journal = true, SnapshotEveryBatches = 100 };
+        var sink = new FakeOutputConnector("totals", OutputMode.Truncate);
+        var source = new FlakySource(new FakeInputConnector("t", TwoInts(), Versions())) { FailNext = 1 };
+        var p = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r = await ProgramRunner.CreateAsync(p, [source], [sink], store, checkpointPolicy);
+        await Assert.ThrowsAsync<IOException>(async () => await r.RunBatchAsync());
+        Assert.Equal(0, r.TickCount);
+        await r.CommitBatchAsync();
+
+        source.FailNext = 3;
+        await Assert.ThrowsAsync<IOException>(async () => await r.RunBatchAsync());
+        Assert.False(r.Poisoned);
+        Assert.Equal(2, r.TickCount);
+        Assert.Empty(sink.Writes);
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await r.CommitBatchAsync());
+        Assert.Contains("run a batch", (await Assert.ThrowsAsync<InvalidOperationException>(async () => await r.CheckpointAsync())).Message, StringComparison.Ordinal);
+
+        await r.RunBatchAsync();
+        Assert.Equal(4, sink.Writes[^1].Tick);
+        await r.CheckpointAsync();
+        AssertOracle(v => p.Outputs[v].CurrentView);
+
+        var p2 = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r2 = await ProgramRunner.CreateAsync(p2, [new FakeInputConnector("t", TwoInts(), Versions())], [], store, checkpointPolicy);
+        Assert.Equal(4, await r2.RestoreAsync());
+    }
+
+    /// <summary>A program with no outputs has no sink to be behind: what it took before a failed read may be
+    /// checkpointed.</summary>
+    [Fact]
+    public async Task FailedDrain_OfAProgramWithNoOutputs_MayBeCheckpointed()
+    {
+        var store = new SnapshotCheckpointStore(new InMemoryTableFileSystem());
+        var source = new FlakySource(new FakeInputConnector("t", TwoInts(), Versions())) { FailNext = 3 };
+        var p = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r = await ProgramRunner.CreateAsync(p, [source], [], store, CheckpointPolicy.EveryBatch);
+        await Assert.ThrowsAsync<IOException>(async () => await r.RunBatchAsync());
+        await r.CheckpointAsync();
+
+        var p2 = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r2 = await ProgramRunner.CreateAsync(p2, [new FakeInputConnector("t", TwoInts(), Versions())], [], store, CheckpointPolicy.EveryBatch);
+        Assert.Equal(2, await r2.RestoreAsync());
+        AssertOracle(v => p2.Outputs[v].CurrentView, versions: 2);
+    }
+
+    /// <summary>An idle batch writes the outputs again. One whose write fails is refused a checkpoint though the
+    /// last one is of the same tick, so that nobody takes the sinks for whole.</summary>
+    [Fact]
+    public async Task FailedIdleWrite_RefusesACheckpoint_AtTheTickOfTheLast()
+    {
+        var sink = new FakeOutputConnector("totals", OutputMode.Truncate) { FailAt = 2 };
+        var p = SqlProgram.Compile(ProgramSql, Views, ArrowSqlSnapshotCodecs.Instance);
+        var r = await ProgramRunner.CreateAsync(
+            p, [new FakeInputConnector("t", TwoInts(), Versions())], [sink], new SnapshotCheckpointStore(new InMemoryTableFileSystem()), CheckpointPolicy.EveryBatch);
+        await r.RunBatchAsync();
+        await Assert.ThrowsAsync<IOException>(async () => await r.RunBatchAsync());
+        Assert.Equal(4, r.TickCount);
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await r.CheckpointAsync());
+        await r.RunBatchAsync();
+        await r.CheckpointAsync();
+
+        // A recovery starts over, as a restart does: the first batch after it writes the output whole.
+        sink.FailAt = 4;
+        await Assert.ThrowsAsync<IOException>(async () => await r.RunBatchAsync());
+        await r.RecoverAsync();
+        await r.CheckpointAsync();
+        var writes = sink.Writes.Count;
+        await r.RunBatchAsync();
+        Assert.Equal((writes + 1, sink.Writes[0]), (sink.Writes.Count, sink.Writes[^1]));
+    }
+
     /// <summary>After an output write fails, the sinks are behind the engine: a commit or checkpoint
     /// is refused (it would record cursors past what they hold, and a restart would skip the batch)
     /// until a WriteOutputsAsync succeeds; then the commit goes through and a restart lands on it.</summary>
@@ -826,6 +906,99 @@ public sealed class FailStopTests : IDisposable
         await engine.DeployAsync(spec);
     }
 
+    /// DbspNetEngine: while a checkpoint reads the operators, nothing may change them, and /stats leaves
+    /// out what it would read from them; everything works again once it returns.
+    [Fact]
+    public async Task DbspNetEngine_CheckpointInFlight_RefusesEverythingElse()
+    {
+        var (engine, spec) = await EngineWithOneBatch("engine-checkpoint-in-flight");
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.PauseForTest = step => step == "checkpoint" ? hold.Task : Task.CompletedTask;
+
+        using var gaveUp = new CancellationTokenSource();
+        var cancelled = engine.CheckpointAsync(gaveUp.Token);
+        await gaveUp.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+
+        // The caller is gone; the checkpoint is not.
+        foreach (var refused in new Func<Task>[]
+                 {
+                     () => engine.CheckpointAsync(), () => engine.WaitAsync(), () => engine.DeployAsync(spec), () => engine.RecoverAsync(),
+                     () => { engine.Resume(); return Task.CompletedTask; },
+                 })
+        {
+            // One that is not refused would wait for the checkpoint held here.
+            var e = await Assert.ThrowsAsync<InvalidOperationException>(() => refused().WaitAsync(TimeSpan.FromSeconds(30)));
+            Assert.Contains("checkpoint is running", e.Message, StringComparison.Ordinal);
+        }
+
+        Assert.Null(engine.GetStats().Memory);
+        hold.SetResult();
+        for (var i = 0; engine.GetStats().Memory is null; i++)
+        {
+            Assert.True(i < 1000, "the checkpoint did not end");
+            await Task.Delay(10);
+        }
+
+        engine.Resume();
+        await engine.WaitAsync();
+        await engine.DeployAsync(spec);
+    }
+
+    /// DbspNetEngine: no checkpoint while a deploy may be reading the store or about to publish what it read,
+    /// even one that began before the checkpoint; afterwards there is, whether the deploy succeeded or not.
+    [Fact]
+    public async Task DbspNetEngine_Checkpoint_IsRefusedDuringADeploy()
+    {
+        var (engine, spec) = await EngineWithOneBatch("engine-checkpoint-during-deploy");
+        var ticks = engine.GetStats().TickCount;
+        foreach (var fails in new[] { true, false })
+        {
+            var restored = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            engine.PauseForTest = step =>
+            {
+                if (step != "deploy")
+                {
+                    return Task.CompletedTask;
+                }
+
+                restored.SetResult();
+                return release.Task;
+            };
+            var deploy = engine.DeployAsync(spec);
+            await restored.Task;
+            var e = await Assert.ThrowsAsync<InvalidOperationException>(() => engine.CheckpointAsync());
+            Assert.Contains("a deploy is running", e.Message, StringComparison.Ordinal);
+            if (fails)
+            {
+                release.SetException(new IOException("deploy failed"));
+                await Assert.ThrowsAsync<IOException>(() => deploy);
+            }
+            else
+            {
+                release.SetResult();
+                await deploy;
+            }
+
+            Assert.Equal(ticks, (await engine.CheckpointAsync()).Tick);
+        }
+    }
+
+    /// DbspNetEngine: no checkpoint during a batch or a recovery.
+    [Fact]
+    public async Task DbspNetEngine_Checkpoint_IsRefusedDuringARecovery()
+    {
+        var (engine, _) = await EngineWithOneBatch("engine-checkpoint-during-recovery");
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.PauseForTest = step => step == "recover" ? hold.Task : Task.CompletedTask;
+        var recovery = engine.RecoverAsync();
+        Assert.Contains("a batch or a recovery is running", (await Assert.ThrowsAsync<InvalidOperationException>(() => engine.CheckpointAsync())).Message, StringComparison.Ordinal);
+        hold.SetResult();
+        await recovery;
+        await engine.CheckpointAsync();
+    }
+
     /// DbspNetEngine: a recovery that starts while a deploy is compiling keeps the runner; the deploy
     /// is refused when it would publish its own, and the engine stays on the recovered program.
     [Fact]
@@ -1104,6 +1277,60 @@ public sealed class FailStopTests : IDisposable
         var e = await Assert.ThrowsAsync<NotSupportedException>(async () => await r.RecoverAsync());
         Assert.Contains("ResetAsync", e.Message, StringComparison.Ordinal);
         Assert.True(r.Poisoned);
+    }
+
+    /// <summary>Issue #71 review (design-memory-limits.md §7.6): the runner fails after an Incremental sink committed
+    /// its write, and the sink cannot be reset, so it would take the retry's whole view as a change. The runner is
+    /// poisoned, and the out-of-memory is not mapped to the output write's budget error, which says nothing is
+    /// poisoned and suggests a retry in place.</summary>
+    [Fact]
+    public async Task AFailureAfterTheCommit_WithASinkThatCannotReset_PoisonsTheRunner()
+    {
+        var p = SqlProgram.Compile(ProgramSql, Views);
+        var r = await ProgramRunner.CreateAsync(p, [new FakeInputConnector("t", TwoInts(), Versions())], [new NoResetIncrementalSink("totals")]);
+        r.AfterSinkCommit = _ =>
+        {
+#pragma warning disable CA2201 // an injected out-of-memory, as the memory-limit tests raise
+            throw new OutOfMemoryException("injected: out of memory after the sink committed");
+#pragma warning restore CA2201
+        };
+
+        var e = await Assert.ThrowsAnyAsync<Exception>(async () => await r.RunBatchAsync());
+        Assert.IsNotType<DbspNet.Core.Circuit.DbspMemoryBudgetException>(e);
+        Assert.NotNull(DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e));
+        Assert.True(r.Poisoned);
+        r.AfterSinkCommit = null;
+        await Assert.ThrowsAsync<DbspNet.Core.Circuit.DbspPoisonedException>(async () => await r.RunBatchAsync());
+    }
+
+    /// <summary>Issue #71 review (design-memory-limits.md §7.6): an output write that fails after a view's write
+    /// returned (a later view's out-of-memory here; the runner's trace line after the write leaves the same state)
+    /// leaves that view written: the runner counts it written, as the sink does, so the retry sends it only the
+    /// changes since, with no reset and no duplicates. The failed view's retry is a first write.</summary>
+    [Fact]
+    public async Task AFailureAfterAViewsWriteReturned_LeavesThatViewWritten()
+    {
+        var p = SqlProgram.Compile(ProgramSql, Views);
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>(Versions().Take(1));
+        var totals = new FlakyIncrementalSink("totals");
+#pragma warning disable CA2201 // an injected out-of-memory, as the memory-limit tests raise
+        var distinct = new FlakyIncrementalSink("distinct_a") { FailOnWrite = 2, Failure = () => new OutOfMemoryException("injected") };
+#pragma warning restore CA2201
+        var r = await ProgramRunner.CreateAsync(p, [new FakeInputConnector("t", TwoInts(), versions)], [totals, distinct]);
+        await r.RunBatchAsync();
+
+        versions.Add(Versions()[1]);
+        var e = await Assert.ThrowsAsync<DbspMemoryBudgetException>(async () => await r.RunBatchAsync());
+        Assert.Equal(MemoryBudgetPhase.OutputWrite, e.Phase);
+        Assert.False(r.Poisoned);
+        Assert.True(totals.Rows.Equals(p.Outputs["totals"].CurrentView), "totals was not written before the failure");
+
+        versions.Add(Versions()[2]);
+        await r.RunBatchAsync();
+        Assert.True(totals.Rows.Equals(p.Outputs["totals"].CurrentView));
+        Assert.True(distinct.Rows.Equals(p.Outputs["distinct_a"].CurrentView));
+        Assert.Equal(1, totals.FirstWrites);
+        Assert.Equal(2, distinct.FirstWrites);
     }
 
     private sealed class NoResetIncrementalSink(string view) : IOutputConnector

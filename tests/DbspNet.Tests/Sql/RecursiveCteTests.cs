@@ -95,6 +95,47 @@ public class RecursiveCteTests
             "WITH RECURSIVE r AS (SELECT a FROM r UNION ALL SELECT a FROM r) SELECT a FROM r")));
     }
 
+    // ---- Why a program does not compile in parallel ----
+
+    // The blockers walk went from the step's read of the CTE back into the recursive CTE, round and
+    // round, until the stack overflowed and took the process with it (the server asks for the
+    // blockers when a program with more than one worker falls back to serial). The recursion is
+    // named once, also when it is read twice.
+    [Theory]
+    [InlineData("WITH RECURSIVE n AS (SELECT x FROM t UNION ALL SELECT x + 1 FROM n WHERE x < 3) SELECT x FROM n")]
+    [InlineData("WITH RECURSIVE n AS (SELECT x FROM t UNION ALL SELECT x + 1 FROM n WHERE x < 3) " +
+                "SELECT a.x FROM n AS a JOIN n AS b ON a.x = b.x")]
+    [InlineData("WITH RECURSIVE r AS (SELECT s, d FROM e UNION ALL SELECT r.s, e.d FROM r JOIN e ON r.d = e.s) " +
+                "SELECT s, d FROM r")]
+    public void ParallelBlockers_NameTheRecursionOnce(string query)
+    {
+        string[] sql =
+        [
+            "CREATE TABLE t (x INT NOT NULL)",
+            "CREATE TABLE e (s INT NOT NULL, d INT NOT NULL)",
+            "CREATE VIEW v AS " + query,
+        ];
+        var outputs = new HashSet<string>(StringComparer.Ordinal) { "v" };
+        var view = Assert.Single(SqlProgram.ParallelBlockers(sql, outputs));
+        Assert.Equal("v", view.View);
+        Assert.Equal(1, view.Blockers.Count(b => b == "recursive CTE"));
+        Assert.False(SqlProgram.TryCompileParallel(sql, outputs, 2, out _));
+    }
+
+    // A CTE read twice is one construct: its blockers are named once.
+    [Fact]
+    public void ParallelBlockers_WalkACteReadTwiceOnce()
+    {
+        string[] sql =
+        [
+            "CREATE TABLE t (x INT NOT NULL)",
+            "CREATE VIEW v AS WITH c AS (SELECT x FROM t EXCEPT SELECT x FROM t WHERE x > 1) " +
+                "SELECT a.x FROM c AS a JOIN c AS b ON a.x = b.x",
+        ];
+        var view = Assert.Single(SqlProgram.ParallelBlockers(sql, new HashSet<string>(StringComparer.Ordinal) { "v" }));
+        Assert.Equal(["EXCEPT / set difference"], view.Blockers);
+    }
+
     // ---- Transitive closure ----
 
     [Fact]

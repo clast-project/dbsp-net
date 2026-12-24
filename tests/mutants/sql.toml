@@ -216,6 +216,34 @@ replace = "results[i] = null;"
 tests   = "FullyQualifiedName~RandomProgramFindingsTests.WindowCount_OverAFrameOfZeroWeight"
 expect  = "killed"
 
+# The variance aggregates summed Convert.ToDouble of a DECIMAL's CLR value, an InvalidCastException; the
+# resolver casts a DECIMAL argument to DOUBLE (Plan/Resolver.cs).
+[[mutant]]
+id      = "stddev-reads-the-decimal-clr-value"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "? BuiltinScalarFunctions.DecimalAsDouble(value)"
+replace = "? value"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalDoubleFunctionTests"
+expect  = "killed"
+
+# POWER and SQRT converted a DECIMAL's CLR value to double, which does not compile
+# (Expressions/BuiltinScalarFunctions.cs).
+[[mutant]]
+id      = "power-reads-the-decimal-clr-value"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "\"power\", [DecimalAsDouble(args[0]), DecimalAsDouble(args[1])],"
+replace = "\"power\", [args[0], args[1]],"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalDoubleFunctionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sqrt-reads-the-decimal-clr-value"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "\"sqrt\", [DecimalAsDouble(args[0])],"
+replace = "\"sqrt\", [args[0]],"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalDoubleFunctionTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Typed aggregators (Compiler/TypedSqlAggregators.cs: the trace-backed ones)
 
@@ -327,6 +355,40 @@ file    = "src/DbspNet.Sql/Compiler/TypedLinearAggregators.cs"
 find    = "Distinct[j] += after > 0 ? 1 : -1;"
 replace = "Distinct[j] += 1;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+# COUNT evaluates a NOT NULL argument that may raise on the typed paths, as the structural path does.
+[[mutant]]
+id      = "count-raising-argument-not-evaluated"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "if (!call.Argument.Type.Nullable && !Optimizer.PlanOptimizer.MayRaise(call.Argument))"
+replace = "if (!call.Argument.Type.Nullable)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CountArgumentErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "count-raising-argument-not-evaluated-linear"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.LinearAggregate.cs"
+find    = "var evaluate = call.Argument.Type.Nullable || Optimizer.PlanOptimizer.MayRaise(call.Argument);"
+replace = "var evaluate = call.Argument.Type.Nullable;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CountArgumentErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "count-presence-skips-the-argument"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = "body = Expression.Block(built, Expression.Constant(true));"
+replace = "body = Expression.Constant(true);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CountArgumentErrorTests"
+expect  = "killed"
+
+# x IS [NOT] NULL of a NOT NULL x that may raise ((i / z) IS NULL) evaluates x on the typed paths too.
+[[mutant]]
+id      = "is-null-skips-a-raising-operand"
+file    = "src/DbspNet.Sql/Expressions/TypedExpressionCompiler.cs"
+find    = "? Expression.Block(operand, constant)"
+replace = "? constant"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CountArgumentErrorTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
@@ -459,6 +521,36 @@ tests   = "FullyQualifiedName~RandomProgramFindingsTests.Sign_"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# DECIMAL to DOUBLE and REAL (Expressions/DecimalRuntime.cs, used by both expression compilers)
+
+# The cast rounded twice: a mantissa past 2^53 converted to a double, then divided by 10^scale.
+[[mutant]]
+id      = "decimal-to-double-rounds-twice"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = "return double.Parse(Scientific(m, scale, text), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);"
+replace = "return text.Length > 0 ? ToDoubleByDivision(value, scale) : 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalToDoubleCastTests"
+expect  = "killed"
+
+# A REAL rounded the DOUBLE again.
+[[mutant]]
+id      = "decimal-to-real-through-double"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = "return float.Parse(Scientific(m, scale, text), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);"
+replace = "return text.Length > 0 ? (float)ToDouble(value, scale) : 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalToDoubleCastTests"
+expect  = "killed"
+
+# SqlDialect.Feldera divides, as Feldera does.
+[[mutant]]
+id      = "decimal-to-float-ignores-feldera"
+file    = "src/DbspNet.Sql/Plan/ResolvedExpression.cs"
+find    = "public bool DecimalToFloatByDivision { get; init; } = SqlDialectMode.IsFeldera;"
+replace = "public bool DecimalToFloatByDivision { get; init; }"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalToDoubleCastTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Typed expression compiler (Expressions/TypedExpressionCompiler.cs)
 
 [[mutant]]
@@ -514,6 +606,35 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# Text to DOUBLE and REAL (Expressions/ExpressionCompiler.cs, SqlCasts; both expression compilers)
+
+# A group separator was allowed anywhere in the integer part: CAST('1,5' AS DOUBLE) was 15.
+[[mutant]]
+id      = "text-to-double-allows-thousands"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "double.TryParse(s.Span, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)"
+replace = "double.TryParse(s.Span, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out var value)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FloatTextCastTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "text-to-real-allows-thousands"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "float.TryParse(s.Span, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)"
+replace = "float.TryParse(s.Span, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out var value)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FloatTextCastTests"
+expect  = "killed"
+
+# The string parser the UTF-8 one falls back to: double.Parse's default styles allow the separator.
+[[mutant]]
+id      = "text-to-double-string-path-allows-thousands"
+file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
+find    = "public static double ParseDouble(string s) => double.Parse(s, NumberStyles.Float, CultureInfo.InvariantCulture);"
+replace = "public static double ParseDouble(string s) => double.Parse(s, CultureInfo.InvariantCulture);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FloatTextCastTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Scalar functions (Expressions/BuiltinScalarFunctions.cs)
 
 # #24: SIGN of a DECIMAL is 1 in the argument's scale (1.00 at scale 2), not a raw mantissa of 1.
@@ -553,8 +674,8 @@ expect  = "killed"
 [[mutant]]
 id      = "fn-round-double-bankers"
 file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
-find    = "public static double Round(double x, int digits) => Math.Round(x, digits, MidpointRounding.AwayFromZero);"
-replace = "public static double Round(double x, int digits) => Math.Round(x, digits);"
+find    = "return Math.Round(x, digits, MidpointRounding.AwayFromZero);"
+replace = "return Math.Round(x, digits);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundHalfAwayFromZeroTests"
 expect  = "killed"
 
@@ -570,6 +691,51 @@ replace = '''
         var isNull = Expression.Equal(args[0], NullObject);
         var unboxedX = Expression.Convert(args[0], clr);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundHalfAwayFromZeroTests"
+expect  = "killed"
+
+# ROUND of a DOUBLE took only 0 to 15 digits (Math.Round's range)...
+[[mutant]]
+id      = "round-double-digits-math-round"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "if (digits is >= 0 and <= 15)"
+replace = "if (digits is >= -400 and <= 400)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundDigitsTests"
+expect  = "killed"
+
+# ...and so did ROUND of a REAL.
+[[mutant]]
+id      = "round-real-digits-math-round"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "public static float Round(float x, int digits) => (float)Round((double)x, digits);"
+replace = "public static float Round(float x, int digits) => (float)Math.Round((double)x, digits, MidpointRounding.AwayFromZero);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundDigitsTests"
+expect  = "killed"
+
+# ROUND of a DECIMAL to 39 or more digits fewer than its scale indexed past the powers of ten.
+[[mutant]]
+id      = "round-decimal-past-38-digits"
+file    = "src/DbspNet.Sql/Expressions/DecimalRuntime.cs"
+find    = "if ((long)scale - digits > 38)"
+replace = "if ((long)scale - digits > 400)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundDigitsTests"
+expect  = "killed"
+
+# A BIGINT number of digits was narrowed to an int unchecked.
+[[mutant]]
+id      = "round-bigint-digits-narrowed"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "public static int RoundDigits(long digits) => checked((int)digits);"
+replace = "public static int RoundDigits(long digits) => unchecked((int)digits);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundDigitsTests"
+expect  = "killed"
+
+# NULL digits give NULL, so the result is nullable when they are.
+[[mutant]]
+id      = "round-type-ignores-null-digits"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "var type = args[0].Type is SqlIntegerType or SqlBigintType ? args[0].Type : args[0].Type.WithNullable(AnyNullable(args));"
+replace = "var type = args[0].Type;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RoundDigitsTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
@@ -720,6 +886,28 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RegexpReplaceDialectTests|FullyQ
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# NULLIF under numeric-string coercion (Expressions/BuiltinScalarFunctions.cs)
+
+# The compilers asked for NULLIF's comparison type again, after Resolve had restored the coercion
+# switch: NULLIF(s, 5) failed to compile.
+[[mutant]]
+id      = "nullif-asks-the-coercion-switch-at-compile"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "var common = TypeInference.CommonComparableType(a.Type, b.Type, numericStringCoercion: true);"
+replace = "var common = NullIfComparisonType(a.Type, b.Type);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullIfCoercionTests"
+expect  = "killed"
+
+# The text's cast follows the dialect stamped at resolve (Feldera reads an integer strictly).
+[[mutant]]
+id      = "nullif-text-cast-not-stamped"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "Dialect = casts ? SqlDialectMode.Dialect : SqlDialect.Default,"
+replace = "Dialect = SqlDialect.Default,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullIfCoercionTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Join and aggregate emission (Compiler/PlanToCircuit.cs)
 
 # DuckDB fix 4, undone: the anti-join under NOT IN / NOT EXISTS dropped NULL-keyed outer rows.
@@ -799,6 +987,129 @@ replace = "long.MinValue;"
 tests   = "FullyQualifiedName~RandomProgramFindingsTests.RangeWindow"
 expect  = "killed"
 
+# A correlated scalar subquery reads, for an outer row no inner row matches, its value over no rows:
+# COUNT 0, not NULL (the decorrelation "COUNT bug").
+[[mutant]]
+id      = "correlated-count-pads-null"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "        if (plan.EmptyValue is null)\n        {\n            return static () => null;\n        }"
+replace = "        if (plan.EmptyValue is null || true)\n        {\n            return static () => null;\n        }"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+# A subquery grouped by a key of its own has no row over no rows: NULL, not the empty-set row.
+[[mutant]]
+id      = "correlated-grouped-pads-the-empty-row"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "        if (aggregate.GroupKeys.Count > 0)\n        {\n            return null;\n        }\n\n        var values = PlanToCircuit.EmptySetRow(aggregate);"
+replace = "        var values = PlanToCircuit.EmptySetRow(aggregate);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+# A LIMIT over the correlation is refused by the resolver; unseen, it fails in the compiler.
+[[mutant]]
+id      = "correlated-limit-not-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (node is TopKPlan topK && FindAllCorrelations(topK).Count > 0)"
+replace = "if (Environment.ProcessorCount < 0 && node is TopKPlan topK && FindAllCorrelations(topK).Count > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "correlation-under-a-limit-not-seen"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "                WalkResolvedExpressions(tk.Input, action, onNode, seen);\n"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+# A correlation left below the subquery's own WHERE is refused, not handed to the compiler.
+[[mutant]]
+id      = "remaining-correlation-not-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (FindAllCorrelations(decorrelated).Count > 0)"
+replace = "if (Environment.ProcessorCount < 0 && FindAllCorrelations(decorrelated).Count > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+# A bound in a derived table that does not read the outer row is not refused.
+[[mutant]]
+id      = "every-limit-in-a-correlated-subquery-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (node is TopKPlan topK && FindAllCorrelations(topK).Count > 0)"
+replace = "if (node is TopKPlan)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# SELECT * and the subquery columns (Plan/Resolver.cs)
+
+# SELECT * leaves out the counts a nullable NOT IN in WHERE layers...
+[[mutant]]
+id      = "star-expands-not-in-null-count"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "|| c.Name.StartsWith(\"$nullcnt\", StringComparison.Ordinal)"
+replace = "|| c.Name.StartsWith(\"$nullcnt\", StringComparison.Ordinal) && c.Qualifier is not null"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
+expect  = "killed"
+
+# ...and the match count of an IN or EXISTS in the select list.
+[[mutant]]
+id      = "star-expands-select-list-match-count"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "|| c.Name.StartsWith(\"$bcount\", StringComparison.Ordinal)"
+replace = "|| c.Name.StartsWith(\"$bcount\", StringComparison.Ordinal) && c.Qualifier is not null"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
+expect  = "killed"
+
+# ...also where a GROUP BY expands the star, which is a loop of its own.
+[[mutant]]
+id      = "grouped-star-expands-hidden-counts"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "foreach (var c in schema.Columns)\n            {\n                if (IsHiddenSubqueryColumn(c))"
+replace = "foreach (var c in schema.Columns)\n            {\n                if (IsHiddenSubqueryColumn(c) && c.Name.StartsWith(\"$sub\", StringComparison.Ordinal))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# GROUP BY positions (Plan/Resolver.cs)
+
+# GROUP BY n names the n-th item of the select list, not the constant n.
+[[mutant]]
+id      = "group-by-position-is-a-constant"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (!keys.Any(k => k is LiteralExpression { Kind: LiteralKind.Integer }))"
+replace = "if (keys.Count >= 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByPositionTests"
+expect  = "killed"
+
+# A position that names an item with a subquery stays the constant n: a key cannot hold a subquery.
+[[mutant]]
+id      = "group-by-position-subquery-is-the-item"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (HasSubquery(item) && !HasAggregate(item))"
+replace = "if (HasSubquery(item) && HasAggregate(item))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByPositionTests"
+expect  = "killed"
+
+# ... when the item reads no column but the column keys, a subquery's correlations included.
+[[mutant]]
+id      = "group-by-position-subquery-reads-no-key"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (!reads.IsSubsetOf(keyColumns))"
+replace = "if (reads.Count > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByPositionTests"
+expect  = "killed"
+
+# An item that reads another column is refused with its position.
+[[mutant]]
+id      = "group-by-position-subquery-not-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (!reads.IsSubsetOf(keyColumns))"
+replace = "if (!reads.IsSubsetOf(reads))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByPositionTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Optimizer gates (Optimizer/PlanOptimizer.cs, Optimizer/PlanWeightPositivity.cs)
 
@@ -860,6 +1171,59 @@ replace = '''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NonLinearNarrowingTests|FullyQualifiedName~DbspNet.Tests.Sql.PlanOptimizerTests|FullyQualifiedName~SignedPresenceTests.Narrowing"
 expect  = "killed"
 
+# The narrowing rebuilt each call from its kind, argument and type: a percentile lost its fraction
+# (compile failed) and its DISC flag.
+[[mutant]]
+id      = "opt-narrowing-rebuilds-the-call"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = ": call with { Argument = ExpressionRewriter.RemapColumnIndices(call.Argument, remap) });"
+replace = ": new AggregateCall(call.Kind, ExpressionRewriter.RemapColumnIndices(call.Argument, remap), call.ResultType));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PercentileNarrowingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "opt-narrowing-drops-percentile-disc"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = ": call with { Argument = ExpressionRewriter.RemapColumnIndices(call.Argument, remap) });"
+replace = ": call with { Argument = ExpressionRewriter.RemapColumnIndices(call.Argument, remap), Discrete = false });"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PercentileNarrowingTests.APercentile_OverANarrowedInput_KeepsItsFraction_OnEveryPath"
+expect  = "killed"
+
+# A conjunct on a NULL-padded side stays above the join: both sides of a FULL join...
+[[mutant]]
+id      = "optimizer-full-join-takes-left-conjuncts"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "var leftTakes = join.JoinType is JoinType.Inner or JoinType.LeftOuter;"
+replace = "var leftTakes = join.JoinType is JoinType.Inner or JoinType.LeftOuter or JoinType.FullOuter;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.OuterJoinFiltersDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "optimizer-full-join-takes-right-conjuncts"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "var rightTakes = join.JoinType is JoinType.Inner or JoinType.RightOuter;"
+replace = "var rightTakes = join.JoinType is JoinType.Inner or JoinType.RightOuter or JoinType.FullOuter;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.OuterJoinFiltersDuckDbTests"
+expect  = "killed"
+
+# ...the right side of a LEFT join...
+[[mutant]]
+id      = "optimizer-left-join-takes-right-conjuncts"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "var rightTakes = join.JoinType is JoinType.Inner or JoinType.RightOuter;"
+replace = "var rightTakes = join.JoinType is JoinType.Inner or JoinType.RightOuter or JoinType.LeftOuter;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.OuterJoinFiltersDuckDbTests"
+expect  = "killed"
+
+# ...and the left side of a RIGHT join.
+[[mutant]]
+id      = "optimizer-right-join-takes-left-conjuncts"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "var leftTakes = join.JoinType is JoinType.Inner or JoinType.LeftOuter;"
+replace = "var leftTakes = join.JoinType is JoinType.Inner or JoinType.LeftOuter or JoinType.RightOuter;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.OuterJoinFiltersDuckDbTests"
+expect  = "killed"
+
 [[mutant]]
 id      = "positivity-scan-ignores-append-only"
 file    = "src/DbspNet.Sql/Optimizer/PlanWeightPositivity.cs"
@@ -882,6 +1246,139 @@ file    = "src/DbspNet.Sql/Optimizer/PlanWeightPositivity.cs"
 find    = "SemiJoinPlan sj => IsNonNegative(sj.Input, activeCtes),"
 replace = "SemiJoinPlan => true,"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SemiJoinWeightPositivityTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Common types (Plan/TypeInference.cs)
+
+# The common type of two DECIMALs was the larger precision with the larger scale, which may hold neither.
+[[mutant]]
+id      = "decimal-common-type-max-precision"
+file    = "src/DbspNet.Sql/Plan/TypeInference.cs"
+find    = "var integerDigits = Math.Max(da.Precision - da.Scale, db.Precision - db.Scale);"
+replace = "var integerDigits = Math.Max(da.Precision, db.Precision) - scale;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalCommonTypeTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Parallel compile (Compiler/PlanToCircuit.cs)
+
+# The blockers walk takes each CTE once: walked per read, the step's read of a recursive CTE leads
+# back into it until the stack overflows (the test host crashes, which counts as a kill).
+[[mutant]]
+id      = "blockers-cte-walked-per-read"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "if (seen.TryGetValue(cte, out var verdict))"
+replace = "if (Environment.ProcessorCount < 0 && seen.TryGetValue(cte, out var verdict))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests.ParallelBlockers"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# LATENESS monotonicity (Plan/MonotonicityAnalyzer.cs)
+
+# An outer join's preserved key bounded by its own side alone: a row of the other side still
+# changes the preserved rows of its key, and a GROUP BY over the key loses the change.
+[[mutant]]
+id      = "left-join-key-bounded-by-the-left-alone"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "cols[leftOut] = new MonotoneColumn(Union(ls.Sources, lr.Sources), null);"
+replace = "cols[leftOut] = new MonotoneColumn(ls.Sources, null);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "left-join-key-monotone-without-the-right"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "&& right[eq.RightIndex] is { FrontierTransform: null } lr)"
+replace = "&& (right[eq.RightIndex] ?? ls) is { FrontierTransform: null } lr)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "right-join-key-bounded-by-the-right-alone"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "cols[rightOut] = new MonotoneColumn(Union(rs.Sources, rl.Sources), null);"
+replace = "cols[rightOut] = new MonotoneColumn(rs.Sources, null);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "right-join-key-monotone-without-the-left"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "&& left[eq.LeftIndex] is { FrontierTransform: null } rl)"
+replace = "&& (left[eq.LeftIndex] ?? rs) is { FrontierTransform: null } rl)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinLatenessTests"
+expect  = "killed"
+
+# An operator that changes the output rows of old keys passing its input's marks through (#131).
+[[mutant]]
+id      = "semi-join-key-bounded-by-the-outer-alone"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "cols[rc.Index] = new MonotoneColumn(Union(o.Sources, i.Sources), null);"
+replace = "cols[rc.Index] = new MonotoneColumn(o.Sources, null);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OldKeyLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "except-key-bounded-by-the-left-alone"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = '''
+if (left[i] is { FrontierTransform: null } l && right[i] is { FrontierTransform: null } r)
+            {
+                cols[i] = new MonotoneColumn(Union(l.Sources, r.Sources), null);'''
+replace = '''
+if (left[i] is { FrontierTransform: null } l)
+            {
+                cols[i] = new MonotoneColumn(l.Sources, null);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OldKeyLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-frame-key-bounded-descending"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "wa.OrderKey is { Descending: false } key"
+replace = "wa.OrderKey is { } key"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OldKeyLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-offset-bounded-whatever-it-reads"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "wo.Functions.All(f => f.Kind == reads)"
+replace = "wo.Functions.All(f => f.Kind == reads || f.Kind != reads)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OldKeyLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-key-loses-its-bound"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "cols[rc.Index] = source[rc.Index];"
+replace = "cols[rc.Index] = null;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OldKeyLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "scalar-subquery-passes-the-input-through"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = '''
+return new MonotoneColumn?[s.Schema.Count];
+
+            case SemiJoinPlan'''
+replace = '''
+return ResizeTo(Visit(s.Input, memo), s.Schema.Count);
+
+            case SemiJoinPlan'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OldKeyLatenessTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "temporal-filter-passes-the-input-through"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = '''
+Visit(tf.Input, memo);
+                var cols = new MonotoneColumn?[tf.Schema.Count];'''
+replace = "var cols = (MonotoneColumn?[])Visit(tf.Input, memo).Clone();"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OldKeyLatenessTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
@@ -1101,6 +1598,36 @@ tests   = "FullyQualifiedName~SignedPresenceTests.Narrowing"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# Parallel steps' errors (Compiler/ParallelStepErrors.cs; docs/design-data-errors.md, "Parallel steps")
+
+# A parallel step raises its first worker's failure itself, as the serial step does...
+[[mutant]]
+id      = "parallel-step-raises-the-aggregate"
+file    = "src/DbspNet.Sql/Compiler/ParallelStepErrors.cs"
+find    = "ExceptionDispatchInfo.Throw(first);"
+replace = "ExceptionDispatchInfo.Throw(e);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelStepErrorTests"
+expect  = "killed"
+
+# ...the typed parallel query's step too.
+[[mutant]]
+id      = "parallel-typed-step-raises-the-aggregate"
+file    = "src/DbspNet.Sql/Compiler/ParallelTypedCompiledQuery.cs"
+find    = "public void Step() => ParallelStepErrors.Step(Circuit);"
+replace = "public void Step() => Circuit.Step();"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelStepErrorTests"
+expect  = "killed"
+
+# ...but at W = 1, where the circuit adds no aggregate, an operator's own one is not unwrapped.
+[[mutant]]
+id      = "parallel-step-unwraps-at-one-worker"
+file    = "src/DbspNet.Sql/Compiler/ParallelStepErrors.cs"
+find    = "catch (AggregateException e) when (circuit.Workers > 1 && e.InnerExceptions"
+replace = "catch (AggregateException e) when (circuit.Workers > 0 && e.InnerExceptions"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelStepErrorTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # Typed plan compiler (Compiler/TypedPlanCompiler.cs)
 
 # DuckDB fix 1, undone on the typed path: no empty-set row for a global aggregate over no rows.
@@ -1118,6 +1645,70 @@ file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
 find    = "w -= kv.Value.Value;"
 replace = "w -= Math.Abs(kv.Value.Value);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.TypedPlanCompilerTests|FullyQualifiedName~RandomProgramFindingsTests.EmptyGlobalAggregate"
+expect  = "killed"
+
+[[mutant]]
+id      = "correlation-walk-visits-shared-plans-again"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (!seen.Add(plan))"
+replace = "if (!seen.Add(plan) && Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Shared plan nodes stay shared (issue #129)
+
+[[mutant]]
+id      = "optimizer-rebuilds-shared-node-per-path"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "memo[plan] = optimized;"
+replace = ""
+tests   = "FullyQualifiedName~SharedPlanNodeTests.OptimizingDoesNotDuplicate|FullyQualifiedName~SharedPlanNodeTests.AGuardedSubquery"
+expect  = "killed"
+
+[[mutant]]
+id      = "cse-rebuilds-shared-node-per-path"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = "seen[plan] = result;"
+replace = ""
+tests   = "FullyQualifiedName~SharedPlanNodeTests.OptimizingDoesNotDuplicate|FullyQualifiedName~SharedPlanNodeTests.AGuardedSubquery"
+expect  = "killed"
+
+[[mutant]]
+id      = "reference-count-visits-shared-node-once"
+file    = "src/DbspNet.Sql/Plan/SharedNodeVisits.cs"
+find    = "return n < 2;"
+replace = "return n < 1;"
+tests   = "FullyQualifiedName~SharedPlanNodeTests.AReferenceUnderASharedNode"
+expect  = "killed"
+
+[[mutant]]
+id      = "liveness-skips-new-demand-on-shared-node"
+file    = "src/DbspNet.Sql/Optimizer/PlanColumnLiveness.cs"
+find    = "else if (liveOut.IsSubsetOf(before))"
+replace = "else if (before.Count > 0)"
+tests   = "FullyQualifiedName~SharedPlanNodeTests.ColumnLiveness"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Recursive CTEs (Compiler/PlanToCircuit.cs)
+
+# An inlined view read by a recursive body is left without a stream: the compile fails.
+[[mutant]]
+id      = "recursive-body-inlined-view-not-compiled"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "builder, plan, LoopInputs(builder, plan, ctx), ctx.TableSchemas,"
+replace = "builder, plan, ctx.Scans, ctx.TableSchemas,"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RecursiveCtePbtTests.ProgramShape"
+expect  = "killed"
+
+# The inlined views a recursive body reads get no LATENESS verdicts: their operators keep all keys.
+[[mutant]]
+id      = "recursive-body-inlined-view-not-analyzed"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "Visit(s, memo);"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ProgramLatenessTests.JoinInAViewARecursionReads"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------

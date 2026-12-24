@@ -115,10 +115,11 @@ behaviour, such as NULL collation and numeric↔string coercion.
   arithmetic.
 
 **Queries**
-- `SELECT [DISTINCT]`, `WHERE`, `GROUP BY` (on any expression), `HAVING`, and
-  derived tables.
+- `SELECT [DISTINCT]`, `WHERE`, `GROUP BY` (on any expression, or a position in
+  the select list: `GROUP BY 1`), `HAVING`, and derived tables.
 - CTEs: a CTE used twice is built once. `WITH RECURSIVE` is fully incremental:
-  semi-naive on inserts, delete-and-re-derive on deletes.
+  semi-naive on inserts, delete-and-re-derive on deletes, linear or not (a body
+  may join the recursive relation with itself, or read a table twice).
 - Joins: `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS` and comma joins, with `ON`
   (equi, computed-key or non-equi) or `USING`.
 - Set operations: `UNION [ALL]`, `INTERSECT`, `EXCEPT`.
@@ -222,8 +223,9 @@ The full list is in [`docs/skipped.md`](docs/skipped.md).
 - **Arrow.** `TableInput.PushArrow` / `CompiledQuery.ToArrowDelta()` and IPC
   streaming. Weights travel as a trailing `__weight` column.
 - **Connectors.** Delta Lake input (change data feed) and output (truncate,
-  changelog, or incremental with deletion vectors), and Parquet input. All run
-  through `PipelineRunner` / `ProgramRunner` with checkpoint policies.
+  changelog, or incremental on an unpartitioned table with deletion vectors), and
+  Parquet input. All run through `PipelineRunner` / `ProgramRunner` with
+  checkpoint policies.
 - **Observability.** `CollectStats()` reports each stateful operator's state
   size, output size and GC frontier. `LastStepDuration`, and
   `DBSPNET_PROFILE=on` for a per-batch phase and operator profile.
@@ -235,8 +237,12 @@ between Delta tables. ivm-bench uses it as its engine container. It plays the
 role of Feldera's pipeline manager.
 
 ```
-docker build -f src/DbspNet.Server/Dockerfile -t dbspnet-server .   # listens on :8080
+docker build -f src/DbspNet.Server/Dockerfile -t dbspnet-server \
+  --build-arg SOURCE_COMMIT="$(scripts/source-commit.sh)" .   # listens on :8080
 ```
+
+`SOURCE_COMMIT` is the build a checkpoint is stamped with; only the same build restores it
+([docs/persistence.md](docs/persistence.md), "Format compatibility").
 
 | Endpoint | What it does |
 |---|---|

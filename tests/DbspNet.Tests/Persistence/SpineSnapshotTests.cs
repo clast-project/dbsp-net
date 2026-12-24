@@ -17,7 +17,7 @@ namespace DbspNet.Tests.Persistence;
 /// flat <see cref="MultiOpSnapshotTests"/> compositions to confirm every
 /// spine operator (distinct, aggregate, inner/left join) survives a
 /// snapshot boundary. The closing tests assert flat↔spine snapshots are
-/// not cross-loadable — the operator-type plan fingerprint differs.
+/// not cross-loadable — the operator fingerprint differs.
 /// </summary>
 public class SpineSnapshotTests : IDisposable
 {
@@ -180,7 +180,7 @@ public class SpineSnapshotTests : IDisposable
     public async Task FlatSnapshot_RejectedBySpineConsumer()
     {
         // A snapshot written by the flat operator family must not load into a
-        // spine circuit: the operator-type plan fingerprint differs.
+        // spine circuit: the operator fingerprint differs.
         string[] ddl = { "CREATE TABLE sales (cat VARCHAR(8) NOT NULL, amt BIGINT NOT NULL)" };
         const string Query = "SELECT cat, SUM(amt) FROM sales GROUP BY cat";
 
@@ -192,7 +192,7 @@ public class SpineSnapshotTests : IDisposable
         var consumer = Compile(ddl, Query, TraceFamily.Spine);
         var ex = await Assert.ThrowsAsync<InvalidDataException>(async () =>
             await Snapshot.ReadAsync(consumer.Circuit, _snapshotDir));
-        Assert.Contains("plan fingerprint mismatch", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("operator fingerprint mismatch", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -209,6 +209,6 @@ public class SpineSnapshotTests : IDisposable
         var consumer = Compile(ddl, Query, TraceFamily.Flat);
         var ex = await Assert.ThrowsAsync<InvalidDataException>(async () =>
             await Snapshot.ReadAsync(consumer.Circuit, _snapshotDir));
-        Assert.Contains("plan fingerprint mismatch", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("operator fingerprint mismatch", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
 }

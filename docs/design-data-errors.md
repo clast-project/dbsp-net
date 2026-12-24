@@ -68,6 +68,7 @@ and direct `PushArrow`/IPC unless the `object?[]` push is named.
 | DOUBLE `/ %` by 0 | ±Inf / NaN | same (IEEE) | keep |
 | `CAST(VARCHAR AS INT)` malformed | err; `'12.5'`→13 and `'1e3'`→1000 (DuckDB-style) | error on both | Feldera dialect: error; Default dialect keeps DuckDB's (the existing `SqlDialect` split) |
 | `CAST(VARCHAR AS DOUBLE/DATE/TIMESTAMP/TIME)` malformed | err (`FormatException`) | error | keep |
+| `CAST(VARCHAR AS DOUBLE/REAL)` with a group separator (`'1,5'`, `'1,000.5'`) (added 2026-12-22) | **⚠ silent**: 15 and 1000.5 (.NET's `AllowThousands`, the default of `double.Parse`) | error | **built**: a `FormatException`, as other malformed text; `TRY_CAST` gives NULL (`FloatTextCastTests`) |
 | `CAST(VARCHAR AS BOOLEAN)` | `InvalidOperationException` at **compile** | supported, error on bad text | out of scope (a missing cast, not a data error): a clean compile error |
 | `TRY_CAST` | NULL on failure; operand errors still raise | `SAFE_CAST`/`TRY_CAST` the same | add `SAFE_CAST` as an alias |
 | Invalid UTF-8 | no expression can produce it | none can (VARBINARY→VARCHAR is hex) | nothing to do |
@@ -78,6 +79,9 @@ and direct `PushArrow`/IPC unless the `object?[]` push is named.
 | `JSON_EXTRACT_STRING` on malformed JSON | **⚠ crash** (`JsonReaderException`) | `PARSE_JSON` errors, `TRY_PARSE_JSON` NULL | `FormatException`; JSON type/`PARSE_JSON` stay out of scope |
 | `REGEXP_*` with a bad pattern from a column | **⚠ crash** (`RegexParseException`) | error | `FormatException` naming the pattern |
 | An `AND` guard: `WHERE z<>0 AND i/z>0` | err (no short-circuit guarantee) | Calcite: same, no guarantee | keep (SQL leaves the order undefined); document `CASE`/`DIV_NULL` as the guards |
+| `COUNT(x)` of a NOT NULL `x` that may raise (`COUNT(i / z)`, `COUNT(1 / 0)`) (added 2026-12-21) | **⚠** the typed query paths (`PlanToCircuit.Compile`'s default, linear and trace-backed) counted the row without evaluating `x`, as `COUNT(*)`, so no error; the structural path and programs raised | not checked | **built**: every path evaluates an `x` that may raise (`PlanOptimizer.MayRaise`: anything but a column, a literal, or a comparison, `AND`, `OR`, `NOT`, `IS NULL` or safe cast of them, none of which raises by itself); a column or a literal is still counted without reading it (`CountArgumentErrorTests`). How far an `AND` or `OR` within `x` is evaluated stays undefined, as in the `AND` guard row: `COUNT(z <> 0 AND i / z > 0)` (and its `OR` form) counts the row on the typed paths, which short-circuit, and raises on the others |
+| `x IS [NOT] NULL` of a NOT NULL `x` that may raise (`(i / z) IS NULL` in a projection, a filter or an aggregate's argument: `COUNT((i / z) IS NULL)`) (added 2026-12-22) | **⚠** the typed paths, serial and parallel, folded it to its constant without evaluating `x`, so no error; the structural paths and programs raised | not checked | **built**: the typed paths evaluate an `x` that may raise (`PlanOptimizer.MayRaise`) before giving the constant; a column or a literal is still not read (`CountArgumentErrorTests`) |
+| `ROUND(x, n)` of a DOUBLE or REAL with `n` outside 0–15, of a DECIMAL with `n` 39 or more below its scale, or with a BIGINT `n` past INTEGER (added 2026-12-22) | **⚠ crash** (`ArgumentOutOfRangeException` from `Math.Round`, `IndexOutOfRangeException`); a BIGINT `n` was narrowed unchecked, so `ROUND(x, 4294967298)` was `ROUND(x, 2)` | a value for any `n`; a BIGINT `n` is cast to INTEGER, which fails past it | **built**: a value for any INTEGER `n` (`SqlBuiltinRuntime.Round`, `DecimalRuntime.Round`); a BIGINT `n` past INTEGER is an `OverflowException` (`RoundDigitsTests`) |
 
 ### At ingest
 
@@ -561,6 +565,25 @@ Not changed: `PartitionedOffsetOp` (LAG/LEAD) and ROW_NUMBER as a column still e
 copies, since each copy is an output row. Their key merges are checked, but a weight near 2^63 is
 out of reach there in practice. Direct tests: `WeightPositionTests` (each site family, both TOP-K
 state modes, the engine and the batch oracle). Mutants: the #55 `weights-*` entries.
+
+### Parallel steps (2026-12-21)
+
+A data error fails a parallel step as it fails the serial one: the step raises the exception itself, of the
+same type and with the same message. `ParallelCircuit.Step` gathers the failures of its workers into an
+`AggregateException`, worker by worker, and that is its contract in Core. The SQL layer's parallel query and
+program (`ParallelStructuralCompiledQuery`, `ParallelTypedCompiledQuery`, `ParallelCompiledProgram`, so every
+program `SqlProgram.TryCompileParallel` compiles) step through `ParallelStepErrors.Step`, which raises the first
+worker's failure with that worker's stack, as `Snapshot.ReadAsync` already raises a parallel restore's first
+failing load and a parallel push its first rejected row. Where several workers fail, the serial step would have
+raised the error of whichever row it met first; the parallel one raises the lowest worker's, so with two
+different bad rows the two may name different rows. A hang (`DbspHangException`, which a serial step cannot
+have) and a step whose workers were only cancelled keep the aggregate. The circuit stays poisoned, with the
+aggregate as the fault a later step reports. At W = 1 the circuit steps inline and raises what its replica
+raised, as the serial step does, so nothing is unwrapped: an `AggregateException` an operator raises itself (a
+failed background read it waited on, as `RunColdGroups` waits on a giant block) keeps its type, message and
+inner exceptions. `ParallelStepErrorTests` holds it for an overflow, a division by zero in two dialects, a bad
+cast and a SUM past BIGINT, with one bad row and with bad rows on every worker, on programs of two and four
+workers and on the structural and typed parallel queries, and for an operator's own aggregate at W = 1 and 2.
 
 ## Decision
 

@@ -822,7 +822,8 @@ public class RunSpillerTests
         {
             var dead = Path.Combine(parent, "dbspnet-spill-" + (int.MaxValue - 7));
             var self = Path.Combine(parent, "dbspnet-spill-" + Environment.ProcessId);
-            var running = Path.Combine(parent, "dbspnet-spill-1"); // launchd / init
+            // Always running: launchd or init (pid 1) on Unix, System (pid 4) on Windows, which has no pid 1.
+            var running = Path.Combine(parent, "dbspnet-spill-" + (OperatingSystem.IsWindows() ? 4 : 1));
             var foreign = Path.Combine(parent, "dbspnet-spill-abc");
             var other = Path.Combine(parent, "something-" + (int.MaxValue - 7));
             foreach (var d in new[] { dead, self, running, foreign, other })

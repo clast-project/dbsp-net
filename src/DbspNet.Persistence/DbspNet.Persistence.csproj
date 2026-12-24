@@ -13,9 +13,51 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="DbspNet.Tests" />
+    <!-- The migrate command. -->
+    <InternalsVisibleTo Include="DbspNet.Server" />
     <InternalsVisibleTo Include="DbspNet.Connectors.Abstractions" />
     <InternalsVisibleTo Include="DbspNet.Connectors.EngineeredWood" />
     <!-- The exchange codec benchmark (docs/design-distributed.md, I3.1) encodes captured buckets as blocks and run batches. -->
     <InternalsVisibleTo Include="DbspNet.Benchmarks" />
   </ItemGroup>
+  <!-- The release stamp (EngineStamp.cs; docs/persistence.md, "Format compatibility"): record in this
+       assembly which commit it is built from and whether anything the engine is built from differs from it.
+         -p:DbspNetRelease=1.2.0     a release build (ignored unless the source is clean)
+         -p:DbspNetCommit=<commit>   the commit, for a build without .git (src/DbspNet.Server/Dockerfile);
+                                     "-dirty" at its end, as scripts/source-commit.sh puts it, marks changes
+       With neither a commit nor a .git at the repository's root, the stamp is a hash of the assemblies. -->
+  <Target Name="RecordSourceState" BeforeTargets="GetAssemblyAttributes" Condition="'$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <_EngineRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)', '..', '..'))</_EngineRoot>
+      <_EngineCommit>$(DbspNetCommit)</_EngineCommit>
+      <_EngineSourceState>unknown</_EngineSourceState>
+    </PropertyGroup>
+    <PropertyGroup Condition="'$(_EngineCommit)' != ''">
+      <_EngineSourceState>clean</_EngineSourceState>
+      <_EngineSourceState Condition="$(_EngineCommit.EndsWith('-dirty'))">dirty</_EngineSourceState>
+      <_EngineCommit>$(_EngineCommit.Replace('-dirty', ''))</_EngineCommit>
+    </PropertyGroup>
+    <Exec Command="git --no-optional-locks status --porcelain=v2 --branch --untracked-files=all -- src Directory.Build.props Directory.Build.targets Directory.Build.rsp Directory.Packages.props global.json &quot;:(icase)nuget.config&quot;"
+          Condition="'$(DbspNetCommit)' == '' and Exists('$(_EngineRoot).git')"
+          WorkingDirectory="$(_EngineRoot)" ConsoleToMSBuild="true" StandardOutputImportance="low" StandardErrorImportance="low"
+          IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true">
+      <Output TaskParameter="ConsoleOutput" ItemName="_EngineGitLine" />
+      <Output TaskParameter="ExitCode" PropertyName="_EngineGitExit" />
+    </Exec>
+    <ItemGroup Condition="'$(_EngineGitExit)' == '0'">
+      <_EngineGitHead Include="@(_EngineGitLine)" Condition="$([System.String]::Copy('%(Identity)').StartsWith('# branch.oid '))" />
+      <_EngineGitChange Include="@(_EngineGitLine)" Condition="!$([System.String]::Copy('%(Identity)').StartsWith('#'))" />
+    </ItemGroup>
+    <PropertyGroup Condition="'@(_EngineGitHead)' != ''">
+      <_EngineCommit>@(_EngineGitHead)</_EngineCommit>
+      <_EngineCommit>$(_EngineCommit.Replace('# branch.oid ', ''))</_EngineCommit>
+      <_EngineSourceState>dirty</_EngineSourceState>
+      <_EngineSourceState Condition="'@(_EngineGitChange)' == ''">clean</_EngineSourceState>
+    </PropertyGroup>
+    <ItemGroup>
+      <AssemblyMetadata Include="DbspNet.Release" Value="$(DbspNetRelease)" />
+      <AssemblyMetadata Include="DbspNet.Commit" Value="$(_EngineCommit)" />
+      <AssemblyMetadata Include="DbspNet.SourceState" Value="$(_EngineSourceState)" />
+    </ItemGroup>
+  </Target>
 </Project>

@@ -1005,7 +1005,7 @@ public static class StatefulOperators
             canonicalOrder: StructuralRowComparer.Instance));
 
         // The flatten's slot: the circuit keeps the unfused shape (operator indexes, and the snapshot's
-        // plan fingerprint), so a checkpoint restores across fused and unfused circuits.
+        // operator fingerprint), so a checkpoint restores across fused and unfused circuits.
         var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty) { DeltaFormat = rowFormat };
         builder.AddRawOperator(new Circuit.Operators.FusedSlotOp<ZSet<StructuralRow, Z64>>(
             rows, output, typeof(Circuit.Operators.ApplyOp<ZSet<(StructuralRow, StructuralRow), Z64>, ZSet<StructuralRow, Z64>>)));

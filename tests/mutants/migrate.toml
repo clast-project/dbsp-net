@@ -1,0 +1,387 @@
+# Mutants over `migrate` and POST /checkpoint (scripts/ci/run_mutants.py; docs/persistence.md, "Migrating to
+# the next release"; issue #105). Each lets wrong or incomplete state through, loses part of it, or leaves
+# something behind.
+
+[[mutant]]
+id      = "migrate-any-release"
+file    = "src/DbspNet.Persistence/Migration/MigrationRead.cs"
+find    = "if (recorded != release.Stamp)"
+replace = "if (recorded is null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-affected-program-passed"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "release.StateChanges.Where(c => c.Affects(migrating))"
+replace = "release.StateChanges.Where(c => c.Affects(migrating) && c.Id.Length == 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-another-programs-state"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "if (before != recorded)"
+replace = "if (before is null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-planned-as-this-build"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "release.PlanningAsBefore(() => Compile(program, options, release.Stamp).Circuit.PlanFingerprint)"
+replace = "now.Circuit.PlanFingerprint"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-added-property-any-value"
+file    = "src/DbspNet.Sql/Plan/EarlierPlans.cs"
+find    = " && f.AsBefore(value))"
+replace = ")"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-rewrite-switch-left-off"
+file    = "src/DbspNet.Persistence/Migration/PreviousRelease.cs"
+find    = "                scope.Dispose();"
+replace = "                _ = scope;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-journal-dropped"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "if (past.Count > 0)"
+replace = "if (past.Count > 1)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-old-store-not-verified"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "        if (problems.Count > 0)"
+replace = "        if (problems.Count > 1000)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-new-store-not-verified"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "            if (!report.Ok)"
+replace = "            if (!report.Ok && partial.Length == 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-metadata-dropped"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "async fs => await Snapshot.WriteAsync(p.Circuit, fs, metadata, 1, cancellationToken)"
+replace = "async fs => await Snapshot.WriteAsync(p.Circuit, fs, null, 1, cancellationToken)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-partial-left-behind"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "            if (Directory.Exists(partial))"
+replace = '''            if (Directory.Exists(partial + "-"))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-old-manifest-any-version"
+file    = "src/DbspNet.Persistence/Migration/MigrationRead.cs"
+find    = "m => m.Version == version"
+replace = "m => m.Version != version"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-result-marked-as-mixed"
+file    = "src/DbspNet.Persistence/Snapshot.cs"
+find    = "Migration.MigrationRead.Current is not null ? [] : manifest.Stamp"
+replace = "manifest.Stamp"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-cte-bodies-skipped"
+file    = "src/DbspNet.Sql/Plan/PlanParts.cs"
+find    = "pending.Push(PlanOptimizer.OptimizeCteBody(cte.Plan));"
+replace = "_ = PlanOptimizer.OptimizeCteBody(cte.Plan);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-refusal-exits-0"
+file    = "src/DbspNet.Server/MigrateCommand.cs"
+find    = "\"Nothing was written.\").ConfigureAwait(false);\n        return 1;"
+replace = "\"Nothing was written.\").ConfigureAwait(false);\n        return 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.DbspNetEngineTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-stored-views-forgotten"
+file    = "src/DbspNet.Server/DbspNetEngine.cs"
+find    = "            .Concat(spec.StoredViews ?? Array.Empty<string>())"
+replace = "            .Concat(Array.Empty<string>())"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.DbspNetEngineTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "checkpoint-deploy-not-refused"
+file    = "src/DbspNet.Server/DbspNetEngine.cs"
+find    = "_checkpointing is { IsCompleted: false } ? Checkpointing"
+replace = "_checkpointing is { IsCanceled: true } ? Checkpointing"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "checkpoint-others-not-refused"
+file    = "src/DbspNet.Server/DbspNetEngine.cs"
+find    = "        if (_checkpointing is { IsCompleted: false })"
+replace = "        if (_checkpointing is { IsCanceled: true })"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "checkpoint-stats-reads-operators"
+file    = "src/DbspNet.Server/DbspNetEngine.cs"
+find    = "var busy = batchRunning || _checkpointing is { IsCompleted: false };"
+replace = "var busy = batchRunning;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-older-snapshots-verified"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "            await List(committed + \"/\").ConfigureAwait(false);"
+replace = "            await List(string.Empty).ConfigureAwait(false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-undurable-rename-kept"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "                Directory.Move(newDir, partial);"
+replace = "                _ = partial;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "restore-logged-before-its-checks"
+file    = "src/DbspNet.Persistence/Snapshot.cs"
+find    = "            EngineStamp.EnsureAccepted(manifest.Stamp, dir);"
+replace = "            EngineStamp.EnsureAccepted(manifest.Stamp, dir); EngineStamp.LogIfAccepted(manifest.Stamp, dir);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-shared-log-ignored"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "        if (end > tick)"
+replace = "        if (end > tick && end < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-undo-not-synced"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "                SyncRename(partial);"
+replace = "                _ = at;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-undurable-tree-deleted"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "        catch (Exception e) when (e is not MigrationNotDurableException)"
+replace = "        catch (Exception e)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-one-parallel-worker-read-as-serial"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "if (parallelWorkers is not { } workers)"
+replace = "if (parallelWorkers is not { } workers || workers == 1)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-mixed-state-passed"
+file    = "src/DbspNet.Persistence/Migration/MigrationRead.cs"
+find    = "if (manifest.AcceptedStamps is { Count: > 0 } mixed)"
+replace = "if (manifest.AcceptedStamps is { Count: > 99 } mixed)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-only-worker-0-mixed"
+file    = "src/DbspNet.Persistence/Migration/MigrationRead.cs"
+find    = "if (manifest.AcceptedStamps is { Count: > 0 } mixed)"
+replace = "if (manifest.AcceptedStamps is { Count: > 0 } mixed && !snapshot.EndsWith(\"worker-1\", StringComparison.Ordinal))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "checkpoint-after-a-failed-drain"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "        catch when (_fault is null && _program.TickCount != before)"
+replace = "        catch when (_fault is null && _program.TickCount < before)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "checkpoint-after-a-drain-that-changed-nothing"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "        catch when (_fault is null && _program.TickCount != before)"
+replace = "        catch when (_fault is null && _program.TickCount >= before)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "checkpoint-during-a-deploy"
+file    = "src/DbspNet.Server/DbspNetEngine.cs"
+find    = "            if (_deploying > 0)"
+replace = "            if (_deploying > 9)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "checkpoint-refused-after-a-deploy"
+file    = "src/DbspNet.Server/DbspNetEngine.cs"
+find    = "                _deploying--;"
+replace = "                _ = _deploying;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-log-without-manifest-ignored"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "if (CheckpointVerifier.MayHoldWalInput(file.Name, file.Length))"
+replace = "if (CheckpointVerifier.MayHoldWalInput(file.Name, 0))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-cleanup-error-replaces-the-cause"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException)"
+replace = "catch (Exception cleanup) when (cleanup is TimeoutException)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-null-output-not-refused"
+file    = "src/DbspNet.Server/MigrateCommand.cs"
+find    = "spec.Outputs.Any(o => o?.View is null)"
+replace = "spec.Outputs.Any(o => o?.View == \"\")"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.DbspNetEngineTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "checkpoint-behind-with-no-outputs"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "_outputsBehind |= _outputs.Count > 0;"
+replace = "_outputsBehind |= _outputs.Count >= 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "checkpoint-behind-at-the-last-checkpoints-tick"
+file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
+find    = "        ThrowIfOutputsBehind();\n        if (_program.TickCount == _checkpointedTick)"
+replace = "        if (_program.TickCount != _checkpointedTick) { ThrowIfOutputsBehind(); }\n        if (_program.TickCount == _checkpointedTick)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-undo-deletes-on-other-errors"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "            catch (Exception)\n#pragma warning restore CA1031\n            {\n                throw new MigrationNotDurable"
+replace = "            catch (IOException)\n#pragma warning restore CA1031\n            {\n                throw new MigrationNotDurable"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-staging-named-after-the-target"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "StagingPrefix + Guid.NewGuid()"
+replace = "StagingPrefix + Path.GetFileName(newDir) + Guid.NewGuid()"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "list-enters-excluded-directories"
+file    = "src/DbspNet.Persistence/IO/Local/LocalTableFileSystem.cs"
+find    = "prefix[..(prefix.LastIndexOf('/') + 1)]"
+replace = "prefix[..0]"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-containment-by-name"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "LocalDirectoryIdentity.IsWithin(Directory.Exists(newDir) ? newDir : beside, oldDir)"
+replace = "newDir.StartsWith(oldDir + Path.DirectorySeparatorChar, StringComparison.Ordinal) || newDir == oldDir"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-containment-parent-only"
+file    = "src/DbspNet.Persistence/IO/Local/LocalDirectoryIdentity.cs"
+find    = "        while (all.Add(Identity(dir)))"
+replace = "        while (all.Add(Identity(dir)) && all.Count < 2)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-containment-of-the-links-parent"
+file    = "src/DbspNet.Persistence/IO/Local/LocalDirectoryIdentity.cs"
+find    = "            dir += \"/..\";"
+replace = "            dir = Path.GetDirectoryName(dir) ?? dir;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-unclosed-log-passed"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "(id > newest || log.Segments.Any(s => s.Id == id && s.Files is null))"
+replace = "id > newest"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-unnamed-segment-passed"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "(id > newest || log.Segments.Any(s => s.Id == id && s.Files is null))"
+replace = "log.Segments.Any(s => s.Id == id && s.Files is null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-covered-segment-refused"
+file    = "src/DbspNet.Persistence/Migration/StateMigration.cs"
+find    = "(id > newest || log.Segments"
+replace = "(id != newest || log.Segments"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-says-a-relative-path"
+file    = "src/DbspNet.Server/MigrateCommand.cs"
+find    = "Deploy with snapshotDir '{Path.GetFullPath(paths[2])}'"
+replace = "Deploy with snapshotDir '{paths[2]}'"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.DbspNetEngineTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "migrate-containment-not-from-inside"
+file    = "src/DbspNet.Persistence/IO/Local/LocalDirectoryIdentity.cs"
+find    = "                if (seen.Add(here))"
+replace = "                if (!seen.Add(here))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.MigrationTests"
+expect  = "killed"

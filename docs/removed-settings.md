@@ -102,6 +102,12 @@ ever needs restoring, set the switch in code around the compile, or check out `9
 | `DBSPNET_MINMAX_STATE` | benchmarks only: the typed MIN/MAX state (`legacy`, `rescan`, `hybrid`) | `Benchmarks/Program.cs`. The hook `CompactAggregatorStateMode.MinMax` remains | design-state-representation.md §8 |
 | `DBSPNET_COMPACT_DISTINCT` | benchmarks only: `off` for the boxed COUNT(DISTINCT) state | `Benchmarks/Program.cs`. The hook `CompactAggregatorStateMode.CompactDistinct` remains | design-state-representation.md §8 |
 
+**Removed after the audit.** These were added after `99bea16`, so look for them at the commit named instead.
+
+| setting | what it did | what went | verdict |
+|---|---|---|---|
+| `DBSPNET_OUTPUT_NATIVE_FACTOR`, `DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB` | inside a cgroup, a whole view's output was built native only when its estimate × the factor (1.25) + the headroom (256 MiB) fit the cgroup's free room | at `97d75fe3`: `ViewArrow.NativeFor` and `CgroupMemory.NativeFits`, the two settings, and the margin test in `CgroupMemoryTests`. `DBSPNET_OUTPUT_NATIVE=on` still builds native batches | a full write streams one batch at a time (issue #71): design-memory-limits.md §7 |
+
 ## Instruments removed
 
 | setting | what it measured | what went | arc |

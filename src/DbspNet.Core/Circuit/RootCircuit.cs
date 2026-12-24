@@ -33,6 +33,22 @@ public sealed class RootCircuit
     /// </summary>
     internal string? CurrentBuildLabel { get; set; }
 
+    /// <summary>
+    /// Identifies the whole plan the circuit was compiled from, constants included
+    /// (<c>DbspNet.Sql.Plan.PlanFingerprint</c>). A snapshot records it and a restore refuses one whose
+    /// value differs: the operator types alone cannot tell two queries apart. The SQL compilers set
+    /// it, to the same value whatever the worker count; a circuit built by hand has none (recorded and
+    /// compared as absent).
+    /// </summary>
+    internal string? PlanFingerprint { get; set; }
+
+    /// <summary>
+    /// The release stamps of other builds whose state this circuit's was restored from under the
+    /// development override (<c>DBSPNET_ACCEPT_STAMP</c>), oldest first. Its own snapshots carry them
+    /// on, so the origin of the state is not lost at the next checkpoint.
+    /// </summary>
+    internal IReadOnlyList<string> AcceptedStamps { get; set; } = [];
+
     // Per-operator compile tags (docs/research-shared-arrangements-delta-joins.md §5 Phase 0): null
     // until a compiler first sets CurrentBuildTag, so an untagged build allocates nothing.
     private List<object?>? _operatorTags;
@@ -220,7 +236,7 @@ public sealed class RootCircuit
     /// Operators registered with this circuit, in topological-/registration-
     /// order. Exposed for the persistence layer to enumerate snapshottable
     /// operators; operator positions in this list serve as stable ids
-    /// (paired with a plan fingerprint that catches structural drift).
+    /// (paired with an operator fingerprint that catches structural drift).
     /// </summary>
     internal IReadOnlyList<IOperator> Operators => _operators;
 
@@ -395,8 +411,9 @@ public sealed class RootCircuit
     /// budget error naming the view, its estimate and the largest operators, without poisoning this circuit or
     /// dropping its stream values. Null when even the exception could not be allocated.
     /// </summary>
-    internal DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes) =>
-        MemoryBudget.OutputExceeded(oom, view, viewBytes, _self, _budgetReport);
+    internal DbspMemoryBudgetException? OutputBudgetExceeded(
+        OutOfMemoryException oom, string view, long viewBytes, (int Batch, int Rows, long Bytes) writingBatch = default) =>
+        MemoryBudget.OutputExceeded(oom, view, viewBytes, writingBatch, _self, _budgetReport);
 
     /// <summary>Poison this circuit with <paramref name="fault"/> (the first fault wins).</summary>
     internal void Poison(Exception fault) => Interlocked.CompareExchange(ref _fault, fault, null);

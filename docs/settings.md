@@ -84,13 +84,12 @@ Bounded-memory mode (docs/design-bounded-memory.md) is `DBSPNET_SPILL=on`,
 |---|---|---|
 | `DBSPNET_STATE_LAYOUT` | runs | On-disk trace layout: runs (incremental checkpoints, lazy restore) or stream. Restore reads either. |
 | `DBSPNET_SNAPSHOT_FSYNC` | on | fsync a checkpoint before it commits; off survives a process crash but not power loss. |
+| `DBSPNET_ACCEPT_STAMP` | unset | Development only: restore a snapshot another build wrote, whose release stamp is exactly this (the refusal quotes it). Its state holds that build's results. Logged, and recorded in later snapshots; a release build ignores it. |
 | `DBSPNET_CHECKPOINT_GC` | on | Use the batch GC latency mode during checkpoint and restore. It is process-wide, so an embedding host may turn it off. |
 | `DBSPNET_RESTORE_PARALLEL` | clamp(cores/2, 1, 8) | Operators restored at once: restore speed against peak memory. |
 | `DBSPNET_READ_HANDLES` | 512 | Read file handles kept open (LRU). |
 | `DBSPNET_RUN_COMPRESSION` | zstd | Run-file block codec: zstd, lz4 (faster, larger) or none. Readers decode all three. |
-| `DBSPNET_OUTPUT_NATIVE` | auto | Arrow native output buffers: auto (native under a GC heap hard limit and, in a cgroup, only when the view fits its free room with a margin), on or off. |
-| `DBSPNET_OUTPUT_NATIVE_FACTOR` | 1.25 | In a cgroup, auto builds a view's output native only when its estimated size times this, plus `DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB`, fits the cgroup's free room (`memory.max` less `memory.current` less `inactive_file`); else managed (docs/design-memory-limits.md, D2). 1 to 100. |
-| `DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB` | 256 | The fixed part of that margin, in MiB. Sized for the 64 GiB Mac, not measured. |
+| `DBSPNET_OUTPUT_NATIVE` | auto | A view's full write from its blocks builds its batches in native Arrow buffers (on) or managed ones (auto, off). Since issue #71 a full write is streamed one batch at a time, so auto is managed (docs/design-memory-limits.md §7). |
 
 ## Test
 

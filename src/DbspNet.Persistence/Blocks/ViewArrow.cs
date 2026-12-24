@@ -7,180 +7,362 @@ using DbspNet.Core.Operators.Stateful.Blocks;
 
 namespace DbspNet.Persistence.Blocks;
 
-/// <summary>A view's rows as the block entries holding them, one per copy, in the order a full
-/// write's Arrow batches hold them: the keys an output row index takes without decoding a row
-/// (docs/design-bounded-memory.md §3h).</summary>
-internal sealed class ViewEntries(TraceBlock[] blocks, int[] indexes)
+/// <summary>One output batch's rows as the block entries holding them, one per copy, in the batch's row
+/// order: the keys an output row index takes without decoding a row (docs/design-bounded-memory.md §3h).
+/// The first <see cref="Count"/> slots of the arrays are used; a stream reuses them for its next batch.</summary>
+internal sealed class ViewEntries(TraceBlock[] blocks, int[] indexes, int count)
 {
-    public TraceBlock[] Blocks { get; } = blocks;
+    public ViewEntries(TraceBlock[] blocks, int[] indexes)
+        : this(blocks, indexes, indexes.Length)
+    {
+    }
 
-    public int[] Indexes { get; } = indexes;
+    public TraceBlock[] Blocks { get; private set; } = blocks;
 
-    public int Count => Indexes.Length;
+    public int[] Indexes { get; private set; } = indexes;
+
+    /// <summary>Lets the arrays go (and the blocks they name).</summary>
+    internal void Release()
+    {
+        (Blocks, Indexes, Count) = ([], [], 0);
+    }
+
+    /// <summary>Room for at least <paramref name="capacity"/> entries, the first <see cref="Count"/> kept.</summary>
+    internal void Grow(int capacity)
+    {
+        if (capacity <= Blocks.Length)
+        {
+            return;
+        }
+
+        var blocks = new TraceBlock[capacity];
+        var indexes = new int[capacity];
+        Blocks.AsSpan(0, Count).CopyTo(blocks);
+        Indexes.AsSpan(0, Count).CopyTo(indexes);
+        (Blocks, Indexes) = (blocks, indexes);
+    }
+
+    public int Count { get; internal set; } = count;
 }
 
-/// <summary>A full write's Arrow batches, their entries, and the native memory their buffers live in:
-/// dispose once the sink has written them (docs/design-bounded-memory.md §3h).</summary>
-internal sealed class ViewBatches(List<RecordBatch> batches, ViewEntries entries, ViewArrow.NativeBuffers memory) : IDisposable
-{
-    public List<RecordBatch> Batches { get; } = batches;
-
-    public ViewEntries Entries { get; } = entries;
-
-    /// <summary>Whether the buffers are native (docs/design-memory-limits.md, D2).</summary>
-    public bool Native => memory.IsNative;
-
-    /// <summary>Free the buffers. The batches must not be read after.</summary>
-    public void Dispose() => memory.Dispose();
-}
+/// <summary>A batch a <see cref="ViewStream"/> built: valid until the stream's next batch, which reuses its
+/// buffers and its entries.</summary>
+internal sealed record ViewBatch(RecordBatch Batch, ViewEntries Entries, long Bytes);
 
 /// <summary>
-/// A stored view's full contents as Arrow batches built from its blocks (docs/design-bounded-memory.md
-/// §3h): a block's columns already are Arrow buffers, so each output column is copied from them, a
-/// run of consecutive entries at a time, and no row is decoded. Each worker's blocks are read in
-/// turn; a row a worker holds n times is written n times.
+/// A stored view's full contents as Arrow batches built from its blocks, one at a time (issue #71,
+/// docs/design-bounded-memory.md §3h): a block's columns already are Arrow buffers, so each output column
+/// is copied from them, a run of consecutive entries at a time, and no row is decoded. The workers' entries
+/// are merged in hash order, so consecutive batches cover ascending hash ranges and the output row index
+/// concatenates each batch's run instead of merging runs; a row a worker holds n times is written n
+/// times. A batch is cut at
+/// <see cref="ViewArrow.BatchRows"/> rows or <see cref="ViewArrow.BatchBytes"/> of Arrow bytes, whichever
+/// comes first, and its buffers and entries are reused by the next one, so a write holds one batch,
+/// whatever the view's size.
 /// </summary>
-internal static class ViewArrow
+internal sealed class ViewStream : IDisposable
 {
-    /// <summary>Rows per batch. Large: engineered-wood writes one big batch with less than half the
-    /// allocation of the same rows in 64K-row batches (§3h).</summary>
-    internal const int BatchRows = 1 << 20;
+    private readonly Schema _schema;
+    private readonly List<IEnumerator<(ITraceBlock Block, int Index, long Weight)>> _shards;
+    private readonly ViewArrow.OutputBuffers _buffers;
+    private readonly bool _ownsBuffers;
+    private readonly int _batchRows;
+    private readonly long _batchBytes;
+    private readonly ViewEntries _entries;
+
+    // The workers whose next entry is waiting, by that entry's hash (ties by worker): a merge in hash order.
+    private readonly PriorityQueue<int, ulong> _heads = new();
+    private bool _started;
+
+    // An entry whose copies did not all fit the last batch: the rest start the next one.
+    private TraceBlock? _carry;
+    private int _carryIndex;
+    private long _carryLeft;
+    private long _carryBytes;
+
+    private ViewStream(
+        Schema schema, List<IEnumerator<(ITraceBlock Block, int Index, long Weight)>> shards,
+        ViewArrow.OutputBuffers? buffers, int batchRows, long batchBytes)
+    {
+        _schema = schema;
+        _shards = shards;
+        _ownsBuffers = buffers is null;
+        _buffers = buffers ?? new ViewArrow.OutputBuffers(ViewArrow.Native);
+        _batchRows = batchRows;
+        _batchBytes = batchBytes;
+        // The buffers' entries, grown with the batch up to the row limit and kept for the next view: a small view
+        // does not pay for a full batch, and a write grows them once.
+        _entries = _buffers.Entries;
+        _entries.Count = 0;
+    }
 
     /// <summary>
-    /// The batches and their entries, or null when the view cannot be read this way: a worker's
-    /// trace has a managed level or a GC floor, a block is not an in-memory body of the expected
-    /// layout, or a row's count is negative on some worker (the workers' integrals must then be
-    /// summed, which takes rows).
+    /// A stream over the workers' traces, or null when one of them cannot be read this way (a managed level or a
+    /// GC floor). Decided for every worker before any batch is built. A later reason not to (a negative count, a
+    /// block of another layout) shows as <see cref="Refused"/>.
     /// </summary>
-    /// <param name="native">Native buffers or managed, given the build's weight expansion: the output's bytes
-    /// over the stored entries' (each entry's Arrow bytes, its string lengths included, an entry of weight w
-    /// counting w times), at least 1; null: <see cref="Native"/>.</param>
-    public static ViewBatches? TryBuild(
-        Schema schema, IReadOnlyList<BlockedIndexedTrace> shards, int batchRows = 0, Func<double, bool>? native = null)
+    /// <param name="buffers">The buffers to build into, reused across batches; null: the stream's own.</param>
+    public static ViewStream? Open(
+        Schema schema, IReadOnlyList<BlockedIndexedTrace> shards, ViewArrow.OutputBuffers? buffers = null,
+        int batchRows = 0, long batchBytes = 0)
     {
-        var blocks = new List<TraceBlock>();
-        var indexes = new List<int>();
-        // Each entry's Arrow bytes, once (stored) and weighted (expanded): byte-weighted, so a wide row of a
-        // large weight counts for what it writes (docs/design-memory-limits.md §6.4).
-        double stored = 0, expanded = 0;
+        var enumerators = new List<IEnumerator<(ITraceBlock Block, int Index, long Weight)>>(shards.Count);
         foreach (var shard in shards)
         {
             if (shard.StreamEntries() is not { } entries)
             {
+                foreach (var e in enumerators)
+                {
+                    e.Dispose();
+                }
+
                 return null;
             }
 
-            foreach (var (block, index, weight) in entries)
+            enumerators.Add(entries.GetEnumerator());
+        }
+
+        return new ViewStream(
+            schema, enumerators, buffers,
+            batchRows > 0 ? batchRows : ViewArrow.BatchRowsNow,
+            batchBytes > 0 ? batchBytes : ViewArrow.BatchBytesNow);
+    }
+
+    /// <summary>Set when the view turned out not to be readable this way: a row's count is negative on some
+    /// worker (the workers' integrals must then be summed, which takes rows), or a block is not an in-memory
+    /// body of the expected layout. Batches built before it may have been written: the caller abandons them
+    /// and writes by rows.</summary>
+    public bool Refused { get; private set; }
+
+    /// <summary>The batches built so far.</summary>
+    public int Batches { get; private set; }
+
+    /// <summary>The rows built so far.</summary>
+    public long Rows { get; private set; }
+
+    /// <summary>
+    /// The next batch, or null at the end or when <see cref="Refused"/>. The batch before it must no longer be
+    /// read: its buffers and entries are reused.
+    /// </summary>
+    public ViewBatch? Next()
+    {
+        if (Refused || ViewArrow.RefuseAtBatch == Batches + 1)
+        {
+            Refused = true;
+            return null;
+        }
+
+        if (ViewArrow.OutOfMemoryAtBatch == Batches + 1)
+        {
+#pragma warning disable CA2201 // an injected out-of-memory, as the memory-limit tests raise
+            throw new OutOfMemoryException("injected: out of memory building a batch");
+#pragma warning restore CA2201
+        }
+
+        _buffers.NextBatch();
+        var previous = _entries.Count;
+        var n = 0;
+        long bytes = ViewArrow.BatchOverhead(_schema.FieldsList.Count);
+        while (n < _batchRows)
+        {
+            if (_carryLeft == 0 && !Advance())
             {
-                if (weight < 0 || block is not TraceBlock body || body.Schema.KeyKinds.Length != schema.FieldsList.Count || body.Schema.ValueKinds.Length != 0)
+                if (Refused)
                 {
                     return null;
                 }
 
-                var bytes = (double)RowBytes(body, index);
-                stored += bytes;
-                expanded += bytes * weight;
-                for (var k = 0; k < weight; k++)
-                {
-                    blocks.Add(body);
-                    indexes.Add(index);
-                }
+                break;
             }
-        }
 
-        batchRows = batchRows > 0 ? batchRows : BatchRows;
-        var all = new ViewEntries([.. blocks], [.. indexes]);
-        blocks.Clear();
-        indexes.Clear();
-        var batches = new List<RecordBatch>();
-        var memory = new NativeBuffers(native is null ? Native : native(stored == 0 ? 1.0 : Math.Max(1.0, expanded / stored)));
-        try
-        {
-            for (var from = 0; from < all.Count; from += batchRows)
+            // As many copies of the entry as fit the batch's rows and bytes. None fits: the batch ends here, unless
+            // it is empty, when the one row is a batch of its own, whatever its size.
+            var take = Math.Min(_carryLeft, _batchRows - n);
+            if (_carryBytes > 0)
             {
-                var to = Math.Min(all.Count, from + batchRows);
-                var arrays = new IArrowArray[schema.FieldsList.Count];
-                for (var c = 0; c < arrays.Length; c++)
+                var fits = (_batchBytes - bytes) / _carryBytes;
+                if (fits <= 0)
                 {
-                    if (Column(schema.FieldsList[c].DataType, all, c, from, to, memory) is not { } array)
+                    if (n > 0)
                     {
-                        memory.Dispose();
-                        return null;
+                        break;
                     }
 
-                    arrays[c] = array;
+                    fits = 1;
                 }
 
-                batches.Add(new RecordBatch(schema, arrays, to - from));
+                take = Math.Min(take, fits);
             }
 
-            return new ViewBatches(batches, all, memory);
+            if (n + take > _entries.Blocks.Length)
+            {
+                _entries.Count = n;
+                _entries.Grow((int)Math.Min(_batchRows, Math.Max(Math.Max(n + take, 1024L), 2L * _entries.Blocks.Length)));
+            }
+
+            var blocks = _entries.Blocks;
+            var indexes = _entries.Indexes;
+            for (var k = 0; k < take; k++)
+            {
+                blocks[n] = _carry!;
+                indexes[n] = _carryIndex;
+                n++;
+            }
+
+            bytes += take * _carryBytes;
+            _carryLeft -= take;
         }
-        catch
+
+        // The last batch's entries past this one's would keep their blocks alive (an evicted body, a finished view's
+        // blocks while the next view streams): the arrays stay, the references go.
+        if (previous > n)
         {
-            // An out-of-memory (or any failure) part way: free the native buffers already taken, or a retry in
-            // place would start with them still held (docs/design-memory-limits.md §6.4).
-            memory.Dispose();
-            throw;
+            System.Array.Clear(_entries.Blocks, n, previous - n);
         }
+
+        _entries.Count = n;
+        if (n == 0)
+        {
+            return null;
+        }
+
+        var arrays = new IArrowArray[_schema.FieldsList.Count];
+        for (var c = 0; c < arrays.Length; c++)
+        {
+            if (ViewArrow.Column(_schema.FieldsList[c].DataType, _entries, c, 0, n, _buffers) is not { } array)
+            {
+                Refused = true;
+                return null;
+            }
+
+            arrays[c] = array;
+        }
+
+        Batches++;
+        Rows += n;
+        return new ViewBatch(new RecordBatch(_schema, arrays, n), _entries, ViewArrow.BufferBytes(arrays));
     }
 
-    /// <summary>
-    /// Whether output buffers come from Arrow's native allocator by default (docs/design-bounded-memory.md
-    /// §3h). Under a GC heap hard limit native memory is outside the limit, as Arrow's own builders'
-    /// buffers are, and a 10 GiB limit holds only so (run39). Without one, managed buffers reuse the
-    /// heap the GC already holds, and native ones cost ~1 GB of peak RSS (run40, run41). So: native
-    /// when a heap hard limit is set; <c>DBSPNET_OUTPUT_NATIVE=on|off</c> overrides. In a cgroup each build
-    /// decides again (<see cref="NativeFor(long)"/>).
-    /// </summary>
-    internal static bool Native => NativeOverride.Value ?? Core.Configuration.DbspNetSettings.Current.OutputNative ?? HeapLimit;
-
-    private static readonly bool HeapLimit = Core.Configuration.CgroupMemory.HeapHardLimitSet();
-
-    private static readonly AsyncLocal<bool?> NativeOverride = new();
-
-    /// <summary>
-    /// Whether one view's output, of an estimated <paramref name="estimateBytes"/> (its resident-bytes
-    /// estimate, docs/design-memory-limits.md D4), is built native (D2). As <see cref="Native"/>, except that
-    /// inside a cgroup with a memory limit the automatic choice is native only when the estimate times
-    /// <c>DBSPNET_OUTPUT_NATIVE_FACTOR</c>, plus <c>DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB</c>, fits the cgroup's
-    /// free room now; otherwise managed, where a view that does not fit is a managed out-of-memory (a clean
-    /// budget error) rather than a kernel kill. An explicit on or off is not second-guessed.
-    /// </summary>
-    internal static bool NativeFor(long estimateBytes)
+    // The next entry in hash order, over all workers, into the carry; false at the end, or with Refused set.
+    private bool Advance()
     {
-        var settings = Core.Configuration.DbspNetSettings.Current;
-        return NativeFor(
-            estimateBytes, NativeOverride.Value ?? settings.OutputNative, HeapLimitOverride.Value ?? HeapLimit, Core.Configuration.CgroupMemory.Directory,
-            settings.OutputNativeFactor, settings.OutputNativeHeadroomMib << 20);
-    }
-
-    /// <summary><see cref="NativeFor(long)"/> with its inputs given (tests).</summary>
-    internal static bool NativeFor(long estimateBytes, bool? forced, bool heapLimit, string? cgroup, double factor, long headroomBytes)
-    {
-        if (forced is { } choice)
+        if (!_started)
         {
-            return choice;
+            _started = true;
+            for (var s = 0; s < _shards.Count; s++)
+            {
+                Push(s);
+            }
         }
 
-        if (!heapLimit)
+        if (!_heads.TryDequeue(out var shard, out _))
         {
             return false;
         }
 
-        return Core.Configuration.CgroupMemory.NativeFits(cgroup, estimateBytes, factor, headroomBytes) ?? true;
+        var (block, index, weight) = _shards[shard].Current;
+        if (weight < 0 || block is not TraceBlock body || body.Schema.KeyKinds.Length != _schema.FieldsList.Count || body.Schema.ValueKinds.Length != 0)
+        {
+            Refused = true;
+            return false;
+        }
+
+        (_carry, _carryIndex, _carryLeft, _carryBytes) = (body, index, weight, ViewArrow.RowBytes(body, index));
+        Push(shard);
+        return true;
     }
 
-    private static readonly AsyncLocal<bool?> HeapLimitOverride = new();
-
-    /// <summary>Whether a heap hard limit is set, as <see cref="NativeFor(long)"/> sees it, in the current async
-    /// context until disposed (tests: the runtime's own setting cannot change in process).</summary>
-    internal static IDisposable UseHeapLimit(bool set)
+    // The worker's next entry, if any, queued by its hash. The entry taken from it before stays readable: the
+    // carry holds its block, and the enumerator only moves on to the next entry.
+    private void Push(int shard)
     {
-        var previous = HeapLimitOverride.Value;
-        HeapLimitOverride.Value = set;
-        return new Restore(() => HeapLimitOverride.Value = previous);
+        if (_shards[shard].MoveNext())
+        {
+            var (block, index, _) = _shards[shard].Current;
+            _heads.Enqueue(shard, ((ulong)block.Hashes[index] << 32) | (uint)shard);
+        }
     }
+
+    /// <summary>Frees the stream's own buffers (native ones at once) and its readers.</summary>
+    public void Dispose()
+    {
+        foreach (var e in _shards)
+        {
+            e.Dispose();
+        }
+
+        _carry = null;
+        System.Array.Clear(_entries.Blocks);
+        if (_ownsBuffers)
+        {
+            _buffers.Dispose();
+        }
+    }
+}
+
+/// <summary>Building output batches from a view's blocks (docs/design-bounded-memory.md §3h; issue #71).</summary>
+internal static class ViewArrow
+{
+    /// <summary>The most rows in one output batch. Since engineered-wood 0.5.0 a batch is encoded as it
+    /// arrives and row groups span batches, so the batch size bounds the write's memory and no longer prices
+    /// the Parquet write (§3h).</summary>
+    internal const int BatchRows = 1 << 20;
+
+    /// <summary>The most Arrow bytes in one output batch, buffers (validity included) as built: wide rows cut a batch
+    /// before <see cref="BatchRows"/> does. The cut uses an upper bound (<see cref="RowBytes"/>, <see
+    /// cref="BatchOverhead"/>). Only a row larger than this on its own makes a larger batch, of that one row.</summary>
+    internal const long BatchBytes = 64L << 20;
+
+    private static readonly AsyncLocal<(int Rows, long Bytes)?> BatchOverride = new();
+
+    internal static int BatchRowsNow => BatchOverride.Value?.Rows ?? BatchRows;
+
+    internal static long BatchBytesNow => BatchOverride.Value?.Bytes ?? BatchBytes;
+
+    private static readonly AsyncLocal<int> RefuseAt = new();
+
+    /// <summary>The batch a stream refuses instead of building (tests; 0: none).</summary>
+    internal static int RefuseAtBatch => RefuseAt.Value;
+
+    /// <summary>Streams refuse their <paramref name="batch"/>th batch, as if a negative count were found there, in
+    /// the current async context until disposed (tests).</summary>
+    internal static IDisposable UseRefusalAtBatch(int batch)
+    {
+        var previous = RefuseAt.Value;
+        RefuseAt.Value = batch;
+        return new Restore(() => RefuseAt.Value = previous);
+    }
+
+    private static readonly AsyncLocal<int> OutOfMemoryAt = new();
+
+    internal static int OutOfMemoryAtBatch => OutOfMemoryAt.Value;
+
+    /// <summary>Streams run out of memory building their <paramref name="batch"/>th batch, in the current async
+    /// context until disposed (tests).</summary>
+    internal static IDisposable UseOutOfMemoryAtBatch(int batch)
+    {
+        var previous = OutOfMemoryAt.Value;
+        OutOfMemoryAt.Value = batch;
+        return new Restore(() => OutOfMemoryAt.Value = previous);
+    }
+
+    /// <summary>Batch limits in the current async context until disposed (tests).</summary>
+    internal static IDisposable UseBatchLimits(int rows, long bytes)
+    {
+        var previous = BatchOverride.Value;
+        BatchOverride.Value = (rows, bytes);
+        return new Restore(() => BatchOverride.Value = previous);
+    }
+
+    /// <summary>
+    /// Whether output buffers come from Arrow's native allocator. Managed unless <c>DBSPNET_OUTPUT_NATIVE=on</c>
+    /// (issue #71): a write holds one batch, whose buffers are reused by the next, so a managed batch fits under a
+    /// GC heap hard limit where a whole view did not (§3i), and nothing native is left for a container to kill
+    /// the process over (docs/design-memory-limits.md, D2).
+    /// </summary>
+    internal static bool Native => NativeOverride.Value ?? Core.Configuration.DbspNetSettings.Current.OutputNative ?? false;
+
+    private static readonly AsyncLocal<bool?> NativeOverride = new();
 
     /// <summary><see cref="Native"/> in the current async context until disposed (tests).</summary>
     internal static IDisposable UseNative(bool native)
@@ -196,34 +378,90 @@ internal static class ViewArrow
     }
 
     /// <summary>
-    /// The output's buffers: from Arrow's native allocator when <see cref="Native"/> (freed together
-    /// as soon as the sink has written the batches), otherwise managed arrays.
+    /// An output write's buffers, reused batch after batch (issue #71): managed arrays kept from one batch to the
+    /// next, so a write allocates about one batch's worth, once; or, native, taken from Arrow's allocator for each
+    /// batch and freed when the next one starts. A batch's buffers must not be read once the next has started.
     /// </summary>
-    internal sealed class NativeBuffers : IDisposable
+    internal sealed class OutputBuffers : IDisposable
     {
-        private readonly List<System.Buffers.IMemoryOwner<byte>> _owners = [];
         private readonly bool _native;
 
-        public NativeBuffers(bool native) => _native = native;
+        // Managed arrays: those the current batch uses, and those free for it.
+        private List<byte[]> _used = [];
+        private List<byte[]> _free = [];
+        private readonly List<System.Buffers.IMemoryOwner<byte>> _owners = [];
+
+        public OutputBuffers(bool native) => _native = native;
 
         /// <summary>Whether the buffers are native.</summary>
         public bool IsNative => _native;
 
-        public Memory<byte> Allocate(long length)
+        /// <summary>The managed bytes held for reuse (tests).</summary>
+        internal long HeldBytes => _used.Sum(a => (long)a.Length) + _free.Sum(a => (long)a.Length);
+
+        /// <summary>The batch's entries, reused by every stream these buffers serve, grown to the largest batch.</summary>
+        internal ViewEntries Entries { get; } = new([], [], 0);
+
+        /// <summary>Starts a batch: the last batch's buffers are reused (managed) or freed (native). Arrays the last
+        /// batch did not use go, so what is held stays within what two batches ask for (see <see cref="Allocate"/>).
+        /// A batch that used none (the call that finds a stream's end) keeps them for the next, so the next view's
+        /// first batch reuses the last view's arrays.</summary>
+        public void NextBatch()
         {
-            if (!_native)
+            if (_used.Count > 0)
             {
-                return new byte[length];
+                _free.Clear();
+                (_free, _used) = (_used, _free);
             }
 
-            var owner = Apache.Arrow.Memory.MemoryAllocator.Default.Value.Allocate(checked((int)length));
-            _owners.Add(owner);
-            var memory = owner.Memory[..(int)length];
+            FreeNative();
+        }
+
+        /// <summary><paramref name="length"/> zeroed bytes for the current batch.</summary>
+        public Memory<byte> Allocate(long length)
+        {
+            if (_native)
+            {
+                var owner = Apache.Arrow.Memory.MemoryAllocator.Default.Value.Allocate(checked((int)length));
+                _owners.Add(owner);
+                var native = owner.Memory[..(int)length];
+                native.Span.Clear();
+                return native;
+            }
+
+            // The smallest free array that fits, whatever buffer it held before: views of other shapes reuse one
+            // another's arrays too. One more than twice the length is no fit: a large string column's array would
+            // otherwise serve a small offsets buffer, and the string column take a second large array. So a batch
+            // holds at most twice what it asks for, and the arrays the batch before used, which are themselves
+            // within twice what it asked for (NextBatch lets the rest go).
+            var fit = -1;
+            for (var i = 0; i < _free.Count; i++)
+            {
+                var a = _free[i].Length;
+                if (a >= length && a <= 2 * length && (fit < 0 || a < _free[fit].Length))
+                {
+                    fit = i;
+                }
+            }
+
+            byte[] array;
+            if (fit >= 0)
+            {
+                array = _free[fit];
+                _free.RemoveAt(fit);
+            }
+            else
+            {
+                array = new byte[length];
+            }
+
+            _used.Add(array);
+            var memory = array.AsMemory(0, checked((int)length));
             memory.Span.Clear();
             return memory;
         }
 
-        public void Dispose()
+        private void FreeNative()
         {
             foreach (var owner in _owners)
             {
@@ -232,10 +470,19 @@ internal static class ViewArrow
 
             _owners.Clear();
         }
+
+        /// <summary>Frees every buffer: native at once, managed to the GC.</summary>
+        public void Dispose()
+        {
+            FreeNative();
+            _used.Clear();
+            _free.Clear();
+            Entries.Release();
+        }
     }
 
     // Column c of entries [from, to), or null when its type is not the block's kind.
-    private static IArrowArray? Column(IArrowType type, ViewEntries entries, int c, int from, int to, NativeBuffers memory)
+    internal static IArrowArray? Column(IArrowType type, ViewEntries entries, int c, int from, int to, OutputBuffers memory)
     {
         var n = to - from;
         var kind = entries.Blocks[from].Schema.KeyKinds[c];
@@ -314,7 +561,7 @@ internal static class ViewArrow
     }
 
     // The validity bitmap of column c over entries [from, to): empty when nothing is null.
-    private static (ArrowBuffer Bitmap, int Nulls) Validity(ViewEntries entries, int c, int from, int to, NativeBuffers memory)
+    private static (ArrowBuffer Bitmap, int Nulls) Validity(ViewEntries entries, int c, int from, int to, OutputBuffers memory)
     {
         var n = to - from;
         Memory<byte>? bits = null;
@@ -361,12 +608,14 @@ internal static class ViewArrow
         }
     }
 
-    // Entry i's bytes in the Arrow output: each column's fixed width (a string's offset, a boolean as a byte),
-    // plus its strings' lengths. Validity bits are left out.
-    private static long RowBytes(TraceBlock block, int i)
+    // A bound on entry i's bytes in the Arrow output: each column's fixed width (a string's offset, a boolean as a
+    // byte), its strings' lengths, and a validity bit per column, rounded up to whole bytes. With BatchOverhead it
+    // bounds a batch's buffers from above, so a batch cut by it holds at most the batch bytes (design-memory-limits.md
+    // §7.6).
+    internal static long RowBytes(TraceBlock block, int i)
     {
-        long bytes = 0;
         var kinds = block.Schema.KeyKinds;
+        long bytes = (kinds.Length + 7) / 8;
         for (var c = 0; c < kinds.Length; c++)
         {
             bytes += kinds[c] switch
@@ -377,6 +626,25 @@ internal static class ViewArrow
                 CellKind.Bool => 1,
                 _ => 4,
             };
+        }
+
+        return bytes;
+    }
+
+    // What a batch's buffers hold beyond its rows' RowBytes: per column, a validity bitmap's last partial byte, and a
+    // string column's offset past its last row.
+    internal static long BatchOverhead(int columns) => 5L * columns;
+
+    // The bytes of a batch's Arrow buffers, as built (flat columns: no children).
+    internal static long BufferBytes(IArrowArray[] arrays)
+    {
+        long bytes = 0;
+        foreach (var array in arrays)
+        {
+            foreach (var buffer in array.Data.Buffers)
+            {
+                bytes += buffer.Length;
+            }
         }
 
         return bytes;

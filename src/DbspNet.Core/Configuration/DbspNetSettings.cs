@@ -168,6 +168,10 @@ public sealed record DbspNetSettings
     /// <summary><c>DBSPNET_SNAPSHOT_FSYNC</c>: fsync a checkpoint before it commits (default on).</summary>
     public bool SnapshotFsync { get; init; } = true;
 
+    /// <summary><c>DBSPNET_ACCEPT_STAMP</c>: development only. The release stamp of another build whose
+    /// snapshot this one may restore; null accepts only its own.</summary>
+    public string? AcceptStamp { get; init; }
+
     /// <summary><c>DBSPNET_CHECKPOINT_GC</c>: batch GC latency mode during checkpoint and restore
     /// (default on; process-wide, so an embedder may turn it off).</summary>
     public bool CheckpointGc { get; init; } = true;
@@ -182,18 +186,9 @@ public sealed record DbspNetSettings
     /// <summary><c>DBSPNET_RUN_COMPRESSION</c>: the run-file block codec.</summary>
     public RunCompressionSetting RunCompression { get; init; } = RunCompressionSetting.Zstd;
 
-    /// <summary><c>DBSPNET_OUTPUT_NATIVE</c>: Arrow native output buffers; null is automatic (native
-    /// under a GC heap hard limit).</summary>
+    /// <summary><c>DBSPNET_OUTPUT_NATIVE</c>: a full write from blocks builds its batches in Arrow native
+    /// buffers (true) or managed ones (false; null, the default, is managed: issue #71).</summary>
     public bool? OutputNative { get; init; }
-
-    /// <summary><c>DBSPNET_OUTPUT_NATIVE_FACTOR</c>: inside a cgroup, a view's output is built native only
-    /// when its estimate times this, plus <see cref="OutputNativeHeadroomMib"/>, fits the cgroup's free room
-    /// (docs/design-memory-limits.md, D2). Default 1.25.</summary>
-    public double OutputNativeFactor { get; init; } = 1.25;
-
-    /// <summary><c>DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB</c>: the fixed part of that margin, in MiB (default 256,
-    /// sized for the 64 GiB Mac).</summary>
-    public long OutputNativeHeadroomMib { get; init; } = 256;
 
     // ---- Test knobs -----------------------------------------------------------------------
 
@@ -452,11 +447,6 @@ public sealed record DbspNetSettings
         MibRange("BLOCK_CACHE_MIB", BlockCacheMib, 0);
         AtLeast("STEP_SPILL_ROWS", StepSpillRows, 0);
         MibRange("WINDOW_WRITEBACK_MIB", WindowWriteBackMib, 0);
-        MibRange("OUTPUT_NATIVE_HEADROOM_MIB", OutputNativeHeadroomMib, 0);
-        if (!(OutputNativeFactor >= 1 && OutputNativeFactor <= MaxFactor))
-        {
-            problems.Add(FormattableString.Invariant($"{Prefix}OUTPUT_NATIVE_FACTOR={OutputNativeFactor}: expected a number from 1 to {MaxFactor}"));
-        }
 
         Defined("PRESSURE", Pressure);
         Defined("RUN_COMPRESSION", RunCompression);
@@ -469,6 +459,7 @@ public sealed record DbspNetSettings
         AtLeast("PROFILE_TOP", ProfileTop, 1);
         AtLeast("BLOCK_ACCESS_STACKS", BlockAccessStacks, -1);
         NotEmpty("SNAPSHOT_DIR", SnapshotDir);
+        NotEmpty("ACCEPT_STAMP", AcceptStamp);
         NotEmpty("BLOCK_SPILL_DIR", BlockSpillDir);
         NotEmpty("PROFILE_FILE", ProfileFile);
         NotEmpty("OUTPUT_TRACE", OutputTrace);
@@ -598,6 +589,8 @@ public sealed record DbspNetSettings
             (s, v) => s with { StateLayoutRuns = Choice(v, ("runs", true), ("stream", false)) }),
         S("SNAPSHOT_FSYNC", "on", "fsync a checkpoint before it commits; off survives a process crash but not power loss.",
             (s, v) => s with { SnapshotFsync = Bool(v) }),
+        S("ACCEPT_STAMP", "unset", "Development only: restore a snapshot another build wrote, whose release stamp is exactly this (the refusal quotes it). Its state holds that build's results. Logged, and recorded in later snapshots; a release build ignores it.",
+            (s, v) => s with { AcceptStamp = v }),
         S("CHECKPOINT_GC", "on", "Use the batch GC latency mode during checkpoint and restore. It is process-wide, so an embedding host may turn it off.",
             (s, v) => s with { CheckpointGc = Bool(v) }),
         S("RESTORE_PARALLEL", "clamp(cores/2, 1, 8)", "Operators restored at once: restore speed against peak memory.",
@@ -609,12 +602,8 @@ public sealed record DbspNetSettings
             {
                 RunCompression = Choice(v, ("zstd", RunCompressionSetting.Zstd), ("lz4", RunCompressionSetting.Lz4), ("none", RunCompressionSetting.None)),
             }),
-        S("OUTPUT_NATIVE", "auto", "Arrow native output buffers: auto (native under a GC heap hard limit and, in a cgroup, only when the view fits its free room with a margin), on or off.",
+        S("OUTPUT_NATIVE", "auto", "A view's full write from its blocks builds its batches in native Arrow buffers (on) or managed ones (auto, off). A full write streams one batch at a time, so auto is managed (docs/design-memory-limits.md §7).",
             (s, v) => s with { OutputNative = Choice<bool?>(v, ("auto", null), ("on", true), ("off", false)) }),
-        S("OUTPUT_NATIVE_FACTOR", "1.25", "In a cgroup, auto builds a view's output native only when its estimated size times this, plus DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB, fits the cgroup's free room; else managed.",
-            (s, v) => s with { OutputNativeFactor = Factor(v) }),
-        S("OUTPUT_NATIVE_HEADROOM_MIB", "256", "The fixed part of that margin, in MiB (sized for the 64 GiB Mac).",
-            (s, v) => s with { OutputNativeHeadroomMib = Mib(v, min: 0) }),
 
         // Test knobs.
         T("STEP_SPILL_FORCED_CHUNK", "4096", "Chunk size of the forced step-spill mode (DBSPNET_STEP_SPILL_ROWS=0); the nightly suites use 2.",
@@ -692,6 +681,8 @@ public sealed record DbspNetSettings
         ["DBSPNET_MINMAX_STATE"] = "settled: the hybrid MIN/MAX state",
         ["DBSPNET_OUTPUT_BATCH_ROWS"] = "settled at 1M rows",
         ["DBSPNET_OUTPUT_BLOCKS"] = "settled: full writes come from blocks",
+        ["DBSPNET_OUTPUT_NATIVE_FACTOR"] = "a full write streams one batch at a time (issue #71): no native margin to size",
+        ["DBSPNET_OUTPUT_NATIVE_HEADROOM_MIB"] = "a full write streams one batch at a time (issue #71): no native margin to size",
         ["DBSPNET_PLAIN_EXCHANGE_FUSION"] = "settled: on",
         ["DBSPNET_PRESSURE_CRITICAL_STEP_ROWS"] = "a constant (65,536)",
         ["DBSPNET_PRESSURE_HIGH_FREEZE"] = "a constant (0), as Feldera",
@@ -775,14 +766,6 @@ public sealed record DbspNetSettings
         long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n >= min && n <= MaxMib
             ? n
             : throw new FormatException(FormattableString.Invariant($"expected an integer from {min} to {MaxMib} (MiB)"));
-
-    /// <summary>The largest <see cref="OutputNativeFactor"/>.</summary>
-    internal const double MaxFactor = 100;
-
-    private static double Factor(string value) =>
-        double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var f) && f >= 1 && f <= MaxFactor
-            ? f
-            : throw new FormatException(FormattableString.Invariant($"expected a number from 1 to {MaxFactor}"));
 
     private static int Int(string value, int min) =>
         int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n >= min
