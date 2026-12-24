@@ -1329,4 +1329,4 @@ no positions for an index, and a partitioned table is refused at bind (#146).
   failure), so the decline path is covered.
 - **`rows-last-batch-kept`** was killed in CI only by its 600 s timeout. With `_rows` never cleared, a full list makes
   every later `Next()` return the same batch, and the runner tests write it without end. Its filter is now the row
-  stream's own tests, which see the repeated rows break hash order at once.
+  stream's own tests. Their loops are bounded by the rows streamed, so a repeated batch fails in seconds.
