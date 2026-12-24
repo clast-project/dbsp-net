@@ -22,21 +22,15 @@ internal static class WeightOrder
     // (every engine and the batch oracle expand it copy by copy). A rank cut (`WHERE rn <= k`, any rank
     // function), RANK / DENSE_RANK as a column, and LIMIT / OFFSET / FETCH count positions without
     // expanding, so they take heavy rows (#55): a position past 2^63 is outside every cut, and a RANK
-    // past BIGINT is an overflow every engine must raise. A rank read beside its cut (#106) is not such a
-    // cut: the oracle ranks every row before it filters, copy by copy for ROW_NUMBER and past BIGINT for
-    // RANK, where the engines rank only the TOP-K's rows.
+    // past BIGINT is an overflow every engine must raise.
     private static readonly string[] CopyWords = ["LAG(", "LEAD("];
 
     private const string RankCut = "WHERE rn <=";
 
-    private static readonly string[] RankReads = ["SELECT * FROM (SELECT", ", rn FROM (SELECT"];
-
     /// <summary>Whether a view of <paramref name="program"/> outputs a row per copy (ROW_NUMBER as a
-    /// column, <see cref="CopyWords"/>) or reads a rank beside its cut: <see cref="Heavy"/> plants no heavy row in such a program.</summary>
+    /// column, <see cref="CopyWords"/>): <see cref="Heavy"/> plants no heavy row in such a program.</summary>
     public static bool Positional(RandomProgram program) =>
         program.Views.Any(v => CopyWords.Any(w => v.OracleSql.Contains(w, StringComparison.OrdinalIgnoreCase))
-            || (v.OracleSql.Contains(RankCut, StringComparison.OrdinalIgnoreCase)
-                && RankReads.Any(w => v.OracleSql.Contains(w, StringComparison.OrdinalIgnoreCase)))
             || (v.OracleSql.Contains("ROW_NUMBER", StringComparison.OrdinalIgnoreCase)
                 && !v.OracleSql.Contains(RankCut, StringComparison.OrdinalIgnoreCase)));
 

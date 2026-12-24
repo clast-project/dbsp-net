@@ -313,11 +313,10 @@ reflect that shape, not a backlog.
       - Selecting the rank value into the output (`SELECT …, rn …`) — now
         **implemented** as the general rank-in-output form; see the windowed-column
         form under Window functions below. Beside a `rn <= k` filter too (#106): an
-        outer query that reads `rn`, by name or through `*`, gets the rank as a
-        column, and the optimizer still bounds it with a TOP-K (`RankTopK`). For
-        `k = 1` the TOP-K stands alone; for a larger `k` a rank runs over its rows,
-        which has no typed path. A subquery rank with no `<= k` filter, and a
-        correlated reference to the rank from inside a subquery, are still refused.
+        outer query that reads `rn`, by name or through `*`, gets the constant 1 for
+        `k = 1`, and for a larger `k` a rank over the TOP-K's rows (which has no
+        typed path). A subquery rank with no `<= k` filter, and a correlated
+        reference to the rank from inside a subquery, are still refused.
       - **[P2]** `QUALIFY` (Snowflake/BigQuery/DuckDB sugar for the same pattern
         without a derived table).
       - **[P2]** A window function over a grouped/aggregated/`DISTINCT` inner

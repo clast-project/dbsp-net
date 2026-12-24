@@ -298,6 +298,44 @@ public class PartitionedTopKTests
 
     // ---- Reject everything outside the supported TOP-K pattern ---------------
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SelectStar_ScalarSubqueryInTheInnerList_RankKeepsItsPlace(bool typed)
+    {
+        var q = Compile(Emp,
+            "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY sal DESC) AS rn, " +
+            "(SELECT MAX(sal) FROM emp) AS m FROM emp) s WHERE rn <= 2", typed);
+        q.Table("emp").Insert(1, 100);
+        q.Table("emp").Insert(1, 90);
+        q.Table("emp").Insert(1, 80);
+        q.Table("emp").Insert(2, 40);
+        q.Step();
+
+        Assert.Equal(3, q.Current.Count);
+        Assert.Equal(1, WeightOf(q.Current, 1, 100, 1L, 100));
+        Assert.Equal(1, WeightOf(q.Current, 1, 90, 2L, 100));
+        Assert.Equal(1, WeightOf(q.Current, 2, 40, 1L, 100));
+    }
+
+    // The cut is in the plan as resolved, not left to the optimizer: ROW_NUMBER would otherwise give
+    // each of the 2^40 copies its own row.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SelectStar_HeavyRow_IsCutBeforeItIsNumbered(bool typed)
+    {
+        var q = Compile(Emp,
+            "SELECT * FROM (SELECT dept, sal, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY sal) AS rn " +
+            "FROM emp) s WHERE rn <= 2 AND sal IN (SELECT sal FROM emp)", typed);
+        q.Table("emp").Push([([1, 5], 1L << 40)]);
+        q.Step();
+
+        Assert.Equal(2, q.Current.Count);
+        Assert.Equal(1, WeightOf(q.Current, 1, 5, 1L));
+        Assert.Equal(1, WeightOf(q.Current, 1, 5, 2L));
+    }
+
     [Fact]
     public void Rejects_StarWhereTheRankAliasRepeatsAColumn() =>
         Assert.Throws<ResolveException>(() => Resolve(Emp,
