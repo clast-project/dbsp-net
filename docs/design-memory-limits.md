@@ -1447,3 +1447,35 @@ step changes the view. Options:
 1. **O1:** the pipelined drain drops write-behind; read-ahead stays.
 2. **Share the streamed core;** `PipelineRunner` is not routed through `ProgramRunner`.
 3. **No deprecation** in this PR.
+
+**Built (2026-12-24).**
+- **`FullViewWriter`** (Connectors.Abstractions) is `ProgramRunner`'s streamed full write, moved unchanged:
+  `WriteFullStreamedAsync`, `StreamFullAsync`, the block and row batch sources, the contract check, the batch buffers
+  (`BeginOutputWrite`, `EndOutputWrite`), the batch in flight (`WritingBatch`), the counters and test hooks. An Incremental
+  output's state reaches it through `IStreamedFirstWrite` (`Handed`, `Committed`, `MarkWritten`), and the profile through
+  a callback. `ProgramRunner` forwards its counters and hooks, so its tests are unchanged. Its four moved mutants
+  (`stream-refusal-commits-part-of-the-view`, `stream-building-batch-unnamed`, `rows-refused-counted-written`,
+  `rows-contract-not-detected`) now name `FullViewWriter.cs`.
+- **`PipelineRunner`** wraps its query's stored view as a `RunnerOutput` (`QueryOutput`, over `CompiledQuery.View`, now
+  internal) and writes each output through the writer: from blocks, else by rows, else one whole-view call built from
+  `EnumerateView`. The pipelined drain writes on the engine thread after each step; `MaterialiseOutputs` and the
+  background write are gone. The output-write budget error is mapped as in `ProgramRunner`, through
+  `RootCircuit.OutputBudgetExceeded`. It does not check for a circuit fault, since the circuit is serial and nothing in
+  the write runs on it. `OutputWriteAdvice` now also names `PipelineRunner`'s retry (its next drain or checkpoint).
+- **Tests** (`PipelineRunnerStreamingTests`, 12): the oracle is the same Delta sink wrapped so it does not stream. A bag
+  view and an aggregate, both drains, views as blocks and managed, batch limits of 1 to 7 rows, two outputs: the same
+  tables, one streamed write per output per tick from the expected source, more batches than writes, no buffers held
+  afterwards. A streaming sink that yields between batches sees the engine at the write's tick for every batch and
+  commit (it would see later ticks with write-behind). An out-of-memory at the third batch, both drains, retried by a
+  drain with no new input or by a checkpoint: the budget error names the view, its size and the batch, and names
+  `PipelineRunner`'s retry and not `/recover`. The runner is not poisoned, no buffers or files are left, the table is
+  unchanged, and the retry and the rest of the input reach the oracle. Mutants `pipeline-*` in `tests/mutants/memory.toml`.
+- **No A/B.** No measured path changed. ivm-bench and the server run `ProgramRunner`, whose output write is the same
+  code behind one more object (a forwarded property, an interface call to `MarkWritten`, a profile delegate). No
+  benchmark runs `PipelineRunner`.
+- **Verified.** Default suite and forced suite (6405 passed each); `run_mutants.py --check`. The mutant run in a
+  separate worktree took the seven `pipeline-*` mutants, every `stream-*`, `rows-*` and `memory-output-*` mutant (the moved
+  core and `ProgramRunner`'s output write), and every mutant on `PipelineRunner.cs` or `ProgramRunner`'s write
+  bookkeeping in `failstop.toml`, `dataerrors.toml` and `exactlyonce.toml`: 68 mutants, 67 killed. The other,
+  `pipeline-output-oom-not-mapped`, did not build as first written (the nullable analysis rejected its
+  `writing is null`). Rewritten to drop the out-of-memory test instead, it is killed.

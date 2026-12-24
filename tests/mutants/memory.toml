@@ -962,7 +962,7 @@ expect  = "killed"
 id      = "pipeline-output-oom-not-mapped"
 file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
 find    = "        catch (Exception e) when (writing is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)"
-replace = "        catch (Exception e) when (writing is null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)"
+replace = "        catch (Exception e) when (writing is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is null)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
 expect  = "killed"
 
