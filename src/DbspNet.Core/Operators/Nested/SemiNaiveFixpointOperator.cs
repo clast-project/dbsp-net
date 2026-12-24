@@ -52,9 +52,11 @@ namespace DbspNet.Core.Operators.Nested;
 /// surviving inputs. Correct under alternative derivation paths and cycles.</item>
 /// </list>
 /// <para>A tick is processed delete-then-insert, each from a correct fixpoint to
-/// the next. Multiset input deltas (a weight magnitude &gt; 1) fall outside the
-/// set model and trigger a from-scratch recompute. Correctness is held by the
-/// incremental≡batch recursive PBT over random insert/delete sequences.</para>
+/// the next. The body reads its inputs as sets, so a tick changes an input where
+/// it changes the input's support: a row whose weight changes and stays positive
+/// (a view with duplicate rows) is neither inserted nor deleted. Correctness is
+/// held by the incremental≡batch recursive PBT over random insert/delete
+/// sequences.</para>
 /// </remarks>
 /// <typeparam name="TRow">The row type flowing on every inner stream.</typeparam>
 internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable, IIntrospectable
@@ -137,17 +139,6 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
     public void Step()
     {
         var n = _imports.Length;
-
-        // Multiset input deltas are outside DRED's set model — recompute instead.
-        var multiset = false;
-        for (var i = 0; i < n; i++)
-        {
-            if (AnyWeightMagnitudeAboveOne(_imports[i].Outer.Current))
-            {
-                multiset = true;
-            }
-        }
-
         foreach (var import in _imports)
         {
             import.Trace.Integrate(import.Outer.Current);
@@ -155,66 +146,62 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
 
         var previousResult = _r;
 
-        if (multiset)
+        // Per-import set views: the rows the tick adds to the support (ΔI⁺) and
+        // removes from it (ΔI⁻), the integral I, the survivors I∖ΔI⁺, and the
+        // pre-tick inputs I_old = survivors∪ΔI⁻.
+        var inserted = new ZSet<TRow, Z64>[n];
+        var deleted = new ZSet<TRow, Z64>[n];
+        var integral = new ZSet<TRow, Z64>[n];
+        var surviving = new ZSet<TRow, Z64>[n];
+        var old = new ZSet<TRow, Z64>[n];
+        var hasDeletion = false;
+        for (var i = 0; i < n; i++)
         {
-            var raw = new ZSet<TRow, Z64>[n];
-            for (var i = 0; i < n; i++)
-            {
-                raw[i] = _imports[i].Trace.Current;
-            }
-
-            FullRecompute(raw);
-        }
-        else
-        {
-            // Per-import set views: inserted (ΔI⁺), deleted (ΔI⁻), the integral
-            // I, the survivors I∖ΔI⁺, and the pre-tick edges I_old = survivors∪ΔI⁻.
-            var inserted = new ZSet<TRow, Z64>[n];
-            var deleted = new ZSet<TRow, Z64>[n];
-            var integral = new ZSet<TRow, Z64>[n];
-            var surviving = new ZSet<TRow, Z64>[n];
-            var old = new ZSet<TRow, Z64>[n];
-            var hasDeletion = false;
-            for (var i = 0; i < n; i++)
-            {
-                var delta = _imports[i].Outer.Current;
-                inserted[i] = AsSet(delta);
-                deleted[i] = NegativePartAsSet(delta);
-                integral[i] = AsSet(_imports[i].Trace.Current);
-                surviving[i] = SetDifference(integral[i], inserted[i]);
-                old[i] = SetUnion(surviving[i], deleted[i]);
-                hasDeletion |= !deleted[i].IsEmpty;
-            }
-
-            if (hasDeletion)
-            {
-                DredDelete(deleted, old, surviving);
-            }
-
-            InsertExtend(inserted, integral, surviving);
+            var all = _imports[i].Trace.Current;
+            (inserted[i], deleted[i]) = SupportChange(_imports[i].Outer.Current, all);
+            integral[i] = AsSet(all);
+            surviving[i] = SetDifference(integral[i], inserted[i]);
+            old[i] = SetUnion(surviving[i], deleted[i]);
+            hasDeletion |= !deleted[i].IsEmpty;
         }
 
+        if (hasDeletion)
+        {
+            DredDelete(deleted, old, surviving);
+        }
+
+        InsertExtend(inserted, integral, surviving);
         _output.SetCurrent(_r - previousResult);
     }
 
-    // R₀ = ∅; Rₙ₊₁ = distinct(base(I) ∪ step(I, Rₙ)); stop at the first fixpoint.
-    private void FullRecompute(ZSet<TRow, Z64>[] importValues)
+    // The rows a tick's delta adds to the support of an input and removes from
+    // it, given the integral after the tick: a row's weight before the tick is its
+    // weight after minus its delta.
+    private static (ZSet<TRow, Z64> Inserted, ZSet<TRow, Z64> Deleted) SupportChange(
+        ZSet<TRow, Z64> delta, ZSet<TRow, Z64> after)
     {
-        var r = ZSet<TRow, Z64>.Empty;
-        for (var i = 0; i < _maxIterations; i++)
+        if (delta.IsEmpty)
         {
-            var next = Evaluate(r, importValues, withBase: true);
-            if (next.Equals(r))
-            {
-                _r = r;
-                return;
-            }
-
-            r = next;
+            return (ZSet<TRow, Z64>.Empty, ZSet<TRow, Z64>.Empty);
         }
 
-        throw new InvalidOperationException(
-            $"recursive fixpoint did not converge after {_maxIterations} iterations");
+        var inserted = new ZSetBuilder<TRow, Z64>();
+        var deleted = new ZSetBuilder<TRow, Z64>();
+        foreach (var (row, w) in delta)
+        {
+            var now = after.WeightOf(row).Value;
+            var before = now - w.Value;
+            if (before <= 0 && now > 0)
+            {
+                inserted.Add(row, Z64.One);
+            }
+            else if (before > 0 && now <= 0)
+            {
+                deleted.Add(row, Z64.One);
+            }
+        }
+
+        return (inserted.Build(), deleted.Build());
     }
 
     // Semi-naive extension of the preserved R by this tick's insertions.
@@ -410,26 +397,6 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
         return builder.Build();
     }
 
-    // Deleted rows (negative weight in the signed delta) as a positive set.
-    private static ZSet<TRow, Z64> NegativePartAsSet(ZSet<TRow, Z64> z)
-    {
-        if (z.IsEmpty)
-        {
-            return z;
-        }
-
-        var builder = new ZSetBuilder<TRow, Z64>();
-        foreach (var (row, w) in z)
-        {
-            if (w.Value < 0)
-            {
-                builder.Add(row, Z64.One);
-            }
-        }
-
-        return builder.Build();
-    }
-
     // A ∪ B as sets.
     private static ZSet<TRow, Z64> SetUnion(ZSet<TRow, Z64> a, ZSet<TRow, Z64> b) => AsSet(a + b);
 
@@ -471,19 +438,6 @@ internal sealed class SemiNaiveFixpointOperator<TRow> : IOperator, ISnapshotable
         }
 
         return builder.Build();
-    }
-
-    private static bool AnyWeightMagnitudeAboveOne(ZSet<TRow, Z64> z)
-    {
-        foreach (var (_, w) in z)
-        {
-            if (w.Value is > 1 or < -1)
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     public async ValueTask SaveAsync(ISnapshotWriter writer, CancellationToken cancellationToken = default)

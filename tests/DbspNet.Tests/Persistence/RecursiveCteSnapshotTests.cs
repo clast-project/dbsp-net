@@ -14,8 +14,8 @@ namespace DbspNet.Tests.Persistence;
 /// (<c>FixpointOperator</c>): every imported base table's integrated trace
 /// plus the prior-tick fixpoint round-trip through Arrow IPC. After restore,
 /// the consumer's next-tick output is the delta — exactly what the producer
-/// would have emitted continuing from the same point. Covers chain extension
-/// and the retraction path.
+/// would have emitted continuing from the same point. Covers chain extension,
+/// the retraction path and a recursion that reads a view.
 /// </summary>
 public class RecursiveCteSnapshotTests : IDisposable
 {
@@ -215,6 +215,71 @@ public class RecursiveCteSnapshotTests : IDisposable
         // Behaves like a fresh circuit: emits the direct edge.
         Assert.Equal(1, WeightOf(consumer.Current, 1, 2));
         Assert.Equal(1, consumer.Current.Count);
+    }
+
+    [Theory]
+    [InlineData(true, true, TraceFamily.Flat)]
+    [InlineData(true, false, TraceFamily.Flat)]
+    [InlineData(false, true, TraceFamily.Flat)]
+    [InlineData(false, false, TraceFamily.Flat)]
+    [InlineData(true, true, TraceFamily.Spine)]
+    [InlineData(true, false, TraceFamily.Spine)]
+    [InlineData(false, true, TraceFamily.Spine)]
+    [InlineData(false, false, TraceFamily.Spine)]
+    public async Task RecursionOverAView_RestoredState_ContinuesAsTheProducer(
+        bool viewInStep, bool viewIsOutput, TraceFamily traceFamily)
+    {
+        // The loop imports hop, a join with state of its own. When hop is no output, it
+        // compiles inline, in front of the loop.
+        var body = viewInStep
+            ? "SELECT src, dst FROM edges UNION ALL SELECT r.src, h.dst FROM r JOIN hop h ON r.dst = h.src"
+            : "SELECT src, dst FROM hop UNION ALL SELECT r.src, e.dst FROM r JOIN edges e ON r.dst = e.src";
+        string[] sql =
+        [
+            "CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)",
+            "CREATE TABLE a (k INT NOT NULL, src INT NOT NULL)",
+            "CREATE TABLE b (k INT NOT NULL, dst INT NOT NULL)",
+            "CREATE VIEW hop AS SELECT a.src, b.dst FROM a JOIN b ON a.k = b.k",
+            $"CREATE VIEW reach AS WITH RECURSIVE r AS ({body}) SELECT src, dst FROM r",
+        ];
+        CompiledProgram CompileProgram() => SqlProgram.Compile(
+            sql,
+            new HashSet<string>(viewIsOutput ? ["hop", "reach"] : ["reach"], StringComparer.Ordinal),
+            ArrowSqlSnapshotCodecs.Instance,
+            new CompileOptions { TraceFamily = traceFamily });
+
+        // Edges 1 -> 2 and 3 -> 4, hops 2 -> 3 (k = 1) and 4 -> 5 (k = 2, without its b yet).
+        var producer = CompileProgram();
+        producer.Table("edges").Insert(1, 2);
+        producer.Table("edges").Insert(3, 4);
+        producer.Table("a").Insert(1, 2);
+        producer.Table("b").Insert(1, 3);
+        producer.Table("a").Insert(2, 4);
+        producer.Step();
+        await Snapshot.WriteAsync(producer.Circuit, _snapshotDir);
+
+        var consumer = CompileProgram();
+        await Snapshot.ReadAsync(consumer.Circuit, _snapshotDir);
+
+        // Hop 4 -> 5 comes: its a is restored state of the view's join.
+        Tick(
+            p => p.Table("b").Insert(2, 5),
+            viewInStep ? [(1, 2), (3, 4), (1, 3), (3, 5)] : [(2, 3), (2, 4), (4, 5)]);
+
+        // Hop 2 -> 3 goes: what was derived through it is restored state of the loop.
+        Tick(p => p.Table("a").Delete(1, 2), viewInStep ? [(1, 2), (3, 4), (3, 5)] : [(4, 5)]);
+
+        void Tick(Action<CompiledProgram> change, (int Src, int Dst)[] expected)
+        {
+            foreach (var program in new[] { producer, consumer })
+            {
+                change(program);
+                program.Step();
+                var reach = program.Outputs["reach"].CurrentView;
+                Assert.All(expected, row => Assert.Equal(1, WeightOf(reach, row.Src, row.Dst)));
+                Assert.Equal(expected.Length, reach.Count);
+            }
+        }
     }
 
     [Fact]

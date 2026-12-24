@@ -123,6 +123,39 @@ public class ProgramLatenessTests
         Assert.Equal(201, program.Outputs["joined"].RowCount);
     }
 
+    [Theory]
+    [InlineData(true, "SELECT src, dst FROM edges UNION ALL SELECT r.src, h.dst FROM r JOIN hop h ON r.dst = h.src")]
+    [InlineData(false, "SELECT src, dst FROM edges UNION ALL SELECT r.src, h.dst FROM r JOIN hop h ON r.dst = h.src")]
+    [InlineData(true, "SELECT src, dst FROM hop UNION ALL SELECT r.src, e.dst FROM r JOIN edges e ON r.dst = e.src")]
+    [InlineData(false, "SELECT src, dst FROM hop UNION ALL SELECT r.src, e.dst FROM r JOIN edges e ON r.dst = e.src")]
+    public void JoinInAViewARecursionReads_BoundsBothSides(bool hopIsOutput, string body)
+    {
+        // When hop is no output, its join compiles in front of the loop, under the analysis of reach.
+        string[] sql =
+        [
+            "CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL)",
+            "CREATE TABLE a (ts BIGINT NOT NULL LATENESS 5, src INT NOT NULL)",
+            "CREATE TABLE b (ts BIGINT NOT NULL LATENESS 5, dst INT NOT NULL)",
+            "CREATE VIEW hop AS SELECT a.src, b.dst FROM a JOIN b ON a.ts = b.ts",
+            $"CREATE VIEW reach AS WITH RECURSIVE r AS ({body}) SELECT src, dst FROM r",
+        ];
+        var program = SqlProgram.Compile(sql, hopIsOutput ? new HashSet<string>(["hop", "reach"]) : new HashSet<string>(["reach"]));
+        program.Table("edges").Insert(0, 0);
+        for (var t = 0; t <= 200; t++)
+        {
+            program.Table("a").Insert((long)t, t % 20);
+            program.Table("b").Insert((long)t, (t + 1) % 20);
+            program.Step();
+        }
+
+        // Both sides of the join keep the trailing window [195, 200].
+        var join = Assert.Single(GcSites(program));
+        Assert.Contains("Join", join.Name, StringComparison.Ordinal);
+        Assert.Equal(195, join.GcFrontier);
+        Assert.Equal(12, join.RetainedRows);
+        Assert.Equal(20, program.Outputs["reach"].RowCount);
+    }
+
     [Fact]
     public void NonMonotoneConsumer_DoesNotGc()
     {

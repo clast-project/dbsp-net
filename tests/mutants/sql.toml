@@ -1689,3 +1689,24 @@ find    = "else if (liveOut.IsSubsetOf(before))"
 replace = "else if (before.Count > 0)"
 tests   = "FullyQualifiedName~SharedPlanNodeTests.ColumnLiveness"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Recursive CTEs (Compiler/PlanToCircuit.cs)
+
+# An inlined view read by a recursive body is left without a stream: the compile fails.
+[[mutant]]
+id      = "recursive-body-inlined-view-not-compiled"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "builder, plan, LoopInputs(builder, plan, ctx), ctx.TableSchemas,"
+replace = "builder, plan, ctx.Scans, ctx.TableSchemas,"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RecursiveCtePbtTests.ProgramShape"
+expect  = "killed"
+
+# The inlined views a recursive body reads get no LATENESS verdicts: their operators keep all keys.
+[[mutant]]
+id      = "recursive-body-inlined-view-not-analyzed"
+file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
+find    = "Visit(s, memo);"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ProgramLatenessTests.JoinInAViewARecursionReads"
+expect  = "killed"

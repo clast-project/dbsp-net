@@ -657,6 +657,35 @@ replace = "var value = _ports[j].Source == _ports[k].Source ? d"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.SemiNaiveFixpointOperatorTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RecursiveCtePbtTests"
 expect  = "killed"
 
+# An input row whose weight rises and stays positive (a view with duplicate rows) counted as
+# inserted again: it drops out of the pre-tick inputs, and DRED's over-deletion misses what was
+# derived through it.
+[[mutant]]
+id      = "seminaive-weight-rise-counts-as-insert"
+file    = "src/DbspNet.Core/Operators/Nested/SemiNaiveFixpointOperator.cs"
+find    = "if (before <= 0 && now > 0)"
+replace = "if (w.Value > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.SemiNaiveFixpointOperatorTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RecursiveCtePbtTests.ProgramShape"
+expect  = "killed"
+
+# An input row is present while its summed weight is positive. From below 0 to above 0 in one tick it
+# is inserted, and from above 0 to below 0 deleted, as from and to 0.
+[[mutant]]
+id      = "seminaive-insert-only-from-weight-zero"
+file    = "src/DbspNet.Core/Operators/Nested/SemiNaiveFixpointOperator.cs"
+find    = "before <= 0"
+replace = "before == 0"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.SemiNaiveFixpointOperatorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "seminaive-delete-only-at-weight-zero"
+file    = "src/DbspNet.Core/Operators/Nested/SemiNaiveFixpointOperator.cs"
+find    = "now <= 0"
+replace = "now == 0"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Nested.SemiNaiveFixpointOperatorTests"
+expect  = "killed"
+
 [[mutant]]
 id      = "fixpoint-restore-drops-result"
 file    = "src/DbspNet.Core/Operators/Nested/SemiNaiveFixpointOperator.cs"
