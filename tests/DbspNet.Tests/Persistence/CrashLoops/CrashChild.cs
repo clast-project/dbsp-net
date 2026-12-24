@@ -202,6 +202,7 @@ internal static class CrashChild
         {
             Out($"error unhandled {Describe(ex)}");
             Console.Error.WriteLine(ex);
+            Out($"unhandled-at {_at} poisoned={_runner?.Poisoned} fault={_runner?.Fault?.GetType().Name ?? "none"} stack={ex.StackTrace is not null}");
             return ExitUnexpected;
         }
         finally
@@ -213,6 +214,12 @@ internal static class CrashChild
             }
         }
     }
+
+    // For an error nothing here expected (issue #144: a bare out-of-memory, with no stack, in place of the budget
+    // error): what the child was doing, and its runner, whose fault says whether the engine poisoned with the
+    // original because it could not build the report. Constant strings: setting one allocates nothing.
+    private static volatile string _at = "start";
+    private static volatile ProgramRunner? _runner;
 
     private static async Task<int> RunRunnerAsync(CrashSpec spec, Faults faults)
     {
@@ -255,6 +262,8 @@ internal static class CrashChild
                 runner = await ProgramRunner.CreateAsync(serial, Inputs(t => serial.Inputs[t].Schema), outputs, store, policy);
             }
 
+            _runner = runner;
+            _at = "restore";
             tick = spec.SkipRestore ? 0 : await runner.RestoreAsync();
             if (spec.StrayRow)
             {
@@ -316,7 +325,9 @@ internal static class CrashChild
             var readOnlyAtWrite = readOnly && spec.Delta;
             try
             {
+                _at = "drain";
                 await runner.DrainAsync();
+                _at = "write";
 
                 // Before the write: with a changelog sink the batch is journaled first, so a kill in
                 // the write restores to this tick.
@@ -406,6 +417,7 @@ internal static class CrashChild
 
             try
             {
+                _at = "commit";
                 await runner.CommitBatchAsync();
                 if (readOnlyAtCommit)
                 {
@@ -663,6 +675,7 @@ internal static class CrashChild
     /// each worker's position, the top operators and the message on one line), then exit.</summary>
     private static int Budget(DbspMemoryBudgetException ex, bool poisoned)
     {
+        _at = "budget-report"; // the engine did report it: an out-of-memory from here is this method's
         var workers = string.Join(",", ex.Workers.Select(p => string.Create(CultureInfo.InvariantCulture, $"{p.Worker}:{p.Operator}:{p.OperatorName}:{p.View}:{p.State}")));
         var top = string.Join(",", ex.TopOperators.Select(o => string.Create(CultureInfo.InvariantCulture, $"{o.Name}/{o.View}/{o.ResidentBytes}")));
         Out(string.Create(CultureInfo.InvariantCulture, $"budget {ex.Phase} poisoned={poisoned} inner={ex.InnerException?.GetType().Name} workers={workers} top={top}"));
@@ -749,7 +762,14 @@ internal static class CrashChild
     internal static string Describe(Exception ex)
     {
         var root = ProgramOracle.Root(ex);
-        return root.GetType().Name + ": " + root.Message.ReplaceLineEndings(" ");
+        var text = root.GetType().Name + ": " + root.Message.ReplaceLineEndings(" ");
+
+        // engineered-wood reports a Delta commit whose write threw as "may or may not have been written", with the
+        // write's failure (the full disk) only as its cause. That is right for a commit, so name the cause too. No
+        // other wrapper is unwrapped: a full disk that surfaces as another error must still fail the test (#143).
+        return root is global::EngineeredWood.DeltaLake.DeltaCommitStateUnknownException { InnerException: { } cause }
+            ? text + " Caused by " + cause.GetType().Name + ": " + cause.Message.ReplaceLineEndings(" ")
+            : text;
     }
 
     internal static void Out(string line)
