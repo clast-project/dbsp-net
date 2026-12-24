@@ -60,7 +60,7 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
 
     /// <summary>A streamed view write is refused as engineered-wood refuses a table it cannot stream to (tests: the
     /// decline and the row path's first write after it).</summary>
-    internal bool RefuseStreamedAppend { get; init; }
+    internal bool RefuseStreamedAppend { get; set; }
 
     /// <summary>Changes the table options before the table is opened (tests: small files and row groups, so a
     /// streamed write has files on disk before it completes).</summary>

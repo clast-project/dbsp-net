@@ -515,22 +515,25 @@ public sealed class OutputFromBlocksTests : IDisposable
     /// <summary>
     /// Issue #71 review: the runner fails after a sink committed its write (its own bookkeeping, here an injected
     /// out-of-memory). The sink holds the write and counted it done; the runner resets it, so the retry's whole view
-    /// is a first write (truncate) and not a change appended to what the sink holds. Both the streamed write and the
-    /// row path's.
+    /// is a first write (truncate) and not a change appended to what the sink holds. Streamed from blocks, streamed by
+    /// rows, and whole (a table the streamed append refuses): a streamed retry's begin truncates whatever the sink
+    /// holds, so only the whole write shows a sink left unreset.
     /// </summary>
     [Theory]
-    [InlineData(1, true)]
-    [InlineData(1, false)]
-    [InlineData(3, true)]
-    [InlineData(3, false)]
-    public async Task AFailureAfterTheSinkCommits_ResetsTheSink_AndTheRetryRewritesTheView(int workers, bool viewBlocks)
+    [InlineData(1, true, false)]
+    [InlineData(1, false, false)]
+    [InlineData(1, false, true)]
+    [InlineData(3, true, false)]
+    [InlineData(3, false, false)]
+    [InlineData(3, false, true)]
+    public async Task AFailureAfterTheSinkCommits_ResetsTheSink_AndTheRetryRewritesTheView(int workers, bool viewBlocks, bool whole)
     {
         using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 8, blockEntries: 4, view: true);
         var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
         var live = new List<object?[]>();
         var rng = new Random(51);
         versions.Add(NextVersion(rng, live, 40));
-        var failed = await Runner("failed", versions, workers);
+        var failed = await Runner("failed", versions, workers, refuseStreamed: whole);
         var fromRows = await Runner("rows", versions, workers);
         failed.Runner.ViewBlocks = viewBlocks;
         fromRows.Runner.ViewBlocks = false;
@@ -663,13 +666,15 @@ public sealed class OutputFromBlocksTests : IDisposable
     /// <summary>
     /// Issue #71: a failure after a streamed write's commit but before it counts as done (an out-of-memory error
     /// writing the output trace, say) leaves the write unstarted: the runner's retry is a first write again, which
-    /// replaces what the commit wrote, rather than a refusal to begin one. Retried by rows too: the row path's first
-    /// write truncates only if the connector forgot the failed write, else it appends the view to what the commit wrote.
+    /// replaces what the commit wrote, rather than a refusal to begin one. Retried streamed (from blocks or by rows),
+    /// the begin truncates whatever was written; retried whole (a table the streamed append refuses), the first write
+    /// truncates only if the connector forgot the failed write, else it appends the view to what the commit wrote.
     /// </summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AFailureAfterTheCommit_LeavesTheWriteToRedo(bool retryByRows)
+    [InlineData("blocks")]
+    [InlineData("rows")]
+    [InlineData("whole")]
+    public async Task AFailureAfterTheCommit_LeavesTheWriteToRedo(string retry)
     {
         using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 8, blockEntries: 4, view: true);
         string[] sql = ["CREATE TABLE r (k INT NOT NULL, b BIGINT, s VARCHAR)", "CREATE VIEW v AS SELECT k, s FROM r"];
@@ -695,9 +700,11 @@ public sealed class OutputFromBlocksTests : IDisposable
         Assert.Equal(DbspNet.Core.Circuit.MemoryBudgetPhase.OutputWrite, e.Phase);
 
         versions.Add(new[] { (new object?[] { 3, 4L, "b" }, 1L) });
-        runner.ViewBlocks = !retryByRows;
+        runner.ViewBlocks = retry == "blocks";
+        output.RefuseStreamedAppend = retry == "whole";
         await runner.RunBatchAsync();
-        Assert.Equal(retryByRows ? 0 : 1, runner.ViewBlockWrites);
+        Assert.Equal(retry == "blocks" ? 1 : 0, runner.ViewBlockWrites);
+        Assert.Equal(retry == "rows" ? 1 : 0, runner.ViewRowWrites);
         Assert.Equal(new Dictionary<string, long> { ["1|'a'"] = 1, ["3|'b'"] = 1 }, await ReadSink(dir));
         Assert.Empty(await UncommittedFiles(dir));
         await output.DisposeAsync();

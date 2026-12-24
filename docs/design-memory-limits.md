@@ -1316,3 +1316,9 @@ no positions for an index, and a partitioned table is refused at bind (#146).
   `rows-contract-not-detected`: a runner that took every sink for a streaming one still wrote the whole view (the
   default declines), only after building a batch for nothing; `ViewRowDeclines` now counts it, and a sink without the
   contract must show none.
+- **CI's mutant run** (the whole of `memory.toml`) found two of PR 2's mutants this PR had blinded.
+  `stream-session-done-before-trace` survived, and `stream-sink-not-reset-after-commit` was killed only outside its
+  filter. Their tests retried a failed write "by rows", which meant the whole-view call before this PR. That call
+  truncates only if the connector forgot the failed write. A retry by rows now streams, and a streamed begin truncates
+  whatever the table holds, so a connector left unreset no longer shows. Both tests gained an arm whose retry is whole:
+  the table refuses the streamed append (`RefuseStreamedAppend`, now settable after the failure).
