@@ -69,6 +69,9 @@ public static class CheckpointVerifier
         ITableFileSystem fs, bool quick, bool currentOnly, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fs);
+
+        // A checkpoint's cleanup may still delete an older snapshot, whose files would be listed here and gone when they are read.
+        await CheckpointCleanup.WaitAsync(fs).ConfigureAwait(false);
         var report = new VerifyReport();
         var all = new List<string>();
         var sizes = new Dictionary<string, long>(StringComparer.Ordinal);

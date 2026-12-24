@@ -204,6 +204,14 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests"
 expect  = "killed"
 
 [[mutant]]
+id      = "verify-beside-a-cleanup"
+file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
+find    = "        await CheckpointCleanup.WaitAsync(fs).ConfigureAwait(false);"
+replace = "        await Task.CompletedTask.ConfigureAwait(false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.Verify_WaitsForTheCleanup"
+expect  = "killed"
+
+[[mutant]]
 id      = "verify-ignores-pointer-record"
 file    = "src/DbspNet.Persistence/CheckpointVerifier.cs"
 find    = "var expected = dir == current ? marker : (ulong?)null;"
