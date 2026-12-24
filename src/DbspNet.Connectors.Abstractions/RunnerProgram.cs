@@ -84,7 +84,7 @@ internal abstract class RunnerProgram
 
     /// <summary>An out-of-memory while writing <paramref name="view"/>'s output: the budget error, which poisons
     /// nothing (docs/design-memory-limits.md §6.3); null if even that could not be allocated.</summary>
-    public abstract DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes);
+    public abstract DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes, (int Batch, int Rows, long Bytes) writingBatch);
 
     /// <summary>The circuit's fault, once it has poisoned itself; otherwise null.</summary>
     public abstract Exception? CircuitFault { get; }
@@ -114,8 +114,9 @@ internal abstract class RunnerProgram
 
         public override IReadOnlyList<OperatorMemory> CollectMemory() => program.Circuit.CollectMemory();
 
-        public override DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes) =>
-            program.Circuit.OutputBudgetExceeded(oom, view, viewBytes);
+        public override DbspMemoryBudgetException? OutputBudgetExceeded(
+            OutOfMemoryException oom, string view, long viewBytes, (int Batch, int Rows, long Bytes) writingBatch) =>
+            program.Circuit.OutputBudgetExceeded(oom, view, viewBytes, writingBatch);
 
         public override Exception? CircuitFault => program.Circuit.Fault;
 
@@ -181,8 +182,9 @@ internal abstract class RunnerProgram
 
         public override IReadOnlyList<OperatorMemory> CollectMemory() => program.Circuit.CollectMemory();
 
-        public override DbspMemoryBudgetException? OutputBudgetExceeded(OutOfMemoryException oom, string view, long viewBytes) =>
-            program.Circuit.OutputBudgetExceeded(oom, view, viewBytes);
+        public override DbspMemoryBudgetException? OutputBudgetExceeded(
+            OutOfMemoryException oom, string view, long viewBytes, (int Batch, int Rows, long Bytes) writingBatch) =>
+            program.Circuit.OutputBudgetExceeded(oom, view, viewBytes, writingBatch);
 
         public override Exception? CircuitFault => program.Circuit.Fault;
 

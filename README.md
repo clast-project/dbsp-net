@@ -223,8 +223,9 @@ The full list is in [`docs/skipped.md`](docs/skipped.md).
 - **Arrow.** `TableInput.PushArrow` / `CompiledQuery.ToArrowDelta()` and IPC
   streaming. Weights travel as a trailing `__weight` column.
 - **Connectors.** Delta Lake input (change data feed) and output (truncate,
-  changelog, or incremental with deletion vectors), and Parquet input. All run
-  through `PipelineRunner` / `ProgramRunner` with checkpoint policies.
+  changelog, or incremental on an unpartitioned table with deletion vectors), and
+  Parquet input. All run through `PipelineRunner` / `ProgramRunner` with
+  checkpoint policies.
 - **Observability.** `CollectStats()` reports each stateful operator's state
   size, output size and GC frontier. `LastStepDuration`, and
   `DBSPNET_PROFILE=on` for a per-batch phase and operator profile.

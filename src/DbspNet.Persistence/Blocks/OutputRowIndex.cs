@@ -65,9 +65,10 @@ public abstract class OutputRowIndex
     /// <summary>Record a new copy of <paramref name="row"/> at <paramref name="address"/>.</summary>
     public abstract void Add(object row, long address);
 
-    /// <summary>Add each of a full write's rows, given as the view's block entries, at its address
+    /// <summary>Add each of a full write batch's rows, given as the view's block entries, at its address
     /// (docs/design-bounded-memory.md §3h). A blocked index copies their bytes; otherwise each row
-    /// is decoded and added.</summary>
+    /// is decoded and added. Neither keeps the entries or the addresses: a streamed write reuses them
+    /// for its next batch, and the blocks they name can leave memory (issue #71).</summary>
     internal virtual void AddEntries(ViewEntries entries, long[] addresses)
     {
         for (var i = 0; i < entries.Count; i++)
@@ -229,13 +230,20 @@ public abstract class OutputRowIndex
             Count++;
         }
 
-        // A full write's entries, staged as they are: gathered into one run at commit.
-        private readonly List<(ViewEntries Entries, long[] Addresses)> _gathered = new();
-
+        // A full write batch's entries, gathered into a run of their own at once (issue #71): their keys are
+        // copied out of the view's blocks, so nothing here holds those blocks once the batch is written. The
+        // runs stay in memory until Commit spills them. A format that cannot gather integrates the rows.
         internal override void AddEntries(ViewEntries entries, long[] addresses)
         {
-            _gathered.Add((entries, addresses));
-            Count += entries.Count;
+            var count = entries.Count;
+            if (!_trace.IntegrateGathered(entries.Blocks, entries.Indexes, addresses, count))
+            {
+                var blocks = entries.Blocks;
+                var indexes = entries.Indexes;
+                _trace.IntegrateEntries(count, i => blocks[i].Key(indexes[i]), i => new StructuralRow(addresses[i]), _ => 1);
+            }
+
+            Count += count;
         }
 
         private void Stage(StructuralRow key, long address, long weight)
@@ -251,16 +259,6 @@ public abstract class OutputRowIndex
             var addresses = _addresses;
             var weights = _weights;
             _trace.IntegrateEntries(keys.Count, i => keys[i], i => new StructuralRow(addresses[i]), i => weights[i]);
-            foreach (var (entries, at) in _gathered)
-            {
-                if (!_trace.IntegrateGathered(entries.Blocks, entries.Indexes, at))
-                {
-                    _trace.IntegrateEntries(
-                        entries.Count, i => entries.Blocks[i].Key(entries.Indexes[i]), i => new StructuralRow(at[i]), _ => 1);
-                }
-            }
-
-            _gathered.Clear();
             _spill?.Spill(_trace, _format);
             ResetBatch();
         }
@@ -288,7 +286,6 @@ public abstract class OutputRowIndex
         {
             _trace = NewTrace();
             _spill?.Clear();
-            _gathered.Clear();
             ResetBatch();
             Count = 0;
         }

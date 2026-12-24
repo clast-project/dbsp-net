@@ -817,7 +817,8 @@ layout (INT, BIGINT, REAL, DOUBLE, BOOLEAN, VARCHAR, DATE, TIME, TIMESTAMP(us), 
 - **Batch size.** Batches are up to 1M rows (`DBSPNET_OUTPUT_BATCH_ROWS`). engineered-wood
   allocated 1.47 GB writing the same rows in 64K-row batches against 0.64 GB in one batch per view:
   its rolling file writer concatenates (copies) a row group's batches before encoding it
-  (engineered-wood#667).
+  (engineered-wood#667). *(Since engineered-wood 0.5.0 it does not, and since issue #71 the write is
+  streamed: see "Streamed" below.)*
 
 **Tests** (`OutputFromBlocksTests`): the same input written by two runners, block writes on and
 off, must leave identical Delta tables after every batch:
@@ -885,6 +886,16 @@ Batches 2 and 3 are level (output 33 / 19 ms in both). Peak working set is withi
   arrays are under the LOH threshold. Reopen #1227 if a DbspNet write shows it in peak heap or a hard
   limit, e.g. once output streams under a heap limit (#71).
 
+**Streamed (issue #71, 2026-12-22).** The full write from blocks no longer builds the view: `ViewStream`
+builds one batch at a time (at most 1M rows or 64 MiB of Arrow buffers, validity included) into managed buffers reused batch after
+batch, and `DeltaOutputConnector` streams it through engineered-wood 0.5.0's `DeltaDataFileWriter`, one
+transaction and one commit as before. The row index gathers each batch's keys at once, so the view's
+blocks are not held past their batch; batches in hash order are concatenated, not merged. A gathered run is in
+canonical order (§5.24), so a row whose copies span two batches merges streaming, and that merge stays in memory so
+later batches still concatenate. A sink that cannot stream (engineered-wood refuses the table) declines, and the row
+path writes the view; a partitioned table is refused in Incremental mode. Design, decisions and tests:
+[design-memory-limits.md](design-memory-limits.md) §7 (second to fourth reviews: §7.6).
+
 ## 3i. The GC heap hard limit, again (2026-11-04)
 
 With release on by default, window store files (§3g) and output from blocks (§3h), on
@@ -901,6 +912,8 @@ sampler, views identical in every completed run):
 
 **Now `ViewArrow` allocates from Arrow's native allocator when a heap hard limit is set**
 (`DOTNET_GCHeapHardLimit[Percent]` or runtimeconfig; `DBSPNET_OUTPUT_NATIVE=on|off` overrides).
+*(Superseded by issue #71, 2026-12-22: a streamed write holds one batch, which fits the managed heap, so
+output buffers are managed unless `DBSPNET_OUTPUT_NATIVE=on`; [design-memory-limits.md](design-memory-limits.md) §7.)*
 The buffers are freed as soon as the sink has written the view. Without a limit they stay managed,
 since managed garbage reuses heap the GC already holds. The harness prints `native_output`.
 

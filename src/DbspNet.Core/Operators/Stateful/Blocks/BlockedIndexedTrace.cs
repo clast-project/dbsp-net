@@ -566,11 +566,12 @@ internal sealed class BlockedIndexedTrace
     /// already carry, cut into blocks by bytes and entries without splitting a hash, and copied
     /// without decoding. The
     /// entries must be distinct (key, value) pairs. False, with nothing changed, when the format
-    /// cannot gather: integrate rows instead.
+    /// cannot gather: integrate rows instead. The first <paramref name="count"/> entries of the arrays are
+    /// read (all of them by default); they are not kept, so the caller may reuse the arrays.
     /// </summary>
-    internal bool IntegrateGathered(ITraceBlock[] sources, int[] indexes, long[] values)
+    internal bool IntegrateGathered(ITraceBlock[] sources, int[] indexes, long[] values, int count = -1)
     {
-        var count = indexes.Length;
+        count = count < 0 ? indexes.Length : count;
         if (count == 0)
         {
             return true;
@@ -583,6 +584,8 @@ internal sealed class BlockedIndexedTrace
         }
 
         Array.Sort(order);
+        OrderGatheredHashes(order, sources, indexes, values, count);
+
         // Cut as a freeze cuts rows: once a block reaches the byte budget or the entry count, at the
         // next hash boundary (a hash is never split here).
         var blocks = new List<ITraceBlock>();
@@ -625,10 +628,104 @@ internal sealed class BlockedIndexedTrace
         }
 
         _materialized = null;
+
+        // Not handed to the mid-batch spiller: a spilled run could not be concatenated, and every later batch would
+        // merge with it, reading it back. An output row index spills its runs at Commit (design-memory-limits.md
+        // §7.2, decision 5). Gathered batches that arrive in ascending hash order (a streamed view write, issue #71)
+        // are concatenated rather than merged: see Compact.
         _runs.Insert(0, new Run([.. blocks], count));
-        Compact();
+        Compact(spill: false, concatenate: true);
         return true;
     }
+
+    // Within each hash of order (sorted by hash, then input position), the entries in canonical order (§5.24): a key's
+    // entries together, by value hash. A row whose copies span two gathered batches (a streamed view write, issue #71)
+    // then has its hash in both runs as one key in value-hash order, which their merge streams (TryMergeGiant) rather
+    // than decoding the whole group. Keys are told apart by their source entry, and only where two source entries
+    // share a hash by comparing keys (one decoded per distinct key).
+    private static void OrderGatheredHashes(ulong[] order, ITraceBlock[] sources, int[] indexes, long[] values, int count)
+    {
+        (ulong Sort, ulong Entry)[] scratch = [];
+        var keys = new List<(ITraceBlock Block, int Index, StructuralRow? Key)>();
+        for (var from = 0; from < count;)
+        {
+            var hash = order[from] >> 32;
+            var to = from + 1;
+            while (to < count && (order[to] >> 32) == hash)
+            {
+                to++;
+            }
+
+            if (to - from > 1)
+            {
+                var n = to - from;
+                if (scratch.Length < n)
+                {
+                    scratch = new (ulong, ulong)[Math.Max(n, 2 * scratch.Length)];
+                }
+
+                keys.Clear();
+                var group = 0;
+                ITraceBlock? lastBlock = null;
+                var lastIndex = -1;
+                for (var k = 0; k < n; k++)
+                {
+                    var i = (int)(uint)order[from + k];
+                    if (!ReferenceEquals(sources[i], lastBlock) || indexes[i] != lastIndex)
+                    {
+                        (lastBlock, lastIndex) = (sources[i], indexes[i]);
+                        group = GatheredKeyGroup(keys, lastBlock, lastIndex);
+                    }
+
+                    scratch[k] = (((ulong)(uint)group << 32) | (uint)StructuralRowHash.OneInt64(values[i]), order[from + k]);
+                }
+
+                Array.Sort(scratch, 0, n);
+                for (var k = 0; k < n; k++)
+                {
+                    order[from + k] = scratch[k].Entry;
+                }
+            }
+
+            from = to;
+        }
+    }
+
+    // The group of the key at block's entry index among a hash's keys so far (added if new).
+    private static int GatheredKeyGroup(List<(ITraceBlock Block, int Index, StructuralRow? Key)> keys, ITraceBlock block, int index)
+    {
+        for (var g = 0; g < keys.Count; g++)
+        {
+            if (ReferenceEquals(keys[g].Block, block) && keys[g].Index == index)
+            {
+                return g;
+            }
+        }
+
+        for (var g = 0; g < keys.Count; g++)
+        {
+            var (b, i, key) = keys[g];
+            if (key is null)
+            {
+                key = b.Key(i);
+                keys[g] = (b, i, key);
+            }
+
+            if (block.KeyEquals(index, key))
+            {
+                return g;
+            }
+        }
+
+        keys.Add((block, index, null));
+        return keys.Count - 1;
+    }
+
+    /// <summary>Runs Compact joined by concatenation instead of a merge (tests).</summary>
+    internal int Concatenations { get; private set; }
+
+    /// <summary>Block references copied by those concatenations (tests).</summary>
+    internal long ConcatenatedBlocks { get; private set; }
 
     // A batch below this many entries is sorted and encoded on the calling thread.
     private const int ParallelEntries = 1 << 16;
@@ -787,8 +884,8 @@ internal sealed class BlockedIndexedTrace
     }
 
     /// <summary>Throws unless every run is in canonical order (§5.24): a key's entries together and
-    /// in ascending value hash. Runs built by gathering (<see cref="IntegrateGathered"/>) or restored
-    /// from an older file need not be; tests call this where neither happens.</summary>
+    /// in ascending value hash. Runs restored from an older file need not be; tests call this where that
+    /// does not happen. Runs built by gathering (<see cref="IntegrateGathered"/>) are, since issue #71's review.</summary>
     internal void CheckValueOrder()
     {
         foreach (var run in _runs)
@@ -1714,13 +1811,26 @@ internal sealed class BlockedIndexedTrace
     private bool Dropped(StructuralRow key, long floor) =>
         floor != long.MinValue && _monotoneKey!(key) < floor;
 
-    // Merge while the newest run is at least a quarter of the next: about log4 levels.
-    private void Compact()
+    // Merge while the newest run is at least a quarter of the next: about log4 levels. With concatenate (gathered
+    // batches), two in-memory runs whose hashes do not overlap, the newer above the older, are concatenated: their
+    // blocks are already in hash order and no hash is in both, so nothing would consolidate. The levels bound the
+    // copying of block references as they bound a merge's copying of entries; one run extended batch by batch would
+    // copy them all at every batch.
+    private void Compact(bool spill = true, bool concatenate = false)
     {
         while (_compact && _runs.Count >= 2 && _runs[0].Entries * 4 >= _runs[1].Entries)
         {
             var (newer, older) = (_runs[0], _runs[1]);
-            var merged = Merge(newer, older);
+            if (concatenate && Concatenable(older, newer))
+            {
+                _runs.RemoveAt(0);
+                _runs[0] = new Run([.. older.Blocks, .. newer.Blocks], older.Entries + newer.Entries);
+                Concatenations++;
+                ConcatenatedBlocks += older.Blocks.Length + newer.Blocks.Length;
+                continue;
+            }
+
+            var merged = Merge(newer, older, stream: spill);
             _runs.RemoveRange(0, 2);
             Retire(newer);
             Retire(older);
@@ -1730,7 +1840,7 @@ internal sealed class BlockedIndexedTrace
 
                 // A cascade of merges (adopted runs, §5.19) spills each output as it is made, so they
                 // do not all wait in memory for the cascade to end.
-                if (_runs.Count >= 2 && _runs[0].Entries * 4 >= _runs[1].Entries)
+                if (spill && _runs.Count >= 2 && _runs[0].Entries * 4 >= _runs[1].Entries)
                 {
                     BlockAccess.Spiller?.AfterCompact(this);
                 }
@@ -1738,12 +1848,23 @@ internal sealed class BlockedIndexedTrace
         }
 
         // Mid-batch spilling (docs/design-bounded-memory.md §5.9): large runs to files, evictable.
-        BlockAccess.Spiller?.AfterCompact(this);
+        if (spill)
+        {
+            BlockAccess.Spiller?.AfterCompact(this);
+        }
     }
 
+    private static bool Concatenable(Run older, Run newer) =>
+        older.Persisted is null && older.Lease is null && older.Floor == long.MinValue
+        && newer.Persisted is null && newer.Lease is null && newer.Floor == long.MinValue
+        && older.Blocks.Length > 0 && newer.Blocks.Length > 0
+        && newer.Blocks[0].FirstHash > older.Blocks[^1].LastHash;
+
     // A two-way merge in hash order. Entries of one hash from both runs are consolidated by key and
-    // value (weights summed, zeros dropped); entries under a floor are dropped.
-    private Run? Merge(Run newer, Run older)
+    // value (weights summed, zeros dropped); entries under a floor are dropped. Without stream the output stays in
+    // memory, whatever its size: a gathered batch's merge (Compact without spill), whose run a later batch must be
+    // able to concatenate with rather than read back from a file (issue #71).
+    private Run? Merge(Run newer, Run older, bool stream = true)
     {
         var t0 = BlockTraceProfile.Now();
         var maintenance = BlockAccess.InMaintenance;
@@ -1751,7 +1872,7 @@ internal sealed class BlockedIndexedTrace
         var m = StepSpillProfile.Enabled ? StepSpillProfile.Begin() : default;
         try
         {
-            return MergeCore(newer, older);
+            return MergeCore(newer, older, stream);
         }
         finally
         {
@@ -1839,11 +1960,11 @@ internal sealed class BlockedIndexedTrace
     private bool CanCopyFrom(Cursor? cursor) =>
         CopyMerges && cursor is not null && _format.CopiedEntryBytes(cursor.Block, cursor.Index) > 0;
 
-    private Run? MergeCore(Run newer, Run older)
+    private Run? MergeCore(Run newer, Run older, bool stream)
     {
         var a = new Cursor(newer);
         var b = new Cursor(older);
-        var output = new RunBuilder(this, stream: true);
+        var output = new RunBuilder(this, stream: stream);
         output.CopyMerge = CanCopyFrom(!a.Done ? a : !b.Done ? b : null);
         var scratch = new MergeScratch();
         var tied = new List<Cursor>(2);

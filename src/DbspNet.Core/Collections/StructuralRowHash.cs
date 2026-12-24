@@ -120,6 +120,12 @@ public static class StructuralRowHash
     /// <see cref="Fold"/> does.</summary>
     internal static int Narrow(ulong wide) => (int)(wide ^ (wide >> 32));
 
+    /// <summary>The hash of the one-cell row <c>[value]</c>, as <see cref="Of{TCells}"/> computes it (one cell, in
+    /// lane 0), without making the row: a gathered run's value hash (issue #71). Held to the row's own hash by
+    /// <c>GatheredRunTests</c>.</summary>
+    internal static int OneInt64(long value) =>
+        Narrow(Wide(StepLane(LaneSeed(0, 1), Cell(value)), LaneSeed(1, 1), LaneSeed(2, 1), LaneSeed(3, 1)));
+
     /// <summary>
     /// Value seed for a boxed cell. Every branch depends only on the value's content; unknown types
     /// go to <see cref="ExternalCellHash"/> and, failing that, to the type's own

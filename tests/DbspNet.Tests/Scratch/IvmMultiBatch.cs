@@ -814,6 +814,12 @@ public class IvmMultiBatch
                 + (DbspNet.Persistence.Blocks.BlockCache.Enabled
                     ? string.Create(CultureInfo.InvariantCulture, $" cache_mib={DbspNet.Persistence.Blocks.BlockCache.Bytes / 1048576.0:F0} cache_admits={DbspNet.Persistence.Blocks.BlockCache.Admissions} cache_evicts={DbspNet.Persistence.Blocks.BlockCache.Evictions}")
                     : ""));
+
+            // The batch's phase boundaries as Unix milliseconds, to line up an outside sampler's memory readings
+            // with the drain and the output write (issue #71's measurement).
+            _out.WriteLine(string.Create(
+                CultureInfo.InvariantCulture,
+                $"PHASES batch={batch} start_ms={new DateTimeOffset(batchStartUtc).ToUnixTimeMilliseconds()} drain_end_ms={(drainEndUtc is { } de ? new DateTimeOffset(de).ToUnixTimeMilliseconds() : 0)} output_end_ms={(outputEndUtc is { } oe ? new DateTimeOffset(oe).ToUnixTimeMilliseconds() : 0)}"));
             if (restarted)
             {
                 _out.WriteLine(string.Create(CultureInfo.InvariantCulture,

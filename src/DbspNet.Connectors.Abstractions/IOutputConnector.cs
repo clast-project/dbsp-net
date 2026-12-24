@@ -107,13 +107,34 @@ public interface IOutputConnector : IAsyncDisposable
 /// <summary>
 /// An incremental sink that takes a full write as Arrow batches built from the view's blocks, with
 /// the rows' block entries as their keys (docs/design-bounded-memory.md §3h): nothing is decoded
-/// into rows. Internal: the entries are the engine's blocks.
+/// into rows. The write is streamed, one batch at a time, so it holds one batch whatever the
+/// view's size (issue #71). Internal: the entries are the engine's blocks.
 /// </summary>
 internal interface IBlockOutputConnector
 {
-    /// <summary>The connector's first incremental write in this process (the sink is truncated
-    /// first): <paramref name="inserts"/> hold the whole view, entry i of
-    /// <paramref name="keys"/> being row i across them.</summary>
-    ValueTask ApplyViewAsync(
-        IReadOnlyList<RecordBatch> inserts, DbspNet.Persistence.Blocks.ViewEntries keys, long tick, CancellationToken cancellationToken);
+    /// <summary>
+    /// Starts a first incremental write, whatever the connector wrote before in this process: the sink is
+    /// truncated, and the whole view follows as batches (<see cref="IViewWriteSession.AddAsync"/>). Nothing
+    /// is visible until <see cref="IViewWriteSession.CompleteAsync"/> commits the truncate and every batch at
+    /// once. Null, with nothing staged, when the sink cannot take a streamed write (a Delta table with
+    /// identity columns, say): the caller writes the view by rows (<see cref="IOutputConnector.ApplyChangesAsync"/>),
+    /// which the connector takes as a first write.
+    /// </summary>
+    ValueTask<IViewWriteSession?> BeginViewAsync(long tick, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// A streamed full write (<see cref="IBlockOutputConnector.BeginViewAsync"/>). Disposed without
+/// <see cref="CompleteAsync"/>, or after any call failed, it is abandoned: nothing is committed, what it
+/// wrote is deleted, and the connector's next write is a first one again.
+/// </summary>
+internal interface IViewWriteSession : IAsyncDisposable
+{
+    /// <summary>The next batch of the view: entry i of <paramref name="keys"/> is row i of
+    /// <paramref name="batch"/>. Neither is read after this returns, so the caller may reuse their
+    /// buffers.</summary>
+    ValueTask AddAsync(RecordBatch batch, DbspNet.Persistence.Blocks.ViewEntries keys, CancellationToken cancellationToken);
+
+    /// <summary>Commits the truncate and every batch, as one version of the sink.</summary>
+    ValueTask CompleteAsync(CancellationToken cancellationToken);
 }
