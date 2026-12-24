@@ -347,7 +347,7 @@ public sealed class StepFaultInjectionTests : IDisposable
             using var probe = Parallel(c, workers);
             if (probe is null)
             {
-                return; // a serial-only program (EXCEPT, recursion): the serial run covers it
+                return; // a serial-only program (recursion): the serial run covers it
             }
         }
 

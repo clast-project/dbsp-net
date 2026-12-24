@@ -113,8 +113,9 @@ public class SharedPlanNodeTests
         var optimized = PlanOptimizer.Optimize(plan);
         PlanToCircuit.Compile(optimized);
         PlanToCircuit.Compile(optimized, options: new CompileOptions { ShareArrangements = true });
-        Assert.False(PlanToCircuit.TryCompileParallel(optimized, 2, out _));
-        Assert.Equal(["scalar subquery"], PlanToCircuit.ParallelBlockers(optimized).Distinct());
+        Assert.True(PlanToCircuit.TryCompileParallel(optimized, 2, out var parallel));
+        parallel!.Dispose();
+        Assert.Empty(PlanToCircuit.ParallelBlockers(optimized));
 
         var program = SqlProgram.Resolve(
             [.. Ddl, "CREATE VIEW base AS SELECT x FROM t", "CREATE VIEW deep AS " + Nested(depth).Replace("FROM t", "FROM base", StringComparison.Ordinal)],

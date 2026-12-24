@@ -197,6 +197,34 @@ public class InputContractTests
         Assert.Contains("more than one row", e.Message);
     }
 
+    /// <summary>At W workers the subquery's rows are spread, so the count has to be over all of them:
+    /// two rows on two workers, or one row twice, fail the step as they do serially.</summary>
+    [Theory]
+    [InlineData("SELECT k, (SELECT v FROM p) AS v FROM o")]
+    [InlineData("SELECT k, (SELECT SUM(p.v) FROM p WHERE p.k = o.k GROUP BY p.v) AS v FROM o")]
+    public void ScalarSubquery_MoreThanOneRow_FailsTheParallelStep(string query)
+    {
+        foreach (var workers in new[] { 2, 4 })
+        {
+            for (var second = 11; second < 19; second++)
+            {
+                Assert.True(SqlProgram.TryCompileParallel(
+                    ["CREATE TABLE o (k INT NOT NULL)", "CREATE TABLE p (k INT NOT NULL, v INT NOT NULL)", "CREATE VIEW out AS " + query],
+                    new HashSet<string> { "out" }, workers, out var p));
+                using var program = p!;
+                program.Table("o").Push([([1], 1)]);
+                program.Table("p").Push([([1, 10], 1)]);
+                program.Step();
+                var row = Assert.Single(program.Outputs["out"].CurrentView);
+                Assert.Equal((1, 10L), ((int)row.Key[0]!, Convert.ToInt64(row.Key[1], System.Globalization.CultureInfo.InvariantCulture)));
+
+                program.Table("p").Push([([1, second], 1)]);
+                var e = Assert.ThrowsAny<Exception>(program.Step);
+                Assert.Contains("more than one row", (e.InnerException ?? e).Message, StringComparison.Ordinal);
+            }
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
