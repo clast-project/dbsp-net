@@ -60,7 +60,7 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
 
     /// <summary>A streamed view write is refused as engineered-wood refuses a table it cannot stream to (tests: the
     /// decline and the row path's first write after it).</summary>
-    internal bool RefuseStreamedAppend { get; init; }
+    internal bool RefuseStreamedAppend { get; set; }
 
     /// <summary>Changes the table options before the table is opened (tests: small files and row groups, so a
     /// streamed write has files on disk before it completes).</summary>
@@ -360,12 +360,53 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
     }
 
     /// <inheritdoc/>
-    async ValueTask<IViewWriteSession?> IBlockOutputConnector.BeginViewAsync(long tick, CancellationToken cancellationToken)
+    async ValueTask<IBlockViewWriteSession?> IBlockOutputConnector.BeginViewAsync(long tick, CancellationToken cancellationToken)
     {
         if (Mode != OutputMode.Incremental)
         {
             throw new InvalidOperationException("BeginViewAsync is for Incremental mode.");
         }
+
+        return await BeginIncrementalViewAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A full write streamed one batch at a time (issue #71, docs/design-memory-limits.md §7.7). In Truncate mode it
+    /// replaces the table's contents in one commit, as <see cref="WriteViewAsync"/> does: through engineered-wood's
+    /// streamed append where the table allows it, otherwise one transactional write per batch (a partitioned table,
+    /// IcebergCompat, identity columns), so every Truncate table streams. In Incremental mode it is the first write,
+    /// keyed by the rows; null when the streamed append refuses the table (identity columns, IcebergCompat), which
+    /// <see cref="ApplyChangesAsync"/> then writes whole. Null in Changelog mode.
+    /// </summary>
+    public async ValueTask<IViewWriteSession?> BeginViewWriteAsync(long tick, CancellationToken cancellationToken)
+    {
+        switch (Mode)
+        {
+            case OutputMode.Truncate:
+            {
+                var session = new TruncateSession(this);
+                try
+                {
+                    await session.BeginAsync(cancellationToken).ConfigureAwait(false);
+                    return session;
+                }
+                catch
+                {
+                    await session.DisposeAsync().ConfigureAwait(false);
+                    throw;
+                }
+            }
+
+            case OutputMode.Incremental:
+                return await BeginIncrementalViewAsync(cancellationToken).ConfigureAwait(false);
+
+            default:
+                return null;
+        }
+    }
+
+    private async ValueTask<ViewWriteSession?> BeginIncrementalViewAsync(CancellationToken cancellationToken)
+    {
 
         // A first write, whatever was written before: the write truncates the table, and the session's begin clears the
         // row index (design-memory-limits.md §7.6).
@@ -396,7 +437,7 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
     /// commits the index, and commits truncate and files as one version (exactly-once, #39). Abandoned, the
     /// writer and the transaction delete the files it wrote, and the connector forgets its writes.
     /// </summary>
-    private sealed class ViewWriteSession(DeltaOutputConnector owner) : IViewWriteSession
+    private sealed class ViewWriteSession(DeltaOutputConnector owner) : IBlockViewWriteSession
     {
         private DeltaTransaction? _txn;
         private DeltaDataFileWriter? _writer;
@@ -459,16 +500,41 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
             return true;
         }
 
-        public async ValueTask AddAsync(RecordBatch batch, DbspNet.Persistence.Blocks.ViewEntries keys, CancellationToken cancellationToken)
+        public async ValueTask AddEntriesAsync(RecordBatch batch, DbspNet.Persistence.Blocks.ViewEntries keys, CancellationToken cancellationToken)
+        {
+            ArgumentNullException.ThrowIfNull(keys);
+            var count = await PlaceAsync(batch, keys.Count, cancellationToken).ConfigureAwait(false);
+            owner._index!.AddEntries(keys, _addresses);
+            _rows += count;
+            _batches++;
+            Mark("addresses");
+        }
+
+        // A batch of a write by rows (design-memory-limits.md §7.7): the rows are the keys, as ApplyChangesAsync's are.
+        public async ValueTask AddAsync(RecordBatch batch, IReadOnlyList<object>? keys, CancellationToken cancellationToken)
+        {
+            if (keys is null)
+            {
+                throw new ArgumentNullException(nameof(keys), "an Incremental view write needs each row's key.");
+            }
+
+            var count = await PlaceAsync(batch, keys.Count, cancellationToken).ConfigureAwait(false);
+            owner._index!.AddRows(keys, _addresses, count);
+            _rows += count;
+            _batches++;
+            Mark("addresses");
+        }
+
+        // Writes the batch and puts each row's address in _addresses; returns its rows.
+        private async ValueTask<int> PlaceAsync(RecordBatch batch, int keys, CancellationToken cancellationToken)
         {
             ArgumentNullException.ThrowIfNull(batch);
-            ArgumentNullException.ThrowIfNull(keys);
             if (_writer is null || _completed)
             {
                 throw new InvalidOperationException($"DeltaOutputConnector '{owner.ViewName}': the view write is not open.");
             }
 
-            if (batch.Length != keys.Count)
+            if (batch.Length != keys)
             {
                 throw new ArgumentException("keys must have one entry per row of the batch.", nameof(keys));
             }
@@ -498,10 +564,7 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
                     $"DeltaOutputConnector '{owner.ViewName}': placed {row} rows of a {batch.Length}-row batch.");
             }
 
-            owner._index!.AddEntries(keys, _addresses);
-            _rows += row;
-            _batches++;
-            Mark("addresses");
+            return row;
         }
 
         public async ValueTask CompleteAsync(CancellationToken cancellationToken)
@@ -562,6 +625,93 @@ public sealed class DeltaOutputConnector : IOutputConnector, IBlockOutputConnect
             }
         }
     }
+
+    /// <summary>
+    /// A Truncate write streamed (issue #71, docs/design-memory-limits.md §7.7): one transaction stages the removal of
+    /// every file (as <c>Overwrite</c> does), then each batch, through engineered-wood's streamed append
+    /// (<see cref="DeltaDataFileWriter"/>, files rolled at the target size across batches) or, on a table it refuses
+    /// (partitioned, IcebergCompat, identity columns), through one <see cref="DeltaTransaction.WriteAsync"/> per batch,
+    /// which writes any table and chains identity marks across the calls (each call cuts its own files). Completing
+    /// commits all of it as one version, as <see cref="WriteViewAsync"/> does. Abandoned, the transaction deletes the
+    /// files written. A Truncate sink keeps nothing between writes, so there is nothing to forget.
+    /// </summary>
+    private sealed class TruncateSession(DeltaOutputConnector owner) : IViewWriteSession
+    {
+        private DeltaTransaction? _txn;
+        private DeltaDataFileWriter? _writer;
+        private bool _open;
+
+        public async ValueTask BeginAsync(CancellationToken cancellationToken)
+        {
+            var table = owner.Table();
+            await table.RefreshAsync(cancellationToken).ConfigureAwait(false);
+            _txn = table.StartTransaction();
+            await _txn.DeleteAsync(global::EngineeredWood.Expressions.Expressions.True, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                _writer = owner.RefuseStreamedAppend
+                    ? throw new NotSupportedException("refused (tests)")
+                    : _txn.OpenDataFileWriter();
+            }
+            catch (NotSupportedException)
+            {
+                _writer = null;
+            }
+
+            owner.LastTruncatePerBatch = _writer is null;
+            _open = true;
+        }
+
+        public async ValueTask AddAsync(RecordBatch batch, IReadOnlyList<object>? keys, CancellationToken cancellationToken)
+        {
+            ArgumentNullException.ThrowIfNull(batch);
+            if (!_open)
+            {
+                throw new InvalidOperationException($"DeltaOutputConnector '{owner.ViewName}': the view write is not open.");
+            }
+
+            if (_writer is not null)
+            {
+                await _writer.AddAsync(batch, cancellationToken).ConfigureAwait(false);
+            }
+            else if (batch.Length > 0)
+            {
+                await _txn!.WriteAsync([batch], cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        public async ValueTask CompleteAsync(CancellationToken cancellationToken)
+        {
+            if (!_open)
+            {
+                throw new InvalidOperationException($"DeltaOutputConnector '{owner.ViewName}': the view write is not open.");
+            }
+
+            if (_writer is not null)
+            {
+                await _writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await _txn!.CommitAsync(cancellationToken).ConfigureAwait(false);
+            _open = false;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            // The transaction only, as ViewWriteSession's disposal: its abort disposes an open writer first and deletes
+            // every file written; after a commit it does nothing.
+            _open = false;
+            _writer = null;
+            if (_txn is { } txn)
+            {
+                _txn = null;
+                await txn.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>Whether the last streamed Truncate write went through one transactional write per batch (tests).</summary>
+    internal bool LastTruncatePerBatch { get; private set; }
 
     public async ValueTask WriteViewAsync(RecordBatch view, long[] weights, long tick, CancellationToken cancellationToken)
     {

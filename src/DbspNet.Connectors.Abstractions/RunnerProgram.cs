@@ -299,6 +299,8 @@ internal abstract class RunnerProgram
 
         internal override IReadOnlyList<DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace>? ViewTraces => output.ShardTraces;
 
+        internal override IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>> EnumerateShards() => output.ShardViews;
+
         internal override long ViewBytes => output.TotalBytes;
     }
 }
@@ -336,6 +338,10 @@ internal abstract class RunnerOutput
     /// <summary>Every row of the view, for a full write — streamed without reading a lazily
     /// restored view into memory where the program can (docs/design-durable-state.md §1f, increment 6).</summary>
     public virtual IEnumerable<KeyValuePair<StructuralRow, Z64>> EnumerateView() => CurrentView;
+
+    /// <summary>Every row of the view as one enumeration per worker, not summed across them (a full write by rows,
+    /// issue #71): a row may come from several, with counts that sum.</summary>
+    internal virtual IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>> EnumerateShards() => [EnumerateView()];
 
     /// <summary>Each worker's view held as blocks, when every one is (docs/design-bounded-memory.md
     /// §3h): a full write builds its Arrow from them. Null otherwise.</summary>

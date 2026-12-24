@@ -342,7 +342,17 @@ internal sealed class BlockedIndexedTrace
     /// (key, value) entries are summed and zero weights dropped. <paramref name="value"/> is called
     /// once per entry while its block is encoded, so values can be formed on the fly.
     /// </summary>
-    public void IntegrateEntries(int count, Func<int, StructuralRow> key, Func<int, StructuralRow> value, Func<int, long> weight)
+    public void IntegrateEntries(int count, Func<int, StructuralRow> key, Func<int, StructuralRow> value, Func<int, long> weight) =>
+        IntegrateEntries(count, key, value, weight, batchRun: false);
+
+    /// <summary>
+    /// As <see cref="IntegrateEntries(int, Func{int, StructuralRow}, Func{int, StructuralRow}, Func{int, long})"/>;
+    /// with <paramref name="batchRun"/>, the run is one batch of a streamed full write (issue #71,
+    /// docs/design-memory-limits.md §7.7), compacted as a gathered run is: concatenated with the run before where
+    /// their hashes do not overlap, any merge kept in memory, and nothing handed to the mid-batch spiller, so the
+    /// next batch's run can concatenate too. The caller spills the runs when the write commits.
+    /// </summary>
+    internal void IntegrateEntries(int count, Func<int, StructuralRow> key, Func<int, StructuralRow> value, Func<int, long> weight, bool batchRun)
     {
         ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(value);
@@ -367,7 +377,14 @@ internal sealed class BlockedIndexedTrace
             BlockTraceProfile.Freeze(t0, entries);
         }
 
-        Compact();
+        if (batchRun)
+        {
+            Compact(spill: false, concatenate: true);
+        }
+        else
+        {
+            Compact();
+        }
     }
 
     // IntegrateEntries' sort and encode: the entries as blocks in hash order.
@@ -1404,11 +1421,18 @@ internal sealed class BlockedIndexedTrace
             return null;
         }
 
-        // Rows not yet frozen are encoded into one scratch run, as a freeze would, but the trace is
-        // left as it is: a reader must not change what the next tick or checkpoint sees.
+        return WithPendingRun() is { } runs ? StreamEntriesCore(Captured(runs)) : null;
+    }
+
+    // The runs, with the rows not yet frozen encoded into one scratch run before them, as a freeze would, but the
+    // trace left as it is: a reader must not change what the next tick or checkpoint sees. Null when the rows not yet
+    // frozen sum past a long on their own: only the total over every level and run need fit (ZSetBuilder), so a frozen
+    // weight may cancel the excess, and the caller reads the trace whole instead (MaterializeRows, exact).
+    private Run[]? WithPendingRun()
+    {
         if (_managed.Count == 0)
         {
-            return StreamEntriesCore(Captured([.. _runs]));
+            return [.. _runs];
         }
 
         var pending = new ZSetBuilder<StructuralRow, Z64>();
@@ -1420,7 +1444,17 @@ internal sealed class BlockedIndexedTrace
             }
         }
 
-        var rows = pending.Build().Where(e => e.Value.Value != 0).Select(e => (Hash: (uint)_hash(e.Key), e.Key, e.Value.Value)).ToArray();
+        ZSet<StructuralRow, Z64> built;
+        try
+        {
+            built = pending.Build();
+        }
+        catch (OverflowException)
+        {
+            return null;
+        }
+
+        var rows = built.Where(e => e.Value.Value != 0).Select(e => (Hash: (uint)_hash(e.Key), e.Key, e.Value.Value)).ToArray();
         Array.Sort(rows, static (a, b) => a.Hash.CompareTo(b.Hash));
         var builder = new RunBuilder(this);
         foreach (var (hash, row, weight) in rows)
@@ -1428,7 +1462,7 @@ internal sealed class BlockedIndexedTrace
             builder.Add(hash, row, NoValue, weight);
         }
 
-        return builder.Finish() is { } scratch ? StreamEntriesCore(Captured([scratch, .. _runs])) : StreamEntriesCore(Captured([.. _runs]));
+        return builder.Finish() is { } scratch ? [scratch, .. _runs] : [.. _runs];
     }
 
     private static IEnumerable<(ITraceBlock Block, int Index, long Weight)> StreamEntriesCore(Run[] runs)
@@ -1511,8 +1545,13 @@ internal sealed class BlockedIndexedTrace
         }
     }
 
+    /// <summary>Every row, decoded from the runs as it is read, in hash order; rows not yet frozen are encoded into a
+    /// scratch run first (issue #71: a full write by rows then streams rather than materializing the view). Null when
+    /// a managed level carries a GC floor or holds no rows: read the materialized set instead.</summary>
     public IEnumerable<KeyValuePair<StructuralRow, Z64>>? StreamRows() =>
-        _managed.Count > 0 ? null : StreamRunsCore(Captured([.. _runs]));
+        _managed.Any(l => l.Floor != long.MinValue || l.Rows is null) || WithPendingRun() is not { } runs
+            ? null
+            : StreamRunsCore(Captured(runs));
 
     private IEnumerable<KeyValuePair<StructuralRow, Z64>> StreamRunsCore(Run[] runs)
     {

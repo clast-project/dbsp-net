@@ -896,6 +896,15 @@ later batches still concatenate. A sink that cannot stream (engineered-wood refu
 path writes the view; a partitioned table is refused in Incremental mode. Design, decisions and tests:
 [design-memory-limits.md](design-memory-limits.md) §7 (second to fourth reviews: §7.6).
 
+**By rows and truncate, streamed too (issue #71's third PR, 2026-12-23).** Every truncate write now streams: from
+the view's blocks (`ViewStream`, entries unused) where it can, otherwise by rows; so does an Incremental first write
+by rows. The row source (`RowStream`) writes each batch's cells into the same managed buffers, at most 128K rows (a
+batch also holds its decoded rows) or 64 MiB, merging a parallel view's workers in row-hash order without summing
+them; the blocked row index takes each batch as a run at once. A truncate table the streamed append refuses writes
+one transactional write per batch. `IOutputConnector.BeginViewWriteAsync` makes the streamed write a public contract.
+Before it, both paths held the view decoded (8 to 10 times its Arrow bytes) plus the whole Arrow, natively. Design,
+measurements, decisions: [design-memory-limits.md](design-memory-limits.md) §7.7.
+
 ## 3i. The GC heap hard limit, again (2026-11-04)
 
 With release on by default, window store files (§3g) and output from blocks (§3h), on

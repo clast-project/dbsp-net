@@ -77,6 +77,18 @@ public abstract class OutputRowIndex
         }
     }
 
+    /// <summary>Add each of a full write batch's rows at its address (issue #71, docs/design-memory-limits.md §7.7):
+    /// the rows' counterpart of <see cref="AddEntries"/>, for a write by rows. A blocked index integrates them at once,
+    /// as a run of their own, rather than staging them until <see cref="Commit"/>, so it keeps no row of the batch;
+    /// a managed index keys on the rows, as <see cref="Add"/> does. Neither keeps the list or the addresses.</summary>
+    internal virtual void AddRows(IReadOnlyList<object> rows, long[] addresses, int count)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            Add(rows[i], addresses[i]);
+        }
+    }
+
     /// <summary>End a batch of changes.</summary>
     public abstract void Commit();
 
@@ -243,6 +255,14 @@ public abstract class OutputRowIndex
                 _trace.IntegrateEntries(count, i => blocks[i].Key(indexes[i]), i => new StructuralRow(addresses[i]), _ => 1);
             }
 
+            Count += count;
+        }
+
+        // A full write batch's rows, integrated as a run of their own at once (issue #71): a streamed write by rows
+        // holds one batch of rows, which staging them until Commit would undo. Compacted as a gathered run is.
+        internal override void AddRows(IReadOnlyList<object> rows, long[] addresses, int count)
+        {
+            _trace.IntegrateEntries(count, i => Row(rows[i]), i => new StructuralRow(addresses[i]), _ => 1, batchRun: true);
             Count += count;
         }
 

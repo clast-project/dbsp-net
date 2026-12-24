@@ -24,7 +24,7 @@ namespace DbspNet.Tests.Connectors;
 
 public sealed class OutputFromBlocksTests : IDisposable
 {
-    private static readonly string[] Sql =
+    internal static readonly string[] Sql =
     [
         "CREATE TABLE r (k INT NOT NULL, b BIGINT, s VARCHAR)",
         "CREATE VIEW wide AS SELECT k, b, s, CAST(b AS DOUBLE) / 3 AS f, CAST(b AS REAL) AS r4, b > 3 AS flag, " +
@@ -35,7 +35,7 @@ public sealed class OutputFromBlocksTests : IDisposable
         "CREATE VIEW grp AS SELECT k, s, COUNT(*) AS c FROM r GROUP BY k, s",
     ];
 
-    private static readonly string[] Views = ["wide", "bag", "grp"];
+    internal static readonly string[] Views = ["wide", "bag", "grp"];
 
     private readonly string _root = Path.Combine(Path.GetTempPath(), "dbspnet-outblocks-" + Guid.NewGuid().ToString("N"));
 
@@ -55,7 +55,7 @@ public sealed class OutputFromBlocksTests : IDisposable
         }
     }
 
-    private static SqlSchema Input() =>
+    internal static SqlSchema Input() =>
         new([
             new SchemaColumn("k", new SqlIntegerType(false)),
             new SchemaColumn("b", new SqlBigintType(true)),
@@ -65,7 +65,7 @@ public sealed class OutputFromBlocksTests : IDisposable
     private static readonly string[] Strings = ["", "a", "é", "日本語", "longer string value", "\U0001F600"];
 
     // Inserts (some repeated, so multiplicities exceed one; some with nulls) and deletes of live rows.
-    private static List<(object?[] Row, long Weight)> NextVersion(Random rng, List<object?[]> live, int size)
+    internal static List<(object?[] Row, long Weight)> NextVersion(Random rng, List<object?[]> live, int size)
     {
         var version = new List<(object?[] Row, long Weight)>();
         for (var i = 0; i < size; i++)
@@ -380,9 +380,13 @@ public sealed class OutputFromBlocksTests : IDisposable
         }
 
         await fromRows.Runner.RunBatchAsync();
+        // The refusal at the second batch refuses the row stream too (design-memory-limits.md §7.7), so each view goes
+        // from blocks to rows to one whole-view call, and its first batch went to both sessions before the refusals.
         Assert.Equal(Views.Length, fromBlocks.Runner.ViewBlockFallbacks);
+        Assert.Equal(Views.Length, fromBlocks.Runner.ViewRowFallbacks);
         Assert.Equal(0, fromBlocks.Runner.ViewBlockWrites);
-        Assert.Equal(Views.Length, batchesSeen); // each view's first batch went to its session before the refusal
+        Assert.Equal(0, fromBlocks.Runner.ViewRowWrites);
+        Assert.Equal(2 * Views.Length, batchesSeen);
         for (var batch = 0; batch < 3; batch++)
         {
             foreach (var view in Views)
@@ -511,22 +515,25 @@ public sealed class OutputFromBlocksTests : IDisposable
     /// <summary>
     /// Issue #71 review: the runner fails after a sink committed its write (its own bookkeeping, here an injected
     /// out-of-memory). The sink holds the write and counted it done; the runner resets it, so the retry's whole view
-    /// is a first write (truncate) and not a change appended to what the sink holds. Both the streamed write and the
-    /// row path's.
+    /// is a first write (truncate) and not a change appended to what the sink holds. Streamed from blocks, streamed by
+    /// rows, and whole (a table the streamed append refuses): a streamed retry's begin truncates whatever the sink
+    /// holds, so only the whole write shows a sink left unreset.
     /// </summary>
     [Theory]
-    [InlineData(1, true)]
-    [InlineData(1, false)]
-    [InlineData(3, true)]
-    [InlineData(3, false)]
-    public async Task AFailureAfterTheSinkCommits_ResetsTheSink_AndTheRetryRewritesTheView(int workers, bool viewBlocks)
+    [InlineData(1, true, false)]
+    [InlineData(1, false, false)]
+    [InlineData(1, false, true)]
+    [InlineData(3, true, false)]
+    [InlineData(3, false, false)]
+    [InlineData(3, false, true)]
+    public async Task AFailureAfterTheSinkCommits_ResetsTheSink_AndTheRetryRewritesTheView(int workers, bool viewBlocks, bool whole)
     {
         using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 8, blockEntries: 4, view: true);
         var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
         var live = new List<object?[]>();
         var rng = new Random(51);
         versions.Add(NextVersion(rng, live, 40));
-        var failed = await Runner("failed", versions, workers);
+        var failed = await Runner("failed", versions, workers, refuseStreamed: whole);
         var fromRows = await Runner("rows", versions, workers);
         failed.Runner.ViewBlocks = viewBlocks;
         fromRows.Runner.ViewBlocks = false;
@@ -659,13 +666,15 @@ public sealed class OutputFromBlocksTests : IDisposable
     /// <summary>
     /// Issue #71: a failure after a streamed write's commit but before it counts as done (an out-of-memory error
     /// writing the output trace, say) leaves the write unstarted: the runner's retry is a first write again, which
-    /// replaces what the commit wrote, rather than a refusal to begin one. Retried by rows too: the row path's first
-    /// write truncates only if the connector forgot the failed write, else it appends the view to what the commit wrote.
+    /// replaces what the commit wrote, rather than a refusal to begin one. Retried streamed (from blocks or by rows),
+    /// the begin truncates whatever was written; retried whole (a table the streamed append refuses), the first write
+    /// truncates only if the connector forgot the failed write, else it appends the view to what the commit wrote.
     /// </summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AFailureAfterTheCommit_LeavesTheWriteToRedo(bool retryByRows)
+    [InlineData("blocks")]
+    [InlineData("rows")]
+    [InlineData("whole")]
+    public async Task AFailureAfterTheCommit_LeavesTheWriteToRedo(string retry)
     {
         using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 8, blockEntries: 4, view: true);
         string[] sql = ["CREATE TABLE r (k INT NOT NULL, b BIGINT, s VARCHAR)", "CREATE VIEW v AS SELECT k, s FROM r"];
@@ -691,16 +700,18 @@ public sealed class OutputFromBlocksTests : IDisposable
         Assert.Equal(DbspNet.Core.Circuit.MemoryBudgetPhase.OutputWrite, e.Phase);
 
         versions.Add(new[] { (new object?[] { 3, 4L, "b" }, 1L) });
-        runner.ViewBlocks = !retryByRows;
+        runner.ViewBlocks = retry == "blocks";
+        output.RefuseStreamedAppend = retry == "whole";
         await runner.RunBatchAsync();
-        Assert.Equal(retryByRows ? 0 : 1, runner.ViewBlockWrites);
+        Assert.Equal(retry == "blocks" ? 1 : 0, runner.ViewBlockWrites);
+        Assert.Equal(retry == "rows" ? 1 : 0, runner.ViewRowWrites);
         Assert.Equal(new Dictionary<string, long> { ["1|'a'"] = 1, ["3|'b'"] = 1 }, await ReadSink(dir));
         Assert.Empty(await UncommittedFiles(dir));
         await output.DisposeAsync();
     }
 
     // Data files on disk that no commit of the table ever added: what an abandoned write would leave behind.
-    private static async Task<List<string>> UncommittedFiles(string dir)
+    internal static async Task<List<string>> UncommittedFiles(string dir)
     {
         var added = new HashSet<string>(StringComparer.Ordinal);
         foreach (var file in Directory.EnumerateFiles(Path.Combine(dir, "_delta_log"), "*.json"))
@@ -723,7 +734,7 @@ public sealed class OutputFromBlocksTests : IDisposable
 
     // Tiny files and row groups: a streamed write puts files on disk batch by batch, before it completes, so an
     // abandoned one has files of its own to delete.
-    private static DeltaTableOptions SmallFiles(DeltaTableOptions o) =>
+    internal static DeltaTableOptions SmallFiles(DeltaTableOptions o) =>
         o with { TargetFileSize = 1, ParquetWriteOptions = o.ParquetWriteOptions with { RowGroupMaxRows = 2 } };
 
     private async Task<(ProgramRunner Runner, List<IOutputConnector> Outputs)> Runner(
@@ -753,7 +764,7 @@ public sealed class OutputFromBlocksTests : IDisposable
     }
 
     // Each row of the table, every column formatted from its Arrow bytes, with its count.
-    private static async Task<Dictionary<string, long>> ReadSink(string dir)
+    internal static async Task<Dictionary<string, long>> ReadSink(string dir)
     {
         var table = await DeltaTable.OpenAsync(new LocalTableFileSystem(dir), cancellationToken: CancellationToken.None);
         var map = new Dictionary<string, long>(StringComparer.Ordinal);
@@ -761,26 +772,7 @@ public sealed class OutputFromBlocksTests : IDisposable
         {
             for (var i = 0; i < batch.Length; i++)
             {
-                var cells = new string[batch.ColumnCount];
-                for (var c = 0; c < batch.ColumnCount; c++)
-                {
-                    var column = batch.Column(c);
-                    cells[c] = column.IsNull(i) ? "<null>" : column switch
-                    {
-                        StringArray a => "'" + a.GetString(i) + "'",
-                        Int32Array a => a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                        Int64Array a => a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                        DoubleArray a => BitConverter.DoubleToInt64Bits(a.GetValue(i)!.Value).ToString("x", System.Globalization.CultureInfo.InvariantCulture),
-                        FloatArray a => BitConverter.SingleToInt32Bits(a.GetValue(i)!.Value).ToString("x", System.Globalization.CultureInfo.InvariantCulture),
-                        BooleanArray a => a.GetValue(i)!.Value ? "T" : "F",
-                        Date32Array a => "d" + a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                        TimestampArray a => "t" + a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                        Decimal128Array a => "x" + Convert.ToHexString(a.ValueBuffer.Span.Slice((a.Offset + i) * 16, 16)),
-                        var other => throw new InvalidOperationException($"unexpected column type {other.GetType().Name}"),
-                    };
-                }
-
-                var key = string.Join("|", cells);
+                var key = FormatRow(batch, i);
                 map[key] = map.GetValueOrDefault(key) + 1;
             }
         }
@@ -789,10 +781,36 @@ public sealed class OutputFromBlocksTests : IDisposable
         return map;
     }
 
-    private static bool Same(Dictionary<string, long> a, Dictionary<string, long> b) =>
+    // Row i of the batch, every column formatted from its Arrow bytes.
+    internal static string FormatRow(RecordBatch batch, int i)
+    {
+        var cells = new string[batch.ColumnCount];
+        for (var c = 0; c < batch.ColumnCount; c++)
+        {
+            var column = batch.Column(c);
+            cells[c] = column.IsNull(i) ? "<null>" : column switch
+            {
+                StringArray a => "'" + a.GetString(i) + "'",
+                Int32Array a => a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                Int64Array a => a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                DoubleArray a => BitConverter.DoubleToInt64Bits(a.GetValue(i)!.Value).ToString("x", System.Globalization.CultureInfo.InvariantCulture),
+                FloatArray a => BitConverter.SingleToInt32Bits(a.GetValue(i)!.Value).ToString("x", System.Globalization.CultureInfo.InvariantCulture),
+                BooleanArray a => a.GetValue(i)!.Value ? "T" : "F",
+                Date32Array a => "d" + a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                Time64Array a => "h" + a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                TimestampArray a => "t" + a.GetValue(i)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                Decimal128Array a => "x" + Convert.ToHexString(a.ValueBuffer.Span.Slice((a.Offset + i) * 16, 16)),
+                var other => throw new InvalidOperationException($"unexpected column type {other.GetType().Name}"),
+            };
+        }
+
+        return string.Join("|", cells);
+    }
+
+    internal static bool Same(Dictionary<string, long> a, Dictionary<string, long> b) =>
         a.Count == b.Count && a.All(kv => b.TryGetValue(kv.Key, out var v) && v == kv.Value);
 
-    private static string Show(Dictionary<string, long> m) =>
+    internal static string Show(Dictionary<string, long> m) =>
         string.Join(", ", m.OrderBy(e => e.Key, StringComparer.Ordinal).Take(40).Select(e => $"{e.Key}:{e.Value}"));
 }
 

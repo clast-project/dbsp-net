@@ -297,6 +297,10 @@ public sealed class ParallelProgramOutput
         }
     }
 
+    /// <summary>Whether this tick's view is formed and cached (tests: a full write must not leave it held until the
+    /// next step, issue #71).</summary>
+    internal bool ViewFormed => _cached is not null && _cachedTick == _circuit.TickCount;
+
     /// <summary>After a step: the formed view is stale; let it go rather than hold every row
     /// until the next read.</summary>
     internal void AfterStep() => _cached = null;
@@ -335,6 +339,11 @@ public sealed class ParallelProgramOutput
         _shards.Count == 1 ? _shards[0].EnumerateCurrent()
         : _cached is not null && _cachedTick == _circuit.TickCount ? _cached
         : FormView();
+
+    /// <summary>Each worker's view, streamed as its integral enumerates (decoded from blocks as it is read), not
+    /// summed: a full write by rows merges them itself (issue #71, docs/design-memory-limits.md §7.7).</summary>
+    internal IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>> ShardViews =>
+        [.. _shards.Select(static s => s.EnumerateCurrent())];
 
     // The sum of the shard integrals, formed (W > 1).
     private ZSet<StructuralRow, Z64> FormView()

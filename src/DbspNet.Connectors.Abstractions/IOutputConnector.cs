@@ -90,6 +90,22 @@ public interface IOutputConnector : IAsyncDisposable
         throw new NotSupportedException($"{GetType().Name} does not support OutputMode.Incremental.");
 
     /// <summary>
+    /// Starts a full write streamed one batch at a time, so the write holds one batch whatever the view's size
+    /// (issue #71): in Truncate mode it replaces the sink's contents, as <see cref="WriteViewAsync"/> does; in
+    /// Incremental mode it is the connector's first write (the sink truncated, then the whole view), as the first
+    /// <see cref="ApplyChangesAsync"/> is. The batches follow through <see cref="IViewWriteSession.AddAsync"/>, one
+    /// row per copy (a row of multiplicity <c>w</c> comes <c>w</c> times), and nothing may become visible until
+    /// <see cref="IViewWriteSession.CompleteAsync"/> commits them all at once. Not called in Changelog mode.
+    /// <para>Null, with nothing staged, when the connector cannot stream this write: the runner then makes the
+    /// whole-view call instead (<see cref="WriteViewAsync"/> or <see cref="ApplyChangesAsync"/>), as it does for a
+    /// connector that does not implement this. The default returns null.</para>
+    /// </summary>
+    /// <param name="tick">The batch id, as the whole-view calls take it.</param>
+    /// <param name="cancellationToken">Cancels the write.</param>
+    ValueTask<IViewWriteSession?> BeginViewWriteAsync(long tick, CancellationToken cancellationToken) =>
+        ValueTask.FromResult<IViewWriteSession?>(null);
+
+    /// <summary>
     /// Forget what this process has written, because the engine is starting over from its last
     /// checkpoint (<c>ProgramRunner.RecoverAsync</c>): an Incremental sink's next write is a first
     /// one again (truncate, then the whole view). Truncate sinks are rewritten whole anyway, and a
@@ -105,6 +121,26 @@ public interface IOutputConnector : IAsyncDisposable
 }
 
 /// <summary>
+/// A full write streamed one batch at a time (<see cref="IOutputConnector.BeginViewWriteAsync"/>). Disposed without
+/// <see cref="CompleteAsync"/>, or after any call failed, it is abandoned: nothing is committed, what it wrote is
+/// deleted, and an Incremental connector's next write is a first one again.
+/// </summary>
+public interface IViewWriteSession : IAsyncDisposable
+{
+    /// <summary>
+    /// The next batch of the view. In Incremental mode <paramref name="keys"/>[i] is row i's equality key, as
+    /// <see cref="IOutputConnector.ApplyChangesAsync"/>'s <c>insertKeys</c> are; in Truncate mode it is null. The
+    /// batch's buffers and the key list are reused for the next batch once this returns, so a sink that keeps
+    /// either past the call must copy it; the keys themselves are not reused, and may be kept.
+    /// </summary>
+    ValueTask AddAsync(RecordBatch batch, IReadOnlyList<object>? keys, CancellationToken cancellationToken);
+
+    /// <summary>Commits every batch, with the truncate or replacement the write began with, as one version of the
+    /// sink.</summary>
+    ValueTask CompleteAsync(CancellationToken cancellationToken);
+}
+
+/// <summary>
 /// An incremental sink that takes a full write as Arrow batches built from the view's blocks, with
 /// the rows' block entries as their keys (docs/design-bounded-memory.md §3h): nothing is decoded
 /// into rows. The write is streamed, one batch at a time, so it holds one batch whatever the
@@ -114,27 +150,19 @@ internal interface IBlockOutputConnector
 {
     /// <summary>
     /// Starts a first incremental write, whatever the connector wrote before in this process: the sink is
-    /// truncated, and the whole view follows as batches (<see cref="IViewWriteSession.AddAsync"/>). Nothing
-    /// is visible until <see cref="IViewWriteSession.CompleteAsync"/> commits the truncate and every batch at
-    /// once. Null, with nothing staged, when the sink cannot take a streamed write (a Delta table with
-    /// identity columns, say): the caller writes the view by rows (<see cref="IOutputConnector.ApplyChangesAsync"/>),
-    /// which the connector takes as a first write.
+    /// truncated, and the whole view follows as batches (<see cref="IBlockViewWriteSession.AddEntriesAsync"/>).
+    /// Nothing is visible until <see cref="IViewWriteSession.CompleteAsync"/> commits the truncate and every batch
+    /// at once. Null, with nothing staged, when the sink cannot take a streamed write (a Delta table with
+    /// identity columns, say): the caller writes the view by rows, which the connector takes as a first write.
     /// </summary>
-    ValueTask<IViewWriteSession?> BeginViewAsync(long tick, CancellationToken cancellationToken);
+    ValueTask<IBlockViewWriteSession?> BeginViewAsync(long tick, CancellationToken cancellationToken);
 }
 
-/// <summary>
-/// A streamed full write (<see cref="IBlockOutputConnector.BeginViewAsync"/>). Disposed without
-/// <see cref="CompleteAsync"/>, or after any call failed, it is abandoned: nothing is committed, what it
-/// wrote is deleted, and the connector's next write is a first one again.
-/// </summary>
-internal interface IViewWriteSession : IAsyncDisposable
+/// <summary>A streamed first write whose keys are the view's block entries (<see cref="IBlockOutputConnector.BeginViewAsync"/>).</summary>
+internal interface IBlockViewWriteSession : IViewWriteSession
 {
     /// <summary>The next batch of the view: entry i of <paramref name="keys"/> is row i of
     /// <paramref name="batch"/>. Neither is read after this returns, so the caller may reuse their
     /// buffers.</summary>
-    ValueTask AddAsync(RecordBatch batch, DbspNet.Persistence.Blocks.ViewEntries keys, CancellationToken cancellationToken);
-
-    /// <summary>Commits the truncate and every batch, as one version of the sink.</summary>
-    ValueTask CompleteAsync(CancellationToken cancellationToken);
+    ValueTask AddEntriesAsync(RecordBatch batch, DbspNet.Persistence.Blocks.ViewEntries keys, CancellationToken cancellationToken);
 }
