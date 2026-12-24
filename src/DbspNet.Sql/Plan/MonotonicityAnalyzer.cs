@@ -214,7 +214,7 @@ public static class MonotonicityAnalyzer
                 // input is. Its source is the filter's window (TemporalSource);
                 // PlanToCircuit registers the matching clock-driven frontier so
                 // downstream GROUP BY / join / DISTINCT can GC.
-                Visit(tf.Input, memo);
+                var input = Visit(tf.Input, memo);
                 var cols = new MonotoneColumn?[tf.Schema.Count];
                 if (TemporalSourceOf(tf) is { } source && source.Column < cols.Length)
                 {
@@ -223,6 +223,19 @@ public static class MonotonicityAnalyzer
                     // column's value space, and a derived key like
                     // CAST(ts AS DATE) picks up its own transform via FromExpr.
                     cols[source.Column] = new MonotoneColumn(new HashSet<LatenessSource> { source }, null);
+                }
+                else if (AppearSourceOf(tf) is { } appear
+                         && appear.Column < cols.Length
+                         && appear.Column < input.Length
+                         && input[appear.Column] is { FrontierTransform: null } mark)
+                {
+                    // An appear-only filter (#140). After a step at clock C a later step
+                    // changes its output only by the clock bringing in a row not yet
+                    // valid, whose key is above C − offset, or by an input change, whose
+                    // key the input's frontiers bound. So the key column is bounded by
+                    // the minimum of both. The clock's frontier is in the column's own
+                    // space, so the input's mark must have no transform of its own.
+                    cols[appear.Column] = new MonotoneColumn(Union(mark.Sources, new HashSet<LatenessSource> { appear }), null);
                 }
 
                 return cols;
@@ -426,6 +439,20 @@ public static class MonotonicityAnalyzer
     /// </summary>
     internal static LatenessSource? TemporalSourceOf(TemporalFilterPlan tf) =>
         tf.DisappearOffset is { } offset && TemporalKeySource(tf.TimeKey) is { Column: >= 0 } src
+            ? TemporalSource(tf.Clock, offset, src.CastTimestampToDate, src.Column)
+            : null;
+
+    /// <summary>
+    /// The clock's source for an appear-only temporal filter (no disappear bound) whose time key
+    /// reduces to an input column, or null. The frontier is <c>transform(clock) − AppearOffset</c>:
+    /// a row the clock has not yet let in has its key above it. It is the same window, so the same
+    /// value, as a disappear source with that offset, and shares its identity. It bounds the column
+    /// only together with the input's own marks (#140); <see cref="Compute"/> combines them.
+    /// </summary>
+    internal static LatenessSource? AppearSourceOf(TemporalFilterPlan tf) =>
+        tf.DisappearOffset is null
+        && tf.AppearOffset is { } offset
+        && TemporalKeySource(tf.TimeKey) is { Column: >= 0 } src
             ? TemporalSource(tf.Clock, offset, src.CastTimestampToDate, src.Column)
             : null;
 

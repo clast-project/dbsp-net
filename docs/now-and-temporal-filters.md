@@ -56,6 +56,19 @@ never advances).
   also advertises a clock-driven frontier (`clock − offset`) on that column,
   reusing the LATENESS source/frontier plumbing, so a downstream `GROUP BY` /
   join / `DISTINCT` on the time-key GCs the same way.
+- **Appear-only filters over a LATENESS key (#140).** A filter with only an appear
+  bound (`ts <= NOW() - a`) advertises nothing on its own: the clock bounds which
+  rows it lets in next, not which input changes arrive. After a step at clock `C`,
+  a later step changes its output only by the clock letting in a row not yet
+  valid (its key is above `C − a`) or by an input change (its key is not below the
+  input's LATENESS frontier `F`). So when the input marks the key column, with no
+  transform of its own, the column is bounded by `min(F, C − a)`: the input's
+  sources plus the clock's (`MonotonicityAnalyzer.AppearSourceOf`, registered by
+  `CollectScans` on every path). The clock's frontier is the same function as a
+  disappear bound's with that offset, so it shares that identity. The filter
+  itself still keeps every row (dropping rows already emitted below `F` is a
+  separate step). Oracle: `AppearOnlyLatenessTests`, a moving clock on all six
+  step paths.
 
 - **`CURRENT_DATE` (shipped).** A `DATE`-keyed temporal filter; the µs clock is
   truncated to its day-number before the comparison, so everything (clock, key,

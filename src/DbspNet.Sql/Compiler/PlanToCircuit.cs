@@ -342,7 +342,9 @@ public static partial class PlanToCircuit
         // Walk the plan to find every scanned table; each becomes a circuit input.
         var (tables, temporalFrontierSpecs) = CollectScans(plan);
         var hasLateness = tables.Values.Any(t => t.Lateness is { Count: > 0 });
-        var hasTemporalFilter = temporalFrontierSpecs.Count > 0;
+        // An appear-only filter's frontier is read only with a LATENESS column under it, which
+        // keeps the query off the typed path already; alone it must not change the path taken.
+        var hasTemporalFilter = temporalFrontierSpecs.Any(s => !s.AppearOnly);
         var monotonicity = MonotonicityAnalyzer.Analyze(plan);
 
         RootCircuit? circuit = null;
@@ -2323,14 +2325,16 @@ public static partial class PlanToCircuit
     /// <summary>
     /// A clock-driven frontier a temporal filter advertises on the input column its time key
     /// reduces to: its window <see cref="LatenessSource"/>
-    /// (<see cref="MonotonicityAnalyzer.TemporalSourceOf"/>), the disappear offset, the clock value
+    /// (<see cref="MonotonicityAnalyzer.TemporalSourceOf"/>, or for a filter with only an appear bound
+    /// <see cref="MonotonicityAnalyzer.AppearSourceOf"/>, then <see cref="AppearOnly"/>), the disappear
+    /// offset (the appear offset for an appear-only filter), the clock value
     /// space (<see cref="Clock"/>), and whether the key was <c>CAST(ts AS DATE)</c> (so the column is
     /// the µs timestamp while the filter ran in day units). The GC frontier is
     /// <c>transform(clock) − Offset</c> mapped into the column's space (see
     /// <see cref="ClockOffsetTransform"/>).
     /// </summary>
     private readonly record struct TemporalFrontierSpec(
-        LatenessSource Source, long Offset, TemporalClock Clock, bool CastTimestampToDate);
+        LatenessSource Source, long Offset, TemporalClock Clock, bool CastTimestampToDate, bool AppearOnly = false);
 
     /// <summary>
     /// The body to compile in place of a single-use CTE reference or an inlined program
@@ -2606,6 +2610,15 @@ public static partial class PlanToCircuit
                     {
                         temporal.Add(new TemporalFrontierSpec(
                             source, tf.DisappearOffset!.Value, tf.Clock, src.CastTimestampToDate));
+                    }
+                    else if (MonotonicityAnalyzer.AppearSourceOf(tf) is { } appear
+                             && MonotonicityAnalyzer.TemporalKeySource(tf.TimeKey) is { } appearKey)
+                    {
+                        // An appear-only filter's clock frontier (#140). It bounds the key only
+                        // together with the input's LATENESS frontiers, so where the analyzer finds
+                        // none it is registered but unread.
+                        temporal.Add(new TemporalFrontierSpec(
+                            appear, tf.AppearOffset!.Value, tf.Clock, appearKey.CastTimestampToDate, AppearOnly: true));
                     }
 
                     Walk(tf.Input);
