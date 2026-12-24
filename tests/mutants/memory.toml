@@ -383,18 +383,6 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"
 
 [[mutant]]
-id      = "stream-session-done-before-trace"
-file    = "src/DbspNet.Connectors.EngineeredWood/DeltaOutputConnector.cs"
-find    = "            owner.AfterViewCommit?.Invoke();"
-replace = """
-            _completed = true;
-            owner._incrementalStarted = true;
-            owner.AfterViewCommit?.Invoke();
-"""
-tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
-expect  = "killed"
-
-[[mutant]]
 id      = "stream-refusal-commits-part-of-the-view"
 file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
 find    = """
@@ -452,7 +440,9 @@ id      = "stream-sink-not-reset-after-commit"
 file    = "src/DbspNet.Connectors.Abstractions/ProgramRunner.cs"
 find    = "                        await ResetAfterCommitAsync(connector, e).ConfigureAwait(false);"
 replace = "                        _ = e;"
-tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+# A Delta sink's retry streams (its begin truncates) or declines (its disposal forgets): only a sink that does
+# neither, as FailStopTests' cannot-reset sink, shows the reset skipped (design-memory-limits.md §7.7).
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests|FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests.AFailureAfterTheCommit"
 expect  = "killed"
 
 [[mutant]]
@@ -757,7 +747,8 @@ find    = """
 replace = """
         _buffers.NextBatch();
 """
-tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+# The row stream's own tests: the runner's would write the repeated batch without end (a 600 s timeout).
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests.ARowStream_"
 expect  = "killed"
 
 [[mutant]]

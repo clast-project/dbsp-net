@@ -1319,6 +1319,14 @@ no positions for an index, and a partitioned table is refused at bind (#146).
 - **CI's mutant run** (the whole of `memory.toml`) found two of PR 2's mutants this PR had blinded.
   `stream-session-done-before-trace` survived, and `stream-sink-not-reset-after-commit` was killed only outside its
   filter. Their tests retried a failed write "by rows", which meant the whole-view call before this PR. That call
-  truncates only if the connector forgot the failed write. A retry by rows now streams, and a streamed begin truncates
-  whatever the table holds, so a connector left unreset no longer shows. Both tests gained an arm whose retry is whole:
-  the table refuses the streamed append (`RefuseStreamedAppend`, now settable after the failure).
+  truncates only if the connector forgot the failed write. Now every first write after a failure goes to
+  `BeginViewWriteAsync` first. There a Delta connector either streams, and the begin truncates whatever the table holds,
+  or declines, and disposing the unbegun session forgets its writes. So a Delta connector that counts a failed write
+  done, or that the runner leaves unreset, is reset before it matters. `stream-session-done-before-trace` is therefore
+  equivalent and retired. `CompleteAsync` still marks the write done last, as a second guard.
+  `stream-sink-not-reset-after-commit` now also runs `FailStopTests`' sink that cannot reset, which neither streams
+  nor forgets. Both tests also gained an arm whose retry is whole (`RefuseStreamedAppend`, now settable after the
+  failure), so the decline path is covered.
+- **`rows-last-batch-kept`** was killed in CI only by its 600 s timeout. With `_rows` never cleared, a full list makes
+  every later `Next()` return the same batch, and the runner tests write it without end. Its filter is now the row
+  stream's own tests, which see the repeated rows break hash order at once.
