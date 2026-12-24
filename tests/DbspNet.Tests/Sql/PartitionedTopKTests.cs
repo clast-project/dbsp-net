@@ -336,6 +336,49 @@ public class PartitionedTopKTests
         Assert.Equal(1, WeightOf(q.Current, 1, 5, 2L));
     }
 
+    // A subquery isn't searched for reads of the rank, so a correlated reference to it needs one outside.
+    [Fact]
+    public void CorrelatedReferenceToTheRank_NeedsTheRankReadOutsideTheSubquery()
+    {
+        const string rest = " FROM (SELECT dept, sal, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY sal) AS rn FROM emp) s " +
+            "WHERE rn <= 2 AND EXISTS (SELECT 1 FROM emp b WHERE b.dept = s.rn)";
+        Assert.Throws<ResolveException>(() => Resolve(Emp, "SELECT dept" + rest));
+
+        var q = Compile(Emp, "SELECT *" + rest, typed: false);
+        q.Table("emp").Insert(1, 10);
+        q.Table("emp").Insert(1, 20);
+        q.Step();
+        Assert.Equal(1, q.Current.Count);
+        Assert.Equal(1, WeightOf(q.Current, 1, 10, 1L));
+    }
+
+    // Reading the rank costs the TOP-K's input none of its rewrites: a WHERE in the ranked subquery
+    // still goes below its join.
+    [Theory]
+    [InlineData("dept, sal")]
+    [InlineData("*")]
+    public void Optimizer_PushesTheInnerFilterBelowTheJoin(string select)
+    {
+        var resolver = new Resolver(new Catalog());
+        resolver.Resolve(Parser.ParseStatement(Emp));
+        var plan = DbspNet.Sql.Optimizer.PlanOptimizer.Optimize(((SelectPlan)resolver.Resolve(Parser.ParseStatement(
+            $"SELECT {select} FROM (SELECT a.dept, a.sal, ROW_NUMBER() OVER (PARTITION BY a.dept ORDER BY a.sal) AS rn " +
+            "FROM emp a JOIN emp b ON a.dept = b.dept WHERE b.sal > 5) s WHERE rn <= 2"))).Query);
+
+        var join = plan;
+        while (join is not JoinPlan)
+        {
+            Assert.IsNotType<FilterPlan>(join);
+            join = join switch
+            {
+                ProjectPlan p => p.Input,
+                PartitionedRankPlan r => r.Input,
+                PartitionedTopKPlan t => t.Input,
+                _ => throw new InvalidOperationException(join.GetType().Name),
+            };
+        }
+    }
+
     [Fact]
     public void Rejects_StarWhereTheRankAliasRepeatsAColumn() =>
         Assert.Throws<ResolveException>(() => Resolve(Emp,

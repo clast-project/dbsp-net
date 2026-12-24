@@ -315,8 +315,11 @@ reflect that shape, not a backlog.
         form under Window functions below. Beside a `rn <= k` filter too (#106): an
         outer query that reads `rn`, by name or through `*`, gets the constant 1 for
         `k = 1`, and for a larger `k` a rank over the TOP-K's rows (which has no
-        typed path). A subquery rank with no `<= k` filter, and a correlated
-        reference to the rank from inside a subquery, are still refused.
+        typed path). `ROW_NUMBER` breaks ties by the subquery's own columns, as the
+        TOP-K picks its rows; over a CTE it breaks them by the whole source row, so
+        tied rows may be numbered differently there. Still refused: a subquery rank
+        with no `<= k` filter, and a correlated reference to the rank from inside a
+        subquery, unless the query also reads the rank outside it.
       - **[P2]** `QUALIFY` (Snowflake/BigQuery/DuckDB sugar for the same pattern
         without a derived table).
       - **[P2]** A window function over a grouped/aggregated/`DISTINCT` inner

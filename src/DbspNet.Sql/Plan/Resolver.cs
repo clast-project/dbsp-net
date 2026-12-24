@@ -1427,8 +1427,8 @@ public sealed class Resolver
     };
 
     /// <summary>Whether <paramref name="e"/> reads the rank alias. Subqueries are not
-    /// searched: a correlated reference to the rank from inside one is refused as an
-    /// unknown column (the rank isn't in the TOP-K's visible schema).</summary>
+    /// searched: a correlated reference to the rank from inside one resolves only where the
+    /// query also reads the rank outside it, and is an unknown column otherwise.</summary>
     private static bool ExprReferencesRank(Expression e, string rankAlias, string dtAlias) => e switch
     {
         ColumnReference => IsRankRef(e, rankAlias, dtAlias),
