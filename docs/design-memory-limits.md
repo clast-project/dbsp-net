@@ -1343,3 +1343,100 @@ no positions for an index, and a partitioned table is refused at bind (#146).
 - **`rows-last-batch-kept`** was killed in CI only by its 600 s timeout. With `_rows` never cleared, a full list makes
   every later `Next()` return the same batch, and the runner tests write it without end. Its filter is now the row
   stream's own tests. Their loops are bounded by the rows streamed, so a repeated batch fails in seconds.
+
+### 7.8 Issue #148: `PipelineRunner`'s truncate writes (design, 2026-12-24, main `1f46b530`)
+
+§7.2 left `PipelineRunner` out of #71. This is its design, with the questions at its end.
+
+**Who uses it.** Nothing in `src/` but its own file. Its users are tests: `PipelineRunnerTests`, `MiniPipelineE2ETests`,
+`FailStopTests`, `QuarantineRunnerTests`, `IngestRejectionRunnerTests`, `DeltaConnectorTests`,
+`ProgramRunnerCheckpointTests`, `NestedDeltaDeletionVectorTests`, and seven mutants in `failstop.toml`, `exactlyonce.toml`
+and `dataerrors.toml`. The server (`DbspNetEngine`, and so ivm-bench) runs `ProgramRunner`; the demo and benchmarks run neither.
+No sibling repository under `~/src` uses it either. README and ARCHITECTURE mention it as the single-query runner. It is
+public API, but no package is published.
+
+**What it holds today** (read from the code; the per-row sizes are §7.7's W=1 probe, which measured the same calls). It
+runs one `CompiledQuery`, serial only, and accepts Truncate outputs only. Both write sites call `_query.ToArrowView()`,
+which is `BuildArrow(CurrentView, expandByWeight: true)`, once per output:
+- **`WriteOutputsAsync`** (`DrainAsync`, and the catch-up before a drain or checkpoint): for each output, the formed view
+  (`CurrentView`: for a view held as blocks, every row decoded, about 675 B/row; IntegrateOp caches it through a weak
+  reference, so the outputs share it), then the whole view as Arrow (66 B/row, native: Apache.Arrow's builders copy into
+  `MemoryAllocator.Default` at `Build`) plus 128 B/row of managed growth buffers. Each output's batch is dropped after
+  its write, but nothing disposes it, so its native buffers stay until the batch is finalized. Under a heap hard limit
+  they are outside the limit. N outputs can leave N whole-view batches waiting for finalization.
+- **`MaterialiseOutputs`** (`DrainPipelinedAsync`): builds all N batches at once on the engine thread, then waits for
+  the previous tick's write and starts this tick's on a background task. So while tick t+1 is materialized, tick t's N
+  batches are still being written: **up to 2N whole-view Arrow batches** live at once, plus the formed view. It has to
+  build them on the engine thread because `CurrentView` is live and the next `Step` changes it.
+- **No budget error.** An out-of-memory in either site propagates as itself (§6.4's last bullet). The write does not
+  poison the runner, which is right: `_outputsBehind` stays set, and the next drain or checkpoint writes the view first.
+  But the error does not name the view or say a retry is safe.
+
+**Streaming and the overlap conflict.** A streamed write builds each batch from the view as the batch goes to the sink,
+so the view must stay unchanged until the write ends. The pipelined drain's write-behind runs the write while the next
+step changes the view. Options:
+- **O1, drop write-behind.** `DrainPipelinedAsync` writes each tick's outputs on the engine thread after its step, as
+  `DrainAsync` does. Read-ahead (source read and decode on a background task) stays. The sink's I/O is no longer hidden
+  behind the next step. Simplest, and the write holds one batch. **Recommended**, because nothing outside the tests uses
+  this path, so nothing measured loses the overlap.
+- **O2, a captured snapshot.** On the engine thread, open the stream before the next step: `ViewStream.Open` /
+  `StreamRows` capture the runs (each spilled file leased, §5.20; leases are locked) and encode the unfrozen level into
+  a scratch run. Then drain the stream on the background task while the step runs. Costs:
+  - It works only for a view held as blocks with no GC floor (no LATENESS). A managed view, or one with a floor, has no
+    snapshot short of copying it whole, so those still need O1's synchronous write.
+  - The captured runs stay alive until the write ends. If the next step merges or spills them, two versions of the
+    view's runs are held at once, up to twice the view's state at the worst moment.
+  - A second thread reads the block cache and loads spilled bodies while the step runs. This concurrency is new for a
+    view trace: today only W>1 workers read the cache concurrently, and those are separate traces.
+  - `IntegrateOp.EnumerateView` is lazy (`EnumerateWhole`), so the rows path would have to capture on the engine thread
+    explicitly. An out-of-memory on the background task would be mapped there.
+  More code than the rest of this PR, for a path with no measured user.
+- **O3, one stream feeding every output.** Build each batch once and hand it to every output's session. This saves
+  N−1 builds of CPU but no memory: with streaming, N outputs written one after another hold one batch at a time. N
+  sessions would be open at once, and a failure or decline in one output leaves the others part way. **Not now**: every
+  `PipelineRunner` test has one output, and a query has one view, so N sinks get the same rows.
+
+**Shared core, a route through `ProgramRunner`, or deprecation.**
+- **Share the streamed core (recommended).** Move `WriteFullStreamedAsync`, `StreamFullAsync`, `IOutputBatches` /
+  `BlockBatches` / `RowBatches`, `StreamsFullWrites`, the batch buffers and `_writingBatch` out of `ProgramRunner` into
+  an internal class (`FullViewWriter`) that both runners hold. `ProgramRunner` keeps its counters and test hooks by
+  forwarding them. `PipelineRunner` wraps its query as a `RunnerOutput` (`QueryOutput`, `SerialOutput`'s shape over
+  the query's `IntegratedViewHandle`: `EnumerateView`, `ViewTraces`, `ViewBytes`; `CompiledQuery` gains an internal
+  `View`). It then gets truncate from blocks (R1), the row stream (R2b) and the public contract (S3) unchanged. The 13
+  memory mutants on `ProgramRunner.cs` that sit in the moved code change their `file`.
+- **Route `PipelineRunner` through `ProgramRunner`.** Not a small change. `ProgramRunner` drives a `CompiledProgram`
+  with journaled batch commits (`CommitBatchAsync`). `PipelineRunner` drives a `CompiledQuery`, checkpoints by tick
+  count, and has the pipelined drain. Making one a wrapper of the other changes the semantics of one of them.
+- **Deprecate it** (`[Obsolete]`, pointing to `ProgramRunner` with a one-view program). Nothing outside the tests would
+  notice. But it is also the tests' small fixture for fail-stop, quarantine and rejection, and deprecation does not
+  remove the whole-view write until it is deleted. Separate from streaming either way.
+
+**How the guarantees carry over.**
+- **Truncate's one commit (exactly-once, #39).** Unchanged. A streamed write is one session: one transaction, one
+  commit of the truncate and every batch's files (Delta: `TruncateSession`, T1 or T2). An abandoned session (a failure
+  part way) aborts and deletes its files. A checkpoint still waits for the write (O1 makes that trivial), so no
+  checkpoint records cursors past what the sinks hold. A truncate replaces the table whole, so a retry is idempotent.
+- **The budget error (§6.4).** New for this runner. An out-of-memory in the output write becomes
+  `DbspMemoryBudgetException` (`OutputWrite`, the view, its estimate, the batch in flight) through
+  `Circuit.OutputBudgetExceeded`, as `ProgramRunner.WriteOutputsAsync` does. It poisons nothing; `_outputsBehind`
+  stays set, and the next drain or checkpoint retries the write. If the circuit itself faulted during the write
+  (`Circuit.Fault`; at W=1 nothing in the stream runs as a circuit job, so this is symmetry, not a known path), the
+  runner is poisoned, as `ProgramRunner` does. The advice text is `ProgramRunner`'s (`OutputWriteAdvice`), which names
+  no `/recover`.
+- **Fail-stop poison.** Unchanged: only a push or step, or a restore, poisons. A failed write never poisons.
+- **The post-commit reset (§7.6).** Not needed. A Truncate sink keeps nothing between writes (§7.7), so a failure after
+  its commit only fails the batch.
+
+**What stays whole after this.**
+- A connector that does not implement `BeginViewWriteAsync` (the tests' `FakeOutputConnector`, any third-party sink)
+  gets the whole-view `WriteViewAsync`, as in `ProgramRunner`. It is built from `EnumerateView` (not `CurrentView`) one
+  output at a time, inside the loop, and disposed after the call, so no N or 2N copies wait for finalization.
+- At W=1 the row stream drops a negative count (§7.7), so it never refuses part way. The block stream refuses (a GC
+  floor) before its first batch, and the row stream takes over. So only a connector without the contract writes whole.
+- With O2 instead of O1: a managed view, or one with a GC floor, in the pipelined drain.
+
+**Questions (Curt).**
+1. The overlap: **O1** (drop write-behind; recommended) or O2 (a captured snapshot, blocked views only)?
+2. Share the streamed core (**recommended**), and do not route through `ProgramRunner`?
+3. Deprecate `PipelineRunner`: **no, not in this PR** (recommended; a separate issue if wanted), or mark it `[Obsolete]`
+   now?
