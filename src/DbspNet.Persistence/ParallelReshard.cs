@@ -358,6 +358,20 @@ public static class ParallelReshard
 
                         foreach (var group in trace)
                         {
+                            if (ix.Placement is ReshardPlacement.HashOfValue byValue)
+                            {
+                                var place = new ReshardPlacement.Hash(byValue.Of);
+                                foreach (var (value, weight) in group.Value)
+                                {
+                                    foreach (var target in Targets(place, value, w, oldW, newW, op, ix.Name))
+                                    {
+                                        buckets[target].Add(group.Key, value, weight);
+                                    }
+                                }
+
+                                continue;
+                            }
+
                             foreach (var target in Targets(ix.Placement, group.Key, w, oldW, newW, op, ix.Name))
                             {
                                 foreach (var (value, weight) in group.Value)

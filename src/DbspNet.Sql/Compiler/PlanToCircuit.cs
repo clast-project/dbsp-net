@@ -3171,6 +3171,21 @@ public static partial class PlanToCircuit
         }
     }
 
+    /// <summary>Where a broadcast join's left trace lives: where its input put each row, because the
+    /// output claims the input's partition and a consumer may elide its exchange on it. With no
+    /// partition to claim, every consumer reads the sum over workers and any placement will do.</summary>
+    private static ReshardPlacement BroadcastLeftPlacement(PartitionInfo input)
+    {
+        if (input.Gathered)
+        {
+            return ReshardPlacement.OnWorker0;
+        }
+
+        return input.PartitionKey is { } key && input.KeySchema is { } keySchema
+            ? new ReshardPlacement.HashOfValue(row => StablePartitionHash.OfRow(row, key, keySchema))
+            : ReshardPlacement.Anywhere;
+    }
+
     /// <summary>
     /// Where a temporal filter's integrated rows live at W&gt;1: where its input stream puts each row
     /// (docs/design-program-temporal.md §2 Q3), or null when that is not a reproducible hash.
@@ -4454,7 +4469,7 @@ public static partial class PlanToCircuit
                 builder, ctx, leftIndexed, rightIndexed, Combine,
                 leftCodec, rightCodec, gcFrontier, gcMonotoneKey, residualFn,
                 leftReshard: ctx.Workers <= 1 ? null
-                    : broadcastRight ? ReshardPlacement.Anywhere : ReshardPlacement.WholeRow(leftKeySchema),
+                    : broadcastRight ? BroadcastLeftPlacement(ctx.GetPartition(left)) : ReshardPlacement.WholeRow(leftKeySchema),
                 rightReshard: ctx.Workers <= 1 ? null
                     : broadcastRight ? ReshardPlacement.OnEveryWorker : ReshardPlacement.WholeRow(rightKeySchema),
                 blocked: blocked);
@@ -4751,7 +4766,7 @@ public static partial class PlanToCircuit
                 : (_, lrow) => NullPadRight(codec, joinedSchema, lrow, leftCount, rightCount),
             leftCodec, rightCodec, gcFrontier, gcMonotoneKey,
             leftReshard: ctx.Workers <= 1 ? null
-                : broadcastRight ? ReshardPlacement.Anywhere : ReshardPlacement.WholeRow(leftKeySchema),
+                : broadcastRight ? BroadcastLeftPlacement(leftPartition) : ReshardPlacement.WholeRow(leftKeySchema),
             rightReshard: ctx.Workers <= 1 ? null
                 : broadcastRight ? ReshardPlacement.OnEveryWorker : ReshardPlacement.WholeRow(rightKeySchema),
             leftShape: (leftKeySchema, plan.Left.Schema), rightShape: (rightKeySchema, plan.Right.Schema),

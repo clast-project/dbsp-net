@@ -24,6 +24,10 @@ public abstract record ReshardPlacement
     /// function the exchange in front of the operator uses.</summary>
     public sealed record Hash(Func<StructuralRow, int> Of) : ReshardPlacement;
 
+    /// <summary>As <see cref="Hash"/>, computed from an indexed trace's value row instead of its key:
+    /// a broadcast join's left, which stays where its input put it.</summary>
+    public sealed record HashOfValue(Func<StructuralRow, int> Of) : ReshardPlacement;
+
     /// <summary>Gathered: all of it on worker 0.</summary>
     public sealed record Worker0 : ReshardPlacement;
 
@@ -31,7 +35,8 @@ public abstract record ReshardPlacement
     public sealed record Replicated : ReshardPlacement;
 
     /// <summary>Any placement: the operator is linear and every consumer reads the sum over
-    /// workers, so where an entry sits does not change the result.</summary>
+    /// workers, so where an entry sits does not change the result. Not for an operator whose output
+    /// claims a partition: a consumer that elides its exchange on the claim reads one worker (#145).</summary>
     public sealed record Linear : ReshardPlacement;
 
     /// <summary>All of it to worker 0, from whichever workers hold it: an operator that places its own
@@ -61,7 +66,7 @@ public sealed record ZSetReshardFile(
     : ReshardFile(Name, Placement);
 
 /// <summary>An indexed trace file (<c>trace.arrows</c>, <c>left.arrows</c>, <c>right.arrows</c>);
-/// placement over the key.</summary>
+/// placement over the key, or over each value row (<see cref="ReshardPlacement.HashOfValue"/>).</summary>
 public sealed record IndexedReshardFile(
     string Name, ReshardPlacement Placement, IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64> Codec)
     : ReshardFile(Name, Placement);

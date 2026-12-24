@@ -311,7 +311,7 @@ Inputs are sharded by `OfWholeRow(row) % W`; every exchange places by its own pa
 | `IncrementalAggregateOp` (GROUP BY), exchange kept | key = group key row, value = input row; `aggstate` blobs by key | `OWR(key, groupKeySchema)` |
 | ″, exchange **elided** (input already partitioned on a subset of the group columns) | same | the **upstream** hash over the subset columns of the stored **value** row, in upstream order/schema; worker 0 if upstream was gathered |
 | `IncrementalJoinOp` / `LeftJoin` / `FullJoin` (hash) | left + right traces keyed by the equi-key | `OWR(key, keySchema)` — proven equal to the exchange's `OfRow(row, indices, keySchema)`; left and right agree |
-| `IncrementalJoinOp`, **broadcast** join | left trace, right trace | right: **replicated** (identical copy on every worker); left: **linear** given a full right everywhere |
+| `IncrementalJoinOp`, **broadcast** join | left trace, right trace | right: **replicated** (identical copy on every worker); left: where its input put the row, `OfRow(value, claimed key, its schema)` on the stored **value** row, or worker 0 if the input was gathered; **linear** only when the input claims no partition (#145, below) |
 | residual outer join: 2× `DistinctOp` over matched rows | joined rows | `OfRow(row, leftIndices, leftKeySchema)` on the stored joined row (not `OWR(row)`) |
 | residual outer join: `DistinctOp` over side rows; semi `IncrementalJoinOp` on row identity | rows / keys = side rows | `OWR(row, sideSchema)` |
 | SemiJoin (EXISTS/IN/anti): `DistinctOp` over key tuples; `IncrementalJoinOp` | key rows | `OWR(key, semiKeySchema)` |
@@ -384,6 +384,18 @@ at every mutation of the rewrite (process crash and power loss) leaves a snapsho
 at the old W before the commit and the new W after it. Mutating the elided-aggregate or
 residual-join placement makes the self-check fail at that operator. (With few keys and small W a
 wrong hash can coincide with the right one, so the self-check is probabilistic on tiny data.)
+
+**Corrected (#145): a broadcast join's left is not free to move.** It was first placed as linear state,
+"any placement sums to the same view". That holds for the join alone. The join's output also claims
+its left input's partition, and a consumer trusts the claim: an aggregate elides its exchange, a
+temporal filter keeps the row where it is. After a re-shard, a change of the right side joined the
+left row on a worker whose aggregate had no such group, and the sums were wrong without an error, for
+INNER, LEFT and one-row cross joins alike. The left trace now goes where the claim says
+(`ReshardPlacement.HashOfValue`: its key is the join key, so the hash reads the value row). The rule:
+**state behind an output that claims a partition is never `Any`**. Circuits, file formats and
+fingerprints are unchanged. A snapshot the old code re-sharded wrongly is refused at its next
+re-shard, but restores without an error at an unchanged W, and has to be rebuilt from its inputs.
+Tests: `ReshardBroadcastJoinTests`.
 
 **ivm-bench SF=3** (`ARMS="12:to=8 8:to=12" scripts/measure-checkpoint.sh`, 5 runs each,
 medians [ranges], all 10 restores matched; `docs/reshard-results-20261031.txt`):

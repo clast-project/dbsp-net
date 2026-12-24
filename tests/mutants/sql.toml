@@ -1731,3 +1731,38 @@ find    = "if (b.Schema.Count != unifiedSchema.Count)"
 replace = "if (b.Schema.Count < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RecursiveCteTests"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Re-shard placement of a broadcast join's left trace (#145)
+
+# The left trace may go anywhere although the join's output claims its input's partition.
+[[mutant]]
+id      = "reshard-broadcast-inner-left-anywhere"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "broadcastRight ? BroadcastLeftPlacement(ctx.GetPartition(left))"
+replace = "broadcastRight ? ReshardPlacement.Anywhere"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests.A_resharded_run"
+expect  = "killed"
+
+[[mutant]]
+id      = "reshard-broadcast-left-join-left-anywhere"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "broadcastRight ? BroadcastLeftPlacement(leftPartition)"
+replace = "broadcastRight ? ReshardPlacement.Anywhere"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests.A_resharded_run"
+expect  = "killed"
+
+# A gathered input has an empty key and no hash: its rows must stay on worker 0.
+[[mutant]]
+id      = "reshard-broadcast-gathered-left-anywhere"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''
+    private static ReshardPlacement BroadcastLeftPlacement(PartitionInfo input)
+    {
+        if (input.Gathered)'''
+replace = '''
+    private static ReshardPlacement BroadcastLeftPlacement(PartitionInfo input)
+    {
+        if (input.Gathered && Environment.ProcessorCount < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests.A_resharded_run"
+expect  = "killed"
