@@ -1375,8 +1375,6 @@ internal static class BatchPlanEvaluator
         return result;
     }
 
-    /// <summary>Collapse a Z-set to set semantics — weight 1 per distinct
-    /// positive-weight row; non-positive-weight rows drop.</summary>
     /// <summary>
     /// A recursive CTE as its least fixpoint, by naive iteration: <c>R₀ = ∅</c>,
     /// <c>Rₙ₊₁ = distinct(base ∪ step(Rₙ))</c>, until <c>Rₙ₊₁ = Rₙ</c>. The circuit
@@ -1404,6 +1402,8 @@ internal static class BatchPlanEvaluator
             $"recursive CTE '{plan.SelfRef.Name}' did not converge after {MaxIterations} iterations");
     }
 
+    /// <summary>Collapse a Z-set to set semantics — weight 1 per distinct
+    /// positive-weight row; non-positive-weight rows drop.</summary>
     private static ZSet<StructuralRow, Z64> ToSet(ZSet<StructuralRow, Z64> z)
     {
         if (z.IsEmpty)
