@@ -907,8 +907,8 @@ expect  = "killed"
 [[mutant]]
 id      = "rows-streamrows-materializes-an-unfrozen-level"
 file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
-find    = "        _managed.Any(l => l.Floor != long.MinValue || l.Rows is null) ? null : StreamRunsCore(Captured(WithPendingRun()));"
-replace = "        _managed.Count > 0 ? null : StreamRunsCore(Captured(WithPendingRun()));"
+find    = "        _managed.Any(l => l.Floor != long.MinValue || l.Rows is null) || WithPendingRun() is not { } runs"
+replace = "        _managed.Count > 0 || WithPendingRun() is not { } runs"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
 expect  = "killed"
 
