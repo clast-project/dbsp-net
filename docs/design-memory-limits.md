@@ -1111,3 +1111,16 @@ and understated Arrow buffer sizes. Both were real:
   batch's reported size is now the bytes its buffers hold. `ABatchsByteCut_CountsItsValidityBitmaps` checks both, eight nullable columns with nulls in every batch
   (mutants `stream-batch-bytes-estimated`, `stream-batch-cut-ignores-validity`). The arrays held for reuse can be
   larger than a batch asks for (at most twice, plus the last batch's): the runner records them in `LastOutputBufferBytes`.
+
+A fifth review, of `ffdd6b6d`, raised two findings. Neither was a bug; each now has a test that shows it:
+
+- **"A failure after the write returns (the runner's trace line) skips the reset."** The reset is needed only when
+  the runner counts a view unwritten while the sink holds its write. Once the write returns, the runner counts it
+  written (`Written`, with the change consumed), as the sink does: the retry sends only the changes since, which is
+  right. Test `AFailureAfterAViewsWriteReturned_LeavesThatViewWritten`: a later view's out-of-memory (the same state),
+  then a retry with no reset and no duplicates.
+- **"The stream's cursors keep every spilled body alive."** A cursor holds its run, as the trace itself does for
+  the view's life, but a spilled run holds file blocks (handles) whose bodies the cache evicts, and a cursor holds
+  only its current block's body. Test `AStreamOverSpilledRuns_LetsThePassedBodiesGo`: with every body evicted at
+  once, at most 4 of the 100 bodies a stream has passed are still alive after a GC (all 100, when a cursor keeps
+  the bodies it loads).

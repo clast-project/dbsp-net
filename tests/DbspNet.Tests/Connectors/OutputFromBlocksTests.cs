@@ -791,3 +791,88 @@ public sealed class OutputFromBlocksTests : IDisposable
     private static string Show(Dictionary<string, long> m) =>
         string.Join(", ", m.OrderBy(e => e.Key, StringComparer.Ordinal).Take(40).Select(e => $"{e.Key}:{e.Value}"));
 }
+
+/// <summary>
+/// Issue #71 review: a stream over a spilled view does not keep the view's bodies alive. Its run cursors hold the
+/// runs, as the trace does, but a run holds file blocks (handles), and a cursor holds only its current block's
+/// body: once the cache evicts a body and the stream has moved past it, it can be collected while the stream is
+/// open. Serial: sets the process-wide cache budget and spiller.
+/// </summary>
+[Collection(nameof(DbspNet.Tests.Persistence.BlockedCheckpointTests))]
+public sealed class ViewStreamOverSpilledRunsTests
+{
+    [Fact]
+    public void AStreamOverSpilledRuns_LetsThePassedBodiesGo()
+    {
+        var savedSpiller = BlockAccess.Spiller;
+        var savedBudget = DbspNet.Persistence.Blocks.BlockCache.Budget;
+        var dir = Path.Combine(Path.GetTempPath(), "dbspnet-stream-spilled-" + Guid.NewGuid().ToString("N"));
+        DbspNet.Persistence.Blocks.BlockCache.Budget = 1; // every admitted body is evicted at once
+        BlockAccess.Spiller = new DbspNet.Persistence.Blocks.RunSpiller(dir, 0);
+        try
+        {
+            Stream(out var passed, out var alive, out var spilledBlocks);
+            Assert.True(spilledBlocks >= 20, $"only {spilledBlocks} file blocks");
+            Assert.True(passed >= 20, $"only {passed} bodies passed");
+
+            // The bodies of the last batch and the cursors' current blocks may still be held; the rest are gone.
+            Assert.True(alive <= 4, $"{alive} of {passed} passed bodies still alive");
+        }
+        finally
+        {
+            BlockAccess.Spiller = savedSpiller;
+            DbspNet.Persistence.Blocks.BlockCache.Budget = savedBudget;
+            DbspNet.Persistence.Blocks.BlockCache.Clear();
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
+    }
+
+    // Not inlined, so no local of the test's frame holds a body.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void Stream(out int passed, out int alive, out int spilledBlocks)
+    {
+        var keySchema = new SqlSchema([new SchemaColumn("k", new SqlIntegerType(false)), new SchemaColumn("s", new SqlVarcharType(null, false))]);
+        var layout = DbspNet.Persistence.Blocks.BlockSchema.TryCreate(keySchema, new SqlSchema([]))!;
+        var trace = new BlockedIndexedTrace(layout, blockEntries: 16, blockBytes: 4096);
+        for (var tick = 0; tick < 4; tick++)
+        {
+            var rows = Enumerable.Range(0, 200)
+                .Select(i => new DbspNet.Core.Collections.StructuralRow([(tick * 1000) + i, Utf8String.Of("v" + i)]))
+                .ToArray();
+            trace.IntegrateEntries(rows.Length, i => rows[i], _ => new DbspNet.Core.Collections.StructuralRow([]), _ => 1L);
+        }
+
+        Assert.All(trace.Runs, r => Assert.NotNull(r.Persisted));
+        spilledBlocks = trace.Runs.Sum(r => r.Blocks.Count(b => b is DbspNet.Persistence.Blocks.LazyTraceBlock));
+        var arrow = new Apache.Arrow.Schema.Builder()
+            .Field(f => f.Name("k").DataType(Apache.Arrow.Types.Int32Type.Default).Nullable(false))
+            .Field(f => f.Name("s").DataType(Apache.Arrow.Types.StringType.Default).Nullable(false))
+            .Build();
+        using var stream = DbspNet.Persistence.Blocks.ViewStream.Open(arrow, [trace], batchRows: 8)!;
+        var bodies = new List<WeakReference<DbspNet.Persistence.Blocks.TraceBlock>>();
+        var seen = new HashSet<DbspNet.Persistence.Blocks.TraceBlock>(ReferenceEqualityComparer.Instance);
+        while (stream.Next() is { } batch)
+        {
+            for (var i = 0; i < batch.Entries.Count; i++)
+            {
+                if (seen.Add(batch.Entries.Blocks[i]))
+                {
+                    bodies.Add(new WeakReference<DbspNet.Persistence.Blocks.TraceBlock>(batch.Entries.Blocks[i]));
+                }
+            }
+
+            seen.Clear(); // only this batch's: the set must not hold the bodies itself
+        }
+
+        Assert.False(stream.Refused);
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        passed = bodies.Count;
+        alive = bodies.Count(w => w.TryGetTarget(out _));
+        GC.KeepAlive(stream);
+    }
+}

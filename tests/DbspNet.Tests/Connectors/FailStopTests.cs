@@ -1303,6 +1303,36 @@ public sealed class FailStopTests : IDisposable
         await Assert.ThrowsAsync<DbspNet.Core.Circuit.DbspPoisonedException>(async () => await r.RunBatchAsync());
     }
 
+    /// <summary>Issue #71 review (design-memory-limits.md §7.6): an output write that fails after a view's write
+    /// returned (a later view's out-of-memory here; the runner's trace line after the write leaves the same state)
+    /// leaves that view written: the runner counts it written, as the sink does, so the retry sends it only the
+    /// changes since, with no reset and no duplicates. The failed view's retry is a first write.</summary>
+    [Fact]
+    public async Task AFailureAfterAViewsWriteReturned_LeavesThatViewWritten()
+    {
+        var p = SqlProgram.Compile(ProgramSql, Views);
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>(Versions().Take(1));
+        var totals = new FlakyIncrementalSink("totals");
+#pragma warning disable CA2201 // an injected out-of-memory, as the memory-limit tests raise
+        var distinct = new FlakyIncrementalSink("distinct_a") { FailOnWrite = 2, Failure = () => new OutOfMemoryException("injected") };
+#pragma warning restore CA2201
+        var r = await ProgramRunner.CreateAsync(p, [new FakeInputConnector("t", TwoInts(), versions)], [totals, distinct]);
+        await r.RunBatchAsync();
+
+        versions.Add(Versions()[1]);
+        var e = await Assert.ThrowsAsync<DbspMemoryBudgetException>(async () => await r.RunBatchAsync());
+        Assert.Equal(MemoryBudgetPhase.OutputWrite, e.Phase);
+        Assert.False(r.Poisoned);
+        Assert.True(totals.Rows.Equals(p.Outputs["totals"].CurrentView), "totals was not written before the failure");
+
+        versions.Add(Versions()[2]);
+        await r.RunBatchAsync();
+        Assert.True(totals.Rows.Equals(p.Outputs["totals"].CurrentView));
+        Assert.True(distinct.Rows.Equals(p.Outputs["distinct_a"].CurrentView));
+        Assert.Equal(1, totals.FirstWrites);
+        Assert.Equal(2, distinct.FirstWrites);
+    }
+
     private sealed class NoResetIncrementalSink(string view) : IOutputConnector
     {
         public string ViewName { get; } = view;
