@@ -508,9 +508,11 @@ public sealed class OutputByRowsTests : IDisposable
         using var stream = RowStream.Open(AllKinds, arrow, [.. sources], batchRows: batchRows, batchBytes: batchBytes);
         var last = 0u;
         var batches = 0;
+        var total = expected.Values.Sum();
         while (stream.Next() is { } batch)
         {
             batches++;
+            Assert.True(stream.Rows <= total, $"{stream.Rows} rows streamed of {total}"); // a repeated batch ends here
             Assert.InRange(batch.Batch.Length, 1, batchRows);
             Assert.True(batch.Bytes <= batchBytes || batch.Batch.Length == 1, $"batch of {batch.Batch.Length} rows holds {batch.Bytes} bytes");
             for (var i = 0; i < batch.Batch.Length; i++)
@@ -551,6 +553,7 @@ public sealed class OutputByRowsTests : IDisposable
         while (stream.Next() is { } batch)
         {
             batches++;
+            Assert.True(stream.Rows <= rows.Count, $"{stream.Rows} rows streamed of {rows.Count}"); // a repeated batch ends here
             Assert.True(batch.Bytes <= Limit, $"batch {batches} of {batch.Batch.Length} rows holds {batch.Bytes} bytes");
             Assert.Equal(ViewArrow.BufferBytes([.. Enumerable.Range(0, 8).Select(batch.Batch.Column)]), batch.Bytes);
         }
@@ -574,6 +577,7 @@ public sealed class OutputByRowsTests : IDisposable
         using var merged = RowStream.Open(AllKinds, arrow, [rows, [new(KindsRow(4), new Z64(1))]], batchRows: 1);
         while (merged.Next() is not null)
         {
+            Assert.True(merged.Batches <= 4, "more batches than rows"); // a repeated batch ends here
         }
 
         Assert.True(merged.Refused);
