@@ -1316,6 +1316,11 @@ no positions for an index, and a partitioned table is refused at bind (#146).
   `rows-contract-not-detected`: a runner that took every sink for a streaming one still wrote the whole view (the
   default declines), only after building a batch for nothing; `ViewRowDeclines` now counts it, and a sink without the
   contract must show none.
+- **Linux A/B** (TPC-DI SF=3 W=12, harness limits, DATAS off, 10 GiB heap hard limit, 5 interleaved rounds, medians;
+  main `9f661f62` vs branch `2f599ec6`; `~/tpcdi-ab/stream71r-ab.sh`). Truncate mode: output 1367 → 1061 ms (−22%),
+  output GC 357 → 191 ms, output peak RSS 10883 → 10613 MiB (−270 MiB, every branch round below every main round),
+  run peak 11284 → 10700 MiB, now level with Incremental mode's. Incremental mode unchanged within noise (output
+  1408 vs 1385 ms, output peak 10615 vs 10602 MiB). Drain flat in both modes.
 - **CI's mutant run** (the whole of `memory.toml`) found two of PR 2's mutants this PR had blinded.
   `stream-session-done-before-trace` survived, and `stream-sink-not-reset-after-commit` was killed only outside its
   filter. Their tests retried a failed write "by rows", which meant the whole-view call before this PR. That call
