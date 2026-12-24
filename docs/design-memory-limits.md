@@ -1124,3 +1124,189 @@ A fifth review, of `ffdd6b6d`, raised two findings. Neither was a bug; each now 
   only its current block's body. Test `AStreamOverSpilledRuns_LetsThePassedBodiesGo`: with every body evicted at
   once, at most 4 of the 100 bodies a stream has passed are still alive after a GC (all 100, when a cursor keeps
   the bodies it loads).
+
+### 7.7 PR 3: streaming the row path's first write and truncate writes (design, 2026-12-23, main `9f661f62`)
+
+§7.2 scoped two whole-view writes out of PR 2. This is their design, with the decisions at its end.
+
+**When each path runs.** Read from the code:
+
+- **The row path's first write** (`WriteIncrementalAsync` → `output.EnumerateView()` → `ToArrowChanges` →
+  `ApplyChangesAsync`) runs for an Incremental output whenever the write from blocks does not: a sink that is not an
+  `IBlockOutputConnector` (every connector outside this repo, and the tests' sinks), `ProgramRunner.ViewBlocks` off (tests; the setting was removed), a view
+  not held as blocks (`DBSPNET_TRACE_BLOCKS` without `view`), a worker's view trace with a GC floor (a view under
+  LATENESS: `StreamEntries` refuses it), a negative count on a worker (found part way, the session abandoned), and a
+  table the streamed append refuses (identity columns, IcebergCompat: `BeginViewAsync` declines). With the server's
+  defaults it is a fallback; for a third-party sink it is the only path.
+- **Truncate writes** (`ToArrowView(output.CurrentView)` → `WriteViewAsync` → engineered-wood
+  `DeltaTable.WriteAsync(Overwrite)`) run for every Truncate output at every batch: `DBSPNET_OUTPUT_MODE=truncate` in
+  the server, and `PipelineRunner` (out of scope, §7.2).
+
+**What each holds today.** Measured by a throwaway probe (a 400k-row view of 7 columns, BIGINT, BIGINT, VARCHAR(~22),
+DOUBLE, BOOLEAN, DECIMAL, DATE; views as blocks; live managed bytes after a forced compacting GC, against the live
+heap before the write; Arrow bytes summed from the batch's buffers; Release, the M4):
+
+| | W=1 | W=4 |
+|---|---|---|
+| Arrow, the whole view (native: Apache.Arrow's builders copy into `MemoryAllocator.Default` at `Build`) | 66 B/row | 66 B/row |
+| **row path:** live while the sink is called (`InsertKeys`: every row, decoded) | +521 B/row | +590 B/row |
+| row path: managed allocation building the change | 455 B/row | 540 B/row |
+| **truncate:** the formed view (`CurrentView`), live while the Arrow is built | +675 B/row | +661 B/row |
+| truncate: managed allocation of `ToArrowView` (expanded row list, builders' growth buffers) | 128 B/row | 128 B/row |
+| truncate: still live after the write | 0 (W=1 caches the formed view through a weak reference) | **+661 B/row** (cached until the next step) |
+
+So both paths hold the view decoded, about 8 to 10 times its Arrow bytes, plus the Arrow itself, native and outside a
+heap hard limit; and at W>1 a truncate write leaves the formed view cached past the write
+(`ParallelProgramOutput._cached`, dropped only at the next step). Then the sink adds its own:
+
+- **Row path, `DeltaOutputConnector`:** a blocked `OutputRowIndex` stages every `(row, address)` in lists until
+  `Commit` (`Blocked.Add`), so the decoded rows stay reachable through the index until the commit, whatever the Arrow
+  side does. A managed index keys a dictionary on the row objects for the view's life, by design (it exists only
+  beside a managed view, which holds those rows anyway).
+- **Truncate, `DeltaOutputConnector`:** one `WriteAsync` with the whole batch. engineered-wood 0.5.0 encodes it a row
+  group at a time (§7.2), so its own working set is the open row group's pages; the input batch is the whole view.
+
+And where the rows come from:
+- **W=1:** `EnumerateWhole` streams a blocked view's runs (`StreamRows`, decoding as it goes, in hash order) unless a
+  managed level waits, when it materializes the whole view (`Current`). Truncate always materializes (`CurrentView`).
+- **W>1:** `FormView` decodes every shard (into lists, since a blocked shard's enumeration decodes) and sums them
+  into one Z-set, both paths. A row can sit on several workers, with counts that sum.
+
+**Options: the row source.**
+- **R1, truncate from blocks.** A Truncate output whose view is held as blocks streams through `ViewStream`, as
+  PR 2's first write does, ignoring the entries (a truncate sink keeps no index). No row is decoded, the buffers are
+  PR 2's managed ones, and a refusal (GC floor up front, a negative count part way) falls to R2. This covers the server's
+  truncate mode with its defaults. **Recommended.**
+- **R2, a chunked row-to-Arrow source** for everything else. It enumerates the view and cuts it into batches by
+  `ViewArrow.BatchRows` rows or `BatchBytes` bytes (a row's bytes estimated from its cells, validity included, as
+  §7.6 made the block cut), building each batch's columns from that batch's rows only. It holds one batch's rows and
+  Arrow. Two ways to build the columns:
+  - *R2a:* Apache.Arrow's builders per batch, as `ArrowColumns.Build` does now (managed growth buffers, then a native
+    copy, freed when the next batch starts). Least code.
+  - *R2b:* write the cells straight into PR 2's managed `OutputBuffers`, one writer per column kind. Decision 3's
+    "managed if it works" for this path too, no native copy, a second column writer to keep in step with the first.
+  **Recommended: R2b**, since every output then honours `DBSPNET_OUTPUT_NATIVE` the same way and nothing view-sized
+  leaves the GC's limit, but R2a is the smaller PR.
+- **Where R2's rows come from.**
+  - *W=1:* `EnumerateWhole`, with `StreamRows` extended to merge a waiting managed level (as `StreamEntries` does
+    with a scratch run), so it no longer materializes. Truncate uses it too, not `CurrentView`.
+  - *W>1:* the shards' enumerations **concatenated**, not summed. With no negative count, each shard's rows written
+    as they are make the same multiset (the argument §3h made for blocks), and an Incremental index takes each
+    copy's address whichever shard wrote it. A negative count found part way refuses the stream (as PR 2's do): the
+    session is abandoned and the write forms the view and writes it whole, as now. In hash order (a merge across the
+    shards, as `ViewStream` does) when every shard enumerates in hash order, so the blocked index can concatenate
+    runs (below); otherwise in shard order.
+  - Truncate stops using `CurrentView` at W>1, so the formed view is no longer cached past the write.
+
+**Options: the sink side.**
+- **S1, reuse `IViewWriteSession`.** Its `AddAsync` takes the batch with its keys as either the view's entries (PR 2)
+  or the batch's rows (R2), and `BeginViewAsync` serves both modes: for Incremental it is a first write, as now; for
+  Truncate it is a replacement, staged as the table's truncate and the batches in one transaction. One begin, add,
+  complete protocol for all four combinations (blocks or rows, Incremental or Truncate), and the runner's `Handed`,
+  `Committed`, budget error and reset code is shared. Internal, like PR 2's. **Recommended.**
+- **S2, a separate internal truncate session.** Same shape, no shared code; nothing gained over S1.
+- **S3, a public streaming contract on `IOutputConnector`**, with default methods that gather the batches and call
+  today's whole-view methods, so a connector outside this repo can opt in. The default would still hold the whole
+  view, so it removes nothing until a third-party sink implements it, and it adds public surface. **Not now
+  (recommended):** a sink outside this repo keeps the whole-view calls, so its write still builds the view in one
+  batch. See the decision asked below.
+
+**The Delta sink in Truncate mode.** Begin refreshes, starts a transaction and stages `DeleteAsync(True)` (every
+active file removed, as `Overwrite` does; the Incremental first write already relies on it). Then either:
+- *T1, the streamed append* (`OpenDataFileWriter`, files rolled at the target size across batches), on an
+  unpartitioned table without IcebergCompat or identity columns; or
+- *T2, `DeltaTransaction.WriteAsync` once per batch* on the same transaction, which engineered-wood allows for any
+  table: partitioned and IcebergCompat tables included, and identity columns, whose high-water marks it chains across
+  the calls (`ChainIdentityMarks`). Each call cuts its own files, so a large view writes more, smaller files than one
+  call would (at most one more file per partition per batch).
+- **Recommended:** T1 where it is accepted, T2 where it is refused, so **every Truncate table streams**; no Truncate
+  write falls back to the whole view. The alternative is to fall back to today's whole `WriteViewAsync` where T1 is
+  refused.
+
+**The Delta sink in Incremental mode, rows (R2).** The session as PR 2's, with the rows as keys: each batch goes to
+the streamed append, and its placements give the rows' addresses. The blocked index must not stage the rows until
+`Commit` (that would keep the whole view decoded): each batch's rows are integrated at once as a run of their own,
+not handed to the mid-batch spiller, as PR 2's gathered runs are (`AddRows`, the rows' counterpart of
+`AddEntries`). In hash order, consecutive runs are disjoint and concatenate; out of order (managed views never get
+here with a blocked index) they merge as ordinary runs. Tables the streamed append refuses (identity columns,
+IcebergCompat) decline, as in PR 2, and are written whole by `ApplyChangesAsync`, as now: T2's per-call files give
+no positions for an index, and a partitioned table is refused at bind (#146).
+
+**How the guarantees carry over.**
+- **Truncate's commit.** One transaction, one commit: the truncate and every batch's files, as `Overwrite` is now. A
+  session abandoned (a failure, a refusal part way) aborts the transaction, which deletes the files written; nothing
+  becomes visible. A kill mid-write leaves files no commit names, as a kill inside `WriteAsync` does now.
+- **Exactly-once (#39).** A truncate write replaces the table whole and commits once, so it stays idempotent: the crash
+  loops' truncate sinks need no change. The Incremental row write is PR 2's protocol with other keys, so its
+  exactly-once argument is PR 2's.
+- **The budget error (§6.4).** An out-of-memory in a streamed write, either mode, is the output-write budget error
+  naming the batch in flight (`_writingBatch`, as PR 2), and poisons nothing; the session is abandoned. Its advice
+  changes: no write holds the whole view any more, except the fallbacks below.
+- **The post-commit reset (§7.6).** Incremental, rows: as PR 2's (`Committed` set after `CompleteAsync`, the reset
+  before the cleanup). Truncate: nothing to reset, since a Truncate sink keeps nothing between writes and every
+  write replaces the table; a failure after its commit only fails the batch, whose retry rewrites the view.
+
+**What still holds a whole view after this PR.**
+- At W>1, a view with a negative count on some worker: formed and written whole (rare; the same row's counts must
+  disagree in sign across workers).
+- Incremental tables the streamed append refuses (identity columns, IcebergCompat), written whole by
+  `ApplyChangesAsync`. With S1, the rows are still enumerated in batches up to the sink call; only the sink call is
+  whole.
+- Sinks outside this repo (unless S3): their rows are built in one batch for their single call.
+- `PipelineRunner` (§7.2).
+- Changelog writes and later Incremental writes are delta-sized and unchanged.
+
+**Decisions (Curt, 2026-12-23).**
+1. **R2b:** the row source writes each batch's cells into PR 2's managed `OutputBuffers`, one writer per column kind.
+2. **T2:** a Truncate table the streamed append refuses streams through one `DeltaTransaction.WriteAsync` per batch,
+   so every Truncate table streams.
+3. **S3, a public contract, in this PR.** `IOutputConnector.BeginViewWriteAsync` starts a streamed full write (a
+   Truncate replacement, or an Incremental first write) and returns a public `IViewWriteSession` (`AddAsync(batch,
+   keys)`, `CompleteAsync`). Its default returns null, meaning "not supported": the runner then makes the whole-view
+   call, as now. Null rather than a default that gathers the batches and calls the old method: both hold the whole
+   view, but gathering would also copy every batch into one. PR 2's internal session becomes the block-entries
+   extension of the public one (`IBlockViewWriteSession.AddEntriesAsync`). With it, R1 (truncate from blocks) serves
+   any connector that implements the contract, not only Delta.
+4. **#71 closes with this PR;** the remaining whole-view cases above get follow-up issues.
+
+**Decided while building (obvious, recorded):**
+- **The row stream cuts batches smaller than the block stream:** at most 128K rows (and the same 64 MiB of Arrow).
+  A row stream's batch also holds its decoded rows (the keys, and the cells the columns are written from), about 8
+  to 10 times its Arrow bytes by the probe above: at the block stream's 1M rows that would be ~0.5 GiB a batch.
+- **At W>1 the row stream merges the shards in row-hash order** (the order the blocked index and a blocked view's
+  `StreamRows` both use), so each batch's run concatenates with the last, as PR 2's do.
+- **At W=1 a negative count is dropped**, as `ToArrowView` and the first write's ignored deletes did; at W>1 it
+  refuses the stream (another worker's count for the same row may cancel it).
+
+**Built (PR 3, 2026-12-23).**
+- **The contract.** `IOutputConnector.BeginViewWriteAsync(tick)` → `IViewWriteSession` (public: `AddAsync(batch, keys)`,
+  `CompleteAsync`; keys are the rows in Incremental mode, null in Truncate mode; the batch's buffers and the key list are
+  reused once `AddAsync` returns). PR 2's internal session is now `IBlockViewWriteSession.AddEntriesAsync`. The runner
+  tells a connector that does not implement the method from its interface map (once per type) and builds no batch for
+  it: it gets the whole-view call.
+- **The runner** (`WriteFullStreamedAsync`, one core for both sources and both modes, `StreamFullAsync`): blocks first
+  (Truncate: any streaming connector; Incremental: an `IBlockOutputConnector`), then rows, then the whole-view call. A
+  source refused before its first batch touches no sink; one refused part way is abandoned (`ViewBlockFallbacks`,
+  `ViewRowFallbacks`) and the next source starts a new session. `Handed`, `Committed`, `_writingBatch` and the reset
+  after a commit (§7.6) are PR 2's, shared. The whole truncate write enumerates the view (`EnumerateView`) instead of
+  `CurrentView`, so a parallel view is no longer left formed until the next step.
+- **The row source** (`RowStream`, `RowArrow`): the managed column writers (§7.7 decision 1) for every kind the row
+  builders take; a batch cut by an upper bound on its buffers, validity included, as PR 2's; the last batch's rows let
+  go at the next; sources merged in row-hash order. Rows come from `RunnerOutput.EnumerateShards` (a parallel view's
+  `ShardViews`: each worker's integral, enumerated). `BlockedIndexedTrace.StreamRows` now encodes a waiting managed
+  level into a scratch run (as `StreamEntries` does) instead of returning null, which materialized the view.
+- **The index** (`OutputRowIndex.AddRows`): a blocked index integrates each batch at once (`IntegrateEntries(...,
+  batchRun: true)`: compacted as a gathered run, concatenated where disjoint, not spilled mid-write); a managed one adds
+  each row.
+- **Delta** (`DeltaOutputConnector.BeginViewWriteAsync`): Truncate, a `TruncateSession` (T1, or T2 where the streamed
+  append refuses: decision 2); Incremental, PR 2's session with rows as keys, declined where the streamed append refuses.
+- **Tests** (`OutputByRowsTests`, 34): the oracle is a wrapper sink that hides the contract (the whole-view calls).
+  Incremental and Truncate, W=1 and W=3, views as blocks and managed, batch limits of 1 and 7 rows and 1 byte, four
+  batches; truncate from blocks too. T2 on a refusing table and on a partitioned one. A refusal part way (written
+  whole), an out-of-memory part way (the budget error names the batch, no poison, no file left, the retry writes the
+  view), a failure after a truncate commit, both modes. A third-party sink through the contract (batches within the
+  limit, keys only in Incremental mode, the same rows as its whole call) and one without it (one whole call, no batch
+  built). A parallel truncate write leaves no formed view cached. The row stream: every column kind as Arrow's builders
+  make it; hash order, counts and the byte cut over three sources; a negative count dropped alone and refused merged.
+  The index's row batches; `StreamRows` over an unfrozen level. `OutputFromBlocksTests`' refusal test now sees the
+  refusal reach the row stream too (blocks, rows, whole). Mutants `rows-*` in `tests/mutants/memory.toml`.

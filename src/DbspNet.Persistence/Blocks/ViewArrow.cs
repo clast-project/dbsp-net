@@ -319,6 +319,13 @@ internal static class ViewArrow
 
     internal static long BatchBytesNow => BatchOverride.Value?.Bytes ?? BatchBytes;
 
+    /// <summary>The most rows in one batch of a write by rows (<see cref="RowStream"/>): fewer than <see
+    /// cref="BatchRows"/>, since such a batch also holds its rows decoded, several times its Arrow bytes
+    /// (design-memory-limits.md §7.7).</summary>
+    internal const int RowBatchRows = 1 << 17;
+
+    internal static int RowBatchRowsNow => BatchOverride.Value?.Rows ?? RowBatchRows;
+
     private static readonly AsyncLocal<int> RefuseAt = new();
 
     /// <summary>The batch a stream refuses instead of building (tests; 0: none).</summary>

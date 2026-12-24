@@ -132,8 +132,9 @@ public sealed class DbspMemoryBudgetException : Exception
     internal const string OutputWriteAdvice =
         "The engine's state is intact and nothing is poisoned: the write is retried in place by the next batch "
         + "(ProgramRunner.WriteOutputsAsync or RunBatchAsync), and no commit or checkpoint runs until a write succeeds. "
-        + "A view's full write from its blocks holds one batch at a time (up to 1M rows or 64 MiB of Arrow) and the "
-        + "output row index it builds; a full write by rows, and every truncate write, still holds the whole view (issue #71). "
+        + "A view's full write (a first incremental write, or a truncate write) streams one batch at a time (up to 1M rows "
+        + "from blocks, 128K by rows, or 64 MiB of Arrow) with the output row index it builds; only a sink that cannot "
+        + "stream, or a parallel view whose workers' counts must be summed, still takes the whole view in one call (issue #71). "
         + "Unless the pressure was passing, the retry under the same memory limit will likely fail again: raise the memory limit.";
 
     /// <summary>The advice for <paramref name="phase"/>.</summary>

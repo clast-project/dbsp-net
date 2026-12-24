@@ -169,10 +169,29 @@ public static class ArrowExtensions
             return AssembleRows(schema, rows, weights);
         }
 
-        // View path: emit each row w times (its view multiplicity). A materialized view
-        // never carries a non-positive accumulated weight, so those are dropped.
-        var expanded = new List<object>(zset.Count);
-        foreach (var (row, weight) in zset)
+        return ExpandView(schema, zset, zset.Count);
+    }
+
+    /// <summary>As <see cref="ToArrowView(SqlSchema, DbspNet.Core.Collections.ZSet{DbspNet.Core.Collections.StructuralRow, DbspNet.Core.Algebra.Z64})"/>,
+    /// from any enumeration of distinct rows and weights (a view streamed without caching it formed).</summary>
+    internal static ArrowDelta ToArrowView(
+        SqlSchema schema,
+        IEnumerable<KeyValuePair<DbspNet.Core.Collections.StructuralRow, DbspNet.Core.Algebra.Z64>> view)
+    {
+        ArgumentNullException.ThrowIfNull(schema);
+        ArgumentNullException.ThrowIfNull(view);
+        return ExpandView(schema, view, 0);
+    }
+
+    // View path: emit each row w times (its view multiplicity). A materialized view
+    // never carries a non-positive accumulated weight, so those are dropped.
+    private static ArrowDelta ExpandView(
+        SqlSchema schema,
+        IEnumerable<KeyValuePair<DbspNet.Core.Collections.StructuralRow, DbspNet.Core.Algebra.Z64>> view,
+        int capacity)
+    {
+        var expanded = new List<object>(capacity);
+        foreach (var (row, weight) in view)
         {
             var w = weight.Value;
             if (w <= 0)

@@ -1058,6 +1058,16 @@ public sealed class ProgramRunner
     /// the view (tests; a Delta table the streamed append cannot write, design-memory-limits.md §7.6).</summary>
     internal int ViewBlockDeclines { get; private set; }
 
+    /// <summary>Full writes streamed by rows so far (tests; issue #71, design-memory-limits.md §7.7).</summary>
+    internal int ViewRowWrites { get; private set; }
+
+    /// <summary>Full writes streamed by rows abandoned part way for a whole-view write: a parallel view's negative
+    /// count found after batches were written (tests; issue #71).</summary>
+    internal int ViewRowFallbacks { get; private set; }
+
+    /// <summary>The batches of the last full write streamed by rows (tests; issue #71).</summary>
+    internal int LastViewRowBatches { get; private set; }
+
     /// <summary>Runs after a sink commits a write, before the runner counts it done (tests: a failure there).</summary>
     internal Action<string>? AfterSinkCommit { get; set; }
 
@@ -1255,15 +1265,23 @@ public sealed class ProgramRunner
                 continue;
             }
 
+            // Streamed when the sink can take it (issue #71, design-memory-limits.md §7.7): from the view's blocks, else
+            // by rows. Otherwise the whole view, enumerated (a parallel view formed for this write only, not cached
+            // until the next step).
+            if (await WriteFullStreamedAsync(connector, output, incremental: null, tick, cancellationToken).ConfigureAwait(false))
+            {
+                continue;
+            }
+
             if (_profile is null)
             {
-                var arrow = ArrowExtensions.ToArrowView(output.Schema, output.CurrentView);
+                var arrow = ArrowExtensions.ToArrowView(output.Schema, output.EnumerateView());
                 await connector.WriteViewAsync(arrow.Rows, arrow.Weights, tick, cancellationToken).ConfigureAwait(false);
             }
             else
             {
                 var m0 = Stopwatch.GetTimestamp();
-                var arrow = ArrowExtensions.ToArrowView(output.Schema, output.CurrentView);
+                var arrow = ArrowExtensions.ToArrowView(output.Schema, output.EnumerateView());
                 var matTicks = Stopwatch.GetTimestamp() - m0;
                 long rows = arrow.Rows.Length;
                 var w0 = Stopwatch.GetTimestamp();
@@ -1363,11 +1381,11 @@ public sealed class ProgramRunner
 
         // The first write in this process carries the whole view (the connector truncates
         // the sink first); later writes carry the net change since the previous one.
-        // A full write of a view held as blocks, to a sink that takes block entries as keys: Arrow
-        // built from the blocks, no row decoded (docs/design-bounded-memory.md §3h), streamed one batch
-        // at a time (issue #71). False when the view turned out not to be readable that way: write by rows.
-        if (!incremental.Written && ViewBlocks && connector is IBlockOutputConnector blocks && output.ViewTraces is { } traces
-            && await WriteViewFromBlocksAsync(connector, blocks, output, traces, incremental, tick, cancellationToken).ConfigureAwait(false))
+        // The first is streamed one batch at a time when the sink can take it (issue #71): from the view's blocks
+        // (docs/design-bounded-memory.md §3h), else by rows (design-memory-limits.md §7.7). Otherwise it is one
+        // whole-view call, below.
+        if (!incremental.Written
+            && await WriteFullStreamedAsync(connector, output, incremental, tick, cancellationToken).ConfigureAwait(false))
         {
             return;
         }
@@ -1418,80 +1436,184 @@ public sealed class ProgramRunner
         }
     }
 
-    // A view's first write from its blocks, streamed (issue #71; docs/design-bounded-memory.md §3h): each batch is
-    // built into the write's reused buffers and handed to the sink's session before the next is built, so the write
-    // holds one batch, whatever the view's size. False, with the sink's session abandoned and nothing committed, when
-    // the view cannot be read this way: a worker's trace has a managed level or a GC floor (found before anything is
-    // written), or a negative count or a block of another layout (found part way). The caller then writes by rows.
-    private async ValueTask<bool> WriteViewFromBlocksAsync(
-        IOutputConnector connector, IBlockOutputConnector blocks, RunnerOutput output,
-        IReadOnlyList<DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace> traces, IncrementalOutput incremental, long tick,
-        CancellationToken cancellationToken)
+    // How a streamed full write ended.
+    private enum StreamOutcome
     {
-        var buffers = _outputBuffers ??= new DbspNet.Persistence.Blocks.ViewArrow.OutputBuffers(DbspNet.Persistence.Blocks.ViewArrow.Native);
-        var ba0 = OutputTrace is null ? 0 : GC.GetTotalAllocatedBytes(precise: true);
-        long buildTicks = 0, sinkTicks = 0, buildBytes = 0;
-        var b0 = Stopwatch.GetTimestamp();
-        using var stream = DbspNet.Persistence.Blocks.ViewStream.Open(ArrowSchemaBridge.ToArrow(output.Schema), traces, buffers);
-        if (stream is null)
+        // Committed: the write is done.
+        Written,
+
+        // Nothing reached the sink: the view cannot be read this way from the start. Try the next source.
+        NotStarted,
+
+        // The sink cannot stream this write (BeginViewWriteAsync or BeginViewAsync returned null), and staged nothing.
+        Declined,
+
+        // The source refused part way (a negative count, a block of another layout): the session was abandoned, nothing
+        // committed. Try the next source.
+        Refused,
+    }
+
+    // A view's full write, streamed (issue #71): each batch is built into the write's reused buffers and handed to the
+    // sink's session before the next is built, so the write holds one batch, whatever the view's size. A Truncate
+    // write (incremental null) replaces the sink's contents; an Incremental one is the connector's first write. First
+    // from the view's blocks (docs/design-bounded-memory.md §3h; for Incremental only to a sink that takes block entries
+    // as keys), then by rows (design-memory-limits.md §7.7). False, with nothing committed, when neither wrote it: the
+    // sink cannot stream, or the rows refused (a parallel view with a negative count): the caller writes it whole.
+    private async ValueTask<bool> WriteFullStreamedAsync(
+        IOutputConnector connector, RunnerOutput output, IncrementalOutput? incremental, long tick, CancellationToken cancellationToken)
+    {
+        // A connector that does not implement BeginViewWriteAsync cannot stream: no batch is built for it. (An
+        // Incremental write from blocks goes through IBlockOutputConnector instead.)
+        var streams = StreamsFullWrites(connector);
+        var fromBlocks = incremental is null ? streams : connector is IBlockOutputConnector;
+        if (!streams && !fromBlocks)
         {
             return false;
         }
 
+        var buffers = _outputBuffers ??= new DbspNet.Persistence.Blocks.ViewArrow.OutputBuffers(DbspNet.Persistence.Blocks.ViewArrow.Native);
+        var arrowSchema = ArrowSchemaBridge.ToArrow(output.Schema);
+        if (fromBlocks && ViewBlocks && output.ViewTraces is { } traces)
+        {
+            using var blocks = DbspNet.Persistence.Blocks.ViewStream.Open(arrowSchema, traces, buffers);
+            if (blocks is not null)
+            {
+                var source = new BlockBatches(blocks);
+                var outcome = await StreamFullAsync(
+                    connector, output, incremental, source, BeginFrom(connector, incremental is not null, blocks: true, tick), tick, cancellationToken).ConfigureAwait(false);
+                if (outcome == StreamOutcome.Written)
+                {
+                    ViewBlockWrites++;
+                    LastViewBlockBatches = blocks.Batches;
+                    return true;
+                }
+
+                if (outcome == StreamOutcome.Refused)
+                {
+                    ViewBlockFallbacks++;
+                }
+                else if (outcome == StreamOutcome.Declined)
+                {
+                    ViewBlockDeclines++;
+                }
+            }
+        }
+
+        if (!streams)
+        {
+            return false;
+        }
+
+        using var rows = DbspNet.Persistence.Blocks.RowStream.Open(output.Schema, arrowSchema, output.EnumerateShards(), buffers);
+        var rowOutcome = await StreamFullAsync(
+            connector, output, incremental, new RowBatches(rows), BeginFrom(connector, incremental is not null, blocks: false, tick), tick, cancellationToken).ConfigureAwait(false);
+        if (rowOutcome == StreamOutcome.Written)
+        {
+            ViewRowWrites++;
+            LastViewRowBatches = rows.Batches;
+            return true;
+        }
+
+        if (rowOutcome == StreamOutcome.Refused)
+        {
+            ViewRowFallbacks++;
+        }
+
+        return false;
+    }
+
+    // Whether the connector's type implements IOutputConnector.BeginViewWriteAsync rather than inheriting its default
+    // (which returns null), by type, once.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, bool> StreamingTypes = new();
+
+    private static bool StreamsFullWrites(IOutputConnector connector) =>
+        StreamingTypes.GetOrAdd(connector.GetType(), static type =>
+        {
+            var map = type.GetInterfaceMap(typeof(IOutputConnector));
+            var at = Array.FindIndex(map.InterfaceMethods, m => m.Name == nameof(IOutputConnector.BeginViewWriteAsync));
+            return map.TargetMethods[at].DeclaringType != typeof(IOutputConnector);
+        });
+
+    // The sink's session for a streamed full write: its block-entry session for an Incremental write from blocks, its
+    // public one otherwise.
+    private static Func<CancellationToken, ValueTask<IViewWriteSession?>> BeginFrom(IOutputConnector connector, bool incremental, bool blocks, long tick) =>
+        incremental && blocks
+            ? async ct => await ((IBlockOutputConnector)connector).BeginViewAsync(tick, ct).ConfigureAwait(false)
+            : ct => connector.BeginViewWriteAsync(tick, ct);
+
+    private async ValueTask<StreamOutcome> StreamFullAsync(
+        IOutputConnector connector, RunnerOutput output, IncrementalOutput? incremental, IOutputBatches source,
+        Func<CancellationToken, ValueTask<IViewWriteSession?>> begin, long tick, CancellationToken cancellationToken)
+    {
+        var buffers = _outputBuffers!;
+        var ba0 = OutputTrace is null ? 0 : GC.GetTotalAllocatedBytes(precise: true);
+        long buildTicks = 0, sinkTicks = 0, buildBytes = 0;
+        var b0 = Stopwatch.GetTimestamp();
+
         // The first batch is built before the sink is called: a view that cannot be read this way from the start
-        // (a block of another layout) touches no sink. A batch being built is named without sizes (not known yet).
+        // touches no sink. A batch being built is named without sizes (not known yet).
         _writingBatch = (1, -1, -1);
-        var batch = stream.Next();
+        var batch = source.Next();
         _writingBatch = default;
         buildTicks += Stopwatch.GetTimestamp() - b0;
         buildBytes += OutputTrace is null ? 0 : GC.GetTotalAllocatedBytes(precise: true) - ba0;
-        if (stream.Refused)
+        if (source.Refused)
         {
-            return false;
+            return StreamOutcome.NotStarted;
         }
 
         LastViewBuildNative = buffers.IsNative;
         BeforeSinkCall?.Invoke(connector.ViewName);
-        incremental.Handed = true;
-        var session = await blocks.BeginViewAsync(tick, cancellationToken).ConfigureAwait(false);
+        if (incremental is not null)
+        {
+            incremental.Handed = true;
+        }
+
+        var session = await begin(cancellationToken).ConfigureAwait(false);
         if (session is null)
         {
-            // The sink cannot take a streamed write (engineered-wood refuses the table: identity columns, say): it staged nothing,
-            // and the row path writes the view as a first write (design-memory-limits.md §7.6).
-            incremental.Handed = false;
-            ViewBlockDeclines++;
-            return false;
+            // The sink cannot take a streamed write (engineered-wood refuses the table, or the connector does not
+            // stream): it staged nothing, and the caller writes the view another way (design-memory-limits.md §7.6).
+            if (incremental is not null)
+            {
+                incremental.Handed = false;
+            }
+
+            return StreamOutcome.Declined;
         }
 
         try
         {
-            while (batch is not null)
+            while (batch is { } b)
             {
-                _writingBatch = (stream.Batches, batch.Batch.Length, batch.Bytes);
-                BeforeViewBatch?.Invoke(connector.ViewName, stream.Batches);
+                _writingBatch = (source.Batches, b.Rows, b.Bytes);
+                BeforeViewBatch?.Invoke(connector.ViewName, source.Batches);
                 var w0 = Stopwatch.GetTimestamp();
-                await session.AddAsync(batch.Batch, batch.Entries, cancellationToken).ConfigureAwait(false);
+                await source.AddAsync(session, keyed: incremental is not null, cancellationToken).ConfigureAwait(false);
                 sinkTicks += Stopwatch.GetTimestamp() - w0;
                 var n0 = Stopwatch.GetTimestamp();
                 var nb0 = OutputTrace is null ? 0 : GC.GetTotalAllocatedBytes(precise: true);
-                _writingBatch = (stream.Batches + 1, -1, -1);
-                batch = stream.Next();
+                _writingBatch = (source.Batches + 1, -1, -1);
+                batch = source.Next();
                 buildTicks += Stopwatch.GetTimestamp() - n0;
                 buildBytes += OutputTrace is null ? 0 : GC.GetTotalAllocatedBytes(precise: true) - nb0;
             }
 
             _writingBatch = default;
-            if (stream.Refused)
+            if (source.Refused)
             {
-                // Batches written so far are abandoned with the session (deleted, never committed): the row path
-                // writes the whole view instead, as a first write.
-                ViewBlockFallbacks++;
-                return false;
+                // Batches written so far are abandoned with the session (deleted, never committed): the caller writes
+                // the view another way, as a first write.
+                return StreamOutcome.Refused;
             }
 
             var c0 = Stopwatch.GetTimestamp();
             await session.CompleteAsync(cancellationToken).ConfigureAwait(false);
-            incremental.Committed = true;
+            if (incremental is not null)
+            {
+                incremental.Committed = true;
+            }
+
             AfterSinkCommit?.Invoke(connector.ViewName);
             sinkTicks += Stopwatch.GetTimestamp() - c0;
         }
@@ -1501,20 +1623,86 @@ public sealed class ProgramRunner
             await session.DisposeAsync().ConfigureAwait(false);
         }
 
-        LastViewBlockBatches = stream.Batches;
         LastOutputBufferBytes = buffers.HeldBytes;
-        if (OutputTrace is { } blockTrace)
+        if (OutputTrace is { } trace)
         {
             var total = (GC.GetTotalAllocatedBytes(precise: true) - ba0) / 1048576.0;
-            DbspNet.Core.Configuration.DiagnosticFile.Append(blockTrace, FormattableString.Invariant(
-                $"RUNNER-SPLIT {connector.ViewName} blocks={stream.Batches} mat={buildTicks * 1000.0 / Stopwatch.Frequency:F0} apply={sinkTicks * 1000.0 / Stopwatch.Frequency:F0} rows={stream.Rows} form_mib=0 arrow_mib={buildBytes / 1048576.0:F0} total_mib={total:F0}\n"));
+            DbspNet.Core.Configuration.DiagnosticFile.Append(trace, FormattableString.Invariant(
+                $"RUNNER-SPLIT {connector.ViewName} {source.Kind}={source.Batches} mat={buildTicks * 1000.0 / Stopwatch.Frequency:F0} apply={sinkTicks * 1000.0 / Stopwatch.Frequency:F0} rows={source.Rows} form_mib=0 arrow_mib={buildBytes / 1048576.0:F0} total_mib={total:F0}\n"));
         }
 
-        incremental.Pending = new ZSetBuilder<StructuralRow, Z64>();
-        incremental.Written = true;
-        ViewBlockWrites++;
-        _profile?.Output(connector.ViewName).Add(buildTicks, sinkTicks, stream.Rows);
-        return true;
+        if (incremental is not null)
+        {
+            incremental.Pending = new ZSetBuilder<StructuralRow, Z64>();
+            incremental.Written = true;
+        }
+
+        _profile?.Output(connector.ViewName).Add(buildTicks, sinkTicks, source.Rows);
+        return StreamOutcome.Written;
+    }
+
+    // A streamed full write's batches, from the view's blocks or its rows.
+    private interface IOutputBatches
+    {
+        // "blocks" or "rows", for the output trace.
+        string Kind { get; }
+
+        bool Refused { get; }
+
+        int Batches { get; }
+
+        long Rows { get; }
+
+        (int Rows, long Bytes)? Next();
+
+        // The current batch to the session, keyed (Incremental: its block entries or rows) or not (Truncate).
+        ValueTask AddAsync(IViewWriteSession session, bool keyed, CancellationToken cancellationToken);
+    }
+
+    private sealed class BlockBatches(DbspNet.Persistence.Blocks.ViewStream stream) : IOutputBatches
+    {
+        private DbspNet.Persistence.Blocks.ViewBatch? _batch;
+
+        public string Kind => "blocks";
+
+        public bool Refused => stream.Refused;
+
+        public int Batches => stream.Batches;
+
+        public long Rows => stream.Rows;
+
+        public (int Rows, long Bytes)? Next()
+        {
+            _batch = stream.Next();
+            return _batch is { } b ? (b.Batch.Length, b.Bytes) : null;
+        }
+
+        public ValueTask AddAsync(IViewWriteSession session, bool keyed, CancellationToken cancellationToken) =>
+            keyed
+                ? ((IBlockViewWriteSession)session).AddEntriesAsync(_batch!.Batch, _batch.Entries, cancellationToken)
+                : session.AddAsync(_batch!.Batch, null, cancellationToken);
+    }
+
+    private sealed class RowBatches(DbspNet.Persistence.Blocks.RowStream stream) : IOutputBatches
+    {
+        private DbspNet.Persistence.Blocks.RowBatch? _batch;
+
+        public string Kind => "rows";
+
+        public bool Refused => stream.Refused;
+
+        public int Batches => stream.Batches;
+
+        public long Rows => stream.Rows;
+
+        public (int Rows, long Bytes)? Next()
+        {
+            _batch = stream.Next();
+            return _batch is { } b ? (b.Batch.Length, b.Bytes) : null;
+        }
+
+        public ValueTask AddAsync(IViewWriteSession session, bool keyed, CancellationToken cancellationToken) =>
+            session.AddAsync(_batch!.Batch, keyed ? _batch.Rows : null, cancellationToken);
     }
 
     /// <summary>

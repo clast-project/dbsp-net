@@ -198,6 +198,13 @@ public interface IOutputConnector : IAsyncDisposable
 Truncate outputs only, since it keeps no journal and its changelog could only be
 at-least-once.)*
 
+*(Since issue #71's third PR, docs/design-memory-limits.md §7.7: a connector may also implement
+`BeginViewWriteAsync(tick, ct)`, returning an `IViewWriteSession` (`AddAsync(batch, keys)`,
+`CompleteAsync`), and `ProgramRunner` then streams a full write, a Truncate replacement or an
+Incremental first write, one batch at a time: from the view's blocks where it can, otherwise by
+rows. Each batch's buffers are reused once `AddAsync` returns. The default returns null, and the
+runner makes the whole-view call as before. `DeltaOutputConnector` implements it.)*
+
 `OutputMode.Truncate` reads `CompiledQuery.CurrentView` (needs `StoredOutput`) via the
 new `ToArrowView()` (G2); `Changelog` reads `ToArrowDelta()`. *(As built: a changelog batch is
 the net change of the ticks since the last write, accumulated by `ProgramRunner` and written by
