@@ -1065,6 +1065,10 @@ public sealed class ProgramRunner
     /// count found after batches were written (tests; issue #71).</summary>
     internal int ViewRowFallbacks { get; private set; }
 
+    /// <summary>Full writes by rows whose sink declined the session after a first batch was built (tests: a sink without
+    /// the streamed contract gets no batch built, so it never declines; issue #71).</summary>
+    internal int ViewRowDeclines { get; private set; }
+
     /// <summary>The batches of the last full write streamed by rows (tests; issue #71).</summary>
     internal int LastViewRowBatches { get; private set; }
 
@@ -1517,6 +1521,10 @@ public sealed class ProgramRunner
         if (rowOutcome == StreamOutcome.Refused)
         {
             ViewRowFallbacks++;
+        }
+        else if (rowOutcome == StreamOutcome.Declined)
+        {
+            ViewRowDeclines++;
         }
 
         return false;

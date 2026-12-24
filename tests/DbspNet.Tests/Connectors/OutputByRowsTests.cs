@@ -152,8 +152,10 @@ public sealed class OutputByRowsTests : IDisposable
             versions.Add(NextVersion(rng, live, 20));
         }
 
-        // A sink that does not stream gets the whole-view call, and no batch is built for it.
+        // A sink that does not stream gets the whole-view call, and no batch is built for it: nothing is built and then
+        // declined.
         Assert.Equal(0, whole.Runner.ViewRowWrites + whole.Runner.ViewBlockWrites);
+        Assert.Equal(0, whole.Runner.ViewRowDeclines + whole.Runner.ViewBlockDeclines);
         Assert.Equal(0, wholeBatches);
         Assert.True(((WholeView)whole.Outputs[0]).Calls > 0);
     }
@@ -406,6 +408,7 @@ public sealed class OutputByRowsTests : IDisposable
             Assert.Equal(mode == OutputMode.Incremental, s.Keyed);
             Assert.Equal(1, whole[v].WholeCalls);
             Assert.Equal(0, whole[v].Batches);
+            Assert.True(whole[v].Begins > 0); // it implements the contract and declines, so the runner asks it first
         }
     }
 
@@ -524,6 +527,35 @@ public sealed class OutputByRowsTests : IDisposable
         Assert.True(Same(expected, seen), $"expected {Show(expected)}\nseen {Show(seen)}");
         Assert.Equal(batches, stream.Batches);
         Assert.True(batches > 1);
+    }
+
+    /// <summary>
+    /// A row stream's byte cut counts validity bitmaps: eight nullable BIGINT columns with nulls in every batch, cut
+    /// where a bound without the validity bit would let one more row in and its buffers exceed the limit.
+    /// </summary>
+    [Fact]
+    public void ARowStreamsByteCut_CountsItsValidityBitmaps()
+    {
+        var schema = new SqlSchema([.. Enumerable.Range(0, 8).Select(c => new SchemaColumn("c" + c.ToString(System.Globalization.CultureInfo.InvariantCulture), new SqlBigintType(true)))]);
+        var arrow = DbspNet.Arrow.ArrowSchemaBridge.ToArrow(schema);
+        var rows = Enumerable.Range(0, 1000)
+            .Select(i => new KeyValuePair<StructuralRow, Z64>(
+                new StructuralRow([.. Enumerable.Range(0, 8).Select(c => (i + c) % 3 == 0 ? null : (object?)(long)i)]), new Z64(1)))
+            .ToList();
+
+        // 100 rows: 6,400 bytes of values and 8 x 13 of validity, 6,504 in all. A bound without validity (64 a row
+        // plus 40) admits 100 rows under 6,480; the bound with it (65 a row) admits 99, whose buffers hold 6,440.
+        const long Limit = 6480;
+        using var stream = RowStream.Open(schema, arrow, [rows], batchRows: 1 << 20, batchBytes: Limit);
+        var batches = 0;
+        while (stream.Next() is { } batch)
+        {
+            batches++;
+            Assert.True(batch.Bytes <= Limit, $"batch {batches} of {batch.Batch.Length} rows holds {batch.Bytes} bytes");
+            Assert.Equal(ViewArrow.BufferBytes([.. Enumerable.Range(0, 8).Select(batch.Batch.Column)]), batch.Bytes);
+        }
+
+        Assert.True(batches >= 10);
     }
 
     /// <summary>A negative count is dropped from a single source (a view holds none; the whole writes dropped it), and
@@ -682,6 +714,8 @@ public sealed class OutputByRowsTests : IDisposable
 
         public bool Keyed { get; private set; }
 
+        public int Begins { get; private set; }
+
         public string ViewName => view;
 
         public OutputMode Mode => mode;
@@ -708,8 +742,11 @@ public sealed class OutputByRowsTests : IDisposable
 
         public ValueTask ResetAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
 
-        public ValueTask<IViewWriteSession?> BeginViewWriteAsync(long tick, CancellationToken cancellationToken) =>
-            ValueTask.FromResult<IViewWriteSession?>(streams ? new Session(this) : null);
+        public ValueTask<IViewWriteSession?> BeginViewWriteAsync(long tick, CancellationToken cancellationToken)
+        {
+            Begins++;
+            return ValueTask.FromResult<IViewWriteSession?>(streams ? new Session(this) : null);
+        }
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 

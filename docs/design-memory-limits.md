@@ -1310,3 +1310,9 @@ no positions for an index, and a partitioned table is refused at bind (#146).
   make it; hash order, counts and the byte cut over three sources; a negative count dropped alone and refused merged.
   The index's row batches; `StreamRows` over an unfrozen level. `OutputFromBlocksTests`' refusal test now sees the
   refusal reach the row stream too (blocks, rows, whole). Mutants `rows-*` in `tests/mutants/memory.toml`.
+- **The first mutant run** (19 `rows-*` mutants, `--only` in a separate worktree): 17 killed. Two survived, and each now
+  has a test. `rows-cut-ignores-validity`: no test cut tightly enough with nulls in every column
+  (`ARowStreamsByteCut_CountsItsValidityBitmaps`, eight nullable BIGINT columns, a limit one row's validity apart).
+  `rows-contract-not-detected`: a runner that took every sink for a streaming one still wrote the whole view (the
+  default declines), only after building a batch for nothing; `ViewRowDeclines` now counts it, and a sink without the
+  contract must show none.
