@@ -14,8 +14,8 @@ namespace DbspNet.Tests.Sql;
 /// <c>DENSE_RANK</c> in the incremental filter pattern
 /// <c>… OVER (PARTITION BY p ORDER BY o) &lt;= k</c>. Behavioural tests run on
 /// both compiler paths (<c>typed: true</c> = typed-row fast path, <c>false</c> =
-/// structural fallback via a non-default codec). The rank value is never part of
-/// the output, so assertions check per-partition <em>membership</em> and
+/// structural fallback via a non-default codec). The rank value is part of the
+/// output only where the query reads it, so most assertions check per-partition <em>membership</em> and
 /// multiplicity; row order is unobservable in a Z-set.
 /// </summary>
 public class PartitionedTopKTests
@@ -164,21 +164,28 @@ public class PartitionedTopKTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void RowNumber_SelectStar_ExcludesRankColumn(bool typed)
+    public void SelectStar_IncludesRankColumn(bool typed)
     {
-        // SELECT * over the windowed derived table yields only the data columns —
-        // the rank alias is not part of the output (a 3-column row would not match).
-        var q = Compile(Emp,
-            "SELECT * FROM (SELECT dept, sal, ROW_NUMBER() OVER " +
-            "(PARTITION BY dept ORDER BY sal DESC) AS rn FROM emp) s WHERE rn <= 1", typed);
-        q.Table("emp").Insert(1, 100);
-        q.Table("emp").Insert(1, 90);
-        q.Table("emp").Insert(2, 40);
-        q.Step();
+        // #106: the star used to leave the rank out without an error.
+        const string inner = "(SELECT g, v, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM a) q";
+        foreach (var sql in new[]
+        {
+            $"SELECT * FROM {inner} WHERE r <= 1",
+            $"SELECT q.* FROM {inner} WHERE r <= 1 AND v > 0",
+            "SELECT * FROM (SELECT *, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM a) q WHERE r <= 1",
+            $"SELECT g, v, r FROM {inner} WHERE r <= 1",
+        })
+        {
+            var q = Compile("CREATE TABLE a (g INT, v INT)", sql, typed);
+            q.Table("a").Insert(1, 5);
+            q.Table("a").Insert(1, 6);
+            q.Table("a").Insert(2, 7);
+            q.Step();
 
-        Assert.Equal(2, q.Current.Count);
-        Assert.Equal(1, WeightOf(q.Current, 1, 100));
-        Assert.Equal(1, WeightOf(q.Current, 2, 40));
+            Assert.Equal(2, q.Current.Count);
+            Assert.Equal(1, WeightOf(q.Current, 1, 5, 1L));
+            Assert.Equal(1, WeightOf(q.Current, 2, 7, 1L));
+        }
     }
 
     [Theory]
@@ -292,10 +299,10 @@ public class PartitionedTopKTests
     // ---- Reject everything outside the supported TOP-K pattern ---------------
 
     [Fact]
-    public void Rejects_SelectingTheRankColumn() =>
+    public void Rejects_StarWhereTheRankAliasRepeatsAColumn() =>
         Assert.Throws<ResolveException>(() => Resolve(Emp,
-            "SELECT dept, rn FROM (SELECT dept, sal, ROW_NUMBER() OVER " +
-            "(PARTITION BY dept ORDER BY sal) AS rn FROM emp) s WHERE rn <= 2"));
+            "SELECT * FROM (SELECT dept, sal, ROW_NUMBER() OVER " +
+            "(PARTITION BY dept ORDER BY sal) AS sal FROM emp) s WHERE sal <= 2"));
 
     [Fact]
     public void Rejects_UnsupportedWindowFunction() =>

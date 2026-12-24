@@ -1067,18 +1067,19 @@ public sealed class Resolver
     /// <c>SELECT … FROM (SELECT …, {ROW_NUMBER|RANK|DENSE_RANK}() OVER
     /// (PARTITION BY … ORDER BY …) AS rn FROM …) WHERE rn &lt;= k</c> — and lower
     /// it to a <see cref="PartitionedTopKPlan"/>. Returns <c>null</c> when
-    /// <paramref name="stmt"/> is not a window query at all (ordinary resolution
-    /// proceeds); throws a <see cref="ResolveException"/> when a window function
-    /// is present but used outside the supported pattern.
+    /// <paramref name="stmt"/> is not a window query at all, or reads the rank
+    /// beside the filter (ordinary resolution proceeds); throws a
+    /// <see cref="ResolveException"/> when a window function is present but used
+    /// outside the supported pattern.
     /// </summary>
     /// <remarks>
-    /// The rank value is never materialised: the derived table exposes only its
+    /// The rank value is never materialised here: the derived table exposes only its
     /// non-window columns, the rank alias is consumed by the <c>&lt;= k</c>
     /// filter, and the rest of the enclosing query is resolved normally over the
     /// TOP-K result via a <see cref="PreResolvedRelation"/>. Standard SQL forbids
     /// referencing a window alias in the same query's WHERE, so the derived-table
-    /// spelling is the portable one; <c>QUALIFY</c> and selecting the rank value
-    /// are deferred (see <c>docs/skipped.md</c>).
+    /// spelling is the portable one; <c>QUALIFY</c> is deferred (see
+    /// <c>docs/skipped.md</c>).
     /// </remarks>
     private LogicalPlan? TryResolvePartitionedTopK(
         SelectStatement stmt,
@@ -1149,7 +1150,7 @@ public sealed class Resolver
         }
 
         // The enclosing query must filter the rank alias with `< k` / `<= k`
-        // (or the reversed `k >= rn` / `k > rn`) and use it nowhere else.
+        // (or the reversed `k >= rn` / `k > rn`).
         if (stmt.Where is null)
         {
             throw new ResolveException(
@@ -1178,14 +1179,20 @@ public sealed class Resolver
                 "the enclosing query; other comparisons on the rank are not the TOP-K pattern");
         }
 
+        // A query that reads the rank beside the filter, by name or through a star, needs its value,
+        // which this node doesn't carry (#106). Resolve it as any other derived table: the rank is a
+        // column (PartitionedRankPlan), and the optimizer turns the filter over it into a TOP-K (RankTopK).
         if (residual.Any(c => ExprReferencesRank(c, rankAlias, dt.Alias))
-            || stmt.Items.Any(it => it is ExpressionSelectItem esi && ExprReferencesRank(esi.Expression, rankAlias, dt.Alias))
+            || stmt.Items.Any(it => it switch
+            {
+                StarSelectItem star => star.TableQualifier is null || star.TableQualifier == dt.Alias,
+                ExpressionSelectItem esi => ExprReferencesRank(esi.Expression, rankAlias, dt.Alias),
+                _ => false,
+            })
             || stmt.GroupBy.Any(g => ExprReferencesRank(g, rankAlias, dt.Alias))
             || (stmt.Having is not null && ExprReferencesRank(stmt.Having, rankAlias, dt.Alias)))
         {
-            throw new ResolveException(
-                "the window rank column may only be used in the TOP-K filter; selecting or otherwise " +
-                "referencing it is not supported in v1");
+            return null;
         }
 
         // Resolve the rank-free inner query (the derived table's visible schema),
@@ -1387,10 +1394,9 @@ public sealed class Resolver
         _ => op,
     };
 
-    /// <summary>Conservative scan for a reference to the rank alias. A missed
-    /// node type simply falls through to ordinary resolution, which then fails
-    /// with "unknown column" (the rank column isn't in the visible schema) — so
-    /// this only needs to be complete enough for a friendlier error.</summary>
+    /// <summary>Whether <paramref name="e"/> reads the rank alias. Subqueries are not
+    /// searched: a correlated reference to the rank from inside one is refused as an
+    /// unknown column (the rank isn't in the TOP-K's visible schema).</summary>
     private static bool ExprReferencesRank(Expression e, string rankAlias, string dtAlias) => e switch
     {
         ColumnReference => IsRankRef(e, rankAlias, dtAlias),
@@ -1400,6 +1406,10 @@ public sealed class Resolver
         CastExpression cast => ExprReferencesRank(cast.Operand, rankAlias, dtAlias),
         FunctionCallExpression fn => fn.Arguments.Any(a => ExprReferencesRank(a, rankAlias, dtAlias)),
         InListExpression il => ExprReferencesRank(il.Probe, rankAlias, dtAlias) || il.Values.Any(v => ExprReferencesRank(v, rankAlias, dtAlias)),
+        InSubqueryExpression isq => ExprReferencesRank(isq.Probe, rankAlias, dtAlias),
+        WindowFunctionExpression w => w.Arguments.Any(a => ExprReferencesRank(a, rankAlias, dtAlias))
+            || w.Over.PartitionBy.Any(p => ExprReferencesRank(p, rankAlias, dtAlias))
+            || w.Over.OrderBy.Any(o => ExprReferencesRank(o.Expression, rankAlias, dtAlias)),
         CaseExpression ce => ce.Whens.Any(w => ExprReferencesRank(w.Condition, rankAlias, dtAlias) || ExprReferencesRank(w.Result, rankAlias, dtAlias))
             || (ce.ElseResult is not null && ExprReferencesRank(ce.ElseResult, rankAlias, dtAlias)),
         _ => false,

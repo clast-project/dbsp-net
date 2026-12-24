@@ -167,11 +167,11 @@ internal sealed class QueryGenerator(Random r, TypeFamily f)
         13 => "SELECT k, x FROM a WHERE x IN (SELECT b.x FROM b WHERE b.k = a.k)",
         14 => $"SELECT k, x FROM a WHERE {Pick("EXISTS", "NOT EXISTS")} (SELECT 1 FROM b WHERE b.x = {XLit()})",
         15 => $"SELECT k, x FROM a {Pick("UNION", "UNION ALL", "INTERSECT", "EXCEPT")} SELECT k, x FROM b",
+        // A TOP-K, with the rank read beside the filter in two of three (#106).
         16 => f.Orderable
-            ? $"SELECT k, x, y FROM (SELECT k, x, y, z, {Pick("ROW_NUMBER", "RANK", "DENSE_RANK")}() OVER (PARTITION BY k ORDER BY x {Dir()}, y {Dir()}, z) AS rn FROM a) s WHERE rn <= {r.Next(1, 4)}"
+            ? $"SELECT {Pick("k, x, y", "k, x, y, rn", "*")} FROM (SELECT k, x, y, z, {Pick("ROW_NUMBER", "RANK", "DENSE_RANK")}() OVER (PARTITION BY k ORDER BY x {Dir()}, y {Dir()}, z) AS rn FROM a) s WHERE rn <= {r.Next(1, 4)}"
             : null,
-        // Rank in the output (no TOP-K filter): selecting the rank next to a `rn <= k` filter is
-        // refused by the resolver ("the window rank column may only be used in the TOP-K filter").
+        // Rank in the output (no TOP-K filter).
         17 => f.Orderable
             ? $"SELECT k, x, {Pick("ROW_NUMBER", "RANK", "DENSE_RANK")}() OVER (PARTITION BY k ORDER BY x {Dir()}, y {Dir()}, z) AS rn FROM a"
             : null,

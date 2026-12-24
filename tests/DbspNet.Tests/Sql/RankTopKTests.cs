@@ -88,6 +88,30 @@ public class RankTopKTests
         ("eq2",
             "WITH r AS (SELECT id, p, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o, id) AS rn FROM t) " +
             "SELECT id, p FROM r WHERE rn = 2", 1, 1, true),
+
+        // The rank read beside the filter in the query over the derived table: by star, by name, in an
+        // expression, a residual, a GROUP BY, a window (#106).
+        ("outer_star1",
+            "SELECT * FROM (SELECT p, v, RANK() OVER (PARTITION BY p ORDER BY o) AS r " +
+            "FROM t) AS q WHERE r <= 1", 0, 1, true),
+        ("outer_qstar2",
+            "SELECT q.* FROM (SELECT p, v, RANK() OVER (PARTITION BY p ORDER BY o) AS r " +
+            "FROM t) AS q WHERE r <= 2", 1, 1, true),
+        ("outer_innerstar",
+            "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o DESC, id, v) AS r " +
+            "FROM t) AS q WHERE r <= 2 AND v > 0", 1, 1, true),
+        ("outer_named",
+            "SELECT p, v, r FROM (SELECT p, v, DENSE_RANK() OVER (PARTITION BY p ORDER BY o) AS r " +
+            "FROM t) AS q WHERE r < 3", 1, 1, true),
+        ("outer_expr",
+            "SELECT p, r * 10 + 1 AS e FROM (SELECT p, v, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o DESC, id, v) AS r " +
+            "FROM t) AS q WHERE 3 >= r AND r <> 2", 1, 1, true),
+        ("outer_grouped",
+            "SELECT r, COUNT(*) AS n FROM (SELECT p, v, DENSE_RANK() OVER (PARTITION BY p ORDER BY o) AS r " +
+            "FROM t) AS q WHERE r <= 2 GROUP BY r", 1, 1, true),
+        ("outer_windowed",
+            "SELECT p, v, SUM(r) OVER (PARTITION BY v) AS s FROM (SELECT p, v, DENSE_RANK() OVER (PARTITION BY p ORDER BY o) AS r " +
+            "FROM t) AS q WHERE r <= 2", 1, 1, true),
     ];
 
     private static string[] Program(IEnumerable<string>? names = null)
@@ -312,7 +336,7 @@ public class RankTopKTests
                 (v.RanksOn, v.RanksOff) == (Count(on.Circuit, v.Name, "PartitionedRankOp"), Count(off.Circuit, v.Name, "PartitionedRankOp")),
                 $"{v.Name}: ranks on/off = {Count(on.Circuit, v.Name, "PartitionedRankOp")}/{Count(off.Circuit, v.Name, "PartitionedRankOp")}, " +
                 $"expected {v.RanksOn}/{v.RanksOff}");
-            var rewritten = v.RanksOn < v.RanksOff || v.Name is "le2" or "dense" or "global";
+            var rewritten = v.RanksOn < v.RanksOff || v.Name is "le2" or "dense" or "global" || v.Name.StartsWith("outer_", StringComparison.Ordinal);
             var topKsOff = Count(off.Circuit, v.Name, "PartitionedTopK");
             Assert.Equal(topKsOff + (rewritten ? 1 : 0), Count(on.Circuit, v.Name, "PartitionedTopK"));
         }
