@@ -269,21 +269,23 @@ public sealed class OutputFromBlocksTests : IDisposable
     }
 
     /// <summary>
-    /// Issue #71: a batch's byte cut counts the validity bitmaps. Eight nullable int columns, each with nulls in
-    /// every batch: left out, their bits (a byte per row) would take a 4,000-byte batch past its limit
-    /// (design-memory-limits.md §7.6).
+    /// Issue #71: a batch's byte cut counts the validity bitmaps. Eight nullable int columns, with nulls in every
+    /// column of some batches: left out, their bits (a byte per row) would take a 4,000-byte batch past its limit
+    /// (design-memory-limits.md §7.6). Every tenth row is held 40 times, so the cut also splits an entry's copies
+    /// (a cut that took them all would overshoot).
     /// </summary>
     [Fact]
     public void ABatchsByteCut_CountsItsValidityBitmaps()
     {
         const int columns = 8;
+        static long Weight(int i) => i % 10 == 0 ? 40 : 1;
         var keySchema = new SqlSchema([.. Enumerable.Range(0, columns).Select(c => new SchemaColumn("c" + c, new SqlIntegerType(true)))]);
         var layout = DbspNet.Persistence.Blocks.BlockSchema.TryCreate(keySchema, new SqlSchema([]))!;
         var rows = Enumerable.Range(0, 2000)
             .Select(i => new DbspNet.Core.Collections.StructuralRow([.. Enumerable.Range(0, columns).Select(c => (i + c) % 5 == 0 ? null : (object)(i * columns + c))]))
             .ToArray();
         var trace = new BlockedIndexedTrace(layout, blockEntries: 64, blockBytes: 16384);
-        trace.IntegrateEntries(rows.Length, i => rows[i], _ => new DbspNet.Core.Collections.StructuralRow([]), _ => 1L);
+        trace.IntegrateEntries(rows.Length, i => rows[i], _ => new DbspNet.Core.Collections.StructuralRow([]), Weight);
         var builder = new Apache.Arrow.Schema.Builder();
         for (var c = 0; c < columns; c++)
         {
@@ -292,16 +294,18 @@ public sealed class OutputFromBlocksTests : IDisposable
 
         using var stream = DbspNet.Persistence.Blocks.ViewStream.Open(builder.Build(), [trace], batchRows: 1 << 20, batchBytes: 4000)!;
         long total = 0;
+        var allNull = 0;
         while (stream.Next() is { } batch)
         {
             Assert.Equal(batch.Batch.Arrays.Sum(a => a.Data.Buffers.Sum(b => (long)b.Length)), batch.Bytes);
             Assert.True(batch.Bytes <= 4000, $"a batch of {batch.Batch.Length} rows holds {batch.Bytes} bytes");
-            Assert.All(batch.Batch.Arrays, a => Assert.True(a.NullCount > 0));
+            allNull += batch.Batch.Arrays.All(a => a.NullCount > 0) ? 1 : 0;
             total += batch.Batch.Length;
         }
 
         Assert.False(stream.Refused);
-        Assert.Equal(rows.Length, total);
+        Assert.Equal(Enumerable.Range(0, rows.Length).Sum(i => Weight(i)), total);
+        Assert.True(allNull > 0, "no batch has nulls in every column");
     }
 
     /// <summary>
