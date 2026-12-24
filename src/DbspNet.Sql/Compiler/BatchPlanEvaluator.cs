@@ -1496,20 +1496,26 @@ internal sealed class BatchEvalContext
 {
     private readonly IReadOnlyDictionary<string, ZSet<StructuralRow, Z64>> _tables;
     private readonly Dictionary<CteRef, ZSet<StructuralRow, Z64>> _ctes;
+    private readonly bool _optimizeCtes;
 
     /// <summary>
     /// Construct a context. The <paramref name="ctes"/> dict is stored by
     /// reference — lazy CTE evaluation in this context memoizes into it, and a
     /// caller may pre-bind entries (e.g. a self-reference) before evaluating.
+    /// With <paramref name="optimizeCtes"/>, each CTE's body is optimized before it is
+    /// evaluated, as the circuit compiler optimizes it: <c>PlanOptimizer.Optimize</c>
+    /// leaves the bodies alone.
     /// </summary>
     public BatchEvalContext(
         IReadOnlyDictionary<string, ZSet<StructuralRow, Z64>> tables,
         Dictionary<CteRef, ZSet<StructuralRow, Z64>> ctes,
         IRowCodec<StructuralRow>? codec = null,
-        long now = long.MinValue)
+        long now = long.MinValue,
+        bool optimizeCtes = false)
     {
         _tables = tables;
         _ctes = ctes;
+        _optimizeCtes = optimizeCtes;
         Codec = codec ?? StructuralRowCodec.Instance;
         Now = now;
     }
@@ -1542,7 +1548,8 @@ internal sealed class BatchEvalContext
         }
 
         // Lazily evaluate this CTE's body (a recursive one as its fixpoint).
-        var result = BatchPlanEvaluator.Evaluate(cte.Plan, this);
+        var body = _optimizeCtes ? DbspNet.Sql.Optimizer.PlanOptimizer.OptimizeCteBody(cte.Plan) : cte.Plan;
+        var result = BatchPlanEvaluator.Evaluate(body, this);
         _ctes[cte] = result;
         return result;
     }

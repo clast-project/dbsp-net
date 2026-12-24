@@ -361,7 +361,8 @@ internal sealed class BatchOracle
     /// <summary>The view's rows over the current tables, evaluated from its <em>optimized</em> plan:
     /// what the engines run. Where a raising expression is evaluated depends on the optimizer (a
     /// filter pushed below a join meets rows the join would drop), and SQL leaves that order to the
-    /// implementation, so an error that only this evaluation raises is the engines' to raise.</summary>
+    /// implementation, so an error that only this evaluation raises is the engines' to raise. The CTE
+    /// bodies (a view over a view inlines one) are optimized too, as the engines compile them.</summary>
     public ZSet<StructuralRow, Z64> EvaluateOptimized(string view)
     {
         if (!_optimized.TryGetValue(view, out var plan))
@@ -372,7 +373,8 @@ internal sealed class BatchOracle
 
         var ctx = new BatchEvalContext(
             new Dictionary<string, ZSet<StructuralRow, Z64>>(_state, StringComparer.Ordinal),
-            new Dictionary<CteRef, ZSet<StructuralRow, Z64>>());
+            new Dictionary<CteRef, ZSet<StructuralRow, Z64>>(),
+            optimizeCtes: true);
         return BatchPlanEvaluator.Evaluate(plan, ctx);
     }
 
