@@ -621,7 +621,7 @@ public sealed class FailStopTests : IDisposable
     /// <summary>PipelineRunner: a failed output write does not poison (the engine's state is intact),
     /// and leaves the sink behind the engine. The next drain, even with no new input, or checkpoint
     /// writes the current view first, so the sink catches up and no checkpoint records cursors past
-    /// what it holds. With write-behind the failure surfaces at the final flush.</summary>
+    /// what it holds.</summary>
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]

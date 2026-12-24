@@ -22,6 +22,11 @@ public sealed class PipelineRunner
     private readonly int _checkpointEveryTicks;
     private long _ticksSinceCheckpoint;
 
+    // The query's stored view, as the streamed full write reads it (null without outputs), and that write: shared with
+    // ProgramRunner (docs/design-memory-limits.md §7.8).
+    private readonly RunnerOutput? _view;
+    private readonly FullViewWriter _fullWriter = new();
+
     private PipelineRunner(
         CompiledQuery query,
         List<InputBinding> inputs,
@@ -34,6 +39,7 @@ public sealed class PipelineRunner
         _outputs = outputs;
         _checkpoint = checkpoint;
         _checkpointEveryTicks = checkpointEveryTicks;
+        _view = query.HasStoredOutput ? new QueryOutput(query) : null;
         if (checkpoint is SnapshotCheckpointStore store)
         {
             store.ProgramMetadata[SnapshotCheckpointStore.IngestErrorsMetadataKey] =
@@ -54,6 +60,9 @@ public sealed class PipelineRunner
 
     /// <summary>The compiled query this runner drives (for inspection/tests).</summary>
     public CompiledQuery Query => _query;
+
+    /// <summary>The streamed full write: its counters and test hooks (tests; design-memory-limits.md §7.8).</summary>
+    internal FullViewWriter FullWriter => _fullWriter;
 
     /// <summary>
     /// Wire a pipeline: resolve each input's schema (infer-unless-declared) and register
@@ -258,7 +267,9 @@ public sealed class PipelineRunner
     /// As <see cref="DrainAsync"/>, but overlaps source read + Arrow decode with engine
     /// compute: a background reader task reads and decodes up to <paramref name="prefetch"/>
     /// versions ahead into a bounded channel while the engine Steps the current version
-    /// (and writes its output). The engine is still single-threaded and processes versions
+    /// and writes its output. The write runs on the engine thread before the next Step, since
+    /// it streams the view, which the next Step changes (no write-behind:
+    /// docs/design-memory-limits.md §7.8). The engine is still single-threaded and processes versions
     /// in the same round-robin order, so the result is identical to <see cref="DrainAsync"/>;
     /// only the source-I/O and decode latency is hidden behind compute. The reader decodes
     /// off the engine thread (touching only immutable schema) and hands each version's
@@ -286,12 +297,7 @@ public sealed class PipelineRunner
         var readCursors = _inputs.Select(b => b.Cursor).ToArray();
         var reader = Task.Run(() => ReadAheadAsync(channel.Writer, readCursors, cts.Token), cts.Token);
 
-        // Write-behind (1-deep): the previous tick's output write runs on a background task
-        // while the engine Steps + materialises the next tick, hiding the sink I/O. Ordering
-        // is preserved by awaiting the pending write before starting the next; durability is
-        // preserved by awaiting it before each checkpoint and at the end.
         long ticks = 0;
-        var pendingWrite = Task.CompletedTask;
         try
         {
             await foreach (var dv in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
@@ -322,26 +328,17 @@ public sealed class PipelineRunner
                 b.Cursor = dv.Offset;
                 _outputsBehind = true;
 
-                // Materialise on the engine thread (CurrentView is live and mutates on the
-                // next Step); the actual writes run on a background task.
-                var writes = MaterialiseOutputs();
-                await pendingWrite.ConfigureAwait(false); // finish + surface the previous write
-                pendingWrite = writes.Count == 0
-                    ? Task.CompletedTask
-                    : Task.Run(() => RunWritesAsync(writes, cancellationToken), cancellationToken);
+                // On the engine thread, before the next Step: the write streams the view, which the next Step changes.
+                await WriteOutputsAsync(cancellationToken).ConfigureAwait(false);
+                _outputsBehind = false;
 
                 if (_checkpoint is not null && ++_ticksSinceCheckpoint >= _checkpointEveryTicks)
                 {
-                    await pendingWrite.ConfigureAwait(false); // flush output before checkpointing
-                    pendingWrite = Task.CompletedTask;
-                    _outputsBehind = false;
                     await CheckpointAsync(cancellationToken).ConfigureAwait(false);
                 }
             }
 
-            await pendingWrite.ConfigureAwait(false); // flush the last write
-            _outputsBehind = false;
-            await reader.ConfigureAwait(false);       // surface any reader fault after a clean drain
+            await reader.ConfigureAwait(false); // surface any reader fault after a clean drain
         }
         catch
         {
@@ -355,52 +352,11 @@ public sealed class PipelineRunner
                 // The primary fault is being propagated; ignore the reader's cancellation.
             }
 
-            try
-            {
-                await pendingWrite.ConfigureAwait(false);
-            }
-            catch
-            {
-                // Ditto for an in-flight write.
-            }
-
             throw;
         }
 
         return ticks;
     }
-
-    private List<OutputWrite> MaterialiseOutputs()
-    {
-        if (_outputs.Count == 0)
-        {
-            return [];
-        }
-
-        var tick = _query.Circuit.TickCount;
-        var writes = new List<OutputWrite>(_outputs.Count);
-        foreach (var o in _outputs)
-        {
-            var view = _query.ToArrowView();
-            writes.Add(new OutputWrite(o, view.Rows, view.Weights, tick));
-        }
-
-        return writes;
-    }
-
-    private static async Task RunWritesAsync(List<OutputWrite> writes, CancellationToken cancellationToken)
-    {
-        foreach (var w in writes)
-        {
-            await w.Connector.WriteViewAsync(w.Batch, w.Weights, w.Tick, cancellationToken).ConfigureAwait(false);
-        }
-    }
-
-    private readonly record struct OutputWrite(
-        IOutputConnector Connector,
-        Apache.Arrow.RecordBatch Batch,
-        long[] Weights,
-        long Tick);
 
     // Reader loop: same round-robin as DrainAsync, but only reads + decodes (no push/Step),
     // enqueuing each version's decoded deltas for the engine thread. Bounded-channel writes
@@ -506,7 +462,7 @@ public sealed class PipelineRunner
     // A failed output write (docs/design-robustness.md, Phase 3) leaves the sinks behind the engine,
     // whose state is intact: the next drain or checkpoint writes the current view first, so a retry
     // with no new input still catches the sinks up, and no checkpoint records cursors past what the
-    // sinks hold. (With write-behind, a failed write of one tick surfaces after the next is stepped.)
+    // sinks hold.
     private bool _outputsBehind;
 
     private async ValueTask CatchUpOutputsAsync(CancellationToken cancellationToken)
@@ -518,6 +474,10 @@ public sealed class PipelineRunner
         }
     }
 
+    // Every output gets the whole current view (Truncate), streamed one batch at a time when its sink can take it
+    // (issue #148, docs/design-memory-limits.md §7.8): from the view's blocks, else by rows; otherwise one whole-view
+    // call. An out-of-memory becomes the output write's budget error (§6.3), which poisons nothing: the sinks stay
+    // behind, and the next drain or checkpoint retries the write.
     private async ValueTask WriteOutputsAsync(CancellationToken cancellationToken)
     {
         if (_outputs.Count == 0)
@@ -525,12 +485,93 @@ public sealed class PipelineRunner
             return;
         }
 
+        var view = _view!;
         var tick = _query.Circuit.TickCount;
-        foreach (var o in _outputs)
+        string? writing = null;
+        _fullWriter.BeginOutputWrite();
+        try
         {
-            var view = _query.ToArrowView();
-            await o.WriteViewAsync(view.Rows, view.Weights, tick, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                foreach (var o in _outputs)
+                {
+                    writing = o.ViewName;
+                    if (await _fullWriter.WriteFullStreamedAsync(o, view, incremental: null, tick, cancellationToken).ConfigureAwait(false))
+                    {
+                        continue;
+                    }
+
+                    // The whole view, enumerated (not CurrentView, which a view held as blocks would form and keep).
+                    var arrow = ArrowExtensions.ToArrowView(view.Schema, view.EnumerateView());
+                    await o.WriteViewAsync(arrow.Rows, arrow.Weights, tick, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                // The batch buffers of this write's streamed full writes go with it.
+                _fullWriter.EndOutputWrite();
+            }
         }
+        catch (Exception e) when (writing is not null && DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is not null)
+        {
+            if (OutputWriteBudget(e, writing) is var fault && !ReferenceEquals(fault, e))
+            {
+                throw fault;
+            }
+
+            throw;
+        }
+    }
+
+    // docs/design-memory-limits.md §6.3: an out-of-memory writing <view> becomes the budget error naming it, its estimate
+    // and the batch in flight, which poisons nothing; the original if even that cannot be built. Never throws. (No
+    // circuit fault to check, as ProgramRunner does for a parallel program's output decode: this circuit is serial, and
+    // nothing in the write runs on it.)
+    private Exception OutputWriteBudget(Exception e, string view)
+    {
+        try
+        {
+            long bytes = 0;
+            try
+            {
+                bytes = _view!.ViewBytes;
+            }
+#pragma warning disable CA1031 // the report names the view without its size rather than fail
+            catch (Exception)
+#pragma warning restore CA1031
+            {
+            }
+
+            return DbspNet.Core.Circuit.MemoryBudget.FindOutOfMemory(e) is { } oom
+                ? _query.Circuit.OutputBudgetExceeded(oom, view, bytes, _fullWriter.WritingBatch) ?? e
+                : e;
+        }
+#pragma warning disable CA1031 // the original stays the error if the report cannot be built
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return e;
+        }
+    }
+
+    // The query's stored view as a full write reads it: ProgramRunner's serial output, over the query's view.
+    private sealed class QueryOutput(CompiledQuery query) : RunnerOutput
+    {
+        private DbspNet.Core.Circuit.IntegratedViewHandle<DbspNet.Core.Collections.StructuralRow> View => query.View!;
+
+        public override DbspNet.Sql.Plan.Schema Schema => query.OutputSchema;
+
+        public override DbspNet.Core.Collections.ZSet<DbspNet.Core.Collections.StructuralRow, DbspNet.Core.Algebra.Z64> CurrentView => View.Current;
+
+        public override DbspNet.Core.Collections.ZSet<DbspNet.Core.Collections.StructuralRow, DbspNet.Core.Algebra.Z64> LastDelta => View.LastDelta;
+
+        public override IEnumerable<KeyValuePair<DbspNet.Core.Collections.StructuralRow, DbspNet.Core.Algebra.Z64>> EnumerateView() =>
+            View.EnumerateCurrent();
+
+        internal override IReadOnlyList<DbspNet.Core.Operators.Stateful.Blocks.BlockedIndexedTrace>? ViewTraces =>
+            View.ViewTrace is { } trace ? [trace] : null;
+
+        internal override long ViewBytes => View.Memory.TotalBytes;
     }
 
     private sealed class InputBinding(IInputConnector connector, TableInput tableInput, IConnectorOffset cursor)

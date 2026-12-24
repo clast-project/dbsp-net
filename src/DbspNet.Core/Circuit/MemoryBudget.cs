@@ -131,7 +131,8 @@ public sealed class DbspMemoryBudgetException : Exception
     /// would not help (it resets the outputs, so the next write is a view's full write again).</summary>
     internal const string OutputWriteAdvice =
         "The engine's state is intact and nothing is poisoned: the write is retried in place by the next batch "
-        + "(ProgramRunner.WriteOutputsAsync or RunBatchAsync), and no commit or checkpoint runs until a write succeeds. "
+        + "(ProgramRunner.WriteOutputsAsync or RunBatchAsync; PipelineRunner's next drain or checkpoint, which writes first), "
+        + "and no commit or checkpoint runs until a write succeeds. "
         + "A view's full write (a first incremental write, or a truncate write) streams one batch at a time (up to 1M rows "
         + "from blocks, 128K by rows, or 64 MiB of Arrow) with the output row index it builds; only a sink that cannot "
         + "stream, or a parallel view whose workers' counts must be summed, still takes the whole view in one call (issue #71). "

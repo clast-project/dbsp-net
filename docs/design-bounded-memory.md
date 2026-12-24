@@ -905,6 +905,14 @@ one transactional write per batch. `IOutputConnector.BeginViewWriteAsync` makes 
 Before it, both paths held the view decoded (8 to 10 times its Arrow bytes) plus the whole Arrow, natively. Design,
 measurements, decisions: [design-memory-limits.md](design-memory-limits.md) §7.7.
 
+**`PipelineRunner` too (issue #148, 2026-12-24).** The single-query runner's truncate writes stream through the same
+code, moved out of `ProgramRunner` into `FullViewWriter`, which both runners hold. Before this, it built every output's
+whole view as native Arrow, and its pipelined drain kept the previous tick's batches in flight while it built the
+next tick's. Decided (Curt): the pipelined drain no longer writes behind the next step, because a stream reads the view
+the step changes; the core is shared, not routed through `ProgramRunner`; and the runner is not deprecated. An
+out-of-memory in its write is now the output write's budget error, which poisons nothing.
+[design-memory-limits.md](design-memory-limits.md) §7.8.
+
 ## 3i. The GC heap hard limit, again (2026-11-04)
 
 With release on by default, window store files (§3g) and output from blocks (§3h), on

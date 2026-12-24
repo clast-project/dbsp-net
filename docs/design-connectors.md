@@ -264,15 +264,13 @@ merge into one tick. The reader tracks its own read-ahead cursor; checkpoints re
 *committed* cursor (post-Step), so read-ahead is transparent to exactly-once (a crash
 re-reads uncommitted versions from the replayable source).
 
-`DrainPipelinedAsync` also does **write-behind** (1-deep): each tick's output is
-*materialised* on the engine thread (`ToArrowView`/`ToArrowDelta` snapshot the live
-`CurrentView`/`Current` into a fresh Arrow batch before the next `Step`), and the actual
-sink write runs on a background task while the engine Steps the next version — hiding the
-sink I/O behind compute. Ordering is preserved by awaiting the previous write before
-starting the next; **durability** by awaiting the pending write before each checkpoint
-(so a committed tick's output is always flushed) and at end-of-drain. So both source I/O
-(ahead) and sink I/O (behind) overlap engine compute, while the engine stays a single
-serial `Step` loop.
+`DrainPipelinedAsync` used to do **write-behind** too (1-deep: each tick's whole view
+materialised as Arrow on the engine thread, the sink write on a background task while the
+engine Stepped the next version). It was removed by issue #148
+([design-memory-limits.md](design-memory-limits.md) §7.8): the write now streams the view one
+batch at a time, which the next `Step` would change under it, so each tick's outputs are
+written on the engine thread before the next `Step`. Only source I/O (ahead) overlaps engine
+compute.
 
 **Recovery**: `Snapshot.ReadAsync` restores engine state to tick T *and* returns the
 per-source offsets committed at T; the runner resumes each source from `offset + 1`.
