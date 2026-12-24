@@ -1072,13 +1072,14 @@ public sealed class Resolver
     /// is present but used outside the supported pattern.
     /// </summary>
     /// <remarks>
-    /// The rank value is never materialised: the derived table exposes only its
-    /// non-window columns, the rank alias is consumed by the <c>&lt;= k</c>
-    /// filter, and the rest of the enclosing query is resolved normally over the
+    /// The derived table exposes the rank only where the enclosing query reads it
+    /// beside the filter, by name or through a star (#106): a <see cref="PartitionedRankPlan"/>
+    /// over the TOP-K's rows, or the constant 1 for <c>k = 1</c>. Otherwise it is never
+    /// materialised. The <c>&lt;= k</c> filter is consumed, and the rest of the enclosing query is resolved normally over the
     /// TOP-K result via a <see cref="PreResolvedRelation"/>. Standard SQL forbids
     /// referencing a window alias in the same query's WHERE, so the derived-table
-    /// spelling is the portable one; <c>QUALIFY</c> and selecting the rank value
-    /// are deferred (see <c>docs/skipped.md</c>).
+    /// spelling is the portable one; <c>QUALIFY</c> is deferred (see
+    /// <c>docs/skipped.md</c>).
     /// </remarks>
     private LogicalPlan? TryResolvePartitionedTopK(
         SelectStatement stmt,
@@ -1149,7 +1150,7 @@ public sealed class Resolver
         }
 
         // The enclosing query must filter the rank alias with `< k` / `<= k`
-        // (or the reversed `k >= rn` / `k > rn`) and use it nowhere else.
+        // (or the reversed `k >= rn` / `k > rn`).
         if (stmt.Where is null)
         {
             throw new ResolveException(
@@ -1178,21 +1179,27 @@ public sealed class Resolver
                 "the enclosing query; other comparisons on the rank are not the TOP-K pattern");
         }
 
-        if (residual.Any(c => ExprReferencesRank(c, rankAlias, dt.Alias))
-            || stmt.Items.Any(it => it is ExpressionSelectItem esi && ExprReferencesRank(esi.Expression, rankAlias, dt.Alias))
+        // Whether the enclosing query reads the rank beside the filter, by name or through a star (#106).
+        var readsRank =
+            residual.Any(c => ExprReferencesRank(c, rankAlias, dt.Alias))
+            || stmt.Items.Any(it => it switch
+            {
+                StarSelectItem star => star.TableQualifier is null || star.TableQualifier == dt.Alias,
+                ExpressionSelectItem esi => ExprReferencesRank(esi.Expression, rankAlias, dt.Alias),
+                _ => false,
+            })
             || stmt.GroupBy.Any(g => ExprReferencesRank(g, rankAlias, dt.Alias))
-            || (stmt.Having is not null && ExprReferencesRank(stmt.Having, rankAlias, dt.Alias)))
-        {
-            throw new ResolveException(
-                "the window rank column may only be used in the TOP-K filter; selecting or otherwise " +
-                "referencing it is not supported in v1");
-        }
+            || (stmt.Having is not null && ExprReferencesRank(stmt.Having, rankAlias, dt.Alias));
 
         // Resolve the rank-free inner query (the derived table's visible schema),
         // then re-resolve it with the PARTITION BY / ORDER BY expressions appended
         // as hidden trailing columns so they resolve against the inner FROM scope.
         var visiblePlan = ResolveQuery(innerNoWindow, scope, outerSchema);
         var visibleSchema = visiblePlan.Schema;
+        if (readsRank && visibleSchema.Columns.Any(c => c.Name == rankAlias))
+        {
+            throw new ResolveException($"column '{rankAlias}' is ambiguous");
+        }
 
         var hiddenAsts = new List<Expression>(win.Over.PartitionBy.Count + win.Over.OrderBy.Count);
         hiddenAsts.AddRange(win.Over.PartitionBy);
@@ -1228,7 +1235,33 @@ public sealed class Resolver
             sortKeys.Add(new SortKey(new ResolvedColumn(idx, baseSchema[idx].Type), descending, nullsFirst));
         }
 
-        var topk = new PartitionedTopKPlan(basePlan, partitionKeys, sortKeys, func, limit.Value);
+        LogicalPlan topk = new PartitionedTopKPlan(basePlan, partitionKeys, sortKeys, func, limit.Value);
+
+        // The rank, where the enclosing query reads it: 1 under a limit of 1, otherwise a rank over the
+        // kept rows, which rank as they did among all rows (docs/design-bounded-memory.md §5.51.1).
+        ResolvedExpression? rank = null;
+        var rankAt = -1;
+        if (readsRank)
+        {
+            var rankType = new SqlBigintType(false);
+            if (limit.Value == 1)
+            {
+                rank = new ResolvedLiteral(LiteralKind.Integer, 1L, rankType);
+            }
+            else
+            {
+                rank = new ResolvedColumn(baseSchema.Count, rankType);
+                topk = new PartitionedRankPlan(
+                    topk, partitionKeys, sortKeys, func,
+                    new Schema([.. baseSchema.Columns, new SchemaColumn(rankAlias, rankType)]));
+            }
+
+            // Its place in the inner select list, past the columns of the items (stars included) before it.
+            var before = innerSel.Items.TakeWhile(it => !ReferenceEquals(it, windowItem)).ToList();
+            rankAt = before.Any(it => it is StarSelectItem)
+                ? ResolveQuery(innerSel with { Items = before }, scope, outerSchema).Schema.Count
+                : before.Count;
+        }
 
         // Strip the hidden columns back to the derived table's visible schema,
         // re-qualified with the derived alias (mirrors ResolveDerivedTable).
@@ -1239,6 +1272,12 @@ public sealed class Resolver
             var col = visibleSchema[i];
             stripCols.Add(new SchemaColumn(col.Name, col.Type, dt.Alias));
             stripProj.Add(new ProjectionItem(new ResolvedColumn(i, col.Type), col.Name, dt.Alias));
+        }
+
+        if (rank is not null)
+        {
+            stripCols.Insert(rankAt, new SchemaColumn(rankAlias, rank.Type, dt.Alias));
+            stripProj.Insert(rankAt, new ProjectionItem(rank, rankAlias, dt.Alias));
         }
 
         var topkRelation = new ProjectPlan(topk, stripProj, new Schema(stripCols));
@@ -1387,10 +1426,9 @@ public sealed class Resolver
         _ => op,
     };
 
-    /// <summary>Conservative scan for a reference to the rank alias. A missed
-    /// node type simply falls through to ordinary resolution, which then fails
-    /// with "unknown column" (the rank column isn't in the visible schema) — so
-    /// this only needs to be complete enough for a friendlier error.</summary>
+    /// <summary>Whether <paramref name="e"/> reads the rank alias. Subqueries are not
+    /// searched: a correlated reference to the rank from inside one resolves only where the
+    /// query also reads the rank outside it, and is an unknown column otherwise.</summary>
     private static bool ExprReferencesRank(Expression e, string rankAlias, string dtAlias) => e switch
     {
         ColumnReference => IsRankRef(e, rankAlias, dtAlias),
@@ -1400,6 +1438,10 @@ public sealed class Resolver
         CastExpression cast => ExprReferencesRank(cast.Operand, rankAlias, dtAlias),
         FunctionCallExpression fn => fn.Arguments.Any(a => ExprReferencesRank(a, rankAlias, dtAlias)),
         InListExpression il => ExprReferencesRank(il.Probe, rankAlias, dtAlias) || il.Values.Any(v => ExprReferencesRank(v, rankAlias, dtAlias)),
+        InSubqueryExpression isq => ExprReferencesRank(isq.Probe, rankAlias, dtAlias),
+        WindowFunctionExpression w => w.Arguments.Any(a => ExprReferencesRank(a, rankAlias, dtAlias))
+            || w.Over.PartitionBy.Any(p => ExprReferencesRank(p, rankAlias, dtAlias))
+            || w.Over.OrderBy.Any(o => ExprReferencesRank(o.Expression, rankAlias, dtAlias)),
         CaseExpression ce => ce.Whens.Any(w => ExprReferencesRank(w.Condition, rankAlias, dtAlias) || ExprReferencesRank(w.Result, rankAlias, dtAlias))
             || (ce.ElseResult is not null && ExprReferencesRank(ce.ElseResult, rankAlias, dtAlias)),
         _ => false,

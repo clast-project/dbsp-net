@@ -230,8 +230,9 @@ about finding those failures before users do.
         A function that tells equal values apart breaks it (item 5). Arithmetic still produces
         -0.0, which is harmless while it only meets functions that treat it as 0.0.
       - A view with an INTERVAL column has no Arrow sink, so the runner oracle skips it and counts it.
-      - The resolver refuses a RANGE window ordered by anything but an integer or temporal key, and
-        the rank column beside a `rn <= k` filter. The generator follows both restrictions.
+      - The resolver refuses a RANGE window ordered by anything but an integer or temporal key.
+        The generator follows the restriction. (It also refused the rank column beside a `rn <= k`
+        filter, until [#106](https://github.com/clast-project/dbsp-net/issues/106).)
       - Errors that every engine raises: CAST overflow into a DECIMAL, and INTEGER overflow (since
         the reference oracle's fix 3). `SIGN(NaN)` was one until
         [#24](https://github.com/clast-project/dbsp-net/issues/24) was decided (2026-12-10): SIGN

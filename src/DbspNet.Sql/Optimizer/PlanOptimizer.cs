@@ -130,8 +130,9 @@ public static class PlanOptimizer
         // subtree below each is optimized.
         var withOptChildren = plan switch
         {
-            // Not optimized, inputs included.
-            PartitionedRankPlan or TemporalFilterPlan => plan,
+            // Not optimized, inputs included; except a rank over a TOP-K's rows (#106), so that reading
+            // the rank beside its cut costs the TOP-K's input none of its rewrites.
+            PartitionedRankPlan { Input: not PartitionedTopKPlan } or TemporalFilterPlan => plan,
 
             // ScanPlan / CteScanPlan are leaves of MapChildren (a CTE body was already optimized at
             // its defining site, or we skip it to avoid breaking sharing). So is RecursiveCtePlan:

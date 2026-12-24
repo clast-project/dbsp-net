@@ -88,6 +88,34 @@ public class RankTopKTests
         ("eq2",
             "WITH r AS (SELECT id, p, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o, id) AS rn FROM t) " +
             "SELECT id, p FROM r WHERE rn = 2", 1, 1, true),
+
+        // The rank read beside the filter in the query over the derived table: by star, by name, in an
+        // expression, a residual, a GROUP BY, a window, under a semi-join (#106). The resolver forms these
+        // TOP-Ks, so the batch oracle reads each as the same query over a CTE, which ranks every row.
+        ("outer_star1",
+            "SELECT * FROM (SELECT p, v, RANK() OVER (PARTITION BY p ORDER BY o) AS r " +
+            "FROM t) AS q WHERE r <= 1", 0, 0, true),
+        ("outer_qstar2",
+            "SELECT q.* FROM (SELECT p, v, RANK() OVER (PARTITION BY p ORDER BY o) AS r " +
+            "FROM t) AS q WHERE r <= 2", 1, 1, true),
+        ("outer_innerstar",
+            "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o DESC, id, v) AS r " +
+            "FROM t) AS q WHERE r <= 2 AND v > 0", 1, 1, true),
+        ("outer_named",
+            "SELECT p, v, r FROM (SELECT p, v, DENSE_RANK() OVER (PARTITION BY p ORDER BY o) AS r " +
+            "FROM t) AS q WHERE r < 3", 1, 1, true),
+        ("outer_expr",
+            "SELECT p, r * 10 + 1 AS e FROM (SELECT p, v, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o DESC, id, v) AS r " +
+            "FROM t) AS q WHERE 3 >= r AND r <> 2", 1, 1, true),
+        ("outer_grouped",
+            "SELECT r, COUNT(*) AS n FROM (SELECT p, v, DENSE_RANK() OVER (PARTITION BY p ORDER BY o) AS r " +
+            "FROM t) AS q WHERE r <= 2 GROUP BY r", 1, 1, true),
+        ("outer_windowed",
+            "SELECT p, v, SUM(r) OVER (PARTITION BY v) AS s FROM (SELECT p, v, DENSE_RANK() OVER (PARTITION BY p ORDER BY o) AS r " +
+            "FROM t) AS q WHERE r <= 2", 1, 1, true),
+        ("outer_semijoin",
+            "SELECT * FROM (SELECT p, r1.v, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o DESC, id, v) AS r, id " +
+            "FROM t AS r1) AS q WHERE r <= 2 AND id IN (SELECT k FROM d)", 1, 1, true),
     ];
 
     private static string[] Program(IEnumerable<string>? names = null)
@@ -243,10 +271,23 @@ public class RankTopKTests
 
         return string.Join(" / ", names.Select(n =>
         {
-            var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(Views.Single(v => v.Name == n).Query))).Query;
+            var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(OverCte(Views.Single(v => v.Name == n))))).Query;
             var result = BatchPlanEvaluator.Evaluate(plan, new BatchEvalContext(tables, new Dictionary<CteRef, ZSet<StructuralRow, Z64>>()));
             return n + ": " + Rows(result, plan.Schema.Count);
         }));
+    }
+
+    // An "outer_" view with its derived table q spelled as a CTE; any other view as it is.
+    private static string OverCte((string Name, string Query, int RanksOn, int RanksOff, bool Batch) v)
+    {
+        if (!v.Name.StartsWith("outer_", StringComparison.Ordinal))
+        {
+            return v.Query;
+        }
+
+        var from = v.Query.IndexOf("FROM (", StringComparison.Ordinal);
+        var end = v.Query.IndexOf(") AS q WHERE", StringComparison.Ordinal);
+        return $"WITH q AS ({v.Query[(from + 6)..end]}) {v.Query[..from]}FROM q{v.Query[(end + 6)..]}";
     }
 
     private static int Count(RootCircuit circuit, string view, string prefix) =>
@@ -315,6 +356,10 @@ public class RankTopKTests
             var rewritten = v.RanksOn < v.RanksOff || v.Name is "le2" or "dense" or "global";
             var topKsOff = Count(off.Circuit, v.Name, "PartitionedTopK");
             Assert.Equal(topKsOff + (rewritten ? 1 : 0), Count(on.Circuit, v.Name, "PartitionedTopK"));
+            if (v.Name.StartsWith("outer_", StringComparison.Ordinal))
+            {
+                Assert.Equal(1, topKsOff);
+            }
         }
     }
 

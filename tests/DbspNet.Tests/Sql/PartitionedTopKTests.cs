@@ -14,8 +14,8 @@ namespace DbspNet.Tests.Sql;
 /// <c>DENSE_RANK</c> in the incremental filter pattern
 /// <c>… OVER (PARTITION BY p ORDER BY o) &lt;= k</c>. Behavioural tests run on
 /// both compiler paths (<c>typed: true</c> = typed-row fast path, <c>false</c> =
-/// structural fallback via a non-default codec). The rank value is never part of
-/// the output, so assertions check per-partition <em>membership</em> and
+/// structural fallback via a non-default codec). The rank value is part of the
+/// output only where the query reads it, so most assertions check per-partition <em>membership</em> and
 /// multiplicity; row order is unobservable in a Z-set.
 /// </summary>
 public class PartitionedTopKTests
@@ -164,21 +164,28 @@ public class PartitionedTopKTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void RowNumber_SelectStar_ExcludesRankColumn(bool typed)
+    public void SelectStar_IncludesRankColumn(bool typed)
     {
-        // SELECT * over the windowed derived table yields only the data columns —
-        // the rank alias is not part of the output (a 3-column row would not match).
-        var q = Compile(Emp,
-            "SELECT * FROM (SELECT dept, sal, ROW_NUMBER() OVER " +
-            "(PARTITION BY dept ORDER BY sal DESC) AS rn FROM emp) s WHERE rn <= 1", typed);
-        q.Table("emp").Insert(1, 100);
-        q.Table("emp").Insert(1, 90);
-        q.Table("emp").Insert(2, 40);
-        q.Step();
+        // #106: the star used to leave the rank out without an error.
+        const string inner = "(SELECT g, v, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM a) q";
+        foreach (var sql in new[]
+        {
+            $"SELECT * FROM {inner} WHERE r <= 1",
+            $"SELECT q.* FROM {inner} WHERE r <= 1 AND v > 0",
+            "SELECT * FROM (SELECT *, RANK() OVER (PARTITION BY g ORDER BY v) AS r FROM a) q WHERE r <= 1",
+            $"SELECT g, v, r FROM {inner} WHERE r <= 1",
+        })
+        {
+            var q = Compile("CREATE TABLE a (g INT, v INT)", sql, typed);
+            q.Table("a").Insert(1, 5);
+            q.Table("a").Insert(1, 6);
+            q.Table("a").Insert(2, 7);
+            q.Step();
 
-        Assert.Equal(2, q.Current.Count);
-        Assert.Equal(1, WeightOf(q.Current, 1, 100));
-        Assert.Equal(1, WeightOf(q.Current, 2, 40));
+            Assert.Equal(2, q.Current.Count);
+            Assert.Equal(1, WeightOf(q.Current, 1, 5, 1L));
+            Assert.Equal(1, WeightOf(q.Current, 2, 7, 1L));
+        }
     }
 
     [Theory]
@@ -291,11 +298,92 @@ public class PartitionedTopKTests
 
     // ---- Reject everything outside the supported TOP-K pattern ---------------
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SelectStar_ScalarSubqueryInTheInnerList_RankKeepsItsPlace(bool typed)
+    {
+        var q = Compile(Emp,
+            "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY sal DESC) AS rn, " +
+            "(SELECT MAX(sal) FROM emp) AS m FROM emp) s WHERE rn <= 2", typed);
+        q.Table("emp").Insert(1, 100);
+        q.Table("emp").Insert(1, 90);
+        q.Table("emp").Insert(1, 80);
+        q.Table("emp").Insert(2, 40);
+        q.Step();
+
+        Assert.Equal(3, q.Current.Count);
+        Assert.Equal(1, WeightOf(q.Current, 1, 100, 1L, 100));
+        Assert.Equal(1, WeightOf(q.Current, 1, 90, 2L, 100));
+        Assert.Equal(1, WeightOf(q.Current, 2, 40, 1L, 100));
+    }
+
+    // The cut is in the plan as resolved, not left to the optimizer: ROW_NUMBER would otherwise give
+    // each of the 2^40 copies its own row.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SelectStar_HeavyRow_IsCutBeforeItIsNumbered(bool typed)
+    {
+        var q = Compile(Emp,
+            "SELECT * FROM (SELECT dept, sal, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY sal) AS rn " +
+            "FROM emp) s WHERE rn <= 2 AND sal IN (SELECT sal FROM emp)", typed);
+        q.Table("emp").Push([([1, 5], 1L << 40)]);
+        q.Step();
+
+        Assert.Equal(2, q.Current.Count);
+        Assert.Equal(1, WeightOf(q.Current, 1, 5, 1L));
+        Assert.Equal(1, WeightOf(q.Current, 1, 5, 2L));
+    }
+
+    // A subquery isn't searched for reads of the rank, so a correlated reference to it needs one outside.
     [Fact]
-    public void Rejects_SelectingTheRankColumn() =>
+    public void CorrelatedReferenceToTheRank_NeedsTheRankReadOutsideTheSubquery()
+    {
+        const string rest = " FROM (SELECT dept, sal, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY sal) AS rn FROM emp) s " +
+            "WHERE rn <= 2 AND EXISTS (SELECT 1 FROM emp b WHERE b.dept = s.rn)";
+        Assert.Throws<ResolveException>(() => Resolve(Emp, "SELECT dept" + rest));
+
+        var q = Compile(Emp, "SELECT *" + rest, typed: false);
+        q.Table("emp").Insert(1, 10);
+        q.Table("emp").Insert(1, 20);
+        q.Step();
+        Assert.Equal(1, q.Current.Count);
+        Assert.Equal(1, WeightOf(q.Current, 1, 10, 1L));
+    }
+
+    // Reading the rank costs the TOP-K's input none of its rewrites: a WHERE in the ranked subquery
+    // still goes below its join.
+    [Theory]
+    [InlineData("dept, sal")]
+    [InlineData("*")]
+    public void Optimizer_PushesTheInnerFilterBelowTheJoin(string select)
+    {
+        var resolver = new Resolver(new Catalog());
+        resolver.Resolve(Parser.ParseStatement(Emp));
+        var plan = DbspNet.Sql.Optimizer.PlanOptimizer.Optimize(((SelectPlan)resolver.Resolve(Parser.ParseStatement(
+            $"SELECT {select} FROM (SELECT a.dept, a.sal, ROW_NUMBER() OVER (PARTITION BY a.dept ORDER BY a.sal) AS rn " +
+            "FROM emp a JOIN emp b ON a.dept = b.dept WHERE b.sal > 5) s WHERE rn <= 2"))).Query);
+
+        var join = plan;
+        while (join is not JoinPlan)
+        {
+            Assert.IsNotType<FilterPlan>(join);
+            join = join switch
+            {
+                ProjectPlan p => p.Input,
+                PartitionedRankPlan r => r.Input,
+                PartitionedTopKPlan t => t.Input,
+                _ => throw new InvalidOperationException(join.GetType().Name),
+            };
+        }
+    }
+
+    [Fact]
+    public void Rejects_StarWhereTheRankAliasRepeatsAColumn() =>
         Assert.Throws<ResolveException>(() => Resolve(Emp,
-            "SELECT dept, rn FROM (SELECT dept, sal, ROW_NUMBER() OVER " +
-            "(PARTITION BY dept ORDER BY sal) AS rn FROM emp) s WHERE rn <= 2"));
+            "SELECT * FROM (SELECT dept, sal, ROW_NUMBER() OVER " +
+            "(PARTITION BY dept ORDER BY sal) AS sal FROM emp) s WHERE sal <= 2"));
 
     [Fact]
     public void Rejects_UnsupportedWindowFunction() =>
