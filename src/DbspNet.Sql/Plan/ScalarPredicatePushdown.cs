@@ -290,30 +290,20 @@ internal static class ScalarPredicatePushdown
 
         /// <summary>Whether a projection the predicate would fuse with may raise. That covers a correlated
         /// scalar's EmptyValue too: it is the subquery's top projection over constants.</summary>
-        public bool ScalarMayRaise(int column)
+        public bool ScalarMayRaise(int column) =>
+            ProjectionMayRaise(Subquery(column), [IsCorrelated(column) ? _correlated[column - FirstScalar].ScalarColumnIndex : 0]);
+
+        // Follows the columns down to what computes them. The optimizer moves a filter below a projection, so
+        // the projections on both sides of it fuse. Nothing fuses across another node; a CTE or view
+        // reference, which may be compiled in place, is below SingleRowGuard's join.
+        private static bool ProjectionMayRaise(LogicalPlan plan, HashSet<int> columns) => plan switch
         {
-            var at = IsCorrelated(column) ? _correlated[column - FirstScalar].ScalarColumnIndex : 0;
-            var plan = Subquery(column);
-            while (plan is ProjectPlan p)
-            {
-                var item = p.Projections[at].Expression;
-                if (!CannotRaise(item))
-                {
-                    return true;
-                }
-
-                if (item is not ResolvedColumn c)
-                {
-                    // Computed without error from columns that may themselves be projections that raise.
-                    return p.Input is ProjectPlan;
-                }
-
-                at = c.Index;
-                plan = p.Input;
-            }
-
-            return false;
-        }
+            FilterPlan f => ProjectionMayRaise(f.Input, columns),
+            ProjectPlan p => columns.Any(c => !CannotRaise(p.Projections[c].Expression))
+                || ProjectionMayRaise(
+                    p.Input, columns.SelectMany(c => ExpressionRewriter.CollectColumnIndices(p.Projections[c].Expression)).ToHashSet()),
+            _ => false,
+        };
 
         /// <summary><paramref name="e"/>, which reads only scalar columns, with each replaced.</summary>
         public ResolvedExpression Substitute(ResolvedExpression e, Func<ResolvedColumn, ResolvedExpression> with) =>

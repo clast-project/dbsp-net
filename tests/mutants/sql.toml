@@ -1159,6 +1159,15 @@ replace = "columns.Count < 0 &&"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
 expect  = "killed"
 
+# The optimizer moves a filter below a projection, and the projections around it fuse.
+[[mutant]]
+id      = "scalar-predicate-error-hidden-below-a-filter"
+file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
+find    = "FilterPlan f => ProjectionMayRaise(f.Input, columns),"
+replace = "FilterPlan => false,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
+expect  = "killed"
+
 # Signed scalar rows cancel once mapped to one boolean.
 [[mutant]]
 id      = "scalar-predicate-merges-signed-rows"

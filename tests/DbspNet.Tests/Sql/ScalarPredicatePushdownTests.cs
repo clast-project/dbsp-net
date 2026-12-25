@@ -275,6 +275,12 @@ public class ScalarPredicatePushdownTests
     [InlineData("SELECT id, TRUE OR COALESCE((SELECT 1 / COUNT(*) FROM i), 0) > 0 AS b FROM o")]
     [InlineData("SELECT id, TRY_CAST((SELECT 1 / COUNT(*) FROM i) AS INT) IS NULL AS b FROM o")]
     [InlineData("SELECT id, (SELECT 1 / COUNT(*) FROM i) > 0 AS b FROM o")]
+    [InlineData("SELECT id, COALESCE(TRUE, (SELECT x.s FROM (SELECT 1 / COUNT(*) AS s FROM i) x) > 0) AS b FROM o")]
+    [InlineData("SELECT id, COALESCE(TRUE, (SELECT x.s FROM (SELECT 1 / COUNT(*) AS s FROM i) x WHERE TRUE) > 0) AS b FROM o")]
+    [InlineData("SELECT id, COALESCE(TRUE, (SELECT COALESCE(x.s, 0) FROM (SELECT 1 / COUNT(*) AS s FROM i) x WHERE TRUE) > 0) AS b FROM o")]
+    [InlineData("SELECT id, COALESCE(TRUE, (SELECT x.s FROM (SELECT 1 / c.n AS s, c.n FROM (SELECT COUNT(*) AS n FROM i) c) x WHERE x.n < 5) > 0) AS b FROM o")]
+    [InlineData("WITH c AS (SELECT 1 / COUNT(*) AS s FROM i) SELECT id, COALESCE(TRUE, (SELECT c.s FROM c) > 0) AS b FROM o")]
+    [InlineData("SELECT id, COALESCE(TRUE, (SELECT a.s FROM a) > 0) AS b FROM o")]
     [InlineData("SELECT id, COALESCE(TRUE, (SELECT 1 / COUNT(*) FROM i WHERE i.g = o.g) > 0) AS b FROM o")]
     [InlineData("SELECT id, (SELECT 1 / COUNT(*) FROM i WHERE i.g = o.g) > 0 AS b FROM o")]
     public void AScalarThatRaises_StillRaises(string query)
@@ -282,7 +288,9 @@ public class ScalarPredicatePushdownTests
         foreach (var typed in new[] { false, true })
         {
             var p = SqlProgram.Compile(
-                [.. Tables, "CREATE VIEW v AS " + query], Output, options: new CompileOptions { TypeEligibleProgramViews = typed });
+                [.. Tables, "CREATE VIEW a AS SELECT 1 / COUNT(*) AS s FROM i", "CREATE VIEW v AS " + query],
+                Output,
+                options: new CompileOptions { TypeEligibleProgramViews = typed });
             p.Table("o").Push(Outer());
             Assert.ThrowsAny<Exception>(p.Step);
         }
