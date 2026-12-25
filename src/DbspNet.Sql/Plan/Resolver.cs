@@ -74,19 +74,16 @@ public sealed class Resolver
         /// Set for the nullable-operand <c>IN</c> / <c>NOT IN</c> 3VL path in
         /// non-WHERE positions. When non-<c>null</c>,
         /// <see cref="BuildBooleanSubqueryRef"/> emits a full <c>CASE</c> using
-        /// <see cref="CountColumnIndex"/> as the match count plus the total /
-        /// null counts below; the probe expression is needed for the
+        /// <see cref="CountColumnIndex"/> as the match count plus the status
+        /// below; the probe expression is needed for the
         /// <c>probe IS NULL → NULL</c> arm. <c>null</c> on the EXISTS and
         /// NOT-NULL-operand fast paths, which use the plain
         /// <c>COALESCE(count, 0) &gt; 0</c> comparison.
         /// </summary>
         public ResolvedExpression? NullableProbe { get; init; }
 
-        /// <summary>Per-group total row count (empty-subquery detection). Nullable path only.</summary>
-        public int TotalCountColumnIndex { get; init; }
-
-        /// <summary>Per-group count of NULL subquery values. Nullable path only.</summary>
-        public int NullCountColumnIndex { get; init; }
+        /// <summary>The group's <see cref="SubqueryStatus"/>. Nullable path only.</summary>
+        public int StatusColumnIndex { get; init; }
     }
 
     // ---------- DDL ----------
@@ -3780,13 +3777,11 @@ public sealed class Resolver
         // For NOT IN with nullable probe or nullable subquery column, SQL
         // 3VL says the row drops when probe is NULL OR (no match found AND
         // any value in the subquery is NULL). The anti-semi-join handles
-        // "no match found"; the rest is layered via LayerNullCountAndFilter:
-        // it appends a hidden per-correlation-group null-count column,
-        // then filters on probe IS NOT NULL AND (null_count IS NULL OR = 0).
+        // "no match found"; LayerStatusAndFilter layers the rest.
         if (isq.IsNegated
             && (probe.Type.Nullable || decorrelated.Schema[probeInnerIndex].Type.Nullable))
         {
-            plan = LayerNullCountAndFilter(plan, decorrelated, correlationKeys, probe, probeInnerIndex);
+            plan = LayerStatusAndFilter(plan, decorrelated, correlationKeys, probe);
         }
 
         var equiKeys = new List<SemiJoinEqui>(correlationKeys.Count + 1)
@@ -3799,50 +3794,148 @@ public sealed class Resolver
     }
 
     /// <summary>
-    /// For nullable-operand <c>NOT IN (subquery)</c>: layer two hidden count columns onto
-    /// <paramref name="plan"/> (per correlation group when correlated, one global value when
-    /// uncorrelated): the subquery's rows, and its rows whose value is NULL. Then add a
+    /// What a nullable <c>IN</c> / <c>NOT IN</c> needs to know of the subquery's rows (of the correlation
+    /// group, or all of them) beside whether one matches: the values of the hidden column
+    /// <see cref="LayerSubqueryStatus"/> layers. A group with no rows reads NULL there, which means
+    /// <see cref="Empty"/>.
+    /// </summary>
+    private static class SubqueryStatus
+    {
+        /// <summary>No rows (the row count is 0).</summary>
+        public const long Empty = 0;
+
+        /// <summary>Rows, and a NULL count of 0.</summary>
+        public const long NoNulls = 1;
+
+        /// <summary>Rows, and a positive NULL count.</summary>
+        public const long HasNulls = 2;
+
+        /// <summary>Rows, and a negative NULL count: signed inputs only. The WHERE form asks whether the
+        /// NULL count is 0 and the CASE of the other positions whether it is positive, so neither
+        /// <see cref="NoNulls"/> nor <see cref="HasNulls"/> would do for both.</summary>
+        public const long NegativeNulls = 3;
+    }
+
+    /// <summary>
+    /// For nullable-operand <c>NOT IN (subquery)</c> in WHERE: layer the subquery's
+    /// <see cref="SubqueryStatus"/> onto <paramref name="plan"/>, then add a
     /// <see cref="FilterPlan"/> that enforces SQL three-valued semantics on what the anti-join
     /// keeps (a row with no match): over an empty subquery <c>NOT IN</c> is TRUE whatever the probe,
     /// so the row stays; otherwise it drops when the probe is NULL or the subquery holds a NULL.
     /// </summary>
-    /// <remarks>
-    /// Each count is an aggregate <c>COUNT(*)</c> over the decorrelated subquery (the second filtered
-    /// to value-is-NULL rows), grouped by the correlation columns, or with no group key when
-    /// uncorrelated. Each is layered through the <see cref="ScalarSubqueryJoinPlan"/> /
-    /// <see cref="CorrelatedScalarSubqueryJoinPlan"/> machinery, so the appended column is nullable
-    /// (the LEFT JOIN null-pad covers correlation groups with no inner rows), and a NULL count means
-    /// zero.
-    /// </remarks>
-    private static LogicalPlan LayerNullCountAndFilter(
+    private static LogicalPlan LayerStatusAndFilter(
         LogicalPlan plan,
         LogicalPlan decorrelated,
         IReadOnlyList<SemiJoinEqui> correlationKeys,
-        ResolvedExpression probe,
-        int probeInnerIndex)
+        ResolvedExpression probe)
     {
-        var valueType = decorrelated.Schema[probeInnerIndex].Type;
-        var valueColRef = new ResolvedColumn(probeInnerIndex, valueType);
-        var isNullPred = new ResolvedIsNull(valueColRef, Negated: false, new SqlBooleanType(false));
-        plan = LayerGroupCount(plan, decorrelated, correlationKeys, "$subcnt", out var totalCol);
-        plan = LayerGroupCount(plan, new FilterPlan(decorrelated, isNullPred), correlationKeys, "$nullcnt", out var nullCountCol);
+        plan = LayerSubqueryStatus(plan, decorrelated, correlationKeys, out var status);
 
-        // (total IS NULL OR total = 0) OR (probe IS NOT NULL AND (null_count IS NULL OR null_count = 0))
+        // status IS NULL OR status = Empty OR (probe IS NOT NULL AND status = NoNulls)
         var boolNonNull = new SqlBooleanType(false);
         var boolNullable = new SqlBooleanType(true);
-        ResolvedExpression probeNotNull = new ResolvedIsNull(probe, Negated: true, boolNonNull);
         ResolvedExpression filter = new ResolvedBinary(
             BinaryOperator.Or,
-            IsNullOrZero(totalCol),
-            new ResolvedBinary(BinaryOperator.And, probeNotNull, IsNullOrZero(nullCountCol), boolNullable),
+            new ResolvedBinary(
+                BinaryOperator.Or,
+                new ResolvedIsNull(status, Negated: false, boolNonNull),
+                StatusIs(SubqueryStatus.Empty),
+                boolNullable),
+            new ResolvedBinary(
+                BinaryOperator.And,
+                new ResolvedIsNull(probe, Negated: true, boolNonNull),
+                StatusIs(SubqueryStatus.NoNulls),
+                boolNullable),
             boolNullable);
         return new FilterPlan(plan, filter);
 
-        ResolvedExpression IsNullOrZero(ResolvedColumn count) => new ResolvedBinary(
-            BinaryOperator.Or,
-            new ResolvedIsNull(count, Negated: false, boolNonNull),
-            new ResolvedBinary(BinaryOperator.Equal, count, new ResolvedLiteral(LiteralKind.Integer, 0L, new SqlBigintType(false)), boolNullable),
-            boolNullable);
+        ResolvedExpression StatusIs(long value) =>
+            new ResolvedBinary(BinaryOperator.Equal, status, BigintLiteral(value), boolNullable);
+    }
+
+    private static ResolvedLiteral BigintLiteral(long value) =>
+        new(LiteralKind.Integer, value, new SqlBigintType(false));
+
+    /// <summary>
+    /// Layer the <see cref="SubqueryStatus"/> of <paramref name="decorrelated"/>, whose last column is the
+    /// subquery's value, as a hidden nullable BIGINT column at the end of <paramref name="plan"/>'s schema:
+    /// per correlation group, or one global value when <paramref name="correlationKeys"/> is empty.
+    /// <paramref name="column"/> refers to it.
+    /// </summary>
+    /// <remarks>
+    /// One aggregate computes <c>COUNT(*)</c> and <c>COUNT(value)</c>, whose difference is the NULL count,
+    /// also under signed inputs. One column rather than two, because each layered join keeps its own copy
+    /// of the outer rows (issue #164). The status rather than the counts, for the reason in
+    /// <see cref="SignOfCount"/>.
+    /// </remarks>
+    private static LogicalPlan LayerSubqueryStatus(
+        LogicalPlan plan,
+        LogicalPlan decorrelated,
+        IReadOnlyList<SemiJoinEqui> correlationKeys,
+        out ResolvedColumn column)
+    {
+        var countType = new SqlBigintType(false);
+        var keyCount = correlationKeys.Count;
+        var groupKeys = new List<ResolvedExpression>(keyCount);
+        var keyColumns = new List<SchemaColumn>(keyCount);
+        var items = new List<ProjectionItem>(keyCount + 1);
+        var inputs = new List<ProjectionItem>(keyCount + 1);
+        for (var i = 0; i < keyCount; i++)
+        {
+            var k = correlationKeys[i];
+            var key = new SchemaColumn("__status_corr_" + i, k.Type);
+            inputs.Add(new ProjectionItem(new ResolvedColumn(k.InnerColumnIndex, decorrelated.Schema[k.InnerColumnIndex].Type), key.Name, null));
+            groupKeys.Add(new ResolvedColumn(i, k.Type));
+            keyColumns.Add(key);
+            items.Add(new ProjectionItem(new ResolvedColumn(i, k.Type), key.Name, null));
+        }
+
+        // The value as TRUE or NULL, all that COUNT needs of it. The aggregate keeps its input and rescans a
+        // group it touches: with the value itself, a tick cost as much as the group has distinct values.
+        var valueIndex = decorrelated.Schema.Count - 1;
+        var value = new ResolvedColumn(valueIndex, decorrelated.Schema[valueIndex].Type);
+        var presentType = new SqlBooleanType(true);
+        var present = new ResolvedCaseWhen(
+            [new ResolvedCaseClause(
+                new ResolvedIsNull(value, Negated: true, new SqlBooleanType(false)),
+                new ResolvedLiteral(LiteralKind.Boolean, true, new SqlBooleanType(false)))],
+            new ResolvedLiteral(LiteralKind.Null, null, presentType),
+            presentType);
+        inputs.Add(new ProjectionItem(present, "__present", null));
+        var counts = new AggregatePlan(
+            new ProjectPlan(decorrelated, inputs, new Schema([.. keyColumns, new SchemaColumn("__present", presentType)])),
+            groupKeys,
+            [
+                new AggregateCall(AggregateKind.CountStar, Argument: null, countType),
+                new AggregateCall(AggregateKind.Count, new ResolvedColumn(keyCount, presentType), countType),
+            ],
+            new Schema([.. keyColumns, new SchemaColumn("__rows", countType), new SchemaColumn("__values", countType)]));
+
+        var rows = new ResolvedColumn(keyCount, countType);
+        var values = new ResolvedColumn(keyCount + 1, countType);
+        var boolean = new SqlBooleanType(false);
+
+        // Never NULL here, but declared so: the typed LEFT JOIN cannot pad a NOT NULL column.
+        var statusType = countType.WithNullable(true);
+        var status = new ResolvedCaseWhen(
+            [
+                new ResolvedCaseClause(new ResolvedBinary(BinaryOperator.Equal, rows, BigintLiteral(0), boolean), BigintLiteral(SubqueryStatus.Empty)),
+                new ResolvedCaseClause(new ResolvedBinary(BinaryOperator.Equal, rows, values, boolean), BigintLiteral(SubqueryStatus.NoNulls)),
+                new ResolvedCaseClause(new ResolvedBinary(BinaryOperator.Greater, rows, values, boolean), BigintLiteral(SubqueryStatus.HasNulls)),
+            ],
+            BigintLiteral(SubqueryStatus.NegativeNulls),
+            statusType);
+        items.Add(new ProjectionItem(status, "__status", null));
+        var statusPlan = new ProjectPlan(counts, items, new Schema([.. keyColumns, new SchemaColumn("__status", statusType)]));
+
+        // The uncorrelated ScalarSubqueryJoinPlan takes a single-column subquery (no group keys); the
+        // correlated one reads the last column of [__status_corr_0..N, __status].
+        column = new ResolvedColumn(plan.Schema.Count, statusType);
+        var augmentedSchema = plan.Schema.Concat(
+            new Schema([new SchemaColumn($"$status{plan.Schema.Count}", statusType)]));
+        return keyCount > 0
+            ? new CorrelatedScalarSubqueryJoinPlan(plan, statusPlan, correlationKeys, keyCount, augmentedSchema)
+            : new ScalarSubqueryJoinPlan(plan, new List<LogicalPlan> { statusPlan }, augmentedSchema);
     }
 
     /// <summary>
@@ -3864,43 +3957,6 @@ public sealed class Resolver
         }
 
         return new ProjectPlan(counts, items, counts.Schema);
-    }
-
-    /// <summary>
-    /// Layer the sign of <c>COUNT(*)</c> of <paramref name="source"/> (per correlation group, or globally when
-    /// <paramref name="correlationKeys"/> is empty) as a hidden nullable BIGINT column at the end of
-    /// <paramref name="plan"/>'s schema; <paramref name="column"/> refers to it.
-    /// </summary>
-    private static LogicalPlan LayerGroupCount(
-        LogicalPlan plan,
-        LogicalPlan source,
-        IReadOnlyList<SemiJoinEqui> correlationKeys,
-        string namePrefix,
-        out ResolvedColumn column)
-    {
-        var groupKeys = new List<ResolvedExpression>(correlationKeys.Count);
-        var groupKeyCols = new List<SchemaColumn>(correlationKeys.Count);
-        for (var i = 0; i < correlationKeys.Count; i++)
-        {
-            var k = correlationKeys[i];
-            groupKeys.Add(new ResolvedColumn(k.InnerColumnIndex, k.Type));
-            groupKeyCols.Add(new SchemaColumn("__null_corr_" + i, k.Type));
-        }
-
-        var countType = new SqlBigintType(false);
-        var aggSchemaCols = new List<SchemaColumn>(groupKeyCols) { new SchemaColumn("__count", countType) };
-        var countPlan = SignOfCount(new AggregatePlan(
-            source, groupKeys, [new AggregateCall(AggregateKind.CountStar, Argument: null, countType)], new Schema(aggSchemaCols)));
-
-        // The uncorrelated ScalarSubqueryJoinPlan takes a single-column subquery (no group keys); the
-        // correlated one reads the last column of [__null_corr_0..N, __count].
-        var hiddenColType = countType.WithNullable(true);
-        var augmentedSchema = plan.Schema.Concat(
-            new Schema([new SchemaColumn($"{namePrefix}{plan.Schema.Count}", hiddenColType)]));
-        column = new ResolvedColumn(plan.Schema.Count, hiddenColType);
-        return correlationKeys.Count > 0
-            ? new CorrelatedScalarSubqueryJoinPlan(plan, countPlan, correlationKeys, countPlan.Schema.Count - 1, augmentedSchema)
-            : new ScalarSubqueryJoinPlan(plan, new List<LogicalPlan> { countPlan }, augmentedSchema);
     }
 
     /// <summary>
@@ -4692,7 +4748,7 @@ public sealed class Resolver
             // nor the subquery column can be NULL, IN/NOT IN are two-valued and
             // the plain match-count comparison suffices (fast path). Otherwise
             // SQL three-valued logic can produce NULL, which a count comparison
-            // can't express — layer total / null counts and emit a CASE.
+            // can't express — layer the subquery's status and emit a CASE.
             var probeSub = ResolveQuery(isq.Subquery.Query, cteScope, outerSchema: plan.Schema);
             if (probeSub.Schema.Count != 1)
             {
@@ -4711,14 +4767,14 @@ public sealed class Resolver
 
             plan = LayerBooleanSubqueryCount(plan, cteScope, isq.Subquery,
                 probe: probe, isNegated: false, out var matchIdx);
-            plan = LayerBooleanSubqueryCount(plan, cteScope, isq.Subquery,
-                probe: null, isNegated: false, out var totalIdx);
-            plan = LayerNullCountColumn(plan, cteScope, isq.Subquery, out var nullIdx);
+
+            // The match count only appended a column, so probeSub's outer references still hold.
+            var (decorrelated, correlationKeys) = DecorrelateSubqueryPlan(probeSub, plan.Schema);
+            plan = LayerSubqueryStatus(plan, decorrelated, correlationKeys, out var status);
             inMap[isq] = new BooleanSubqueryBinding(matchIdx, isq.IsNegated)
             {
                 NullableProbe = probe,
-                TotalCountColumnIndex = totalIdx,
-                NullCountColumnIndex = nullIdx,
+                StatusColumnIndex = status.Index,
             };
         }
 
@@ -4747,8 +4803,8 @@ public sealed class Resolver
                 $"IN (subquery) requires exactly 1 subquery column; got {subPlan.Schema.Count}");
         }
 
-        // Nullable operands are handled by the caller layering extra total /
-        // null count columns and emitting a full 3VL CASE; this method just
+        // Nullable operands are handled by the caller layering a status
+        // column and emitting a full 3VL CASE; this method just
         // produces the per-(correlation,value)-group match count. NULL probe
         // keys and NULL subquery values never equi-join, so the match count
         // correctly excludes them (the CASE then resolves their 3VL outcome).
@@ -4834,72 +4890,6 @@ public sealed class Resolver
     }
 
     /// <summary>
-    /// Layer a hidden per-correlation-group count of <em>NULL subquery
-    /// values</em> onto <paramref name="plan"/>, returning its column index.
-    /// Used by the nullable-operand non-WHERE <c>IN</c> / <c>NOT IN</c> 3VL
-    /// path: a non-matching probe whose subquery group contains a NULL value
-    /// yields UNKNOWN rather than FALSE. Mirrors the aggregation half of
-    /// <see cref="LayerNullCountAndFilter"/> (the WHERE path) but appends a
-    /// column instead of filtering. The appended column is nullable: empty
-    /// correlation groups null-pad through the LEFT-JOIN layering, and
-    /// <see cref="BuildBooleanSubqueryRef"/> reads it as <c>COALESCE(_, 0)</c>.
-    /// </summary>
-    private LogicalPlan LayerNullCountColumn(
-        LogicalPlan plan,
-        IReadOnlyDictionary<string, CteRef> cteScope,
-        SubqueryExpression subquery,
-        out int nullCountColIndex)
-    {
-        var subPlan = ResolveQuery(subquery.Query, cteScope, outerSchema: plan.Schema);
-        var (decorrelated, correlationKeys) = DecorrelateSubqueryPlan(subPlan, plan.Schema);
-
-        // Filter the decorrelated subquery to rows whose value column is NULL.
-        var valueIndex = decorrelated.Schema.Count - 1;
-        var valueType = decorrelated.Schema[valueIndex].Type;
-        var isNullPred = new ResolvedIsNull(
-            new ResolvedColumn(valueIndex, valueType), Negated: false, new SqlBooleanType(false));
-        LogicalPlan nullsOnly = new FilterPlan(decorrelated, isNullPred);
-
-        // COUNT(*) grouped by the correlation columns (none → single global count).
-        var groupKeys = new List<ResolvedExpression>(correlationKeys.Count);
-        var groupKeyCols = new List<SchemaColumn>(correlationKeys.Count);
-        for (var i = 0; i < correlationKeys.Count; i++)
-        {
-            var k = correlationKeys[i];
-            groupKeys.Add(new ResolvedColumn(k.InnerColumnIndex, k.Type));
-            groupKeyCols.Add(new SchemaColumn("__nin_corr_" + i, k.Type));
-        }
-
-        var countType = new SqlBigintType(false);
-        var aggregates = new List<AggregateCall>
-        {
-            new AggregateCall(AggregateKind.CountStar, Argument: null, countType),
-        };
-
-        var aggCols = new List<SchemaColumn>(groupKeyCols.Count + 1);
-        aggCols.AddRange(groupKeyCols);
-        aggCols.Add(new SchemaColumn("__nin_null_count", countType));
-        var nullCountPlan = SignOfCount(new AggregatePlan(
-            nullsOnly, groupKeys, aggregates, new Schema(aggCols)));
-
-        var hiddenColType = countType.WithNullable(true);
-        var hiddenColName = $"$nincnt{plan.Schema.Count}";
-        var augmentedSchema = plan.Schema.Concat(
-            new Schema([new SchemaColumn(hiddenColName, hiddenColType)]));
-        nullCountColIndex = plan.Schema.Count;
-
-        if (correlationKeys.Count > 0)
-        {
-            var scalarIdx = nullCountPlan.Schema.Count - 1;
-            return new CorrelatedScalarSubqueryJoinPlan(
-                plan, nullCountPlan, correlationKeys, scalarIdx, augmentedSchema);
-        }
-
-        return new ScalarSubqueryJoinPlan(
-            plan, new List<LogicalPlan> { nullCountPlan }, augmentedSchema);
-    }
-
-    /// <summary>
     /// Build a single AST-keyed substitution dictionary from the per-AST
     /// EXISTS / IN binding maps. <see cref="ResolveScalarExpression"/>
     /// consults this dictionary at the top of its dispatch to short-circuit
@@ -4958,14 +4948,14 @@ public sealed class Resolver
 
     /// <summary>
     /// Build the full SQL three-valued <c>IN</c> result for a nullable-operand
-    /// subquery in a non-WHERE position, as a <c>CASE</c> over the three
-    /// hidden count columns (match / total / null), then negate for
+    /// subquery in a non-WHERE position, as a <c>CASE</c> over the hidden
+    /// match count and <see cref="SubqueryStatus"/> columns, then negate for
     /// <c>NOT IN</c>:
     /// <code>
     ///   CASE WHEN COALESCE(match, 0) > 0 THEN TRUE   -- a value equals the probe
-    ///        WHEN COALESCE(total, 0) = 0 THEN FALSE  -- empty subquery group
+    ///        WHEN COALESCE(status, 0) = 0 THEN FALSE -- empty subquery group
     ///        WHEN probe IS NULL          THEN NULL   -- NULL probe vs non-empty
-    ///        WHEN COALESCE(null,  0) > 0 THEN NULL   -- no match, but a NULL value
+    ///        WHEN COALESCE(status, 0) = 2 THEN NULL  -- no match, but a NULL value
     ///        ELSE FALSE END                          -- no match, no NULLs
     /// </code>
     /// <c>NOT IN</c> wraps this in <c>NOT(...)</c>; three-valued NOT maps
@@ -4983,11 +4973,11 @@ public sealed class Resolver
 
         var clauses = new List<ResolvedCaseClause>
         {
-            new ResolvedCaseClause(CountCompare(bind.CountColumnIndex, BinaryOperator.Greater), trueLit),
-            new ResolvedCaseClause(CountCompare(bind.TotalCountColumnIndex, BinaryOperator.Equal), falseLit),
+            new ResolvedCaseClause(Compare(bind.CountColumnIndex, BinaryOperator.Greater, 0), trueLit),
+            new ResolvedCaseClause(Compare(bind.StatusColumnIndex, BinaryOperator.Equal, SubqueryStatus.Empty), falseLit),
             new ResolvedCaseClause(
                 new ResolvedIsNull(bind.NullableProbe!, Negated: false, boolNonNull), nullLit),
-            new ResolvedCaseClause(CountCompare(bind.NullCountColumnIndex, BinaryOperator.Greater), nullLit),
+            new ResolvedCaseClause(Compare(bind.StatusColumnIndex, BinaryOperator.Equal, SubqueryStatus.HasNulls), nullLit),
         };
 
         ResolvedExpression positive = new ResolvedCaseWhen(clauses, falseLit, boolNullable);
@@ -4995,16 +4985,13 @@ public sealed class Resolver
             ? new ResolvedUnary(UnaryOperator.Not, positive, boolNullable)
             : positive;
 
-        // COALESCE(countCol, 0) <op> 0 — a definite boolean over a nullable count.
-        static ResolvedExpression CountCompare(int countColIndex, BinaryOperator op)
+        // COALESCE(column, 0) <op> value — a definite boolean over a nullable hidden column.
+        static ResolvedExpression Compare(int columnIndex, BinaryOperator op, long value)
         {
-            var countNullable = new SqlBigintType(true);
-            var countNotNull = new SqlBigintType(false);
-            var countCol = new ResolvedColumn(countColIndex, countNullable);
-            var zero = new ResolvedLiteral(LiteralKind.Integer, 0L, countNotNull);
+            var column = new ResolvedColumn(columnIndex, new SqlBigintType(true));
             var coalesced = new ResolvedFunctionCall(
-                "coalesce", new List<ResolvedExpression> { countCol, zero }, countNotNull);
-            return new ResolvedBinary(op, coalesced, zero, new SqlBooleanType(false));
+                "coalesce", new List<ResolvedExpression> { column, BigintLiteral(0) }, new SqlBigintType(false));
+            return new ResolvedBinary(op, coalesced, BigintLiteral(value), new SqlBooleanType(false));
         }
     }
 
@@ -6564,17 +6551,16 @@ public sealed class Resolver
 
     /// <summary>
     /// A column a subquery layers onto the FROM plan for the expressions that read it, never for
-    /// <c>SELECT *</c>: a scalar subquery's value (<c>$sub</c>), the counts of a nullable
-    /// <c>NOT IN</c> in WHERE (<c>$subcnt</c>, <c>$nullcnt</c>, <see cref="LayerNullCountAndFilter"/>),
-    /// and the match and NULL counts of an <c>IN</c> or <c>EXISTS</c> in the select list
-    /// (<c>$bcount</c>, <c>$nincnt</c>). Unqualified, unlike every column a FROM item gives.
+    /// <c>SELECT *</c>: a scalar subquery's value (<c>$sub</c>), the match count of an
+    /// <c>IN</c> or <c>EXISTS</c> outside WHERE's top-level AND (<c>$bcount</c>), and the status of a nullable
+    /// <c>IN</c> or <c>NOT IN</c> (<c>$status</c>, <see cref="LayerSubqueryStatus"/>). Unqualified,
+    /// unlike every column a FROM item gives.
     /// </summary>
     private static bool IsHiddenSubqueryColumn(SchemaColumn c) =>
         c.Qualifier is null
         && (c.Name.StartsWith("$sub", StringComparison.Ordinal)
-            || c.Name.StartsWith("$nullcnt", StringComparison.Ordinal)
-            || c.Name.StartsWith("$bcount", StringComparison.Ordinal)
-            || c.Name.StartsWith("$nincnt", StringComparison.Ordinal));
+            || c.Name.StartsWith("$status", StringComparison.Ordinal)
+            || c.Name.StartsWith("$bcount", StringComparison.Ordinal));
 
     /// <summary>The keys of a GROUP BY with each integer literal replaced by the expression of the select
     /// item it numbers, counted from 1 after the stars are expanded. An integer literal is a position

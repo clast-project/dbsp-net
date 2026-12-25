@@ -1063,6 +1063,72 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HiddenCountSignTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# A nullable IN / NOT IN joins one status column (Resolver.LayerSubqueryStatus, #164).
+
+# Rows that are all NULL are not an empty subquery.
+[[mutant]]
+id      = "subquery-status-empty-by-values"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "BinaryOperator.Equal, rows, BigintLiteral(0), boolean"
+replace = "BinaryOperator.Equal, values, BigintLiteral(0), boolean"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SubqueryStatusTests"
+expect  = "killed"
+
+# Signed inputs only: a row count of -1 is not an empty subquery.
+[[mutant]]
+id      = "subquery-status-negative-rows-empty"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "BinaryOperator.Equal, rows, BigintLiteral(0), boolean"
+replace = "BinaryOperator.LessEqual, rows, BigintLiteral(0), boolean"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SubqueryStatusTests"
+expect  = "killed"
+
+# Signed inputs only: a negative NULL count is not a zero one, which NOT IN in WHERE tells apart...
+[[mutant]]
+id      = "subquery-status-negative-nulls-as-none"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "BigintLiteral(SubqueryStatus.NegativeNulls),"
+replace = "BigintLiteral(SubqueryStatus.NoNulls),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SubqueryStatusTests"
+expect  = "killed"
+
+# ...nor a positive one, which IN in the select list tells apart.
+[[mutant]]
+id      = "subquery-status-negative-nulls-as-some"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "BigintLiteral(SubqueryStatus.NegativeNulls),"
+replace = "BigintLiteral(SubqueryStatus.HasNulls),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SubqueryStatusTests"
+expect  = "killed"
+
+# A correlation group with no rows reads NULL, and NOT IN over it is TRUE.
+[[mutant]]
+id      = "subquery-status-null-group-dropped"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "new ResolvedIsNull(status, Negated: false, boolNonNull),"
+replace = "new ResolvedIsNull(status, Negated: true, boolNonNull),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SubqueryStatusTests"
+expect  = "killed"
+
+# Declared NOT NULL, the status join has no typed form.
+[[mutant]]
+id      = "subquery-status-declared-not-null"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "var statusType = countType.WithNullable(true);"
+replace = "var statusType = countType;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SubqueryStatusTests"
+expect  = "killed"
+
+# Right answers, but the aggregate keeps every distinct value and a tick rescans them.
+[[mutant]]
+id      = "subquery-status-counts-the-value"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "inputs.Add(new ProjectionItem(present, \"__present\", null));"
+replace = "inputs.Add(new ProjectionItem(present.Type.Nullable ? (ResolvedExpression)value : present, \"__present\", null));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SubqueryStatusTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # A predicate over scalar subqueries that reads no outer column runs in the subquery
 # (Plan/ScalarPredicatePushdown.cs, #165).
 
@@ -1198,12 +1264,12 @@ expect  = "killed"
 # ---------------------------------------------------------------------------------------------
 # SELECT * and the subquery columns (Plan/Resolver.cs)
 
-# SELECT * leaves out the counts a nullable NOT IN in WHERE layers...
+# SELECT * leaves out the status a nullable NOT IN layers...
 [[mutant]]
-id      = "star-expands-not-in-null-count"
+id      = "star-expands-not-in-status"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "|| c.Name.StartsWith(\"$nullcnt\", StringComparison.Ordinal)"
-replace = "|| c.Name.StartsWith(\"$nullcnt\", StringComparison.Ordinal) && c.Qualifier is not null"
+find    = "|| c.Name.StartsWith(\"$status\", StringComparison.Ordinal)"
+replace = "|| c.Name.StartsWith(\"$status\", StringComparison.Ordinal) && c.Qualifier is not null"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
 expect  = "killed"
 
