@@ -61,6 +61,11 @@ public sealed class StepFaultInjectionTests : IDisposable
             "CREATE VIEW fj AS SELECT t.k AS k, t.v AS v, u.w AS w FROM t FULL OUTER JOIN u ON t.k = u.k",
             "CREATE VIEW un AS SELECT k FROM t UNION SELECT k FROM u",
         ]),
+        new("scalar_filter", TU,
+        [
+            "CREATE VIEW sf AS SELECT k, v FROM t WHERE v > (SELECT COUNT(*) FROM u)",
+            "CREATE VIEW sfc AS SELECT k, v FROM t WHERE v > (SELECT COUNT(*) FROM u WHERE u.k = t.k)",
+        ]),
         new("windows", ["CREATE TABLE t (k INT NOT NULL, g INT NOT NULL, v DOUBLE NOT NULL)"],
         [
             "CREATE VIEW wagg AS SELECT k, g, SUM(v) OVER (PARTITION BY g ORDER BY k) AS rs FROM t",

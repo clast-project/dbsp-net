@@ -58,6 +58,20 @@ public class HiddenCountSignTests
     [MemberData(nameof(Queries))]
     public void ACountThatStaysNonZero_ReEmitsNoOuterRows(string query)
     {
+        // Apart from the join, the filter lets the stats see every outer row the join emits.
+        ScalarFilterFoldMode.Enabled = false;
+        try
+        {
+            ReEmitsNoOuterRows(query);
+        }
+        finally
+        {
+            ScalarFilterFoldMode.Enabled = true;
+        }
+    }
+
+    private static void ReEmitsNoOuterRows(string query)
+    {
         string[] program = [.. Tables, "CREATE VIEW v AS " + query];
         List<(object?[], long)> loaded =
             [([1, 0, 1], 1), ([1, 0, 1], 1), ([1, 1, 1], 1), ([null, 0, 1], 1), ([null, 0, 1], 1), ([null, 1, 1], 1)];

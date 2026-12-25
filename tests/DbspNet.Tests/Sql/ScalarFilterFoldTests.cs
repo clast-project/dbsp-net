@@ -1,0 +1,382 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Globalization;
+using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
+using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Stateful;
+using DbspNet.Core.Operators.Stateful.Blocks;
+using DbspNet.Persistence;
+using DbspNet.Persistence.IO;
+using DbspNet.Sql.Compiler;
+
+namespace DbspNet.Tests.Sql;
+
+/// <summary>
+/// A filter and projection over a scalar subquery's join run inside the join (<see cref="FilteredScalarJoinOp"/>,
+/// issue #165). Answers are computed here from the raw rows, tick by tick, over random tables with NULLs, scalars
+/// that become empty, deletes and re-inserts, and predicates that raise.
+/// </summary>
+public class ScalarFilterFoldTests
+{
+    public sealed record Outer(long Id, long? K, long? Amt);
+
+    public sealed record Inner(long Id, long? K, long? Qty);
+
+    /// <summary>One query and its answer: the value shown for an outer row that passes, else no value. Throws
+    /// where SQL raises.</summary>
+    private sealed record Case(string Sql, Func<Outer, IReadOnlyList<Inner>, (bool Passes, long? Shown)> Answer, bool Raises = false, bool KeysMatch = false);
+
+    private static long? Sum(IEnumerable<Inner> rows)
+    {
+        var values = rows.Where(r => r.Qty is not null).Select(r => r.Qty!.Value).ToList();
+        return values.Count == 0 ? null : values.Sum();
+    }
+
+    private static IEnumerable<Inner> Matching(Outer o, IReadOnlyList<Inner> i) => i.Where(r => r.K is not null && r.K == o.K);
+
+    private const string From = "SELECT o.id, o.amt FROM o WHERE ";
+
+    private static Case Filter(string where, Func<Outer, IReadOnlyList<Inner>, bool> passes, bool raises = false, bool keysMatch = false) =>
+        new(From + where, (o, i) => (passes(o, i), o.Amt), raises, keysMatch);
+
+    private static readonly Dictionary<string, Case> Cases = new(StringComparer.Ordinal)
+    {
+        ["gt"] = Filter("o.amt * 3 > (SELECT SUM(i.qty) FROM i)", (o, i) => o.Amt * 3 > Sum(i)),
+        ["eq"] = Filter("o.amt = (SELECT MAX(i.qty) FROM i)", (o, i) => o.Amt is { } a && a == i.Max(r => r.Qty)),
+        ["no_row"] = Filter("o.amt > (SELECT SUM(i.qty) FROM i HAVING COUNT(*) > 2)", (o, i) => i.Count > 2 && o.Amt > Sum(i)),
+        ["is_null"] = Filter("(SELECT SUM(i.qty) FROM i) IS NULL OR o.amt > (SELECT SUM(i.qty) FROM i)", (o, i) => Sum(i) is null || o.Amt > Sum(i)),
+        ["or"] = Filter("o.amt + (SELECT SUM(i.qty) FROM i) > 3 OR o.k = 1", (o, i) => o.Amt + Sum(i) > 3 || o.K == 1),
+        ["and"] = Filter("o.k = 1 AND o.amt > (SELECT SUM(i.qty) FROM i)", (o, i) => o.K == 1 && o.Amt > Sum(i)),
+        ["between_two"] = Filter(
+            "o.amt >= (SELECT MIN(i.qty) FROM i) AND o.amt <= (SELECT MAX(i.qty) FROM i)", (o, i) => o.Amt >= i.Min(r => r.Qty) && o.Amt <= i.Max(r => r.Qty)),
+        ["corr"] = Filter("o.amt * 2 > (SELECT SUM(i.qty) FROM i WHERE i.k = o.k)", (o, i) => o.Amt * 2 > Sum(Matching(o, i))),
+        ["corr_count"] = Filter("o.amt > (SELECT COUNT(*) FROM i WHERE i.k = o.k)", (o, i) => o.Amt > Matching(o, i).LongCount()),
+        ["corr_and_not"] = Filter(
+            "o.amt > (SELECT COUNT(*) FROM i WHERE i.k = o.k) AND o.amt < (SELECT SUM(i.qty) FROM i)",
+            (o, i) => o.Amt > Matching(o, i).LongCount() && o.Amt < Sum(i)),
+
+        // The filter sits above a derived table's projection.
+        ["computed"] = new(
+            "SELECT x.id, x.a + 1 AS amt FROM (SELECT o.id, o.amt * 2 AS a FROM o) x WHERE x.a > (SELECT SUM(i.qty) FROM i)",
+            (o, i) => (o.Amt * 2 > Sum(i), (o.Amt * 2) + 1)),
+        ["raise_outer"] = Filter("12 / o.amt > (SELECT SUM(i.qty) FROM i)", (o, i) => (o.Amt is { } a ? 12 / a : null) > Sum(i), raises: true),
+        ["raise_scalar"] = Filter("o.amt > 12 / (SELECT COUNT(*) FROM i)", (o, i) => 12 / i.Count is var t && o.Amt > t, raises: true),
+        ["raise_pair"] = Filter(
+            "12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) > 2", (o, i) => (o.Amt + i.Count - 4 is { } d ? 12 / d : null) > 2, raises: true),
+        ["raise_empty"] = Filter(
+            "o.amt > (SELECT 12 / COUNT(*) FROM i WHERE i.k = o.k)", (o, i) => 12 / Matching(o, i).LongCount() is var t && o.Amt > t, raises: true, keysMatch: true),
+        ["raise_select"] = new(
+            "SELECT o.id, 12 / o.amt AS amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i)",
+            (o, i) => o.Amt > Sum(i) ? (true, 12 / o.Amt) : (false, null), Raises: true),
+    };
+
+    public static TheoryData<string> Names => [.. Cases.Keys];
+
+    private static readonly HashSet<string> Output = ["v"];
+
+    private static string[] Program(string view) =>
+    [
+        "CREATE TABLE o (id BIGINT NOT NULL, k BIGINT, amt BIGINT)",
+        "CREATE TABLE i (id BIGINT NOT NULL, k BIGINT, qty BIGINT)",
+        "CREATE VIEW v AS " + view,
+    ];
+
+    /// <summary>A tick's changes and the view after it; no view when the step must raise.</summary>
+    private sealed record Tick(List<(object?[], long)> O, List<(object?[], long)> I, string? View);
+
+    private static string Show(IEnumerable<(long Id, long? Shown)> rows) =>
+        string.Join(" ", rows.Select(r => $"{r.Id}:{r.Shown?.ToString(CultureInfo.InvariantCulture) ?? "NULL"}").Order(StringComparer.Ordinal));
+
+    private static string Show(ZSet<StructuralRow, Z64> view)
+    {
+        Assert.All(view, e => Assert.Equal(1, e.Value.Value));
+        return Show(view.Select(e => ((long)e.Key[0]!, (long?)e.Key[1])));
+    }
+
+    // Up to the first tick that must raise.
+    private static List<Tick> Ticks(Case c, int seed)
+    {
+        var rng = new Random(seed);
+        var (outer, inner) = (new List<Outer>(), new List<Inner>());
+        long id = 0;
+        long? Key() => !c.KeysMatch && rng.Next(6) == 0 ? null : rng.Next(3);
+        long? Amount(int lo, int hi) => rng.Next(6) == 0 ? null : rng.Next(lo, hi);
+        long? Amt() => Amount(-6, 7) is { } a ? (c.Raises && a == 0 && rng.Next(40) > 0 ? 1 : a) : null;
+        var ticks = new List<Tick>();
+        for (var t = 0; t < 30; t++)
+        {
+            var (to, ti) = (new List<(object?[], long)>(), new List<(object?[], long)>());
+            void O(Outer o, long w)
+            {
+                to.Add(([o.Id, o.K, o.Amt], w));
+                if (w > 0)
+                {
+                    outer.Add(o);
+                }
+                else
+                {
+                    outer.Remove(o);
+                }
+            }
+
+            void I(Inner i, long w)
+            {
+                ti.Add(([i.Id, i.K, i.Qty], w));
+                if (w > 0)
+                {
+                    inner.Add(i);
+                }
+                else
+                {
+                    inner.Remove(i);
+                }
+            }
+
+            for (var n = rng.Next(t == 0 ? 20 : 4); n > 0; n--)
+            {
+                O(new Outer(id++, Key(), Amt()), 1);
+            }
+
+            for (var n = rng.Next(3); n > 0 && outer.Count > 0; n--)
+            {
+                O(outer[rng.Next(outer.Count)], -1);
+            }
+
+            for (var n = rng.Next(t == 0 ? 12 : 3) + (c.KeysMatch && t == 0 ? 12 : 0); n > 0; n--)
+            {
+                I(new Inner(id++, Key(), Amount(-3, 5)), 1);
+            }
+
+            for (var n = rng.Next(12) == 0 ? inner.Count : rng.Next(3); n > 0 && inner.Count > 0; n--)
+            {
+                I(inner[rng.Next(inner.Count)], -1);
+            }
+
+            string? view = null;
+            try
+            {
+                view = Show(outer.Select(o => (o.Id, Answer: c.Answer(o, inner))).Where(r => r.Answer.Passes).Select(r => (r.Id, r.Answer.Shown)));
+            }
+            catch (DivideByZeroException)
+            {
+            }
+
+            ticks.Add(new Tick(to, ti, view));
+            if (view is null)
+            {
+                break;
+            }
+        }
+
+        return ticks;
+    }
+
+    // A program of any worker count (0: serial).
+    private sealed class Run(string[] sql, int workers, CompileOptions? options = null) : IDisposable
+    {
+        private readonly CompiledProgram? _serial = workers == 0 ? SqlProgram.Compile(sql, Output, ArrowSqlSnapshotCodecs.Instance, options) : null;
+        private readonly ParallelCompiledProgram? _parallel = workers == 0 ? null
+            : SqlProgram.TryCompileParallel(sql, Output, workers, out var p, ArrowSqlSnapshotCodecs.Instance, options) ? p
+            : throw new InvalidOperationException("does not compile in parallel");
+
+        public IReadOnlyList<RootCircuit> Circuits => _serial is null ? _parallel!.Circuit.Replicas : [_serial.Circuit];
+
+        public CompiledProgram Serial => _serial!;
+
+        public ParallelCompiledProgram Parallel => _parallel!;
+
+        public List<FilteredScalarJoinOp> Folds => [.. Circuits[0].Operators.OfType<FilteredScalarJoinOp>()];
+
+        public string Step(List<(object?[], long)> o, List<(object?[], long)> i)
+        {
+            if (_serial is not null)
+            {
+                _serial.Table("o").Push(o);
+                _serial.Table("i").Push(i);
+                _serial.Step();
+                return Show(_serial.Outputs["v"].CurrentView);
+            }
+
+            _parallel!.Table("o").Push(o);
+            _parallel.Table("i").Push(i);
+            _parallel.Step();
+            return Show(_parallel.Outputs["v"].CurrentView);
+        }
+
+        public void Dispose() => _parallel?.Dispose();
+    }
+
+    private static void Check(Case c, int seed, int workers)
+    {
+        using var run = new Run(Program(c.Sql), workers);
+        Assert.Single(run.Folds);
+        var t = 0;
+        foreach (var tick in Ticks(c, seed))
+        {
+            if (tick.View is null)
+            {
+                var error = Assert.ThrowsAny<Exception>(() => run.Step(tick.O, tick.I));
+                Assert.Contains(nameof(DivideByZeroException), error.ToString(), StringComparison.Ordinal);
+                return;
+            }
+
+            Assert.True(tick.View == run.Step(tick.O, tick.I), $"seed {seed}, W={workers}, tick {t}: the view must be [{tick.View}]");
+            t++;
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Names))]
+    public void MatchesTheAnswerFromTheRows(string name)
+    {
+        for (var seed = 0; seed < 25; seed++)
+        {
+            foreach (var workers in new[] { 0, 1, 3 })
+            {
+                Check(Cases[name], seed, workers);
+            }
+        }
+    }
+
+    /// <summary>The same with small block runs, so rows and their deletes wait in several levels; with managed
+    /// traces; and with every delta written as blocks.</summary>
+    [Theory]
+    [MemberData(nameof(Names))]
+    public void MatchesTheAnswerFromTheRows_OnEveryTrace(string name)
+    {
+        for (var seed = 100; seed < 110; seed++)
+        {
+            using (TraceBlocksMode.Use(join: true, freezeEntries: 3, blockEntries: 2))
+            {
+                Check(Cases[name], seed, 0);
+            }
+
+            using (TraceBlocksMode.Use(join: false))
+            {
+                Check(Cases[name], seed, 0);
+            }
+
+            using (SpillSettings.UseStepSpill(0))
+            {
+                Check(Cases[name], seed, 2);
+            }
+        }
+    }
+
+    /// <summary>A row that would pass the new scalar and then raise in the projection, deleted in the tick the
+    /// scalar moves, is in no view: the step does not raise.</summary>
+    [Fact]
+    public void AProjectionError_OfADeletedRow_IsNotRaised()
+    {
+        using var run = new Run(Program(Cases["raise_select"].Sql), 0);
+        Assert.Equal("1:2", run.Step([([0L, 1L, 0L], 1), ([1L, 1L, 5L], 1)], [([2L, 1L, 1L], 1)]));
+        Assert.Equal("1:2", run.Step([([0L, 1L, 0L], -1)], [([3L, 1L, -2L], 1)]));
+    }
+
+    /// <summary>The same for the filter: 4 - 4 with the new count, for a row that goes as the count moves.</summary>
+    [Fact]
+    public void AFilterError_OfADeletedRow_IsNotRaised()
+    {
+        using var run = new Run(Program(Cases["raise_pair"].Sql), 0);
+        Assert.Equal("1:7", run.Step([([0L, 1L, 2L], 1), ([1L, 1L, 7L], 1)], [([2L, 1L, 1L], 1)]));
+        Assert.Equal(string.Empty, run.Step([([0L, 1L, 2L], -1)], [([3L, 1L, 1L], 1)]));
+    }
+
+    /// <summary>A move emits the rows whose answer changes, and builds none of the others.</summary>
+    [Theory]
+    [InlineData("SELECT o.id, o.amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i)")]
+    [InlineData("SELECT o.id, o.amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i WHERE i.k = o.k)")]
+    public void AMove_EmitsOnlyTheRowsThatChange(string sql)
+    {
+        using var run = new Run(Program(sql), 0);
+        run.Step([.. Enumerable.Range(0, 1000).Select(n => (new object?[] { (long)n, 1L, (long)n }, 1L))], [([0L, 1L, 500L], 1)]);
+        Assert.Equal(0, run.Folds[0].ScannedRows);
+        var view = run.Step([], [([1L, 1L, 3L], 1)]);
+        Assert.Equal(496, view.Split(' ').Length);
+        Assert.Equal(1000, run.Folds[0].ScannedRows);
+        Assert.InRange(run.Circuits[0].CollectStats().Max(s => s.LastOutputRows), 3, 3);
+    }
+
+    /// <summary>What stays a join and a filter: a view that shows the scalar, or no filter.</summary>
+    [Theory]
+    [InlineData("SELECT o.id, (SELECT SUM(i.qty) FROM i) AS amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i)")]
+    [InlineData("SELECT o.id, (SELECT SUM(i.qty) FROM i) AS amt FROM o")]
+    [InlineData("WITH x AS (SELECT o.id, o.amt, (SELECT SUM(i.qty) FROM i) AS s FROM o) SELECT a.id, a.s AS amt FROM x a WHERE a.amt > a.s")]
+    public void AShownScalar_IsNotFolded(string sql)
+    {
+        var (o, i) = (new List<(object?[], long)> { ([1L, 1L, 5L], 1), ([2L, 1L, 2L], 1) }, new List<(object?[], long)> { ([1L, 1L, 3L], 1) });
+        using var run = new Run(Program(sql), 0);
+        var first = run.Step(o, i);
+        Assert.Contains("1:3", first, StringComparison.Ordinal);
+        Assert.Contains("1:4", run.Step([], [([2L, 1L, 1L], 1)]), StringComparison.Ordinal);
+        Assert.Empty(run.Folds);
+    }
+
+    /// <summary>The spine traces keep their own join.</summary>
+    [Fact]
+    public void Spine_KeepsItsJoin()
+    {
+        using var run = new Run(Program(Cases["gt"].Sql), 0, new CompileOptions { TraceFamily = TraceFamily.Spine });
+        Assert.Empty(run.Folds);
+    }
+
+    /// <summary>Under signed inputs a scalar can be several rows whose weights cancel, which the operator, reading
+    /// one row, would get wrong. An aggregate is always one row.</summary>
+    [Fact]
+    public void SignedInputs_FoldOnlyAScalarThatIsOneRow()
+    {
+        SignedInputsMode.Enabled = true;
+        try
+        {
+            using var rows = new Run(Program("SELECT o.id, o.amt FROM o WHERE o.amt > (SELECT i.qty FROM i)"), 0);
+            Assert.Empty(rows.Folds);
+            Assert.Equal(string.Empty, rows.Step([([1L, 1L, 5L], 1)], [([1L, 1L, 1L], 1), ([2L, 1L, 2L], -1)]));
+            using var sum = new Run(Program(Cases["gt"].Sql), 0);
+            Assert.Single(sum.Folds);
+        }
+        finally
+        {
+            SignedInputsMode.Reset();
+        }
+    }
+
+    /// <summary>A checkpoint restores, at the same worker count and re-sharded to another.</summary>
+    [Theory]
+    [InlineData("gt", 2, 2)]
+    [InlineData("gt", 2, 3)]
+    [InlineData("gt", 4, 2)]
+    [InlineData("corr_count", 2, 2)]
+    [InlineData("corr_count", 2, 3)]
+    [InlineData("corr_count", 4, 2)]
+    [InlineData("between_two", 3, 2)]
+    public async Task ACheckpoint_GoesOn(string name, int from, int to)
+    {
+        for (var seed = 0; seed < 5; seed++)
+        {
+            var ticks = Ticks(Cases[name], seed);
+            var fs = new InMemoryTableFileSystem();
+            using (var before = new Run(Program(Cases[name].Sql), from))
+            {
+                foreach (var tick in ticks.Take(12))
+                {
+                    Assert.Equal(tick.View, before.Step(tick.O, tick.I));
+                }
+
+                await ParallelSnapshot.WriteAsync(before.Parallel.Circuit, fs);
+            }
+
+            using var after = new Run(Program(Cases[name].Sql), to);
+            if (from != to)
+            {
+                await ParallelReshard.RewriteAsync(fs, after.Parallel);
+            }
+
+            await ParallelSnapshot.ReadAsync(after.Parallel.Circuit, fs);
+            foreach (var tick in ticks.Skip(12))
+            {
+                Assert.Equal(tick.View, after.Step(tick.O, tick.I));
+            }
+        }
+    }
+}

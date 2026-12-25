@@ -326,6 +326,56 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalLeftJo
 expect  = "killed"
 
 [[mutant]]
+id      = "filtered-scalar-join-scans-with-the-wrong-sign"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''op.Emit(output, after ? weight : Z64.Negate(weight));'''
+replace = '''op.Emit(output, weight);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-errors-swallowed"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''_errors.ThrowIfAny();'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-new-rows-see-the-old-scalar"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''if (Passes(now, w))'''
+replace = '''if (Passes(was, w))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-empty-value-is-null"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''return _empty();'''
+replace = '''return null;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-filter-error-not-held"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''_errors.Defer((_row.Outer, scalar), weight, Z64.One, e);
+            return false;'''
+replace = '''throw;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "filtered-scalar-join-projection-error-not-held"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''_errors.Defer(_row.Outer, weight, Z64.One, e);
+            return;'''
+replace = '''throw;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+[[mutant]]
 id      = "left-join-residual-error-swallowed"
 file    = "src/DbspNet.Core/Operators/Stateful/IncrementalLeftJoinOp.cs"
 find    = "_residualErrors.ThrowIfAny();"
