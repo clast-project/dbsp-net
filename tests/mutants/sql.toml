@@ -1159,15 +1159,6 @@ replace = "columns.Count < 0 &&"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
 expect  = "killed"
 
-# The value over no rows raises where a row is padded.
-[[mutant]]
-id      = "scalar-predicate-hides-the-empty-values-error"
-file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
-find    = "layer.EmptyValue is { } empty && !CannotRaise(empty)"
-replace = "layer.EmptyValue is { } empty && at > 0 && !CannotRaise(empty)"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
-expect  = "killed"
-
 # Signed scalar rows cancel once mapped to one boolean.
 [[mutant]]
 id      = "scalar-predicate-merges-signed-rows"

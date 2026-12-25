@@ -288,21 +288,11 @@ internal static class ScalarPredicatePushdown
         public LogicalPlan Subquery(int column) =>
             IsCorrelated(column) ? _correlated[column - FirstScalar].Subquery : _uncorrelated[column - FirstUncorrelated];
 
-        /// <summary>Whether a projection the predicate would fuse with, or the value over no rows, may raise.</summary>
+        /// <summary>Whether a projection the predicate would fuse with may raise. That covers a correlated
+        /// scalar's EmptyValue too: it is the subquery's top projection over constants.</summary>
         public bool ScalarMayRaise(int column)
         {
-            var at = 0;
-            if (IsCorrelated(column))
-            {
-                var layer = _correlated[column - FirstScalar];
-                if (layer.EmptyValue is { } empty && !CannotRaise(empty))
-                {
-                    return true;
-                }
-
-                at = layer.ScalarColumnIndex;
-            }
-
+            var at = IsCorrelated(column) ? _correlated[column - FirstScalar].ScalarColumnIndex : 0;
             var plan = Subquery(column);
             while (plan is ProjectPlan p)
             {
