@@ -97,7 +97,7 @@ internal sealed class RowStream : IDisposable
     }
 
     /// <summary>Set when a merged stream of sources not in hash order found a negative count (the workers' rows must
-    /// then be summed), or a summed count past a long. Batches built before it may have been written: the caller
+    /// then be summed), or a summed count past a long, either way. Batches built before it may have been written: the caller
     /// abandons them and writes the view whole.</summary>
     public bool Refused { get; private set; }
 
@@ -197,15 +197,18 @@ internal sealed class RowStream : IDisposable
             if (_groupNext < _group.Count)
             {
                 var (summed, total) = _group[_groupNext++];
-                if (total <= 0)
-                {
-                    continue;
-                }
 
-                if (total > long.MaxValue)
+                // A sum past a long either way refuses before one not positive is dropped: the whole write's sum
+                // (ZSetBuilder) rejects it too, so a streamed write must not commit without it.
+                if (total > long.MaxValue || total < long.MinValue)
                 {
                     Refused = true;
                     return false;
+                }
+
+                if (total <= 0)
+                {
+                    continue;
                 }
 
                 (_carry, _carryLeft, _carryBytes) = (summed, (long)total, RowArrow.RowBytes(_sql, summed));

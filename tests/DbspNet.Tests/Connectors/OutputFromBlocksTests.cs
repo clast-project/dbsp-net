@@ -272,7 +272,7 @@ public sealed class OutputFromBlocksTests : IDisposable
     /// Issue #150: entries of one hash that several workers hold are summed across them, so a worker's negative count
     /// meets the others' for the same row: a row cancelled across workers is absent, one at +2 and -1 is written once,
     /// one only negative is dropped, and rows colliding on the hash are summed apart. Nothing refuses, batches still
-    /// come in hash order, and each entry written is one holding its row. A sum past a long refuses.
+    /// come in hash order, and each entry written is one holding its row. A sum past a long either way refuses.
     /// </summary>
     [Fact]
     public void AStream_SumsEqualRowsAcrossTheWorkers()
@@ -316,9 +316,12 @@ public sealed class OutputFromBlocksTests : IDisposable
         }
 
         var (x, _) = OutputByRowsTests.HashCollision();
-        using var overflow = DbspNet.Persistence.Blocks.ViewStream.Open(arrow, [Shard([new(x, long.MaxValue)]), Shard([new(x, 1)])])!;
-        Assert.Null(overflow.Next());
-        Assert.True(overflow.Refused);
+        foreach (var (a, b) in new[] { (long.MaxValue, 1L), (long.MinValue, -1L) })
+        {
+            using var overflow = DbspNet.Persistence.Blocks.ViewStream.Open(arrow, [Shard([new(x, a)]), Shard([new(x, b)])])!;
+            Assert.Null(overflow.Next());
+            Assert.True(overflow.Refused, $"{a} + {b}");
+        }
     }
 
     /// <summary>

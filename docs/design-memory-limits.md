@@ -1506,8 +1506,9 @@ are adjacent:
 - **`RowStream`:** when every source enumerates in hash order (`hashOrdered`), a row whose hash the next queued head
   shares starts a group: every queued head of that hash is taken (each source's next row is queued, so a colliding row
   of the same source joins too), equal rows summed (`Equals`; a source holds each row once). The group's rows are taken
-  in turn; a sum that is not positive is dropped (as W=1 drops a negative count), and one past a long refuses, leaving it to the whole
-  write as before. A row no other head shares passes as before: one compare per row.
+  in turn. A sum past a long either way refuses first, leaving it to the whole write, whose sum (`ZSetBuilder`) rejects
+  it too (review: a sum below `long.MinValue` must not be dropped as merely not positive). Otherwise a sum that is not
+  positive is dropped (as W=1 drops a negative count). A row no other head shares passes as before: one compare per row.
 - **The sources.** `EnumerateView` is not hash-ordered: a blocked view returns its cached set when one is held, and a
   managed view its dictionary. `ParallelProgramOutput.ShardViewsInHashOrder` reads each worker's runs
   (`BlockedIndexedTrace.StreamRows`, the order the trace sorts by, `row.GetHashCode()`), or is null unless every worker's
@@ -1515,7 +1516,7 @@ are adjacent:
   which still refuses a negative count.
 - **`ViewStream`:** the same group over block entries, as `StreamEntries` sums a worker's runs: the entries of a shared
   hash are decoded (`Key`) only to compare, and the first entry of each equal set stands for its sum. A negative count no
-  longer refuses; a block of another layout and a sum past a long still do.
+  longer refuses; a block of another layout and a sum past a long either way still do.
 
 **Cost.** The default mode pays one priority-queue peek and compare per row; a group (a hash collision, or the same row
 on several workers) also decodes and compares its few rows. The block stream decodes nothing for unshared hashes. No
@@ -1527,11 +1528,12 @@ before.
 
 **Tests.** `ARowStream_OverSourcesInHashOrder_SumsEqualRowsAcrossThem` and `AStream_SumsEqualRowsAcrossTheWorkers` (three
 sources: rows cancelled across two, +2 and -1, one worker only, only negative, two rows colliding on the hash; batches of
-7; hash order kept; a sum past a long refuses; the same sources not in hash order still refuse).
+7; hash order kept; a sum past a long refuses, above or below; the same sources not in hash order still refuse).
 `AParallelViewWithANegativeCountOnAWorker_StreamsItsFullWrites` (W=3, Incremental and Truncate, three batches): a view
 whose workers hold negative counts streams from blocks and by rows with no refusal, managed views still refuse at their
 first batch, and every arm leaves the whole-view call's table. Mutants `rows-hash-group-*`, `rows-sum-overflow-*`,
-`rows-writer-not-hash-ordered`, `stream-hash-group-*`, `stream-sum-overflow-*` in `tests/mutants/memory.toml`.
+`rows-negative-overflow-dropped`, `rows-writer-not-hash-ordered`, `stream-hash-group-*`, `stream-sum-overflow-*`,
+`stream-negative-overflow-dropped` in `tests/mutants/memory.toml`.
 
 **Verified.** Default suite and forced suite (6784 passed each, 1 skipped); `run_mutants.py --check`. The mutant run
 took every mutant on `RowStream.cs`, `ViewArrow.cs` and `FullViewWriter.cs` (the 11 new ones, and the old ones on the

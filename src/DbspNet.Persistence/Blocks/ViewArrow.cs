@@ -138,7 +138,7 @@ internal sealed class ViewStream : IDisposable
     }
 
     /// <summary>Set when the view turned out not to be readable this way: a block is not an in-memory body of the
-    /// expected layout, or a row's count summed across the workers passes a long. Batches built before it may have
+    /// expected layout, or a row's count summed across the workers passes a long, either way. Batches built before it may have
     /// been written: the caller abandons them and writes by rows.</summary>
     public bool Refused { get; private set; }
 
@@ -294,12 +294,20 @@ internal sealed class ViewStream : IDisposable
                 return false;
             }
 
+            // A sum past a long either way refuses before one not positive is dropped: the whole write's sum
+            // (ZSetBuilder) rejects it too, so a streamed write must not commit without it.
+            if (weight > long.MaxValue || weight < long.MinValue)
+            {
+                Refused = true;
+                return false;
+            }
+
             if (weight <= 0)
             {
                 continue;
             }
 
-            if (weight > long.MaxValue || block is not TraceBlock body || body.Schema.KeyKinds.Length != _schema.FieldsList.Count || body.Schema.ValueKinds.Length != 0)
+            if (block is not TraceBlock body || body.Schema.KeyKinds.Length != _schema.FieldsList.Count || body.Schema.ValueKinds.Length != 0)
             {
                 Refused = true;
                 return false;

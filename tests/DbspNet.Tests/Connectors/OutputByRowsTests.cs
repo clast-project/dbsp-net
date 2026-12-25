@@ -590,7 +590,7 @@ public sealed class OutputByRowsTests : IDisposable
     /// across the sources, so a worker's negative count meets the others' counts for the same row: a row cancelled
     /// across workers is absent, one at +2 and -1 is written once, one only negative is dropped, and rows colliding on
     /// the hash are summed apart. Nothing refuses, and batches still come in hash order. The same sources not in hash
-    /// order refuse, and a sum past a long refuses.
+    /// order refuse, and a sum past a long either way refuses.
     /// </summary>
     [Fact]
     public void ARowStream_OverSourcesInHashOrder_SumsEqualRowsAcrossThem()
@@ -631,11 +631,15 @@ public sealed class OutputByRowsTests : IDisposable
             Assert.True(unordered.Refused);
         }
 
+        // A sum past a long refuses either way, a negative one too rather than being dropped: the whole write's sum
+        // rejects both.
         var (x, _) = HashCollision();
-        using var overflow = RowStream.Open(
-            schema, arrow, [[new(x, new Z64(long.MaxValue))], [new(x, new Z64(1))]], hashOrdered: true);
-        Assert.Null(overflow.Next());
-        Assert.True(overflow.Refused);
+        foreach (var (a, b) in new[] { (long.MaxValue, 1L), (long.MinValue, -1L) })
+        {
+            using var overflow = RowStream.Open(schema, arrow, [[new(x, new Z64(a))], [new(x, new Z64(b))]], hashOrdered: true);
+            Assert.Null(overflow.Next());
+            Assert.True(overflow.Refused, $"{a} + {b}");
+        }
     }
 
     /// <summary>Three workers' rows (single BIGINT keys) and their positive sums, for issue #150's streams: rows
