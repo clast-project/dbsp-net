@@ -1261,6 +1261,15 @@ replace = "if (map.ContainsKey(sq))"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
 expect  = "killed"
 
+# The probe of an IN outside WHERE's top-level AND is cast to the operands' common type, as the value is.
+[[mutant]]
+id      = "select-list-in-probe-not-cast"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "new SemiJoinEqui(MaybeCast(probe, probeCommonType!), valueGroupKeyIndex, probeCommonType!)"
+replace = "new SemiJoinEqui(probe, valueGroupKeyIndex, probeCommonType!)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.InProbeCastTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # SELECT * and the subquery columns (Plan/Resolver.cs)
 
