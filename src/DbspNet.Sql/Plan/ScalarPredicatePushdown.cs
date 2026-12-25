@@ -23,7 +23,7 @@ namespace DbspNet.Sql.Plan;
 /// is no outer row, or when a CASE would have skipped it;</item>
 /// <item>it does not hide an error in the scalar itself, as in <c>COALESCE(TRUE, (SELECT 1 / COUNT(*) FROM i)
 /// &gt; 0)</c>: the two projections fuse, so the scalar must be read whatever the row holds
-/// (<see cref="AlwaysReadsAScalar"/>);</item>
+/// (<see cref="AlwaysReadsTheScalar"/>);</item>
 /// <item>nothing else reads its scalars: otherwise the scalar must be joined anyway, and the boolean would
 /// only add a second join, with a second copy of the outer side;</item>
 /// <item>an empty subquery still gives the predicate's value over NULL, see below;</item>
@@ -138,7 +138,7 @@ internal static class ScalarPredicatePushdown
             || columns.Any(c => !layers.IsScalar(c) || blocked.Contains(c))
             || (columns.Count > 1 && columns.Any(layers.IsCorrelated))
             || !CannotRaise(e)
-            || (columns.Any(layers.ScalarMayRaise) && !AlwaysReadsAScalar(e))
+            || (columns.Count == 1 && layers.ScalarMayRaise(columns.First()) && !AlwaysReadsTheScalar(e))
             || (SignedInputsMode.Enabled && !columns.All(c => PlanWeightPositivity.IsNonNegative(layers.Subquery(c)))))
         {
             return false;
@@ -187,21 +187,22 @@ internal static class ScalarPredicatePushdown
     };
 
     /// <summary>
-    /// Whether evaluating <paramref name="e"/> always evaluates a scalar column in it, and lets its error out.
+    /// Whether evaluating <paramref name="e"/>, which reads one scalar, always evaluates it and lets its error
+    /// out. Several scalars are joined below the predicate, and no projection fuses across that join.
     /// CASE and COALESCE evaluate their first operand only, and so does the typed compiler's AND / OR when that
     /// decides the answer; a safe cast swallows the error.
     /// </summary>
-    private static bool AlwaysReadsAScalar(ResolvedExpression e) => e switch
+    private static bool AlwaysReadsTheScalar(ResolvedExpression e) => e switch
     {
         ResolvedColumn => true,
-        ResolvedBinary { Operator: BinaryOperator.And or BinaryOperator.Or } b => AlwaysReadsAScalar(b.Left),
-        ResolvedBinary b => AlwaysReadsAScalar(b.Left) || AlwaysReadsAScalar(b.Right),
-        ResolvedUnary u => AlwaysReadsAScalar(u.Operand),
-        ResolvedIsNull n => AlwaysReadsAScalar(n.Operand),
-        ResolvedInList l => AlwaysReadsAScalar(l.Probe),
-        ResolvedCaseWhen c => AlwaysReadsAScalar(c.Whens[0].Condition),
-        ResolvedFunctionCall { FunctionName: "coalesce" } f => AlwaysReadsAScalar(f.Arguments[0]),
-        ResolvedCast c => !c.Safe && AlwaysReadsAScalar(c.Operand),
+        ResolvedBinary { Operator: BinaryOperator.And or BinaryOperator.Or } b => AlwaysReadsTheScalar(b.Left),
+        ResolvedBinary b => AlwaysReadsTheScalar(b.Left) || AlwaysReadsTheScalar(b.Right),
+        ResolvedUnary u => AlwaysReadsTheScalar(u.Operand),
+        ResolvedIsNull n => AlwaysReadsTheScalar(n.Operand),
+        ResolvedInList l => AlwaysReadsTheScalar(l.Probe),
+        ResolvedCaseWhen c => AlwaysReadsTheScalar(c.Whens[0].Condition),
+        ResolvedFunctionCall { FunctionName: "coalesce" } f => AlwaysReadsTheScalar(f.Arguments[0]),
+        ResolvedCast c => !c.Safe && AlwaysReadsTheScalar(c.Operand),
         _ => false,
     };
 

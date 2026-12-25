@@ -1154,8 +1154,8 @@ expect  = "killed"
 [[mutant]]
 id      = "scalar-predicate-hides-the-scalars-error"
 file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
-find    = "columns.Any(layers.ScalarMayRaise) &&"
-replace = "columns.Count < 0 &&"
+find    = "columns.Count == 1 && layers.ScalarMayRaise(columns.First())"
+replace = "columns.Count < 0 && layers.ScalarMayRaise(columns.First())"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
 expect  = "killed"
 

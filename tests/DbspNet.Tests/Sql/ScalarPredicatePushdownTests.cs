@@ -296,6 +296,39 @@ public class ScalarPredicatePushdownTests
         }
     }
 
+    /// <summary>A predicate over several scalars reads them from a join, which no projection fuses across: each
+    /// scalar raises its own error, whether the predicate reads it or not.</summary>
+    [Theory]
+    [InlineData("COALESCE({0}, 0) >= 0 OR {1} > 0")]
+    [InlineData("{1} > 0 OR COALESCE({0}, 0) >= 0")]
+    [InlineData("COALESCE({0} >= 0, {1} > 0)")]
+    [InlineData("CASE WHEN {0} >= 0 THEN TRUE ELSE {1} > 0 END")]
+    [InlineData("COALESCE(TRUE, {0} > {1})")]
+    [InlineData("COALESCE(TRUE, {1} > {0})")]
+    public void OneOfSeveralScalarsThatRaises_StillRaises(string predicate)
+    {
+        var query = "SELECT id, " + string.Format(null, predicate, Max, "(SELECT 1 / SUM(i.n) FROM i)") + " AS b FROM o";
+        string[] program = [.. Tables, "CREATE VIEW v AS " + query];
+        OnlySafePredicatesMove(query, true);
+        Assert.True(TypedPlanCompiler.TryCompile(PlanOptimizer.Optimize(SqlProgram.Resolve(program, Output).Views[0].Query), out var typed));
+        typed!.Table("o").Push(Outer());
+        typed.Table("i").Push([([1, 0, 0], 1)]);
+        Assert.ThrowsAny<Exception>(typed.Step);
+
+        var serial = SqlProgram.Compile(program, Output);
+        serial.Table("o").Push(Outer());
+        serial.Table("i").Push([([1, 0, 0], 1)]);
+        Assert.ThrowsAny<Exception>(serial.Step);
+
+        Assert.True(SqlProgram.TryCompileParallel(program, Output, 2, out var parallel));
+        using (parallel)
+        {
+            parallel!.Table("o").Push(Outer());
+            parallel.Table("i").Push([([1, 0, 0], 1)]);
+            Assert.ThrowsAny<Exception>(parallel.Step);
+        }
+    }
+
     /// <summary>As above for a group that has inner rows: the error is in the subquery's own projection.</summary>
     [Fact]
     public void ACorrelatedScalarThatRaisesOverAGroup_StillRaises()
