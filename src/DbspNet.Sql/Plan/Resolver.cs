@@ -357,8 +357,10 @@ public sealed class Resolver
                     wherePreBound = BuildPreBoundFromBoolMaps(new Dictionary<ExistsExpression, BooleanSubqueryBinding>(), whereInMap);
                 }
 
+                var whereInput = plan;
                 plan = WrapWithScalarSubqueries(plan, scope, CollectSubqueries(remaining), out var whereSubMap);
                 var pred = ResolveScalarExpression(remaining, plan.Schema, whereSubMap, outerSchema, wherePreBound);
+                (plan, pred) = PushScalarPredicates(whereInput, plan, pred);
                 EnsureBooleanCoercible(pred, "WHERE");
                 plan = new FilterPlan(plan, pred);
 
@@ -422,9 +424,11 @@ public sealed class Resolver
                 }
             }
 
+            var selectInput = plan;
             plan = WrapWithScalarSubqueries(plan, scope, selectSubs, out var selectSubMap);
             var preBound = BuildPreBoundFromBoolMaps(existsMap, inMap);
             var projections = ResolveProjections(stmt.Items, plan.Schema, selectSubMap, preBound);
+            (plan, projections) = PushScalarPredicates(selectInput, plan, projections);
             LogicalPlan projected = new ProjectPlan(plan, projections, BuildProjectSchema(projections));
             return stmt.Distinct ? new DistinctPlan(projected) : projected;
         }
@@ -532,12 +536,14 @@ public sealed class Resolver
 
             var havingScalarSubs = new List<SubqueryExpression>();
             CollectSubqueriesIntoExcludingBound(stmt.Having, havingScalarSubs, havingExistsMap, havingInMap);
+            var havingInput = withHaving;
             withHaving = WrapWithScalarSubqueries(withHaving, scope, havingScalarSubs, out var havingSubMap);
 
             var havingPreBound = BuildPreBoundFromBoolMaps(havingExistsMap, havingInMap);
             var havingPred = ResolvePostAggregateExpression(
                 stmt.Having, plan.Schema, groupKeyAstItems, aggregates, aggIndex, aggStart,
                 havingSubMap, withHaving.Schema, havingPreBound);
+            (withHaving, havingPred) = PushScalarPredicates(havingInput, withHaving, havingPred);
             EnsureBooleanCoercible(havingPred, "HAVING");
             withHaving = new FilterPlan(withHaving, havingPred);
         }
@@ -567,6 +573,7 @@ public sealed class Resolver
             }
         }
 
+        var selectAggInput = withHaving;
         withHaving = WrapWithScalarSubqueries(withHaving, scope, selectSubsAgg, out var selectSubMapAgg);
         var selectPreBoundAgg = BuildPreBoundFromBoolMaps(existsMapAgg, inMapAgg);
 
@@ -588,6 +595,7 @@ public sealed class Resolver
             projItems.Add(new ProjectionItem(e, n, q));
         }
 
+        (withHaving, projItems) = PushScalarPredicates(selectAggInput, withHaving, projItems);
         LogicalPlan aggProjected = new ProjectPlan(withHaving, projItems, BuildProjectSchema(projItems));
         return stmt.Distinct ? new DistinctPlan(aggProjected) : aggProjected;
     }
@@ -5037,7 +5045,8 @@ public sealed class Resolver
             // reference, so this only helps when the same SubqueryExpression
             // instance is referenced twice inside one expression tree.
             // Callers who need guaranteed sharing should use a CTE.
-            if (map.ContainsKey(sq))
+            // The uncorrelated ones enter the map only once all are known.
+            if (map.ContainsKey(sq) || uncorrelatedSubqueries.Contains(sq))
             {
                 continue;
             }
@@ -5092,6 +5101,23 @@ public sealed class Resolver
         }
 
         return plan;
+    }
+
+    /// <summary><see cref="ScalarPredicatePushdown"/> for a filter: <paramref name="joined"/> is
+    /// <paramref name="input"/> after <see cref="WrapWithScalarSubqueries"/>.</summary>
+    private static (LogicalPlan Joined, ResolvedExpression Predicate) PushScalarPredicates(
+        LogicalPlan input, LogicalPlan joined, ResolvedExpression predicate)
+    {
+        var (plan, readers) = ScalarPredicatePushdown.Apply(input, joined, [predicate]);
+        return (plan, readers[0]);
+    }
+
+    /// <summary>The same for a select list.</summary>
+    private static (LogicalPlan Joined, List<ProjectionItem> Items) PushScalarPredicates(
+        LogicalPlan input, LogicalPlan joined, List<ProjectionItem> items)
+    {
+        var (plan, readers) = ScalarPredicatePushdown.Apply(input, joined, items.Select(i => i.Expression).ToList());
+        return (plan, items.Select((item, i) => item with { Expression = readers[i] }).ToList());
     }
 
     // ---------- Aggregate collection (pre-walk) ----------

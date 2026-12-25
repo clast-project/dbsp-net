@@ -16,9 +16,9 @@ namespace DbspNet.Tests.Sql;
 /// </summary>
 public class HiddenCountSignTests
 {
-    private const int OuterRows = 400;
+    internal const int OuterRows = 400;
 
-    private static readonly string[] Tables =
+    internal static readonly string[] Tables =
     [
         "CREATE TABLE o (id INT NOT NULL, k INT, g INT NOT NULL, n INT NOT NULL)",
         "CREATE TABLE i (k INT, g INT NOT NULL, n INT NOT NULL)",
@@ -41,15 +41,15 @@ public class HiddenCountSignTests
     ];
 
     // Two groups; one outer row in 50 has a NULL k. n is 1 for all, so every outer row reads one match count.
-    private static List<(object?[] Values, long Weight)> Outer() =>
+    internal static List<(object?[] Values, long Weight)> Outer() =>
         [.. Enumerable.Range(0, OuterRows).Select(x => (new object?[] { x, x % 50 == 0 ? null : x, x % 2, 1 }, 1L))];
 
-    private static string Rows(ZSet<StructuralRow, Z64> z) => string.Join(
+    internal static string Rows(ZSet<StructuralRow, Z64> z) => string.Join(
         ";",
         z.Select(e => string.Join(",", Enumerable.Range(0, e.Key.Count).Select(c => Convert.ToString(e.Key[c] ?? "NULL", CultureInfo.InvariantCulture)))
             + "x" + e.Value.Value).Order(StringComparer.Ordinal));
 
-    private static long LargestDelta(IEnumerable<RootCircuit> circuits) =>
+    internal static long LargestDelta(IEnumerable<RootCircuit> circuits) =>
         circuits.Max(c => c.CollectStats().Max(s => s.LastOutputRows));
 
     /// <summary>A count that moves between non-zero values re-emits no outer row.</summary>

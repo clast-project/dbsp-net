@@ -36,6 +36,9 @@ internal static class ScalarSubqueryParallelBenchmark
         // MAX would price MAX instead: a tick that deletes from its one group rescans the group.)
         new("uncorr_same", "SELECT o.id, o.amt, (SELECT SUM(i.qty) FROM i WHERE i.g = 9) AS m FROM o", outer, inner, inner / 5, Fine),
         new("uncorr_sum", "SELECT o.id, o.amt, (SELECT SUM(i.qty) FROM i) AS m FROM o", outer, inner, inner / 5, Coarse),
+        // The same moving scalar, but only compared with a constant (#165): its answer never changes.
+        new("uncorr_cmp", "SELECT o.id, o.amt FROM o WHERE (SELECT SUM(i.qty) FROM i) > 0", outer, inner, inner / 5, Coarse),
+        new("corr_cmp", "SELECT o.id, (SELECT SUM(i.qty) FROM i WHERE i.k = o.k) > 1000 AS b FROM o", outer, inner, inner / 5, Coarse),
         new("corr", "SELECT o.id, o.amt, (SELECT SUM(i.qty) FROM i WHERE i.k = o.k) AS s FROM o", outer, inner, inner / 5, Fine),
         // The exchange's worst case: one inner row per group, and few outer rows to join.
         new("corr_wide", "SELECT o.id, o.amt, (SELECT SUM(i.qty) FROM i WHERE i.k = o.k) AS s FROM o", outer / 10, inner, inner, Fine),
