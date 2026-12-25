@@ -1,6 +1,6 @@
 # Design: comparing outer rows with a scalar that moves (#165)
 
-**Status (2026-12-25): options prototyped and measured, none built. A choice is needed (§7).**
+**Status (2026-12-25): decided, A (both, option 1 first). Option 1 has its own PR; option 2 is not started.**
 
 ```sql
 SELECT o.id, o.amt FROM o WHERE o.amt * 1000000 > (SELECT SUM(i.qty) FROM i)
@@ -174,8 +174,9 @@ only if it cannot raise, or stays in the operator.
 | B. Option 1 only | small: state and its trace exist | 6–12×; ticks stay linear in the outer side | low |
 | C. Option 2 only | the larger: ordered runs, restore, spilling | proportional; other predicates unchanged | the ordered trace |
 
-Under A, PR 1 adds a plan node that holds the join, its predicate and projection, the operator for option 1, and the
-pushdown of outer-only predicates. PR 2 adds an ordered outer trace for eligible comparisons. It should extend
+**Decided 2026-12-25: A.** PR 1 adds the operator for option 1. It folds the filter and projection into the join when
+the circuit is built, not with a new plan node, so for option 1 the plan fingerprint of §5 does not change, only the
+operator list. The pushdown of outer-only predicates changes plans and gets its own PR. PR 2 adds an ordered outer trace for eligible comparisons. It should extend
 `BlockedIndexedTrace` with an order within a key rather than add a third store, so that merging, spilling and
 checkpoints are shared; that this fits is an expectation, not something the prototype shows.
 
