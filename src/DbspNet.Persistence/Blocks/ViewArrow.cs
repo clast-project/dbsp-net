@@ -67,7 +67,7 @@ internal sealed record ViewBatch(RecordBatch Batch, ViewEntries Entries, long By
 internal sealed class ViewStream : IDisposable
 {
     private readonly Schema _schema;
-    private readonly List<IEnumerator<(ITraceBlock Block, int Index, long Weight)>> _shards;
+    private readonly List<IEnumerator<(ITraceBlock Block, int Index, Int128 Weight)>> _shards;
     private readonly ViewArrow.OutputBuffers _buffers;
     private readonly bool _ownsBuffers;
     private readonly int _batchRows;
@@ -86,11 +86,12 @@ internal sealed class ViewStream : IDisposable
 
     // A hash group's entries that several workers hold, equal rows summed into the first of them, waiting to be taken
     // in turn; reused group to group.
-    private readonly List<(ITraceBlock Block, int Index, StructuralRow? Row, Int128 Weight)> _group = [];
+    private readonly List<(ITraceBlock Block, int Index, Int128 Weight)> _group = [];
+    private readonly Dictionary<StructuralRow, int> _groupAt = [];
     private int _groupNext;
 
     private ViewStream(
-        Schema schema, List<IEnumerator<(ITraceBlock Block, int Index, long Weight)>> shards,
+        Schema schema, List<IEnumerator<(ITraceBlock Block, int Index, Int128 Weight)>> shards,
         ViewArrow.OutputBuffers? buffers, int batchRows, long batchBytes)
     {
         _schema = schema;
@@ -115,7 +116,7 @@ internal sealed class ViewStream : IDisposable
         Schema schema, IReadOnlyList<BlockedIndexedTrace> shards, ViewArrow.OutputBuffers? buffers = null,
         int batchRows = 0, long batchBytes = 0)
     {
-        var enumerators = new List<IEnumerator<(ITraceBlock Block, int Index, long Weight)>>(shards.Count);
+        var enumerators = new List<IEnumerator<(ITraceBlock Block, int Index, Int128 Weight)>>(shards.Count);
         foreach (var shard in shards)
         {
             if (shard.StreamEntries() is not { } entries)
@@ -271,11 +272,11 @@ internal sealed class ViewStream : IDisposable
             Int128 weight;
             if (_groupNext < _group.Count)
             {
-                (block, index, _, weight) = _group[_groupNext++];
+                (block, index, weight) = _group[_groupNext++];
             }
             else if (_heads.TryDequeue(out var shard, out var priority))
             {
-                long w;
+                Int128 w;
                 (block, index, w) = _shards[shard].Current;
                 Push(shard);
 
@@ -319,10 +320,13 @@ internal sealed class ViewStream : IDisposable
     }
 
     // Every queued entry of the hash (the first already taken), decoded and equal rows summed into the first entry
-    // holding them. A worker holds each row once, so equal rows come from different workers.
-    private void Gather(ITraceBlock first, int firstIndex, long weight, ulong hash)
+    // holding them, found by a lookup: a hash many rows collide on costs one pass, not one per pair. A worker holds
+    // each row once, so equal rows come from different workers. The group holds the rows of one hash, as each
+    // worker's own stream does (BlockedIndexedTrace.StreamEntries).
+    private void Gather(ITraceBlock first, int firstIndex, Int128 weight, ulong hash)
     {
         _group.Clear();
+        _groupAt.Clear();
         _groupNext = 0;
         Add(first, firstIndex, weight);
         while (_heads.TryPeek(out _, out var next) && next >> 32 == hash)
@@ -333,19 +337,17 @@ internal sealed class ViewStream : IDisposable
             Add(block, index, w);
         }
 
-        void Add(ITraceBlock block, int index, long w)
+        void Add(ITraceBlock block, int index, Int128 w)
         {
             var row = block.Key(index);
-            for (var i = 0; i < _group.Count; i++)
+            if (_groupAt.TryGetValue(row, out var i))
             {
-                if (_group[i].Row!.Equals(row))
-                {
-                    _group[i] = (_group[i].Block, _group[i].Index, _group[i].Row, _group[i].Weight + w);
-                    return;
-                }
+                _group[i] = (_group[i].Block, _group[i].Index, _group[i].Weight + w);
+                return;
             }
 
-            _group.Add((block, index, row, w));
+            _groupAt[row] = _group.Count;
+            _group.Add((block, index, w));
         }
     }
 
@@ -370,6 +372,7 @@ internal sealed class ViewStream : IDisposable
 
         _carry = null;
         _group.Clear();
+        _groupAt.Clear();
         System.Array.Clear(_entries.Blocks);
         if (_ownsBuffers)
         {

@@ -1505,7 +1505,8 @@ whole-view peak #71 removed.
 are adjacent:
 - **`RowStream`:** when every source enumerates in hash order (`hashOrdered`), a row whose hash the next queued head
   shares starts a group: every queued head of that hash is taken (each source's next row is queued, so a colliding row
-  of the same source joins too), equal rows summed (`Equals`; a source holds each row once). The group's rows are taken
+  of the same source joins too), equal rows summed (found by a lookup, so a hash many rows collide on costs one pass,
+  not one per pair; a source holds each row once). The group's rows are taken
   in turn. A sum past a long either way refuses first, leaving it to the whole write, whose sum (`ZSetBuilder`) rejects
   it too (review: a sum below `long.MinValue` must not be dropped as merely not positive). Otherwise a sum that is not
   positive is dropped (as W=1 drops a negative count). A row no other head shares passes as before: one compare per row.
@@ -1517,6 +1518,15 @@ are adjacent:
 - **`ViewStream`:** the same group over block entries, as `StreamEntries` sums a worker's runs: the entries of a shared
   hash are decoded (`Key`) only to compare, and the first entry of each equal set stands for its sum. A negative count no
   longer refuses; a block of another layout and a sum past a long either way still do.
+- **A worker's own sums.** `StreamEntries` summed a worker's runs as longs: a frozen `long.MaxValue` and a pending `+1`
+  wrapped to `long.MinValue` before the stream's bounds check saw it, and the row was dropped (review, round 2; the
+  wrap predates #150, at W=1 too). It now yields exact `Int128` sums, so the stream's one check covers the runs and the
+  workers alike, and it finds equal rows by a lookup as `StreamRows` (`ConsolidateExact`) already did. The row path
+  already summed exactly: `StreamRows` narrows a worker's sum with a checked cast, which throws as the whole write,
+  reading the same rows, does.
+- **What a group holds.** The rows of one hash, buffered whole, as each worker's own stream (`StreamEntries`,
+  `StreamRows`) already buffers them: the batch limits do not bound a group, but a group is as large as the rows
+  sharing a 32-bit hash.
 
 **Cost.** The default mode pays one priority-queue peek and compare per row; a group (a hash collision, or the same row
 on several workers) also decodes and compares its few rows. The block stream decodes nothing for unshared hashes. No
@@ -1528,12 +1538,14 @@ before.
 
 **Tests.** `ARowStream_OverSourcesInHashOrder_SumsEqualRowsAcrossThem` and `AStream_SumsEqualRowsAcrossTheWorkers` (three
 sources: rows cancelled across two, +2 and -1, one worker only, only negative, two rows colliding on the hash; batches of
-7; hash order kept; a sum past a long refuses, above or below; the same sources not in hash order still refuse).
+7; hash order kept; a sum past a long refuses, above or below, across workers or, for blocks, across a worker's run
+and its rows not yet frozen; a worker's `StreamEntries` consolidated on its own; 3,000 rows on one hash across three workers' runs; the same sources not in hash order
+still refuse).
 `AParallelViewWithANegativeCountOnAWorker_StreamsItsFullWrites` (W=3, Incremental and Truncate, three batches): a view
 whose workers hold negative counts streams from blocks and by rows with no refusal, managed views still refuse at their
 first batch, and every arm leaves the whole-view call's table. Mutants `rows-hash-group-*`, `rows-sum-overflow-*`,
 `rows-negative-overflow-dropped`, `rows-writer-not-hash-ordered`, `stream-hash-group-*`, `stream-sum-overflow-*`,
-`stream-negative-overflow-dropped` in `tests/mutants/memory.toml`.
+`stream-negative-overflow-dropped`, `entries-run-sum-wraps`, `entries-equal-runs-apart` in `tests/mutants/memory.toml`.
 
 **Verified.** Default suite and forced suite (6784 passed each, 1 skipped); `run_mutants.py --check`. The mutant run
 took every mutant on `RowStream.cs`, `ViewArrow.cs` and `FullViewWriter.cs` (the 11 new ones, and the old ones on the

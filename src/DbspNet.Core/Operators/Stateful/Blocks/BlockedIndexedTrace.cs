@@ -1411,10 +1411,12 @@ internal sealed class BlockedIndexedTrace
     /// Every entry with its consolidated weight, as (block, index, weight), in hash order, without
     /// decoding (docs/design-bounded-memory.md §3h): an entry whose hash only one run holds passes
     /// through; the entries of a hash several runs hold are decoded only to sum equal rows, and the
-    /// first of each set of equals stands for them. Zero sums are dropped. Null when a managed level
-    /// waits or a run carries a GC floor (rows to drop are found by decoding): read rows instead.
+    /// first of each set of equals stands for them. Zero sums are dropped. A sum is exact (#49): runs
+    /// can sum past a long while the total over every worker still fits, so the reader checks the
+    /// bounds where it narrows. Null when a managed level waits or a run carries a GC floor (rows to
+    /// drop are found by decoding): read rows instead.
     /// </summary>
-    internal IEnumerable<(ITraceBlock Block, int Index, long Weight)>? StreamEntries()
+    internal IEnumerable<(ITraceBlock Block, int Index, Int128 Weight)>? StreamEntries()
     {
         if (_runs.Any(r => r.Floor != long.MinValue) || _managed.Any(l => l.Floor != long.MinValue || l.Rows is null))
         {
@@ -1465,10 +1467,11 @@ internal sealed class BlockedIndexedTrace
         return builder.Finish() is { } scratch ? [scratch, .. _runs] : [.. _runs];
     }
 
-    private static IEnumerable<(ITraceBlock Block, int Index, long Weight)> StreamEntriesCore(Run[] runs)
+    private static IEnumerable<(ITraceBlock Block, int Index, Int128 Weight)> StreamEntriesCore(Run[] runs)
     {
         var cursors = runs.Select(r => new Cursor(r)).ToArray();
-        var group = new List<(ITraceBlock Block, int Index, StructuralRow Row, long Weight)>();
+        var group = new List<(ITraceBlock Block, int Index, Int128 Weight)>();
+        var at = new Dictionary<StructuralRow, int>();
         while (true)
         {
             var hash = uint.MaxValue;
@@ -1510,36 +1513,34 @@ internal sealed class BlockedIndexedTrace
                 continue;
             }
 
+            // Equal rows summed exactly into the first holding them, found by a lookup: a hash many rows collide on
+            // costs one pass, not one per pair.
             group.Clear();
+            at.Clear();
             foreach (var c in cursors)
             {
                 while (!c.Done && c.Hash == hash)
                 {
-                    group.Add((c.Block, c.Index, c.Block.Key(c.Index), c.Block.Weight(c.Index)));
+                    var row = c.Block.Key(c.Index);
+                    if (at.TryGetValue(row, out var j))
+                    {
+                        group[j] = (group[j].Block, group[j].Index, group[j].Weight + c.Block.Weight(c.Index));
+                    }
+                    else
+                    {
+                        at[row] = group.Count;
+                        group.Add((c.Block, c.Index, c.Block.Weight(c.Index)));
+                    }
+
                     c.Advance();
                 }
             }
 
-            for (var i = 0; i < group.Count; i++)
+            foreach (var (block, index, sum) in group)
             {
-                if (group[i].Row is not { } row)
-                {
-                    continue;
-                }
-
-                var sum = group[i].Weight;
-                for (var j = i + 1; j < group.Count; j++)
-                {
-                    if (group[j].Row is { } other && other.Equals(row))
-                    {
-                        sum += group[j].Weight;
-                        group[j] = (group[j].Block, group[j].Index, null!, 0);
-                    }
-                }
-
                 if (sum != 0)
                 {
-                    yield return (group[i].Block, group[i].Index, sum);
+                    yield return (block, index, sum);
                 }
             }
         }

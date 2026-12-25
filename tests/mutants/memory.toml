@@ -708,16 +708,16 @@ expect  = "killed"
 [[mutant]]
 id      = "stream-hash-group-equal-rows-apart"
 file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
-find    = "                if (_group[i].Row!.Equals(row))"
-replace = "                if (_group[i].Row!.Equals(row) && i < 0)"
+find    = "            if (_groupAt.TryGetValue(row, out var i))"
+replace = "            if (_groupAt.TryGetValue(row, out var i) && i < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "stream-hash-group-collisions-merged"
 file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
-find    = "                if (_group[i].Row!.Equals(row))"
-replace = "                if (i >= 0)"
+find    = "            if (_groupAt.TryGetValue(row, out var i))"
+replace = "            if (_groupAt.TryGetValue(_groupAt.Count > 0 ? _groupAt.Keys.First() : row, out var i))"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"
 
@@ -830,16 +830,16 @@ expect  = "killed"
 [[mutant]]
 id      = "rows-hash-group-equal-rows-apart"
 file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
-find    = "                if (_group[i].Row.Equals(row))"
-replace = "                if (_group[i].Row.Equals(row) && i < 0)"
+find    = "            if (_groupAt.TryGetValue(row, out var i))"
+replace = "            if (_groupAt.TryGetValue(row, out var i) && i < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "rows-hash-group-collisions-merged"
 file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
-find    = "                if (_group[i].Row.Equals(row))"
-replace = "                if (i >= 0)"
+find    = "            if (_groupAt.TryGetValue(row, out var i))"
+replace = "            if (_groupAt.TryGetValue(_groupAt.Count > 0 ? _groupAt.Keys.First() : row, out var i))"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
 expect  = "killed"
 
@@ -1112,4 +1112,20 @@ file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
 find    = "                bytes = _view!.ViewBytes;"
 replace = "                bytes = 0;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "entries-run-sum-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "                        group[j] = (group[j].Block, group[j].Index, group[j].Weight + c.Block.Weight(c.Index));"
+replace = "                        group[j] = (group[j].Block, group[j].Index, (long)(group[j].Weight + c.Block.Weight(c.Index)));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "entries-equal-runs-apart"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "                    if (at.TryGetValue(row, out var j))"
+replace = "                    if (at.TryGetValue(row, out var j) && j < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"

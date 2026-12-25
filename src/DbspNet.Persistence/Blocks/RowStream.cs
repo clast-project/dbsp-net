@@ -53,6 +53,7 @@ internal sealed class RowStream : IDisposable
 
     // A hash group's rows that several sources hold, summed, waiting to be taken in turn; reused group to group.
     private readonly List<(StructuralRow Row, Int128 Weight)> _group = [];
+    private readonly Dictionary<StructuralRow, int> _groupAt = [];
     private int _groupNext;
 
     // The sources whose next row is waiting, by that row's hash (ties by source): a merge in hash order.
@@ -247,12 +248,13 @@ internal sealed class RowStream : IDisposable
         }
     }
 
-    // Every queued row of the hash (the first already taken), equal rows summed into the group. A source holds each
-    // row once, so equal rows come from different sources; the group is a few rows (one per worker holding it, and
-    // rows colliding on the hash).
+    // Every queued row of the hash (the first already taken), equal rows summed into the group, found by a lookup: a
+    // hash many rows collide on costs one pass, not one per pair. A source holds each row once, so equal rows come
+    // from different sources. The group holds the rows of one hash, as each worker's own stream does.
     private void Gather(StructuralRow first, Z64 weight, ulong hash)
     {
         _group.Clear();
+        _groupAt.Clear();
         _groupNext = 0;
         Add(first, weight);
         while (_heads.TryPeek(out _, out var next) && next >> 32 == hash)
@@ -265,15 +267,13 @@ internal sealed class RowStream : IDisposable
 
         void Add(StructuralRow row, Z64 w)
         {
-            for (var i = 0; i < _group.Count; i++)
+            if (_groupAt.TryGetValue(row, out var i))
             {
-                if (_group[i].Row.Equals(row))
-                {
-                    _group[i] = (_group[i].Row, _group[i].Weight + w.Value);
-                    return;
-                }
+                _group[i] = (_group[i].Row, _group[i].Weight + w.Value);
+                return;
             }
 
+            _groupAt[row] = _group.Count;
             _group.Add((row, w.Value));
         }
     }
@@ -299,6 +299,7 @@ internal sealed class RowStream : IDisposable
         _carry = null;
         _rows.Clear();
         _group.Clear();
+        _groupAt.Clear();
         if (_ownsBuffers)
         {
             _buffers.Dispose();

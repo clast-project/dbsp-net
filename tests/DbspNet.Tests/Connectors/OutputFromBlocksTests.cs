@@ -322,6 +322,63 @@ public sealed class OutputFromBlocksTests : IDisposable
             Assert.Null(overflow.Next());
             Assert.True(overflow.Refused, $"{a} + {b}");
         }
+
+        // Within a worker too: a frozen run and the rows not yet frozen sum exactly, not wrapping to a sum of the
+        // other sign (dropped, or passed off as in range).
+        foreach (var (a, b) in new[] { (long.MaxValue, 1L), (long.MinValue, -1L) })
+        {
+            var shard = Shard([new(x, a)]);
+            var pending = new DbspNet.Core.Collections.ZSetBuilder<DbspNet.Core.Collections.StructuralRow, DbspNet.Core.Algebra.Z64>();
+            pending.Add(x, new DbspNet.Core.Algebra.Z64(b));
+            shard.IntegrateRows(pending.Build());
+            using var overflow = DbspNet.Persistence.Blocks.ViewStream.Open(arrow, [shard])!;
+            Assert.Null(overflow.Next());
+            Assert.True(overflow.Refused, $"runs {a} + {b}");
+            Assert.Equal((Int128)a + b, Assert.Single(shard.StreamEntries()!).Weight);
+        }
+
+        // A worker's stream is consolidated on its own: a row its run and its rows not yet frozen cancel is gone, and
+        // one they both hold comes once, summed.
+        var (_, y) = OutputByRowsTests.HashCollision();
+        var consolidated = Shard([new(x, 3), new(y, 1)]);
+        var more = new DbspNet.Core.Collections.ZSetBuilder<DbspNet.Core.Collections.StructuralRow, DbspNet.Core.Algebra.Z64>();
+        more.Add(x, new DbspNet.Core.Algebra.Z64(-3));
+        more.Add(y, new DbspNet.Core.Algebra.Z64(4));
+        consolidated.IntegrateRows(more.Build());
+        var entry = Assert.Single(consolidated.StreamEntries()!);
+        Assert.Equal((y, (Int128)5), (entry.Block.Key(entry.Index), entry.Weight));
+
+        // A hash every row collides on (the trace's hash is a constant): rows summed across the workers by a lookup,
+        // each worker's own runs too. Row i is +1 on worker i % 3 and on worker (i + 1) % 3, and -1 on the third for
+        // every fifth row: sums 2, or 1.
+        BlockedIndexedTrace Colliding(int w)
+        {
+            var trace = new BlockedIndexedTrace(layout, blockEntries: 16, hash: _ => 7, blockBytes: 4096);
+            var rows = Enumerable.Range(0, 3000)
+                .Select(i => (Row: new DbspNet.Core.Collections.StructuralRow((long)i), Weight: i % 3 == w || (i + 1) % 3 == w ? 1L : i % 5 == 0 ? -1L : 0L))
+                .Where(r => r.Weight != 0)
+                .ToArray();
+            trace.IntegrateEntries(rows.Length / 2, i => rows[i].Row, _ => new DbspNet.Core.Collections.StructuralRow([]), i => rows[i].Weight);
+            trace.IntegrateEntries(rows.Length - rows.Length / 2, i => rows[(rows.Length / 2) + i].Row, _ => new DbspNet.Core.Collections.StructuralRow([]), i => rows[(rows.Length / 2) + i].Weight);
+            return trace;
+        }
+
+        using (var bucket = DbspNet.Persistence.Blocks.ViewStream.Open(arrow, [.. Enumerable.Range(0, 3).Select(Colliding)], batchRows: 64)!)
+        {
+            var counts = new Dictionary<long, long>();
+            while (bucket.Next() is { } batch)
+            {
+                var k = (Apache.Arrow.Int64Array)batch.Batch.Column(0);
+                for (var i = 0; i < batch.Batch.Length; i++)
+                {
+                    counts[k.GetValue(i)!.Value] = counts.GetValueOrDefault(k.GetValue(i)!.Value) + 1;
+                }
+            }
+
+            Assert.False(bucket.Refused);
+            Assert.Equal(3000, counts.Count);
+            Assert.All(counts, p => Assert.Equal(p.Key % 5 == 0 ? 1 : 2, p.Value));
+        }
     }
 
     /// <summary>
