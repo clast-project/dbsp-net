@@ -270,6 +270,12 @@ matched serial to within a few percent, bar one noisy EXCEPT bulk (0.91×).
   0.94 s serial and 0.18 s at W=12; NOT IN over nullable operands takes 1.8 s and 0.47 s, more than its bulk
   load, and its profile points to the hidden counts, which move on most ticks. Both come from the lowering, not
   from the parallel compile.
+  *Fixed for NOT IN (2026-12-24).* The subquery's row count was joined to every outer row, so a tick that moved
+  it by one re-emitted about 2M rows to change 40–49 view rows. The hidden counts of `IN`, `NOT IN` and `EXISTS`
+  are now joined as their sign (`Resolver.SignOfCount`): only a count reaching or leaving zero rewrites the outer
+  side. The mean 100-row tick went from 1.8 s to 0.18 ms serial and from 0.47 s to 0.7 ms at W=12; a 10k-row
+  tick is 9.7 ms and 3.9 ms. Bulk is unchanged. The table above is from before the fix, and the moving scalar
+  still rewrites the outer side.
 - Bulk is the step alone. The benchmark pushes rows on the driver, which costs ~110 ms more at W>1 for 1M rows
   a table; the column push that connectors use is not measured. GC-sensitive numbers are not confirmed on Linux.
 

@@ -1711,13 +1711,15 @@ public sealed class Parser
         Expect(TokenKind.RParen);
 
         var original = new SubqueryExpression(inner);
-        // Cache the (SELECT COUNT(*) FROM (inner) AS __exists_inner)
+        // Cache the (SELECT SIGN(COUNT(*)) FROM (inner) AS __exists_inner)
         // subquery used by the resolver's COALESCE-desugar. Computed once
         // so reference-equality dedup in WrapWithScalarSubqueries works.
+        // SIGN: the value is joined to every outer row, and the readers only compare it with 0. The
+        // count itself would rewrite the whole outer side whenever it moved.
         var derived = new DerivedTableReference(inner, Alias: "__exists_inner");
         var countStar = new FunctionCallExpression("count", Array.Empty<Expression>(), IsStar: true);
         var countSelect = new SelectStatement(
-            Items: [new ExpressionSelectItem(countStar, Alias: null)],
+            Items: [new ExpressionSelectItem(new FunctionCallExpression("sign", [countStar], IsStar: false), Alias: null)],
             From: derived,
             Where: null,
             GroupBy: Array.Empty<Expression>(),
