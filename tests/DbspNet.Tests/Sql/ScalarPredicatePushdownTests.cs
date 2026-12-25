@@ -266,4 +266,73 @@ public class ScalarPredicatePushdownTests
         p.Step();
         Assert.Empty(p.Outputs["v"].CurrentView);
     }
+
+    /// <summary>Data errors that were raised before the predicate moved still are. The projections of the
+    /// scalar and the predicate fuse, so a predicate that may skip its scalar would skip the division.</summary>
+    [Theory]
+    [InlineData("SELECT id, CASE WHEN TRUE THEN TRUE ELSE (SELECT 1 / COUNT(*) FROM i) > 0 END AS b FROM o")]
+    [InlineData("SELECT id, COALESCE(TRUE, (SELECT 1 / COUNT(*) FROM i) > 0) AS b FROM o")]
+    [InlineData("SELECT id, TRUE OR COALESCE((SELECT 1 / COUNT(*) FROM i), 0) > 0 AS b FROM o")]
+    [InlineData("SELECT id, TRY_CAST((SELECT 1 / COUNT(*) FROM i) AS INT) IS NULL AS b FROM o")]
+    [InlineData("SELECT id, (SELECT 1 / COUNT(*) FROM i) > 0 AS b FROM o")]
+    [InlineData("SELECT id, COALESCE(TRUE, (SELECT 1 / COUNT(*) FROM i WHERE i.g = o.g) > 0) AS b FROM o")]
+    [InlineData("SELECT id, (SELECT 1 / COUNT(*) FROM i WHERE i.g = o.g) > 0 AS b FROM o")]
+    public void AScalarThatRaises_StillRaises(string query)
+    {
+        foreach (var typed in new[] { false, true })
+        {
+            var p = SqlProgram.Compile(
+                [.. Tables, "CREATE VIEW v AS " + query], Output, options: new CompileOptions { TypeEligibleProgramViews = typed });
+            p.Table("o").Push(Outer());
+            Assert.ThrowsAny<Exception>(p.Step);
+        }
+    }
+
+    /// <summary>As above for a group that has inner rows: the error is in the subquery's own projection.</summary>
+    [Fact]
+    public void ACorrelatedScalarThatRaisesOverAGroup_StillRaises()
+    {
+        var p = SqlProgram.Compile(
+            [.. Tables, "CREATE VIEW v AS SELECT id, COALESCE(TRUE, (SELECT 1 / SUM(i.n) FROM i WHERE i.g = o.g) > 0) AS b FROM o"], Output);
+        p.Table("o").Push(Outer());
+        p.Table("i").Push([([1, 0, 0], 1), ([1, 1, 1], 1)]);
+        Assert.ThrowsAny<Exception>(p.Step);
+    }
+
+    /// <summary>With signed inputs two scalar rows can have weights that cancel once a predicate maps both
+    /// to one boolean, and the subquery would look empty.</summary>
+    [Fact]
+    public void SignedRowsThatCancel_AreNotAnEmptySubquery()
+    {
+        const string query = "SELECT id, (SELECT i.n FROM i) IS NULL AS b FROM o";
+        const string twin = "SELECT id, x.s IS NULL AS b FROM (SELECT id, (SELECT i.n FROM i) AS s FROM o) x";
+        SignedInputsMode.Enabled = true;
+        try
+        {
+            var p = SqlProgram.Compile([.. Tables, "CREATE VIEW v AS " + query, "CREATE VIEW w AS " + twin], Output);
+            p.Table("o").Push(Outer());
+            p.Table("i").Push([([1, 0, 1], 1), ([1, 0, 2], -1)]);
+            p.Step();
+            Assert.Equal(Rows(p.Outputs["w"].CurrentView), Rows(p.Outputs["v"].CurrentView));
+
+            // An aggregate has one row per group whatever its input's signs, so its predicates still move.
+            OnlySafePredicatesMove($"SELECT id FROM o WHERE {Count} > 0", true);
+            OnlySafePredicatesMove($"SELECT id FROM o WHERE {CorrelatedCount} > 0", true);
+        }
+        finally
+        {
+            SignedInputsMode.Reset();
+        }
+    }
+
+    /// <summary>The joined boolean is nullable in the subquery too, or the typed compiler has no way to pad
+    /// it and the view falls back to the structural one.</summary>
+    [Theory]
+    [InlineData("SELECT id, (SELECT SUM(i.n) FROM i) IS NULL AS b FROM o")]
+    [InlineData("SELECT id FROM o WHERE " + Count + " > 0")]
+    public void AViewWithAPushedPredicate_CompilesTyped(string query)
+    {
+        var plan = SqlProgram.Resolve([.. Tables, "CREATE VIEW v AS " + query], Output).Views[0].Query;
+        Assert.True(TypedPlanCompiler.TryCompile(PlanOptimizer.Optimize(plan), out _));
+    }
 }

@@ -1079,8 +1079,8 @@ expect  = "killed"
 [[mutant]]
 id      = "scalar-predicate-pushed-though-it-raises"
 file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
-find    = "            || !CannotRaise(e))"
-replace = "            || (columns.Count < 0 && !CannotRaise(e)))"
+find    = "            || !CannotRaise(e)\n"
+replace = "            || (columns.Count < 0 && !CannotRaise(e))\n"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
 expect  = "killed"
 
@@ -1147,6 +1147,42 @@ id      = "scalar-predicate-pushed-though-scalar-is-read"
 file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
 find    = "count != reads[scalar] && blocked.Add(scalar)"
 replace = "count > reads[scalar] && blocked.Add(scalar)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
+expect  = "killed"
+
+# The fused projection skips the scalar's own error.
+[[mutant]]
+id      = "scalar-predicate-hides-the-scalars-error"
+file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
+find    = "columns.Any(layers.ScalarMayRaise) &&"
+replace = "columns.Count < 0 &&"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
+expect  = "killed"
+
+# The value over no rows raises where a row is padded.
+[[mutant]]
+id      = "scalar-predicate-hides-the-empty-values-error"
+file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
+find    = "layer.EmptyValue is { } empty && !CannotRaise(empty)"
+replace = "layer.EmptyValue is { } empty && at > 0 && !CannotRaise(empty)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
+expect  = "killed"
+
+# Signed scalar rows cancel once mapped to one boolean.
+[[mutant]]
+id      = "scalar-predicate-merges-signed-rows"
+file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
+find    = "(SignedInputsMode.Enabled &&"
+replace = "(SignedInputsMode.Enabled && columns.Count < 0 &&"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
+expect  = "killed"
+
+# A NOT NULL joined boolean cannot be padded by the typed compiler.
+[[mutant]]
+id      = "scalar-predicate-not-null-in-the-subquery"
+file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
+find    = "new SchemaColumn(name, over.Type.WithNullable(true))"
+replace = "new SchemaColumn(name, over.Type)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
 expect  = "killed"
 

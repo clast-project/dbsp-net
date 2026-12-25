@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Expressions;
 using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser.Ast;
@@ -20,10 +21,15 @@ namespace DbspNet.Sql.Plan;
 /// <list type="bullet">
 /// <item>evaluating it cannot raise (<see cref="CannotRaise"/>): inside the subquery it runs even when there
 /// is no outer row, or when a CASE would have skipped it;</item>
+/// <item>it does not hide an error in the scalar itself, as in <c>COALESCE(TRUE, (SELECT 1 / COUNT(*) FROM i)
+/// &gt; 0)</c>: the two projections fuse, so the scalar must be read whatever the row holds
+/// (<see cref="AlwaysReadsAScalar"/>);</item>
 /// <item>nothing else reads its scalars: otherwise the scalar must be joined anyway, and the boolean would
 /// only add a second join, with a second copy of the outer side;</item>
 /// <item>an empty subquery still gives the predicate's value over NULL, see below;</item>
-/// <item>its scalars are all uncorrelated, or it reads a single correlated one.</item>
+/// <item>its scalars are all uncorrelated, or it reads a single correlated one;</item>
+/// <item>with <c>DBSPNET_SIGNED_INPUTS</c>, no row of the subquery can have a negative weight. The predicate maps
+/// different scalar rows to one boolean, and weights that cancel there would look like an empty subquery.</item>
 /// </list>
 ///
 /// <para><b>Empty subqueries.</b> The join gives an outer row NULL when the subquery has no row, which stood
@@ -131,7 +137,9 @@ internal static class ScalarPredicatePushdown
         if (columns.Count == 0
             || columns.Any(c => !layers.IsScalar(c) || blocked.Contains(c))
             || (columns.Count > 1 && columns.Any(layers.IsCorrelated))
-            || !CannotRaise(e))
+            || !CannotRaise(e)
+            || (columns.Any(layers.ScalarMayRaise) && !AlwaysReadsAScalar(e))
+            || (SignedInputsMode.Enabled && !columns.All(c => PlanWeightPositivity.IsNonNegative(layers.Subquery(c)))))
         {
             return false;
         }
@@ -175,6 +183,25 @@ internal static class ScalarPredicatePushdown
             && (c.ElseResult is null || CannotRaise(c.ElseResult)),
         ResolvedFunctionCall { FunctionName: "coalesce" } f => f.Arguments.All(CannotRaise),
         ResolvedCast c => CannotRaise(c.Operand) && (c.Safe || CastAlwaysFits(c) || ConstantCastFits(c)),
+        _ => false,
+    };
+
+    /// <summary>
+    /// Whether evaluating <paramref name="e"/> always evaluates a scalar column in it, and lets its error out.
+    /// CASE and COALESCE evaluate their first operand only, and so does the typed compiler's AND / OR when that
+    /// decides the answer; a safe cast swallows the error.
+    /// </summary>
+    private static bool AlwaysReadsAScalar(ResolvedExpression e) => e switch
+    {
+        ResolvedColumn => true,
+        ResolvedBinary { Operator: BinaryOperator.And or BinaryOperator.Or } b => AlwaysReadsAScalar(b.Left),
+        ResolvedBinary b => AlwaysReadsAScalar(b.Left) || AlwaysReadsAScalar(b.Right),
+        ResolvedUnary u => AlwaysReadsAScalar(u.Operand),
+        ResolvedIsNull n => AlwaysReadsAScalar(n.Operand),
+        ResolvedInList l => AlwaysReadsAScalar(l.Probe),
+        ResolvedCaseWhen c => AlwaysReadsAScalar(c.Whens[0].Condition),
+        ResolvedFunctionCall { FunctionName: "coalesce" } f => AlwaysReadsAScalar(f.Arguments[0]),
+        ResolvedCast c => !c.Safe && AlwaysReadsAScalar(c.Operand),
         _ => false,
     };
 
@@ -258,7 +285,45 @@ internal static class ScalarPredicatePushdown
 
         public bool IsCorrelated(int column) => column >= FirstScalar && column < FirstUncorrelated;
 
-        public LogicalPlan Subquery(int column) => _uncorrelated[column - FirstUncorrelated];
+        public LogicalPlan Subquery(int column) =>
+            IsCorrelated(column) ? _correlated[column - FirstScalar].Subquery : _uncorrelated[column - FirstUncorrelated];
+
+        /// <summary>Whether a projection the predicate would fuse with, or the value over no rows, may raise.</summary>
+        public bool ScalarMayRaise(int column)
+        {
+            var at = 0;
+            if (IsCorrelated(column))
+            {
+                var layer = _correlated[column - FirstScalar];
+                if (layer.EmptyValue is { } empty && !CannotRaise(empty))
+                {
+                    return true;
+                }
+
+                at = layer.ScalarColumnIndex;
+            }
+
+            var plan = Subquery(column);
+            while (plan is ProjectPlan p)
+            {
+                var item = p.Projections[at].Expression;
+                if (!CannotRaise(item))
+                {
+                    return true;
+                }
+
+                if (item is not ResolvedColumn c)
+                {
+                    // Computed without error from columns that may themselves be projections that raise.
+                    return p.Input is ProjectPlan;
+                }
+
+                at = c.Index;
+                plan = p.Input;
+            }
+
+            return false;
+        }
 
         /// <summary><paramref name="e"/>, which reads only scalar columns, with each replaced.</summary>
         public ResolvedExpression Substitute(ResolvedExpression e, Func<ResolvedColumn, ResolvedExpression> with) =>
@@ -358,7 +423,7 @@ internal static class ScalarPredicatePushdown
                 var read = new ResolvedColumn(i, c.Type);
                 var item = i == layer.ScalarColumnIndex ? Substitute(predicate, _ => read) : read;
                 items.Add(new ProjectionItem(item, c.Name, c.Qualifier));
-                columns.Add(c with { Type = item.Type });
+                columns.Add(i == layer.ScalarColumnIndex ? c with { Type = item.Type.WithNullable(true) } : c);
             }
 
             return new ProjectPlan(layer.Subquery, items, new Schema(columns));
@@ -399,7 +464,11 @@ internal static class ScalarPredicatePushdown
                 return new ResolvedColumn(at, source.Schema[at].Type);
             });
             var name = $"$sub{column}";
-            return new ProjectPlan(source, [new ProjectionItem(over, name)], new Schema([new SchemaColumn(name, over.Type)]));
+
+            // Nullable even if the predicate is not: the typed compiler builds the joined row from this schema,
+            // and must be able to pad it.
+            return new ProjectPlan(
+                source, [new ProjectionItem(over, name)], new Schema([new SchemaColumn(name, over.Type.WithNullable(true))]));
         }
     }
 }
