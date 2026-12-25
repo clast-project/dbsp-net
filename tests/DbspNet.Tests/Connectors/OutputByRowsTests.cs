@@ -635,6 +635,7 @@ public sealed class OutputByRowsTests : IDisposable
     [Fact]
     public void StreamRows_WithAnUnfrozenLevel_StreamsTheViewsRows()
     {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the levels these assert stay unfrozen: at High or above every insert freezes (§5.28)
         var schema = BlockSchema.TryCreate(
             new SqlSchema([new SchemaColumn("k", new SqlBigintType(false))]), new SqlSchema([]))!;
         var trace = new BlockedIndexedTrace(schema, freezeEntries: 64, blockEntries: 8);
@@ -660,6 +661,7 @@ public sealed class OutputByRowsTests : IDisposable
     [Fact]
     public void StreamRows_WhenTheUnfrozenRowsAloneOverflow_Declines()
     {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the levels these assert stay unfrozen: at High or above every insert freezes (§5.28)
         var schema = BlockSchema.TryCreate(
             new SqlSchema([new SchemaColumn("k", new SqlBigintType(false))]), new SqlSchema([]))!;
         var trace = new BlockedIndexedTrace(schema, freezeEntries: 64, blockEntries: 8);
