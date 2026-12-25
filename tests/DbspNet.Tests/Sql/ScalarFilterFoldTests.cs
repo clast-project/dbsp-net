@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Globalization;
+using System.Reflection;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
@@ -338,6 +339,58 @@ public class ScalarFilterFoldTests
         finally
         {
             SignedInputsMode.Reset();
+        }
+    }
+
+    /// <summary>Rows that stop passing are retracted at their weights, which a long may not hold negated: only the
+    /// sum over the rows that project alike must fit.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SignedInputs_RetractTheSmallestWeight(bool correlated)
+    {
+        SignedInputsMode.Enabled = true;
+        try
+        {
+            using var run = new Run(
+                Program($"SELECT o.k AS id, o.amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i{(correlated ? " WHERE i.k = o.k" : string.Empty)})"), 0);
+            Assert.Single(run.Folds);
+            List<(object?[], long)> o = [([1L, 1L, 5L], long.MinValue), ([2L, 1L, 5L], 1L << 62), ([3L, 1L, 5L], 1L << 62)];
+            Assert.Equal(string.Empty, run.Step(o, [([1L, 1L, 3L], 1)]));
+            Assert.Equal(string.Empty, run.Step([], [([2L, 1L, 4L], 1)]));
+            Assert.Equal(3, run.Folds[0].ScannedRows);
+
+            // Passing again, they are inserted at the same weights.
+            Assert.Equal(string.Empty, run.Step([], [([2L, 1L, 4L], -1)]));
+        }
+        finally
+        {
+            SignedInputsMode.Reset();
+        }
+    }
+
+    /// <summary>Whatever reads the join, its rows and those of the operators after it have the block format that
+    /// lets a bulk delta spill.</summary>
+    [Theory]
+    [InlineData("SELECT o.id, o.amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i)")]
+    [InlineData("SELECT o.id, o.amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i WHERE i.k = o.k)")]
+    [InlineData("SELECT x.k AS id, COUNT(*) AS amt FROM (SELECT o.k FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i)) x GROUP BY x.k")]
+    [InlineData("SELECT x.k AS id, COUNT(*) AS amt FROM (SELECT o.k, o.amt + 1 AS a FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i WHERE i.k = o.k)) x WHERE x.a > 2 GROUP BY x.k")]
+    public void ItsDeltas_CanSpill(string sql)
+    {
+        using var spill = SpillSettings.UseStepSpill(0);
+        foreach (var workers in new[] { 0, 2 })
+        {
+            using var run = new Run(Program(sql), workers);
+            var operators = run.Circuits[0].Operators.SkipWhile(op => op is not FilteredScalarJoinOp)
+                .Where(op => !op.GetType().Name.StartsWith("IntegrateOp", StringComparison.Ordinal)).ToList(); // the view, not a delta
+            var streams = operators
+                .SelectMany(op => op.GetType().GetFields(BindingFlags.Instance | BindingFlags.NonPublic)
+                    .Where(f => f.Name == "_output" && f.FieldType == typeof(Stream<ZSet<StructuralRow, Z64>>))
+                    .Select(f => (Name: $"W={workers} {op.GetType().Name}.{f.Name}", Stream: (Stream<ZSet<StructuralRow, Z64>>)f.GetValue(op)!)))
+                .ToList();
+            Assert.Contains(streams, s => s.Name.Contains(nameof(FilteredScalarJoinOp), StringComparison.Ordinal));
+            Assert.Equal([], streams.Where(s => s.Stream.DeltaFormat is null).Select(s => s.Name));
         }
     }
 

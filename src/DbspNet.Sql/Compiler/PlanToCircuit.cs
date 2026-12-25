@@ -2085,6 +2085,7 @@ public static partial class PlanToCircuit
             () =>
             {
                 var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
+                AttachDeltaFormat(output, fold.OutSchema);
                 builder.AddRawOperator(new FilteredScalarJoinOp(
                     left, right, output, fold.Filter, fold.Project, leftShape.Value.Count, scalarColumn, empty,
                     Trace(blocks?.Left), Trace(blocks?.Right), leftCodec, rightCodec));
@@ -4213,7 +4214,8 @@ public static partial class PlanToCircuit
     }
 
     /// <summary>The filter and projection a scalar subquery's join runs itself.</summary>
-    private sealed record ScalarFold(Func<IReadOnlyList<object?>, bool> Filter, Func<IReadOnlyList<object?>, StructuralRow> Project);
+    private sealed record ScalarFold(
+        Func<IReadOnlyList<object?>, bool> Filter, Func<IReadOnlyList<object?>, StructuralRow> Project, Schema OutSchema);
 
     /// <summary>
     /// A filter on a scalar subquery's join, then a projection that drops the scalar, run inside the join
@@ -4249,7 +4251,8 @@ public static partial class PlanToCircuit
         var codec = ctx.Codec;
         var fold = new ScalarFold(
             filters.Length == 1 ? filters[0] : row => Array.TrueForAll(filters, f => f(row)),
-            row => ApplyMap(map, row, codec));
+            row => ApplyMap(map, row, codec),
+            map.OutSchema!);
         stages.RemoveRange(0, filters.Length + 1);
         return inputPlan is ScalarSubqueryJoinPlan s
             ? CompileScalarSubqueryJoin(builder, s, ctx, fold)
@@ -6012,7 +6015,10 @@ public static partial class PlanToCircuit
                 var padded = AppendColumn(codec, joinedSchema, row, empty());
                 return fold.Filter(padded) ? (true, fold.Project(padded)) : (false, null!);
             });
-            return builder.Union(kept, unkeyed);
+            AttachDeltaFormat(unkeyed, fold.OutSchema);
+            var either = builder.Union(kept, unkeyed);
+            AttachDeltaFormat(either, fold.OutSchema);
+            return either;
         }
 
         var matched = EmitLeftJoin(

@@ -120,7 +120,7 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
                 _row.Set(row);
                 if (Passes(now, w))
                 {
-                    Emit(builder, w);
+                    Emit(builder, w, Z64.One);
                 }
             }
         }
@@ -194,7 +194,9 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
         }
     }
 
-    private void Emit(ZSetBuilder<StructuralRow, Z64> output, Z64 weight)
+    // The sign is apart from the weight: a retracted weight may not fit a long negated, where the sum over the rows
+    // that project alike does.
+    private void Emit(ZSetBuilder<StructuralRow, Z64> output, Z64 weight, Z64 sign)
     {
         StructuralRow projected;
         try
@@ -204,11 +206,11 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
         catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
         {
             // Named by the outer row alone: its emitted weights sum to the change in what the view holds.
-            _errors.Defer(_row.Outer, weight, Z64.One, e);
+            _errors.Defer(_row.Outer, weight, sign, e);
             return;
         }
 
-        output.Add(projected, weight);
+        output.AddProduct(projected, weight, sign);
     }
 
     // The old outer rows of a key whose scalar moved, level by level: the terms of a row that cancelled across
@@ -234,7 +236,7 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
             var after = op.Passes(now, weight);
             if (before != after)
             {
-                op.Emit(output, after ? weight : Z64.Negate(weight));
+                op.Emit(output, weight, after ? Z64.One : new Z64(-1));
             }
         }
     }
