@@ -948,7 +948,8 @@ row-to-Arrow source, which is separate work (a later PR; they can stream through
   came, the binary-counter way (log2 of the batches in extra copies of every key). The first A/B (§7.4) showed it:
   the two SF=3 views of more than one batch took 2.6× and 3.4× main's index time. Whether a worker can stream (a managed level, a GC floor) is decided for every worker
   before any batch is built. A negative count, or a block of another layout, can only be found part way: the
-  stream reports it as refused.
+  stream reports it as refused. (Since issue #150 a negative count no longer refuses: the workers' entries of one hash
+  are summed, §7.9.)
 - **Buffers** (`ViewArrow.OutputBuffers`): managed arrays reused batch after batch, best fit by size whatever the
   view's shape. No request takes an array more than twice its size, and arrays a batch did not use are let go when
   the next starts, so what is held is bounded by bytes: what the last batch used (within twice what it asked for)
@@ -1135,7 +1136,8 @@ A fifth review, of `ffdd6b6d`, raised two findings. Neither was a bug; each now 
   `ApplyChangesAsync`) runs for an Incremental output whenever the write from blocks does not: a sink that is not an
   `IBlockOutputConnector` (every connector outside this repo, and the tests' sinks), `ProgramRunner.ViewBlocks` off (tests; the setting was removed), a view
   not held as blocks (`DBSPNET_TRACE_BLOCKS` without `view`), a worker's view trace with a GC floor (a view under
-  LATENESS: `StreamEntries` refuses it), a negative count on a worker (found part way, the session abandoned), and a
+  LATENESS: `StreamEntries` refuses it), a negative count on a worker (found part way, the session abandoned; summed
+  instead since #150, §7.9), and a
   table the streamed append refuses (identity columns, IcebergCompat: `BeginViewAsync` declines). With the server's
   defaults it is a fallback; for a third-party sink it is the only path.
 - **Truncate writes** (`ToArrowView(output.CurrentView)` → `WriteViewAsync` → engineered-wood
@@ -1248,7 +1250,8 @@ no positions for an index, and a partitioned table is refused at bind (#146).
 
 **What still holds a whole view after this PR.**
 - At W>1, a view with a negative count on some worker: formed and written whole (rare; the same row's counts must
-  disagree in sign across workers).
+  disagree in sign across workers). Corrected by issue #150 (§7.9): routine under `DBSPNET_SIGNED_INPUTS`, and now
+  summed in both streams; only views not held as blocks still write whole.
 - Incremental tables the streamed append refuses (identity columns, IcebergCompat), written whole by
   `ApplyChangesAsync`. With S1, the rows are still enumerated in batches up to the sink call; only the sink call is
   whole.
@@ -1276,7 +1279,8 @@ no positions for an index, and a partitioned table is refused at bind (#146).
 - **At W>1 the row stream merges the shards in row-hash order** (the order the blocked index and a blocked view's
   `StreamRows` both use), so each batch's run concatenates with the last, as PR 2's do.
 - **At W=1 a negative count is dropped**, as `ToArrowView` and the first write's ignored deletes did; at W>1 it
-  refuses the stream (another worker's count for the same row may cancel it).
+  refuses the stream (another worker's count for the same row may cancel it). Since #150 (§7.9) the workers' rows of
+  one hash are summed when every worker is read in hash order, and a sum that is not positive is dropped.
 
 **Built (PR 3, 2026-12-23).**
 - **The contract.** `IOutputConnector.BeginViewWriteAsync(tick)` → `IViewWriteSession` (public: `AddAsync(batch, keys)`,
@@ -1479,3 +1483,56 @@ step changes the view. Options:
   bookkeeping in `failstop.toml`, `dataerrors.toml` and `exactlyonce.toml`: 68 mutants, 67 killed. The other,
   `pipeline-output-oom-not-mapped`, did not build as first written (the nullable analysis rejected its
   `writing is null`). Rewritten to drop the out-of-memory test instead, it is killed.
+
+### 7.9 Issue #150: a negative count on a worker (2026-12-25, main `854506ad`)
+
+**What happens.** A parallel view's full write streams each worker's view without summing them (§7.7). A row with a
+negative count on some worker refused both streams part way: the block stream after it may have handed batches to the
+sink, then the row stream, and the view was formed (`FormView`) and written in one call: three passes and the
+whole-view peak #71 removed.
+
+**How often.** §7.7 called it rare. That holds in the default mode only:
+- **Default:** a table is sharded by its whole row's hash (`ShardedTableInput`), so a delete reaches the worker its
+  insert did. Each worker's input integral is non-negative, and every operator keeps it so per worker (linear operators
+  of a non-negative input; joins, aggregates and `DISTINCT` after an exchange see each key whole on its worker). A
+  negative count needs an input that breaks the contract (a delete of a row never inserted).
+- **`DBSPNET_SIGNED_INPUTS`:** a row at +1 and a never-inserted row at -1 that differ only in a column the view drops
+  sit on different workers (W-1)/W of the time, and only their sum cancels. A probe at W=4 (`SELECT k, y FROM a`, 200
+  such pairs) found 31 to 43 negative rows on every worker and an empty summed view; with the same rows inserted only,
+  none.
+
+**The fix.** Both streams sum equal rows across the workers inside their hash-order merge, where the rows of one hash
+are adjacent:
+- **`RowStream`:** when every source enumerates in hash order (`hashOrdered`), a row whose hash the next queued head
+  shares starts a group: every queued head of that hash is taken (each source's next row is queued, so a colliding row
+  of the same source joins too), equal rows summed (`Equals`; a source holds each row once). The group's rows are taken
+  in turn; a sum that is not positive is dropped (as W=1 drops a negative count), and one past a long refuses, leaving it to the whole
+  write as before. A row no other head shares passes as before: one compare per row.
+- **The sources.** `EnumerateView` is not hash-ordered: a blocked view returns its cached set when one is held, and a
+  managed view its dictionary. `ParallelProgramOutput.ShardViewsInHashOrder` reads each worker's runs
+  (`BlockedIndexedTrace.StreamRows`, the order the trace sorts by, `row.GetHashCode()`), or is null unless every worker's
+  view is held as blocks and can stream. `FullViewWriter` passes it with `hashOrdered: true`; otherwise the old merge,
+  which still refuses a negative count.
+- **`ViewStream`:** the same group over block entries, as `StreamEntries` sums a worker's runs: the entries of a shared
+  hash are decoded (`Key`) only to compare, and the first entry of each equal set stands for its sum. A negative count no
+  longer refuses; a block of another layout and a sum past a long still do.
+
+**Cost.** The default mode pays one priority-queue peek and compare per row; a group (a hash collision, or the same row
+on several workers) also decodes and compares its few rows. The block stream decodes nothing for unshared hashes. No
+A/B: no default workload has a negative count on a worker, so no measured path changes beyond the peek.
+
+**What still holds a whole view.** At W>1 under signed inputs, a view not held as blocks (`DBSPNET_TRACE_BLOCKS`
+without `view`), or one whose worker cannot stream its rows (a GC floor on a waiting level): its row stream refuses as
+before.
+
+**Tests.** `ARowStream_OverSourcesInHashOrder_SumsEqualRowsAcrossThem` and `AStream_SumsEqualRowsAcrossTheWorkers` (three
+sources: rows cancelled across two, +2 and -1, one worker only, only negative, two rows colliding on the hash; batches of
+7; hash order kept; a sum past a long refuses; the same sources not in hash order still refuse).
+`AParallelViewWithANegativeCountOnAWorker_StreamsItsFullWrites` (W=3, Incremental and Truncate, three batches): a view
+whose workers hold negative counts streams from blocks and by rows with no refusal, managed views still refuse at their
+first batch, and every arm leaves the whole-view call's table. Mutants `rows-hash-group-*`, `rows-sum-overflow-*`,
+`rows-writer-not-hash-ordered`, `stream-hash-group-*`, `stream-sum-overflow-*` in `tests/mutants/memory.toml`.
+
+**Verified.** Default suite and forced suite (6784 passed each, 1 skipped); `run_mutants.py --check`. The mutant run
+took every mutant on `RowStream.cs`, `ViewArrow.cs` and `FullViewWriter.cs` (the 11 new ones, and the old ones on the
+code they share, `rows-merged-negative-not-refused`'s anchor updated): 36 mutants, 36 killed.

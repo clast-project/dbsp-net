@@ -172,7 +172,11 @@ internal sealed class FullViewWriter
             return false;
         }
 
-        using var rows = DbspNet.Persistence.Blocks.RowStream.Open(output.Schema, arrowSchema, output.EnumerateShards(), buffers);
+        // Workers read in hash order have their equal rows summed, so a negative count on one does not refuse the stream
+        // (issue #150); otherwise the stream refuses it and the caller writes the view whole.
+        var ordered = output.EnumerateShardsInHashOrder();
+        using var rows = DbspNet.Persistence.Blocks.RowStream.Open(
+            output.Schema, arrowSchema, ordered ?? output.EnumerateShards(), buffers, hashOrdered: ordered is not null);
         var rowOutcome = await StreamFullAsync(
             connector, output, incremental, new RowBatches(rows), BeginFrom(connector, incremental is not null, blocks: false, tick), tick, cancellationToken).ConfigureAwait(false);
         if (rowOutcome == StreamOutcome.Written)

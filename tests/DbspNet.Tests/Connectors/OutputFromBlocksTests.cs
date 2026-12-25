@@ -269,6 +269,59 @@ public sealed class OutputFromBlocksTests : IDisposable
     }
 
     /// <summary>
+    /// Issue #150: entries of one hash that several workers hold are summed across them, so a worker's negative count
+    /// meets the others' for the same row: a row cancelled across workers is absent, one at +2 and -1 is written once,
+    /// one only negative is dropped, and rows colliding on the hash are summed apart. Nothing refuses, batches still
+    /// come in hash order, and each entry written is one holding its row. A sum past a long refuses.
+    /// </summary>
+    [Fact]
+    public void AStream_SumsEqualRowsAcrossTheWorkers()
+    {
+        var keySchema = new SqlSchema([new SchemaColumn("k", new SqlBigintType(false))]);
+        var layout = DbspNet.Persistence.Blocks.BlockSchema.TryCreate(keySchema, new SqlSchema([]))!;
+        var arrow = new Apache.Arrow.Schema.Builder()
+            .Field(f => f.Name("k").DataType(Apache.Arrow.Types.Int64Type.Default).Nullable(false))
+            .Build();
+        BlockedIndexedTrace Shard(IReadOnlyList<KeyValuePair<DbspNet.Core.Collections.StructuralRow, long>> rows)
+        {
+            var trace = new BlockedIndexedTrace(layout, blockEntries: 16, blockBytes: 4096);
+            trace.IntegrateEntries(rows.Count, i => rows[i].Key, _ => new DbspNet.Core.Collections.StructuralRow([]), i => rows[i].Value);
+            return trace;
+        }
+
+        var (sources, expected) = OutputByRowsTests.SignedShards();
+        using (var stream = DbspNet.Persistence.Blocks.ViewStream.Open(arrow, [.. sources.Select(s => Shard([.. s]))], batchRows: 7)!)
+        {
+            var seen = new Dictionary<DbspNet.Core.Collections.StructuralRow, long>();
+            uint last = 0;
+            while (stream.Next() is { } batch)
+            {
+                Assert.True(stream.Rows <= expected.Values.Sum(), $"{stream.Rows} rows streamed"); // a repeated batch ends here
+                var e = batch.Entries;
+                for (var i = 0; i < e.Count; i++)
+                {
+                    var hash = e.Blocks[i].Hashes[e.Indexes[i]];
+                    Assert.True(hash >= last, $"hash {hash} after {last}");
+                    last = hash;
+                    var key = e.Blocks[i].Key(e.Indexes[i]);
+                    Assert.Equal(key[0], ((Apache.Arrow.Int64Array)batch.Batch.Column(0)).GetValue(i));
+                    seen[key] = seen.GetValueOrDefault(key) + 1;
+                }
+            }
+
+            Assert.False(stream.Refused);
+            Assert.Equal(
+                expected.OrderBy(p => (long)p.Key[0]!).Select(p => $"{p.Key[0]}x{p.Value}"),
+                seen.OrderBy(p => (long)p.Key[0]!).Select(p => $"{p.Key[0]}x{p.Value}"));
+        }
+
+        var (x, _) = OutputByRowsTests.HashCollision();
+        using var overflow = DbspNet.Persistence.Blocks.ViewStream.Open(arrow, [Shard([new(x, long.MaxValue)]), Shard([new(x, 1)])])!;
+        Assert.Null(overflow.Next());
+        Assert.True(overflow.Refused);
+    }
+
+    /// <summary>
     /// Issue #71: a batch's byte cut counts the validity bitmaps. Eight nullable int columns, with nulls in every
     /// column of some batches: left out, their bits (a byte per row) would take a 4,000-byte batch past its limit
     /// (design-memory-limits.md §7.6). Every tenth row is held 40 times, so the cut also splits an entry's copies

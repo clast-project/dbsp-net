@@ -3,6 +3,7 @@
 using System.Buffers.Binary;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful.Blocks;
 
 namespace DbspNet.Persistence.Blocks;
@@ -55,7 +56,10 @@ internal sealed record ViewBatch(RecordBatch Batch, ViewEntries Entries, long By
 /// is copied from them, a run of consecutive entries at a time, and no row is decoded. The workers' entries
 /// are merged in hash order, so consecutive batches cover ascending hash ranges and the output row index
 /// concatenates each batch's run instead of merging runs; a row a worker holds n times is written n
-/// times. A batch is cut at
+/// times. Entries of one hash that several workers hold are decoded only to sum equal rows across them, the
+/// first of each set of equals standing for the sum (as <c>StreamEntries</c> sums a worker's runs), so a
+/// worker's negative count meets the others' (issue #150); a row whose sum is not positive is dropped, as the
+/// whole-view writes drop it. A batch is cut at
 /// <see cref="ViewArrow.BatchRows"/> rows or <see cref="ViewArrow.BatchBytes"/> of Arrow bytes, whichever
 /// comes first, and its buffers and entries are reused by the next one, so a write holds one batch,
 /// whatever the view's size.
@@ -79,6 +83,11 @@ internal sealed class ViewStream : IDisposable
     private int _carryIndex;
     private long _carryLeft;
     private long _carryBytes;
+
+    // A hash group's entries that several workers hold, equal rows summed into the first of them, waiting to be taken
+    // in turn; reused group to group.
+    private readonly List<(ITraceBlock Block, int Index, StructuralRow? Row, Int128 Weight)> _group = [];
+    private int _groupNext;
 
     private ViewStream(
         Schema schema, List<IEnumerator<(ITraceBlock Block, int Index, long Weight)>> shards,
@@ -128,10 +137,9 @@ internal sealed class ViewStream : IDisposable
             batchBytes > 0 ? batchBytes : ViewArrow.BatchBytesNow);
     }
 
-    /// <summary>Set when the view turned out not to be readable this way: a row's count is negative on some
-    /// worker (the workers' integrals must then be summed, which takes rows), or a block is not an in-memory
-    /// body of the expected layout. Batches built before it may have been written: the caller abandons them
-    /// and writes by rows.</summary>
+    /// <summary>Set when the view turned out not to be readable this way: a block is not an in-memory body of the
+    /// expected layout, or a row's count summed across the workers passes a long. Batches built before it may have
+    /// been written: the caller abandons them and writes by rows.</summary>
     public bool Refused { get; private set; }
 
     /// <summary>The batches built so far.</summary>
@@ -243,7 +251,8 @@ internal sealed class ViewStream : IDisposable
         return new ViewBatch(new RecordBatch(_schema, arrays, n), _entries, ViewArrow.BufferBytes(arrays));
     }
 
-    // The next entry in hash order, over all workers, into the carry; false at the end, or with Refused set.
+    // The next entry with a positive count in hash order, over all workers, into the carry; false at the end, or with
+    // Refused set.
     private bool Advance()
     {
         if (!_started)
@@ -255,21 +264,81 @@ internal sealed class ViewStream : IDisposable
             }
         }
 
-        if (!_heads.TryDequeue(out var shard, out _))
+        while (true)
         {
-            return false;
+            ITraceBlock block;
+            int index;
+            Int128 weight;
+            if (_groupNext < _group.Count)
+            {
+                (block, index, _, weight) = _group[_groupNext++];
+            }
+            else if (_heads.TryDequeue(out var shard, out var priority))
+            {
+                long w;
+                (block, index, w) = _shards[shard].Current;
+                Push(shard);
+
+                // Entries of this hash from other workers (or a colliding row from this one) are adjacent: sum the
+                // equal rows. The carry's block stays readable: the enumerators only move on to their next entries.
+                if (_heads.TryPeek(out _, out var next) && next >> 32 == priority >> 32)
+                {
+                    Gather(block, index, w, priority >> 32);
+                    continue;
+                }
+
+                weight = w;
+            }
+            else
+            {
+                return false;
+            }
+
+            if (weight <= 0)
+            {
+                continue;
+            }
+
+            if (weight > long.MaxValue || block is not TraceBlock body || body.Schema.KeyKinds.Length != _schema.FieldsList.Count || body.Schema.ValueKinds.Length != 0)
+            {
+                Refused = true;
+                return false;
+            }
+
+            (_carry, _carryIndex, _carryLeft, _carryBytes) = (body, index, (long)weight, ViewArrow.RowBytes(body, index));
+            return true;
+        }
+    }
+
+    // Every queued entry of the hash (the first already taken), decoded and equal rows summed into the first entry
+    // holding them. A worker holds each row once, so equal rows come from different workers.
+    private void Gather(ITraceBlock first, int firstIndex, long weight, ulong hash)
+    {
+        _group.Clear();
+        _groupNext = 0;
+        Add(first, firstIndex, weight);
+        while (_heads.TryPeek(out _, out var next) && next >> 32 == hash)
+        {
+            var shard = _heads.Dequeue();
+            var (block, index, w) = _shards[shard].Current;
+            Push(shard);
+            Add(block, index, w);
         }
 
-        var (block, index, weight) = _shards[shard].Current;
-        if (weight < 0 || block is not TraceBlock body || body.Schema.KeyKinds.Length != _schema.FieldsList.Count || body.Schema.ValueKinds.Length != 0)
+        void Add(ITraceBlock block, int index, long w)
         {
-            Refused = true;
-            return false;
-        }
+            var row = block.Key(index);
+            for (var i = 0; i < _group.Count; i++)
+            {
+                if (_group[i].Row!.Equals(row))
+                {
+                    _group[i] = (_group[i].Block, _group[i].Index, _group[i].Row, _group[i].Weight + w);
+                    return;
+                }
+            }
 
-        (_carry, _carryIndex, _carryLeft, _carryBytes) = (body, index, weight, ViewArrow.RowBytes(body, index));
-        Push(shard);
-        return true;
+            _group.Add((block, index, row, w));
+        }
     }
 
     // The worker's next entry, if any, queued by its hash. The entry taken from it before stays readable: the
@@ -292,6 +361,7 @@ internal sealed class ViewStream : IDisposable
         }
 
         _carry = null;
+        _group.Clear();
         System.Array.Clear(_entries.Blocks);
         if (_ownsBuffers)
         {

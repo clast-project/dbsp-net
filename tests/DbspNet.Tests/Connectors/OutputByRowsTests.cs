@@ -586,6 +586,210 @@ public sealed class OutputByRowsTests : IDisposable
     }
 
     /// <summary>
+    /// Issue #150: over sources in hash order (each worker's blocked view read from its runs), equal rows are summed
+    /// across the sources, so a worker's negative count meets the others' counts for the same row: a row cancelled
+    /// across workers is absent, one at +2 and -1 is written once, one only negative is dropped, and rows colliding on
+    /// the hash are summed apart. Nothing refuses, and batches still come in hash order. The same sources not in hash
+    /// order refuse, and a sum past a long refuses.
+    /// </summary>
+    [Fact]
+    public void ARowStream_OverSourcesInHashOrder_SumsEqualRowsAcrossThem()
+    {
+        var schema = new SqlSchema([new SchemaColumn("k", new SqlBigintType(false))]);
+        var arrow = DbspNet.Arrow.ArrowSchemaBridge.ToArrow(schema);
+        var (sources, expected) = SignedShards();
+        IEnumerable<KeyValuePair<StructuralRow, Z64>> InHashOrder(Dictionary<StructuralRow, long> source) =>
+            source.OrderBy(p => (uint)p.Key.GetHashCode()).Select(p => new KeyValuePair<StructuralRow, Z64>(p.Key, new Z64(p.Value))).ToList();
+
+        using (var stream = RowStream.Open(schema, arrow, [.. sources.Select(InHashOrder)], batchRows: 7, hashOrdered: true))
+        {
+            var seen = new Dictionary<StructuralRow, long>();
+            uint last = 0;
+            while (stream.Next() is { } batch)
+            {
+                Assert.True(stream.Rows <= expected.Values.Sum(), $"{stream.Rows} rows streamed"); // a repeated batch ends here
+                foreach (StructuralRow row in batch.Rows)
+                {
+                    var hash = (uint)row.GetHashCode();
+                    Assert.True(hash >= last, $"hash {hash} after {last}");
+                    last = hash;
+                    seen[row] = seen.GetValueOrDefault(row) + 1;
+                }
+            }
+
+            Assert.False(stream.Refused);
+            Assert.Equal(ShowKeys(expected), ShowKeys(seen));
+        }
+
+        using (var unordered = RowStream.Open(schema, arrow, [.. sources.Select(InHashOrder)], batchRows: 7))
+        {
+            while (unordered.Next() is not null)
+            {
+                Assert.True(unordered.Rows <= expected.Values.Sum() + sources.Sum(s => s.Values.Where(w => w > 0).Sum()), "a repeated batch");
+            }
+
+            Assert.True(unordered.Refused);
+        }
+
+        var (x, _) = HashCollision();
+        using var overflow = RowStream.Open(
+            schema, arrow, [[new(x, new Z64(long.MaxValue))], [new(x, new Z64(1))]], hashOrdered: true);
+        Assert.Null(overflow.Next());
+        Assert.True(overflow.Refused);
+    }
+
+    /// <summary>Three workers' rows (single BIGINT keys) and their positive sums, for issue #150's streams: rows
+    /// cancelled across two workers, rows at +2 on one and -1 on another, rows on one worker only, rows only negative,
+    /// and two rows colliding on the hash (one at +3 and -1 on two workers, the other at +1 on a third).</summary>
+    internal static (Dictionary<StructuralRow, long>[] Sources, Dictionary<StructuralRow, long> Expected) SignedShards()
+    {
+        var sources = Enumerable.Range(0, 3).Select(_ => new Dictionary<StructuralRow, long>()).ToArray();
+        for (long i = -400; i < 0; i++)
+        {
+            var row = new StructuralRow(i);
+            switch ((int)(-i % 4))
+            {
+                case 0:
+                    sources[0][row] = 1;
+                    sources[1][row] = -1;
+                    break;
+                case 1:
+                    sources[1][row] = 2;
+                    sources[2][row] = -1;
+                    break;
+                case 2:
+                    sources[2][row] = 1;
+                    break;
+                default:
+                    sources[0][row] = -1;
+                    break;
+            }
+        }
+
+        var (x, y) = HashCollision();
+        sources[0][x] = 3;
+        sources[2][x] = -1;
+        sources[1][y] = 1;
+        var expected = new Dictionary<StructuralRow, long>();
+        foreach (var (row, weight) in sources.SelectMany(s => s))
+        {
+            expected[row] = expected.GetValueOrDefault(row) + weight;
+        }
+
+        return (sources, expected.Where(p => p.Value > 0).ToDictionary(p => p.Key, p => p.Value));
+    }
+
+    /// <summary>Two different single-BIGINT rows with the same hash (non-negative keys), found by search.</summary>
+    internal static (StructuralRow A, StructuralRow B) HashCollision()
+    {
+        var seen = new Dictionary<int, long>();
+        for (long i = 0; ; i++)
+        {
+            var hash = new StructuralRow(i).GetHashCode();
+            if (seen.TryGetValue(hash, out var j))
+            {
+                return (new StructuralRow(j), new StructuralRow(i));
+            }
+
+            seen[hash] = i;
+        }
+    }
+
+    private static string ShowKeys(Dictionary<StructuralRow, long> rows) =>
+        string.Join(" ", rows.OrderBy(p => (long)p.Key[0]!).Select(p => $"{p.Key[0]}x{p.Value}"));
+
+    /// <summary>
+    /// Issue #150 end to end: a parallel view whose workers hold negative counts (a row and a never-inserted
+    /// retraction, as signed inputs allow, that differ only in the column the view drops, so they sit on different
+    /// workers) streams its full writes, from blocks and by rows, with no refusal, and leaves the table the whole-view
+    /// call leaves, Incremental and Truncate, through later batches. Views not held as blocks cannot be read in hash
+    /// order: their write by rows still refuses (here at its first batch) and is written whole, to the same table.
+    /// </summary>
+    [Theory]
+    [InlineData(OutputMode.Incremental)]
+    [InlineData(OutputMode.Truncate)]
+    public async Task AParallelViewWithANegativeCountOnAWorker_StreamsItsFullWrites(OutputMode mode)
+    {
+        string[] sql = ["CREATE TABLE r (k INT NOT NULL, b BIGINT, s VARCHAR)", "CREATE VIEW proj AS SELECT k, b FROM r"];
+        using var limits = ViewArrow.UseBatchLimits(7, 64L << 20);
+        var versions = new List<IReadOnlyList<(object?[] Row, long Weight)>>();
+        var first = new List<(object?[] Row, long Weight)>();
+        var second = new List<(object?[] Row, long Weight)>();
+        for (var i = 0; i < 120; i++)
+        {
+            first.Add(([i % 5, (long)i, "x"], 1));
+            switch (i % 3)
+            {
+                case 0:
+                    // Cancelled once s is dropped; the missing insert arrives in the second version.
+                    first.Add(([i % 5, (long)i, "y"], -1));
+                    second.Add(([i % 5, (long)i, "y"], 1));
+                    break;
+                case 1:
+                    first.Add(([i % 5, (long)i, "y"], 1));
+                    break;
+                default:
+                    if (i % 2 == 0)
+                    {
+                        second.Add(([i % 5, (long)i, "x"], -1));
+                    }
+
+                    break;
+            }
+        }
+
+        versions.Add(first);
+        const int Workers = 3;
+        var arms = new Dictionary<string, (ProgramRunner Runner, IOutputConnector Output)>(StringComparer.Ordinal);
+        foreach (var arm in new[] { "blocks", "rows", "whole", "managed" })
+        {
+            using var traces = TraceBlocksMode.Use(join: true, freezeEntries: 8, blockEntries: 4, view: arm != "managed");
+            var delta = new DeltaOutputConnector("proj", Dir(arm, "proj"), mode);
+            IOutputConnector output = arm == "whole" ? new WholeView(delta) : delta;
+            _outputs.Add(output);
+            Assert.True(SqlProgram.TryCompileParallel(sql, new HashSet<string>(["proj"], StringComparer.Ordinal), Workers, out var parallel));
+            var runner = await ProgramRunner.CreateAsync(parallel!, [new FakeInputConnector("r", Input(), versions)], [output]);
+            _runners.Add(runner);
+            runner.ViewBlocks = arm == "blocks";
+            arms[arm] = (runner, output);
+        }
+
+        for (var batch = 0; batch < 3; batch++)
+        {
+            foreach (var (_, (runner, _)) in arms)
+            {
+                await runner.RunBatchAsync();
+            }
+
+            if (batch == 0)
+            {
+                // The case under test: some worker holds a negative count.
+                Assert.Contains(
+                    arms["blocks"].Runner.ParallelProgram!.Outputs["proj"].ShardViews.SelectMany(s => s), kv => kv.Value.Value < 0);
+            }
+
+            var whole = await ReadSink(Dir("whole", "proj"));
+            Assert.NotEmpty(whole);
+            foreach (var arm in new[] { "blocks", "rows", "managed" })
+            {
+                var table = await ReadSink(Dir(arm, "proj"));
+                Assert.True(Same(table, whole), $"batch {batch} {arm}:\n{Show(table)}\nwhole {Show(whole)}");
+                Assert.Empty(await UncommittedFiles(Dir(arm, "proj")));
+            }
+
+            var fullWrites = mode == OutputMode.Truncate ? batch + 1 : 1;
+            Assert.Equal(fullWrites, arms["blocks"].Runner.ViewBlockWrites);
+            Assert.Equal(0, arms["blocks"].Runner.ViewBlockFallbacks);
+            Assert.Equal(fullWrites, arms["rows"].Runner.ViewRowWrites);
+            Assert.Equal(0, arms["rows"].Runner.ViewRowFallbacks);
+            // Refused at its first batch (before any sink call), so written whole. The second version's missing inserts
+            // leave no worker negative, so later truncate writes stream.
+            Assert.Equal(mode == OutputMode.Truncate ? batch : 0, arms["managed"].Runner.ViewRowWrites);
+            versions.Add(batch == 0 ? second : []);
+        }
+    }
+
+    /// <summary>
     /// The blocked index takes a write's row batches as runs of their own at once (it keeps no row until the commit):
     /// batches in hash order concatenate rather than merge, and every row's address is found after the commit. The
     /// managed index takes them as single adds.
