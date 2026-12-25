@@ -1375,9 +1375,9 @@ expect  = "killed"
 id      = "temporal-filter-passes-the-input-through"
 file    = "src/DbspNet.Sql/Plan/MonotonicityAnalyzer.cs"
 find    = '''
-Visit(tf.Input, memo);
+var input = Visit(tf.Input, memo);
                 var cols = new MonotoneColumn?[tf.Schema.Count];'''
-replace = "var cols = (MonotoneColumn?[])Visit(tf.Input, memo).Clone();"
+replace = "var input = Visit(tf.Input, memo); var cols = (MonotoneColumn?[])input.Clone();"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OldKeyLatenessTests"
 expect  = "killed"
 
@@ -1765,4 +1765,55 @@ replace = '''
     {
         if (input.Gathered && Environment.ProcessorCount < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests.A_resharded_run"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Scalar subqueries at W > 1 (#115)
+
+# The subquery's row stays on the worker that computed it: the others pad NULL.
+[[mutant]]
+id      = "parallel-scalar-not-broadcast"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "subq = builder.BroadcastExchange(subq);"
+replace = "_ = subq;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelOuterSemiJoinTests.View_"
+expect  = "killed"
+
+[[mutant]]
+id      = "parallel-scalar-reshard-left-anywhere"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "leftReshard: parallel ? BroadcastLeftPlacement(outerPartition) : null,"
+replace = "leftReshard: parallel ? ReshardPlacement.Anywhere : null,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests.A_resharded_run"
+expect  = "killed"
+
+[[mutant]]
+id      = "parallel-correlated-scalar-outer-not-exchanged"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "outer = builder.Exchange(outer, row => KeyPart(OuterKeyOf(row)));"
+replace = "_ = outer;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelOuterSemiJoinTests.View_"
+expect  = "killed"
+
+# The aggregate below usually has the groups where the join needs them, but not when it skipped its
+# own exchange because its input was partitioned on fewer columns.
+[[mutant]]
+id      = "parallel-correlated-scalar-inner-not-exchanged"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''
+        var innerIndexed = builder.ExchangeIndex<StructuralRow, StructuralRow, Z64>(
+            validInner, row => KeyPart(InnerKeyOf(row)), InnerKeyOf);'''
+replace = '''
+        var innerIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
+            validInner, InnerKeyOf, row => row);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelOuterSemiJoinTests.View_"
+expect  = "killed"
+
+# The NULL-key rows are padded where they arrived, although the output claims the key's partition.
+[[mutant]]
+id      = "parallel-correlated-scalar-null-keys-stay"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "outer = builder.Exchange(outer, row => KeyPart(OuterKeyOf(row)));"
+replace = "var arrived = outer; outer = builder.Union(builder.Exchange(builder.Filter(arrived, row => HasNoNullProbe(probeFns, row)), row => KeyPart(OuterKeyOf(row))), builder.Filter(arrived, row => !HasNoNullProbe(probeFns, row)));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelOuterSemiJoinTests.View_"
 expect  = "killed"

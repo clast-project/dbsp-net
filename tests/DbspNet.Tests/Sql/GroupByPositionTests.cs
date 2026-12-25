@@ -122,14 +122,14 @@ public class GroupByPositionTests
 
     /// <summary>A position that names an item with a subquery gives the rows of the same query with a
     /// constant key, step by step as rows come and go and the subqueries' values change, down to no row
-    /// over an empty table (a GROUP BY without keys would give one), on every path. The parallel compiles
-    /// take no subquery: there both queries are refused alike, and a caller runs them serially.</summary>
+    /// over an empty table (a GROUP BY without keys would give one), on every path. The typed parallel
+    /// compile takes no subquery: there both queries are refused alike, and a caller takes another path.</summary>
     [Theory]
     [MemberData(nameof(SubqueryCases))]
     public void APositionOfASubquery_GroupsByAConstant_OnEveryPath(StepPath path, int query)
     {
         var (positions, constant) = SubqueryQueries[query];
-        if (path is StepPath.ParallelTyped or StepPath.ParallelStructural or StepPath.ParallelProgram)
+        if (path is StepPath.ParallelTyped)
         {
             Assert.False(CompilesInParallel(constant, path));
             Assert.False(CompilesInParallel(positions, path));

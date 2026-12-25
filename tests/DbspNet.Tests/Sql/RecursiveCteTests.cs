@@ -150,11 +150,11 @@ public class RecursiveCteTests
         string[] sql =
         [
             "CREATE TABLE t (x INT NOT NULL)",
-            "CREATE VIEW v AS WITH c AS (SELECT x FROM t EXCEPT SELECT x FROM t WHERE x > 1) " +
+            "CREATE VIEW v AS WITH RECURSIVE c AS (SELECT x FROM t UNION ALL SELECT x + 1 FROM c WHERE x < 5) " +
                 "SELECT a.x FROM c AS a JOIN c AS b ON a.x = b.x",
         ];
         var view = Assert.Single(SqlProgram.ParallelBlockers(sql, new HashSet<string>(StringComparer.Ordinal) { "v" }));
-        Assert.Equal(["EXCEPT / set difference"], view.Blockers);
+        Assert.Equal(["recursive CTE"], view.Blockers);
     }
 
     // ---- Transitive closure ----

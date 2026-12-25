@@ -228,6 +228,24 @@ a small change, but it falls back to serial for batch-1 today because (a) whole-
 `ProgramRunner`, LEFT/semi-join coverage, and a story for the 5 global-rank views (gather-on-one-worker /
 mixed regions) or accept they cap the single-circuit approach.
 
+### 9.6 Scalar subqueries and EXCEPT (2026-12-24, #115 step 1)
+
+A scalar subquery used to keep its whole program serial, and with it every construct that lowers to
+one: IN and EXISTS outside a top-level AND, NOT IN over nullable operands, an uncorrelated EXISTS.
+
+| node | at W > 1 | output partition | re-shard |
+|---|---|---|---|
+| `ScalarSubqueryJoinPlan` | the subquery's row is broadcast, the outer rows stay | the outer side's | left: as the outer side claims (`BroadcastLeftPlacement`, #145); right: replicated |
+| `CorrelatedScalarSubqueryJoinPlan` | a keyed LEFT JOIN: the whole outer side, NULL keys included, and the subquery both go by the key tuple | the key columns, when each key is a bare outer column | both traces by the key |
+| `DifferencePlan` (EXCEPT) | nothing exchanged: the difference is linear | none | stateless |
+
+The subquery side of the correlated join is exchanged even though its aggregate groups by the same
+keys. The aggregate skips its own exchange when its input is already partitioned on some of them, and
+then its groups are not where the key tuple hashes to (`c_elided` in the tests). Only a recursive CTE,
+a non-hashable key and the join types with no parallel form still force the serial program.
+A checkpoint written by the serial fallback records one worker and keeps running serially.
+Tests: `ParallelOuterSemiJoinTests`, `ReshardBroadcastJoinTests`, `InputContractTests`.
+
 ## 10. Per-batch state persistence (2026-07-21)
 
 §9.5 left the program path **stateless across batches**: `DeployAsync` compiled with
@@ -521,8 +539,8 @@ output and a window aggregate. After every batch the two views are equal and eac
 back equals its engine's view, in incremental and truncate mode. Verified by mutation: dropping one
 replica's shard from the gathered delta fails every incremental case; dropping one replica's integral
 from the view fails every case; keeping only a batch's last tick fails every incremental case (serial
-and parallel). `DbspNetEngineTests` covers the server: W=4 runs a shardable program in parallel; an
-`EXCEPT` view falls back to serial and names itself; a snapshot directory forces serial. All three
+and parallel). `DbspNetEngineTests` covers the server: W=4 runs a shardable program in parallel; a
+recursive view falls back to serial and names itself; a snapshot directory forces serial. All three
 stay equal to a batch re-computation over three Delta batches.
 
 **For a newly-shardable construct:** nothing in the runner changes. It needs only what every view

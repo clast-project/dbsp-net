@@ -1252,9 +1252,8 @@ public static partial class PlanToCircuit
     /// pass can shard soundly. A key-sensitive node is admissible only when its
     /// shard key is hashable (<see cref="IsHashableType"/>); a node with no key at
     /// all (a global window / top-K / rank, a cross join) gathers onto one worker.
-    /// Everything not explicitly handled — a broadcast / correlated /
-    /// scalar-subquery join, a set difference, a recursive CTE, a temporal
-    /// filter — is refused so the caller falls back to the serial single circuit.
+    /// Everything not explicitly handled, a recursive CTE for one, is refused so the
+    /// caller falls back to the serial single circuit.
     /// </summary>
     private static bool CanCompileParallel(LogicalPlan plan) =>
         CollectParallelBlockers(plan, blockers: null, new Dictionary<object, bool>(ReferenceEqualityComparer.Instance));
@@ -1409,6 +1408,32 @@ public static partial class PlanToCircuit
                 return Then(ok, sj.Input, sj.Subquery);
             }
 
+            // An uncorrelated scalar subquery: its row goes to every worker and the outer rows stay
+            // where they are, so there is no key to hash.
+            case ScalarSubqueryJoinPlan ss:
+                return Then(true, [ss.Input, .. ss.Subqueries]);
+
+            // A correlated one is a LEFT JOIN: both sides shard on the correlation key tuple.
+            case CorrelatedScalarSubqueryJoinPlan cs:
+            {
+                var ok = true;
+                foreach (var key in cs.CorrelationKeys)
+                {
+                    if (!IsHashableType(key.Type))
+                    {
+                        ok = Block("correlated scalar subquery on a non-hashable key type " + key.Type);
+                        break;
+                    }
+                }
+
+                return Then(ok, cs.Input, cs.Subquery);
+            }
+
+            // The difference is linear: summed over the workers it is the same wherever each side's
+            // rows are, so nothing is exchanged. Its output claims no partition.
+            case DifferencePlan df:
+                return Then(true, df.Left, df.Right);
+
             case AggregatePlan a:
             {
                 var ok = true;
@@ -1462,9 +1487,6 @@ public static partial class PlanToCircuit
             {
                 var why = plan switch
                 {
-                    ScalarSubqueryJoinPlan => "scalar subquery",
-                    CorrelatedScalarSubqueryJoinPlan => "correlated scalar subquery",
-                    DifferencePlan => "EXCEPT / set difference",
                     RecursiveCtePlan => "recursive CTE",
                     _ => plan.GetType().Name,
                 };
@@ -5708,6 +5730,17 @@ public static partial class PlanToCircuit
         // is empty (NULL-padded). Using a 0-column StructuralRow keeps the
         // operator's TKey aligned with StructuralRow throughout the SQL
         // layer, so the snapshot codec factory works uniformly.
+        //
+        // Parallel: the subquery's row, on whichever worker it was computed, goes to every worker,
+        // and the outer rows stay on their incoming partition. Each worker then holds the whole
+        // subquery, so its rows' matches and NULL pads are the serial ones.
+        var parallel = ctx.Workers > 1;
+        var outerPartition = parallel ? ctx.GetPartition(outer) : default;
+        if (parallel)
+        {
+            subq = builder.BroadcastExchange(subq);
+        }
+
         var outerIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
             outer, _ => s_unitKey, r => r);
         var subqIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
@@ -5719,14 +5752,24 @@ public static partial class PlanToCircuit
         // ScalarSubqueryJoin appends one column per subquery; the per-iteration
         // schema isn't readily available here, so we let the codec fall back to
         // its untyped path (passing null). Not on the Joined GROUP BY hot path.
-        return EmitLeftJoin(
+        var joined = EmitLeftJoin(
             builder, ctx,
             outerIndexed,
             subqIndexed,
             joinCombine: (_, outerRow, scalarRow) => AppendColumn(codec, null, outerRow, scalarRow[0]),
             nullPadCombine: (_, outerRow) => AppendColumn(codec, null, outerRow, null),
             leftCodec, rightCodec,
+            leftReshard: parallel ? BroadcastLeftPlacement(outerPartition) : null,
+            rightReshard: parallel ? ReshardPlacement.OnEveryWorker : null,
             leftShape: (Schema.Empty, outerSchema), rightShape: (Schema.Empty, subqSchema));
+
+        // The scalar is appended, so the outer columns keep their indices and the outer partition holds.
+        if (parallel)
+        {
+            ctx.SetPartition(joined, outerPartition with { ShardDisjoint = false });
+        }
+
+        return joined;
     }
 
     /// <summary>
@@ -5771,6 +5814,34 @@ public static partial class PlanToCircuit
         var scalarColumnIndex = plan.ScalarColumnIndex;
         var empty = EmptyScalar(plan);
 
+        StructuralRow OuterKeyOf(StructuralRow row)
+        {
+            var vs = new object?[probeFns.Length];
+            for (var i = 0; i < probeFns.Length; i++)
+            {
+                vs[i] = probeFns[i](row);
+            }
+
+            return codec.AdoptRow(keySchema, vs);
+        }
+
+        StructuralRow InnerKeyOf(StructuralRow row)
+        {
+            var vs = new object?[innerIndices.Length];
+            for (var i = 0; i < innerIndices.Length; i++)
+            {
+                vs[i] = row[innerIndices[i]];
+            }
+
+            return codec.AdoptRow(keySchema, vs);
+        }
+
+        // Parallel: both sides shard on the key tuple, cast to the keys' common types. The WHOLE outer
+        // side is shuffled, before the NULL-key split, so a NULL-key row lands by key too and the output
+        // can claim that partition (as CompileLeftOuterJoin does). Identity at W<=1.
+        int KeyPart(StructuralRow keyRow) => StablePartitionHash.OfWholeRow(keyRow, keySchema);
+        outer = builder.Exchange(outer, row => KeyPart(OuterKeyOf(row)));
+
         // Outer rows with a NULL component in the correlation key tuple
         // can never match (NULL = anything is NULL); route them to the
         // padded branch directly rather than through the join.
@@ -5793,35 +5864,14 @@ public static partial class PlanToCircuit
         });
 
         var outerIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
-            validKeyOuter,
-            row =>
-            {
-                var vs = new object?[probeFns.Length];
-                for (var i = 0; i < probeFns.Length; i++)
-                {
-                    vs[i] = probeFns[i](row);
-                }
-
-                return codec.AdoptRow(keySchema, vs);
-            },
-            row => row);
-
-        var innerIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
-            validInner,
-            row =>
-            {
-                var vs = new object?[innerIndices.Length];
-                for (var i = 0; i < innerIndices.Length; i++)
-                {
-                    vs[i] = row[innerIndices[i]];
-                }
-
-                return codec.AdoptRow(keySchema, vs);
-            },
-            row => row);
+            validKeyOuter, OuterKeyOf, row => row);
+        var innerIndexed = builder.ExchangeIndex<StructuralRow, StructuralRow, Z64>(
+            validInner, row => KeyPart(InnerKeyOf(row)), InnerKeyOf);
 
         var leftCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(keySchema, outerSchema);
         var rightCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(keySchema, plan.Subquery.Schema);
+
+        var keyPlace = ctx.Workers > 1 ? ReshardPlacement.WholeRow(keySchema) : null;
 
         var matched = EmitLeftJoin(
             builder, ctx,
@@ -5832,6 +5882,7 @@ public static partial class PlanToCircuit
             nullPadCombine: (_, outerRow) =>
                 AppendColumn(codec, joinedSchema, outerRow, empty()),
             leftCodec, rightCodec,
+            leftReshard: keyPlace, rightReshard: keyPlace,
             leftShape: (keySchema, outerSchema), rightShape: (keySchema, plan.Subquery.Schema));
 
         // NULL-key outer rows bypass the join: no inner row matches them, so they are padded too.
@@ -5839,7 +5890,15 @@ public static partial class PlanToCircuit
             nullKeyOuter,
             row => AppendColumn(codec, joinedSchema, row, empty()));
 
-        return builder.Union(matched, nullPadded);
+        // Every output row sits on the worker its key tuple hashed to, NULL-key rows included. When every
+        // key is a bare outer column, that is a partition on those columns.
+        var result = builder.Union(matched, nullPadded);
+        if (ctx.Workers > 1 && BareProbeIndices(plan.CorrelationKeys) is { } keyIndices)
+        {
+            ctx.SetPartition(result, new PartitionInfo(ShardDisjoint: false, PartitionKey: keyIndices, KeySchema: keySchema));
+        }
+
+        return result;
     }
 
     /// <summary>

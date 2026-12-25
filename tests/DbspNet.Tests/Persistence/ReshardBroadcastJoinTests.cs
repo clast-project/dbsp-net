@@ -34,6 +34,19 @@ public class ReshardBroadcastJoinTests
         // the consumer that trusts the claim is a temporal filter, not an aggregate
         ["temporal"] = "SELECT * FROM (SELECT x.ts, x.s, g.n FROM (SELECT ts, SUM(v) AS s FROM e GROUP BY ts) x "
             + $"CROSS JOIN {Count}) y WHERE ts > NOW() - INTERVAL '1' HOUR",
+        // an uncorrelated scalar subquery is a broadcast LEFT JOIN with no key
+        ["scalar"] = $"SELECT y.k, SUM(y.s) AS s, SUM(y.n) AS n FROM (SELECT x.k, x.s, (SELECT COUNT(*) FROM o) AS n FROM {Sums}) y GROUP BY y.k",
+        ["two_scalars"] = "SELECT y.k, SUM(y.s) AS s, SUM(y.n) AS n, SUM(y.m) AS m FROM (SELECT x.k, x.s, "
+            + $"(SELECT COUNT(*) FROM o) AS n, (SELECT SUM(w) FROM d) AS m FROM {Sums}) y GROUP BY y.k",
+        ["scalar_gathered"] = "SELECT y.k, SUM(y.v) AS v, SUM(y.n) AS n FROM (SELECT t.k, t.v, (SELECT COUNT(*) FROM o) AS n "
+            + "FROM (SELECT k, v FROM o ORDER BY v DESC, k LIMIT 6) t) y GROUP BY y.k",
+        ["scalar_unclaimed"] = "SELECT o.k, o.v, (SELECT COUNT(*) FROM o) AS n FROM o",
+        // a correlated one is a hash join: both traces go by the key
+        ["correlated"] = "SELECT y.s, SUM(y.k) AS k, SUM(y.n) AS n FROM (SELECT x.k, x.s, (SELECT SUM(w) FROM d WHERE d.id = x.s) AS n "
+            + $"FROM {Sums}) y GROUP BY y.s",
+        ["correlated_direct"] = "SELECT y.k, SUM(y.v) AS v, SUM(y.n) AS n FROM (SELECT o.k, o.v, (SELECT COUNT(*) FROM e WHERE e.v = o.k) AS n "
+            + "FROM o) y GROUP BY y.k",
+        ["except"] = "SELECT k, v FROM o EXCEPT SELECT w, w FROM d",
         // the left input claims no partition: its rows may go anywhere
         ["unclaimed"] = $"SELECT o.k, o.v, g.n FROM o CROSS JOIN {Count}",
     };
@@ -159,6 +172,10 @@ public class ReshardBroadcastJoinTests
     [InlineData("gathered", typeof(ReshardPlacement.Worker0), 1)]
     [InlineData("temporal", typeof(ReshardPlacement.HashOfValue), 1)]
     [InlineData("unclaimed", typeof(ReshardPlacement.Linear), 1)]
+    [InlineData("scalar", typeof(ReshardPlacement.HashOfValue), 1)]
+    [InlineData("two_scalars", typeof(ReshardPlacement.HashOfValue), 2)]
+    [InlineData("scalar_gathered", typeof(ReshardPlacement.Worker0), 1)]
+    [InlineData("scalar_unclaimed", typeof(ReshardPlacement.Linear), 1)]
     public void The_left_trace_is_placed_where_its_input_claims(string query, Type placement, int joins)
     {
         using var p = Compile(query, 3);
