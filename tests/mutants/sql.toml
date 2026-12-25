@@ -1042,6 +1042,27 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# The hidden counts of IN, NOT IN and EXISTS are joined as their sign.
+
+# The count itself: right results, but every outer row is re-emitted when it moves.
+[[mutant]]
+id      = "hidden-count-joined-as-itself"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "i == last ? BuiltinScalarFunctions.ResolveSign([column]) : column"
+replace = "i == last + 1 ? BuiltinScalarFunctions.ResolveSign([column]) : column"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HiddenCountSignTests"
+expect  = "killed"
+
+# The same for the uncorrelated EXISTS, whose count the parser builds; ABS also calls -1 an existing row.
+[[mutant]]
+id      = "exists-count-joined-as-its-absolute-value"
+file    = "src/DbspNet.Sql/Parser/Parser.cs"
+find    = "new FunctionCallExpression(\"sign\", [countStar], IsStar: false)"
+replace = "new FunctionCallExpression(\"abs\", [countStar], IsStar: false)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HiddenCountSignTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # SELECT * and the subquery columns (Plan/Resolver.cs)
 
 # SELECT * leaves out the counts a nullable NOT IN in WHERE layers...

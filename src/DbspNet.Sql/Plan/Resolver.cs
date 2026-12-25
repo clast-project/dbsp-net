@@ -3659,7 +3659,7 @@ public sealed class Resolver
     /// Build the COALESCE-desugar for <c>EXISTS (sq)</c>:
     /// <c>COALESCE(countSubquery, 0) &gt; 0</c>. The
     /// <paramref name="countSubquery"/> is the parser-cached
-    /// <c>(SELECT COUNT(*) FROM (sq) AS __exists_inner)</c> — reusing the
+    /// <c>(SELECT SIGN(COUNT(*)) FROM (sq) AS __exists_inner)</c> — reusing the
     /// same instance everywhere keeps reference-equality dedup in
     /// <see cref="WrapWithScalarSubqueries"/> working across the WHERE
     /// pre-pass's uncorrelated arm and the scalar-resolve path.
@@ -3838,7 +3838,28 @@ public sealed class Resolver
     }
 
     /// <summary>
-    /// Layer <c>COUNT(*)</c> of <paramref name="source"/> (per correlation group, or globally when
+    /// <paramref name="counts"/> with its last column, a hidden count, replaced by the count's sign. The
+    /// value is joined to outer rows and read only by comparing it with 0, so what matters is whether it
+    /// is zero. Joining the count itself retracted and re-inserted every outer row it is joined to on each
+    /// tick that moved it, and nearly all of that cancelled below the output. The sign, not 0 / 1: under
+    /// signed inputs a count can be negative, and the readers test both <c>= 0</c> and <c>&gt; 0</c>.
+    /// </summary>
+    private static ProjectPlan SignOfCount(AggregatePlan counts)
+    {
+        var last = counts.Schema.Count - 1;
+        var items = new List<ProjectionItem>(counts.Schema.Count);
+        for (var i = 0; i <= last; i++)
+        {
+            var c = counts.Schema[i];
+            var column = new ResolvedColumn(i, c.Type);
+            items.Add(new ProjectionItem(i == last ? BuiltinScalarFunctions.ResolveSign([column]) : column, c.Name, c.Qualifier));
+        }
+
+        return new ProjectPlan(counts, items, counts.Schema);
+    }
+
+    /// <summary>
+    /// Layer the sign of <c>COUNT(*)</c> of <paramref name="source"/> (per correlation group, or globally when
     /// <paramref name="correlationKeys"/> is empty) as a hidden nullable BIGINT column at the end of
     /// <paramref name="plan"/>'s schema; <paramref name="column"/> refers to it.
     /// </summary>
@@ -3860,8 +3881,8 @@ public sealed class Resolver
 
         var countType = new SqlBigintType(false);
         var aggSchemaCols = new List<SchemaColumn>(groupKeyCols) { new SchemaColumn("__count", countType) };
-        LogicalPlan countPlan = new AggregatePlan(
-            source, groupKeys, [new AggregateCall(AggregateKind.CountStar, Argument: null, countType)], new Schema(aggSchemaCols));
+        var countPlan = SignOfCount(new AggregatePlan(
+            source, groupKeys, [new AggregateCall(AggregateKind.CountStar, Argument: null, countType)], new Schema(aggSchemaCols)));
 
         // The uncorrelated ScalarSubqueryJoinPlan takes a single-column subquery (no group keys); the
         // correlated one reads the last column of [__null_corr_0..N, __count].
@@ -4769,7 +4790,7 @@ public sealed class Resolver
         var aggCols = new List<SchemaColumn>(groupKeyCols.Count + 1);
         aggCols.AddRange(groupKeyCols);
         aggCols.Add(new SchemaColumn("__b_count", countType));
-        LogicalPlan countPlan = new AggregatePlan(decorrelated, groupKeys, aggregates, new Schema(aggCols));
+        var countPlan = SignOfCount(new AggregatePlan(decorrelated, groupKeys, aggregates, new Schema(aggCols)));
 
         // Layer as a hidden column on plan.
         var hiddenColType = countType.WithNullable(true);
@@ -4850,8 +4871,8 @@ public sealed class Resolver
         var aggCols = new List<SchemaColumn>(groupKeyCols.Count + 1);
         aggCols.AddRange(groupKeyCols);
         aggCols.Add(new SchemaColumn("__nin_null_count", countType));
-        LogicalPlan nullCountPlan = new AggregatePlan(
-            nullsOnly, groupKeys, aggregates, new Schema(aggCols));
+        var nullCountPlan = SignOfCount(new AggregatePlan(
+            nullsOnly, groupKeys, aggregates, new Schema(aggCols)));
 
         var hiddenColType = countType.WithNullable(true);
         var hiddenColName = $"$nincnt{plan.Schema.Count}";
@@ -5204,7 +5225,7 @@ public sealed class Resolver
 
     /// <summary>
     /// Resolve <see cref="ExistsExpression"/> outside the WHERE-conjunct
-    /// fast path: synthesise the <c>COALESCE((SELECT COUNT(*) FROM (sq)), 0) &gt; 0</c>
+    /// fast path: synthesise the <c>COALESCE((SELECT SIGN(COUNT(*)) FROM (sq)), 0) &gt; 0</c>
     /// desugar and recursively resolve. <see cref="outerSchema"/> is dropped
     /// on the recursive call — correlated EXISTS in SELECT / HAVING / nested
     /// boolean positions is deferred; any outer-column reference in the

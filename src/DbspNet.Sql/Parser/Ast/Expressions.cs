@@ -241,8 +241,7 @@ public sealed record InSubqueryExpression(
 /// <summary>
 /// <c>EXISTS (subquery)</c> — the membership-test form. The resolver
 /// routes uncorrelated cases via a synthesised
-/// <c>COALESCE((SELECT COUNT(*) FROM (sq)), 0) &gt; 0</c> desugar (the
-/// shape the parser used to produce before this node existed), and
+/// <c>COALESCE((SELECT SIGN(COUNT(*)) FROM (sq)), 0) &gt; 0</c> desugar, and
 /// correlated cases via a <see cref="Plan.SemiJoinPlan"/> lift with the
 /// correlation columns as equi-keys. <c>NOT EXISTS</c> is just
 /// <see cref="UnaryExpression"/> wrapping this node — no dedicated
@@ -250,7 +249,7 @@ public sealed record InSubqueryExpression(
 /// </summary>
 /// <param name="Subquery">The original subquery the user wrote.</param>
 /// <param name="CountSubquery">
-/// Pre-cached <c>(SELECT COUNT(*) FROM (Subquery) AS __exists_inner)</c>
+/// Pre-cached <c>(SELECT SIGN(COUNT(*)) FROM (Subquery) AS __exists_inner)</c>
 /// subquery — the scalar value used by the COALESCE-desugar. Computed
 /// once by the parser so reference-equality dedup works across
 /// <c>CollectSubqueriesInto</c> and the resolver's synthesised expression.
