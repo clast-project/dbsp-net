@@ -1,0 +1,393 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+// What the parallel compile of scalar subqueries and EXCEPT gains (#161, docs/design-structural-parallel.md
+// §9.6): programs that used to fall back to the serial circuit, timed serial and at several W, for one
+// bulk-load tick and then for small ticks on the loaded state. `skip` prices the correlated join's
+// subquery-side exchange: it replaces that operator, in the built circuit only, by one that indexes the
+// rows where they are, after checking that every row is already on the worker its key hashes to.
+//   dotnet run --project src/DbspNet.Benchmarks -c Release -- scalarpar scale [programs] [Ws] [reps] [outer] [inner]
+//   ... scalarpar prof [programs] [Ws] [reps]      per-operator profile (perturbs the step)
+//   ... scalarpar skip [programs] [Ws] [reps]      base and skip interleaved
+using System.Diagnostics;
+using System.Globalization;
+using System.Reflection;
+using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
+using DbspNet.Core.Circuit.Operators;
+using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Stateful.Blocks;
+using DbspNet.Persistence;
+using DbspNet.Sql.Compiler;
+
+namespace DbspNet.Benchmarks;
+
+internal static class ScalarSubqueryParallelBenchmark
+{
+    private sealed record Shape(string Name, string Sql, int Outer, int Inner, int Keys, (int Rows, int Ticks)[] Ticks);
+
+    private static readonly (int, int)[] Fine = [(10, 200), (100, 200), (1_000, 50), (10_000, 10)];
+
+    // Ticks that rewrite the whole view (a broadcast scalar that moves) are few: each one is O(|outer|).
+    private static readonly (int, int)[] Coarse = [(100, 5), (10_000, 5)];
+
+    private static Shape[] Shapes(int outer, int inner) =>
+    [
+        // A scalar the ticks never move: only the loaded rows with g = 9 count, and no tick touches one. (A global
+        // MAX would price MAX instead: a tick that deletes from its one group rescans the group.)
+        new("uncorr_same", "SELECT o.id, o.amt, (SELECT SUM(i.qty) FROM i WHERE i.g = 9) AS m FROM o", outer, inner, inner / 5, Fine),
+        new("uncorr_sum", "SELECT o.id, o.amt, (SELECT SUM(i.qty) FROM i) AS m FROM o", outer, inner, inner / 5, Coarse),
+        new("corr", "SELECT o.id, o.amt, (SELECT SUM(i.qty) FROM i WHERE i.k = o.k) AS s FROM o", outer, inner, inner / 5, Fine),
+        // The exchange's worst case: one inner row per group, and few outer rows to join.
+        new("corr_wide", "SELECT o.id, o.amt, (SELECT SUM(i.qty) FROM i WHERE i.k = o.k) AS s FROM o", outer / 10, inner, inner, Fine),
+        new("notin", "SELECT o.id, o.amt FROM o WHERE o.k NOT IN (SELECT i.k FROM i WHERE i.qty > 900)", outer, inner, inner / 5, Coarse),
+        new("except", "SELECT o.k, o.g FROM o EXCEPT SELECT i.k, i.g FROM i", outer, inner, inner / 2, Fine),
+    ];
+
+    private static string[] Program(Shape s) =>
+    [
+        "CREATE TABLE o (id BIGINT NOT NULL, k BIGINT, g BIGINT, amt BIGINT NOT NULL)",
+        "CREATE TABLE i (id BIGINT NOT NULL, k BIGINT, g BIGINT, qty BIGINT NOT NULL)",
+        "CREATE VIEW v AS " + s.Sql,
+    ];
+
+    private sealed record Data(Rows Bulk, Rows[][] Ticks);
+
+    private sealed record Rows(List<(object?[] Values, long Weight)> O, List<(object?[] Values, long Weight)> I);
+
+    private sealed record Result(double BulkPush, double BulkStep, double BulkGc, double BulkAllocMiB, double[] TickMeanUs, double[] TickStepUs, double[] TickP95Us, long Digest, long RowCount);
+
+    public static int Run(string[] args)
+    {
+        string At(int i, string d) => args.Length > i ? args[i] : d;
+        int IntAt(int i, int d) => args.Length > i ? int.Parse(args[i], CultureInfo.InvariantCulture) : d;
+        var mode = At(1, "scale");
+        var names = At(2, "all");
+        var ws = At(3, "1,2,4,8,10,12").Split(',').Select(x => int.Parse(x, CultureInfo.InvariantCulture)).ToArray();
+        var reps = IntAt(4, 5);
+        var shapes = Shapes(IntAt(5, 1_000_000), IntAt(6, 1_000_000))
+            .Where(s => names == "all" || names.Split(',').Contains(s.Name)).ToArray();
+        Console.WriteLine($"# scalarpar {mode} ServerGC={System.Runtime.GCSettings.IsServerGC} DATAS={Environment.GetEnvironmentVariable("DOTNET_GCDynamicAdaptationMode") ?? "default"} reps={reps}");
+        foreach (var s in shapes)
+        {
+            var data = Generate(s);
+            Console.WriteLine();
+            Console.WriteLine($"## {s.Name}: outer={s.Outer:N0} inner={s.Inner:N0} keys={s.Keys:N0}  {s.Sql}");
+            if (mode == "prof")
+            {
+                foreach (var w in ws)
+                {
+                    Profile(s, data, w, reps);
+                }
+
+                continue;
+            }
+
+            // Arm: (W, skip). W = 0 is the serial program, what the server ran before #161.
+            var arms = mode == "skip"
+                ? ws.Where(w => w > 1).SelectMany(w => new[] { (W: w, Skip: false), (W: w, Skip: true) }).ToArray()
+                : [(0, false), .. ws.Select(w => (w, false))];
+            var results = arms.ToDictionary(a => a, _ => new List<Result>());
+            for (var r = -1; r < reps; r++)
+            {
+                // r = -1 warms the JIT and is dropped. Alternate the order so drift favors no arm.
+                foreach (var arm in r % 2 == 0 ? arms : arms.Reverse())
+                {
+                    IndexInPlaceOp.Verify = r < 0;
+                    var res = RunOnce(s, data, arm.W, arm.Skip);
+                    if (r >= 0)
+                    {
+                        results[arm].Add(res);
+                    }
+                }
+            }
+
+            var all = results.Values.SelectMany(x => x).ToList();
+            var ok = all.Select(x => (x.Digest, x.RowCount)).Distinct().Count() == 1;
+            Console.WriteLine($"   final view {all[0].RowCount:N0} rows; every arm's view identical: {(ok ? "yes" : "NO")}");
+            Report(s, arms, results, mode == "skip");
+        }
+
+        return 0;
+    }
+
+    private static double Med(IEnumerable<double> xs)
+    {
+        var a = xs.Order().ToArray();
+        return a.Length % 2 == 1 ? a[a.Length / 2] : (a[(a.Length / 2) - 1] + a[a.Length / 2]) / 2;
+    }
+
+    private static void Report(Shape s, (int W, bool Skip)[] arms, Dictionary<(int W, bool Skip), List<Result>> results, bool skip)
+    {
+        void Line(string what, Func<Result, double> f, string unit)
+        {
+            foreach (var arm in arms)
+            {
+                var xs = results[arm].Select(f).ToArray();
+                // scale: against serial. skip: against the same W's base, paired by round.
+                var b = results[skip ? (arm.W, false) : (0, false)].Select(f).ToArray();
+                var name = (arm.W == 0 ? "serial" : "W=" + arm.W) + (arm.Skip ? " skip" : "");
+                var ratio = Med(b) / Med(xs);
+                var pairs = xs.Zip(b, (x, y) => x < y).Count(x => x);
+                Console.WriteLine(
+                    $"   {what,-22} {name,-10} {Med(xs),10:F1} {unit}  [{xs.Min(),9:F1} {xs.Max(),9:F1}]  {ratio,6:F2}x  faster in {pairs}/{xs.Length}");
+            }
+        }
+
+        Line("bulk step", r => r.BulkStep, "ms");
+        Line("bulk push", r => r.BulkPush, "ms");
+        Line("bulk step gc pause", r => r.BulkGc, "ms");
+        Line("bulk step alloc", r => r.BulkAllocMiB, "MiB");
+        for (var t = 0; t < s.Ticks.Length; t++)
+        {
+            var at = t;
+            // The mean is the cost: state merges land on some ticks and not others, which a median hides.
+            Line($"tick {s.Ticks[t].Rows} step mean", r => r.TickMeanUs[at], "us");
+            Line($"tick {s.Ticks[t].Rows} step median", r => r.TickStepUs[at], "us");
+            Line($"tick {s.Ticks[t].Rows} step p95", r => r.TickP95Us[at], "us");
+        }
+    }
+
+    private static Data Generate(Shape s)
+    {
+        var rng = new Random(42);
+        long nextId = 0;
+        object?[] Outer() => [nextId++, rng.Next(100) == 0 ? null : (object)(long)rng.Next(s.Keys), (long)rng.Next(4), (long)rng.Next(1, 1000)];
+        object?[] Inner(long? k = null) => [nextId++, k ?? (long)rng.Next(s.Keys), (long)rng.Next(4), (long)rng.Next(1, 1000)];
+        var o = Enumerable.Range(0, s.Outer).Select(_ => (Outer(), 1L)).ToList();
+        // Keys == Inner: one row per group exactly, not on average.
+        var i = Enumerable.Range(0, s.Inner).Select(n => (s.Keys == s.Inner ? Inner(n) : Inner(), 1L)).ToList();
+
+        // The last 1% of the loaded inner rows, past any a tick deletes, are the g = 9 ones.
+        for (var n = s.Inner - (s.Inner / 100); n < s.Inner; n++)
+        {
+            i[n].Item1[2] = 9L;
+        }
+
+        // Each tick changes `rows` rows: a quarter each of outer inserts, outer deletes, inner inserts,
+        // inner deletes. Deletes take loaded rows, each once.
+        int od = 0, id = 0;
+        var ticks = s.Ticks.Select(spec => Enumerable.Range(0, spec.Ticks).Select(_ =>
+        {
+            var to = new List<(object?[], long)>();
+            var ti = new List<(object?[], long)>();
+            for (var n = 0; n < spec.Rows; n++)
+            {
+                switch (n % 4)
+                {
+                    case 0: to.Add((Outer(), 1)); break;
+                    case 1: ti.Add((Inner(), 1)); break;
+                    case 2: to.Add((o[od++].Item1, -1)); break;
+                    default: ti.Add((i[id++].Item1, -1)); break;
+                }
+            }
+
+            return new Rows(to, ti);
+        }).ToArray()).ToArray();
+        return new Data(new Rows(o, i), ticks);
+    }
+
+    private static ParallelCompiledProgram Compile(Shape s, int w) =>
+        SqlProgram.TryCompileParallel(Program(s), new HashSet<string>(["v"], StringComparer.Ordinal), w, out var p, ArrowSqlSnapshotCodecs.Instance)
+            ? p!
+            : throw new InvalidOperationException("parallel compile refused: " + s.Name);
+
+    private static Result RunOnce(Shape s, Data data, int w, bool skip)
+    {
+        if (w == 0)
+        {
+            var p = SqlProgram.Compile(Program(s), new HashSet<string>(["v"], StringComparer.Ordinal), ArrowSqlSnapshotCodecs.Instance);
+            return Drive(s, data, r => { p.Table("o").Push(r.O); p.Table("i").Push(r.I); }, p.Step, () => p.Outputs["v"].CurrentView);
+        }
+
+        using var q = Compile(s, w);
+        if (skip)
+        {
+            SkipExchanges(q, all: s.Name == "except");
+        }
+
+        return Drive(s, data, r => { q.Table("o").Push(r.O); q.Table("i").Push(r.I); }, q.Step, () => q.Outputs["v"].CurrentView);
+    }
+
+    private static Result Drive(Shape s, Data data, Action<Rows> push, Action step, Func<ZSet<StructuralRow, Z64>> view)
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        var t0 = Stopwatch.GetTimestamp();
+        push(data.Bulk);
+        var bulkPush = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+        var gc0 = GC.GetTotalPauseDuration();
+        var a0 = GC.GetTotalAllocatedBytes(precise: true);
+        t0 = Stopwatch.GetTimestamp();
+        step();
+        var bulkStep = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+        var gc = (GC.GetTotalPauseDuration() - gc0).TotalMilliseconds;
+        var alloc = (GC.GetTotalAllocatedBytes(precise: true) - a0) / 1048576.0;
+
+        var meanUs = new double[data.Ticks.Length];
+        var stepUs = new double[data.Ticks.Length];
+        var p95Us = new double[data.Ticks.Length];
+        for (var g = 0; g < data.Ticks.Length; g++)
+        {
+            GC.Collect();
+            var steps = new double[data.Ticks[g].Length];
+            for (var t = 0; t < steps.Length; t++)
+            {
+                push(data.Ticks[g][t]);
+                t0 = Stopwatch.GetTimestamp();
+                step();
+                steps[t] = Stopwatch.GetElapsedTime(t0).TotalMicroseconds;
+            }
+
+            meanUs[g] = steps.Average();
+            stepUs[g] = Med(steps);
+            p95Us[g] = steps.Order().ElementAt((int)(steps.Length * 0.95));
+        }
+
+        long digest = 0, count = 0;
+        foreach (var (row, weight) in view())
+        {
+            ulong h = 14695981039346656037;
+            for (var c = 0; c < row.Count; c++)
+            {
+                h = (h ^ (row[c] is { } v ? (ulong)Convert.ToInt64(v, CultureInfo.InvariantCulture) : 0xdeadbeefUL)) * 1099511628211;
+                h ^= h >> 29;
+            }
+
+            digest += (long)h * weight.Value;
+            count += weight.Value;
+        }
+
+        return new Result(bulkPush, bulkStep, gc, alloc, meanUs, stepUs, p95Us, digest, count);
+    }
+
+    // ---- the ablation ----
+
+    private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
+
+    private static T Field<T>(object o, string name) =>
+        (T)(o.GetType().GetField(name, Private) ?? throw new InvalidOperationException(o.GetType() + "." + name)).GetValue(o)!;
+
+    // The correlated join registers its subquery-side exchange after both inputs' operators, so it is the
+    // circuit's last ExchangeIndexOp.
+    private static int SubqueryExchange(RootCircuit c) =>
+        Enumerable.Range(0, c.Operators.Count).Last(i => c.Operators[i] is ExchangeIndexOp<StructuralRow, StructuralRow, Z64>);
+
+    // `all` is for EXCEPT, whose ExchangeIndexOps are the two inputs of its matching join, each fed by a DISTINCT.
+    private static void SkipExchanges(ParallelCompiledProgram p, bool all)
+    {
+        for (var w = 0; w < p.Workers; w++)
+        {
+            var c = p.Circuit.Replicas[w];
+            var last = SubqueryExchange(c);
+            for (var at = 0; at <= last; at++)
+            {
+                var x = c.Operators[at];
+                if (x is not ExchangeIndexOp<StructuralRow, StructuralRow, Z64> || (!all && at != last))
+                {
+                    continue;
+                }
+
+                Field<List<IOperator>>(c, "_operators")[at] = new IndexInPlaceOp(
+                    Field<Stream<ZSet<StructuralRow, Z64>>>(x, "_input"),
+                    Field<Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>>>(x, "_output"),
+                    Field<Func<StructuralRow, int>>(x, "_partition"),
+                    Field<Func<StructuralRow, StructuralRow>>(x, "_keyOf"),
+                    w, p.Workers);
+            }
+        }
+    }
+
+    // What GroupProject does, plus (in the warm-up round only) the check that each row is already where the
+    // exchange would send it.
+    private sealed class IndexInPlaceOp(
+        Stream<ZSet<StructuralRow, Z64>> input,
+        Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> output,
+        Func<StructuralRow, int> partition,
+        Func<StructuralRow, StructuralRow> keyOf,
+        int worker,
+        int workers) : IOperator
+    {
+        private readonly StructuralKeyColumns? _probe = IndexedZSetBuilder<StructuralRow, StructuralRow, Z64>.ProbeFor(keyOf);
+
+        internal static bool Verify { get; set; } = true;
+
+        public void Step()
+        {
+            var b = DeltaSpillGroups.For<StructuralRow, StructuralRow, Z64>(output.DeltaFormat);
+            foreach (var (row, w) in input.Current)
+            {
+                if (Verify && ((partition(row) % workers) + workers) % workers != worker)
+                {
+                    throw new InvalidOperationException("a subquery row is not on its key's worker: the exchange cannot be skipped");
+                }
+
+                b.AddKeyed(_probe, keyOf, row, row, w);
+            }
+
+            output.SetCurrent(b.Build());
+        }
+    }
+
+    // ---- the profile ----
+
+    private static void Profile(Shape s, Data data, int w, int reps)
+    {
+        for (var r = -1; r < reps; r++)
+        {
+            using var p = Compile(s, w);
+            var exchange = w > 1 && s.Name.StartsWith("corr", StringComparison.Ordinal) ? SubqueryExchange(p.Circuit.Replicas[0]) : -1;
+            p.Circuit.ProfileOperators = true;
+            void Section(string what, IEnumerable<Rows> ticks)
+            {
+                p.Circuit.ResetOperatorProfile();
+                GC.Collect();
+                double wall = 0;
+                var gc0 = GC.GetTotalPauseDuration();
+                var n = 0;
+                foreach (var rows in ticks)
+                {
+                    p.Table("o").Push(rows.O);
+                    p.Table("i").Push(rows.I);
+                    var t0 = Stopwatch.GetTimestamp();
+                    p.Step();
+                    wall += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                    n++;
+                }
+
+                if (r != reps - 1)
+                {
+                    return;
+                }
+
+                var ops = p.Circuit.CollectOperatorProfile();
+                var work = ops.Sum(x => x.WorkMs);
+                Console.WriteLine(
+                    $"   -- W={w} {what}: {n} tick(s), wall {wall:F2} ms, gc pause {(GC.GetTotalPauseDuration() - gc0).TotalMilliseconds:F1} ms; " +
+                    $"summed over workers: own work {work:F2} ms, exchange wait {ops.Sum(x => x.WaitMs):F2} ms");
+                foreach (var x in ops)
+                {
+                    var phases = x.Phases is { } ph && x.SplitRows + x.GatherRows > 0
+                        ? $" split {ph[1].Ms - ph[1].GcPauseMs:F2} wait {ph[2].Ms - ph[2].GcPauseMs:F2} gather {ph[4].Ms - ph[4].GcPauseMs:F2}"
+                        : string.Empty;
+                    Console.WriteLine(
+                        $"      [{x.Index,2}] {Short(p.Circuit.Replicas[0].Operators[x.Index]),-34} work {x.WorkMs,9:F2} ms {100 * x.WorkMs / work,5:F1}%  " +
+                        $"alloc {x.AllocBytes / 1048576.0,8:F1} MiB  rows {x.SplitRows,9}/{x.GatherRows,9}{phases}{(x.Index == exchange ? "   <== subquery side" : "")}");
+                }
+            }
+
+            Section("bulk", [data.Bulk]);
+            for (var g = 0; g < data.Ticks.Length; g++)
+            {
+                Section($"tick {s.Ticks[g].Rows}", data.Ticks[g]);
+            }
+        }
+    }
+
+    private static string Short(IOperator op)
+    {
+        var n = op.GetType().Name;
+        var tick = n.IndexOf('`', StringComparison.Ordinal);
+        return tick < 0 ? n : n[..tick];
+    }
+}

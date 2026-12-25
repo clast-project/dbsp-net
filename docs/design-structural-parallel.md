@@ -246,6 +246,48 @@ a non-hashable key and the join types with no parallel form still force the seri
 A checkpoint written by the serial fallback records one worker and keeps running serially.
 Tests: `ParallelOuterSemiJoinTests`, `ReshardBroadcastJoinTests`, `InputContractTests`.
 
+#### Measured (2026-12-24, M4 Pro 10P+4E, native macOS, Server GC, DATAS off)
+
+`dotnet run --project src/DbspNet.Benchmarks -c Release -- scalarpar scale`, with
+`DOTNET_GCDynamicAdaptationMode=0 DOTNET_TC_CallCountingDelayMs=0`. Speedup of the step over the serial
+program each shape used to fall back to; 1M rows per table (100k outer rows for "one row per group"); a tick's
+size is the rows it changes over both tables. Bulk is the median of 5 runs, a tick the median over runs of the
+mean tick (3 runs for the two shapes with no 10-row column). Every arm's final view was identical, and W=1
+matched serial to within a few percent, bar one noisy EXCEPT bulk (0.91×).
+
+| program | serial bulk | bulk W=4 / 8 / 12 | 10-row tick W=4 / 12 | 1k-row tick W=4 / 12 | 10k-row tick W=4 / 12 |
+|---|--:|--:|--:|--:|--:|
+| correlated, 5 rows per group | 1878 ms | 3.1 / 5.3 / 6.2× | 1.2 / 0.23× | 2.0 / 1.7× | 3.0 / 2.9× |
+| correlated, one row per group | 1618 ms | 2.4 / 4.2 / 4.7× | 0.96 / 0.13× | 2.0 / 2.0× | 2.7 / 3.3× |
+| uncorrelated, value never moves | 340 ms | 3.1 / 5.3 / 4.6× | 0.49 / 0.04× | 1.4 / 1.1× | 2.2 / 2.4× |
+| uncorrelated, value moves each tick | 386 ms | 2.3 / 2.9 / 2.6× | – | – | 3.4 / 5.3× |
+| NOT IN, nullable | 1182 ms | 2.6 / 4.9 / 5.4× | – | – | 2.8 / 4.0× |
+| EXCEPT | 1394 ms | 2.4 / 3.5 / 3.9× | 0.78 / 0.10× | 1.9 / 1.5× | 2.2 / 2.4× |
+
+- **Tiny ticks lose at high W.** A 10-row tick costs 280–370 µs at W=12 whatever the query (10–83 µs serial):
+  that is coordination, not rows. W=4 is best or close to it up to 1,000 rows a tick.
+- **Some small ticks rewrite the whole outer side.** A 100-row tick that moves an uncorrelated scalar takes
+  0.94 s serial and 0.18 s at W=12; NOT IN over nullable operands takes 1.8 s and 0.47 s, more than its bulk
+  load, and its profile points to the hidden counts, which move on most ticks. Both come from the lowering, not
+  from the parallel compile.
+- Bulk is the step alone. The benchmark pushes rows on the driver, which costs ~110 ms more at W>1 for 1M rows
+  a table; the column push that connectors use is not measured. GC-sensitive numbers are not confirmed on Linux.
+
+**The correlated join's subquery-side exchange is not worth skipping.** When the subquery's aggregate exchanged
+on exactly the join's key tuple, every group is already where the join wants it. `scalarpar skip` checks that,
+and replaces the exchange in the built circuit with one that indexes the rows in place:
+
+| step time saved, W=4 / 8 / 12 | bulk | 10-row tick | 100-row tick | 1k-row tick | 10k-row tick |
+|---|--:|--:|--:|--:|--:|
+| correlated, 5 rows per group | 1 / 2 / 3% | 5 / 10 / 13% | 1 / 5 / 9% | 0 / 1 / 2% | 0 / 1 / 1% |
+| correlated, one row per group | 4 / 2 / 3% | 6 / 8 / 17% | 2 / 8 / 14% | 1 / 3 / 5% | 1 / −2 / 3% |
+| EXCEPT, both inputs of its matching join | 7 / 6 / 6% | 6 / 6 / 18% | 7 / 14 / 21% | 3 / 7 / 9% | 2 / 2 / 1% |
+
+The exchange's own work is 2.4% of the bulk step's with 5 rows per group and 15–16% with one, but most of it is
+the index the join needs anyway. The larger savings are on tiny ticks at high W, where fewer workers wins by
+more. Not built. A skip would need the subquery stream's `PartitionInfo` to name the correlation columns in key
+order with the same types; `c_elided` would not match and would keep its exchange.
+
 ## 10. Per-batch state persistence (2026-07-21)
 
 §9.5 left the program path **stateless across batches**: `DeployAsync` compiled with
