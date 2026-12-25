@@ -4814,7 +4814,9 @@ public sealed class Resolver
         {
             var augmentedKeys = new List<SemiJoinEqui>(correlationKeys.Count + 1);
             augmentedKeys.AddRange(correlationKeys);
-            augmentedKeys.Add(new SemiJoinEqui(probe, valueGroupKeyIndex, probeCommonType!));
+
+            // Cast like the value above: keys of two types never match.
+            augmentedKeys.Add(new SemiJoinEqui(MaybeCast(probe, probeCommonType!), valueGroupKeyIndex, probeCommonType!));
 
             var scalarIdx = countPlan.Schema.Count - 1;
             return new CorrelatedScalarSubqueryJoinPlan(
