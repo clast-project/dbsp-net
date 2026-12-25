@@ -8,7 +8,7 @@ namespace DbspNet.Persistence;
 /// Where a checkpoint's cleanup — pruning old snapshot directories and sweeping unreferenced runs —
 /// runs (docs/design-durable-state.md §1f). By default it is <b>deferred</b>: it starts in the
 /// background once the pointer has committed, so the checkpoint returns as soon as it is durable,
-/// and every later snapshot operation on the same store (write, read, re-shard, listing) waits for
+/// and every later snapshot operation on the same store (write, read, re-shard, listing, verify) waits for
 /// it first. Cleanup only ever deletes what no retained snapshot needs, so running it late changes
 /// nothing but when the space comes back; a failure in it is ignored, as an inline prune's was, and
 /// the next cleanup retries. <see cref="Inline"/> (tests) runs it before the checkpoint returns, as
@@ -42,7 +42,8 @@ public static class CheckpointCleanup
         Task? task;
         lock (Pending)
         {
-            if (!Pending.Remove(Key(fs), out task))
+            // It stays there until it is done (RunAsync): another operation may have to wait for it, too.
+            if (!Pending.TryGetValue(Key(fs), out task))
             {
                 return;
             }

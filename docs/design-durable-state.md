@@ -786,7 +786,7 @@ reads the same indexes.
 
 **Deferred cleanup.** Prune + sweep start in the background once the pointer commits
 (`CheckpointCleanup`, default on; `DBSPNET_CHECKPOINT_CLEANUP=inline` restores the old order).
-Every later snapshot operation on the same store — write, read, re-shard, listing — waits for it
+Every later snapshot operation on the same store — write, read, re-shard, listing, verify — waits for it
 first; stores are keyed by identity (a local store's root path), so a second store object over the
 same directory waits too. The string-path convenience overloads and `WalRecorder` stay inline (the
 caller gets a final directory back). Cleanup only deletes what no retained snapshot needs, so

@@ -122,7 +122,7 @@ public class RunSpillerTests
             BlockAccess.Spiller = savedSpiller;
             BlockCache.Budget = savedBudget;
             BlockCache.Clear();
-            Directory.Delete(dir, recursive: true);
+            TestDirectory.Delete(dir);
         }
     }
 
@@ -842,7 +842,7 @@ public class RunSpillerTests
         }
         finally
         {
-            Directory.Delete(parent, recursive: true);
+            TestDirectory.Delete(parent);
         }
     }
 }

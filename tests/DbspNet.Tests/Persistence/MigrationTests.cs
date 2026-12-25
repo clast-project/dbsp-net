@@ -44,7 +44,7 @@ public sealed class MigrationTests : IDisposable
 
     private const string StagingDirs = StateMigration.StagingPrefix + "*";
 
-    public void Dispose() => Directory.Delete(_root, recursive: true);
+    public void Dispose() => TestDirectory.Delete(_root);
 
     // ---------------------------------------------------------------- the small program
 
@@ -115,7 +115,7 @@ public sealed class MigrationTests : IDisposable
     // Migrated state, restored by the new release with the old store gone, goes on as an uninterrupted run.
     private async Task GoesOnAsync(MigrationProgram program)
     {
-        Directory.Delete(Old, recursive: true);
+        TestDirectory.Delete(Old);
         var expected = Compile(program);
         Push(expected, 1);
         using var stamp = EngineStamp.Use(Next);
@@ -171,7 +171,7 @@ public sealed class MigrationTests : IDisposable
         }
 
         Assert.Equal(before, Files(Old));
-        Directory.Delete(Old, recursive: true);
+        TestDirectory.Delete(Old);
 
         var oracle = recipe.Oracle();
         using var stamp = EngineStamp.Use(Next);
@@ -287,7 +287,7 @@ public sealed class MigrationTests : IDisposable
                     }
 
                     await MigrateAsync(new MigrationProgram(statements, views, _ => null), Unchanged);
-                    Directory.Delete(Old, recursive: true);
+                    TestDirectory.Delete(Old);
                     using (EngineStamp.Use(Next))
                     {
                         await restore();
@@ -312,7 +312,7 @@ public sealed class MigrationTests : IDisposable
             {
                 foreach (var d in new[] { Old, New }.Where(Directory.Exists))
                 {
-                    Directory.Delete(d, recursive: true);
+                    TestDirectory.Delete(d);
                 }
             }
         }
@@ -402,7 +402,7 @@ public sealed class MigrationTests : IDisposable
         Assert.True((await MigrateAsync(Program(Max), release)).Replanned);
         await GoesOnAsync(Program(Max));
 
-        Directory.Delete(New, recursive: true);
+        TestDirectory.Delete(New);
         const string Count = "SELECT a.g, (SELECT COUNT(*) FROM b WHERE b.g = a.g) AS m FROM a";
         await WriteAsync(Count, plan: AsRelease100);
         await RefusedAsync(Program(Count), release, "holds the state of another program");
@@ -434,7 +434,7 @@ public sealed class MigrationTests : IDisposable
         Assert.True(JoinColumnPruningMode.Enabled); // the switch is back
 
         // A program the rewrite does not touch migrates with it listed.
-        Directory.Delete(Old, recursive: true);
+        TestDirectory.Delete(Old);
         await WriteAsync(Totals, plan: NoJoinPruning);
         Assert.False((await MigrateAsync(Program(Totals), listed)).Replanned);
         await GoesOnAsync(Program(Totals));
@@ -453,7 +453,7 @@ public sealed class MigrationTests : IDisposable
         await RefusedAsync(Program(Full), release, "#97: ", "start the program from empty state");
         await RefusedAsync(Program(Full.Replace("= 1", "= 2", StringComparison.Ordinal)), release, "#97: ", "holds the state of another program");
 
-        Directory.Delete(Old, recursive: true);
+        TestDirectory.Delete(Old);
         const string NoFilter = "SELECT a.g, b.w FROM a FULL JOIN b ON a.g = b.g";
         await WriteAsync(NoFilter);
         await MigrateAsync(Program(NoFilter), release);
@@ -582,7 +582,7 @@ public sealed class MigrationTests : IDisposable
         await RefusedAsync(Program(Totals), Unchanged, "1 batch(es) after the checkpoint at tick 1, up to tick 3", "POST /checkpoint");
 
         File.Delete(Path.Combine(Old, "current.txt"));
-        Directory.Delete(Path.Combine(Old, "snap-1"), recursive: true);
+        TestDirectory.Delete(Path.Combine(Old, "snap-1"));
         await RefusedAsync(Program(Totals), Unchanged, "holds only a journal", "POST /checkpoint");
     }
 
@@ -617,7 +617,7 @@ public sealed class MigrationTests : IDisposable
         Assert.Equal(3, (await MigrateAsync(Program(Totals), Unchanged)).Tick);
 
         // A log that cannot be read may hold anything.
-        Directory.Delete(New, recursive: true);
+        TestDirectory.Delete(New);
         var manifest = Path.Combine(Old, "manifest.json");
         await File.WriteAllTextAsync(manifest, "{}");
         await RefusedAsync(Program(Totals), Unchanged, "manifest.json");
@@ -672,7 +672,7 @@ public sealed class MigrationTests : IDisposable
 
             await File.WriteAllTextAsync(Path.Combine(crashed, Path.GetFileName(segment)), "input");
             await wal.DisposeAsync();
-            Directory.Delete(Old, recursive: true);
+            TestDirectory.Delete(Old);
             Directory.Move(crashed, Old);
         }
 

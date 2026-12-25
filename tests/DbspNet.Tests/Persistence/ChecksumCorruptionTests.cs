@@ -445,7 +445,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
                     LocalReadHandles.InvalidateUnder(dir);
                     try
                     {
-                        Directory.Delete(dir, recursive: true);
+                        TestDirectory.Delete(dir);
                     }
                     catch (IOException)
                     {
@@ -507,6 +507,46 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
 
         // --quick reads no block: the damaged block passes, the footer and cross-references are checked.
         Assert.True((await CheckpointVerifier.VerifyAsync(await StoreOfAsync(damaged), quick: true)).Ok);
+    }
+
+    /// <summary>A checkpoint's cleanup deletes the older snapshot in the background: verify must not list its files first and
+    /// then find them gone.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Verify_WaitsForTheCleanupOfTheCheckpointBefore(bool runs)
+    {
+        var fs = new InMemoryTableFileSystem();
+        var p = Compile();
+        using (StateLayout.Use(runs))
+        using (CheckpointCleanup.Inline())
+        {
+            for (var t = 0; t < 2; t++)
+            {
+                Push(n => p.Table(n), t);
+                p.Step();
+                await Snapshot.WriteAsync(p.Circuit, fs, retainCount: 2);
+            }
+        }
+
+        var kept = await Snapshot.ListSnapshotsAsync(fs);
+        Assert.Equal(2, kept.Count);
+        var mayDelete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await CheckpointCleanup.RunAsync(
+            fs,
+            async ct =>
+            {
+                await mayDelete.Task;
+                await Snapshot.PruneAsync(fs, (kept.Max(), 0), retainCount: 1, Snapshot.ManifestFile, ct);
+            },
+            default);
+
+        // The in-memory store never waits, so a verify that is not done yet is waiting for the cleanup: each of two at a time.
+        Task<VerifyReport>[] verify = [CheckpointVerifier.VerifyAsync(fs).AsTask(), CheckpointVerifier.VerifyAsync(fs).AsTask()];
+        Assert.All(verify, v => Assert.False(v.IsCompleted));
+        mayDelete.SetResult();
+        Assert.All(await Task.WhenAll(verify), report => Assert.Empty(report.Problems));
+        Assert.Equal([kept.Max()], await Snapshot.ListSnapshotsAsync(fs));
     }
 
     [Fact]
@@ -657,7 +697,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         }
         finally
         {
-            Directory.Delete(dir, recursive: true);
+            TestDirectory.Delete(dir);
         }
     }
 
@@ -753,7 +793,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
                 {
                     if (Directory.Exists(copy))
                     {
-                        Directory.Delete(copy, recursive: true);
+                        TestDirectory.Delete(copy);
                     }
 
                     Directory.CreateDirectory(copy);
@@ -785,7 +825,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
             {
                 if (Directory.Exists(d))
                 {
-                    Directory.Delete(d, recursive: true);
+                    TestDirectory.Delete(d);
                 }
             }
         }
@@ -799,7 +839,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         {
             if (Directory.Exists(copy))
             {
-                Directory.Delete(copy, recursive: true);
+                TestDirectory.Delete(copy);
             }
 
             Directory.CreateDirectory(copy);
@@ -930,7 +970,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         {
             if (Directory.Exists(dir))
             {
-                Directory.Delete(dir, recursive: true);
+                TestDirectory.Delete(dir);
             }
         }
     }

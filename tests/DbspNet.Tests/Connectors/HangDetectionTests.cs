@@ -17,6 +17,7 @@ using DbspNet.Core.Operators.Linear;
 using DbspNet.Persistence;
 using DbspNet.Persistence.IO;
 using DbspNet.Sql.Compiler;
+using DbspNet.Tests.Persistence;
 
 namespace DbspNet.Tests.Connectors;
 
@@ -39,7 +40,7 @@ public sealed class HangDetectionTests : IDisposable
         _harness.Dispose();
         if (Directory.Exists(_root))
         {
-            Directory.Delete(_root, recursive: true);
+            TestDirectory.Delete(_root);
         }
     }
 

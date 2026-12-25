@@ -11,6 +11,7 @@ using DbspNet.Persistence.IO;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
+using DbspNet.Tests.Persistence;
 using EngineeredWood.DeltaLake.Table;
 using Xunit;
 using EwLocalFs = EngineeredWood.IO.Local.LocalTableFileSystem;
@@ -34,7 +35,7 @@ public sealed class QuarantineRunnerTests : IDisposable
     {
         if (Directory.Exists(_root))
         {
-            Directory.Delete(_root, recursive: true);
+            TestDirectory.Delete(_root);
         }
     }
 
