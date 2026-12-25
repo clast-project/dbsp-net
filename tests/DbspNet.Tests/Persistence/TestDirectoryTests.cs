@@ -49,4 +49,31 @@ public sealed class TestDirectoryTests
         Assert.True(Volatile.Read(ref isClosed));
         Assert.False(Directory.Exists(root));
     }
+
+    /// <summary>A link is deleted itself: neither is one that leads back followed round and round, nor is a store waited for, or
+    /// deleted, that is only linked to.</summary>
+    [Fact]
+    public async Task Delete_FollowsNoLink()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return; // making a link needs a privilege there
+        }
+
+        var root = Path.Combine(Path.GetTempPath(), "dbspnet-testdir-" + Guid.NewGuid().ToString("N"));
+        var other = root + "-other";
+        Directory.CreateDirectory(Path.Combine(root, "store"));
+        Directory.CreateDirectory(other);
+        Directory.CreateSymbolicLink(Path.Combine(root, "store", "loop"), root);
+        Directory.CreateSymbolicLink(Path.Combine(root, "other"), other);
+        var isRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await CheckpointCleanup.RunAsync(
+            new LocalTableFileSystem(Path.Combine(root, "other")), async _ => await isRead.Task, CancellationToken.None);
+
+        await Task.Run(() => TestDirectory.Delete(root)).WaitAsync(TimeSpan.FromSeconds(30));
+        isRead.SetResult();
+        Assert.False(Directory.Exists(root));
+        Assert.True(Directory.Exists(other));
+        TestDirectory.Delete(other);
+    }
 }

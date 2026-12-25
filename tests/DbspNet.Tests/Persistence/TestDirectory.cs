@@ -12,12 +12,20 @@ namespace DbspNet.Tests.Persistence;
 /// </summary>
 internal static class TestDirectory
 {
+    // All below a directory, but nothing through a link, which may lead out of it or back into it.
+    private static readonly EnumerationOptions Below = new()
+    {
+        RecurseSubdirectories = true,
+        AttributesToSkip = FileAttributes.ReparsePoint,
+        IgnoreInaccessible = false,
+    };
+
     /// <summary>Waits for the cleanups in <paramref name="path"/> and deletes it with all that is in it.</summary>
     public static void Delete(string path)
     {
         // Any directory may be a store, since a test has them where it likes; mostly it is the one itself.
         Wait(path);
-        foreach (var store in Directory.GetDirectories(path, "*", SearchOption.AllDirectories))
+        foreach (var store in Directory.GetDirectories(path, "*", Below))
         {
             Wait(store);
         }

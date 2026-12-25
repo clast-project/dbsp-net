@@ -42,7 +42,8 @@ public static class CheckpointCleanup
         Task? task;
         lock (Pending)
         {
-            if (!Pending.Remove(Key(fs), out task))
+            // It stays there until it is done (RunAsync): another operation may have to wait for it, too.
+            if (!Pending.TryGetValue(Key(fs), out task))
             {
                 return;
             }

@@ -541,11 +541,11 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
             },
             default);
 
-        // The in-memory store never waits, so a verify that is not done yet is waiting for the cleanup.
-        var verify = CheckpointVerifier.VerifyAsync(fs).AsTask();
-        Assert.False(verify.IsCompleted);
+        // The in-memory store never waits, so a verify that is not done yet is waiting for the cleanup: each of two at a time.
+        Task<VerifyReport>[] verify = [CheckpointVerifier.VerifyAsync(fs).AsTask(), CheckpointVerifier.VerifyAsync(fs).AsTask()];
+        Assert.All(verify, v => Assert.False(v.IsCompleted));
         mayDelete.SetResult();
-        Assert.Empty((await verify).Problems);
+        Assert.All(await Task.WhenAll(verify), report => Assert.Empty(report.Problems));
         Assert.Equal([kept.Max()], await Snapshot.ListSnapshotsAsync(fs));
     }
 
