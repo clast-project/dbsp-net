@@ -5631,7 +5631,7 @@ public static partial class PlanToCircuit
             // Anti-semi-join via Z-set subtraction: keep outer rows that did NOT match. A NULL key
             // matches nothing, so an outer row with a NULL probe or correlation key is kept: a
             // correlated NOT EXISTS over no rows is TRUE, and NOT IN's filter above (the resolver's
-            // LayerNullCountAndFilter) decides a NULL probe by whether the subquery is empty.
+            // LayerStatusAndFilter) decides a NULL probe by whether the subquery is empty.
             // Difference is linear, so at W>1 the unshuffled outer and the key-sharded matched rows
             // need not share a worker; the result is unpartitioned.
             return builder.Difference(outer, matched);

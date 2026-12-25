@@ -289,6 +289,20 @@ matched serial to within a few percent, bar one noisy EXCEPT bulk (0.91×).
   Serial bulk is unchanged. At W=12 the first program's bulk step read 143 → 179 ms, because one 32 ms collection
   falls inside it that did not before; it allocates 4% less. A scalar compared with an outer column
   (`amt > (SELECT …)`) or selected still rewrites the outer side.
+  *One status column for the nullable forms (2026-12-25, #164).* `IN` and `NOT IN` with a nullable operand joined
+  the subquery's row count and its NULL count separately, each join with its own copy of the outer rows. They
+  now join one status (no rows / no NULL / a NULL, and a fourth for a negative NULL count under signed inputs)
+  from one aggregate (`Resolver.LayerSubqueryStatus`). The aggregate reads the value as TRUE or NULL: over the
+  value itself it kept the subquery's distinct values and rescanned them each tick, 0.49 ms instead of 0.14 ms.
+  `scalarpar scale notin,notin_corr,in_select 12`, three processes of 5 runs per build, alternated:
+
+  | program | live state, serial | live, W=12 | bulk step, serial | bulk, W=12 | 100-row tick, serial | 100 rows, W=12 |
+  |---|--:|--:|--:|--:|--:|--:|
+  | `NOT IN` in WHERE | 510 → 387 MiB | 733 → 610 | 1141 → 925 ms | 252 → 216 ms | 0.19 → 0.14 ms | 0.74 → 0.51 ms |
+  | the same, correlated | 628 → 489 MiB | 724 → 584 | 1431 → 1156 ms | 637 → 479 ms | 0.19 → 0.14 ms | 0.70 → 0.52 ms |
+  | `IN` in SELECT | 598 → 474 MiB | 645 → 522 | 1805 → 1460 ms | 333 → 246 ms | 0.26 → 0.19 ms | 0.77 → 0.55 ms |
+
+  The match count of `IN` outside WHERE is joined on the value too, so it stays a join of its own.
 - Bulk is the step alone. The benchmark pushes rows on the driver, which costs ~110 ms more at W>1 for 1M rows
   a table; the column push that connectors use is not measured. GC-sensitive numbers are not confirmed on Linux.
 

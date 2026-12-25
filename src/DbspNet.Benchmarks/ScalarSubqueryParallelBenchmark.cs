@@ -43,6 +43,9 @@ internal static class ScalarSubqueryParallelBenchmark
         // The exchange's worst case: one inner row per group, and few outer rows to join.
         new("corr_wide", "SELECT o.id, o.amt, (SELECT SUM(i.qty) FROM i WHERE i.k = o.k) AS s FROM o", outer / 10, inner, inner, Fine),
         new("notin", "SELECT o.id, o.amt FROM o WHERE o.k NOT IN (SELECT i.k FROM i WHERE i.qty > 900)", outer, inner, inner / 5, Coarse),
+        // The nullable forms that join the subquery's status (#164): per group, and beside a match count in SELECT.
+        new("notin_corr", "SELECT o.id, o.amt FROM o WHERE o.k NOT IN (SELECT i.k FROM i WHERE i.qty > 900 AND i.g = o.g)", outer, inner, inner / 5, Coarse),
+        new("in_select", "SELECT o.id, o.k IN (SELECT i.k FROM i WHERE i.qty > 900) AS b FROM o", outer, inner, inner / 5, Coarse),
         new("except", "SELECT o.k, o.g FROM o EXCEPT SELECT i.k, i.g FROM i", outer, inner, inner / 2, Fine),
     ];
 
@@ -57,7 +60,7 @@ internal static class ScalarSubqueryParallelBenchmark
 
     private sealed record Rows(List<(object?[] Values, long Weight)> O, List<(object?[] Values, long Weight)> I);
 
-    private sealed record Result(double BulkPush, double BulkStep, double BulkGc, double BulkAllocMiB, double[] TickMeanUs, double[] TickStepUs, double[] TickP95Us, long Digest, long RowCount);
+    private sealed record Result(double BulkPush, double BulkStep, double BulkGc, double BulkAllocMiB, double LiveMiB, double[] TickMeanUs, double[] TickStepUs, double[] TickP95Us, long Digest, long RowCount);
 
     public static int Run(string[] args)
     {
@@ -192,6 +195,7 @@ internal static class ScalarSubqueryParallelBenchmark
         Line("bulk push", r => r.BulkPush, "ms");
         Line("bulk step gc pause", r => r.BulkGc, "ms");
         Line("bulk step alloc", r => r.BulkAllocMiB, "MiB");
+        Line("live after bulk", r => r.LiveMiB, "MiB");
         for (var t = 0; t < s.Ticks.Length; t++)
         {
             var at = t;
@@ -267,7 +271,7 @@ internal static class ScalarSubqueryParallelBenchmark
     {
         GC.Collect();
         GC.WaitForPendingFinalizers();
-        GC.Collect();
+        var live0 = GC.GetTotalMemory(forceFullCollection: true);
         var t0 = Stopwatch.GetTimestamp();
         push(data.Bulk);
         var bulkPush = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
@@ -278,6 +282,9 @@ internal static class ScalarSubqueryParallelBenchmark
         var bulkStep = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
         var gc = (GC.GetTotalPauseDuration() - gc0).TotalMilliseconds;
         var alloc = (GC.GetTotalAllocatedBytes(precise: true) - a0) / 1048576.0;
+
+        // The managed heap the loaded program holds, the view's own rows included.
+        var live = (GC.GetTotalMemory(forceFullCollection: true) - live0) / 1048576.0;
 
         var meanUs = new double[data.Ticks.Length];
         var stepUs = new double[data.Ticks.Length];
@@ -313,7 +320,7 @@ internal static class ScalarSubqueryParallelBenchmark
             count += weight.Value;
         }
 
-        return new Result(bulkPush, bulkStep, gc, alloc, meanUs, stepUs, p95Us, digest, count);
+        return new Result(bulkPush, bulkStep, gc, alloc, live, meanUs, stepUs, p95Us, digest, count);
     }
 
     // ---- the ablation ----

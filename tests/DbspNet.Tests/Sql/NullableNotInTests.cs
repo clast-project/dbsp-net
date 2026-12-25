@@ -14,9 +14,9 @@ namespace DbspNet.Tests.Sql;
 /// nullable subquery column. SQL three-valued logic drops the row
 /// when either <c>x</c> is NULL or any value in the subquery (per
 /// correlation group, when correlated) is NULL. The resolver layers
-/// a per-correlation-group null-count hidden column then filters on
-/// <c>probe IS NOT NULL AND (null_count IS NULL OR null_count = 0)</c>
-/// before the anti-semi-join.
+/// a hidden status column (does the correlation group have rows, does it
+/// have NULLs) and filters on it before the anti-semi-join; see
+/// <see cref="SubqueryStatusTests"/>.
 /// </summary>
 public class NullableNotInTests
 {
@@ -57,8 +57,8 @@ public class NullableNotInTests
     ];
 
     /// <summary>
-    /// The null counts a nullable NOT IN layers are the filter's own: SELECT * has the table's
-    /// columns only (it also listed <c>$nullcnt</c>, a column of the view's output).
+    /// The status a nullable NOT IN layers is the filter's own: SELECT * has the table's
+    /// columns only (it also listed the hidden column, a column of the view's output).
     /// </summary>
     [Theory]
     [InlineData("SELECT * FROM t WHERE x NOT IN (SELECT z FROM s)", 2)]
@@ -254,7 +254,7 @@ public class NullableNotInTests
     public void Correlated_EmptyCorrelationGroup_PassesOuter()
     {
         // No inner rows for an outer row's correlation group → the LEFT JOIN
-        // for null_count returns NULL, the predicate accepts NULL count, and
+        // for the status returns NULL, the predicate accepts a NULL status, and
         // the anti-semi-join trivially admits the row (no match).
         var q = Compile(
             [

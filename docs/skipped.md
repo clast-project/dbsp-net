@@ -93,13 +93,14 @@ reflect that shape, not a backlog.
   All shapes share the same `outerSchema: Schema?` plumbing,
   `ResolvedCorrelationRef` expression node, and
   `TryMatchEquiCorrelation` / `FindAllCorrelations` helpers. `NOT IN`
-  covers the full SQL three-valued logic — nullable probe drops the
-  row, NULL in the (per-correlation-group) subquery drops outer rows
-  that don't otherwise match. Implementation: a hidden
-  per-correlation-group null-count column layered via
+  covers the full SQL three-valued logic: over a (per-correlation-group)
+  subquery with no rows every outer row stays; otherwise a NULL probe
+  drops the row, and a NULL in the subquery drops the outer rows that
+  don't match. Implementation: one hidden status column (no rows / no
+  NULL / a NULL, from `COUNT(*)` and `COUNT(value)`) layered via
   `CorrelatedScalarSubqueryJoinPlan` (or `ScalarSubqueryJoinPlan` when
-  uncorrelated), filtered on `probe IS NOT NULL AND (null_count IS
-  NULL OR null_count = 0)` before the anti-semi-join.
+  uncorrelated) and filtered on before the anti-semi-join
+  (`LayerStatusAndFilter`).
 
   Non-WHERE positions (`IN` / `EXISTS` / `NOT IN` / `NOT EXISTS` in
   SELECT / HAVING / nested boolean, and an `IN` below WHERE's top-level
@@ -117,10 +118,11 @@ reflect that shape, not a backlog.
   `ResolvePostAggregateExpression`.
 
   Nullable-operand `IN` / `NOT IN` in non-WHERE positions — **implemented**.
-  When the probe or subquery column is nullable, the resolver layers two
-  more hidden counts (per-group total and per-group NULL-value count, the
-  latter via `LayerNullCountColumn`) and `BuildBooleanSubqueryRef` emits
-  the full SQL three-valued result as a `CASE`: `match>0 → TRUE`, empty
+  When the probe or subquery column is nullable, the resolver also layers one
+  hidden status of the subquery's rows per group (none / some, no NULL / some,
+  with a NULL: `LayerSubqueryStatus`, which WHERE's `NOT IN` uses too) and
+  `BuildBooleanSubqueryRef` emits the full SQL three-valued result as a
+  `CASE`: `match>0 → TRUE`, empty
   group → `FALSE`, NULL probe (vs a non-empty group) or a NULL subquery
   value with no match → `NULL`, else `FALSE`; `NOT IN` is the three-valued
   negation. Deferred:

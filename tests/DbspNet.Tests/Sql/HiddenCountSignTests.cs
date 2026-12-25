@@ -12,7 +12,8 @@ namespace DbspNet.Tests.Sql;
 /// <summary>
 /// IN, NOT IN and EXISTS join a hidden count of the subquery's rows to the outer rows and compare it with
 /// 0. They join its sign (<c>Resolver.SignOfCount</c>): with the count itself, one more subquery row
-/// retracted and re-inserted every outer row (docs/design-structural-parallel.md §9.6).
+/// retracted and re-inserted every outer row (docs/design-structural-parallel.md §9.6). The nullable forms
+/// join a status made from two counts instead (<see cref="SubqueryStatusTests"/>), for the same reason.
 /// </summary>
 public class HiddenCountSignTests
 {
@@ -165,7 +166,7 @@ public class HiddenCountSignTests
         }
     }
 
-    private static BatchEvalContext Context(ResolvedProgram plan, List<(object?[] Values, long Weight)> inner)
+    internal static BatchEvalContext Context(ResolvedProgram plan, List<(object?[] Values, long Weight)> inner)
     {
         var tables = new Dictionary<string, ZSet<StructuralRow, Z64>>(StringComparer.Ordinal);
         foreach (var t in plan.Tables)
