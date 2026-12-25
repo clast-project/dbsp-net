@@ -144,8 +144,10 @@ Not prototyped. Neither option needs new information in a checkpoint.
   restore. That is part of the bulk step above: at most 0.37 s for 1M rows, serial, uncorrelated. It also gives up
   lazy restore for this trace. Writing the runs in order, with `f`, keeps lazy restore and is a new format.
 
-Both change the plan, so an older checkpoint is refused by its plan fingerprint unless `migrate` handles it. No release
-exists yet, so this costs nothing before the first one, and a migration step after it.
+Either way an older checkpoint of an affected program is refused unless `migrate` handles it. Option 1 is folded in when
+the circuit is built (§7), so the plan fingerprint still matches and the operator fingerprint is what refuses. Which of
+the two option 2 changes depends on how it is built. No release exists yet, so this costs nothing before the first one,
+and a migration step after it.
 
 ## 6. What each covers
 
@@ -174,11 +176,11 @@ only if it cannot raise, or stays in the operator.
 | B. Option 1 only | small: state and its trace exist | 6–12×; ticks stay linear in the outer side | low |
 | C. Option 2 only | the larger: ordered runs, restore, spilling | proportional; other predicates unchanged | the ordered trace |
 
-**Decided 2026-12-25: A.** PR 1 adds the operator for option 1. It folds the filter and projection into the join when
-the circuit is built, not with a new plan node, so for option 1 the plan fingerprint of §5 does not change, only the
-operator list. The pushdown of outer-only predicates changes plans and gets its own PR. PR 2 adds an ordered outer trace for eligible comparisons. It should extend
-`BlockedIndexedTrace` with an order within a key rather than add a third store, so that merging, spilling and
-checkpoints are shared; that this fits is an expectation, not something the prototype shows.
+**Decided 2026-12-25: A.** PR 1 adds the operator for option 1. It folds the filter and projection into the join
+when the circuit is built, not with a new plan node. The pushdown of outer-only predicates changes plans and gets
+its own PR. PR 2 adds an ordered outer trace for eligible comparisons. It should extend `BlockedIndexedTrace` with
+an order within a key rather than add a third store, so that merging, spilling and checkpoints are shared; that this
+fits is an expectation, not something the prototype shows.
 
 Still to do for either: the typed compiler, the spine trace family (which would keep today's plan), LATENESS
 garbage collection for correlated keys, memory accounting, and the Linux container run. Tests should compare with
