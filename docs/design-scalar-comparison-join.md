@@ -1,0 +1,171 @@
+# Design: comparing outer rows with a scalar that moves (#165)
+
+**Status (2026-12-25): options prototyped and measured, none built. A choice is needed (§7).**
+
+```sql
+SELECT o.id, o.amt FROM o WHERE o.amt * 1000000 > (SELECT SUM(i.qty) FROM i)
+```
+
+The scalar is joined to every outer row and the filter runs above the join. When the scalar moves, the join
+retracts and re-inserts every outer row, and the filter drops or cancels almost all of them. With 1M rows a table,
+a 100-row tick takes about 0.3 s serial and 0.05 s at W=12: as long as the bulk load, to change a few dozen rows.
+
+**Recommendation: build both, option 1 first.** Option 1 (filter inside the join) takes any predicate, keeps today's
+state, and makes these ticks 6–12× cheaper. Option 2 (outer rows ordered by the compared value) makes them
+proportional to the change (a 100-row tick: 0.1–0.2 ms serial, 0.4 ms at W=12) for about 15 MiB more state per 1M rows, but only
+for comparisons. Option 1 is the fallback option 2 needs.
+
+Out of scope: a scalar in the output, where every row really changes, and a predicate that reads no outer column,
+which already runs inside the subquery (option 3, #166).
+
+## 1. The options
+
+Both replace the join, and the filter and projection above it, by one operator. The scalar must not be read above.
+
+**Option 1: filter inside the join.** State is the join's own two traces. When a key's scalar moves from `s` to `s'`,
+read every outer row of the key, evaluate the predicate with `s` and with `s'`, and emit the row only if the two
+differ. Rows changed in the tick are evaluated with `s'`. The cost of a move is still a scan of the outer side,
+but it builds no row and nothing flows above.
+
+**Option 2: outer side ordered by the compared value.** For `f(outer) <op> g(scalar)`, the rows that pass are those whose
+`f` lies in an interval. A move changes the interval, and the operator reads only the rows between the old and the
+new threshold. This replaces the join's outer trace; it is not a second copy. Two layouts were tried:
+
+- *runs*: sorted, immutable runs of the engine's trace blocks, ordered by (key hash, `f`, row hash), merged by
+  the same rule as today's traces, without decoding rows;
+- *chunks*: `OrderedPartitionStore`, which the window operators already use.
+
+## 2. Measurements
+
+M4 Pro, native macOS, Server GC, DATAS off, structural compile, 1M rows a table, medians of 3 runs (2 for
+"200k-row ticks"). A tick's size is the rows it changes over both tables; its time is the mean step. Prototypes
+are swapped into the built circuit (`ScalarCompareJoinPrototypes.cs`). Every arm ended with the same view.
+
+```
+DOTNET_GCDynamicAdaptationMode=0 DOTNET_TC_CallCountingDelayMs=0 \
+  dotnet run --project src/DbspNet.Benchmarks -c Release -- scalarpar proto gt_sum 0,12 3
+```
+
+**Ticks that move the scalar** (ms, serial / W=12):
+
+| shape | tick | today | 1: filter | 2: runs | 2: chunks |
+|---|--:|--:|--:|--:|--:|
+| `gt_sum`: the query above, 999 distinct values | 100 | 303 / 55 | 30 / 4.7 | **0.09 / 0.43** | 2.8 / 0.70 |
+| | 10k | 303 / 48 | 34 / 6.1 | **2.6 / 1.7** | 60 / 10 |
+| `gt_fine`: ~1M distinct values | 100 | 317 / 56 | 47 / 7.1 | **0.09 / 0.41** | 1.4 / 0.72 |
+| | 10k | 315 / 51 | 51 / 8.4 | **2.6 / 1.7** | 51 / 10 |
+| `gt_corr_big`: correlated, 4 groups | 100 | 377 / 114 | 49 / 13 | **0.17 / 0.40** | 1.5 / 0.86 |
+| | 10k | 380 / 104 | 56 / 16 | **6.2 / 2.3** | 54 / 16 |
+| `gt_jump`: 80% of the rows really change | 100 | 531 / 124 | 271 / 82 | 282 / 90 | 298 / 91 |
+| `gt_merge`: 200k-row ticks, runs merge fully | 200k | 608 / 121 | 202 / 63 | **72 / 39** | 137 / 60 |
+
+**Ticks where little or nothing moves** (ms, serial / W=12), to see what ordinary changes pay:
+
+| shape | tick | today | 1: filter | 2: runs | 2: chunks |
+|---|--:|--:|--:|--:|--:|
+| `gt_still`: the scalar never moves | 100 | 0.065 / 0.33 | 0.062 / 0.34 | 0.044 / 0.32 | **1.4** / 0.60 |
+| | 10k | 4.3 / 1.5 | 4.1 / 1.5 | 2.8 / 1.2 | **50 / 8.4** |
+| `gt_corr_small`: correlated, 5 rows per group | 100 | 0.44 / 0.51 | 0.38 / 0.51 | 0.38 / 0.50 | 0.40 / 0.44 |
+| | 10k | 41 / 12 | 33 / 8.8 | 33 / 6.9 | 36 / 7.5 |
+
+**Bulk step** (ms) **and live state after it** (MiB), serial / W=12:
+
+| shape | | today | 1: filter | 2: runs | 2: chunks |
+|---|---|--:|--:|--:|--:|
+| `gt_sum` | bulk | 306 / 168 | 198 / 114 | 370 / 159 | 555 / 191 |
+| | live | 224 / 244 | 224 / 244 | 239 / 260 | 240 / 261 |
+| `gt_fine` | bulk | 314 / 178 | 209 / 115 | 374 / 124 | 475 / 177 |
+| | live | 224 / 244 | 224 / 244 | 240 / 260 | 241 / 261 |
+| `gt_corr_big` | bulk | 527 / 326 | 363 / 223 | 457 / 274 | 530 / 316 |
+| | live | 242 / 252 | 242 / 252 | 257 / 267 | 243 / 253 |
+| `gt_corr_small` | bulk | 1958 / 376 | 1600 / 289 | 1637 / 268 | 1890 / 439 |
+| | live | 337 / 367 | 337 / 367 | 352 / 381 | **651 / 674** |
+
+- **Option 1 removes the churn, not the scan.** It costs 30–50 ns per outer row per move. The prototype boxes the
+  cells it reads and evaluates the whole predicate twice; evaluating `f` once would help, but it stays linear.
+- **Option 2 on runs costs what the change costs.** At W=12 a 100-row tick is the coordination floor (§9.6 of
+  design-structural-parallel.md). Ordinary ticks pay nothing for the order. The extra state is about 16 bytes
+  a row; 8 are the stored `f`, the rest was not traced.
+- **Its bulk load is the weak point:** serial about 20% slower than today on `gt_sum` and `gt_fine`, whose runs vary by
+  15%; within 5% or faster on the other four shapes.
+- **Chunks are not worth reusing.** Each changed row decodes and rewrites a 512-row chunk, so a 10k-row tick with an
+  unmoved scalar goes from 4 to 50 ms, and many small groups double the state.
+- **When most rows really change, no option helps much:** about 2× serial, 1.4–1.5× at W=12.
+
+## 3. Semantics
+
+Both prototypes were checked tick by tick against answers computed from the raw rows, not from the plan:
+`scalarpar check 60` runs 12 predicates × 60 seeds of up to 40 ticks, serial and at W=1, 2 and 4. All agree. Four bugs planted in the
+prototypes (an off-by-one threshold and range, a NULL scalar ignored, errors not deferred) were each caught.
+
+**NULL and empty scalars.** An empty subquery reads NULL, or `EmptyValue` in a correlated one (0 for `COUNT(*)`).
+A comparison with NULL passes no row. For option 1 NULL is just another value. For option 2 it is the empty
+interval, so a scalar that becomes NULL retracts exactly the rows that passed. An outer row whose `f` is NULL
+never passes and need not be stored. Outer rows with a NULL correlation key bypass the join, as today, and go
+through the plain filter with `EmptyValue`.
+
+**Predicates that raise.** A step must fail only on a pair (outer row, scalar) in its new state.
+
+- Option 1 also meets pairs that are in neither state: a row deleted in the tick the scalar moves, or an insert
+  and its delete in runs not merged yet. It must hold the error and raise it only if the pair's weights do not
+  cancel. `DeferredResidualErrors` does this for join residuals already. The check catches its absence.
+- In option 2, `f` is evaluated once, when the outer row changes, and raises there, as today. `g` must not be able to
+  raise: rows whose `f` is NULL are not stored, so nothing would show that an error in `g` applies to one. That is
+  `ScalarPredicatePushdown.CannotRaise`; other predicates take option 1.
+
+**Correlated scalars.** Both work per key, on the partition of today's join. They matter when groups are
+large (`gt_corr_big`); with five rows per group there is nothing to save. No threshold on group size is needed.
+
+## 4. W > 1
+
+Nothing new is exchanged. Uncorrelated: the scalar is broadcast and each worker orders the outer rows it already
+holds. Correlated: both sides go by the key, as today, and the output keeps today's partition claim. A few large groups
+leave workers idle: with four groups, today and option 1 gain only 3–4× at W=12. Option 2 makes that harmless,
+because little work is left. A re-shard places outer rows as today (`BroadcastLeftPlacement`, #145, or the key).
+
+## 5. Checkpoints
+
+Not prototyped. Neither option needs new information in a checkpoint.
+
+- **Option 1** keeps the join's two traces and could write the same two files.
+- **Option 2** can write the outer rows as an ordinary trace, since `f` is computed from the row, but must sort on
+  restore. That is part of the bulk step above: at most 0.37 s for 1M rows, serial, uncorrelated. It also gives up
+  lazy restore for this trace. Writing the runs in order, with `f`, keeps lazy restore and is a new format.
+
+Both change the plan, so an older checkpoint is refused by its plan fingerprint unless `migrate` handles it. No release
+exists yet, so this costs nothing before the first one, and a migration step after it.
+
+## 6. What each covers
+
+| predicate | option 1 | option 2 |
+|---|:-:|:-:|
+| `f(outer) >, >=, <, <=, = g(scalar)`, `g` cannot raise | yes | yes |
+| the same, `g` may raise (`100 / (SELECT COUNT(*) …)`) | yes | no |
+| `BETWEEN` two scalars, or one scalar compared twice | yes | possible (an interval), not prototyped |
+| both sides mixed (`o.amt - (SELECT …) > o.b`), `OR` with an outer predicate | yes | no |
+| a comparison in the select list | possible: emit when the result differs | possible |
+
+Option 2 needs `f` to have an order that fits the run's 64-bit column. The prototype does BIGINT. INTEGER, DATE,
+TIME, TIMESTAMP and DOUBLE map to 64 bits; DECIMAL does when its scaled value fits. VARCHAR and wider DECIMAL
+take option 1. DECIMAL matters: `amt > (SELECT AVG(amt) …)` is a common form of this query.
+
+In both, an `AND`ed predicate on outer columns alone should first move below the join. The optimizer does not
+do that today for scalar subquery joins, so the join also stores the rows such a predicate would drop. It may move
+only if it cannot raise, or stays in the operator.
+
+## 7. Decision
+
+| | effort | gain on a moving scalar | risk |
+|---|---|---|---|
+| **A. Both, option 1 first** (recommended) | two PRs | 6–12×, then proportional to the change | two paths to test |
+| B. Option 1 only | small: state and its trace exist | 6–12×; ticks stay linear in the outer side | low |
+| C. Option 2 only | the larger: ordered runs, restore, spilling | proportional; other predicates unchanged | the ordered trace |
+
+Under A, PR 1 adds a plan node that holds the join, its predicate and projection, the operator for option 1, and the
+pushdown of outer-only predicates. PR 2 adds an ordered outer trace for eligible comparisons. It should extend
+`BlockedIndexedTrace` with an order within a key rather than add a third store, so that merging, spilling and
+checkpoints are shared; that this fits is an expectation, not something the prototype shows.
+
+Still to do for either: the typed compiler, the spine trace family (which would keep today's plan), LATENESS
+garbage collection for correlated keys, memory accounting, and the Linux container run. Tests should compare with
+raw rows, as `scalarpar check` does: the batch evaluator runs the rewritten plan and cannot catch a wrong rewrite.
