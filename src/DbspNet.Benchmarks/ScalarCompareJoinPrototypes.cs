@@ -74,8 +74,18 @@ internal static class ScalarCompareJoinPrototypes
                 CorrelatedScalarSubqueryJoinPlan c => (c.Input.Schema, new Schema([.. c.CorrelationKeys.Select((k, i) => new SchemaColumn("k" + i, k.Type))])),
                 _ => throw new NotSupportedException("the filter is not over one scalar subquery join"),
             };
+
+            // SingleRowGuard leaves at most one row of weight 1 per key, unless rows may have negative weights.
+            var subquery = filter.Input is ScalarSubqueryJoinPlan u ? u.Subqueries[0] : ((CorrelatedScalarSubqueryJoinPlan)filter.Input).Subquery;
+            if (SignedInputsMode.Enabled && !Sql.Optimizer.PlanWeightPositivity.IsNonNegative(subquery))
+            {
+                throw new NotSupportedException("under signed inputs the scalar may be several rows whose weights cancel");
+            }
+
+            var emptyMayRaise = false;
             if (filter.Input is CorrelatedScalarSubqueryJoinPlan corr)
             {
+                emptyMayRaise = corr.EmptyValue is { } empty && !ScalarPredicatePushdown.CannotRaise(empty);
                 ScalarColumn = corr.ScalarColumnIndex;
                 Empty = PlanToCircuit.EmptyScalar(corr);
             }
@@ -97,7 +107,7 @@ internal static class ScalarCompareJoinPrototypes
             if (filter.Predicate is ResolvedBinary b
                 && b.Operator is BinaryOperator.Greater or BinaryOperator.GreaterEqual or BinaryOperator.Less or BinaryOperator.LessEqual or BinaryOperator.Equal
                 && Reads(b.Left).All(c => c < OuterColumns) && Reads(b.Right).All(c => c == OuterColumns)
-                && ScalarPredicatePushdown.CannotRaise(b.Right))
+                && !emptyMayRaise && ScalarPredicatePushdown.CannotRaise(b.Right))
             {
                 Operator = b.Operator;
                 Compared = ExpressionCompiler.CompileScalar(b.Left);
@@ -110,6 +120,11 @@ internal static class ScalarCompareJoinPrototypes
 
     public static void Swap(RootCircuit circuit, Shape shape, string kind)
     {
+        if (kind != "filter" && shape.Compared is null)
+        {
+            throw new NotSupportedException("the filter is not `outer <op> scalar` with a scalar side that cannot raise");
+        }
+
         var ops = Field<List<IOperator>>(circuit, "_operators");
         var at = ops.FindIndex(o => o is IncrementalLeftJoinOp<StructuralRow, StructuralRow, StructuralRow, StructuralRow, Z64>);
         var join = ops[at];
@@ -201,7 +216,40 @@ internal static class ScalarCompareJoinPrototypes
             return row[shape.ScalarColumn];
         }
 
-        return shape.Empty();
+        try
+        {
+            return shape.Empty();
+        }
+        catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
+        {
+            return new EmptyError(e.GetType(), e.Message);
+        }
+    }
+
+    // The subquery's value over no rows, when computing it raises: an error for each outer row that reads it,
+    // and no error when there is none. Equal by value, so two ticks' errors are one scalar.
+    private sealed record EmptyError(Type Type, string Message)
+    {
+        public Exception ToException() => (Exception)Activator.CreateInstance(Type, Message)!;
+    }
+
+    // Adds a passing row's projection. The rows that raise are held until the step's weights are summed: a row
+    // deleted as the scalar moves is added and removed again.
+    private static void AddProjected(
+        Shape shape, ZSetBuilder<StructuralRow, Z64> output, DeferredResidualErrors<Z64> errors, IReadOnlyList<object?> row, StructuralRow? outer, Z64 weight)
+    {
+        StructuralRow projected;
+        try
+        {
+            projected = shape.Project(row);
+        }
+        catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
+        {
+            errors.Defer(outer ?? ((JoinedRow)row).Outer, weight, new Z64(1), e);
+            return;
+        }
+
+        output.Add(projected, weight);
     }
 
     // Outer rows whose correlation key is NULL match nothing and were padded upstream: the plain filter.
@@ -256,7 +304,7 @@ internal static class ScalarCompareJoinPrototypes
                     _row.Set(row);
                     if (Passes(w))
                     {
-                        builder.Add(_shape.Project(_row), w);
+                        AddProjected(_shape, builder, _errors, _row, null, w);
                     }
                 }
             }
@@ -272,6 +320,12 @@ internal static class ScalarCompareJoinPrototypes
 
         private bool Passes(Z64 weight)
         {
+            if (_row.Scalar is EmptyError error)
+            {
+                _errors.Defer((_row.Outer, _row.Scalar), weight, new Z64(1), error.ToException());
+                return false;
+            }
+
             try
             {
                 return _shape.Predicate(_row);
@@ -306,7 +360,7 @@ internal static class ScalarCompareJoinPrototypes
                 var after = op.Passes(weight);
                 if (before != after)
                 {
-                    output.Add(op._shape.Project(op._row), after ? weight : new Z64(-weight.Value));
+                    AddProjected(op._shape, output, op._errors, op._row, null, after ? weight : new Z64(-weight.Value));
                 }
             }
         }
@@ -331,6 +385,7 @@ internal static class ScalarCompareJoinPrototypes
         IGroupTrace<StructuralRow, StructuralRow, Z64> right,
         IOrderedOuter left) : IOperator
     {
+        private readonly DeferredResidualErrors<Z64> _errors = new();
         private readonly object?[] _scalarRow = new object?[shape.OuterColumns + 1];
 
         public void Step()
@@ -359,12 +414,13 @@ internal static class ScalarCompareJoinPrototypes
                         delta.Add((key, row, value, w.Value));
                         if (now.Lo <= value && value <= now.Hi)
                         {
-                            builder.Add(shape.Project(row), w);
+                            AddProjected(shape, builder, _errors, row, row, w);
                         }
                     }
                 }
             }
 
+            _errors.ThrowIfAny();
             AddPadded(shape, padded, builder);
             output.SetCurrent(builder.Build());
             left.Integrate(delta);
@@ -378,7 +434,7 @@ internal static class ScalarCompareJoinPrototypes
             {
                 if (from <= to)
                 {
-                    left.Read(key, from, to, (row, w) => output.Add(shape.Project(row), new Z64(sign * w)));
+                    left.Read(key, from, to, (row, w) => AddProjected(shape, output, _errors, row, row, new Z64(sign * w)));
                 }
             }
 

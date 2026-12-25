@@ -20,7 +20,7 @@ internal static class ScalarCompareJoinCheck
     private sealed record I(long Id, long? K, long? Qty);
 
     /// <summary>Passes: does the outer row pass, given the inner rows? Throws where SQL raises.</summary>
-    private sealed record Case(string Name, string Where, Func<O, IEnumerable<I>, bool> Passes, bool Raises = false, string[]? Kinds = null);
+    private sealed record Case(string Name, string Where, Func<O, IEnumerable<I>, bool> Passes, bool Raises = false, string[]? Kinds = null, string Column = "o.amt", Func<O, long?>? Value = null);
 
     private static long? Sum(IEnumerable<I> rows)
     {
@@ -46,6 +46,12 @@ internal static class ScalarCompareJoinCheck
         new("raise_outer", "12 / o.amt > (SELECT SUM(i.qty) FROM i)", (o, i) => (o.Amt is { } a ? 12 / a : null) > Sum(i), Raises: true),
         new("raise_scalar", "o.amt > 12 / (SELECT COUNT(*) FROM i)", (o, i) => 12 / i.LongCount() is var t && o.Amt > t, Raises: true, Kinds: ["filter"]),
         new("raise_pair", "12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) > 2", (o, i) => (o.Amt + i.LongCount() - 4 is { } d ? 12 / d : null) > 2, Raises: true, Kinds: ["filter"]),
+
+        // Raises for an outer row with no inner row, and only for one (the subquery's value over no rows).
+        new("raise_empty", "o.amt > (SELECT 12 / COUNT(*) FROM i WHERE i.k = o.k)", (o, i) => 12 / i.LongCount(r => r.K == o.K && r.K is not null) is var t && o.Amt > t, Raises: true, Kinds: ["filter"]),
+
+        // The projection raises on a row that passes, and only on one.
+        new("raise_select", "o.amt > (SELECT SUM(i.qty) FROM i)", (o, i) => o.Amt > Sum(i), Raises: true, Column: "12 / o.amt", Value: o => 12 / o.Amt),
     ];
 
     private sealed record Tick(List<(object?[], long)> O, List<(object?[], long)> I, Dictionary<string, long>? View);
@@ -77,18 +83,74 @@ internal static class ScalarCompareJoinCheck
 
             Console.WriteLine($"{c.Name,-13} {seeds} seeds, {ticks} ticks, {nonEmpty} with rows in the view, {raised} runs that raise: {string.Join(", ", (c.Kinds ?? ScalarCompareJoinPrototypes.Kinds).Prepend("today"))}");
         });
+        if (SignedProblem() is { } signed)
+        {
+            failed++;
+            Console.Error.WriteLine(signed);
+        }
+
         Console.WriteLine(failed == 0 ? "all agree with the raw rows" : $"{failed} FAILED");
         return failed == 0 ? 0 : 1;
     }
 
+    // Under DBSPNET_SIGNED_INPUTS a scalar subquery may hold several rows whose weights cancel: the prototypes, which
+    // read one row, must refuse it, and still take an aggregate.
+    private static string? SignedProblem()
+    {
+        bool Takes(string scalar)
+        {
+            try
+            {
+                _ = new ScalarCompareJoinPrototypes.Shape(SqlProgram.Resolve(Sql($"o.amt > ({scalar})", "o.amt"), Outputs).Views[0].Query);
+                return true;
+            }
+            catch (NotSupportedException)
+            {
+                return false;
+            }
+        }
+
+        SignedInputsMode.Enabled = true;
+        try
+        {
+            return Takes("SELECT i.qty FROM i") ? "signed inputs: a scalar with several weighted rows was not refused"
+                : !Takes("SELECT SUM(i.qty) FROM i") ? "signed inputs: an aggregate was refused"
+                : null;
+        }
+        finally
+        {
+            SignedInputsMode.Reset();
+        }
+    }
+
+    private static readonly HashSet<string> Outputs = new(["v"], StringComparer.Ordinal);
+
+    private static string[] Sql(string where, string column) =>
+    [
+        "CREATE TABLE o (id BIGINT NOT NULL, k BIGINT, amt BIGINT)",
+        "CREATE TABLE i (id BIGINT NOT NULL, k BIGINT, qty BIGINT)",
+        $"CREATE VIEW v AS SELECT o.id, {column} AS x FROM o WHERE {where}",
+    ];
+
     // The ticks up to the first that must raise (its View is null).
     private static List<Tick> Generate(Case c, int seed)
     {
+        if (c.Name == "raise_select" && seed == 0)
+        {
+            // An outer row that would pass the new scalar and raise in the projection, deleted as the scalar moves.
+            return
+            [
+                new Tick([([0L, 1L, 0L], 1), ([1L, 1L, 5L], 1)], [([2L, 1L, 1L], 1)], new() { ["1,2"] = 1 }),
+                new Tick([([0L, 1L, 0L], -1)], [([3L, 1L, -2L], 1)], new() { ["1,2"] = 1 }),
+            ];
+        }
+
         var rng = new Random(seed);
         var outer = new List<O>();
         var inner = new List<I>();
         long id = 0;
-        long? Key() => rng.Next(6) == 0 ? null : rng.Next(3);
+        var matched = c.Name == "raise_empty";
+        long? Key() => rng.Next(6) == 0 && !matched ? null : rng.Next(3);
         long? Amount(int lo, int hi) => rng.Next(6) == 0 ? null : rng.Next(lo, hi);
         var ticks = new List<Tick>();
         for (var t = 0; t < 40; t++)
@@ -118,7 +180,7 @@ internal static class ScalarCompareJoinCheck
                 AddO(outer[rng.Next(outer.Count)], -1);
             }
 
-            for (var n = rng.Next(t == 0 ? 12 : 3); n > 0; n--)
+            for (var n = rng.Next(t == 0 ? 12 : 3) + (matched && t == 0 ? 12 : 0); n > 0; n--)
             {
                 AddI(new I(id++, Key(), Amount(-3, 5)), 1);
             }
@@ -133,7 +195,7 @@ internal static class ScalarCompareJoinCheck
             {
                 foreach (var o in outer.Where(o => c.Passes(o, inner)))
                 {
-                    view[$"{o.Id},{o.Amt}"] = 1;
+                    view[$"{o.Id},{(c.Value is { } value ? value(o) : o.Amt)}"] = 1;
                 }
             }
             catch (DivideByZeroException)
@@ -159,13 +221,7 @@ internal static class ScalarCompareJoinCheck
 
     private static string? Problem(Case c, List<Tick> ticks, int w, string how)
     {
-        string[] sql =
-        [
-            "CREATE TABLE o (id BIGINT NOT NULL, k BIGINT, amt BIGINT)",
-            "CREATE TABLE i (id BIGINT NOT NULL, k BIGINT, qty BIGINT)",
-            "CREATE VIEW v AS SELECT o.id, o.amt FROM o WHERE " + c.Where,
-        ];
-        var outputs = new HashSet<string>(["v"], StringComparer.Ordinal);
+        var (sql, outputs) = (Sql(c.Where, c.Column), Outputs);
         CompiledProgram? serial = null;
         ParallelCompiledProgram? parallel = null;
         if (w == 0)

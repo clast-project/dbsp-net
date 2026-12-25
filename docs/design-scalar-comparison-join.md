@@ -39,7 +39,9 @@ new threshold. This replaces the join's outer trace; it is not a second copy. Tw
 
 M4 Pro, native macOS, Server GC, DATAS off, structural compile, 1M rows a table, medians of 3 runs (2 for
 "200k-row ticks"). A tick's size is the rows it changes over both tables; its time is the mean step. Prototypes
-are swapped into the built circuit (`ScalarCompareJoinPrototypes.cs`). Every arm ended with the same view.
+are swapped into the built circuit (`ScalarCompareJoinPrototypes.cs`). Every arm ended with the same view. The
+prototypes' error handling was corrected after these runs (§3); `gt_sum` and `gt_jump`, timed again, ran slower in
+every arm but `gt_sum`'s 100-row runs, today's unchanged engine most of all (up to 30%), and rank the same.
 
 ```
 DOTNET_GCDynamicAdaptationMode=0 DOTNET_TC_CallCountingDelayMs=0 \
@@ -95,7 +97,8 @@ DOTNET_GCDynamicAdaptationMode=0 DOTNET_TC_CallCountingDelayMs=0 \
 ## 3. Semantics
 
 Both prototypes were checked tick by tick against answers computed from the raw rows, not from the plan:
-`scalarpar check 60` runs 12 predicates × 60 seeds of up to 40 ticks, serial and at W=1, 2 and 4. All agree. Four bugs planted in the
+`scalarpar check 60` runs 14 queries × 60 seeds of up to 40 ticks, serial and at W=1, 2 and 4. All agree. Three cases came from review of
+the first version, which failed them: a raising empty value, a raising projection, and weighted scalar rows. Four bugs planted in the
 prototypes (an off-by-one threshold and range, a NULL scalar ignored, errors not deferred) were each caught.
 
 **NULL and empty scalars.** An empty subquery reads NULL, or `EmptyValue` in a correlated one (0 for `COUNT(*)`).
@@ -109,9 +112,18 @@ through the plain filter with `EmptyValue`.
 - Option 1 also meets pairs that are in neither state: a row deleted in the tick the scalar moves, or an insert
   and its delete in runs not merged yet. It must hold the error and raise it only if the pair's weights do not
   cancel. `DeferredResidualErrors` does this for join residuals already. The check catches its absence.
+- The projection above the filter now runs before weights cancel, so in both options its errors are held the same
+  way: a deleted row may pass the new scalar for a moment and raise in `SELECT 12 / o.amt`.
+- `EmptyValue` can raise too (`SELECT 12 / COUNT(*)`). It may be computed only for an outer row with no inner row, and
+  its error belongs to that row. Option 1 holds it per row; option 2 does not take such a scalar.
 - In option 2, `f` is evaluated once, when the outer row changes, and raises there, as today. `g` must not be able to
   raise: rows whose `f` is NULL are not stored, so nothing would show that an error in `g` applies to one. That is
   `ScalarPredicatePushdown.CannotRaise`; other predicates take option 1.
+
+**Weighted scalar rows.** Both options read the scalar as one row of weight 1. `SingleRowGuard` ensures that, except
+under `DBSPNET_SIGNED_INPUTS`, where it lets through rows such as (1, +1), (2, −1), and today's join cancels their
+terms. There, a subquery whose rows may have negative weights (`PlanWeightPositivity`) must keep today's
+plan. Option 3 has the same rule.
 
 **Correlated scalars.** Both work per key, on the partition of today's join. They matter when groups are
 large (`gt_corr_big`); with five rows per group there is nothing to save. No threshold on group size is needed.
@@ -140,7 +152,8 @@ exists yet, so this costs nothing before the first one, and a migration step aft
 | predicate | option 1 | option 2 |
 |---|:-:|:-:|
 | `f(outer) >, >=, <, <=, = g(scalar)`, `g` cannot raise | yes | yes |
-| the same, `g` may raise (`100 / (SELECT COUNT(*) …)`) | yes | no |
+| the same, `g` or the empty value may raise (`100 / (SELECT COUNT(*) …)`) | yes | no |
+| signed inputs, and the subquery's rows may have negative weights | no: today's plan | no: today's plan |
 | `BETWEEN` two scalars, or one scalar compared twice | yes | possible (an interval), not prototyped |
 | both sides mixed (`o.amt - (SELECT …) > o.b`), `OR` with an outer predicate | yes | no |
 | a comparison in the select list | possible: emit when the result differs | possible |
