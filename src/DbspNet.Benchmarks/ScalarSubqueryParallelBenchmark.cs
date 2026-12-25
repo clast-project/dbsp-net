@@ -7,7 +7,7 @@
 // rows where they are, after checking that every row is already on the worker its key hashes to.
 //   dotnet run --project src/DbspNet.Benchmarks -c Release -- scalarpar scale [programs] [Ws] [reps] [outer] [inner]
 //   ... scalarpar prof [programs] [Ws] [reps]      per-operator profile (perturbs the step)
-//   ... scalarpar skip [programs] [Ws] [reps]      base and skip interleaved
+//   ... scalarpar skip [programs] [Ws] [reps]      base and skip interleaved; corr, corr_wide and except only
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
@@ -65,7 +65,13 @@ internal static class ScalarSubqueryParallelBenchmark
         var ws = At(3, "1,2,4,8,10,12").Split(',').Select(x => int.Parse(x, CultureInfo.InvariantCulture)).ToArray();
         var reps = IntAt(4, 5);
         var shapes = Shapes(IntAt(5, 1_000_000), IntAt(6, 1_000_000))
-            .Where(s => names == "all" || names.Split(',').Contains(s.Name)).ToArray();
+            .Where(s => names == "all" ? mode != "skip" || Skippable(s) : names.Split(',').Contains(s.Name)).ToArray();
+        if (Problem(mode, names, shapes) is { } problem)
+        {
+            Console.Error.WriteLine("scalarpar: " + problem);
+            return 1;
+        }
+
         Console.WriteLine($"# scalarpar {mode} ServerGC={System.Runtime.GCSettings.IsServerGC} DATAS={Environment.GetEnvironmentVariable("DOTNET_GCDynamicAdaptationMode") ?? "default"} reps={reps}");
         foreach (var s in shapes)
         {
@@ -102,12 +108,58 @@ internal static class ScalarSubqueryParallelBenchmark
             }
 
             var all = results.Values.SelectMany(x => x).ToList();
-            var ok = all.Select(x => (x.Digest, x.RowCount)).Distinct().Count() == 1;
-            Console.WriteLine($"   final view {all[0].RowCount:N0} rows; every arm's view identical: {(ok ? "yes" : "NO")}");
+            if (all.Select(x => (x.Digest, x.RowCount)).Distinct().Count() != 1)
+            {
+                Console.Error.WriteLine($"scalarpar: {s.Name}: the arms' final views differ, so their timings mean nothing:");
+                foreach (var (arm, rs) in results)
+                {
+                    Console.Error.WriteLine($"  W={arm.W}{(arm.Skip ? " skip" : "")}: {string.Join(", ", rs.Select(x => $"{x.RowCount} rows/{x.Digest:x}").Distinct())}");
+                }
+
+                return 1;
+            }
+
+            Console.WriteLine($"   final view {all[0].RowCount:N0} rows; every arm's view identical: yes");
             Report(s, arms, results, mode == "skip");
         }
 
         return 0;
+    }
+
+    // The shapes whose circuits have an exchange to skip: the correlated join's subquery side, and the inputs of
+    // EXCEPT's matching join.
+    private static bool Skippable(Shape s) => s.Name is "corr" or "corr_wide" or "except";
+
+    private static string? Problem(string mode, string names, Shape[] shapes)
+    {
+        if (mode is not ("scale" or "prof" or "skip"))
+        {
+            return $"unknown mode '{mode}': scale, prof or skip";
+        }
+
+        if (shapes.Length == 0 || (names != "all" && shapes.Length != names.Split(',').Length))
+        {
+            return $"unknown program in '{names}': {string.Join(", ", Shapes(100, 100).Select(s => s.Name))}";
+        }
+
+        if (mode == "skip" && shapes.FirstOrDefault(s => !Skippable(s)) is { } none)
+        {
+            return $"{none.Name} has no exchange that skip can replace";
+        }
+
+        foreach (var s in shapes)
+        {
+            // Generate deletes each loaded row at most once, and never one of the inner side's last 1% (g = 9).
+            var outer = s.Ticks.Sum(t => t.Ticks * ((t.Rows + 1) / 4));
+            var inner = s.Ticks.Sum(t => t.Ticks * (t.Rows / 4));
+            if (s.Outer < outer || s.Inner - (s.Inner / 100) < inner)
+            {
+                return $"{s.Name}: the ticks delete {outer:N0} outer and {inner:N0} inner rows, more than the {s.Outer:N0} and " +
+                    $"{s.Inner - (s.Inner / 100):N0} loaded for them (corr_wide loads a tenth of [outer])";
+            }
+        }
+
+        return null;
     }
 
     private static double Med(IEnumerable<double> xs)
