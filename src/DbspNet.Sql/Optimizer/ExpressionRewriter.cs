@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Collections.Generic;
+using System.Linq;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
 using BinOp = DbspNet.Sql.Parser.Ast.BinaryOperator;
@@ -193,6 +194,28 @@ internal static class ExpressionRewriter
             }
         }
     }
+
+    /// <summary>
+    /// <paramref name="expr"/> with each direct child replaced by <paramref name="map"/> of it, called in
+    /// evaluation order; an expression without children is returned as it is.
+    /// </summary>
+    public static ResolvedExpression MapChildren(ResolvedExpression expr, Func<ResolvedExpression, ResolvedExpression> map) =>
+        expr switch
+        {
+            // `with`, not a fresh node: keeps the dialect flags stamped at resolve time.
+            ResolvedBinary b => b with { Left = map(b.Left), Right = map(b.Right) },
+            ResolvedUnary u => u with { Operand = map(u.Operand) },
+            ResolvedIsNull isn => isn with { Operand = map(isn.Operand) },
+            ResolvedCast cast => cast with { Operand = map(cast.Operand) },
+            ResolvedFunctionCall fn => fn with { Arguments = fn.Arguments.Select(map).ToList() },
+            ResolvedInList il => il with { Probe = map(il.Probe), Values = il.Values.Select(map).ToList() },
+            ResolvedCaseWhen ce => ce with
+            {
+                Whens = ce.Whens.Select(w => new ResolvedCaseClause(map(w.Condition), map(w.Result))).ToList(),
+                ElseResult = ce.ElseResult is null ? null : map(ce.ElseResult),
+            },
+            _ => expr,
+        };
 
     /// <summary>
     /// Shift every column index in the expression by <paramref name="delta"/>.

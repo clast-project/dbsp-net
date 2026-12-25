@@ -276,6 +276,19 @@ matched serial to within a few percent, bar one noisy EXCEPT bulk (0.91×).
   side. The mean 100-row tick went from 1.8 s to 0.18 ms serial and from 0.47 s to 0.7 ms at W=12; a 10k-row
   tick is 9.7 ms and 3.9 ms. Bulk is unchanged. The table above is from before the fix, and the moving scalar
   still rewrites the outer side.
+  *Fixed for a scalar compared with no outer column (2026-12-24, #165 option 3).* The predicate of
+  `WHERE (SELECT SUM(i.qty) FROM i) > 0` now runs in the subquery, and its boolean is joined
+  (`ScalarPredicatePushdown`, which lists what may move). `scalarpar scale uncorr_cmp,corr_cmp`, two sessions of 3
+  runs per build, mean tick before → after:
+
+  | program | 100 rows, serial | 100 rows, W=12 | 10k rows, serial | 10k rows, W=12 |
+  |---|--:|--:|--:|--:|
+  | `WHERE (SELECT SUM(…)) > 0` | 311 → 0.14 ms | 40 → 0.45 ms | 321 → 4.3 ms | 46 → 2.2 ms |
+  | correlated `(SELECT SUM(…)) > 1000` in SELECT | 0.37 → 0.23 ms | 0.43 → 0.40 ms | 31 → 16.6 ms | 5.9 → 4.4 ms |
+
+  Serial bulk is unchanged. At W=12 the first program's bulk step read 143 → 179 ms, because one 32 ms collection
+  falls inside it that did not before; it allocates 4% less. A scalar compared with an outer column
+  (`amt > (SELECT …)`) or selected still rewrites the outer side.
 - Bulk is the step alone. The benchmark pushes rows on the driver, which costs ~110 ms more at W>1 for 1M rows
   a table; the column push that connectors use is not measured. GC-sensitive numbers are not confirmed on Linux.
 

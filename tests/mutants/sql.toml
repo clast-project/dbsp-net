@@ -1063,6 +1063,103 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.HiddenCountSignTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
+# A predicate over scalar subqueries that reads no outer column runs in the subquery
+# (Plan/ScalarPredicatePushdown.cs, #165).
+
+# Never pushed: right results, but every outer row is re-emitted when the scalar moves.
+[[mutant]]
+id      = "scalar-predicate-not-pushed"
+file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
+find    = "if (pushed.Count == 0)"
+replace = "if (pushed.Count >= 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
+expect  = "killed"
+
+# A predicate that raises runs in the subquery, with no outer row to evaluate it for.
+[[mutant]]
+id      = "scalar-predicate-pushed-though-it-raises"
+file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
+find    = "            || !CannotRaise(e))"
+replace = "            || (columns.Count < 0 && !CannotRaise(e)))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
+expect  = "killed"
+
+# Only the casts that fit every value are safe.
+[[mutant]]
+id      = "scalar-predicate-narrowing-cast-pushed"
+file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
+find    = '''
+_ => false,
+        };
+
+    // A cast of a literal'''
+replace = '''
+_ => true,
+        };
+
+    // A cast of a literal'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
+expect  = "killed"
+
+# An empty subquery's NULL stands for a predicate that is not NULL over NULL.
+[[mutant]]
+id      = "scalar-predicate-empty-subquery-reads-null"
+file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
+find    = "(!e.Type.Nullable || OverNull(e, layers) is null)"
+replace = "(!e.Type.Nullable || OverNull(e, layers) is null or bool)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
+expect  = "killed"
+
+# A NOT NULL predicate read without replacing the join's NULL.
+[[mutant]]
+id      = "scalar-predicate-reader-keeps-the-pad"
+file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
+find    = '''
+return predicate.Type.Nullable
+                ? joined'''
+replace = '''
+return predicate.Type.Nullable || column >= 0
+                ? joined'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
+expect  = "killed"
+
+# The correlated join pads with the predicate's value, not the scalar's.
+[[mutant]]
+id      = "scalar-predicate-correlated-empty-value-kept"
+file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
+find    = "layer.EmptyValue ?? NullOf(c.Type)"
+replace = "NullOf(c.Type)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
+expect  = "killed"
+
+# Several scalars are joined onto one that always has a row.
+[[mutant]]
+id      = "scalar-predicate-joins-to-a-maybe-empty-scalar"
+file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
+find    = "scalars.First(c => AlwaysHasARow(Subquery(c)))"
+replace = "scalars.First(c => !AlwaysHasARow(Subquery(c)) || c == scalars[^1])"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
+expect  = "killed"
+
+# A scalar read elsewhere stays joined, so nothing is gained and its column must stay.
+[[mutant]]
+id      = "scalar-predicate-pushed-though-scalar-is-read"
+file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
+find    = "count != reads[scalar] && blocked.Add(scalar)"
+replace = "count > reads[scalar] && blocked.Add(scalar)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
+expect  = "killed"
+
+# A second join of one scalar, that nothing reads.
+[[mutant]]
+id      = "repeated-uncorrelated-scalar-joined-twice"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (map.ContainsKey(sq) || uncorrelatedSubqueries.Contains(sq))"
+replace = "if (map.ContainsKey(sq))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
 # SELECT * and the subquery columns (Plan/Resolver.cs)
 
 # SELECT * leaves out the counts a nullable NOT IN in WHERE layers...
