@@ -42,6 +42,13 @@ public class ReshardBroadcastJoinTests
         ["scalar_gathered"] = "SELECT y.k, SUM(y.v) AS v, SUM(y.n) AS n FROM (SELECT t.k, t.v, (SELECT COUNT(*) FROM o) AS n "
             + "FROM (SELECT k, v FROM o ORDER BY v DESC, k LIMIT 6) t) y GROUP BY y.k",
         ["scalar_unclaimed"] = "SELECT o.k, o.v, (SELECT COUNT(*) FROM o) AS n FROM o",
+        // a predicate on the outer rows alone runs below the join, whose stored rows stay where they arrive
+        ["scalar_prefiltered"] = "SELECT y.k, SUM(y.s) AS s, SUM(y.n) AS n FROM (SELECT x.k, x.s, (SELECT COUNT(*) FROM o) AS n "
+            + $"FROM {Sums} WHERE x.s <> 11) y WHERE y.k > 0 GROUP BY y.k",
+        ["scalar_unclaimed_prefiltered"] = "SELECT * FROM (SELECT o.k, o.v, (SELECT COUNT(*) FROM o) AS n FROM o) y WHERE y.k <> 1",
+        ["scalar_gathered_prefiltered"] = "SELECT * FROM (SELECT t.k, t.v, (SELECT COUNT(*) FROM o) AS n "
+            + "FROM (SELECT k, v FROM o ORDER BY v DESC, k LIMIT 6) t) y WHERE y.k > 4",
+        ["scalar_compared_prefiltered"] = "SELECT o.k, o.v FROM o WHERE o.k <> 1 AND o.v * 3 > (SELECT COUNT(*) FROM o)",
         // a correlated one is a hash join: both traces go by the key
         ["correlated"] = "SELECT y.s, SUM(y.k) AS k, SUM(y.n) AS n FROM (SELECT x.k, x.s, (SELECT SUM(w) FROM d WHERE d.id = x.s) AS n "
             + $"FROM {Sums}) y GROUP BY y.s",
@@ -177,6 +184,10 @@ public class ReshardBroadcastJoinTests
     [InlineData("two_scalars", typeof(ReshardPlacement.HashOfValue), 2)]
     [InlineData("scalar_gathered", typeof(ReshardPlacement.Worker0), 1)]
     [InlineData("scalar_unclaimed", typeof(ReshardPlacement.Arrival), 1)]
+    [InlineData("scalar_prefiltered", typeof(ReshardPlacement.HashOfValue), 1)]
+    [InlineData("scalar_unclaimed_prefiltered", typeof(ReshardPlacement.Arrival), 1)]
+    [InlineData("scalar_gathered_prefiltered", typeof(ReshardPlacement.Worker0), 1)]
+    [InlineData("scalar_compared_prefiltered", typeof(ReshardPlacement.Arrival), 1)]
     public void The_left_trace_is_placed_where_its_input_claims(string query, Type placement, int joins)
     {
         using var p = Compile(query, 3);
@@ -252,6 +263,7 @@ public class ReshardBroadcastJoinTests
     {
         ["scalar"] = "SELECT o.id, o.amt FROM o WHERE 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) > 2",
         ["scalar_filtered"] = "SELECT o.id FROM o WHERE o.k = 1 AND 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) > 2",
+        ["scalar_shown_filtered"] = "SELECT * FROM (SELECT o.id, o.k, 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) AS x FROM o) y WHERE y.k = 1",
         ["second_scalar"] = "SELECT o.id, (SELECT MAX(i.k) FROM i) AS m, 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) AS x FROM o",
         ["inner"] = "SELECT o.id, o.k, 12 / (o.amt + c.n - 4) AS x FROM o CROSS JOIN (SELECT COUNT(*) AS n FROM i) c",
         ["left"] = "SELECT o.id, o.k, 12 / (o.amt + i.id - 4) AS x FROM o LEFT JOIN i ON o.k = i.k",

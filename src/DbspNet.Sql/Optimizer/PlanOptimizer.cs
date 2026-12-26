@@ -14,7 +14,8 @@ namespace DbspNet.Sql.Optimizer;
 /// <item>
 /// <b>Predicate pushdown.</b> Filters are pushed as close to the scans as
 /// semantically safe — past projections (via expression substitution), into
-/// join inputs (per-conjunct, respecting outer-join restrictions), into
+/// join inputs (per-conjunct, respecting outer-join restrictions), below
+/// scalar subquery joins (conjuncts that cannot raise), into
 /// union branches, past Distinct, and into both sides of Difference.
 /// Adjacent filters merge. The win is smaller intermediate Z-sets in the
 /// stateful operators (join traces, aggregate multisets).
@@ -234,6 +235,12 @@ public static class PlanOptimizer
             case JoinPlan join:
                 return PushFilterPastJoin(filter.Predicate, join, memo);
 
+            case ScalarSubqueryJoinPlan scalars:
+                return PushFilterPastScalarJoin(filter, scalars.Input, input => scalars with { Input = input }, memo);
+
+            case CorrelatedScalarSubqueryJoinPlan scalar:
+                return PushFilterPastScalarJoin(filter, scalar.Input, input => scalar with { Input = input }, memo);
+
             case UnionAllPlan union:
                 var newBranches = new List<LogicalPlan>(union.Branches.Count);
                 foreach (var b in union.Branches)
@@ -365,6 +372,63 @@ public static class PlanOptimizer
 
         return new FilterPlan(newJoin, ExpressionRewriter.AndAll(keepAbove));
     }
+
+    /// <summary>
+    /// Moves the conjuncts of <paramref name="filter"/> that read only <paramref name="outer"/>'s columns below the
+    /// scalar subquery join on it (issue #165). The join stores its outer rows and, when a scalar moves, reads them
+    /// all again: now without the ones such a conjunct drops. It appends columns to each outer row, matched or not,
+    /// so the conjunct gives the same answer on both sides of it.
+    /// </summary>
+    /// <remarks>
+    /// Only conjuncts that cannot raise move, so no step fails that did not before. The reverse can happen: the rows
+    /// they drop no longer reach the other conjuncts, a correlation key or a scalar over no rows, and an error those
+    /// would raise is gone. SQL leaves that order open (docs/design-data-errors.md, "Evaluation order").
+    /// </remarks>
+    private static LogicalPlan PushFilterPastScalarJoin(
+        FilterPlan filter, LogicalPlan outer, Func<LogicalPlan, LogicalPlan> joinOver, Dictionary<LogicalPlan, LogicalPlan> memo)
+    {
+        var push = new List<ResolvedExpression>();
+        var keepAbove = new List<ResolvedExpression>();
+        foreach (var c in ExpressionRewriter.SplitAnd(filter.Predicate))
+        {
+            var columns = ExpressionRewriter.CollectColumnIndices(c);
+            var moves = ScalarPredicatePushdown.CannotRaise(c)
+                && columns.All(i => i < outer.Schema.Count)
+                && !ComputedByWhatMayRaise(outer, columns);
+            (moves ? push : keepAbove).Add(c);
+        }
+
+        if (push.Count == 0)
+        {
+            return filter;
+        }
+
+        var joined = joinOver(OptimizeNode(new FilterPlan(outer, ExpressionRewriter.AndAll(push)), memo));
+        return keepAbove.Count == 0 ? joined : new FilterPlan(joined, ExpressionRewriter.AndAll(keepAbove));
+    }
+
+    /// <summary>
+    /// Whether a projection a filter on <paramref name="plan"/> would be moved past computes one of
+    /// <paramref name="columns"/> by an expression that may raise. The filter then holds that expression, and may go
+    /// on below a join, to rows the projection never saw.
+    /// </summary>
+    private static bool ComputedByWhatMayRaise(LogicalPlan plan, HashSet<int> columns) => columns.Count > 0 && plan switch
+    {
+        ProjectPlan p => columns.Any(c => !ScalarPredicatePushdown.CannotRaise(p.Projections[c].Expression))
+            || ComputedByWhatMayRaise(
+                p.Input, columns.SelectMany(c => ExpressionRewriter.CollectColumnIndices(p.Projections[c].Expression)).ToHashSet()),
+        FilterPlan f => ComputedByWhatMayRaise(f.Input, columns),
+        DistinctPlan d => ComputedByWhatMayRaise(d.Input, columns),
+        CteScanPlan s => ComputedByWhatMayRaise(s.Cte.Plan, columns), // it may be inlined (RankTopK)
+        UnionAllPlan u => u.Branches.Any(b => ComputedByWhatMayRaise(b, columns)),
+        DifferencePlan d => ComputedByWhatMayRaise(d.Left, columns) || ComputedByWhatMayRaise(d.Right, columns),
+        JoinPlan j => ComputedByWhatMayRaise(j.Left, columns.Where(c => c < j.Left.Schema.Count).ToHashSet())
+            || ComputedByWhatMayRaise(
+                j.Right, columns.Where(c => c >= j.Left.Schema.Count).Select(c => c - j.Left.Schema.Count).ToHashSet()),
+        ScalarSubqueryJoinPlan s => ComputedByWhatMayRaise(s.Input, columns.Where(c => c < s.Input.Schema.Count).ToHashSet()),
+        CorrelatedScalarSubqueryJoinPlan s => ComputedByWhatMayRaise(s.Input, columns.Where(c => c < s.Input.Schema.Count).ToHashSet()),
+        _ => false,
+    };
 
     // ---------- Project simplification ----------
 

@@ -4261,14 +4261,15 @@ public static partial class PlanToCircuit
         return TryFoldScalarFilter(builder, top, inputPlan, stages, ctx);
     }
 
-    /// <summary>The filter and projection a scalar subquery's join runs itself.</summary>
+    /// <summary>The filter, if any, and projection a scalar subquery's join runs itself.</summary>
     private sealed record ScalarFold(
         Func<IReadOnlyList<object?>, bool> Filter, Func<IReadOnlyList<object?>, StructuralRow> Project, Schema OutSchema);
 
     /// <summary>
     /// A filter on a scalar subquery's join, then a projection that drops the scalar, run inside the join
     /// (<see cref="FilteredScalarJoinOp"/>, issue #165): a scalar that moves emits only the outer rows whose answer
-    /// changes, not all of them. With several scalars on the outer rows only the last join takes the filter, and
+    /// changes, not all of them. With no filter, as when the optimizer moved all of it below the join, a scalar that
+    /// moves emits nothing. With several scalars on the outer rows only the last join takes the filter, and
     /// a move of an earlier one still re-emits them. Not folded: a projection that reads the last scalar (every row
     /// really changes); the spine traces, which keep their own join; and, under signed inputs, a subquery whose rows
     /// may have negative weights, since the operator reads the scalar as one row of weight 1.
@@ -4285,7 +4286,6 @@ public static partial class PlanToCircuit
         var filters = stages.TakeWhile(st => st.Kind == LinearStageKind.Filter).Select(st => st.Predicate!).ToArray();
         if (!ScalarFilterFoldMode.Enabled
             || subquery is null
-            || filters.Length == 0
             || filters.Length == stages.Count
             || stages[filters.Length] is not { Reads: { } reads } map
             || reads.Contains(inputPlan.Schema.Count - 1)
