@@ -73,6 +73,10 @@ internal sealed class StarLeftJoinOp : IOperator, ISnapshotable, IIntrospectable
 
     private readonly StructuralRow?[] _matches;
 
+    // Errors of a residual, or of the output row's expressions: a fact row deleted as a dimension changes is
+    // expanded against the new dimensions at +1 and at -1.
+    private readonly DeferredResidualErrors<Z64> _errors = new();
+
     // The tuples the fact trace holds (a superset), or null: unknown (overflowed or restored).
     private HashSet<StructuralRow>? _tuples = [];
 
@@ -186,11 +190,12 @@ internal sealed class StarLeftJoinOp : IOperator, ISnapshotable, IIntrospectable
                 {
                     AffectedRows++;
                     Expand(output, r, tuple, w.Value, fresh: true, 0, 1);
-                    Expand(output, r, tuple, -w.Value, fresh: false, 0, 1);
+                    Expand(output, r, tuple, w.Value, fresh: false, 0, 1);
                 }
             }
         }
 
+        _errors.ThrowIfAny();
         var result = output.Build();
         _lastOutputSize = result.Count;
         _output.SetCurrent(result);
@@ -373,12 +378,38 @@ internal sealed class StarLeftJoinOp : IOperator, ISnapshotable, IIntrospectable
         return now;
     }
 
-    // g(r, D) times w into the output: member j's matches (or its pad), then the rest.
+    // g(r, D) times w into the output, or its retraction from the old dimensions (not fresh): member j's matches (or
+    // its pad), then the rest. `weight` is the product of the matches' weights so far. It must fit a long: more
+    // matches than that fail the step. w and the retraction's sign stay apart from it, since the output sums them
+    // exactly.
     private void Expand(ZSetBuilder<StructuralRow, Z64> output, StructuralRow r, StructuralRow tuple, long w, bool fresh, int j, long weight)
     {
         if (j == _members.Length)
         {
-            output.Add(_build(r, _matches), new Z64(w * weight));
+            StructuralRow row;
+            try
+            {
+                row = _build(r, _matches);
+            }
+            catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
+            {
+                _errors.Defer(new Expansion(r, [.. _matches], null), new Z64(w), new Z64(weight), e, negate: !fresh);
+                return;
+            }
+
+            if (fresh)
+            {
+                output.AddProduct(row, new Z64(w), new Z64(weight));
+            }
+            else if (w != long.MinValue)
+            {
+                output.AddProduct(row, new Z64(-w), new Z64(weight));
+            }
+            else
+            {
+                output.AddExact(row, -((Int128)w * weight));
+            }
+
             return;
         }
 
@@ -388,14 +419,14 @@ internal sealed class StarLeftJoinOp : IOperator, ISnapshotable, IIntrospectable
         {
             foreach (var (d, dw) in Group(j, key, fresh))
             {
-                if (m.Residual is { } residual && !residual(r, d))
+                if (m.Residual is { } residual && !Passes(residual, r, d, w, fresh, j, weight, dw.Value))
                 {
                     continue;
                 }
 
                 matched = true;
                 _matches[j] = d;
-                Expand(output, r, tuple, w, fresh, j + 1, weight * dw.Value);
+                Expand(output, r, tuple, w, fresh, j + 1, checked(weight * dw.Value));
             }
         }
 
@@ -403,6 +434,62 @@ internal sealed class StarLeftJoinOp : IOperator, ISnapshotable, IIntrospectable
         {
             _matches[j] = null;
             Expand(output, r, tuple, w, fresh, j + 1, weight);
+        }
+    }
+
+    private bool Passes(Func<StructuralRow, StructuralRow, bool> residual, StructuralRow r, StructuralRow d, long w, bool fresh, int j, long weight, long candidateWeight)
+    {
+        try
+        {
+            return residual(r, d);
+        }
+        catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
+        {
+            _errors.Defer(new Expansion(r, _matches[..j], d), new Z64(w), new Z64(checked(weight * candidateWeight)), e, negate: !fresh);
+            return false;
+        }
+    }
+
+    // What an error is raised for, by value: a fact row, the matches chosen for the members so far, and the
+    // dimension row whose residual raised (null: the output row).
+    private sealed class Expansion(StructuralRow fact, StructuralRow?[] matches, StructuralRow? candidate) : IEquatable<Expansion>
+    {
+        private readonly StructuralRow _fact = fact;
+        private readonly StructuralRow?[] _matches = matches;
+        private readonly StructuralRow? _candidate = candidate;
+
+        public bool Equals(Expansion? other)
+        {
+            if (other is null || !_fact.Equals(other._fact) || !Equals(_candidate, other._candidate)
+                || _matches.Length != other._matches.Length)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < _matches.Length; i++)
+            {
+                if (!Equals(_matches[i], other._matches[i]))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        public override bool Equals(object? obj) => Equals(obj as Expansion);
+
+        public override int GetHashCode()
+        {
+            var hash = default(HashCode);
+            hash.Add(_fact);
+            hash.Add(_candidate);
+            foreach (var match in _matches)
+            {
+                hash.Add(match);
+            }
+
+            return hash.ToHashCode();
         }
     }
 

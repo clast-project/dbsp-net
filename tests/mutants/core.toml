@@ -325,6 +325,59 @@ replace = "NullPadInto(builder, key, dlK);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalLeftJoinTests"
 expect  = "killed"
 
+# A projection folded into a LEFT join raises for a pair that cancels within the tick.
+[[mutant]]
+id      = "folded-projection-error-not-held"
+file    = "src/DbspNet.Core/Operators/Stateful/DeferredResidualErrors.cs"
+find    = '''
+            Defer((key, left, right), leftWeight, rightWeight, e);
+            return;'''
+replace = '''
+            throw;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "star-output-error-at-unit-weight"
+file    = "src/DbspNet.Core/Operators/Stateful/StarLeftJoinOp.cs"
+find    = "_errors.Defer(new Expansion(r, [.. _matches], null), new Z64(w), new Z64(weight), e, negate: !fresh);"
+replace = "_errors.Defer(new Expansion(r, [.. _matches], null), Z64.One, Z64.One, e);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "star-residual-error-at-unit-weight"
+file    = "src/DbspNet.Core/Operators/Stateful/StarLeftJoinOp.cs"
+find    = "_errors.Defer(new Expansion(r, _matches[..j], d), new Z64(w), new Z64(checked(weight * candidateWeight)), e, negate: !fresh);"
+replace = "_errors.Defer(new Expansion(r, _matches[..j], d), Z64.One, Z64.One, e);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+# Matches past a long wrap: to 0, which drops the row.
+[[mutant]]
+id      = "star-match-weights-wrap"
+file    = "src/DbspNet.Core/Operators/Stateful/StarLeftJoinOp.cs"
+find    = "Expand(output, r, tuple, w, fresh, j + 1, checked(weight * dw.Value));"
+replace = "Expand(output, r, tuple, w, fresh, j + 1, unchecked(weight * dw.Value));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "star-smallest-weight-not-retracted"
+file    = "src/DbspNet.Core/Operators/Stateful/StarLeftJoinOp.cs"
+find    = "output.AddExact(row, -((Int128)w * weight));"
+replace = "output.AddExact(row, (Int128)w * weight);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "star-errors-swallowed"
+file    = "src/DbspNet.Core/Operators/Stateful/StarLeftJoinOp.cs"
+find    = "_errors.ThrowIfAny();"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
 [[mutant]]
 id      = "filtered-scalar-join-scans-with-the-wrong-sign"
 file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
@@ -386,7 +439,7 @@ expect  = "killed"
 [[mutant]]
 id      = "left-join-residual-error-swallowed"
 file    = "src/DbspNet.Core/Operators/Stateful/IncrementalLeftJoinOp.cs"
-find    = "_residualErrors.ThrowIfAny();"
+find    = "_errors.ThrowIfAny();"
 replace = ""
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.IncrementalLeftJoinTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.RandomProgramFindingsTests|FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinResidualTests"
 expect  = "killed"
