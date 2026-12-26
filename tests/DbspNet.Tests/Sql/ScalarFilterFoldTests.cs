@@ -369,6 +369,45 @@ public class ScalarFilterFoldTests
         }
     }
 
+    /// <summary>Rows with a NULL correlation key add up with the others: only the sum must fit a long.</summary>
+    [Fact]
+    public void SignedInputs_NullKeysCancelKeyedRows()
+    {
+        SignedInputsMode.Enabled = true;
+        try
+        {
+            using var run = new Run(Program("SELECT 1 AS id, o.amt FROM o WHERE o.id + (SELECT COUNT(*) FROM i WHERE i.k = o.k) > 0"), 0);
+            Assert.Single(run.Folds);
+            List<(object?[], long)> o = [([1L, 1L, 5L], 1L << 62), ([2L, 1L, 5L], 1L << 62), ([3L, null, 5L], long.MinValue)];
+            Assert.Equal(string.Empty, run.Step(o, []));
+        }
+        finally
+        {
+            SignedInputsMode.Reset();
+        }
+    }
+
+    /// <summary>A value over no rows that raises is computed once, not for every key that has none yet.</summary>
+    [Fact]
+    public void AnEmptyValueThatRaises_IsComputedOnce()
+    {
+        using var run = new Run(Program(Cases["raise_empty"].Sql), 0);
+        var (thread, thrown) = (Environment.CurrentManagedThreadId, 0);
+        void Count(object? sender, System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs e) =>
+            thrown += e.Exception is DivideByZeroException && Environment.CurrentManagedThreadId == thread ? 1 : 0;
+        AppDomain.CurrentDomain.FirstChanceException += Count;
+        try
+        {
+            run.Step([], [.. Enumerable.Range(0, 100).Select(n => (new object?[] { (long)n, (long)n, 1L }, 1L))]);
+        }
+        finally
+        {
+            AppDomain.CurrentDomain.FirstChanceException -= Count;
+        }
+
+        Assert.InRange(thrown, 0, 1);
+    }
+
     /// <summary>Whatever reads the join, its rows and those of the operators after it have the block format that
     /// lets a bulk delta spill.</summary>
     [Theory]

@@ -352,8 +352,8 @@ expect  = "killed"
 [[mutant]]
 id      = "filtered-scalar-join-empty-value-is-null"
 file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
-find    = '''return _empty();'''
-replace = '''return null;'''
+find    = '''_emptyScalar = _empty();'''
+replace = '''_emptyScalar = null;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
 expect  = "killed"
 

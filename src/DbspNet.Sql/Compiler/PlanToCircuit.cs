@@ -2061,6 +2061,7 @@ public static partial class PlanToCircuit
         CompileContext ctx,
         Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> left,
         Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> right,
+        Stream<ZSet<StructuralRow, Z64>>? unkeyed,
         ScalarFold fold,
         int scalarColumn,
         Func<object?> empty,
@@ -2087,7 +2088,7 @@ public static partial class PlanToCircuit
                 var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
                 AttachDeltaFormat(output, fold.OutSchema);
                 builder.AddRawOperator(new FilteredScalarJoinOp(
-                    left, right, output, fold.Filter, fold.Project, leftShape.Value.Count, scalarColumn, empty,
+                    left, right, unkeyed, output, fold.Filter, fold.Project, leftShape.Value.Count, scalarColumn, empty,
                     Trace(blocks?.Left), Trace(blocks?.Right), leftCodec, rightCodec));
                 return output;
             },
@@ -5873,7 +5874,7 @@ public static partial class PlanToCircuit
         {
             // The projection may drop or move the outer partition's columns, so the output claims none.
             return EmitFilteredScalarJoin(
-                builder, ctx, outerIndexed, subqIndexed, fold, scalarColumn: 0, static () => null, leftCodec, rightCodec,
+                builder, ctx, outerIndexed, subqIndexed, unkeyed: null, fold, scalarColumn: 0, static () => null, leftCodec, rightCodec,
                 parallel ? BroadcastLeftPlacement(outerPartition) : null, parallel ? ReshardPlacement.OnEveryWorker : null,
                 (Schema.Empty, outerSchema), (Schema.Empty, subqSchema));
         }
@@ -6005,20 +6006,9 @@ public static partial class PlanToCircuit
 
         if (fold is not null)
         {
-            var kept = EmitFilteredScalarJoin(
-                builder, ctx, outerIndexed, innerIndexed, fold, scalarColumnIndex, empty, leftCodec, rightCodec,
+            return EmitFilteredScalarJoin(
+                builder, ctx, outerIndexed, innerIndexed, nullKeyOuter, fold, scalarColumnIndex, empty, leftCodec, rightCodec,
                 keyPlace, keyPlace, (keySchema, outerSchema), (keySchema, plan.Subquery.Schema));
-
-            // A NULL-key outer row matches nothing, so its scalar never moves: a plain filter and projection.
-            var unkeyed = builder.MapFilterRows<StructuralRow, StructuralRow, Z64>(nullKeyOuter, row =>
-            {
-                var padded = AppendColumn(codec, joinedSchema, row, empty());
-                return fold.Filter(padded) ? (true, fold.Project(padded)) : (false, null!);
-            });
-            AttachDeltaFormat(unkeyed, fold.OutSchema);
-            var either = builder.Union(kept, unkeyed);
-            AttachDeltaFormat(either, fold.OutSchema);
-            return either;
         }
 
         var matched = EmitLeftJoin(

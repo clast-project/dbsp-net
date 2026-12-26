@@ -32,6 +32,7 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
 
     private readonly Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> _leftIn;
     private readonly Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> _rightIn;
+    private readonly Stream<ZSet<StructuralRow, Z64>>? _unkeyed;
     private readonly Stream<ZSet<StructuralRow, Z64>> _output;
     private readonly Func<IReadOnlyList<object?>, bool> _filter;
     private readonly Func<IReadOnlyList<object?>, StructuralRow> _project;
@@ -43,16 +44,21 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
     private readonly IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64>? _rightCodec;
     private readonly DeferredResidualErrors<Z64> _errors = new();
     private readonly JoinedRow _row;
+    private object? _emptyScalar;
+    private bool _emptyKnown;
     private int _lastOutputSize;
 
+    /// <param name="unkeyed">Outer rows whose key holds a NULL. They match nothing, so their scalar is always
+    /// <paramref name="empty"/> and they are not kept, but their output adds up with that of the other rows.</param>
     /// <param name="filter">The predicate, over the outer row's columns and then the scalar.</param>
     /// <param name="project">The output row, over the same columns; it must not read the scalar.</param>
     /// <param name="outerColumns">Columns of an outer row.</param>
     /// <param name="scalarColumn">The scalar's column in a right row.</param>
-    /// <param name="empty">The scalar of an outer row whose key has no right row.</param>
+    /// <param name="empty">The scalar of an outer row whose key has no right row: always the same, so computed once.</param>
     public FilteredScalarJoinOp(
         Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> leftIn,
         Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> rightIn,
+        Stream<ZSet<StructuralRow, Z64>>? unkeyed,
         Stream<ZSet<StructuralRow, Z64>> output,
         Func<IReadOnlyList<object?>, bool> filter,
         Func<IReadOnlyList<object?>, StructuralRow> project,
@@ -66,6 +72,7 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
     {
         _leftIn = leftIn;
         _rightIn = rightIn;
+        _unkeyed = unkeyed;
         _output = output;
         _filter = filter;
         _project = project;
@@ -85,7 +92,8 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
     {
         var dl = _leftIn.Current;
         var dr = _rightIn.Current;
-        if (dl.IsEmpty && dr.IsEmpty)
+        var unkeyed = _unkeyed?.Current ?? ZSet<StructuralRow, Z64>.Empty;
+        if (dl.IsEmpty && dr.IsEmpty && unkeyed.IsEmpty)
         {
             _leftTrace.Idle();
             _rightTrace.Idle();
@@ -125,6 +133,15 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
             }
         }
 
+        foreach (var (row, w) in unkeyed)
+        {
+            _row.Set(row);
+            if (Passes(EmptyScalar(), w))
+            {
+                Emit(builder, w, Z64.One);
+            }
+        }
+
         _row.Clear();
         _errors.ThrowIfAny();
         var result = builder.Build();
@@ -152,14 +169,26 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
             throw new InvalidOperationException("internal: a scalar subquery's key holds something other than one row of weight 1");
         }
 
-        try
+        return EmptyScalar();
+    }
+
+    private object? EmptyScalar()
+    {
+        if (!_emptyKnown)
         {
-            return _empty();
+            try
+            {
+                _emptyScalar = _empty();
+            }
+            catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
+            {
+                _emptyScalar = new EmptyError(e);
+            }
+
+            _emptyKnown = true;
         }
-        catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
-        {
-            return new EmptyError(e);
-        }
+
+        return _emptyScalar;
     }
 
     /// <summary>The scalar over no rows, when computing it raises: an error of each outer row that reads it. It is a
