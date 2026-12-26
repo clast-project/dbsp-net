@@ -75,6 +75,17 @@ public class ScalarOuterPredicateTests
         Assert.Equal(1L, Assert.Single(p.Outputs["v"].CurrentView).Key[0]);
     }
 
+    /// <summary>A CTE's body is searched for such a column once, not once per path to it: here there are 2^40.</summary>
+    [Fact]
+    public async Task ACteReadOnManyPaths_IsSearchedOnce()
+    {
+        var ctes = Enumerable.Range(1, 40).Select(n => $"c{n} AS (SELECT id, k FROM c{n - 1} UNION ALL SELECT k AS id, id AS k FROM c{n - 1})");
+        var view = $"WITH c0 AS (SELECT id, k FROM o), {string.Join(", ", ctes)} SELECT x.id FROM c40 x WHERE x.k = 1 AND x.id > {Sum}";
+        var query = SqlProgram.Resolve(Program(view), Output).Views[0].Query;
+        var plan = await Task.Run(() => PlanOptimizer.Optimize(query)).WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal(1, Conjuncts(Nodes(plan).OfType<ScalarSubqueryJoinPlan>().Single().Input));
+    }
+
     /// <summary>The join keeps the rows that pass, and a scalar that moves reads only those, on each compile path.</summary>
     [Theory]
     [InlineData($"SELECT o.id FROM o WHERE o.k = 1 AND o.amt >= {Sum}", false)]

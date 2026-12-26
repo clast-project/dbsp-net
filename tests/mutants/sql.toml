@@ -1288,6 +1288,15 @@ replace = "&& (columns.Count >= 0 || !ComputedByWhatMayRaise(outer, columns));"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOuterPredicateTests"
 expect  = "killed"
 
+# A CTE body is searched again on every path to it.
+[[mutant]]
+id      = "scalar-join-raising-column-search-exponential"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "wanted.Where(seen.Add).ToList()"
+replace = "wanted.Where(c => seen.Add(c) || c >= 0).ToList()"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOuterPredicateTests"
+expect  = "killed"
+
 # What stays above the join is lost.
 [[mutant]]
 id      = "scalar-join-kept-predicate-dropped"

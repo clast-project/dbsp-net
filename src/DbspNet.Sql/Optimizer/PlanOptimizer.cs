@@ -412,23 +412,37 @@ public static class PlanOptimizer
     /// <paramref name="columns"/> by an expression that may raise. The filter then holds that expression, and may go
     /// on below a join, to rows the projection never saw.
     /// </summary>
-    private static bool ComputedByWhatMayRaise(LogicalPlan plan, HashSet<int> columns) => columns.Count > 0 && plan switch
+    private static bool ComputedByWhatMayRaise(LogicalPlan plan, IEnumerable<int> columns)
     {
-        ProjectPlan p => columns.Any(c => !ScalarPredicatePushdown.CannotRaise(p.Projections[c].Expression))
-            || ComputedByWhatMayRaise(
-                p.Input, columns.SelectMany(c => ExpressionRewriter.CollectColumnIndices(p.Projections[c].Expression)).ToHashSet()),
-        FilterPlan f => ComputedByWhatMayRaise(f.Input, columns),
-        DistinctPlan d => ComputedByWhatMayRaise(d.Input, columns),
-        CteScanPlan s => ComputedByWhatMayRaise(s.Cte.Plan, columns), // it may be inlined (RankTopK)
-        UnionAllPlan u => u.Branches.Any(b => ComputedByWhatMayRaise(b, columns)),
-        DifferencePlan d => ComputedByWhatMayRaise(d.Left, columns) || ComputedByWhatMayRaise(d.Right, columns),
-        JoinPlan j => ComputedByWhatMayRaise(j.Left, columns.Where(c => c < j.Left.Schema.Count).ToHashSet())
-            || ComputedByWhatMayRaise(
-                j.Right, columns.Where(c => c >= j.Left.Schema.Count).Select(c => c - j.Left.Schema.Count).ToHashSet()),
-        ScalarSubqueryJoinPlan s => ComputedByWhatMayRaise(s.Input, columns.Where(c => c < s.Input.Schema.Count).ToHashSet()),
-        CorrelatedScalarSubqueryJoinPlan s => ComputedByWhatMayRaise(s.Input, columns.Where(c => c < s.Input.Schema.Count).ToHashSet()),
-        _ => false,
-    };
+        // Each column of a node is followed once: a CTE's body can be reached by exponentially many paths.
+        var followed = new Dictionary<LogicalPlan, HashSet<int>>(ReferenceEqualityComparer.Instance);
+        return Any(plan, columns);
+
+        bool Any(LogicalPlan node, IEnumerable<int> wanted)
+        {
+            if (!followed.TryGetValue(node, out var seen))
+            {
+                followed[node] = seen = [];
+            }
+
+            var next = wanted.Where(seen.Add).ToList();
+            return next.Count > 0 && node switch
+            {
+                ProjectPlan p => next.Any(c => !ScalarPredicatePushdown.CannotRaise(p.Projections[c].Expression))
+                    || Any(p.Input, next.SelectMany(c => ExpressionRewriter.CollectColumnIndices(p.Projections[c].Expression))),
+                FilterPlan f => Any(f.Input, next),
+                DistinctPlan d => Any(d.Input, next),
+                CteScanPlan s => Any(s.Cte.Plan, next), // it may be inlined (RankTopK)
+                UnionAllPlan u => u.Branches.Any(b => Any(b, next)),
+                DifferencePlan d => Any(d.Left, next) || Any(d.Right, next),
+                JoinPlan j => Any(j.Left, next.Where(c => c < j.Left.Schema.Count))
+                    || Any(j.Right, next.Where(c => c >= j.Left.Schema.Count).Select(c => c - j.Left.Schema.Count)),
+                ScalarSubqueryJoinPlan s => Any(s.Input, next.Where(c => c < s.Input.Schema.Count)),
+                CorrelatedScalarSubqueryJoinPlan s => Any(s.Input, next.Where(c => c < s.Input.Schema.Count)),
+                _ => false,
+            };
+        }
+    }
 
     // ---------- Project simplification ----------
 
