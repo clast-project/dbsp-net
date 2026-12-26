@@ -4,11 +4,13 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using DbspNet.Core.Algebra;
+using DbspNet.Core.Collections;
 
 namespace DbspNet.Core.Operators.Stateful;
 
 /// <summary>
-/// The data errors a join's residual raised in one step, held until the step's pairs are summed.
+/// The data errors a join's residual, or a projection folded into the join, raised in one step, held until the
+/// step's pairs are summed.
 /// <para>
 /// An incremental join evaluates its residual on every pair its terms form (<c>dL ⋈ R'</c> and
 /// <c>L ⋈ dR</c>), and some of those pairs exist in neither the old state nor the new one: a left
@@ -54,6 +56,27 @@ internal sealed class DeferredResidualErrors<TWeight>
         _pending[pair] = found
             ? (TWeight.Add(held.Weight, weight), default, held.Error)
             : (weight, default, ExceptionDispatchInfo.Capture(error));
+    }
+
+    /// <summary>Add a pair's output row at the product of its weights, or hold the data error that building it raises
+    /// (a projection folded into the join, docs/design-bounded-memory.md §5.47). Only the build is guarded: an
+    /// overflow of the weights is not the row's error.</summary>
+    public void AddBuilt<TKey, TLeft, TRight, TOut>(
+        ZSetBuilder<TOut, TWeight> output, Func<TKey, TLeft, TRight, TOut> build, TKey key, TLeft left, TRight right, TWeight leftWeight, TWeight rightWeight)
+        where TOut : notnull
+    {
+        TOut row;
+        try
+        {
+            row = build(key, left, right);
+        }
+        catch (Exception e) when (IsDataError(e))
+        {
+            Defer((key, left, right), leftWeight, rightWeight, e);
+            return;
+        }
+
+        output.AddProduct(row, leftWeight, rightWeight);
     }
 
     /// <summary>At the end of the step's terms: rethrow the first held error whose pair has a non-zero

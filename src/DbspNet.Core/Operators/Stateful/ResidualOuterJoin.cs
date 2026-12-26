@@ -59,9 +59,18 @@ internal static class ResidualOuterJoin
         {
             foreach (var (rv, rw) in right)
             {
-                if (Passes(residual, key, lv, rv, lw, rw, errors))
+                if (!Passes(residual, key, lv, rv, lw, rw, errors))
+                {
+                    continue;
+                }
+
+                if (errors is null)
                 {
                     output.AddProduct(combine(key, lv, rv), lw, rw);
+                }
+                else
+                {
+                    errors.AddBuilt(output, combine, key, lv, rv, lw, rw);
                 }
             }
         }

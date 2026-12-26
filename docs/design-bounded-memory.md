@@ -3425,6 +3425,12 @@ never compiled twice. A folded output claims no partition (it may move the key c
 never did. The residual rewrite folds by projecting after it. `DBSPNET_JOIN_PROJECTION_FOLD=off` restores
 the two-row build. The plan shape changes, so checkpoints from before do not restore.
 
+**Corrected: its errors are held.** The fold runs the projection on every pair the join's terms form, before
+their weights cancel. A left row deleted in the tick that inserts a right row pairs with it at +1 and −1, and
+`12 / (o.amt + i.id - 4)` could fail a valid step on that pair. Such an error is now held with its weights
+(`DeferredResidualErrors`), as a residual's is, in the flat, blocked, residual, spine and star (§5.48) joins. The
+star also held none for its residuals. Tests: `FoldedProjectionErrorTests`.
+
 **A landmine found on the way.** The first build put `ctx.Codec` inside a lambda in
 `CompileLeftOuterJoin`. C# keeps one closure per scope, so every delegate the method made (the join's
 combine and pad among them) carried the compile context. The release planner (§5.10, `StreamRelease.

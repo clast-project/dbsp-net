@@ -30,6 +30,7 @@ internal sealed class SpineIncrementalLeftJoinOp<TKey, TLeft, TRight, TOut, TWei
     private readonly Stream<ZSet<TOut, TWeight>> _output;
     private readonly Func<TKey, TLeft, TRight, TOut> _joinCombine;
     private readonly Func<TKey, TLeft, TOut> _nullPadCombine;
+    private readonly DeferredResidualErrors<TWeight> _errors = new(); // of a projection folded into _joinCombine
     private readonly SpineIndexedZSetTrace<TKey, TLeft, TWeight> _leftTrace;
     private readonly SpineIndexedZSetTrace<TKey, TRight, TWeight> _rightTrace;
     private readonly IIndexedZSetTraceCodec<TKey, TLeft, TWeight>? _leftSnapshotCodec;
@@ -175,6 +176,7 @@ internal sealed class SpineIncrementalLeftJoinOp<TKey, TLeft, TRight, TOut, TWei
             }
         }
 
+        _errors.ThrowIfAny();
         _output.SetCurrent(builder.Build());
 
         _leftTrace.Integrate(dl);
@@ -232,7 +234,7 @@ internal sealed class SpineIncrementalLeftJoinOp<TKey, TLeft, TRight, TOut, TWei
         {
             foreach (var (rv, rw) in right)
             {
-                output.AddProduct(_joinCombine(key, lv, rv), lw, rw);
+                _errors.AddBuilt(output, _joinCombine, key, lv, rv, lw, rw);
             }
         }
     }
