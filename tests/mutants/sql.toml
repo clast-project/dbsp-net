@@ -1968,7 +1968,7 @@ expect  = "killed"
 [[mutant]]
 id      = "reshard-broadcast-inner-left-anywhere"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "broadcastRight ? BroadcastLeftPlacement(ctx.GetPartition(left), ctx.ArrivalSchema(left))"
+find    = "broadcastRight ? BroadcastLeftPlacement(ctx.GetPartition(left), ctx.Arrival(left))"
 replace = "broadcastRight ? ReshardPlacement.Anywhere"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests.A_resharded_run"
 expect  = "killed"
@@ -1986,11 +1986,11 @@ expect  = "killed"
 id      = "reshard-broadcast-gathered-left-anywhere"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
 find    = '''
-    private static ReshardPlacement BroadcastLeftPlacement(PartitionInfo input, Schema? arrival)
+    private static ReshardPlacement BroadcastLeftPlacement(PartitionInfo input, Func<StructuralRow, int>? arrival)
     {
         if (input.Gathered)'''
 replace = '''
-    private static ReshardPlacement BroadcastLeftPlacement(PartitionInfo input, Schema? arrival)
+    private static ReshardPlacement BroadcastLeftPlacement(PartitionInfo input, Func<StructuralRow, int>? arrival)
     {
         if (input.Gathered && Environment.ProcessorCount < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests.A_resharded_run"
@@ -2011,6 +2011,71 @@ id      = "reshard-star-fact-anywhere"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.StarJoin.cs"
 find    = "workers <= 1 ? null : factPlacement, factCodec"
 replace = "workers <= 1 ? null : ReshardPlacement.Anywhere, factCodec"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+# Where rows arrive is carried through each operator that keeps them in place, and to the views that read a view.
+[[mutant]]
+id      = "reshard-arrival-lost-by-filter"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "ctx.SetArrival(result, ctx.Arrival(input));"
+replace = "_ = input;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "reshard-arrival-lost-by-inner-join"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "ctx.SetArrival(joined, ctx.Arrival(left));"
+replace = "_ = left;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "reshard-arrival-lost-by-left-join"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "ctx.SetArrival(result, leftArrival);"
+replace = "_ = leftArrival;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "reshard-arrival-lost-by-scalar-join"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "ctx.SetArrival(joined, outerArrival);"
+replace = "_ = outerArrival;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "reshard-arrival-lost-by-star"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.StarJoin.cs"
+find    = "ctx.SetArrival(result, arrival);"
+replace = "_ = arrival;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "reshard-arrival-lost-by-view"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "ctx.SetArrival(viewStream, hash);"
+replace = "_ = hash;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "reshard-arrival-of-view-ignores-its-partition"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "viewArrivals.Add((stream, ArrivalOf(ctx.GetPartition(stream), ctx.Arrival(stream))));"
+replace = "viewArrivals.Add((stream, ctx.Arrival(stream)));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "reshard-star-gathered-fact-anywhere"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.StarJoin.cs"
+find    = "projects && !factPartition.Gathered ? null"
+replace = "projects ? null"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
 expect  = "killed"
 

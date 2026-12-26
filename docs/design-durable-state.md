@@ -402,7 +402,7 @@ a later delete goes where the table's split sends it. If the row is elsewhere, i
 the delete with weight −1 on another worker. When the right side moves, both are joined again, and an expression
 above the join that raises for that row fails a valid step (`12 / (o.amt + (SELECT COUNT(*) FROM i))`). So such a
 row goes where it would arrive today: `ReshardPlacement.Arrival`, the hash of the whole table row, which
-is also in the leading columns after a broadcast join or a filter. A star join's fact rows go the same way. It does not check where rows were: the old
+is also in the leading columns after a broadcast join or a filter. A star join's fact rows go the same way, and so do rows read from another view of the program: the view's own claim does not cross to its readers, but where its rows arrive does. It does not check where rows were: the old
 placement was valid, and moving them brings a row and its delete together again.
 
 **Still open:** a projection below the join drops columns that hash needs, and those rows are still placed as linear

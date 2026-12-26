@@ -7,6 +7,7 @@
 // such group. Required: every shape below equals the serial program after a change of the worker count.
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Stateful;
 using DbspNet.Persistence;
 using DbspNet.Persistence.IO;
 using DbspNet.Sql.Compiler;
@@ -257,7 +258,33 @@ public class ReshardBroadcastJoinTests
         // two LEFT joins to small tables are one star join, which keeps the rows of o itself
         ["star"] = "SELECT o.id, 12 / (o.amt + i.id - 4) AS x, j.id AS j FROM o LEFT JOIN i ON o.k = i.k LEFT JOIN i j ON o.amt = j.k",
         ["star_filtered"] = "SELECT o.id, 12 / (o.amt + i.id - 4) AS x, j.id AS j FROM (SELECT * FROM o WHERE k = 1) o LEFT JOIN i ON o.k = i.k LEFT JOIN i j ON o.amt = j.k",
+        // the chain fused into the star projects, but its input is gathered on worker 0
+        ["star_gathered"] = "SELECT o.id, 12 / (o.amt + i.id - 4) AS x, j.id AS j FROM (SELECT id, k, amt + 0 AS amt FROM (SELECT * FROM o ORDER BY id LIMIT 100) t) o "
+            + "LEFT JOIN i ON o.k = i.k LEFT JOIN i j ON o.amt = j.k",
+        // a second join over the output of a first
+        ["star_scalar"] = "SELECT o.id, o.k, o.amt, i.id AS i1, i.k AS i2, j.id AS j1, j.k AS j2, 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) AS x "
+            + "FROM o LEFT JOIN i ON o.k = i.k LEFT JOIN i j ON o.amt = j.k",
+        ["left_scalar"] = "SELECT o.id, o.k, o.amt, i.id AS i1, i.k AS i2, 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) AS x FROM o LEFT JOIN i ON o.k = i.k",
+        ["left_filter_scalar"] = "SELECT o.id, o.k, o.amt, i.id AS i1, i.k AS i2, 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) AS x "
+            + "FROM o LEFT JOIN i ON o.k = i.k WHERE COALESCE(i.k, 1) > 0",
+        ["inner_scalar"] = "SELECT o.id, o.k, o.amt, c.n, 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) AS x "
+            + "FROM o CROSS JOIN (SELECT MIN(k) AS n FROM i) c WHERE o.k + c.n > 0",
+        // over another view, whose rows sit where its table, its GROUP BY or its LIMIT puts them
+        ["view_filtered"] = "SELECT f.id, 12 / (f.amt + (SELECT COUNT(*) FROM i) - 4) AS x FROM f",
+        ["view_grouped"] = "SELECT f.id, 12 / (f.amt + (SELECT COUNT(*) FROM i) - 4) AS x FROM f",
+        ["view_gathered"] = "SELECT f.id, 12 / (f.amt + (SELECT COUNT(*) FROM i) - 4) AS x FROM f",
     };
+
+    private static string FeedingView(string query) => "CREATE VIEW f AS " + query switch
+    {
+        "view_grouped" => "SELECT id, k, SUM(amt) AS amt FROM o GROUP BY id, k",
+        "view_gathered" => "SELECT * FROM o ORDER BY id LIMIT 100",
+        _ => "SELECT * FROM o WHERE k = 1",
+    };
+
+    // The stored rows a broadcast join pairs with its right side.
+    private static bool IsBroadcastLeft(ReshardSpec spec, ReshardFile file) =>
+        (file.Name == "left.arrows" && IsBroadcastJoin(spec)) || file.Name == StarLeftJoinOp.FactFileName;
 
     public static TheoryData<string, bool, bool> RaisingCases()
     {
@@ -269,7 +296,7 @@ public class ReshardBroadcastJoinTests
 
             // A projection folded into a LEFT join raises for a pair that cancels within the tick, re-shard or
             // not, serial too: another defect.
-            if (query is not ("left" or "star" or "star_filtered"))
+            if (query is not ("left" or "star" or "star_filtered" or "star_gathered"))
             {
                 data.Add(query, true, false);
             }
@@ -289,6 +316,7 @@ public class ReshardBroadcastJoinTests
         [
             "CREATE TABLE o (id BIGINT NOT NULL, k BIGINT, amt BIGINT)",
             "CREATE TABLE i (id BIGINT NOT NULL, k BIGINT)",
+            FeedingView(query),
             "CREATE VIEW v AS " + Raising[query],
         ];
         ParallelCompiledProgram Program(int workers)
@@ -306,7 +334,9 @@ public class ReshardBroadcastJoinTests
         var fs = new InMemoryTableFileSystem();
         using (var producer = Program(2))
         {
-            Assert.Contains(producer.ReshardSpecs.Values.SelectMany(s => s.Files), f => f.Placement is ReshardPlacement.Arrival);
+            var lefts = producer.ReshardSpecs.Values.SelectMany(s => s.Files.Where(f => IsBroadcastLeft(s, f))).ToList();
+            Assert.NotEmpty(lefts);
+            Assert.DoesNotContain(lefts, f => f.Placement is ReshardPlacement.Linear);
             Assert.Equal(
                 query.StartsWith("star", StringComparison.Ordinal) ? 1 : 0,
                 producer.ReshardSpecs.Values.Count(s => s.OperatorType.StartsWith("StarLeftJoinOp", StringComparison.Ordinal)));
@@ -325,7 +355,7 @@ public class ReshardBroadcastJoinTests
                 kv => kv.Value with
                 {
                     Files = kv.Value.Files
-                        .Select(f => f is IndexedReshardFile { Placement: ReshardPlacement.Arrival } left ? left with { Placement = ReshardPlacement.Anywhere } : f)
+                        .Select(f => f is IndexedReshardFile left && IsBroadcastLeft(kv.Value, f) ? left with { Placement = ReshardPlacement.Anywhere } : f)
                         .ToList(),
                 });
             await ParallelReshard.RewriteAsync(fs, new ParallelCompiledProgram(four.Circuit, four.Inputs, four.Outputs, anywhere));
