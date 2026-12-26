@@ -219,7 +219,22 @@ internal static class ScalarCompareJoinCheck
         return true;
     }
 
+    // A prototype replaces the plain join, so it needs the engine's own fold (FilteredScalarJoinOp) off; "today" is
+    // the engine as it is.
     private static string? Problem(Case c, List<Tick> ticks, int w, string how)
+    {
+        ScalarFilterFoldMode.Enabled = how == "";
+        try
+        {
+            return ProblemCore(c, ticks, w, how);
+        }
+        finally
+        {
+            ScalarFilterFoldMode.Enabled = true;
+        }
+    }
+
+    private static string? ProblemCore(Case c, List<Tick> ticks, int w, string how)
     {
         var (sql, outputs) = (Sql(c.Where, c.Column), Outputs);
         CompiledProgram? serial = null;

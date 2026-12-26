@@ -1,0 +1,384 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Collections;
+using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
+using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Stateful.Blocks;
+
+namespace DbspNet.Core.Operators.Stateful;
+
+/// <summary>
+/// A scalar subquery's LEFT join with the filter and projection above it, for a projection that does not read
+/// the scalar (<c>o.amt &gt; (SELECT SUM(i.qty) FROM i)</c>, issue #165). When a key's scalar moves, the join alone
+/// retracts and re-inserts every outer row of the key, and the filter then drops or cancels nearly all of them.
+/// This operator reads those rows, tests each against the old and the new scalar, and emits only the ones whose
+/// answer differs. A move still reads the key's whole outer side, but builds no row for it.
+/// </summary>
+/// <remarks>
+/// <para>State and its files are those of <see cref="IncrementalLeftJoinOp{TKey,TLeft,TRight,TOut,TWeight}"/>.</para>
+/// <para><b>One scalar per key.</b> The right side holds at most one row per key, of weight 1. The compiler folds
+/// only where that is certain; a step that finds otherwise fails.</para>
+/// <para><b>Errors.</b> A step must fail only for a pair (outer row, scalar) in its new state, but the scan also meets
+/// others: a row deleted in this tick, or an insert and its delete in two unmerged runs. Their weights cancel, so
+/// a data error is held with its weight (<see cref="DeferredResidualErrors{TWeight}"/>) and raised only if they
+/// do not. That holds for the filter, for the projection of a row that passes, and for the scalar of an outer row
+/// with no subquery row, which is computed only for such a row.</para>
+/// </remarks>
+internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospectable
+{
+    private const string LeftTraceFile = "left.arrows";
+    private const string RightTraceFile = "right.arrows";
+
+    private readonly Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> _leftIn;
+    private readonly Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> _rightIn;
+    private readonly Stream<ZSet<StructuralRow, Z64>>? _unkeyed;
+    private readonly Stream<ZSet<StructuralRow, Z64>> _output;
+    private readonly Func<IReadOnlyList<object?>, bool> _filter;
+    private readonly Func<IReadOnlyList<object?>, StructuralRow> _project;
+    private readonly int _scalarColumn;
+    private readonly Func<object?> _empty;
+    private readonly IGroupTrace<StructuralRow, StructuralRow, Z64> _leftTrace;
+    private readonly IGroupTrace<StructuralRow, StructuralRow, Z64> _rightTrace;
+    private readonly IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64>? _leftCodec;
+    private readonly IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64>? _rightCodec;
+    private readonly DeferredResidualErrors<Z64> _errors = new();
+    private readonly JoinedRow _row;
+    private object? _emptyScalar;
+    private bool _emptyKnown;
+    private int _lastOutputSize;
+
+    /// <param name="unkeyed">Outer rows whose key holds a NULL. They match nothing, so their scalar is always
+    /// <paramref name="empty"/> and they are not kept, but their output adds up with that of the other rows.</param>
+    /// <param name="filter">The predicate, over the outer row's columns and then the scalar.</param>
+    /// <param name="project">The output row, over the same columns; it must not read the scalar.</param>
+    /// <param name="outerColumns">Columns of an outer row.</param>
+    /// <param name="scalarColumn">The scalar's column in a right row.</param>
+    /// <param name="empty">The scalar of an outer row whose key has no right row: always the same, so computed once.</param>
+    public FilteredScalarJoinOp(
+        Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> leftIn,
+        Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> rightIn,
+        Stream<ZSet<StructuralRow, Z64>>? unkeyed,
+        Stream<ZSet<StructuralRow, Z64>> output,
+        Func<IReadOnlyList<object?>, bool> filter,
+        Func<IReadOnlyList<object?>, StructuralRow> project,
+        int outerColumns,
+        int scalarColumn,
+        Func<object?> empty,
+        IGroupTrace<StructuralRow, StructuralRow, Z64> leftTrace,
+        IGroupTrace<StructuralRow, StructuralRow, Z64> rightTrace,
+        IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64>? leftCodec,
+        IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64>? rightCodec)
+    {
+        _leftIn = leftIn;
+        _rightIn = rightIn;
+        _unkeyed = unkeyed;
+        _output = output;
+        _filter = filter;
+        _project = project;
+        _scalarColumn = scalarColumn;
+        _empty = empty;
+        _leftTrace = leftTrace;
+        _rightTrace = rightTrace;
+        _leftCodec = leftCodec;
+        _rightCodec = rightCodec;
+        _row = new JoinedRow(outerColumns);
+    }
+
+    /// <summary>Outer rows read because a scalar moved (tests).</summary>
+    internal long ScannedRows { get; private set; }
+
+    public void Step()
+    {
+        var dl = _leftIn.Current;
+        var dr = _rightIn.Current;
+        var unkeyed = _unkeyed?.Current ?? ZSet<StructuralRow, Z64>.Empty;
+        if (dl.IsEmpty && dr.IsEmpty && unkeyed.IsEmpty)
+        {
+            _leftTrace.Idle();
+            _rightTrace.Idle();
+            _output.SetCurrent(ZSet<StructuralRow, Z64>.Empty);
+            return;
+        }
+
+        var builder = DeltaSpill.Rows(_output.DeltaFormat, _lastOutputSize);
+        foreach (var (key, dlK, drK) in TouchedKeys.Of(dl, dr))
+        {
+            var oldR = _rightTrace.GroupFor(key);
+            var was = ScalarOf(oldR);
+            var now = drK.IsEmpty ? was : ScalarOf(oldR + drK);
+            if (!Equals(was, now))
+            {
+                var scan = new Scan(this, was, now, builder);
+                if (_leftTrace is BlockedGroupTrace blocked)
+                {
+                    blocked.Trace.Probe(key, ref scan);
+                }
+                else
+                {
+                    foreach (var (row, w) in _leftTrace.GroupFor(key))
+                    {
+                        scan.Row(row, w);
+                    }
+                }
+            }
+
+            foreach (var (row, w) in dlK)
+            {
+                _row.Set(row);
+                if (Passes(now, w))
+                {
+                    Emit(builder, w, Z64.One);
+                }
+            }
+        }
+
+        foreach (var (row, w) in unkeyed)
+        {
+            _row.Set(row);
+            if (Passes(EmptyScalar(), w))
+            {
+                Emit(builder, w, Z64.One);
+            }
+        }
+
+        _row.Clear();
+        _errors.ThrowIfAny();
+        var result = builder.Build();
+        _lastOutputSize = result.Count;
+        _output.SetCurrent(result);
+        _leftTrace.Integrate(dl);
+        _rightTrace.Integrate(dr);
+    }
+
+    private object? ScalarOf(ZSet<StructuralRow, Z64> group)
+    {
+        if (!group.IsEmpty)
+        {
+            if (group.Count == 1)
+            {
+                foreach (var (row, w) in group)
+                {
+                    if (w.Value == 1)
+                    {
+                        return row[_scalarColumn];
+                    }
+                }
+            }
+
+            throw new InvalidOperationException("internal: a scalar subquery's key holds something other than one row of weight 1");
+        }
+
+        return EmptyScalar();
+    }
+
+    private object? EmptyScalar()
+    {
+        if (!_emptyKnown)
+        {
+            try
+            {
+                _emptyScalar = _empty();
+            }
+            catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
+            {
+                _emptyScalar = new EmptyError(e);
+            }
+
+            _emptyKnown = true;
+        }
+
+        return _emptyScalar;
+    }
+
+    /// <summary>The scalar over no rows, when computing it raises: an error of each outer row that reads it. It is a
+    /// closed expression, so there is one such error, and all are equal.</summary>
+    private sealed class EmptyError(Exception error)
+    {
+        public Exception Error { get; } = error;
+
+        public override bool Equals(object? obj) => obj is EmptyError;
+
+        public override int GetHashCode() => 1;
+    }
+
+    // Whether the current outer row passes with this scalar.
+    private bool Passes(object? scalar, Z64 weight)
+    {
+        _row.Scalar = scalar;
+        if (scalar is EmptyError empty)
+        {
+            _errors.Defer((_row.Outer, scalar), weight, Z64.One, empty.Error);
+            return false;
+        }
+
+        try
+        {
+            return _filter(_row);
+        }
+        catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
+        {
+            _errors.Defer((_row.Outer, scalar), weight, Z64.One, e);
+            return false;
+        }
+    }
+
+    // The sign is apart from the weight: a retracted weight may not fit a long negated, where the sum over the rows
+    // that project alike does.
+    private void Emit(ZSetBuilder<StructuralRow, Z64> output, Z64 weight, Z64 sign)
+    {
+        StructuralRow projected;
+        try
+        {
+            projected = _project(_row);
+        }
+        catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
+        {
+            // Named by the outer row alone: its emitted weights sum to the change in what the view holds.
+            _errors.Defer(_row.Outer, weight, sign, e);
+            return;
+        }
+
+        output.AddProduct(projected, weight, sign);
+    }
+
+    // The old outer rows of a key whose scalar moved, level by level: the terms of a row that cancelled across
+    // levels cancel in the output too.
+    private readonly struct Scan(FilteredScalarJoinOp op, object? was, object? now, ZSetBuilder<StructuralRow, Z64> output) : ITraceVisitor
+    {
+        public void Row(StructuralRow value, Z64 weight)
+        {
+            op._row.Set(value);
+            Visit(weight);
+        }
+
+        public void Entry(ITraceBlock block, int index, Z64 weight)
+        {
+            op._row.Set(block, index);
+            Visit(weight);
+        }
+
+        private void Visit(Z64 weight)
+        {
+            op.ScannedRows++;
+            var before = op.Passes(was, weight);
+            var after = op.Passes(now, weight);
+            if (before != after)
+            {
+                op.Emit(output, weight, after ? Z64.One : new Z64(-1));
+            }
+        }
+    }
+
+    /// <summary>An outer row's cells and then the scalar. A block entry's cells are decoded as they are read, once.</summary>
+    private sealed class JoinedRow(int outer) : IReadOnlyList<object?>
+    {
+        private readonly object?[] _cells = new object?[outer];
+        private readonly bool[] _read = new bool[outer];
+        private StructuralRow? _row;
+        private ITraceBlock? _block;
+        private int _index;
+
+        public object? Scalar { get; set; }
+
+        public int Count => outer + 1;
+
+        /// <summary>The outer row on its own.</summary>
+        public StructuralRow Outer => _row ?? _block!.Value(_index);
+
+        public void Set(StructuralRow row)
+        {
+            _row = row;
+            _block = null;
+        }
+
+        public void Set(ITraceBlock block, int index)
+        {
+            _row = null;
+            _block = block;
+            _index = index;
+            Array.Clear(_read);
+        }
+
+        /// <summary>Hold no row, block or cell between steps.</summary>
+        public void Clear()
+        {
+            _row = null;
+            _block = null;
+            Scalar = null;
+            Array.Clear(_cells);
+        }
+
+        public object? this[int i]
+        {
+            get
+            {
+                if (i == outer)
+                {
+                    return Scalar;
+                }
+
+                if (_row is { } row)
+                {
+                    return row[i];
+                }
+
+                if (!_read[i])
+                {
+                    _cells[i] = _block!.ValueCell(_index, i);
+                    _read[i] = true;
+                }
+
+                return _cells[i];
+            }
+        }
+
+        public IEnumerator<object?> GetEnumerator()
+        {
+            for (var i = 0; i < Count; i++)
+            {
+                yield return this[i];
+            }
+        }
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    public string MetricName => "FilteredScalarJoin";
+
+    public long RetainedRows => _leftTrace.GroupCount + _rightTrace.GroupCount;
+
+    /// <summary>The resident-bytes estimate (docs/design-memory-limits.md, D4).</summary>
+    public MemoryEstimate Memory => _leftTrace.Memory + _rightTrace.Memory;
+
+    public long LastOutputRows => _output.LastCount;
+
+    public long? GcFrontier => null;
+
+    public long GcDroppedTotal => 0;
+
+    public string SchemaFingerprint =>
+        $"left={_leftCodec?.SchemaFingerprint ?? ""};right={_rightCodec?.SchemaFingerprint ?? ""}";
+
+    public async ValueTask SaveAsync(ISnapshotWriter writer, CancellationToken cancellationToken = default)
+    {
+        if (_leftCodec is null || _rightCodec is null)
+        {
+            throw new NotSupportedException("FilteredScalarJoinOp was constructed without snapshot codecs.");
+        }
+
+        await _leftTrace.SaveAsync(_leftCodec, writer, LeftTraceFile, cancellationToken).ConfigureAwait(false);
+        await _rightTrace.SaveAsync(_rightCodec, writer, RightTraceFile, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async ValueTask LoadAsync(ISnapshotReader reader, CancellationToken cancellationToken = default)
+    {
+        if (_leftCodec is null || _rightCodec is null)
+        {
+            throw new NotSupportedException("FilteredScalarJoinOp was constructed without snapshot codecs.");
+        }
+
+        await _leftTrace.LoadAsync(_leftCodec, reader, LeftTraceFile, cancellationToken).ConfigureAwait(false);
+        await _rightTrace.LoadAsync(_rightCodec, reader, RightTraceFile, cancellationToken).ConfigureAwait(false);
+    }
+}

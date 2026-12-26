@@ -2054,6 +2054,48 @@ public static partial class PlanToCircuit
             IZ("right.arrows", rightReshard, rightCodec));
     }
 
+    /// <summary>A scalar subquery's LEFT join with <paramref name="fold"/> inside: the traces, files and placement
+    /// of the join <see cref="EmitLeftJoin"/> would emit.</summary>
+    private static Stream<ZSet<StructuralRow, Z64>> EmitFilteredScalarJoin(
+        CircuitBuilder builder,
+        CompileContext ctx,
+        Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> left,
+        Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> right,
+        Stream<ZSet<StructuralRow, Z64>>? unkeyed,
+        ScalarFold fold,
+        int scalarColumn,
+        Func<object?> empty,
+        IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64>? leftCodec,
+        IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64>? rightCodec,
+        ReshardPlacement? leftReshard,
+        ReshardPlacement? rightReshard,
+        (Schema Key, Schema Value) leftShape,
+        (Schema Key, Schema Value) rightShape)
+    {
+        var blocks = OuterBlockFormats(ctx, leftShape, rightShape);
+        if (blocks is ({ } leftFormat, { } rightFormat))
+        {
+            AttachIndexedDeltaFormat(left, leftFormat);
+            AttachIndexedDeltaFormat(right, rightFormat);
+        }
+
+        static IGroupTrace<StructuralRow, StructuralRow, Z64> Trace(ITraceBlockFormat? format) =>
+            format is null ? new ManagedGroupTrace<StructuralRow, StructuralRow, Z64>() : new BlockedGroupTrace(format);
+        return Recorded(
+            builder, ctx,
+            () =>
+            {
+                var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
+                AttachDeltaFormat(output, fold.OutSchema);
+                builder.AddRawOperator(new FilteredScalarJoinOp(
+                    left, right, unkeyed, output, fold.Filter, fold.Project, leftShape.Value.Count, scalarColumn, empty,
+                    Trace(blocks?.Left), Trace(blocks?.Right), leftCodec, rightCodec));
+                return output;
+            },
+            IZ("left.arrows", leftReshard, leftCodec),
+            IZ("right.arrows", rightReshard, rightCodec));
+    }
+
     private static Stream<ZSet<StructuralRow, Z64>> EmitFullJoin(
         CircuitBuilder builder,
         CompileContext ctx,
@@ -3803,7 +3845,11 @@ public static partial class PlanToCircuit
         LinearStageKind Kind,
         Func<IReadOnlyList<object?>, bool>? Predicate,
         Func<IReadOnlyList<object?>, object?>[]? Delegates,
-        Schema? OutSchema);
+        Schema? OutSchema)
+    {
+        /// <summary>The input columns a <see cref="LinearStageKind.Map"/> reads.</summary>
+        public HashSet<int>? Reads { get; init; }
+    }
 
     /// <summary>
     /// Compiles a maximal run of consecutive <see cref="FilterPlan"/> /
@@ -3831,11 +3877,10 @@ public static partial class PlanToCircuit
         var (inputPlan, stages) = CollectLinearStages(plan, ctx);
         var hasMap = stages.Exists(st => st.Kind == LinearStageKind.Map);
         Stream<ZSet<StructuralRow, Z64>> input;
-        if (TryFoldJoinProjection(builder, plan, inputPlan, stages, ctx) is { } folded)
+        if (TryFoldIntoJoin(builder, plan, inputPlan, stages, ctx) is { } folded)
         {
             // The join built the first projection's rows; the rest of the chain runs as before.
             input = folded;
-            stages.RemoveAt(0);
             if (stages.Count == 0)
             {
                 return input;
@@ -3948,7 +3993,10 @@ public static partial class PlanToCircuit
                     delegates[i] = ExpressionCompiler.CompileScalar(p.Projections[i].Expression);
                 }
 
-                stages.Add(new LinearStage(LinearStageKind.Map, null, delegates, p.Schema));
+                stages.Add(new LinearStage(LinearStageKind.Map, null, delegates, p.Schema)
+                {
+                    Reads = [.. p.Projections.SelectMany(i => DbspNet.Sql.Optimizer.ExpressionRewriter.CollectColumnIndices(i.Expression))],
+                });
                 node = p.Input;
             }
             else
@@ -4125,10 +4173,9 @@ public static partial class PlanToCircuit
         {
             var (inputPlan, stages) = CollectLinearStages(plan, ctx);
             projects = stages.Exists(st => st.Kind == LinearStageKind.Map);
-            if (TryFoldJoinProjection(builder, plan, inputPlan, stages, ctx) is { } folded)
+            if (TryFoldIntoJoin(builder, plan, inputPlan, stages, ctx) is { } folded)
             {
                 input = folded;
-                stages.RemoveAt(0);
             }
             else
             {
@@ -4153,6 +4200,66 @@ public static partial class PlanToCircuit
         return (input, pre, projects);
     }
 
+    /// <summary>Compile the join <paramref name="inputPlan"/> with the first of the <paramref name="stages"/>
+    /// above it inside, and remove those; null, with the stages unchanged, when it takes none.</summary>
+    private static Stream<ZSet<StructuralRow, Z64>>? TryFoldIntoJoin(
+        CircuitBuilder builder, LogicalPlan top, LogicalPlan inputPlan, List<LinearStage> stages, CompileContext ctx)
+    {
+        if (TryFoldJoinProjection(builder, top, inputPlan, stages, ctx) is { } joined)
+        {
+            stages.RemoveAt(0);
+            return joined;
+        }
+
+        return TryFoldScalarFilter(builder, top, inputPlan, stages, ctx);
+    }
+
+    /// <summary>The filter and projection a scalar subquery's join runs itself.</summary>
+    private sealed record ScalarFold(
+        Func<IReadOnlyList<object?>, bool> Filter, Func<IReadOnlyList<object?>, StructuralRow> Project, Schema OutSchema);
+
+    /// <summary>
+    /// A filter on a scalar subquery's join, then a projection that drops the scalar, run inside the join
+    /// (<see cref="FilteredScalarJoinOp"/>, issue #165): a scalar that moves emits only the outer rows whose answer
+    /// changes, not all of them. With several scalars on the outer rows only the last join takes the filter, and
+    /// a move of an earlier one still re-emits them. Not folded: a projection that reads the last scalar (every row
+    /// really changes); the spine traces, which keep their own join; and, under signed inputs, a subquery whose rows
+    /// may have negative weights, since the operator reads the scalar as one row of weight 1.
+    /// </summary>
+    private static Stream<ZSet<StructuralRow, Z64>>? TryFoldScalarFilter(
+        CircuitBuilder builder, LogicalPlan top, LogicalPlan inputPlan, List<LinearStage> stages, CompileContext ctx)
+    {
+        var subquery = inputPlan switch
+        {
+            ScalarSubqueryJoinPlan { Subqueries: { Count: > 0 } all } => all[^1],
+            CorrelatedScalarSubqueryJoinPlan c => c.Subquery,
+            _ => null,
+        };
+        var filters = stages.TakeWhile(st => st.Kind == LinearStageKind.Filter).Select(st => st.Predicate!).ToArray();
+        if (!ScalarFilterFoldMode.Enabled
+            || subquery is null
+            || filters.Length == 0
+            || filters.Length == stages.Count
+            || stages[filters.Length] is not { Reads: { } reads } map
+            || reads.Contains(inputPlan.Schema.Count - 1)
+            || ctx.Options.TraceFamily == TraceFamily.Spine
+            || (SignedInputsMode.Enabled && !DbspNet.Sql.Optimizer.PlanWeightPositivity.IsNonNegative(subquery))
+            || !IsOnlyConsumer(top, inputPlan, ctx))
+        {
+            return null;
+        }
+
+        var codec = ctx.Codec;
+        var fold = new ScalarFold(
+            filters.Length == 1 ? filters[0] : row => Array.TrueForAll(filters, f => f(row)),
+            row => ApplyMap(map, row, codec),
+            map.OutSchema!);
+        stages.RemoveRange(0, filters.Length + 1);
+        return inputPlan is ScalarSubqueryJoinPlan s
+            ? CompileScalarSubqueryJoin(builder, s, ctx, fold)
+            : CompileCorrelatedScalarSubqueryJoin(builder, (CorrelatedScalarSubqueryJoinPlan)inputPlan, ctx, fold);
+    }
+
     /// <summary>
     /// A LEFT join whose rows a projection consumes, and nothing else, builds the projected
     /// row straight from its two input rows (docs/design-bounded-memory.md §5.47): the joined
@@ -4169,20 +4276,30 @@ public static partial class PlanToCircuit
             || stages.Count == 0
             || stages[0].Kind != LinearStageKind.Map
             || inputPlan is not JoinPlan { JoinType: DbspNet.Sql.Parser.Ast.JoinType.LeftOuter } join
-            || ctx.SharedPlans is not { } shared
-            || ctx.PlanCache.ContainsKey(join)
-            || shared.Contains(join))
+            || !IsOnlyConsumer(top, join, ctx))
         {
             return null;
         }
 
-        // The walk CollectLinearStages took: every node on it must have only this parent.
+        return CompileLeftOuterJoin(builder, join, ctx, stages[0]);
+    }
+
+    /// <summary>Whether the linear chain from <paramref name="top"/> down to <paramref name="join"/>, as
+    /// <see cref="CollectLinearStages"/> walks it, is all that reads the join.</summary>
+    private static bool IsOnlyConsumer(LogicalPlan top, LogicalPlan join, CompileContext ctx)
+    {
+        if (ctx.SharedPlans is not { } shared || ctx.PlanCache.ContainsKey(join) || shared.Contains(join))
+        {
+            return false;
+        }
+
+        // Every node on the walk must have only this parent.
         var node = top;
         while (!ReferenceEquals(node, join))
         {
             if (shared.Contains(node))
             {
-                return null;
+                return false;
             }
 
             node = Unwrap(node, ctx) ?? node switch
@@ -4193,7 +4310,7 @@ public static partial class PlanToCircuit
             };
         }
 
-        return CompileLeftOuterJoin(builder, join, ctx, stages[0]);
+        return true;
     }
 
     /// <summary>A joined row read in place: the left row's columns, then the right row's
@@ -5696,17 +5813,20 @@ public static partial class PlanToCircuit
     private static Stream<ZSet<StructuralRow, Z64>> CompileScalarSubqueryJoin(
         CircuitBuilder builder,
         ScalarSubqueryJoinPlan plan,
-        CompileContext ctx)
+        CompileContext ctx,
+        ScalarFold? fold = null)
     {
         var current = CompilePlan(builder, plan.Input, ctx);
         var currentSchema = plan.Input.Schema;
-        foreach (var subPlan in plan.Subqueries)
+        for (var i = 0; i < plan.Subqueries.Count; i++)
         {
+            var subPlan = plan.Subqueries[i];
             var subStream = CompilePlan(builder, subPlan, ctx);
             // Project subquery rows to their single column wrapped in a 1-col StructuralRow.
             // (The subquery plan's output schema already has Count=1, so row[0] is the scalar.)
             current = AttachScalarColumn(
-                builder, ctx, current, subStream, currentSchema, subPlan.Schema);
+                builder, ctx, current, subStream, currentSchema, subPlan.Schema,
+                i == plan.Subqueries.Count - 1 ? fold : null);
             // Output of AttachScalarColumn appends the subquery's single column.
             currentSchema = currentSchema.Concat(subPlan.Schema);
         }
@@ -5720,7 +5840,8 @@ public static partial class PlanToCircuit
         Stream<ZSet<StructuralRow, Z64>> outer,
         Stream<ZSet<StructuralRow, Z64>> subq,
         Schema outerSchema,
-        Schema subqSchema)
+        Schema subqSchema,
+        ScalarFold? fold)
     {
         var codec = ctx.Codec;
         var snapshotCodecs = ctx.SnapshotCodecs;
@@ -5748,6 +5869,15 @@ public static partial class PlanToCircuit
 
         var leftCodec = snapshotCodecs?.CreateIndexedZSetTraceCodec(Schema.Empty, outerSchema);
         var rightCodec = snapshotCodecs?.CreateIndexedZSetTraceCodec(Schema.Empty, subqSchema);
+
+        if (fold is not null)
+        {
+            // The projection may drop or move the outer partition's columns, so the output claims none.
+            return EmitFilteredScalarJoin(
+                builder, ctx, outerIndexed, subqIndexed, unkeyed: null, fold, scalarColumn: 0, static () => null, leftCodec, rightCodec,
+                parallel ? BroadcastLeftPlacement(outerPartition) : null, parallel ? ReshardPlacement.OnEveryWorker : null,
+                (Schema.Empty, outerSchema), (Schema.Empty, subqSchema));
+        }
 
         // ScalarSubqueryJoin appends one column per subquery; the per-iteration
         // schema isn't readily available here, so we let the codec fall back to
@@ -5781,7 +5911,8 @@ public static partial class PlanToCircuit
     private static Stream<ZSet<StructuralRow, Z64>> CompileCorrelatedScalarSubqueryJoin(
         CircuitBuilder builder,
         CorrelatedScalarSubqueryJoinPlan plan,
-        CompileContext ctx)
+        CompileContext ctx,
+        ScalarFold? fold = null)
     {
         if (plan.CorrelationKeys.Count == 0)
         {
@@ -5872,6 +6003,13 @@ public static partial class PlanToCircuit
         var rightCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(keySchema, plan.Subquery.Schema);
 
         var keyPlace = ctx.Workers > 1 ? ReshardPlacement.WholeRow(keySchema) : null;
+
+        if (fold is not null)
+        {
+            return EmitFilteredScalarJoin(
+                builder, ctx, outerIndexed, innerIndexed, nullKeyOuter, fold, scalarColumnIndex, empty, leftCodec, rightCodec,
+                keyPlace, keyPlace, (keySchema, outerSchema), (keySchema, plan.Subquery.Schema));
+        }
 
         var matched = EmitLeftJoin(
             builder, ctx,
