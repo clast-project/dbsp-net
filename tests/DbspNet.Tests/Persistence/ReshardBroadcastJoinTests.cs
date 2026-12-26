@@ -293,13 +293,7 @@ public class ReshardBroadcastJoinTests
         {
             data.Add(query, false, false);
             data.Add(query, false, true);
-
-            // A projection folded into a LEFT join raises for a pair that cancels within the tick, re-shard or
-            // not, serial too: another defect.
-            if (query is not ("left" or "star" or "star_filtered" or "star_gathered"))
-            {
-                data.Add(query, true, false);
-            }
+            data.Add(query, true, false);
         }
 
         return data;
