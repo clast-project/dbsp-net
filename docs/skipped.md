@@ -90,9 +90,13 @@ reflect that shape, not a backlog.
       WHERE b.k = a.k) END` therefore fails the step on an unmatched row
       the `CASE` excludes; guard inside the subquery instead:
       `100 / NULLIF(COUNT(*), 0)`.
-  All shapes share the same `outerSchema: Schema?` plumbing,
+  All shapes share the `OuterScope` a subquery is resolved in, the
   `ResolvedCorrelationRef` expression node, and
-  `TryMatchEquiCorrelation` / `FindAllCorrelations` helpers. `NOT IN`
+  `TryMatchEquiCorrelation` / `FindAllCorrelations` helpers. The scope
+  holds the columns of every enclosing query, the nearest first, so a
+  name is looked up level by level and a nearer one hides one further
+  out; the join is with the rows of the query around the subquery, so a
+  read further out is refused by name (below). `NOT IN`
   covers the full SQL three-valued logic: over a (per-correlation-group)
   subquery with no rows every outer row stays; otherwise a NULL probe
   drops the row, and a NULL in the subquery drops the outer rows that
@@ -129,22 +133,25 @@ reflect that shape, not a backlog.
   negation. Deferred:
     - **[P2]** Correlated scalar subquery without an aggregate — would
       need a uniqueness guarantee on the inner per correlation key.
-    - **[P2]** Correlation refs inside the aggregate expressions
-      themselves (`SELECT MAX(outer.k + y) FROM t WHERE ...`).
-      Rejected today as "unknown column" via the existing
-      column-resolution path.
+    - **[P2]** `DISTINCT`, `GROUP BY` or an aggregate, `HAVING`, a window
+      function, or a subquery in the select list, above the correlation of
+      an `IN` / `EXISTS` subquery (a scalar one needs its aggregate, and may
+      group). Rejected as "with DISTINCT is not supported" and so on.
     - **[P2]** `LIMIT` / `OFFSET` over the correlation, in any of the
       forms above. It would have to bound each outer row's matches
       separately. Rejected as "not supported"; a bound in a derived table
       that does not refer to the outer row works.
     - **[P2]** Nested correlation (subquery inside subquery
-      referencing grand-outer columns). v1 supports a single level.
-    - **[P2]** Non-equi correlation (`outer.col > inner.col`) and
-      correlation in JOIN ON / HAVING / GROUP BY / aggregates.
-      Rejected with explicit "only equi-correlation in inner WHERE
-      supported" errors; a correlated scalar subquery whose only
-      correlation is non-equi is rejected as "inner aggregate must filter
-      the input directly". The sqllogictest gate classifies both as
+      referencing grand-outer columns). A single level is supported; the
+      message names the column "of a query further out".
+    - **[P2]** Non-equi correlation (`outer.col > inner.col`), two
+      equalities with the same outer column, and correlation anywhere but
+      in the subquery's own WHERE: its select list, the argument of an
+      aggregate, GROUP BY, HAVING, the ON of a join, a window function, a
+      derived table, a branch of a set operation, or the left of an IN.
+      Refused where the clause is resolved, by the column and the clause
+      ("reads the outer column 'a.v' in its HAVING; only equi-correlation
+      is supported"). The sqllogictest gate classifies the first as
       `non-equi-correlation`: it is most of select1–3's skips
       (`(SELECT count(*) FROM t1 AS x WHERE x.b<t1.b)`). Feldera
       decorrelates these through Calcite.

@@ -35,6 +35,12 @@ public class ExistsInConditionsDuckDbTests
         { "over-a-join", "SELECT a.g, c.v FROM a JOIN a AS c ON a.g = c.g WHERE EXISTS (SELECT 1 FROM b WHERE b.v = c.v) OR a.v = 1" },
         { "in-a-derived-table", "SELECT t.g FROM (SELECT g, v FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.g = a.g) OR v > 1) AS t WHERE t.v < 2" },
         { "in-an-uncorrelated-subquery", "SELECT g FROM a WHERE v IN (SELECT c.v FROM a AS c WHERE EXISTS (SELECT 1 FROM b WHERE b.g = c.g) OR c.v = 0)" },
+        // In a subquery that is correlated itself: its own equality is found above the count it drops.
+        { "in-a-correlated-exists", "SELECT g, v FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.g = a.g AND (b.v = 1 OR EXISTS (SELECT 1 FROM a AS c WHERE c.g = b.v)))" },
+        { "in-a-correlated-not-in", "SELECT g, v FROM a WHERE v NOT IN (SELECT b.v FROM b WHERE b.g = a.g AND (b.v = 1 OR NOT EXISTS (SELECT 1 FROM a AS c WHERE c.g = b.v)))" },
+        { "in-a-correlated-in-under-or", "SELECT g, v FROM a WHERE v = 0 OR v IN (SELECT b.v FROM b WHERE b.g = a.g AND (b.v = 1 OR EXISTS (SELECT 1 FROM a AS c WHERE c.g = b.v)))" },
+        { "in-a-correlated-scalar", "SELECT g, v, (SELECT COUNT(*) FROM b WHERE b.g = a.g AND (b.v = 1 OR EXISTS (SELECT 1 FROM a AS c WHERE c.g = b.v))) AS n FROM a" },
+        { "in-a-correlated-scalar-with-in", "SELECT g, v, (SELECT MAX(b.v) FROM b WHERE b.g = a.g AND (b.v = 1 OR b.v IN (SELECT c.g FROM a AS c))) AS m FROM a" },
     };
 
     [Theory]

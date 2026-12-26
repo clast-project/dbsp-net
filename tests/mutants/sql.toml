@@ -2134,8 +2134,8 @@ expect  = "killed"
 [[mutant]]
 id      = "exists-in-a-condition-not-lifted"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "WrapWithNonWhereBooleanSubqueries(plan, scope, whereExists, whereIns);"
-replace = "WrapWithNonWhereBooleanSubqueries(plan, scope, [], whereIns);"
+find    = "if (!liftUncorrelatedExists && FindAllCorrelations(subPlan).Count == 0) { continue; }"
+replace = "if (!liftUncorrelatedExists) { continue; }"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.ExistsInConditionsDuckDbTests"
 expect  = "killed"
 
@@ -2145,4 +2145,61 @@ file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "if (wherePreBound is not null)"
 replace = "if (whereIns.Count > 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.ExistsInConditionsDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "a-correlated-subquerys-own-where-behind-a-drop"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "ProjectPlan { Input: FilterPlan f } drop when IsPrefix(drop) => f,"
+replace = "ProjectPlan { Input: FilterPlan f } drop when IsPrefix(drop) => null,"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.ExistsInConditionsDuckDbTests"
+expect  = "killed"
+
+# A read of an outer column the equality path cannot take is refused by its name and clause (OuterScope).
+[[mutant]]
+id      = "outer-scope-levels-not-laid-end-to-end"
+file    = "src/DbspNet.Sql/Plan/OuterScope.cs"
+find    = "start += level.Local.Count;"
+replace = "start += 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "outer-scope-a-column-outside-the-groups-reaches-out"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (level.Ungrouped is { } ungrouped && ungrouped.TryResolve(cr.Qualifier, cr.Name) >= 0)"
+replace = "if (level.Ungrouped is { } ungrouped && ungrouped.TryResolve(cr.Qualifier, cr.Name) >= int.MaxValue)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "outer-read-two-levels-out-taken-as-a-key"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (reads.Max() is var farthest && farthest >= scope.Local.Count)"
+replace = "if (reads.Max() is var farthest && farthest >= int.MaxValue)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "outer-read-in-another-clause-not-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "ExpressionRewriter.CollectCorrelationIndices(e) is { Count: > 0 } reads"
+replace = "ExpressionRewriter.CollectCorrelationIndices(e) is { Count: > int.MaxValue - 1 } reads"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "outer-read-in-a-derived-table-not-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "outer is not null && FindAllCorrelations(plan) is { Count: > 0 } reads"
+replace = "outer is not null && FindAllCorrelations(plan) is { Count: > int.MaxValue - 1 } reads"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "a-having-taken-for-the-correlated-where"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "filter is not null && ExpressionRewriter.CollectCorrelationIndices(filter.Predicate).Count > 0;"
+replace = "filter is not null;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
 expect  = "killed"
