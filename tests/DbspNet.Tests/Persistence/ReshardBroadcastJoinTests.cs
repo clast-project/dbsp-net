@@ -7,6 +7,7 @@
 // such group. Required: every shape below equals the serial program after a change of the worker count.
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Stateful;
 using DbspNet.Persistence;
 using DbspNet.Persistence.IO;
 using DbspNet.Sql.Compiler;
@@ -47,7 +48,7 @@ public class ReshardBroadcastJoinTests
         ["correlated_direct"] = "SELECT y.k, SUM(y.v) AS v, SUM(y.n) AS n FROM (SELECT o.k, o.v, (SELECT COUNT(*) FROM e WHERE e.v = o.k) AS n "
             + "FROM o) y GROUP BY y.k",
         ["except"] = "SELECT k, v FROM o EXCEPT SELECT w, w FROM d",
-        // the left input claims no partition: its rows may go anywhere
+        // the left input claims no partition: its rows go where the table's own split puts them
         ["unclaimed"] = $"SELECT o.k, o.v, g.n FROM o CROSS JOIN {Count}",
     };
 
@@ -171,11 +172,11 @@ public class ReshardBroadcastJoinTests
     [InlineData("left_residual", typeof(ReshardPlacement.HashOfValue), 1)]
     [InlineData("gathered", typeof(ReshardPlacement.Worker0), 1)]
     [InlineData("temporal", typeof(ReshardPlacement.HashOfValue), 1)]
-    [InlineData("unclaimed", typeof(ReshardPlacement.Linear), 1)]
+    [InlineData("unclaimed", typeof(ReshardPlacement.Arrival), 1)]
     [InlineData("scalar", typeof(ReshardPlacement.HashOfValue), 1)]
     [InlineData("two_scalars", typeof(ReshardPlacement.HashOfValue), 2)]
     [InlineData("scalar_gathered", typeof(ReshardPlacement.Worker0), 1)]
-    [InlineData("scalar_unclaimed", typeof(ReshardPlacement.Linear), 1)]
+    [InlineData("scalar_unclaimed", typeof(ReshardPlacement.Arrival), 1)]
     public void The_left_trace_is_placed_where_its_input_claims(string query, Type placement, int joins)
     {
         using var p = Compile(query, 3);
@@ -244,5 +245,141 @@ public class ReshardBroadcastJoinTests
         var ex = await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelReshard.RewriteAsync(fs, three));
         Assert.Contains(error, ex.Message, StringComparison.Ordinal);
         Assert.Equal(pointer, await fs.ReadAllBytesAsync("current.txt"));
+    }
+
+    // Each raises (4 - 4) for an outer row with amt = 2 once the right side has its second row.
+    private static readonly Dictionary<string, string> Raising = new(StringComparer.Ordinal)
+    {
+        ["scalar"] = "SELECT o.id, o.amt FROM o WHERE 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) > 2",
+        ["scalar_filtered"] = "SELECT o.id FROM o WHERE o.k = 1 AND 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) > 2",
+        ["second_scalar"] = "SELECT o.id, (SELECT MAX(i.k) FROM i) AS m, 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) AS x FROM o",
+        ["inner"] = "SELECT o.id, o.k, 12 / (o.amt + c.n - 4) AS x FROM o CROSS JOIN (SELECT COUNT(*) AS n FROM i) c",
+        ["left"] = "SELECT o.id, o.k, 12 / (o.amt + i.id - 4) AS x FROM o LEFT JOIN i ON o.k = i.k",
+        // two LEFT joins to small tables are one star join, which keeps the rows of o itself
+        ["star"] = "SELECT o.id, 12 / (o.amt + i.id - 4) AS x, j.id AS j FROM o LEFT JOIN i ON o.k = i.k LEFT JOIN i j ON o.amt = j.k",
+        ["star_filtered"] = "SELECT o.id, 12 / (o.amt + i.id - 4) AS x, j.id AS j FROM (SELECT * FROM o WHERE k = 1) o LEFT JOIN i ON o.k = i.k LEFT JOIN i j ON o.amt = j.k",
+        // the chain fused into the star projects, but its input is gathered on worker 0
+        ["star_gathered"] = "SELECT o.id, 12 / (o.amt + i.id - 4) AS x, j.id AS j FROM (SELECT id, k, amt + 0 AS amt FROM (SELECT * FROM o ORDER BY id LIMIT 100) t) o "
+            + "LEFT JOIN i ON o.k = i.k LEFT JOIN i j ON o.amt = j.k",
+        // a second join over the output of a first
+        ["star_scalar"] = "SELECT o.id, o.k, o.amt, i.id AS i1, i.k AS i2, j.id AS j1, j.k AS j2, 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) AS x "
+            + "FROM o LEFT JOIN i ON o.k = i.k LEFT JOIN i j ON o.amt = j.k",
+        ["left_scalar"] = "SELECT o.id, o.k, o.amt, i.id AS i1, i.k AS i2, 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) AS x FROM o LEFT JOIN i ON o.k = i.k",
+        ["left_filter_scalar"] = "SELECT o.id, o.k, o.amt, i.id AS i1, i.k AS i2, 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) AS x "
+            + "FROM o LEFT JOIN i ON o.k = i.k WHERE COALESCE(i.k, 1) > 0",
+        ["inner_scalar"] = "SELECT o.id, o.k, o.amt, c.n, 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) AS x "
+            + "FROM o CROSS JOIN (SELECT MIN(k) AS n FROM i) c WHERE o.k + c.n > 0",
+        // over another view, whose rows sit where its table, its GROUP BY or its LIMIT puts them
+        ["view_filtered"] = "SELECT f.id, 12 / (f.amt + (SELECT COUNT(*) FROM i) - 4) AS x FROM f",
+        ["view_grouped"] = "SELECT f.id, 12 / (f.amt + (SELECT COUNT(*) FROM i) - 4) AS x FROM f",
+        ["view_gathered"] = "SELECT f.id, 12 / (f.amt + (SELECT COUNT(*) FROM i) - 4) AS x FROM f",
+    };
+
+    private static string FeedingView(string query) => "CREATE VIEW f AS " + query switch
+    {
+        "view_grouped" => "SELECT id, k, SUM(amt) AS amt FROM o GROUP BY id, k",
+        "view_gathered" => "SELECT * FROM o ORDER BY id LIMIT 100",
+        _ => "SELECT * FROM o WHERE k = 1",
+    };
+
+    // The stored rows a broadcast join pairs with its right side.
+    private static bool IsBroadcastLeft(ReshardSpec spec, ReshardFile file) =>
+        (file.Name == "left.arrows" && IsBroadcastJoin(spec)) || file.Name == StarLeftJoinOp.FactFileName;
+
+    public static TheoryData<string, bool, bool> RaisingCases()
+    {
+        var data = new TheoryData<string, bool, bool>();
+        foreach (var query in Raising.Keys)
+        {
+            data.Add(query, false, false);
+            data.Add(query, false, true);
+
+            // A projection folded into a LEFT join raises for a pair that cancels within the tick, re-shard or
+            // not, serial too: another defect.
+            if (query is not ("left" or "star" or "star_filtered" or "star_gathered"))
+            {
+                data.Add(query, true, false);
+            }
+        }
+
+        return data;
+    }
+
+    /// <summary>After a re-shard a row's delete reaches the worker that holds the row. Elsewhere the row would stay,
+    /// cancelled only in the sum over workers, and raise when the right side moves: a step that must not fail would.
+    /// Also for a snapshot that a re-shard before the fix spread anywhere, whose deletes had already gone elsewhere.</summary>
+    [Theory]
+    [MemberData(nameof(RaisingCases))]
+    public async Task A_deleted_row_raises_nothing_after_a_reshard(string query, bool sameTick, bool spreadBefore)
+    {
+        string[] sql =
+        [
+            "CREATE TABLE o (id BIGINT NOT NULL, k BIGINT, amt BIGINT)",
+            "CREATE TABLE i (id BIGINT NOT NULL, k BIGINT)",
+            FeedingView(query),
+            "CREATE VIEW v AS " + Raising[query],
+        ];
+        ParallelCompiledProgram Program(int workers)
+        {
+            Assert.True(SqlProgram.TryCompileParallel(
+                sql, Views, workers, out var p, ArrowSqlSnapshotCodecs.Instance, new CompileOptions { BroadcastSmallDimensionJoins = true }));
+            return p!;
+        }
+
+        static void Outer(ParallelCompiledProgram p, long weight) =>
+            p.Table("o").Push([.. Enumerable.Range(0, 20).Select(n => (new object?[] { (long)n, 1L, 2L }, weight))]);
+
+        static void Count(ParallelCompiledProgram p, long id) => p.Table("i").Push([(new object?[] { id, 1L }, 1L)]);
+
+        var fs = new InMemoryTableFileSystem();
+        using (var producer = Program(2))
+        {
+            var lefts = producer.ReshardSpecs.Values.SelectMany(s => s.Files.Where(f => IsBroadcastLeft(s, f))).ToList();
+            Assert.NotEmpty(lefts);
+            Assert.DoesNotContain(lefts, f => f.Placement is ReshardPlacement.Linear);
+            Assert.Equal(
+                query.StartsWith("star", StringComparison.Ordinal) ? 1 : 0,
+                producer.ReshardSpecs.Values.Count(s => s.OperatorType.StartsWith("StarLeftJoinOp", StringComparison.Ordinal)));
+            Outer(producer, 1);
+            Count(producer, 1);
+            producer.Step();
+            await ParallelSnapshot.WriteAsync(producer.Circuit, fs);
+        }
+
+        var deleted = false;
+        if (spreadBefore)
+        {
+            using var four = Program(4);
+            var anywhere = four.ReshardSpecs.ToDictionary(
+                kv => kv.Key,
+                kv => kv.Value with
+                {
+                    Files = kv.Value.Files
+                        .Select(f => f is IndexedReshardFile left && IsBroadcastLeft(kv.Value, f) ? left with { Placement = ReshardPlacement.Anywhere } : f)
+                        .ToList(),
+                });
+            await ParallelReshard.RewriteAsync(fs, new ParallelCompiledProgram(four.Circuit, four.Inputs, four.Outputs, anywhere));
+            await ParallelSnapshot.ReadAsync(four.Circuit, fs);
+            Outer(four, -1);
+            four.Step();
+            deleted = true;
+            await ParallelSnapshot.WriteAsync(four.Circuit, fs);
+        }
+
+        using var restored = Program(3);
+        await ParallelReshard.RewriteAsync(fs, restored);
+        await ParallelSnapshot.ReadAsync(restored.Circuit, fs);
+        if (!deleted)
+        {
+            Outer(restored, -1);
+            if (!sameTick)
+            {
+                restored.Step();
+            }
+        }
+
+        Count(restored, 2);
+        restored.Step();
+        Assert.Empty(restored.Outputs["v"].CurrentView);
     }
 }

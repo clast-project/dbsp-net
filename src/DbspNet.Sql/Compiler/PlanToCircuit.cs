@@ -977,6 +977,9 @@ public static partial class PlanToCircuit
                 var frontiers = new Dictionary<LatenessSource, IFrontier>();
                 var viewMonotonicity = new Dictionary<string, MonotoneColumn?[]>(StringComparer.Ordinal);
 
+                // Partition info does not cross a view boundary; where a view's rows arrive does, for a re-shard.
+                var viewArrivals = new List<(Stream<ZSet<StructuralRow, Z64>> Stream, Func<StructuralRow, int>? Hash)>();
+
                 var replicaLate = new List<LateSource>();
                 foreach (var t in tables)
                 {
@@ -1047,6 +1050,11 @@ public static partial class PlanToCircuit
                         ctx.WholeRowStreams[streams[t.TableName]] = t.Schema;
                     }
 
+                    foreach (var (viewStream, hash) in viewArrivals)
+                    {
+                        ctx.SetArrival(viewStream, hash);
+                    }
+
                     // This view's clock frontiers, into this replica's program-wide set, as
                     // CompileProgram does (docs/design-program-temporal.md §2 Q2).
                     RegisterTemporalFrontiers(builder, CollectScans(optimized).Temporal, frontiers);
@@ -1055,6 +1063,7 @@ public static partial class PlanToCircuit
                     var stream = CompilePlan(builder, optimized, ctx);
                     streams[v.ViewName] = stream;
                     schemas[v.ViewName] = v.Query.Schema;
+                    viewArrivals.Add((stream, ArrivalOf(ctx.GetPartition(stream), ctx.Arrival(stream))));
 
                     if (v.IsOutput)
                     {
@@ -1669,6 +1678,27 @@ public static partial class PlanToCircuit
         /// </summary>
         public Dictionary<Stream<ZSet<StructuralRow, Z64>>, Schema> WholeRowStreams { get; } =
             new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>
+        /// Parallel (W&gt;1) only: the hash, of its leading columns, that each row of a stream arrived by, for the
+        /// streams that claim no partition: outputs of broadcast joins, filters over them, and scans of other views.
+        /// </summary>
+        private readonly Dictionary<Stream<ZSet<StructuralRow, Z64>>, Func<StructuralRow, int>> _arrival =
+            new(ReferenceEqualityComparer.Instance);
+
+        /// <summary>The hash that placed a row of the stream, and will place its later delete; null when that is
+        /// not known.</summary>
+        public Func<StructuralRow, int>? Arrival(Stream<ZSet<StructuralRow, Z64>> stream) =>
+            WholeRowStreams.TryGetValue(stream, out var whole) ? ArrivalOfTable(whole) : _arrival.GetValueOrDefault(stream);
+
+        /// <summary>Rows of <paramref name="stream"/> arrived by <paramref name="hash"/>.</summary>
+        public void SetArrival(Stream<ZSet<StructuralRow, Z64>> stream, Func<StructuralRow, int>? hash)
+        {
+            if (hash is not null)
+            {
+                _arrival[stream] = hash;
+            }
+        }
 
         /// <summary>
         /// Replica count W when this compile targets a <see cref="ParallelCircuit"/>;
@@ -3250,8 +3280,9 @@ public static partial class PlanToCircuit
 
     /// <summary>Where a broadcast join's left trace lives: where its input put each row, because the
     /// output claims the input's partition and a consumer may elide its exchange on it. With no
-    /// partition to claim, every consumer reads the sum over workers and any placement will do.</summary>
-    private static ReshardPlacement BroadcastLeftPlacement(PartitionInfo input)
+    /// partition to claim, every consumer reads the sum over workers, but a row's later delete must still meet it
+    /// (<see cref="ReshardPlacement.Arrival"/>): by <paramref name="arrival"/> where that is known, else anywhere.</summary>
+    private static ReshardPlacement BroadcastLeftPlacement(PartitionInfo input, Func<StructuralRow, int>? arrival)
     {
         if (input.Gathered)
         {
@@ -3260,8 +3291,20 @@ public static partial class PlanToCircuit
 
         return input.PartitionKey is { } key && input.KeySchema is { } keySchema
             ? new ReshardPlacement.HashOfValue(row => StablePartitionHash.OfRow(row, key, keySchema))
+            : arrival is not null
+            ? new ReshardPlacement.Arrival(arrival)
             : ReshardPlacement.Anywhere;
     }
+
+    // Static, so that no recorded placement holds a compile's context.
+    private static Func<StructuralRow, int> ArrivalOfTable(Schema schema) => row => StablePartitionHash.OfWholeRow(row, schema);
+
+    /// <summary>Where a stream's rows arrive, claimed or not: for a reader that cannot rely on the claim, but whose stored
+    /// rows must still meet their later deletes.</summary>
+    private static Func<StructuralRow, int>? ArrivalOf(PartitionInfo input, Func<StructuralRow, int>? arrival) =>
+        input.Gathered ? static _ => 0
+        : input.PartitionKey is { } key && input.KeySchema is { } keySchema ? row => StablePartitionHash.OfRow(row, key, keySchema)
+        : arrival;
 
     /// <summary>
     /// Where a temporal filter's integrated rows live at W&gt;1: where its input stream puts each row
@@ -3936,6 +3979,10 @@ public static partial class PlanToCircuit
                 if (ctx.WholeRowStreams.TryGetValue(input, out var wholeRowSchema))
                 {
                     ctx.WholeRowStreams[result] = wholeRowSchema;
+                }
+                else
+                {
+                    ctx.SetArrival(result, ctx.Arrival(input));
                 }
             }
         }
@@ -4621,7 +4668,7 @@ public static partial class PlanToCircuit
                 builder, ctx, leftIndexed, rightIndexed, Combine,
                 leftCodec, rightCodec, gcFrontier, gcMonotoneKey, residualFn,
                 leftReshard: ctx.Workers <= 1 ? null
-                    : broadcastRight ? BroadcastLeftPlacement(ctx.GetPartition(left)) : ReshardPlacement.WholeRow(leftKeySchema),
+                    : broadcastRight ? BroadcastLeftPlacement(ctx.GetPartition(left), ctx.Arrival(left)) : ReshardPlacement.WholeRow(leftKeySchema),
                 rightReshard: ctx.Workers <= 1 ? null
                     : broadcastRight ? ReshardPlacement.OnEveryWorker : ReshardPlacement.WholeRow(rightKeySchema),
                 blocked: blocked);
@@ -4635,6 +4682,10 @@ public static partial class PlanToCircuit
                 ctx.SetPartition(joined, broadcastRight
                     ? ctx.GetPartition(left) with { ShardDisjoint = false }
                     : new PartitionInfo(ShardDisjoint: false, PartitionKey: leftIndices, KeySchema: leftKeySchema));
+                if (broadcastRight)
+                {
+                    ctx.SetArrival(joined, ctx.Arrival(left));
+                }
             }
 
             return joined;
@@ -4854,6 +4905,7 @@ public static partial class PlanToCircuit
         // `ExchangeIndex` is the GroupProject emitted before, so W=1 is byte-identical.
         // The partition a broadcast output inherits: the preserved side's, after its chain.
         var leftPartition = ctx.Workers > 1 && !leftProjects ? ctx.GetPartition(left) : default;
+        var leftArrival = ctx.Workers > 1 && !leftProjects && broadcastRight ? ctx.Arrival(left) : null;
         if (!broadcastRight && !fuseExchange)
         {
             left = builder.Exchange(left, row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema));
@@ -4918,7 +4970,7 @@ public static partial class PlanToCircuit
                 : (_, lrow) => NullPadRight(codec, joinedSchema, lrow, leftCount, rightCount),
             leftCodec, rightCodec, gcFrontier, gcMonotoneKey,
             leftReshard: ctx.Workers <= 1 ? null
-                : broadcastRight ? BroadcastLeftPlacement(leftPartition) : ReshardPlacement.WholeRow(leftKeySchema),
+                : broadcastRight ? BroadcastLeftPlacement(leftPartition, leftArrival) : ReshardPlacement.WholeRow(leftKeySchema),
             rightReshard: ctx.Workers <= 1 ? null
                 : broadcastRight ? ReshardPlacement.OnEveryWorker : ReshardPlacement.WholeRow(rightKeySchema),
             leftShape: (leftKeySchema, plan.Left.Schema), rightShape: (rightKeySchema, plan.Right.Schema),
@@ -4953,6 +5005,7 @@ public static partial class PlanToCircuit
             ctx.SetPartition(result, broadcastRight
                 ? leftPartition with { ShardDisjoint = false }
                 : new PartitionInfo(ShardDisjoint: false, PartitionKey: leftIndices, KeySchema: leftKeySchema));
+            ctx.SetArrival(result, leftArrival);
         }
 
         return result;
@@ -5857,6 +5910,7 @@ public static partial class PlanToCircuit
         // subquery, so its rows' matches and NULL pads are the serial ones.
         var parallel = ctx.Workers > 1;
         var outerPartition = parallel ? ctx.GetPartition(outer) : default;
+        var outerArrival = parallel ? ctx.Arrival(outer) : null;
         if (parallel)
         {
             subq = builder.BroadcastExchange(subq);
@@ -5875,7 +5929,7 @@ public static partial class PlanToCircuit
             // The projection may drop or move the outer partition's columns, so the output claims none.
             return EmitFilteredScalarJoin(
                 builder, ctx, outerIndexed, subqIndexed, unkeyed: null, fold, scalarColumn: 0, static () => null, leftCodec, rightCodec,
-                parallel ? BroadcastLeftPlacement(outerPartition) : null, parallel ? ReshardPlacement.OnEveryWorker : null,
+                parallel ? BroadcastLeftPlacement(outerPartition, outerArrival) : null, parallel ? ReshardPlacement.OnEveryWorker : null,
                 (Schema.Empty, outerSchema), (Schema.Empty, subqSchema));
         }
 
@@ -5889,7 +5943,7 @@ public static partial class PlanToCircuit
             joinCombine: (_, outerRow, scalarRow) => AppendColumn(codec, null, outerRow, scalarRow[0]),
             nullPadCombine: (_, outerRow) => AppendColumn(codec, null, outerRow, null),
             leftCodec, rightCodec,
-            leftReshard: parallel ? BroadcastLeftPlacement(outerPartition) : null,
+            leftReshard: parallel ? BroadcastLeftPlacement(outerPartition, outerArrival) : null,
             rightReshard: parallel ? ReshardPlacement.OnEveryWorker : null,
             leftShape: (Schema.Empty, outerSchema), rightShape: (Schema.Empty, subqSchema));
 
@@ -5897,6 +5951,7 @@ public static partial class PlanToCircuit
         if (parallel)
         {
             ctx.SetPartition(joined, outerPartition with { ShardDisjoint = false });
+            ctx.SetArrival(joined, outerArrival);
         }
 
         return joined;
