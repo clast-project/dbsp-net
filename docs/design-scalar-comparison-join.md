@@ -1,6 +1,7 @@
 # Design: comparing outer rows with a scalar that moves (#165)
 
-**Status (2026-12-25): decided, A (both, option 1 first). Option 1 has its own PR; option 2 is not started.**
+**Status (2026-12-26): decided, A (both, option 1 first). Option 1 and the pushdown of outer-only predicates (§8) are
+built; option 2 is not started.**
 
 ```sql
 SELECT o.id, o.amt FROM o WHERE o.amt * 1000000 > (SELECT SUM(i.qty) FROM i)
@@ -164,9 +165,7 @@ Option 2 needs `f` to have an order that fits the run's 64-bit column. The proto
 TIME, TIMESTAMP and DOUBLE map to 64 bits; DECIMAL does when its scaled value fits. VARCHAR and wider DECIMAL
 take option 1. DECIMAL matters: `amt > (SELECT AVG(amt) …)` is a common form of this query.
 
-In both, an `AND`ed predicate on outer columns alone should first move below the join. The optimizer does not
-do that today for scalar subquery joins, so the join also stores the rows such a predicate would drop. It may move
-only if it cannot raise, or stays in the operator.
+In both, an `AND`ed predicate on outer columns alone first moves below the join, if it cannot raise (§8).
 
 ## 7. Decision
 
@@ -185,3 +184,60 @@ fits is an expectation, not something the prototype shows.
 Still to do for either: the typed compiler, the spine trace family (which would keep today's plan), LATENESS
 garbage collection for correlated keys, memory accounting, and the Linux container run. Tests should compare with
 raw rows, as `scalarpar check` does: the batch evaluator runs the rewritten plan and cannot catch a wrong rewrite.
+
+## 8. Predicates on outer columns alone (2026-12-26)
+
+`WHERE o.g = 1 AND o.amt > (SELECT …)` stored every row of `o` in the join and dropped the `g <> 1` ones above it. The
+optimizer now moves such conjuncts below the join (`PlanOptimizer.PushFilterPastScalarJoin`), for uncorrelated and
+correlated scalars, and on below whatever feeds the outer side.
+
+**What moves.** A top-level conjunct that reads only the join's input and cannot raise
+(`ScalarPredicatePushdown.CannotRaise`): comparisons, `AND` / `OR` / `NOT`, `IS NULL`, `IN` lists, `CASE`, `COALESCE`,
+casts that always fit. Arithmetic, `LIKE` and other functions stay above. A conjunct also stays if a column it reads is
+computed by an expression that may raise: further down it would hold that expression, and could meet rows another
+join drops. Where several scalar joins are stacked, a conjunct that reads only a lower one's scalar moves below the
+upper ones.
+
+**Errors.** No new one can appear. One can disappear: a dropped row no longer reaches the other conjuncts, so
+`12 / o.amt > (SELECT …) AND o.amt <> 0` does not fail on a zero. SQL leaves that order open (design-data-errors.md).
+
+**When nothing is left above.** If the whole filter moves and nothing reads the scalar, the join is still folded, with no
+filter; otherwise each move would re-emit every row. That also folds an unread scalar with no filter at all.
+
+**Checkpoints.** The plan changes, so an older checkpoint of an affected program is refused by its plan fingerprint. It has
+to be: its join holds rows the new plan would never retract. A program whose scalar nothing reads keeps its plan but gets another
+operator, and is refused by the operator fingerprint. Others are unaffected, and the golden corpus has no such
+program. Checked by restoring checkpoints written by the build before this one, serial and at W=3, with the stamp
+accepted. There is no release to migrate from yet.
+
+**Re-shard.** A filter moves no row, so the stored rows are placed as before: by the input's claim, on worker 0, or where the
+table's split sends their deletes (`ReshardBroadcastJoinTests`, the `*_prefiltered` cases).
+
+**Measured** as in §2 with `scalarpar scale <shape> 12 5`: two processes of 5 runs per build, interleaved, before → after.
+The predicate keeps 1 row in 4, except in `and_all`, where it keeps all. Every arm of a process ended with the same view.
+
+| shape | | serial | W=12 |
+|---|---|--:|--:|
+| `and_sum`: `g = 1 AND amt * 1000000 > (SELECT SUM …)` | live, MiB | 126 → 56 | 132 → 63 |
+| | bulk, ms | 156 → 118 | 108 → 138 |
+| | 100-row tick, ms | 62 → 7.5 | 9.7 → 1.5 |
+| | 10k-row tick, ms | 65 → 9.2 | 11 → 2.4 |
+| `and_corr`: the same, correlated, 5 rows per group | live, MiB | 239 → 159 | 256 → 177 |
+| | bulk, ms | 1387 → 974 | 246 → 177 |
+| | 100-row tick, ms | 0.35 → 0.27 | 0.45 → 0.43 |
+| | 10k-row tick, ms | 30 → 24 | 7.4 → 5.9 |
+| `and_shown`: the scalar is selected, `g = 1` outside | live, MiB | 158 → 88 | 169 → 99 |
+| | bulk, ms | 263 → 159 | 131 → 105 |
+| | 100-row tick, ms | 421 → 186 | 75 → 38 |
+| `and_unread`: nothing reads the scalar | live, MiB | 150 → 81 | 161 → 91 |
+| | bulk, ms | 183 → 143 | 107 → 141 |
+| | 100-row tick, ms | 26 → 3.6 | 4.2 → 0.94 |
+| `and_all`: the predicate drops nothing | live, MiB | 224 → 224 | 244 → 244 |
+| | bulk, ms | 213 → 261 | 116 → 127 |
+| | 100-row tick, ms | 63 → 30 | 10 → 4.6 |
+
+- **The slower W=12 bulk steps are a collection that moved.** One of about 40 ms now falls inside the step of `and_sum` and
+  `and_unread`, which allocate 34% and 14% less. With the gen0 budget fixed for both builds
+  (`DOTNET_GCgen0size=0x60000000`, one process of 5 runs) no step has a pause, and they read 121 → 108 and 120 → 113 ms.
+- **A predicate that drops nothing costs a filter pass on the bulk load:** 232 → 259 ms serial (+12%) and 132 → 138 ms
+  at W=12 with that budget. Its ticks are twice as fast, because a scan no longer evaluates it for each row and scalar.

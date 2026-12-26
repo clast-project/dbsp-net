@@ -14,7 +14,8 @@ namespace DbspNet.Sql.Optimizer;
 /// <item>
 /// <b>Predicate pushdown.</b> Filters are pushed as close to the scans as
 /// semantically safe — past projections (via expression substitution), into
-/// join inputs (per-conjunct, respecting outer-join restrictions), into
+/// join inputs (per-conjunct, respecting outer-join restrictions), below
+/// scalar subquery joins (conjuncts that cannot raise), into
 /// union branches, past Distinct, and into both sides of Difference.
 /// Adjacent filters merge. The win is smaller intermediate Z-sets in the
 /// stateful operators (join traces, aggregate multisets).
@@ -234,6 +235,12 @@ public static class PlanOptimizer
             case JoinPlan join:
                 return PushFilterPastJoin(filter.Predicate, join, memo);
 
+            case ScalarSubqueryJoinPlan scalars:
+                return PushFilterPastScalarJoin(filter, scalars.Input, input => scalars with { Input = input }, memo);
+
+            case CorrelatedScalarSubqueryJoinPlan scalar:
+                return PushFilterPastScalarJoin(filter, scalar.Input, input => scalar with { Input = input }, memo);
+
             case UnionAllPlan union:
                 var newBranches = new List<LogicalPlan>(union.Branches.Count);
                 foreach (var b in union.Branches)
@@ -364,6 +371,77 @@ public static class PlanOptimizer
         }
 
         return new FilterPlan(newJoin, ExpressionRewriter.AndAll(keepAbove));
+    }
+
+    /// <summary>
+    /// Moves the conjuncts of <paramref name="filter"/> that read only <paramref name="outer"/>'s columns below the
+    /// scalar subquery join on it (issue #165). The join stores its outer rows and, when a scalar moves, reads them
+    /// all again: now without the ones such a conjunct drops. It appends columns to each outer row, matched or not,
+    /// so the conjunct gives the same answer on both sides of it.
+    /// </summary>
+    /// <remarks>
+    /// Only conjuncts that cannot raise move, so no step fails that did not before. The reverse can happen: the rows
+    /// they drop no longer reach the other conjuncts, a correlation key or a scalar over no rows, and an error those
+    /// would raise is gone. SQL leaves that order open (docs/design-data-errors.md, "Evaluation order").
+    /// </remarks>
+    private static LogicalPlan PushFilterPastScalarJoin(
+        FilterPlan filter, LogicalPlan outer, Func<LogicalPlan, LogicalPlan> joinOver, Dictionary<LogicalPlan, LogicalPlan> memo)
+    {
+        var push = new List<ResolvedExpression>();
+        var keepAbove = new List<ResolvedExpression>();
+        foreach (var c in ExpressionRewriter.SplitAnd(filter.Predicate))
+        {
+            var columns = ExpressionRewriter.CollectColumnIndices(c);
+            var moves = ScalarPredicatePushdown.CannotRaise(c)
+                && columns.All(i => i < outer.Schema.Count)
+                && !ComputedByWhatMayRaise(outer, columns);
+            (moves ? push : keepAbove).Add(c);
+        }
+
+        if (push.Count == 0)
+        {
+            return filter;
+        }
+
+        var joined = joinOver(OptimizeNode(new FilterPlan(outer, ExpressionRewriter.AndAll(push)), memo));
+        return keepAbove.Count == 0 ? joined : new FilterPlan(joined, ExpressionRewriter.AndAll(keepAbove));
+    }
+
+    /// <summary>
+    /// Whether a projection a filter on <paramref name="plan"/> would be moved past computes one of
+    /// <paramref name="columns"/> by an expression that may raise. The filter then holds that expression, and may go
+    /// on below a join, to rows the projection never saw.
+    /// </summary>
+    private static bool ComputedByWhatMayRaise(LogicalPlan plan, IEnumerable<int> columns)
+    {
+        // Each column of a node is followed once: a CTE's body can be reached by exponentially many paths.
+        var followed = new Dictionary<LogicalPlan, HashSet<int>>(ReferenceEqualityComparer.Instance);
+        return Any(plan, columns);
+
+        bool Any(LogicalPlan node, IEnumerable<int> wanted)
+        {
+            if (!followed.TryGetValue(node, out var seen))
+            {
+                followed[node] = seen = [];
+            }
+
+            var next = wanted.Where(seen.Add).ToList();
+            return next.Count > 0 && node switch
+            {
+                ProjectPlan p => next.Any(c => !ScalarPredicatePushdown.CannotRaise(p.Projections[c].Expression))
+                    || Any(p.Input, next.SelectMany(c => ExpressionRewriter.CollectColumnIndices(p.Projections[c].Expression))),
+                FilterPlan f => Any(f.Input, next),
+                DistinctPlan d => Any(d.Input, next),
+                CteScanPlan s => Any(s.Cte.Plan, next), // it may be inlined (RankTopK)
+                UnionAllPlan u => u.Branches.Any(b => Any(b, next)),
+                DifferencePlan d => Any(d.Left, next) || Any(d.Right, next),
+                JoinPlan j => Any(j.Left, next.Where(c => c < j.Left.Schema.Count))
+                    || Any(j.Right, next.Where(c => c >= j.Left.Schema.Count).Select(c => c - j.Left.Schema.Count)),
+                ScalarSubqueryJoinPlan s => Any(s.Input, next.Where(c => c < s.Input.Schema.Count)),
+                CorrelatedScalarSubqueryJoinPlan s => Any(s.Input, next.Where(c => c < s.Input.Schema.Count)),
+                _ => false,
+            };
+        }
     }
 
     // ---------- Project simplification ----------

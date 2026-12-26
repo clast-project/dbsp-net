@@ -1261,6 +1261,60 @@ replace = "if (map.ContainsKey(sq))"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests"
 expect  = "killed"
 
+# A predicate on outer columns alone runs below a scalar subquery's join (#165). Never moved: right results, more state.
+[[mutant]]
+id      = "scalar-join-outer-predicate-not-pushed"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "push.Count == 0"
+replace = "push.Count >= 0"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOuterPredicateTests"
+expect  = "killed"
+
+# Below the join it would raise for a row the filter's other conjuncts drop.
+[[mutant]]
+id      = "scalar-join-raising-predicate-pushed"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "var moves = ScalarPredicatePushdown.CannotRaise(c)"
+replace = "var moves = (columns.Count >= 0 || ScalarPredicatePushdown.CannotRaise(c))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOuterPredicateTests"
+expect  = "killed"
+
+# The column it reads carries an expression that raises below another join.
+[[mutant]]
+id      = "scalar-join-raising-column-pushed"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "&& !ComputedByWhatMayRaise(outer, columns);"
+replace = "&& (columns.Count >= 0 || !ComputedByWhatMayRaise(outer, columns));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOuterPredicateTests"
+expect  = "killed"
+
+# A CTE body is searched again on every path to it.
+[[mutant]]
+id      = "scalar-join-raising-column-search-exponential"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "wanted.Where(seen.Add).ToList()"
+replace = "wanted.Where(c => seen.Add(c) || c >= 0).ToList()"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOuterPredicateTests"
+expect  = "killed"
+
+# What stays above the join is lost.
+[[mutant]]
+id      = "scalar-join-kept-predicate-dropped"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "return keepAbove.Count == 0 ? joined :"
+replace = "return keepAbove.Count >= 0 ? joined :"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# With no filter left above it, the plain join re-emits every row.
+[[mutant]]
+id      = "scalar-join-without-filter-not-folded"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "|| filters.Length == stages.Count\n"
+replace = "|| filters.Length == 0 || filters.Length == stages.Count\n"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOuterPredicateTests"
+expect  = "killed"
+
 # The probe of an IN outside WHERE's top-level AND is cast to the operands' common type, as the value is.
 [[mutant]]
 id      = "select-list-in-probe-not-cast"

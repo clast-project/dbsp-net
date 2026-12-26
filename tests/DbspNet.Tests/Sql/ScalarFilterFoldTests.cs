@@ -57,6 +57,35 @@ public class ScalarFilterFoldTests
             "o.amt > (SELECT COUNT(*) FROM i WHERE i.k = o.k) AND o.amt < (SELECT SUM(i.qty) FROM i)",
             (o, i) => o.Amt > Matching(o, i).LongCount() && o.Amt < Sum(i)),
 
+        // Predicates on outer columns alone run below the join (PlanOptimizer.PushFilterPastScalarJoin).
+        ["outer_or"] = Filter(
+            "(o.k = 1 OR o.amt IS NULL OR o.id IN (3, 5)) AND COALESCE(o.amt, 1) > (SELECT SUM(i.qty) FROM i)",
+            (o, i) => (o.K == 1 || o.Amt is null || o.Id is 3 or 5) && (o.Amt ?? 1) > Sum(i)),
+        ["outer_corr"] = Filter(
+            "o.k <> 1 AND o.amt > (SELECT COUNT(*) FROM i WHERE i.k = o.k) AND o.amt < 5",
+            (o, i) => o.K is not null and not 1 && o.Amt > Matching(o, i).LongCount() && o.Amt < 5),
+        ["outer_null_key"] = Filter(
+            "o.k IS NULL AND o.amt > (SELECT COUNT(*) FROM i WHERE i.k = o.k)", (o, i) => o.K is null && o.Amt > 0),
+        ["outer_two_scalars"] = Filter(
+            "o.amt < 5 AND o.amt > (SELECT COUNT(*) FROM i WHERE i.k = o.k) AND o.amt < (SELECT SUM(i.qty) FROM i)",
+            (o, i) => o.Amt < 5 && o.Amt > Matching(o, i).LongCount() && o.Amt < Sum(i)),
+
+        // No filter is left above the join.
+        ["outer_only"] = new(
+            "SELECT x.id, x.amt FROM (SELECT o.id, o.k, o.amt, (SELECT SUM(i.qty) FROM i) AS s FROM o) x WHERE x.k = 1", (o, _) => (o.K == 1, o.Amt)),
+        ["outer_only_corr"] = new(
+            "SELECT x.id, x.amt FROM (SELECT o.id, o.k, o.amt, (SELECT SUM(i.qty) FROM i WHERE i.k = o.k) AS s FROM o) x WHERE x.amt > 0",
+            (o, _) => (o.Amt > 0, o.Amt)),
+
+        // The rows with amt = 0 are dropped before anything divides by it, wherever the predicate is written.
+        ["outer_guards"] = Filter(
+            "12 / o.amt > (SELECT SUM(i.qty) FROM i) AND o.amt <> 0", (o, i) => o.Amt is not (null or 0) && 12 / o.Amt > Sum(i)),
+
+        // One that may raise stays above, and raises for the rows that reach it.
+        ["raise_beside"] = Filter(
+            "o.k = 1 AND 12 / o.amt > 2 AND o.amt > (SELECT SUM(i.qty) FROM i)",
+            (o, i) => o.K == 1 && 12 / o.Amt > 2 && o.Amt > Sum(i), raises: true),
+
         // The filter sits above a derived table's projection.
         ["computed"] = new(
             "SELECT x.id, x.a + 1 AS amt FROM (SELECT o.id, o.amt * 2 AS a FROM o) x WHERE x.a > (SELECT SUM(i.qty) FROM i)",
