@@ -348,8 +348,17 @@ expect  = "killed"
 [[mutant]]
 id      = "star-residual-error-at-unit-weight"
 file    = "src/DbspNet.Core/Operators/Stateful/StarLeftJoinOp.cs"
-find    = "_errors.Defer(new Expansion(r, _matches[..j], d), new Z64(w), new Z64(weight), e);"
+find    = "_errors.Defer(new Expansion(r, _matches[..j], d), new Z64(w), new Z64(checked(weight * candidateWeight)), e);"
 replace = "_errors.Defer(new Expansion(r, _matches[..j], d), Z64.One, Z64.One, e);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
+expect  = "killed"
+
+# Matches past a long wrap: to 0, which drops the row.
+[[mutant]]
+id      = "star-match-weights-wrap"
+file    = "src/DbspNet.Core/Operators/Stateful/StarLeftJoinOp.cs"
+find    = "Expand(output, r, tuple, w, fresh, j + 1, checked(weight * dw.Value));"
+replace = "Expand(output, r, tuple, w, fresh, j + 1, unchecked(weight * dw.Value));"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FoldedProjectionErrorTests"
 expect  = "killed"
 

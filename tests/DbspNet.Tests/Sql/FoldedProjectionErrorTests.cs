@@ -29,6 +29,12 @@ public class FoldedProjectionErrorTests
         ["residual_raises"] = "SELECT o.id, i.id AS x FROM o LEFT JOIN i ON o.k = i.k AND 12 / (o.amt + i.id - 4) <> 0",
     };
 
+    private static readonly Dictionary<string, string> WeightQueries = new(StringComparer.Ordinal)
+    {
+        ["star_residual_last"] = "SELECT o.id, i.id AS x, d.w FROM o LEFT JOIN i ON o.k = i.k LEFT JOIN d ON o.k = d.k AND 12 / (o.amt + d.w - 10) <> 0",
+        ["star_all_alike"] = "SELECT o.k AS id, i.id AS x, d.w FROM o LEFT JOIN i ON o.k = i.k LEFT JOIN d ON o.k = d.k",
+    };
+
     public static TheoryData<string, int, bool> Cases()
     {
         var data = new TheoryData<string, int, bool>();
@@ -56,7 +62,7 @@ public class FoldedProjectionErrorTests
                 "CREATE TABLE o (id BIGINT NOT NULL, k BIGINT, amt BIGINT, lo BIGINT)",
                 "CREATE TABLE i (id BIGINT NOT NULL, k BIGINT)",
                 "CREATE TABLE d (k BIGINT, w BIGINT)",
-                "CREATE VIEW v AS " + Queries[query],
+                "CREATE VIEW v AS " + (Queries.TryGetValue(query, out var view) ? view : WeightQueries[query]),
             ];
             var views = new HashSet<string>(["v"], StringComparer.Ordinal);
             if (workers == 0)
@@ -166,6 +172,44 @@ public class FoldedProjectionErrorTests
 
             var error = Assert.ThrowsAny<Exception>(() => run.Step());
             Assert.Contains(nameof(DivideByZeroException), error.ToString(), StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>The weights of a star join's matches multiply. A product past a long fails the step: wrapped to 0
+    /// it would drop the row, or the error the row raises.</summary>
+    [Theory]
+    [InlineData("star", 2L)]
+    [InlineData("star", 3L)]
+    [InlineData("star_residual_last", 3L)]
+    public void AStarsWeights_DoNotWrap(string query, long amt)
+    {
+        using var run = Build(query, 0, blocks: false);
+        run.Push("i", 1L << 32, 1L, 1L);
+        run.Push("d", 1L << 32, 1L, 7L);
+        run.Push("o", 1, 1L, 1L, amt, 0L);
+        Assert.Throws<OverflowException>(() => run.Step());
+    }
+
+    /// <summary>A retracted row's weight may not fit a long negated, where the sum of the output does.</summary>
+    [Fact]
+    public void AStarRetractsTheSmallestWeight()
+    {
+        SignedInputsMode.Enabled = true;
+        try
+        {
+            using var run = Build("star_all_alike", 0, blocks: false);
+            run.Push("o", long.MinValue, 1L, 1L, 5L, 0L);
+            run.Push("o", 1L << 62, 2L, 1L, 5L, 0L);
+            run.Push("o", 1L << 62, 3L, 1L, 5L, 0L);
+            run.Push("i", 1, 1L, 1L);
+            Assert.Empty(run.Step());
+            run.Push("i", -1, 1L, 1L);
+            run.Push("i", 1, 2L, 1L);
+            Assert.Empty(run.Step());
+        }
+        finally
+        {
+            SignedInputsMode.Reset();
         }
     }
 }
