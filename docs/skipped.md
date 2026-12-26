@@ -103,8 +103,9 @@ reflect that shape, not a backlog.
   (`LayerStatusAndFilter`).
 
   Non-WHERE positions (`IN` / `EXISTS` / `NOT IN` / `NOT EXISTS` in
-  SELECT / HAVING / nested boolean, and an `IN` below WHERE's top-level
-  AND, under OR / NOT / CASE) ship as a separate per-row
+  SELECT / HAVING / nested boolean, and an `IN` or a correlated `EXISTS`
+  below WHERE's top-level AND, under OR / NOT / CASE; an uncorrelated
+  `EXISTS` there stays the scalar `COUNT` above) ship as a separate per-row
   boolean shape: the resolver runs a pre-pass that lifts each such
   expression into a hidden per-correlation-group `COUNT(*)` column
   layered via `CorrelatedScalarSubqueryJoinPlan` (or

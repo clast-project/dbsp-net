@@ -340,22 +340,24 @@ public sealed class Resolver
             {
                 var remaining = JoinAnd(scalarConjuncts);
 
-                // An IN (subquery) below the top-level AND (under OR, NOT, CASE …) is a
-                // per-row boolean: lift it to a hidden match-count column, as in SELECT.
+                // An IN or a correlated EXISTS below the top-level AND (under OR, NOT, CASE …) is a
+                // per-row boolean: lift it to a hidden match-count column, as in SELECT. An
+                // uncorrelated EXISTS stays the scalar COUNT it is desugared to: one row, no key.
                 var whereExists = new List<ExistsExpression>();
                 var whereIns = new List<InSubqueryExpression>();
                 CollectNonWhereBooleanSubqueries(remaining, whereExists, whereIns);
-                IReadOnlyDictionary<Expression, ResolvedExpression>? wherePreBound = null;
                 var beforeLift = plan.Schema;
-                if (whereIns.Count > 0)
-                {
-                    var (withIns, _, whereInMap) = WrapWithNonWhereBooleanSubqueries(plan, scope, [], whereIns);
-                    plan = withIns;
-                    wherePreBound = BuildPreBoundFromBoolMaps(new Dictionary<ExistsExpression, BooleanSubqueryBinding>(), whereInMap);
-                }
+                whereExists.RemoveAll(e =>
+                    FindAllCorrelations(ResolveQuery(e.Subquery.Query, scope, outerSchema: beforeLift)).Count == 0);
+                var (withBooleans, whereExistsMap, whereInMap) =
+                    WrapWithNonWhereBooleanSubqueries(plan, scope, whereExists, whereIns);
+                plan = withBooleans;
+                var wherePreBound = BuildPreBoundFromBoolMaps(whereExistsMap, whereInMap);
 
                 var whereInput = plan;
-                plan = WrapWithScalarSubqueries(plan, scope, CollectSubqueries(remaining), out var whereSubMap);
+                var whereSubs = new List<SubqueryExpression>();
+                CollectSubqueriesIntoExcludingBound(remaining, whereSubs, whereExistsMap, whereInMap);
+                plan = WrapWithScalarSubqueries(plan, scope, whereSubs, out var whereSubMap);
                 var pred = ResolveScalarExpression(remaining, plan.Schema, whereSubMap, outerSchema, wherePreBound);
                 (plan, pred) = PushScalarPredicates(whereInput, plan, pred);
                 EnsureBooleanCoercible(pred, "WHERE");
@@ -363,7 +365,7 @@ public sealed class Resolver
 
                 // The lift's match counts are the filter's own: drop them, so that nothing
                 // above (SELECT *, DISTINCT, GROUP BY) sees them.
-                if (whereIns.Count > 0)
+                if (wherePreBound is not null)
                 {
                     var keep = new List<ProjectionItem>(beforeLift.Count);
                     for (var i = 0; i < beforeLift.Count; i++)
@@ -3187,89 +3189,13 @@ public sealed class Resolver
 
     // ---------- Scalar subquery rewriting ----------
 
-    private static List<SubqueryExpression> CollectSubqueries(Expression expr)
-    {
-        var result = new List<SubqueryExpression>();
-        CollectSubqueriesInto(expr, result);
-        return result;
-    }
-
-    private static void CollectSubqueriesInto(Expression expr, List<SubqueryExpression> acc)
-    {
-        switch (expr)
-        {
-            case SubqueryExpression sq:
-                acc.Add(sq);
-                // Don't descend — the subquery has its own scope and will be
-                // resolved as its own plan. Any nested subqueries inside it
-                // are handled during that recursive resolution.
-                break;
-            case BinaryExpression b:
-                CollectSubqueriesInto(b.Left, acc);
-                CollectSubqueriesInto(b.Right, acc);
-                break;
-            case UnaryExpression u:
-                CollectSubqueriesInto(u.Operand, acc);
-                break;
-            case IsNullExpression isn:
-                CollectSubqueriesInto(isn.Operand, acc);
-                break;
-            case CastExpression cast:
-                CollectSubqueriesInto(cast.Operand, acc);
-                break;
-            case FunctionCallExpression fn:
-                foreach (var a in fn.Arguments)
-                {
-                    CollectSubqueriesInto(a, acc);
-                }
-
-                break;
-            case InListExpression il:
-                CollectSubqueriesInto(il.Probe, acc);
-                foreach (var v in il.Values)
-                {
-                    CollectSubqueriesInto(v, acc);
-                }
-
-                break;
-            case InSubqueryExpression:
-                // Don't recurse — InSubqueryExpression is either lifted to a
-                // SemiJoinPlan by the WHERE pre-pass (its inner subquery is
-                // handled there with its own scope) or rejected by
-                // ResolveScalarExpression with a "deferred" error.
-                break;
-            case ExistsExpression existsE:
-                // Register the cached CountSubquery: it's the scalar that
-                // WrapWithScalarSubqueries needs to hide as a column when
-                // the EXISTS appears in a non-WHERE position (SELECT/HAVING)
-                // or as a nested-boolean subexpression. For WHERE-top-level
-                // EXISTS the lift in LiftExistsOrDesugar handles it; for
-                // correlated EXISTS the path skips this walker entirely.
-                acc.Add(existsE.CountSubquery);
-                break;
-            case CaseExpression ce:
-                foreach (var w in ce.Whens)
-                {
-                    CollectSubqueriesInto(w.Condition, acc);
-                    CollectSubqueriesInto(w.Result, acc);
-                }
-
-                if (ce.ElseResult is not null)
-                {
-                    CollectSubqueriesInto(ce.ElseResult, acc);
-                }
-
-                break;
-            // Literals, column refs: no subqueries possible.
-        }
-    }
-
     /// <summary>
-    /// Like <see cref="CollectSubqueriesInto"/> but skips
+    /// Collect the scalar subqueries of an expression, in order, an
+    /// <see cref="ExistsExpression"/> as its cached CountSubquery. Skips
     /// <see cref="ExistsExpression"/> / <see cref="InSubqueryExpression"/>
     /// nodes that have already been bound to hidden match-count columns by
-    /// the non-WHERE boolean pre-pass. Avoids the existing CountSubquery
-    /// from also being registered as a regular scalar subquery.
+    /// the boolean pre-pass. Does not recurse into the subqueries, which have
+    /// scopes of their own.
     /// </summary>
     private static void CollectSubqueriesIntoExcludingBound(
         Expression expr,
