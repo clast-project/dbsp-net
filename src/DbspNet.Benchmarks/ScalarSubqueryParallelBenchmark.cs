@@ -7,6 +7,8 @@
 // rows where they are, after checking that every row is already on the worker its key hashes to.
 //   dotnet run --project src/DbspNet.Benchmarks -c Release -- scalarpar scale [programs] [Ws] [reps] [outer] [inner]
 //   ... scalarpar prof [programs] [Ws] [reps]      per-operator profile (perturbs the step)
+//   ... scalarpar proto [programs] [Ws] [reps]     today against the prototypes of #165; gt_* only, W = 0 is serial
+//   ... scalarpar check [seeds]                    the prototypes' views against answers from the raw rows
 //   ... scalarpar skip [programs] [Ws] [reps]      base and skip interleaved; corr, corr_wide and except only
 using System.Diagnostics;
 using System.Globalization;
@@ -39,6 +41,20 @@ internal static class ScalarSubqueryParallelBenchmark
         // The same moving scalar, but only compared with a constant (#165): its answer never changes.
         new("uncorr_cmp", "SELECT o.id, o.amt FROM o WHERE (SELECT SUM(i.qty) FROM i) > 0", outer, inner, inner / 5, Coarse),
         new("corr_cmp", "SELECT o.id, (SELECT SUM(i.qty) FROM i WHERE i.k = o.k) > 1000 AS b FROM o", outer, inner, inner / 5, Coarse),
+        // Outer rows compared with a scalar (#165, docs/design-scalar-comparison-join.md). gt_sum is the issue's
+        // query: 999 distinct compared values, so a value that is crossed moves ~1,000 rows. gt_fine has ~1M
+        // distinct values: a tick crosses a few rows.
+        new("gt_sum", "SELECT o.id, o.amt FROM o WHERE o.amt * 1000000 > (SELECT SUM(i.qty) FROM i)", outer, inner, inner / 5, Coarse),
+        new("gt_fine", "SELECT o.id, o.amt FROM o WHERE (o.amt * 1000 + o.id % 1000) * 1000 > (SELECT SUM(i.qty) FROM i)", outer, inner, inner / 5, Coarse),
+        // gt_fine with ticks large enough that option 2's runs merge into the loaded one (a quarter of its rows).
+        new("gt_merge", "SELECT o.id, o.amt FROM o WHERE (o.amt * 1000 + o.id % 1000) * 1000 > (SELECT SUM(i.qty) FROM i)", outer, inner, inner / 5, [(200_000, 6)]),
+        // The scalar never moves (g = 9): what the ordinary outer changes pay.
+        new("gt_still", "SELECT o.id, o.amt FROM o WHERE (o.amt * 1000 + o.id % 1000) * 10 > (SELECT SUM(i.qty) FROM i WHERE i.g = 9)", outer, inner, inner / 5, Fine),
+        // Correlated: four groups of a quarter of the table each, and 200k groups of five rows.
+        new("gt_corr_big", "SELECT o.id, o.amt FROM o WHERE (o.amt * 1000 + o.id % 1000) * 250 > (SELECT SUM(i.qty) FROM i WHERE i.g = o.g)", outer, inner, inner / 5, Coarse),
+        new("gt_corr_small", "SELECT o.id, o.amt FROM o WHERE o.amt * 5 > (SELECT SUM(i.qty) FROM i WHERE i.k = o.k)", outer, inner, inner / 5, Fine),
+        // The scalar jumps between 100 and 900 each tick, so 80% of the outer rows really change.
+        new("gt_jump", "SELECT o.id, o.amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i WHERE i.g = 8)", outer, inner, inner / 5, [(100, 6)]),
         new("corr", "SELECT o.id, o.amt, (SELECT SUM(i.qty) FROM i WHERE i.k = o.k) AS s FROM o", outer, inner, inner / 5, Fine),
         // The exchange's worst case: one inner row per group, and few outer rows to join.
         new("corr_wide", "SELECT o.id, o.amt, (SELECT SUM(i.qty) FROM i WHERE i.k = o.k) AS s FROM o", outer / 10, inner, inner, Fine),
@@ -64,6 +80,11 @@ internal static class ScalarSubqueryParallelBenchmark
 
     public static int Run(string[] args)
     {
+        if (args.Length > 1 && args[1] == "check")
+        {
+            return ScalarCompareJoinCheck.Run(args.Length > 2 ? int.Parse(args[2], CultureInfo.InvariantCulture) : 20);
+        }
+
         string At(int i, string d) => args.Length > i ? args[i] : d;
         int IntAt(int i, int d) => args.Length > i ? int.Parse(args[i], CultureInfo.InvariantCulture) : d;
         var mode = At(1, "scale");
@@ -71,7 +92,7 @@ internal static class ScalarSubqueryParallelBenchmark
         var ws = At(3, "1,2,4,8,10,12").Split(',').Select(x => int.Parse(x, CultureInfo.InvariantCulture)).ToArray();
         var reps = IntAt(4, 5);
         var shapes = Shapes(IntAt(5, 1_000_000), IntAt(6, 1_000_000))
-            .Where(s => names == "all" ? mode != "skip" || Skippable(s) : names.Split(',').Contains(s.Name)).ToArray();
+            .Where(s => names == "all" ? (mode != "skip" || Skippable(s)) && (mode != "proto" || Comparison(s)) : names.Split(',').Contains(s.Name)).ToArray();
         if (Problem(mode, names, shapes) is { } problem)
         {
             Console.Error.WriteLine("scalarpar: " + problem);
@@ -94,10 +115,12 @@ internal static class ScalarSubqueryParallelBenchmark
                 continue;
             }
 
-            // Arm: (W, skip). W = 0 is the serial program, what the server ran before #161.
+            // Arm: (W, what replaces part of the circuit). W = 0 is the serial program, what the server ran before #161.
             var arms = mode == "skip"
-                ? ws.Where(w => w > 1).SelectMany(w => new[] { (W: w, Skip: false), (W: w, Skip: true) }).ToArray()
-                : [(0, false), .. ws.Select(w => (w, false))];
+                ? ws.Where(w => w > 1).SelectMany(w => new[] { (W: w, How: ""), (W: w, How: "skip") }).ToArray()
+                : mode == "proto"
+                ? ws.SelectMany(w => ScalarCompareJoinPrototypes.Kinds.Prepend("").Select(k => (W: w, How: k))).ToArray()
+                : [(0, ""), .. ws.Select(w => (w, ""))];
             var results = arms.ToDictionary(a => a, _ => new List<Result>());
             for (var r = -1; r < reps; r++)
             {
@@ -105,7 +128,7 @@ internal static class ScalarSubqueryParallelBenchmark
                 foreach (var arm in r % 2 == 0 ? arms : arms.Reverse())
                 {
                     IndexInPlaceOp.Verify = r < 0;
-                    var res = RunOnce(s, data, arm.W, arm.Skip);
+                    var res = RunOnce(s, data, arm.W, arm.How);
                     if (r >= 0)
                     {
                         results[arm].Add(res);
@@ -119,14 +142,14 @@ internal static class ScalarSubqueryParallelBenchmark
                 Console.Error.WriteLine($"scalarpar: {s.Name}: the arms' final views differ, so their timings mean nothing:");
                 foreach (var (arm, rs) in results)
                 {
-                    Console.Error.WriteLine($"  W={arm.W}{(arm.Skip ? " skip" : "")}: {string.Join(", ", rs.Select(x => $"{x.RowCount} rows/{x.Digest:x}").Distinct())}");
+                    Console.Error.WriteLine($"  W={arm.W}{(arm.How == "" ? "" : " " + arm.How)}: {string.Join(", ", rs.Select(x => $"{x.RowCount} rows/{x.Digest:x}").Distinct())}");
                 }
 
                 return 1;
             }
 
             Console.WriteLine($"   final view {all[0].RowCount:N0} rows; every arm's view identical: yes");
-            Report(s, arms, results, mode == "skip");
+            Report(s, arms, results, mode != "scale");
         }
 
         return 0;
@@ -136,11 +159,13 @@ internal static class ScalarSubqueryParallelBenchmark
     // EXCEPT's matching join.
     private static bool Skippable(Shape s) => s.Name is "corr" or "corr_wide" or "except";
 
+    private static bool Comparison(Shape s) => s.Name.StartsWith("gt_", StringComparison.Ordinal);
+
     private static string? Problem(string mode, string names, Shape[] shapes)
     {
-        if (mode is not ("scale" or "prof" or "skip"))
+        if (mode is not ("scale" or "prof" or "skip" or "proto"))
         {
-            return $"unknown mode '{mode}': scale, prof or skip";
+            return $"unknown mode '{mode}': scale, prof, skip, proto or check";
         }
 
         if (shapes.Length == 0 || (names != "all" && shapes.Length != names.Split(',').Length))
@@ -151,6 +176,11 @@ internal static class ScalarSubqueryParallelBenchmark
         if (mode == "skip" && shapes.FirstOrDefault(s => !Skippable(s)) is { } none)
         {
             return $"{none.Name} has no exchange that skip can replace";
+        }
+
+        if (mode == "proto" && shapes.FirstOrDefault(s => !Comparison(s)) is { } other)
+        {
+            return $"{other.Name} does not compare outer rows with a scalar";
         }
 
         foreach (var s in shapes)
@@ -174,20 +204,20 @@ internal static class ScalarSubqueryParallelBenchmark
         return a.Length % 2 == 1 ? a[a.Length / 2] : (a[(a.Length / 2) - 1] + a[a.Length / 2]) / 2;
     }
 
-    private static void Report(Shape s, (int W, bool Skip)[] arms, Dictionary<(int W, bool Skip), List<Result>> results, bool skip)
+    private static void Report(Shape s, (int W, string How)[] arms, Dictionary<(int W, string How), List<Result>> results, bool sameW)
     {
         void Line(string what, Func<Result, double> f, string unit)
         {
             foreach (var arm in arms)
             {
                 var xs = results[arm].Select(f).ToArray();
-                // scale: against serial. skip: against the same W's base, paired by round.
-                var b = results[skip ? (arm.W, false) : (0, false)].Select(f).ToArray();
-                var name = (arm.W == 0 ? "serial" : "W=" + arm.W) + (arm.Skip ? " skip" : "");
+                // scale: against serial. skip, proto: against the same W's base, paired by round.
+                var b = results[sameW ? (arm.W, "") : (0, "")].Select(f).ToArray();
+                var name = (arm.W == 0 ? "serial" : "W=" + arm.W) + (arm.How == "" ? "" : " " + arm.How);
                 var ratio = Med(b) / Med(xs);
                 var pairs = xs.Zip(b, (x, y) => x < y).Count(x => x);
                 Console.WriteLine(
-                    $"   {what,-22} {name,-10} {Med(xs),10:F1} {unit}  [{xs.Min(),9:F1} {xs.Max(),9:F1}]  {ratio,6:F2}x  faster in {pairs}/{xs.Length}");
+                    $"   {what,-22} {name,-13} {Med(xs),10:F1} {unit}  [{xs.Min(),9:F1} {xs.Max(),9:F1}]  {ratio,6:F2}x  faster in {pairs}/{xs.Length}");
             }
         }
 
@@ -222,6 +252,15 @@ internal static class ScalarSubqueryParallelBenchmark
             i[n].Item1[2] = 9L;
         }
 
+        // gt_jump's scalar is one row (g = 8), replaced every tick by one whose qty is 900 or 100 in turn.
+        object?[] JumpRow(int tick) => [-1L - tick, null, 8L, tick % 2 == 0 ? 100L : 900L];
+        var jump = s.Name == "gt_jump";
+        var jumps = 0;
+        if (jump)
+        {
+            i.Add((JumpRow(0), 1L));
+        }
+
         // Each tick changes `rows` rows: a quarter each of outer inserts, outer deletes, inner inserts,
         // inner deletes. Deletes take loaded rows, each once.
         int od = 0, id = 0;
@@ -240,6 +279,12 @@ internal static class ScalarSubqueryParallelBenchmark
                 }
             }
 
+            if (jump)
+            {
+                ti.Add((JumpRow(jumps++), -1));
+                ti.Add((JumpRow(jumps), 1));
+            }
+
             return new Rows(to, ti);
         }).ToArray()).ToArray();
         return new Data(new Rows(o, i), ticks);
@@ -250,21 +295,39 @@ internal static class ScalarSubqueryParallelBenchmark
             ? p!
             : throw new InvalidOperationException("parallel compile refused: " + s.Name);
 
-    private static Result RunOnce(Shape s, Data data, int w, bool skip)
+    private static Result RunOnce(Shape s, Data data, int w, string how)
     {
         if (w == 0)
         {
             var p = SqlProgram.Compile(Program(s), new HashSet<string>(["v"], StringComparer.Ordinal), ArrowSqlSnapshotCodecs.Instance);
+            Prototype(p.Circuit);
             return Drive(s, data, r => { p.Table("o").Push(r.O); p.Table("i").Push(r.I); }, p.Step, () => p.Outputs["v"].CurrentView);
         }
 
         using var q = Compile(s, w);
-        if (skip)
+        if (how == "skip")
         {
             SkipExchanges(q, all: s.Name == "except");
         }
+        else
+        {
+            for (var r = 0; r < q.Workers; r++)
+            {
+                Prototype(q.Circuit.Replicas[r]);
+            }
+        }
 
         return Drive(s, data, r => { q.Table("o").Push(r.O); q.Table("i").Push(r.I); }, q.Step, () => q.Outputs["v"].CurrentView);
+
+        // A circuit's own operators, so each has its own compiled expressions.
+        void Prototype(RootCircuit c)
+        {
+            if (how != "")
+            {
+                var view = SqlProgram.Resolve(Program(s), new HashSet<string>(["v"], StringComparer.Ordinal)).Views[0].Query;
+                ScalarCompareJoinPrototypes.Swap(c, new ScalarCompareJoinPrototypes.Shape(view), how);
+            }
+        }
     }
 
     private static Result Drive(Shape s, Data data, Action<Rows> push, Action step, Func<ZSet<StructuralRow, Z64>> view)
