@@ -190,7 +190,7 @@ internal sealed class StarLeftJoinOp : IOperator, ISnapshotable, IIntrospectable
                 {
                     AffectedRows++;
                     Expand(output, r, tuple, w.Value, fresh: true, 0, 1);
-                    Expand(output, r, tuple, w.Value, fresh: false, 0, -1);
+                    Expand(output, r, tuple, w.Value, fresh: false, 0, 1);
                 }
             }
         }
@@ -378,9 +378,10 @@ internal sealed class StarLeftJoinOp : IOperator, ISnapshotable, IIntrospectable
         return now;
     }
 
-    // g(r, D) times w into the output: member j's matches (or its pad), then the rest. `weight` is the product of the
-    // matches' weights so far, and the sign: apart from w, since the builder sums their products exactly. It must fit
-    // a long itself: more matches than that fail the step.
+    // g(r, D) times w into the output, or its retraction from the old dimensions (not fresh): member j's matches (or
+    // its pad), then the rest. `weight` is the product of the matches' weights so far. It must fit a long: more
+    // matches than that fail the step. w and the retraction's sign stay apart from it, since the output sums them
+    // exactly.
     private void Expand(ZSetBuilder<StructuralRow, Z64> output, StructuralRow r, StructuralRow tuple, long w, bool fresh, int j, long weight)
     {
         if (j == _members.Length)
@@ -392,11 +393,23 @@ internal sealed class StarLeftJoinOp : IOperator, ISnapshotable, IIntrospectable
             }
             catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
             {
-                _errors.Defer(new Expansion(r, [.. _matches], null), new Z64(w), new Z64(weight), e);
+                _errors.Defer(new Expansion(r, [.. _matches], null), new Z64(w), new Z64(weight), e, negate: !fresh);
                 return;
             }
 
-            output.AddProduct(row, new Z64(w), new Z64(weight));
+            if (fresh)
+            {
+                output.AddProduct(row, new Z64(w), new Z64(weight));
+            }
+            else if (w != long.MinValue)
+            {
+                output.AddProduct(row, new Z64(-w), new Z64(weight));
+            }
+            else
+            {
+                output.AddExact(row, -((Int128)w * weight));
+            }
+
             return;
         }
 
@@ -406,7 +419,7 @@ internal sealed class StarLeftJoinOp : IOperator, ISnapshotable, IIntrospectable
         {
             foreach (var (d, dw) in Group(j, key, fresh))
             {
-                if (m.Residual is { } residual && !Passes(residual, r, d, w, j, weight, dw.Value))
+                if (m.Residual is { } residual && !Passes(residual, r, d, w, fresh, j, weight, dw.Value))
                 {
                     continue;
                 }
@@ -424,7 +437,7 @@ internal sealed class StarLeftJoinOp : IOperator, ISnapshotable, IIntrospectable
         }
     }
 
-    private bool Passes(Func<StructuralRow, StructuralRow, bool> residual, StructuralRow r, StructuralRow d, long w, int j, long weight, long candidateWeight)
+    private bool Passes(Func<StructuralRow, StructuralRow, bool> residual, StructuralRow r, StructuralRow d, long w, bool fresh, int j, long weight, long candidateWeight)
     {
         try
         {
@@ -432,7 +445,7 @@ internal sealed class StarLeftJoinOp : IOperator, ISnapshotable, IIntrospectable
         }
         catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
         {
-            _errors.Defer(new Expansion(r, _matches[..j], d), new Z64(w), new Z64(checked(weight * candidateWeight)), e);
+            _errors.Defer(new Expansion(r, _matches[..j], d), new Z64(w), new Z64(checked(weight * candidateWeight)), e, negate: !fresh);
             return false;
         }
     }

@@ -190,6 +190,27 @@ public class FoldedProjectionErrorTests
         Assert.Throws<OverflowException>(() => run.Step());
     }
 
+    /// <summary>The same for a dimension row at the smallest weight: moving it by one is a delta of one.</summary>
+    [Fact]
+    public void AStarRetractsTheSmallestDimensionWeight()
+    {
+        SignedInputsMode.Enabled = true;
+        try
+        {
+            using var run = Build("star", 0, blocks: false);
+            run.Push("i", long.MinValue, 1L, 1L);
+            run.Step();
+            run.Push("o", 1, 1L, 1L, 5L, 0L);
+            run.Step();
+            run.Push("i", 1, 1L, 1L);
+            Assert.EndsWith((long.MinValue + 1).ToString(System.Globalization.CultureInfo.InvariantCulture), Assert.Single(run.Step()));
+        }
+        finally
+        {
+            SignedInputsMode.Reset();
+        }
+    }
+
     /// <summary>A retracted row's weight may not fit a long negated, where the sum of the output does.</summary>
     [Fact]
     public void AStarRetractsTheSmallestWeight()
