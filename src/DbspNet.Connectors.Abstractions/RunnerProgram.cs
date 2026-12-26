@@ -301,6 +301,8 @@ internal abstract class RunnerProgram
 
         internal override IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>> EnumerateShards() => output.ShardViews;
 
+        internal override IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>>? EnumerateShardsInHashOrder() => output.ShardViewsInHashOrder;
+
         internal override long ViewBytes => output.TotalBytes;
     }
 }
@@ -342,6 +344,12 @@ internal abstract class RunnerOutput
     /// <summary>Every row of the view as one enumeration per worker, not summed across them (a full write by rows,
     /// issue #71): a row may come from several, with counts that sum.</summary>
     internal virtual IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>> EnumerateShards() => [EnumerateView()];
+
+    /// <summary>As <see cref="EnumerateShards"/>, but each worker's rows in ascending hash order, each row once, so a
+    /// full write by rows sums equal rows across the workers (issue #150). Null when some worker cannot be read so
+    /// (a view not held as blocks, or one a GC floor or a long overflow keeps from streaming), and for one worker,
+    /// which needs no sum.</summary>
+    internal virtual IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>>? EnumerateShardsInHashOrder() => null;
 
     /// <summary>Each worker's view held as blocks, when every one is (docs/design-bounded-memory.md
     /// §3h): a full write builds its Arrow from them. Null otherwise.</summary>

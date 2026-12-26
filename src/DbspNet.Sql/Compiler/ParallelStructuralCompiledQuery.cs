@@ -345,6 +345,34 @@ public sealed class ParallelProgramOutput
     internal IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>> ShardViews =>
         [.. _shards.Select(static s => s.EnumerateCurrent())];
 
+    /// <summary>Each worker's view streamed from its runs, in ascending hash order with each row once, so a full write
+    /// by rows can sum equal rows across the workers (issue #150). Not <see cref="ShardViews"/>: a worker's view read
+    /// that way may be its cached set, in no particular order. Null unless every worker's view is held as blocks and
+    /// can be streamed (no GC floor on a waiting level, no pending sum past a long).</summary>
+    internal IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>>? ShardViewsInHashOrder
+    {
+        get
+        {
+            if (_shards.Count == 1 || ShardTraces is not { } traces)
+            {
+                return null;
+            }
+
+            var views = new IEnumerable<KeyValuePair<StructuralRow, Z64>>[traces.Count];
+            for (var w = 0; w < traces.Count; w++)
+            {
+                if (traces[w].StreamRows() is not { } rows)
+                {
+                    return null;
+                }
+
+                views[w] = rows;
+            }
+
+            return views;
+        }
+    }
+
     // The sum of the shard integrals, formed (W > 1).
     private ZSet<StructuralRow, Z64> FormView()
     {

@@ -28,9 +28,14 @@ internal sealed record RowBatch(RecordBatch Batch, IReadOnlyList<object> Rows, l
 /// <remarks>
 /// Several sources (a parallel program's workers) are merged in row-hash order, the order a blocked view enumerates
 /// its rows and a blocked output row index stores them, so consecutive batches cover ascending hash ranges and the
-/// index concatenates their runs. Their rows are not summed: with no negative count, each worker's rows written as
-/// they are make the same multiset. A negative count is dropped from a single source (a view never holds one; the
-/// whole-view writes dropped it too), and refuses a merged stream, since another worker's count may cancel it.
+/// index concatenates their runs. When every source enumerates in hash order (each worker's blocked view read from
+/// its runs), the rows of one hash are adjacent across the sources and equal ones are summed there, so a worker's
+/// negative count meets the other workers' counts for the same row (issue #150: routine under signed inputs, where a
+/// row and a never-inserted retraction that differ only in a dropped column sit on different workers). A row whose
+/// sum is not positive is dropped, as from a single source (a view never holds one; the whole-view writes dropped it
+/// too). Sources in another order are merged without summing (with no negative count, each worker's rows written as
+/// they are make the same multiset), and a negative count refuses the stream, since another worker's count may
+/// cancel it.
 /// </remarks>
 internal sealed class RowStream : IDisposable
 {
@@ -43,6 +48,14 @@ internal sealed class RowStream : IDisposable
     private readonly long _batchBytes;
     private readonly List<object> _rows = [];
 
+    // Whether every source enumerates in hash order, so equal rows across the sources are summed.
+    private readonly bool _hashOrdered;
+
+    // A hash group's rows that several sources hold, summed, waiting to be taken in turn; reused group to group.
+    private readonly List<(StructuralRow Row, Int128 Weight)> _group = [];
+    private readonly Dictionary<StructuralRow, int> _groupAt = [];
+    private int _groupNext;
+
     // The sources whose next row is waiting, by that row's hash (ties by source): a merge in hash order.
     private readonly PriorityQueue<int, ulong> _heads = new();
     private bool _started;
@@ -54,9 +67,10 @@ internal sealed class RowStream : IDisposable
 
     private RowStream(
         SqlSchema sql, Schema arrow, List<IEnumerator<KeyValuePair<StructuralRow, Z64>>> sources,
-        ViewArrow.OutputBuffers? buffers, int batchRows, long batchBytes)
+        ViewArrow.OutputBuffers? buffers, int batchRows, long batchBytes, bool hashOrdered)
     {
         _sql = sql;
+        _hashOrdered = hashOrdered;
         _arrow = arrow;
         _sources = sources;
         _ownsBuffers = buffers is null;
@@ -67,9 +81,11 @@ internal sealed class RowStream : IDisposable
 
     /// <summary>A stream over <paramref name="sources"/>' rows (one per worker, or one for the whole view).</summary>
     /// <param name="buffers">The buffers to build into, reused across batches; null: the stream's own.</param>
+    /// <param name="hashOrdered">Whether every source enumerates its rows in ascending hash order, each row once:
+    /// equal rows across the sources are then summed rather than refused on a negative count.</param>
     public static RowStream Open(
         SqlSchema sql, Schema arrow, IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>> sources,
-        ViewArrow.OutputBuffers? buffers = null, int batchRows = 0, long batchBytes = 0)
+        ViewArrow.OutputBuffers? buffers = null, int batchRows = 0, long batchBytes = 0, bool hashOrdered = false)
     {
         ArgumentNullException.ThrowIfNull(sql);
         ArgumentNullException.ThrowIfNull(arrow);
@@ -77,11 +93,13 @@ internal sealed class RowStream : IDisposable
         return new RowStream(
             sql, arrow, [.. sources.Select(s => s.GetEnumerator())], buffers,
             batchRows > 0 ? batchRows : ViewArrow.RowBatchRowsNow,
-            batchBytes > 0 ? batchBytes : ViewArrow.BatchBytesNow);
+            batchBytes > 0 ? batchBytes : ViewArrow.BatchBytesNow,
+            hashOrdered);
     }
 
-    /// <summary>Set when a merged stream found a negative count: the workers' rows must then be summed. Batches built
-    /// before it may have been written: the caller abandons them and writes the view whole.</summary>
+    /// <summary>Set when a merged stream of sources not in hash order found a negative count (the workers' rows must
+    /// then be summed), or a summed count past a long, either way. Batches built before it may have been written: the caller
+    /// abandons them and writes the view whole.</summary>
     public bool Refused { get; private set; }
 
     /// <summary>The batches built so far.</summary>
@@ -175,11 +193,46 @@ internal sealed class RowStream : IDisposable
             }
         }
 
-        while (_heads.TryDequeue(out var source, out _))
+        while (true)
         {
+            if (_groupNext < _group.Count)
+            {
+                var (summed, total) = _group[_groupNext++];
+
+                // A sum past a long either way refuses before one not positive is dropped: the whole write's sum
+                // (ZSetBuilder) rejects it too, so a streamed write must not commit without it.
+                if (total > long.MaxValue || total < long.MinValue)
+                {
+                    Refused = true;
+                    return false;
+                }
+
+                if (total <= 0)
+                {
+                    continue;
+                }
+
+                (_carry, _carryLeft, _carryBytes) = (summed, (long)total, RowArrow.RowBytes(_sql, summed));
+                return true;
+            }
+
+            if (!_heads.TryDequeue(out var source, out var priority))
+            {
+                _carry = null;
+                return false;
+            }
+
             var (row, weight) = _sources[source].Current;
             Push(source);
-            if (weight.Value < 0 && _sources.Count > 1)
+
+            // Rows of this hash from other sources (or a colliding row from this one) are adjacent: sum the equal ones.
+            if (_hashOrdered && _heads.TryPeek(out _, out var next) && next >> 32 == priority >> 32)
+            {
+                Gather(row, weight, priority >> 32);
+                continue;
+            }
+
+            if (weight.Value < 0 && _sources.Count > 1 && !_hashOrdered)
             {
                 Refused = true;
                 return false;
@@ -193,9 +246,36 @@ internal sealed class RowStream : IDisposable
             (_carry, _carryLeft, _carryBytes) = (row, weight.Value, RowArrow.RowBytes(_sql, row));
             return true;
         }
+    }
 
-        _carry = null;
-        return false;
+    // Every queued row of the hash (the first already taken), equal rows summed into the group, found by a lookup: a
+    // hash many rows collide on costs one pass, not one per pair. A source holds each row once, so equal rows come
+    // from different sources. The group holds the rows of one hash, as each worker's own stream does.
+    private void Gather(StructuralRow first, Z64 weight, ulong hash)
+    {
+        _group.Clear();
+        _groupAt.Clear();
+        _groupNext = 0;
+        Add(first, weight);
+        while (_heads.TryPeek(out _, out var next) && next >> 32 == hash)
+        {
+            var source = _heads.Dequeue();
+            var (row, w) = _sources[source].Current;
+            Push(source);
+            Add(row, w);
+        }
+
+        void Add(StructuralRow row, Z64 w)
+        {
+            if (_groupAt.TryGetValue(row, out var i))
+            {
+                _group[i] = (_group[i].Row, _group[i].Weight + w.Value);
+                return;
+            }
+
+            _groupAt[row] = _group.Count;
+            _group.Add((row, w.Value));
+        }
     }
 
     // The source's next row, if any, queued by its hash. The row taken from it before stays in the carry.
@@ -218,6 +298,8 @@ internal sealed class RowStream : IDisposable
 
         _carry = null;
         _rows.Clear();
+        _group.Clear();
+        _groupAt.Clear();
         if (_ownsBuffers)
         {
             _buffers.Dispose();
