@@ -491,7 +491,9 @@ id      = "ptopk-row-number-keeps-all-duplicates"
 file    = "src/DbspNet.Core/Operators/Stateful/PartitionedTopKCompactOp.cs"
 find    = "var take = Math.Min(weight, _limit - _rowsBefore);"
 replace = "var take = weight;"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PartitionedTopKTests|FullyQualifiedName~DbspNet.Tests.EndToEnd.PartitionedTopKCompactPbtTests"
+# Not the test with a row of weight 2^40: this mutant keeps every copy, and numbering them takes all the memory
+# there is, which stops the CI runner before the other tests' failures are reported.
+tests   = "(FullyQualifiedName~DbspNet.Tests.Sql.PartitionedTopKTests&FullyQualifiedName!~HeavyRow_IsCutBeforeItIsNumbered)|FullyQualifiedName~DbspNet.Tests.EndToEnd.PartitionedTopKCompactPbtTests"
 expect  = "killed"
 
 [[mutant]]
