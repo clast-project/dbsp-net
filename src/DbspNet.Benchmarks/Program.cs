@@ -95,7 +95,7 @@ if (args.Length > 0 && args[0] == "parlat")
 }
 
 // Parallel scalar subqueries and EXCEPT (docs/design-structural-parallel.md §9.6):
-// `dotnet run -- scalarpar [scale|prof|skip] [programs] [Ws] [reps] [outer] [inner]`
+// `dotnet run -- scalarpar [scale|prof|skip|proto|check] [programs] [Ws] [reps] [outer] [inner]`
 if (args.Length > 0 && args[0] == "scalarpar")
 {
     return DbspNet.Benchmarks.ScalarSubqueryParallelBenchmark.Run(args);

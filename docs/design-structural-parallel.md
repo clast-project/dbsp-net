@@ -288,7 +288,8 @@ matched serial to within a few percent, bar one noisy EXCEPT bulk (0.91×).
 
   Serial bulk is unchanged. At W=12 the first program's bulk step read 143 → 179 ms, because one 32 ms collection
   falls inside it that did not before; it allocates 4% less. A scalar compared with an outer column
-  (`amt > (SELECT …)`) or selected still rewrites the outer side.
+  (`amt > (SELECT …)`) or selected still rewrites the outer side; for the comparison, see
+  [design-scalar-comparison-join.md](design-scalar-comparison-join.md).
   *One status column for the nullable forms (2026-12-25, #164).* `IN` and `NOT IN` with a nullable operand joined
   the subquery's row count and its NULL count separately, each join with its own copy of the outer rows. They
   now join one status (no rows / no NULL / a NULL, and a fourth for a negative NULL count under signed inputs)

@@ -688,6 +688,55 @@ replace = "            _heads.Enqueue(shard, (ulong)shard);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"
 
+# Issue #150: equal rows summed across the workers.
+[[mutant]]
+id      = "stream-hash-group-not-summed"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "                if (_heads.TryPeek(out _, out var next) && next >> 32 == priority >> 32)"
+replace = "                if (_shards.Count > 64 && _heads.TryPeek(out _, out var next) && next >> 32 == priority >> 32)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-hash-group-gathers-one"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "        while (_heads.TryPeek(out _, out var next) && next >> 32 == hash)"
+replace = "        while (_heads.TryPeek(out _, out var next) && next >> 32 == hash + 1)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-hash-group-equal-rows-apart"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "            if (_groupAt.TryGetValue(row, out var i))"
+replace = "            if (_groupAt.TryGetValue(row, out var i) && i < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-hash-group-collisions-merged"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "            if (_groupAt.TryGetValue(row, out var i))"
+replace = "            if (_groupAt.TryGetValue(_groupAt.Count > 0 ? _groupAt.Keys.First() : row, out var i))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-negative-overflow-dropped"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "            if (weight > long.MaxValue || weight < long.MinValue)"
+replace = "            if (weight > long.MaxValue || weight < long.MinValue - (Int128)1)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "stream-sum-overflow-not-refused"
+file    = "src/DbspNet.Persistence/Blocks/ViewArrow.cs"
+find    = "            if (weight > long.MaxValue || weight < long.MinValue)"
+replace = "            if (weight > long.MaxValue + (Int128)1 || weight < long.MinValue)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
 [[mutant]]
 id      = "stream-gathered-run-spilled-mid-write"
 file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
@@ -756,8 +805,65 @@ expect  = "killed"
 [[mutant]]
 id      = "rows-merged-negative-not-refused"
 file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
-find    = "            if (weight.Value < 0 && _sources.Count > 1)"
-replace = "            if (weight.Value < 0 && _sources.Count > 64)"
+find    = "            if (weight.Value < 0 && _sources.Count > 1 && !_hashOrdered)"
+replace = "            if (weight.Value < 0 && _sources.Count > 64 && !_hashOrdered)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+# Issue #150: equal rows summed across sources in hash order.
+[[mutant]]
+id      = "rows-hash-group-not-summed"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "            if (_hashOrdered && _heads.TryPeek(out _, out var next) && next >> 32 == priority >> 32)"
+replace = "            if (_hashOrdered && _sources.Count > 64 && _heads.TryPeek(out _, out var next) && next >> 32 == priority >> 32)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-hash-group-gathers-one"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "        while (_heads.TryPeek(out _, out var next) && next >> 32 == hash)"
+replace = "        while (_heads.TryPeek(out _, out var next) && next >> 32 == hash + 1)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-hash-group-equal-rows-apart"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "            if (_groupAt.TryGetValue(row, out var i))"
+replace = "            if (_groupAt.TryGetValue(row, out var i) && i < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-hash-group-collisions-merged"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "            if (_groupAt.TryGetValue(row, out var i))"
+replace = "            if (_groupAt.TryGetValue(_groupAt.Count > 0 ? _groupAt.Keys.First() : row, out var i))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-sum-overflow-not-refused"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "                if (total > long.MaxValue || total < long.MinValue)"
+replace = "                if (total > long.MaxValue + (Int128)1 || total < long.MinValue)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-negative-overflow-dropped"
+file    = "src/DbspNet.Persistence/Blocks/RowStream.cs"
+find    = "                if (total > long.MaxValue || total < long.MinValue)"
+replace = "                if (total > long.MaxValue || total < long.MinValue - (Int128)1)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rows-writer-not-hash-ordered"
+file    = "src/DbspNet.Connectors.Abstractions/FullViewWriter.cs"
+find    = "buffers, hashOrdered: ordered is not null);"
+replace = "buffers, hashOrdered: false);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputByRowsTests"
 expect  = "killed"
 
@@ -1006,4 +1112,20 @@ file    = "src/DbspNet.Connectors.Abstractions/PipelineRunner.cs"
 find    = "                bytes = _view!.ViewBytes;"
 replace = "                bytes = 0;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.PipelineRunnerStreamingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "entries-run-sum-wraps"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "                        group[j] = (group[j].Block, group[j].Index, group[j].Weight + c.Block.Weight(c.Index));"
+replace = "                        group[j] = (group[j].Block, group[j].Index, (long)(group[j].Weight + c.Block.Weight(c.Index)));"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "entries-equal-runs-apart"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = "                    if (at.TryGetValue(row, out var j))"
+replace = "                    if (at.TryGetValue(row, out var j) && j < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"
