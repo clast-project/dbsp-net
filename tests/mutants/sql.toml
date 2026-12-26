@@ -1968,7 +1968,7 @@ expect  = "killed"
 [[mutant]]
 id      = "reshard-broadcast-inner-left-anywhere"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "broadcastRight ? BroadcastLeftPlacement(ctx.GetPartition(left))"
+find    = "broadcastRight ? BroadcastLeftPlacement(ctx.GetPartition(left), ctx.ArrivalSchema(left))"
 replace = "broadcastRight ? ReshardPlacement.Anywhere"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests.A_resharded_run"
 expect  = "killed"
@@ -1976,7 +1976,7 @@ expect  = "killed"
 [[mutant]]
 id      = "reshard-broadcast-left-join-left-anywhere"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "broadcastRight ? BroadcastLeftPlacement(leftPartition)"
+find    = "broadcastRight ? BroadcastLeftPlacement(leftPartition, leftArrival)"
 replace = "broadcastRight ? ReshardPlacement.Anywhere"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests.A_resharded_run"
 expect  = "killed"
@@ -1986,14 +1986,23 @@ expect  = "killed"
 id      = "reshard-broadcast-gathered-left-anywhere"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
 find    = '''
-    private static ReshardPlacement BroadcastLeftPlacement(PartitionInfo input)
+    private static ReshardPlacement BroadcastLeftPlacement(PartitionInfo input, Schema? arrival)
     {
         if (input.Gathered)'''
 replace = '''
-    private static ReshardPlacement BroadcastLeftPlacement(PartitionInfo input)
+    private static ReshardPlacement BroadcastLeftPlacement(PartitionInfo input, Schema? arrival)
     {
         if (input.Gathered && Environment.ProcessorCount < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests.A_resharded_run"
+expect  = "killed"
+
+# A left that claims no partition may go anywhere: a row's later delete then misses it.
+[[mutant]]
+id      = "reshard-broadcast-arrival-ignored"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "            : arrival is not null"
+replace = "            : arrival is not null && Environment.ProcessorCount < 0"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------

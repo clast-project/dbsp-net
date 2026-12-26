@@ -356,11 +356,16 @@ public static class ParallelReshard
                             continue;
                         }
 
+                        ReshardPlacement? place = ix.Placement switch
+                        {
+                            ReshardPlacement.HashOfValue h => new ReshardPlacement.Hash(h.Of),
+                            ReshardPlacement.Arrival a => a,
+                            _ => null,
+                        };
                         foreach (var group in trace)
                         {
-                            if (ix.Placement is ReshardPlacement.HashOfValue byValue)
+                            if (place is not null)
                             {
-                                var place = new ReshardPlacement.Hash(byValue.Of);
                                 foreach (var (value, weight) in group.Value)
                                 {
                                     foreach (var target in Targets(place, value, w, oldW, newW, op, ix.Name))
@@ -554,6 +559,9 @@ public static class ParallelReshard
 
             case ReshardPlacement.Replicated:
                 return Enumerable.Range(0, newW);
+
+            case ReshardPlacement.Arrival a:
+                return [Bucket(a.Of(entry), newW)];
 
             case ReshardPlacement.Linear:
                 // Any placement sums to the same result; spread deterministically.

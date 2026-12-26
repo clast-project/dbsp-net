@@ -311,7 +311,7 @@ Inputs are sharded by `OfWholeRow(row) % W`; every exchange places by its own pa
 | `IncrementalAggregateOp` (GROUP BY), exchange kept | key = group key row, value = input row; `aggstate` blobs by key | `OWR(key, groupKeySchema)` |
 | ″, exchange **elided** (input already partitioned on a subset of the group columns) | same | the **upstream** hash over the subset columns of the stored **value** row, in upstream order/schema; worker 0 if upstream was gathered |
 | `IncrementalJoinOp` / `LeftJoin` / `FullJoin` (hash) | left + right traces keyed by the equi-key | `OWR(key, keySchema)` — proven equal to the exchange's `OfRow(row, indices, keySchema)`; left and right agree |
-| `IncrementalJoinOp`, **broadcast** join | left trace, right trace | right: **replicated** (identical copy on every worker); left: where its input put the row, `OfRow(value, claimed key, its schema)` on the stored **value** row, or worker 0 if the input was gathered; **linear** only when the input claims no partition (#145, below) |
+| `IncrementalJoinOp`, **broadcast** join | left trace, right trace | right: **replicated** (identical copy on every worker); left: where its input put the row, `OfRow(value, claimed key, its schema)` on the stored **value** row, or worker 0 if the input was gathered; where the table's own split put it if the input claims no partition but still carries the table's rows; **linear** otherwise (#145, below) |
 | residual outer join: 2× `DistinctOp` over matched rows | joined rows | `OfRow(row, leftIndices, leftKeySchema)` on the stored joined row (not `OWR(row)`) |
 | residual outer join: `DistinctOp` over side rows; semi `IncrementalJoinOp` on row identity | rows / keys = side rows | `OWR(row, sideSchema)` |
 | SemiJoin (EXISTS/IN/anti): `DistinctOp` over key tuples; `IncrementalJoinOp` | key rows | `OWR(key, semiKeySchema)` |
@@ -396,6 +396,18 @@ INNER, LEFT and one-row cross joins alike. The left trace now goes where the cla
 fingerprints are unchanged. A snapshot the old code re-sharded wrongly is refused at its next
 re-shard, but restores without an error at an unchanged W, and has to be rebuilt from its inputs.
 Tests: `ReshardBroadcastJoinTests`.
+
+**A left that claims no partition is not free either.** The sum over workers is right wherever its rows sit, but
+a later delete goes where the table's split sends it. If the row is elsewhere, it stays there with weight 1 and
+the delete with weight −1 on another worker. When the right side moves, both are joined again, and an expression
+above the join that raises for that row fails a valid step (`12 / (o.amt + (SELECT COUNT(*) FROM i))`). So such a
+row goes where it would arrive today: `ReshardPlacement.Arrival`, the hash of the whole table row, which
+is also in the leading columns after a broadcast join or a filter. It does not check where rows were: the old
+placement was valid, and moving them brings a row and its delete together again.
+
+**Still open:** a projection below the join drops columns that hash needs, and those rows are still placed as linear
+state. Column pruning adds one below INNER and LEFT joins, not below scalar subqueries. Closing it takes an exchange
+by the projected row in front of such joins, paid on every step.
 
 **ivm-bench SF=3** (`ARMS="12:to=8 8:to=12" scripts/measure-checkpoint.sh`, 5 runs each,
 medians [ranges], all 10 restores matched; `docs/reshard-results-20261031.txt`):

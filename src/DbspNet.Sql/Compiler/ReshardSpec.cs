@@ -28,6 +28,12 @@ public abstract record ReshardPlacement
     /// a broadcast join's left, which stays where its input put it.</summary>
     public sealed record HashOfValue(Func<StructuralRow, int> Of) : ReshardPlacement;
 
+    /// <summary>As <see cref="HashOfValue"/>, for an output that claims no partition: the sum over workers is right
+    /// wherever a row sits, but a later delete goes where this says, and on another worker it would not meet the
+    /// row, which would then still raise its errors there. An entry found elsewhere is moved, not refused: a
+    /// re-shard before this placement existed spread such state anywhere.</summary>
+    public sealed record Arrival(Func<StructuralRow, int> Of) : ReshardPlacement;
+
     /// <summary>Gathered: all of it on worker 0.</summary>
     public sealed record Worker0 : ReshardPlacement;
 
@@ -36,7 +42,8 @@ public abstract record ReshardPlacement
 
     /// <summary>Any placement: the operator is linear and every consumer reads the sum over
     /// workers, so where an entry sits does not change the result. Not for an operator whose output
-    /// claims a partition: a consumer that elides its exchange on the claim reads one worker (#145).</summary>
+    /// claims a partition: a consumer that elides its exchange on the claim reads one worker (#145). Where the input's
+    /// own placement is known, <see cref="Arrival"/> is better.</summary>
     public sealed record Linear : ReshardPlacement;
 
     /// <summary>All of it to worker 0, from whichever workers hold it: an operator that places its own
@@ -66,7 +73,8 @@ public sealed record ZSetReshardFile(
     : ReshardFile(Name, Placement);
 
 /// <summary>An indexed trace file (<c>trace.arrows</c>, <c>left.arrows</c>, <c>right.arrows</c>);
-/// placement over the key, or over each value row (<see cref="ReshardPlacement.HashOfValue"/>).</summary>
+/// placement over the key, or over each value row (<see cref="ReshardPlacement.HashOfValue"/>,
+/// <see cref="ReshardPlacement.Arrival"/>).</summary>
 public sealed record IndexedReshardFile(
     string Name, ReshardPlacement Placement, IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64> Codec)
     : ReshardFile(Name, Placement);

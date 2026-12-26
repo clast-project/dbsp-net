@@ -47,7 +47,7 @@ public class ReshardBroadcastJoinTests
         ["correlated_direct"] = "SELECT y.k, SUM(y.v) AS v, SUM(y.n) AS n FROM (SELECT o.k, o.v, (SELECT COUNT(*) FROM e WHERE e.v = o.k) AS n "
             + "FROM o) y GROUP BY y.k",
         ["except"] = "SELECT k, v FROM o EXCEPT SELECT w, w FROM d",
-        // the left input claims no partition: its rows may go anywhere
+        // the left input claims no partition: its rows go where the table's own split puts them
         ["unclaimed"] = $"SELECT o.k, o.v, g.n FROM o CROSS JOIN {Count}",
     };
 
@@ -171,11 +171,11 @@ public class ReshardBroadcastJoinTests
     [InlineData("left_residual", typeof(ReshardPlacement.HashOfValue), 1)]
     [InlineData("gathered", typeof(ReshardPlacement.Worker0), 1)]
     [InlineData("temporal", typeof(ReshardPlacement.HashOfValue), 1)]
-    [InlineData("unclaimed", typeof(ReshardPlacement.Linear), 1)]
+    [InlineData("unclaimed", typeof(ReshardPlacement.Arrival), 1)]
     [InlineData("scalar", typeof(ReshardPlacement.HashOfValue), 1)]
     [InlineData("two_scalars", typeof(ReshardPlacement.HashOfValue), 2)]
     [InlineData("scalar_gathered", typeof(ReshardPlacement.Worker0), 1)]
-    [InlineData("scalar_unclaimed", typeof(ReshardPlacement.Linear), 1)]
+    [InlineData("scalar_unclaimed", typeof(ReshardPlacement.Arrival), 1)]
     public void The_left_trace_is_placed_where_its_input_claims(string query, Type placement, int joins)
     {
         using var p = Compile(query, 3);
@@ -244,5 +244,106 @@ public class ReshardBroadcastJoinTests
         var ex = await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelReshard.RewriteAsync(fs, three));
         Assert.Contains(error, ex.Message, StringComparison.Ordinal);
         Assert.Equal(pointer, await fs.ReadAllBytesAsync("current.txt"));
+    }
+
+    // Each raises (4 - 4) for an outer row with amt = 2 once the right side has its second row.
+    private static readonly Dictionary<string, string> Raising = new(StringComparer.Ordinal)
+    {
+        ["scalar"] = "SELECT o.id, o.amt FROM o WHERE 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) > 2",
+        ["scalar_filtered"] = "SELECT o.id FROM o WHERE o.k = 1 AND 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) > 2",
+        ["second_scalar"] = "SELECT o.id, (SELECT MAX(i.k) FROM i) AS m, 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) AS x FROM o",
+        ["inner"] = "SELECT o.id, o.k, 12 / (o.amt + c.n - 4) AS x FROM o CROSS JOIN (SELECT COUNT(*) AS n FROM i) c",
+        ["left"] = "SELECT o.id, o.k, 12 / (o.amt + i.id - 4) AS x FROM o LEFT JOIN i ON o.k = i.k",
+    };
+
+    public static TheoryData<string, bool, bool> RaisingCases()
+    {
+        var data = new TheoryData<string, bool, bool>();
+        foreach (var query in Raising.Keys)
+        {
+            data.Add(query, false, false);
+            data.Add(query, false, true);
+
+            // A projection folded into a LEFT join raises for a pair that cancels within the tick, re-shard or
+            // not, serial too: another defect.
+            if (query != "left")
+            {
+                data.Add(query, true, false);
+            }
+        }
+
+        return data;
+    }
+
+    /// <summary>After a re-shard a row's delete reaches the worker that holds the row. Elsewhere the row would stay,
+    /// cancelled only in the sum over workers, and raise when the right side moves: a step that must not fail would.
+    /// Also for a snapshot that a re-shard before the fix spread anywhere, whose deletes had already gone elsewhere.</summary>
+    [Theory]
+    [MemberData(nameof(RaisingCases))]
+    public async Task A_deleted_row_raises_nothing_after_a_reshard(string query, bool sameTick, bool spreadBefore)
+    {
+        string[] sql =
+        [
+            "CREATE TABLE o (id BIGINT NOT NULL, k BIGINT, amt BIGINT)",
+            "CREATE TABLE i (id BIGINT NOT NULL, k BIGINT)",
+            "CREATE VIEW v AS " + Raising[query],
+        ];
+        ParallelCompiledProgram Program(int workers)
+        {
+            Assert.True(SqlProgram.TryCompileParallel(
+                sql, Views, workers, out var p, ArrowSqlSnapshotCodecs.Instance, new CompileOptions { BroadcastSmallDimensionJoins = true }));
+            return p!;
+        }
+
+        static void Outer(ParallelCompiledProgram p, long weight) =>
+            p.Table("o").Push([.. Enumerable.Range(0, 20).Select(n => (new object?[] { (long)n, 1L, 2L }, weight))]);
+
+        static void Count(ParallelCompiledProgram p, long id) => p.Table("i").Push([(new object?[] { id, 1L }, 1L)]);
+
+        var fs = new InMemoryTableFileSystem();
+        using (var producer = Program(2))
+        {
+            Assert.Contains(BroadcastLefts(producer), l => l is ReshardPlacement.Arrival);
+            Outer(producer, 1);
+            Count(producer, 1);
+            producer.Step();
+            await ParallelSnapshot.WriteAsync(producer.Circuit, fs);
+        }
+
+        var deleted = false;
+        if (spreadBefore)
+        {
+            using var four = Program(4);
+            var anywhere = four.ReshardSpecs.ToDictionary(
+                kv => kv.Key,
+                kv => kv.Value with
+                {
+                    Files = kv.Value.Files
+                        .Select(f => f is IndexedReshardFile { Placement: ReshardPlacement.Arrival } left ? left with { Placement = ReshardPlacement.Anywhere } : f)
+                        .ToList(),
+                });
+            await ParallelReshard.RewriteAsync(fs, new ParallelCompiledProgram(four.Circuit, four.Inputs, four.Outputs, anywhere));
+            await ParallelSnapshot.ReadAsync(four.Circuit, fs);
+            Outer(four, -1);
+            four.Step();
+            deleted = true;
+            await ParallelSnapshot.WriteAsync(four.Circuit, fs);
+        }
+
+        using var restored = Program(3);
+        await ParallelReshard.RewriteAsync(fs, restored);
+        await ParallelSnapshot.ReadAsync(restored.Circuit, fs);
+        if (!deleted)
+        {
+            Outer(restored, -1);
+            if (!sameTick)
+            {
+                restored.Step();
+            }
+        }
+
+        Count(restored, 2);
+        restored.Step();
+        Assert.Empty(restored.Outputs["v"].CurrentView);
     }
 }
