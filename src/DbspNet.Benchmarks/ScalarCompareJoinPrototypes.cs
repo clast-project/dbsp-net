@@ -127,6 +127,11 @@ internal static class ScalarCompareJoinPrototypes
 
         var ops = Field<List<IOperator>>(circuit, "_operators");
         var at = ops.FindIndex(o => o is IncrementalLeftJoinOp<StructuralRow, StructuralRow, StructuralRow, StructuralRow, Z64>);
+        if (at < 0)
+        {
+            throw new InvalidOperationException("the circuit has no plain scalar subquery join: compile it with ScalarFilterFoldMode off");
+        }
+
         var join = ops[at];
         var stream = Field<Stream<ZSet<StructuralRow, Z64>>>(join, "_output");
         Stream<ZSet<StructuralRow, Z64>>? padded = null;

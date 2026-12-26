@@ -7,7 +7,7 @@
 // rows where they are, after checking that every row is already on the worker its key hashes to.
 //   dotnet run --project src/DbspNet.Benchmarks -c Release -- scalarpar scale [programs] [Ws] [reps] [outer] [inner]
 //   ... scalarpar prof [programs] [Ws] [reps]      per-operator profile (perturbs the step)
-//   ... scalarpar proto [programs] [Ws] [reps]     today against the prototypes of #165; gt_* only, W = 0 is serial
+//   ... scalarpar proto [programs] [Ws] [reps]     the plain join against the prototypes of #165; gt_* only, W = 0 is serial
 //   ... scalarpar check [seeds]                    the prototypes' views against answers from the raw rows
 //   ... scalarpar skip [programs] [Ws] [reps]      base and skip interleaved; corr, corr_wide and except only
 using System.Diagnostics;
@@ -99,6 +99,8 @@ internal static class ScalarSubqueryParallelBenchmark
             return 1;
         }
 
+        // The prototypes replace the plain join, and their base is the engine before it had FilteredScalarJoinOp.
+        ScalarFilterFoldMode.Enabled = mode != "proto";
         Console.WriteLine($"# scalarpar {mode} ServerGC={System.Runtime.GCSettings.IsServerGC} DATAS={Environment.GetEnvironmentVariable("DOTNET_GCDynamicAdaptationMode") ?? "default"} reps={reps}");
         foreach (var s in shapes)
         {
