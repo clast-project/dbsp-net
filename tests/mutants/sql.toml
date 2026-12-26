@@ -2005,6 +2005,15 @@ replace = "            : arrival is not null && Environment.ProcessorCount < 0"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
 expect  = "killed"
 
+# The same for the rows a star join keeps.
+[[mutant]]
+id      = "reshard-star-fact-anywhere"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.StarJoin.cs"
+find    = "workers <= 1 ? null : factPlacement, factCodec"
+replace = "workers <= 1 ? null : ReshardPlacement.Anywhere, factCodec"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Scalar subqueries at W > 1 (#115)
 
@@ -2020,7 +2029,7 @@ expect  = "killed"
 [[mutant]]
 id      = "parallel-scalar-reshard-left-anywhere"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "leftReshard: parallel ? BroadcastLeftPlacement(outerPartition) : null,"
+find    = "leftReshard: parallel ? BroadcastLeftPlacement(outerPartition, outerArrival) : null,"
 replace = "leftReshard: parallel ? ReshardPlacement.Anywhere : null,"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests.A_resharded_run"
 expect  = "killed"

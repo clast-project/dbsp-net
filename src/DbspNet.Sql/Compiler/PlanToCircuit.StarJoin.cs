@@ -174,9 +174,10 @@ public static partial class PlanToCircuit
         // The fact: the run's input, its own Filter/Project chain fused into the operator's pass.
         Stream<ZSet<StructuralRow, Z64>> factIn;
         Func<StructuralRow, StructuralRow?>? pre = null;
+        var projects = false;
         if (IndexFusionMode.Enabled)
         {
-            (factIn, pre, _) = CompileIndexInputCore(builder, input, ctx, nullKeyIndices: null);
+            (factIn, pre, projects) = CompileIndexInputCore(builder, input, ctx, nullKeyIndices: null);
         }
         else
         {
@@ -250,7 +251,9 @@ public static partial class PlanToCircuit
                 ? new BlockedGroupTrace(factFormat)
                 : new ManagedGroupTrace<StructuralRow, StructuralRow, Z64>();
         var factCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(tupleSchema, input.Schema);
-        files.Insert(0, IZ(StarLeftJoinOp.FactFileName, workers <= 1 ? null : ReshardPlacement.Anywhere, factCodec));
+        var factPlacement = projects ? ReshardPlacement.Anywhere
+            : StarFactPlacement(ctx.GetPartition(factIn), ctx.ArrivalSchema(factIn));
+        files.Insert(0, IZ(StarLeftJoinOp.FactFileName, workers <= 1 ? null : factPlacement, factCodec));
 
         var result = Recorded(
             builder, ctx,
@@ -262,6 +265,20 @@ public static partial class PlanToCircuit
         // columns the input was partitioned by.
         Interlocked.Increment(ref StarJoinMode.Built);
         return result;
+    }
+
+    // Where the star's fact rows live: where their later deletes arrive (ReshardPlacement.Arrival). The output claims
+    // no partition, so nothing is refused for sitting elsewhere, which an older re-shard may have left behind.
+    private static ReshardPlacement StarFactPlacement(PartitionInfo input, Schema? arrival)
+    {
+        if (input.Gathered)
+        {
+            return ReshardPlacement.ToWorker0;
+        }
+
+        return BroadcastLeftPlacement(input, arrival) is ReshardPlacement.HashOfValue claimed
+            ? new ReshardPlacement.Arrival(claimed.Of)
+            : BroadcastLeftPlacement(input, arrival);
     }
 
     // The operator's delegates are each made in a method of their own, closing over only what they

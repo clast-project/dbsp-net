@@ -254,6 +254,9 @@ public class ReshardBroadcastJoinTests
         ["second_scalar"] = "SELECT o.id, (SELECT MAX(i.k) FROM i) AS m, 12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) AS x FROM o",
         ["inner"] = "SELECT o.id, o.k, 12 / (o.amt + c.n - 4) AS x FROM o CROSS JOIN (SELECT COUNT(*) AS n FROM i) c",
         ["left"] = "SELECT o.id, o.k, 12 / (o.amt + i.id - 4) AS x FROM o LEFT JOIN i ON o.k = i.k",
+        // two LEFT joins to small tables are one star join, which keeps the rows of o itself
+        ["star"] = "SELECT o.id, 12 / (o.amt + i.id - 4) AS x, j.id AS j FROM o LEFT JOIN i ON o.k = i.k LEFT JOIN i j ON o.amt = j.k",
+        ["star_filtered"] = "SELECT o.id, 12 / (o.amt + i.id - 4) AS x, j.id AS j FROM (SELECT * FROM o WHERE k = 1) o LEFT JOIN i ON o.k = i.k LEFT JOIN i j ON o.amt = j.k",
     };
 
     public static TheoryData<string, bool, bool> RaisingCases()
@@ -266,7 +269,7 @@ public class ReshardBroadcastJoinTests
 
             // A projection folded into a LEFT join raises for a pair that cancels within the tick, re-shard or
             // not, serial too: another defect.
-            if (query != "left")
+            if (query is not ("left" or "star" or "star_filtered"))
             {
                 data.Add(query, true, false);
             }
@@ -303,7 +306,10 @@ public class ReshardBroadcastJoinTests
         var fs = new InMemoryTableFileSystem();
         using (var producer = Program(2))
         {
-            Assert.Contains(BroadcastLefts(producer), l => l is ReshardPlacement.Arrival);
+            Assert.Contains(producer.ReshardSpecs.Values.SelectMany(s => s.Files), f => f.Placement is ReshardPlacement.Arrival);
+            Assert.Equal(
+                query.StartsWith("star", StringComparison.Ordinal) ? 1 : 0,
+                producer.ReshardSpecs.Values.Count(s => s.OperatorType.StartsWith("StarLeftJoinOp", StringComparison.Ordinal)));
             Outer(producer, 1);
             Count(producer, 1);
             producer.Step();
