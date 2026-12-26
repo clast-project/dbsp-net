@@ -442,6 +442,11 @@ public sealed class Resolver
         // Feldera); read as the constant n, it would put every row into one group.
         stmt = stmt with { GroupBy = GroupByPositions(stmt.GroupBy, stmt.Items, plan.Schema, scope, outer) };
 
+        // A subquery in a key or in an aggregate's argument is evaluated for each row, before the rows are
+        // grouped: a hidden column of the aggregate's input. One elsewhere in SELECT and HAVING is evaluated for
+        // each group, after it.
+        (plan, var perRow) = LayerRowSubqueries(plan, scope, outer, stmt);
+
         var groupKeyExprs = new List<ResolvedExpression>();
         var groupKeyAstItems = new List<(Expression Ast, int OutputIndex)>();
         var groupCols = new List<SchemaColumn>();
@@ -465,7 +470,7 @@ public sealed class Resolver
             }
             else
             {
-                resolved = ResolveWithoutOuterReads(gb, plan.Schema, outer, "in its GROUP BY");
+                resolved = ResolveWithoutOuterReads(gb, plan.Schema, outer, "in its GROUP BY", perRow);
                 var (name, _) = DeriveProjectionName(gb, null);
                 col = new SchemaColumn(name, resolved.Type);
             }
@@ -475,11 +480,13 @@ public sealed class Resolver
             if (seenKeys.TryGetValue(resolved, out var first))
             {
                 groupKeyAstItems.Add((gb, first));
+                perRow.Bind(gb, new ResolvedColumn(first, col.Type));
                 continue;
             }
 
             seenKeys[resolved] = groupCols.Count;
             groupKeyAstItems.Add((gb, groupCols.Count));
+            perRow.Bind(gb, new ResolvedColumn(groupCols.Count, col.Type));
             groupKeyExprs.Add(resolved);
             groupCols.Add(col);
         }
@@ -499,12 +506,12 @@ public sealed class Resolver
             }
 
             var exprItem = (ExpressionSelectItem)item;
-            CollectAggregatesInto(exprItem.Expression, plan.Schema, groupKeyAstItems, aggregates, aggIndex, outer);
+            CollectAggregatesInto(exprItem.Expression, plan.Schema, groupKeyAstItems, aggregates, aggIndex, aggStart, outer, perRow);
         }
 
         if (stmt.Having is not null)
         {
-            CollectAggregatesInto(stmt.Having, plan.Schema, groupKeyAstItems, aggregates, aggIndex, outer);
+            CollectAggregatesInto(stmt.Having, plan.Schema, groupKeyAstItems, aggregates, aggIndex, aggStart, outer, perRow);
         }
 
         var resolvedItems = new List<(ResolvedExpression Expr, string Name, string? Qualifier)>();
@@ -526,17 +533,17 @@ public sealed class Resolver
         {
             var havingExists = new List<ExistsExpression>();
             var havingIns = new List<InSubqueryExpression>();
-            CollectNonWhereBooleanSubqueries(stmt.Having, havingExists, havingIns);
+            CollectNonWhereBooleanSubqueries(stmt.Having, havingExists, havingIns, perRow.Bound);
             var (planAfterBoolH, havingExistsMap, havingInMap) =
                 WrapWithNonWhereBooleanSubqueries(withHaving, scope, outer, havingExists, havingIns, plan.Schema);
             withHaving = planAfterBoolH;
 
             var havingScalarSubs = new List<SubqueryExpression>();
-            CollectSubqueriesIntoExcludingBound(stmt.Having, havingScalarSubs, havingExistsMap, havingInMap);
+            CollectSubqueriesIntoExcludingBound(stmt.Having, havingScalarSubs, havingExistsMap, havingInMap, perRow.Bound);
             var havingInput = withHaving;
             withHaving = WrapWithScalarSubqueries(withHaving, scope, outer, havingScalarSubs, out var havingSubMap, plan.Schema);
 
-            var havingPreBound = BuildPreBoundFromBoolMaps(havingExistsMap, havingInMap);
+            var havingPreBound = BuildPreBoundFromBoolMaps(havingExistsMap, havingInMap, perRow.Bound);
             var havingPred = ResolvePostAggregateExpression(
                 stmt.Having, plan.Schema, groupKeyAstItems, aggregates, aggIndex, aggStart,
                 havingSubMap, withHaving.Schema, havingPreBound, outer);
@@ -554,7 +561,7 @@ public sealed class Resolver
         {
             if (item is ExpressionSelectItem esi)
             {
-                CollectNonWhereBooleanSubqueries(esi.Expression, selectExistsAgg, selectInsAgg);
+                CollectNonWhereBooleanSubqueries(esi.Expression, selectExistsAgg, selectInsAgg, perRow.Bound);
             }
         }
 
@@ -567,13 +574,13 @@ public sealed class Resolver
         {
             if (item is ExpressionSelectItem esi)
             {
-                CollectSubqueriesIntoExcludingBound(esi.Expression, selectSubsAgg, existsMapAgg, inMapAgg);
+                CollectSubqueriesIntoExcludingBound(esi.Expression, selectSubsAgg, existsMapAgg, inMapAgg, perRow.Bound);
             }
         }
 
         var selectAggInput = withHaving;
         withHaving = WrapWithScalarSubqueries(withHaving, scope, outer, selectSubsAgg, out var selectSubMapAgg, plan.Schema);
-        var selectPreBoundAgg = BuildPreBoundFromBoolMaps(existsMapAgg, inMapAgg);
+        var selectPreBoundAgg = BuildPreBoundFromBoolMaps(existsMapAgg, inMapAgg, perRow.Bound);
 
         resolvedItems.Clear();
         foreach (var item in stmt.Items)
@@ -3206,38 +3213,44 @@ public sealed class Resolver
         Expression expr,
         List<SubqueryExpression> acc,
         IReadOnlyDictionary<ExistsExpression, BooleanSubqueryBinding> boundExists,
-        IReadOnlyDictionary<InSubqueryExpression, BooleanSubqueryBinding> boundIn)
+        IReadOnlyDictionary<InSubqueryExpression, BooleanSubqueryBinding> boundIn,
+        IReadOnlyDictionary<Expression, ResolvedExpression>? bound = null)
     {
+        if (bound?.ContainsKey(expr) == true)
+        {
+            return;
+        }
+
         switch (expr)
         {
             case SubqueryExpression sq:
                 acc.Add(sq);
                 break;
             case BinaryExpression b:
-                CollectSubqueriesIntoExcludingBound(b.Left, acc, boundExists, boundIn);
-                CollectSubqueriesIntoExcludingBound(b.Right, acc, boundExists, boundIn);
+                CollectSubqueriesIntoExcludingBound(b.Left, acc, boundExists, boundIn, bound);
+                CollectSubqueriesIntoExcludingBound(b.Right, acc, boundExists, boundIn, bound);
                 break;
             case UnaryExpression u:
-                CollectSubqueriesIntoExcludingBound(u.Operand, acc, boundExists, boundIn);
+                CollectSubqueriesIntoExcludingBound(u.Operand, acc, boundExists, boundIn, bound);
                 break;
             case IsNullExpression isn:
-                CollectSubqueriesIntoExcludingBound(isn.Operand, acc, boundExists, boundIn);
+                CollectSubqueriesIntoExcludingBound(isn.Operand, acc, boundExists, boundIn, bound);
                 break;
             case CastExpression cast:
-                CollectSubqueriesIntoExcludingBound(cast.Operand, acc, boundExists, boundIn);
+                CollectSubqueriesIntoExcludingBound(cast.Operand, acc, boundExists, boundIn, bound);
                 break;
             case FunctionCallExpression fn:
                 foreach (var a in fn.Arguments)
                 {
-                    CollectSubqueriesIntoExcludingBound(a, acc, boundExists, boundIn);
+                    CollectSubqueriesIntoExcludingBound(a, acc, boundExists, boundIn, bound);
                 }
 
                 break;
             case InListExpression il:
-                CollectSubqueriesIntoExcludingBound(il.Probe, acc, boundExists, boundIn);
+                CollectSubqueriesIntoExcludingBound(il.Probe, acc, boundExists, boundIn, bound);
                 foreach (var v in il.Values)
                 {
-                    CollectSubqueriesIntoExcludingBound(v, acc, boundExists, boundIn);
+                    CollectSubqueriesIntoExcludingBound(v, acc, boundExists, boundIn, bound);
                 }
 
                 break;
@@ -3254,13 +3267,13 @@ public sealed class Resolver
             case CaseExpression ce:
                 foreach (var w in ce.Whens)
                 {
-                    CollectSubqueriesIntoExcludingBound(w.Condition, acc, boundExists, boundIn);
-                    CollectSubqueriesIntoExcludingBound(w.Result, acc, boundExists, boundIn);
+                    CollectSubqueriesIntoExcludingBound(w.Condition, acc, boundExists, boundIn, bound);
+                    CollectSubqueriesIntoExcludingBound(w.Result, acc, boundExists, boundIn, bound);
                 }
 
                 if (ce.ElseResult is not null)
                 {
-                    CollectSubqueriesIntoExcludingBound(ce.ElseResult, acc, boundExists, boundIn);
+                    CollectSubqueriesIntoExcludingBound(ce.ElseResult, acc, boundExists, boundIn, bound);
                 }
 
                 break;
@@ -4149,8 +4162,8 @@ public sealed class Resolver
                 : $"a correlated scalar subquery with {WhatIsAboveWhere(subPlan)} is not supported");
         }
 
-        var filter = OwnWhere(aggregate.Input)
-            ?? throw new InvalidOperationException("internal: a correlation outside the subquery's WHERE");
+        var filter = OwnWhere(aggregate.Input) ?? throw new ResolveException(
+            "a correlated scalar subquery with a subquery in the argument of its aggregate or in its GROUP BY is not supported");
 
         // Pull the correlation equalities out of the WHERE; the rest stays as the residual filter.
         var (matched, residual) = SplitCorrelation(filter.Predicate, scope);
@@ -4441,8 +4454,9 @@ public sealed class Resolver
             + "a conjunct (own column = outer column) of the subquery's WHERE");
     }
 
-    private static ResolvedExpression ResolveWithoutOuterReads(Expression e, Schema schema, OuterScope? outer, string where) =>
-        WithoutOuterReads(ResolveScalarExpression(e, schema, outer: outer), outer, where);
+    private static ResolvedExpression ResolveWithoutOuterReads(
+        Expression e, Schema schema, OuterScope? outer, string where, RowSubqueries? perRow = null) =>
+        WithoutOuterReads(ResolveScalarExpression(e, schema, perRow?.Scalars, outer, perRow?.Booleans), outer, where);
 
     private static ResolvedExpression ResolveProbe(InSubqueryExpression isq, Schema schema, OuterScope? outer) =>
         ResolveWithoutOuterReads(isq.Probe, schema, outer, "on the left of an IN");
@@ -4556,8 +4570,14 @@ public sealed class Resolver
     private static void CollectNonWhereBooleanSubqueries(
         Expression expr,
         List<ExistsExpression> existsAcc,
-        List<InSubqueryExpression> inAcc)
+        List<InSubqueryExpression> inAcc,
+        IReadOnlyDictionary<Expression, ResolvedExpression>? bound = null)
     {
+        if (bound?.ContainsKey(expr) == true)
+        {
+            return;
+        }
+
         switch (expr)
         {
             case ExistsExpression e:
@@ -4569,43 +4589,43 @@ public sealed class Resolver
                 inAcc.Add(isq);
                 break;
             case BinaryExpression b:
-                CollectNonWhereBooleanSubqueries(b.Left, existsAcc, inAcc);
-                CollectNonWhereBooleanSubqueries(b.Right, existsAcc, inAcc);
+                CollectNonWhereBooleanSubqueries(b.Left, existsAcc, inAcc, bound);
+                CollectNonWhereBooleanSubqueries(b.Right, existsAcc, inAcc, bound);
                 break;
             case UnaryExpression u:
-                CollectNonWhereBooleanSubqueries(u.Operand, existsAcc, inAcc);
+                CollectNonWhereBooleanSubqueries(u.Operand, existsAcc, inAcc, bound);
                 break;
             case IsNullExpression isn:
-                CollectNonWhereBooleanSubqueries(isn.Operand, existsAcc, inAcc);
+                CollectNonWhereBooleanSubqueries(isn.Operand, existsAcc, inAcc, bound);
                 break;
             case CastExpression c:
-                CollectNonWhereBooleanSubqueries(c.Operand, existsAcc, inAcc);
+                CollectNonWhereBooleanSubqueries(c.Operand, existsAcc, inAcc, bound);
                 break;
             case FunctionCallExpression fn:
                 foreach (var a in fn.Arguments)
                 {
-                    CollectNonWhereBooleanSubqueries(a, existsAcc, inAcc);
+                    CollectNonWhereBooleanSubqueries(a, existsAcc, inAcc, bound);
                 }
 
                 break;
             case InListExpression il:
-                CollectNonWhereBooleanSubqueries(il.Probe, existsAcc, inAcc);
+                CollectNonWhereBooleanSubqueries(il.Probe, existsAcc, inAcc, bound);
                 foreach (var v in il.Values)
                 {
-                    CollectNonWhereBooleanSubqueries(v, existsAcc, inAcc);
+                    CollectNonWhereBooleanSubqueries(v, existsAcc, inAcc, bound);
                 }
 
                 break;
             case CaseExpression ce:
                 foreach (var w in ce.Whens)
                 {
-                    CollectNonWhereBooleanSubqueries(w.Condition, existsAcc, inAcc);
-                    CollectNonWhereBooleanSubqueries(w.Result, existsAcc, inAcc);
+                    CollectNonWhereBooleanSubqueries(w.Condition, existsAcc, inAcc, bound);
+                    CollectNonWhereBooleanSubqueries(w.Result, existsAcc, inAcc, bound);
                 }
 
                 if (ce.ElseResult is not null)
                 {
-                    CollectNonWhereBooleanSubqueries(ce.ElseResult, existsAcc, inAcc);
+                    CollectNonWhereBooleanSubqueries(ce.ElseResult, existsAcc, inAcc, bound);
                 }
 
                 break;
@@ -4811,14 +4831,20 @@ public sealed class Resolver
     /// </summary>
     private static IReadOnlyDictionary<Expression, ResolvedExpression>? BuildPreBoundFromBoolMaps(
         IReadOnlyDictionary<ExistsExpression, BooleanSubqueryBinding> existsMap,
-        IReadOnlyDictionary<InSubqueryExpression, BooleanSubqueryBinding> inMap)
+        IReadOnlyDictionary<InSubqueryExpression, BooleanSubqueryBinding> inMap,
+        IReadOnlyDictionary<Expression, ResolvedExpression>? bound = null)
     {
-        if (existsMap.Count == 0 && inMap.Count == 0)
+        if (existsMap.Count == 0 && inMap.Count == 0 && bound is not { Count: > 0 })
         {
             return null;
         }
 
         var d = new Dictionary<Expression, ResolvedExpression>();
+        foreach (var (e, column) in bound ?? d)
+        {
+            d[e] = column;
+        }
+
         foreach (var (e, bind) in existsMap)
         {
             d[e] = BuildBooleanSubqueryRef(bind);
@@ -5032,7 +5058,9 @@ public sealed class Resolver
         IReadOnlyList<(Expression Ast, int OutputIndex)> groupKeys,
         List<AggregateCall> aggregates,
         Dictionary<AggregateKey, int> aggIndex,
-        OuterScope? outer)
+        int aggStart,
+        OuterScope? outer,
+        RowSubqueries perRow)
     {
         // Match against GROUP BY keys first so `foo(g)` where g is grouped
         // doesn't recurse looking for aggregates inside a group-key column.
@@ -5049,55 +5077,57 @@ public sealed class Resolver
             case FunctionCallExpression call when IsAggregateName(call.FunctionName, call.IsStar):
                 {
                     var kind = ToAggregateKind(call);
-                    var (arg, fraction, discrete) = ResolveAggregateArgs(call, kind, preSchema, outer);
+                    var (arg, fraction, discrete) = ResolveAggregateArgs(call, kind, preSchema, outer, perRow);
                     var resultType = ComputeAggregateResultType(kind, arg?.Type);
                     var key = new AggregateKey(kind, arg, fraction, discrete);
-                    if (!aggIndex.ContainsKey(key))
+                    if (!aggIndex.TryGetValue(key, out var index))
                     {
-                        aggIndex[key] = aggregates.Count;
+                        aggIndex[key] = index = aggregates.Count;
                         aggregates.Add(new AggregateCall(kind, arg, resultType, fraction, discrete));
                     }
+
+                    perRow.Bind(call, new ResolvedColumn(aggStart + index, resultType));
                 }
 
                 break;
             case FunctionCallExpression fn:
                 foreach (var a in fn.Arguments)
                 {
-                    CollectAggregatesInto(a, preSchema, groupKeys, aggregates, aggIndex, outer);
+                    CollectAggregatesInto(a, preSchema, groupKeys, aggregates, aggIndex, aggStart, outer, perRow);
                 }
 
                 break;
             case BinaryExpression b:
-                CollectAggregatesInto(b.Left, preSchema, groupKeys, aggregates, aggIndex, outer);
-                CollectAggregatesInto(b.Right, preSchema, groupKeys, aggregates, aggIndex, outer);
+                CollectAggregatesInto(b.Left, preSchema, groupKeys, aggregates, aggIndex, aggStart, outer, perRow);
+                CollectAggregatesInto(b.Right, preSchema, groupKeys, aggregates, aggIndex, aggStart, outer, perRow);
                 break;
             case UnaryExpression u:
-                CollectAggregatesInto(u.Operand, preSchema, groupKeys, aggregates, aggIndex, outer);
+                CollectAggregatesInto(u.Operand, preSchema, groupKeys, aggregates, aggIndex, aggStart, outer, perRow);
                 break;
             case IsNullExpression isn:
-                CollectAggregatesInto(isn.Operand, preSchema, groupKeys, aggregates, aggIndex, outer);
+                CollectAggregatesInto(isn.Operand, preSchema, groupKeys, aggregates, aggIndex, aggStart, outer, perRow);
                 break;
             case CastExpression c:
-                CollectAggregatesInto(c.Operand, preSchema, groupKeys, aggregates, aggIndex, outer);
+                CollectAggregatesInto(c.Operand, preSchema, groupKeys, aggregates, aggIndex, aggStart, outer, perRow);
                 break;
             case InListExpression il:
-                CollectAggregatesInto(il.Probe, preSchema, groupKeys, aggregates, aggIndex, outer);
+                CollectAggregatesInto(il.Probe, preSchema, groupKeys, aggregates, aggIndex, aggStart, outer, perRow);
                 foreach (var v in il.Values)
                 {
-                    CollectAggregatesInto(v, preSchema, groupKeys, aggregates, aggIndex, outer);
+                    CollectAggregatesInto(v, preSchema, groupKeys, aggregates, aggIndex, aggStart, outer, perRow);
                 }
 
                 break;
             case CaseExpression ce:
                 foreach (var w in ce.Whens)
                 {
-                    CollectAggregatesInto(w.Condition, preSchema, groupKeys, aggregates, aggIndex, outer);
-                    CollectAggregatesInto(w.Result, preSchema, groupKeys, aggregates, aggIndex, outer);
+                    CollectAggregatesInto(w.Condition, preSchema, groupKeys, aggregates, aggIndex, aggStart, outer, perRow);
+                    CollectAggregatesInto(w.Result, preSchema, groupKeys, aggregates, aggIndex, aggStart, outer, perRow);
                 }
 
                 if (ce.ElseResult is not null)
                 {
-                    CollectAggregatesInto(ce.ElseResult, preSchema, groupKeys, aggregates, aggIndex, outer);
+                    CollectAggregatesInto(ce.ElseResult, preSchema, groupKeys, aggregates, aggIndex, aggStart, outer, perRow);
                 }
 
                 break;
@@ -5917,7 +5947,7 @@ public sealed class Resolver
     /// takes a single value argument, no fraction, and is not discrete.
     /// </summary>
     private static (ResolvedExpression? Argument, double? Fraction, bool Discrete) ResolveAggregateArgs(
-        FunctionCallExpression call, AggregateKind kind, Schema schema, OuterScope? outer = null)
+        FunctionCallExpression call, AggregateKind kind, Schema schema, OuterScope? outer = null, RowSubqueries? perRow = null)
     {
         if (kind == AggregateKind.CountStar)
         {
@@ -5926,7 +5956,7 @@ public sealed class Resolver
 
         if (kind == AggregateKind.ApproxPercentile)
         {
-            var (arg, fraction) = ResolvePercentileArgs(call, schema, outer);
+            var (arg, fraction) = ResolvePercentileArgs(call, schema, outer, perRow);
             return (arg, fraction, call.FunctionName == "percentile_disc");
         }
 
@@ -5936,7 +5966,7 @@ public sealed class Resolver
                 $"{call.FunctionName.ToUpperInvariant()} takes exactly 1 argument");
         }
 
-        var value = ResolveWithoutOuterReads(call.Arguments[0], schema, outer, "in the argument of an aggregate");
+        var value = ResolveWithoutOuterReads(call.Arguments[0], schema, outer, "in the argument of an aggregate", perRow);
 
         // A variance or standard deviation sums DOUBLEs (SqlStddevAggregator): a DECIMAL argument
         // is cast to one, as POWER's and LN's are.
@@ -5953,7 +5983,7 @@ public sealed class Resolver
     /// explicit literal fraction in [0, 1].
     /// </summary>
     private static (ResolvedExpression? Argument, double? Fraction) ResolvePercentileArgs(
-        FunctionCallExpression call, Schema schema, OuterScope? outer)
+        FunctionCallExpression call, Schema schema, OuterScope? outer, RowSubqueries? perRow)
     {
         Expression valueExpr;
         double fraction;
@@ -5979,7 +6009,7 @@ public sealed class Resolver
             fraction = ReadFractionLiteral(call.Arguments[1], call.FunctionName);
         }
 
-        return (ResolveWithoutOuterReads(valueExpr, schema, outer, "in the argument of an aggregate"), fraction);
+        return (ResolveWithoutOuterReads(valueExpr, schema, outer, "in the argument of an aggregate", perRow), fraction);
     }
 
     /// <summary>
@@ -6513,12 +6543,13 @@ public sealed class Resolver
     /// <summary>The keys of a GROUP BY with each integer literal replaced by the expression of the select
     /// item it numbers, counted from 1 after the stars are expanded. An integer literal is a position
     /// as in ORDER BY; any other expression, a negative number or <c>1 + 0</c> too, stays a key.</summary>
-    /// <remarks>A key cannot hold a subquery, so a position that names an item with one (and no aggregate,
-    /// which is refused as a key) stays the constant n, as before positions were read. That groups the rows
-    /// as the item would when the item reads no column but the column keys, a subquery's correlations
-    /// included: its value is then the same for every row of a group, for every row of the query when it
-    /// reads no column at all (<c>SELECT (SELECT MAX(k) FROM t), COUNT(*) FROM t GROUP BY 1</c>). An item
-    /// that reads another column is refused (<see cref="CheckSubqueryPositions"/>).</remarks>
+    /// <remarks>A position that names an item with a subquery (and no aggregate, which is refused as a key)
+    /// stays the constant n where that groups the rows as the item would: when the item reads no column but
+    /// the column keys, a subquery's correlations included, its value is the same for every row of a group,
+    /// for every row of the query when it reads no column at all (<c>SELECT (SELECT MAX(k) FROM t), COUNT(*)
+    /// FROM t GROUP BY 1</c>). The subquery is then evaluated for each group, and a change of its value moves
+    /// the groups, not the rows. An item that reads another column is a key, evaluated for each row
+    /// (<see cref="IsSameForEveryRowOfAGroup"/>, <see cref="LayerRowSubqueries"/>).</remarks>
     private IReadOnlyList<Expression> GroupByPositions(
         IReadOnlyList<Expression> keys,
         IReadOnlyList<SelectItem> items,
@@ -6532,7 +6563,7 @@ public sealed class Resolver
         }
 
         var result = new List<Expression>(keys.Count);
-        List<(long Position, Expression Item)>? withSubqueries = null;
+        List<(int Key, Expression Item)>? withSubqueries = null;
         foreach (var key in keys)
         {
             if (key is not LiteralExpression { Kind: LiteralKind.Integer, Value: long position })
@@ -6549,7 +6580,7 @@ public sealed class Resolver
             var item = ((ExpressionSelectItem)items[(int)(position - 1)]).Expression;
             if (HasSubquery(item) && !HasAggregate(item))
             {
-                (withSubqueries ??= []).Add((position, item));
+                (withSubqueries ??= []).Add((result.Count, item));
                 result.Add(key);
                 continue;
             }
@@ -6559,22 +6590,27 @@ public sealed class Resolver
 
         if (withSubqueries is not null)
         {
-            CheckSubqueryPositions(result, withSubqueries, schema, cteScope, outer);
+            var kept = result.ToList();
+            foreach (var (key, item) in withSubqueries)
+            {
+                if (!IsSameForEveryRowOfAGroup(item, kept, schema, cteScope, outer))
+                {
+                    result[key] = item;
+                }
+            }
         }
 
         return result;
     }
 
-    /// <summary>Refuses a position kept as a constant whose item reads a column of <paramref name="schema"/>
-    /// (the FROM, where the keys are resolved) that is not a column key: a column the item names outside
-    /// its subqueries and outside a part that is a key, or one a subquery is correlated with. A subquery is
-    /// resolved against the FROM as the select list's subqueries are, and its correlations are those
-    /// <see cref="FindAllCorrelations"/> finds. An item the check cannot resolve is left to the select
-    /// list, which resolves it against the groups and refuses there a column that is not a key, as before
-    /// positions were read.</summary>
-    private void CheckSubqueryPositions(
+    /// <summary>Whether <paramref name="item"/>, a select item with a subquery that a position names, has one value for
+    /// all rows of a group of the other <paramref name="keys"/>: it reads no column of <paramref name="schema"/> (the
+    /// FROM, where the keys are resolved) but column keys, outside its subqueries, in a part that is no key, or as a
+    /// correlation of a subquery. An item that cannot be resolved against the FROM is left to the select list, which
+    /// resolves it against the groups and refuses it there.</summary>
+    private bool IsSameForEveryRowOfAGroup(
+        Expression item,
         IReadOnlyList<Expression> keys,
-        IReadOnlyList<(long Position, Expression Item)> positions,
         Schema schema,
         IReadOnlyDictionary<string, CteRef> cteScope,
         OuterScope? outer)
@@ -6582,31 +6618,23 @@ public sealed class Resolver
         var keyColumns = new HashSet<int>();
         foreach (var key in keys)
         {
-            if (key is ColumnReference c)
+            if (key is ColumnReference c && schema.TryResolve(c.Qualifier, c.Name) is >= 0 and var index)
             {
-                keyColumns.Add(schema.Resolve(c.Qualifier, c.Name));
+                keyColumns.Add(index);
             }
         }
 
-        foreach (var (position, item) in positions)
+        var reads = new HashSet<int>();
+        try
         {
-            var reads = new HashSet<int>();
-            try
-            {
-                CollectColumnReads(item, keys, schema, cteScope, outer, reads);
-            }
-            catch (ResolveException)
-            {
-                continue;
-            }
-
-            if (!reads.IsSubsetOf(keyColumns))
-            {
-                throw new ResolveException(
-                    $"GROUP BY position {position} names a select item with a subquery that reads a column outside GROUP BY "
-                    + "(v1 groups by such an item only when every column it reads is a GROUP BY key)");
-            }
+            CollectColumnReads(item, keys, schema, cteScope, outer, reads);
         }
+        catch (ResolveException)
+        {
+            return true;
+        }
+
+        return reads.IsSubsetOf(keyColumns);
     }
 
     /// <summary>The columns of <paramref name="schema"/> a subquery is correlated with, without those of
@@ -6687,6 +6715,113 @@ public sealed class Resolver
                 if (ce.ElseResult is not null)
                 {
                     CollectColumnReads(ce.ElseResult, keys, schema, cteScope, outer, reads);
+                }
+
+                break;
+        }
+    }
+
+    /// <summary>
+    /// The subqueries a grouped query evaluates for each row, before it groups: those in its keys and in the arguments
+    /// of its aggregates. <paramref name="Scalars"/> and <paramref name="Booleans"/> bind them to hidden columns of the
+    /// rows; <see cref="Bound"/> binds each key and each aggregate call that holds one to its column of the groups, so
+    /// that SELECT and HAVING read it there and do not evaluate the subquery again.
+    /// </summary>
+    private sealed record RowSubqueries(
+        IReadOnlyDictionary<SubqueryExpression, SubqueryBinding> Scalars,
+        IReadOnlyDictionary<Expression, ResolvedExpression>? Booleans)
+    {
+        private readonly Dictionary<Expression, ResolvedExpression> _bound = new(ReferenceEqualityComparer.Instance);
+
+        public IReadOnlyDictionary<Expression, ResolvedExpression> Bound => _bound;
+
+        public void Bind(Expression keyOrCall, ResolvedColumn column)
+        {
+            if (HasSubquery(keyOrCall))
+            {
+                _bound[keyOrCall] = column;
+            }
+        }
+    }
+
+    private (LogicalPlan Plan, RowSubqueries PerRow) LayerRowSubqueries(
+        LogicalPlan plan, IReadOnlyDictionary<string, CteRef> cteScope, OuterScope? outer, SelectStatement stmt)
+    {
+        var perRow = new List<Expression>(stmt.GroupBy);
+        foreach (var item in stmt.Items.OfType<ExpressionSelectItem>())
+        {
+            AddAggregateArguments(item.Expression, perRow);
+        }
+
+        if (stmt.Having is not null)
+        {
+            AddAggregateArguments(stmt.Having, perRow);
+        }
+
+        var exists = new List<ExistsExpression>();
+        var ins = new List<InSubqueryExpression>();
+        foreach (var e in perRow)
+        {
+            CollectNonWhereBooleanSubqueries(e, exists, ins);
+        }
+
+        (plan, var existsMap, var inMap) = WrapWithNonWhereBooleanSubqueries(plan, cteScope, outer, exists, ins);
+        var scalars = new List<SubqueryExpression>();
+        foreach (var e in perRow)
+        {
+            CollectSubqueriesIntoExcludingBound(e, scalars, existsMap, inMap);
+        }
+
+        plan = WrapWithScalarSubqueries(plan, cteScope, outer, scalars, out var scalarMap);
+        return (plan, new RowSubqueries(scalarMap, BuildPreBoundFromBoolMaps(existsMap, inMap)));
+    }
+
+    /// <summary>Adds the arguments of the aggregate calls in <paramref name="expr"/>, those in a subquery aside.</summary>
+    private static void AddAggregateArguments(Expression expr, List<Expression> acc)
+    {
+        switch (expr)
+        {
+            case FunctionCallExpression call when IsAggregateName(call.FunctionName, call.IsStar):
+                acc.AddRange(call.Arguments);
+                break;
+            case FunctionCallExpression fn:
+                foreach (var a in fn.Arguments)
+                {
+                    AddAggregateArguments(a, acc);
+                }
+
+                break;
+            case BinaryExpression b:
+                AddAggregateArguments(b.Left, acc);
+                AddAggregateArguments(b.Right, acc);
+                break;
+            case UnaryExpression u:
+                AddAggregateArguments(u.Operand, acc);
+                break;
+            case IsNullExpression isn:
+                AddAggregateArguments(isn.Operand, acc);
+                break;
+            case CastExpression c:
+                AddAggregateArguments(c.Operand, acc);
+                break;
+            case InListExpression il:
+                AddAggregateArguments(il.Probe, acc);
+                foreach (var v in il.Values)
+                {
+                    AddAggregateArguments(v, acc);
+                }
+
+                break;
+            case CaseExpression ce:
+                foreach (var w in ce.Whens)
+                {
+                    AddAggregateArguments(w.Condition, acc);
+                    AddAggregateArguments(w.Result, acc);
+                }
+
+                if (ce.ElseResult is not null)
+                {
+                    AddAggregateArguments(ce.ElseResult, acc);
                 }
 
                 break;
@@ -6782,8 +6917,8 @@ public sealed class Resolver
                 && (x.ElseResult is null || AstEqual(x.ElseResult, y.ElseResult!))
                 && x.Whens.Count == y.Whens.Count
                 && WhenClausesEqual(x.Whens, y.Whens),
-            // Subqueries / window functions can't be GROUP BY keys; fall back to
-            // record identity (only reached for like-typed pairs).
+            // Window functions can't be GROUP BY keys, and a key with a subquery is the item its position
+            // names, the same instance; fall back to record identity (only reached for like-typed pairs).
             _ => a.Equals(b),
         };
     }

@@ -136,7 +136,9 @@ reflect that shape, not a backlog.
     - **[P2]** `DISTINCT`, `GROUP BY` or an aggregate, `HAVING`, a window
       function, or a subquery in the select list, above the correlation of
       an `IN` / `EXISTS` subquery (a scalar one needs its aggregate, and may
-      group). Rejected as "with DISTINCT is not supported" and so on.
+      group). Rejected as "with DISTINCT is not supported" and so on. Likewise
+      a subquery in the argument of a correlated scalar subquery's aggregate, or
+      in its GROUP BY.
     - **[P2]** `LIMIT` / `OFFSET` over the correlation, in any of the
       forms above. It would have to bound each outer row's matches
       separately. Rejected as "not supported"; a bound in a derived table
@@ -962,16 +964,20 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   a star is expanded (`SELECT k, COUNT(*) FROM t GROUP BY 1` groups by `k`), as
   in PostgreSQL and Calcite; one past the list, or naming an aggregate, is
   refused. As in `ORDER BY`, any other expression (`-1`, `1 + 0`) is a key.
-  A key cannot hold a subquery, so a position naming a select item with one
-  (scalar, `EXISTS`, `IN`) stays the constant n when the item reads no column
-  but column keys, its subqueries' correlations included. Its value is then the
-  same for every row of a group, and the constant groups as the item would:
+  A key, and an aggregate's argument, may hold a subquery (scalar, `EXISTS`,
+  `IN`): it is a hidden column of the aggregate's input, evaluated for each row
+  before the rows are grouped. SELECT and HAVING read such a key where the item
+  is the key's, by position; the same subquery written out again in GROUP BY is
+  not recognised as the item (see the subquery CSE entry below).
+  A position naming an item with a subquery stays the constant n when the item
+  reads no column but column keys, its subqueries' correlations included. Its
+  value is then the same for every row of a group, the constant groups as the
+  item would, and a change of the value moves the groups instead of every row:
   `SELECT (SELECT MAX(k) FROM t), COUNT(*) FROM t GROUP BY 1` has one group, and
   `GROUP BY 1, 2` under
   `SELECT k, (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k), COUNT(*) FROM t`
-  groups by `k`. A position naming an item with a subquery that reads another
-  column is refused with the position, e.g. `GROUP BY 1` under
-  `SELECT k + (SELECT MAX(k) FROM t), COUNT(*) FROM t`.
+  groups by `k`. An item that reads another column is a key like any other, e.g.
+  `GROUP BY 1` under `SELECT k + (SELECT MAX(k) FROM t), COUNT(*) FROM t`.
 - ~~Outer joins require an equi-key~~ — **lifted.** `LEFT` / `RIGHT` / `FULL`
   joins accept a non-equi residual and need no equi-key at all (see the
   `[DONE]` outer-join entry under SQL surface → Query constructs).
@@ -1051,8 +1057,9 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   dedups by structural AST equality, but C# record equality on
   `SelectStatement` (which embeds `IReadOnlyList` fields by reference)
   means two separate parses of the same subquery text do NOT compare
-  equal. Workaround: use a CTE for guaranteed sharing. Fix would require
-  a custom equality/hash on the parser AST.
+  equal. Workaround: use a CTE for guaranteed sharing, and a position for a
+  `GROUP BY` key (`SELECT (SELECT …), COUNT(*) FROM t GROUP BY 1`). Fix would
+  require a custom equality/hash on the parser AST.
 
 ## Runtime
 

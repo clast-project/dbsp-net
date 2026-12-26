@@ -89,10 +89,11 @@ public class GroupByPositionTests
         Assert.Equal(expected.View, actual.View);
     }
 
-    /// <summary>Each query whose position names an item with a subquery, and the same query with a constant
-    /// key in its place. A key cannot hold a subquery, so the position stays the constant n; the item reads
-    /// no column, or only column keys, so it groups the rows as the item would.</summary>
-    private static readonly (string Positions, string Constant)[] SubqueryQueries =
+    /// <summary>Each query whose position names an item with a subquery, and the same query without the position.
+    /// An item that reads no column, or only column keys, is the same for every row of a group, so the position stays
+    /// the constant n: the other query has a constant key. One that reads another column is a key, evaluated for each
+    /// row: the other query groups a derived table by it.</summary>
+    private static readonly (string Positions, string Other)[] SubqueryQueries =
     [
         ("SELECT (SELECT MAX(k) FROM t) AS m, COUNT(*) AS c FROM t GROUP BY 1",
             "SELECT (SELECT MAX(k) FROM t) AS m, COUNT(*) AS c FROM t GROUP BY 'x'"),
@@ -104,6 +105,14 @@ public class GroupByPositionTests
             "SELECT k, (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k) AS m, COUNT(*) AS c FROM t GROUP BY k, 'x'"),
         ("SELECT k, k IN (SELECT u.k FROM t AS u WHERE u.v > 21) AS i, COUNT(*) AS c FROM t GROUP BY 1, 2",
             "SELECT k, k IN (SELECT u.k FROM t AS u WHERE u.v > 21) AS i, COUNT(*) AS c FROM t GROUP BY k, 'x'"),
+        ("SELECT (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k) AS m, COUNT(*) AS c FROM t GROUP BY 1",
+            "SELECT m, COUNT(*) AS c FROM (SELECT (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k) AS m FROM t) AS d GROUP BY m"),
+        ("SELECT k + (SELECT MAX(k) FROM t) AS m, COUNT(*) AS c FROM t GROUP BY 1",
+            "SELECT m, COUNT(*) AS c FROM (SELECT k + (SELECT MAX(k) FROM t) AS m FROM t) AS d GROUP BY m"),
+        ("SELECT k, EXISTS (SELECT 1 FROM t AS u WHERE u.k = t.k AND u.s = t.s) AS e, COUNT(*) AS c FROM t GROUP BY 1, 2",
+            "SELECT k, e, COUNT(*) AS c FROM (SELECT k, EXISTS (SELECT 1 FROM t AS u WHERE u.k = t.k AND u.s = t.s) AS e FROM t) AS d GROUP BY k, e"),
+        ("SELECT k, s IN (SELECT u.s FROM t AS u) AS i, COUNT(*) AS c FROM t GROUP BY k, 2",
+            "SELECT k, i, COUNT(*) AS c FROM (SELECT k, s IN (SELECT u.s FROM t AS u) AS i FROM t) AS d GROUP BY k, i"),
     ];
 
     public static TheoryData<StepPath, int> SubqueryCases()
@@ -120,24 +129,24 @@ public class GroupByPositionTests
         return data;
     }
 
-    /// <summary>A position that names an item with a subquery gives the rows of the same query with a
-    /// constant key, step by step as rows come and go and the subqueries' values change, down to no row
+    /// <summary>A position that names an item with a subquery gives the rows of the same query without
+    /// it, step by step as rows come and go and the subqueries' values change, down to no row
     /// over an empty table (a GROUP BY without keys would give one), on every path. The typed parallel
     /// compile takes no subquery: there both queries are refused alike, and a caller takes another path.</summary>
     [Theory]
     [MemberData(nameof(SubqueryCases))]
-    public void APositionOfASubquery_GroupsByAConstant_OnEveryPath(StepPath path, int query)
+    public void APositionOfASubquery_GroupsAsTheItemWould_OnEveryPath(StepPath path, int query)
     {
-        var (positions, constant) = SubqueryQueries[query];
+        var (positions, other) = SubqueryQueries[query];
         if (path is StepPath.ParallelTyped)
         {
-            Assert.False(CompilesInParallel(constant, path));
+            Assert.False(CompilesInParallel(other, path));
             Assert.False(CompilesInParallel(positions, path));
             return;
         }
 
         using var actual = Open(positions, path);
-        using var expected = Open(constant, path);
+        using var expected = Open(other, path);
         (object?[][] Rows, long Weight)[] steps =
         [
             ([[1, 10, "a"], [1, 13, "a"], [2, 20, "b"], [2, 23, null]], 1),
@@ -162,20 +171,27 @@ public class GroupByPositionTests
         Assert.Empty(actual.View);
     }
 
-    /// <summary>A position that names an item with a subquery reading a column that is not a column key, in
-    /// the subquery or beside it, is refused with the position: the constant would not group as the item.</summary>
+    /// <summary>The constant is kept where it can be: the subquery is evaluated for each group, above the
+    /// aggregation, so that a change of its value does not move every row to another group.</summary>
     [Theory]
-    [InlineData("SELECT (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k) AS m, COUNT(*) AS c FROM t GROUP BY 1", 1)]
-    [InlineData("SELECT k + (SELECT MAX(k) FROM t) AS m, COUNT(*) AS c FROM t GROUP BY 1", 1)]
-    [InlineData("SELECT k, EXISTS (SELECT 1 FROM t AS u WHERE u.k = t.k AND u.s = t.s) AS e, COUNT(*) AS c FROM t GROUP BY 1, 2", 2)]
-    [InlineData("SELECT k, s IN (SELECT u.s FROM t AS u) AS i, COUNT(*) AS c FROM t GROUP BY k, 2", 2)]
-    public void APositionOfASubquery_ThatReadsAnotherColumn_IsRefused(string query, int position)
+    [InlineData("SELECT (SELECT MAX(k) FROM t) AS m, COUNT(*) AS c FROM t GROUP BY 1", false)]
+    [InlineData("SELECT k, (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k) AS m, COUNT(*) AS c FROM t GROUP BY 1, 2", false)]
+    [InlineData("SELECT (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k) AS m, COUNT(*) AS c FROM t GROUP BY 1", true)]
+    public void APositionOfASubquery_IsAKeyOnlyWhereTheItemReadsAnotherColumn(string query, bool perRow)
     {
-        var e = Assert.Throws<ResolveException>(() => Plan(query));
-        Assert.Contains(
-            $"GROUP BY position {position} names a select item with a subquery that reads a column outside GROUP BY",
-            e.Message,
-            StringComparison.Ordinal);
+        var plan = Plan(query);
+        while (plan is ProjectPlan or ScalarSubqueryJoinPlan or CorrelatedScalarSubqueryJoinPlan)
+        {
+            plan = plan switch
+            {
+                ProjectPlan p => p.Input,
+                ScalarSubqueryJoinPlan s => s.Input,
+                CorrelatedScalarSubqueryJoinPlan c => c.Input,
+                _ => plan,
+            };
+        }
+
+        Assert.Equal(perRow, Assert.IsType<AggregatePlan>(plan).Input is CorrelatedScalarSubqueryJoinPlan);
     }
 
     [Fact]

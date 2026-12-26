@@ -71,6 +71,7 @@ public class CorrelationRefusalTests
     [InlineData("IN or EXISTS subquery with a subquery in its select list", "SELECT k FROM a WHERE v IN (SELECT (SELECT MAX(v) FROM c) FROM b WHERE b.k = a.k)")]
     [InlineData("scalar subquery with DISTINCT", "SELECT (SELECT DISTINCT v FROM b WHERE b.k = a.k) FROM a")]
     [InlineData("scalar subquery with HAVING", "SELECT (SELECT MAX(b.v) FROM b WHERE b.k = a.k HAVING MAX(b.v) > 1) FROM a")]
+    [InlineData("scalar subquery with a subquery in the argument of its aggregate", "SELECT (SELECT SUM((SELECT MAX(c.v) FROM c WHERE c.k = b.v)) FROM b WHERE b.k = a.k) FROM a")]
     [InlineData("scalar subquery without an aggregate", "SELECT (SELECT v FROM b WHERE b.k = a.k) FROM a")]
     [InlineData("LIMIT / OFFSET inside a correlated subquery", "SELECT k FROM a WHERE v IN (SELECT v FROM b WHERE b.k = a.k ORDER BY v LIMIT 1)")]
     public void WhatStandsAboveTheWhere_IsNamed(string what, string sql)
