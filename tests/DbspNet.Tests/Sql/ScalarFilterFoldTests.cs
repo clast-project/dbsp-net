@@ -505,4 +505,47 @@ public class ScalarFilterFoldTests
             }
         }
     }
+
+    /// <summary>With no filter the join reads its stored outer rows only when a scalar becomes an error, so only that
+    /// tells whether a checkpoint brought them back: the step fails for a restored row, unless the row goes too.</summary>
+    [Theory]
+    [InlineData(2, 2)]
+    [InlineData(2, 3)]
+    [InlineData(4, 2)]
+    public async Task ACheckpoint_KeepsTheRowsAnErrorIsRaisedFor(int from, int to)
+    {
+        const int Keys = 8;
+        var sql = Program(Cases["raise_unread"].Sql);
+        var fs = new InMemoryTableFileSystem();
+        using (var before = new Run(sql, from))
+        {
+            before.Step(
+                [.. Enumerable.Range(0, Keys).Select(k => (new object?[] { (long)k, (long)k, 1L }, 1L))],
+                [.. Enumerable.Range(0, Keys).Select(k => (new object?[] { (long)k, (long)k, 1L }, 1L))]);
+            await ParallelSnapshot.WriteAsync(before.Parallel.Circuit, fs);
+        }
+
+        if (from != to)
+        {
+            using var target = new Run(sql, to);
+            await ParallelReshard.RewriteAsync(fs, target.Parallel);
+        }
+
+        for (var k = 0L; k < Keys; k++)
+        {
+            foreach (var rowGoesToo in new[] { false, true })
+            {
+                using var after = new Run(sql, to);
+                Assert.Single(after.Folds);
+                await ParallelSnapshot.ReadAsync(after.Parallel.Circuit, fs);
+                List<(object?[], long)> outer = rowGoesToo ? [([k, k, 1L], -1)] : [];
+                var error = Record.Exception(() => after.Step(outer, [([k, k, 1L], -1)]));
+                Assert.True(rowGoesToo == error is null, $"key {k}, row goes too: {rowGoesToo}: {error}");
+                if (error is not null)
+                {
+                    Assert.Contains(nameof(DivideByZeroException), error.ToString(), StringComparison.Ordinal);
+                }
+            }
+        }
+    }
 }
