@@ -168,6 +168,30 @@ public sealed class CrashLoopTests(ITestOutputHelper output)
 
     internal static int? Workers(CrashConfig config, Random r) =>
         config.RestartWorkers is { Length: > 0 } ws ? ws[r.Next(ws.Length)] : null;
+
+    /// <summary>A finished store that does not verify fails with what a second look found: whether the pointer is
+    /// there by name, which the verifier's one listing cannot say.</summary>
+    [Fact]
+    public async Task AStoreThatDoesNotVerify_FailsWithWhatASecondLookFound()
+    {
+        using var h = new CrashHarness(Config("serial runs, snapshot every batch"), PrSeed, batches: 2);
+        await h.FinishAsync();
+        var pointer = Path.Combine(h.Store, "current.txt");
+        await File.WriteAllTextAsync(pointer, "damaged");
+        var e = await Assert.ThrowsAsync<CrashLoopException>(h.CheckFinishedAsync);
+        Assert.Contains("current.txt by name: exists", e.Message, StringComparison.Ordinal);
+        Assert.Contains("listed again: current.txt is there", e.Message, StringComparison.Ordinal);
+        Assert.Contains("current.txt holds: " + Convert.ToHexString("damaged"u8), e.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("could not look further", e.Message, StringComparison.Ordinal);
+
+        File.Delete(pointer);
+        e = await Assert.ThrowsAsync<CrashLoopException>(h.CheckFinishedAsync);
+        Assert.Contains("current.txt by name: does not exist", e.Message, StringComparison.Ordinal);
+        Assert.Contains("listed again: no current.txt", e.Message, StringComparison.Ordinal);
+        Assert.Contains("verified again: current.txt: missing", e.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("could not look further", e.Message, StringComparison.Ordinal);
+        output.WriteLine(e.Message);
+    }
 }
 
 /// <summary>Real-process crash loops: a full disk in each category (see <see cref="CrashLoopTests"/>).</summary>
