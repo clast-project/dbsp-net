@@ -75,6 +75,46 @@ internal static class ExpressionRewriter
     public static void CountColumnReferences(ResolvedExpression expr, Dictionary<int, int> counts) =>
         VisitColumns(expr, i => counts[i] = counts.GetValueOrDefault(i) + 1);
 
+    /// <summary>
+    /// Whether <paramref name="inner"/> had better stay a projection of its own under <paramref name="outer"/>. Put in for
+    /// the columns that read it, an expression is computed as often as it is read. For a small one that is cheaper than a row in
+    /// between, but layers of them (x + x over x + x) double with each, in the time to compile them and in that of every row.
+    /// </summary>
+    public static bool IsBetterApart(IEnumerable<ResolvedExpression> outer, IReadOnlyList<ProjectionItem> inner)
+    {
+        var uses = new Dictionary<int, int>();
+        foreach (var e in outer)
+        {
+            CountColumnReferences(e, uses);
+        }
+
+        long repeated = 0;
+        foreach (var (column, count) in uses)
+        {
+            if (count > 1 && inner[column].Expression is not (ResolvedColumn or ResolvedLiteral) and var e)
+            {
+                repeated += (long)count * Size(e);
+            }
+        }
+
+        return repeated > MostRepeated;
+    }
+
+    // Far beyond what a query has that nobody generated, so that those keep their plans, and what is saved of them.
+    private const int MostRepeated = 1_000;
+
+    /// <summary>How many nodes <paramref name="expr"/> has.</summary>
+    internal static int Size(ResolvedExpression expr)
+    {
+        var size = 1;
+        MapChildren(expr, child =>
+        {
+            size += Size(child);
+            return child;
+        });
+        return size;
+    }
+
     // Calls `visit` once per ResolvedColumn occurrence (not correlation refs, which index
     // into the OUTER schema; the decorrelator walks those via CollectCorrelationIndices).
     private static void VisitColumns(ResolvedExpression e, Action<int> visit)

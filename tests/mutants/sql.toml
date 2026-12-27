@@ -2193,6 +2193,96 @@ replace = "projects ? null"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
 expect  = "killed"
 
+# Layers of expressions that read each other's columns twice double with each layer, wherever they are put into each other.
+[[mutant]]
+id      = "repeated-layers-composed"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "            && !ExpressionRewriter.IsBetterApart(plan.Projections.Select(p => p.Expression), inner.Projections))"
+replace = "            && (Environment.ProcessorCount > 0 || !ExpressionRewriter.IsBetterApart(plan.Projections.Select(p => p.Expression), inner.Projections)))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-layers-in-a-filter"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "case ProjectPlan proj when !ExpressionRewriter.IsBetterApart([filter.Predicate], proj.Projections):"
+replace = "case ProjectPlan proj:"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-layers-in-a-hot-key"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HotKey.cs"
+find    = "else if (plan is ProjectPlan p && !ExpressionRewriter.IsBetterApart([expr], p.Projections))"
+replace = "else if (plan is ProjectPlan p)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-layers-in-a-star"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.StarJoin.cs"
+find    = "if (ExpressionRewriter.IsBetterApart(p.Projections.Select(i => i.Expression), below))"
+replace = "if (Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "star-goes-on-below-the-layers"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.StarJoin.cs"
+find    = '''
+                            runs = j;
+                            break;
+                        }
+
+                        cols'''
+replace = '''
+                            break;
+                        }
+
+                        cols'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-never-too-many"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "return repeated > MostRepeated;"
+replace = "return false;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-too-soon"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "private const int MostRepeated = 1_000;"
+replace = "private const int MostRepeated = 100;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-counts-what-is-read-once"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "if (count > 1 && inner[column].Expression"
+replace = "if (count > 0 && inner[column].Expression"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-counts-columns"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "is not (ResolvedColumn or ResolvedLiteral) and var e"
+replace = "is var e"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-counts-literals"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "is not (ResolvedColumn or ResolvedLiteral) and var e"
+replace = "is not ResolvedColumn and var e"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Scalar subqueries at W > 1 (#115)
 

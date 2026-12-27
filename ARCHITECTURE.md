@@ -97,6 +97,7 @@ carries its output `Schema`.
 **Optimizer** (`Sql/Optimizer/`). It rewrites bottom-up to a fixed point.
 - Predicate pushdown (respecting outer-join rules) and filter merging.
 - Projection composition.
+  A projection stays apart where expressions of more than about a thousand nodes would be computed more than once.
 - Aggregate-input narrowing, including non-linear aggregates when the input's
   weights are provably positive.
 - Join column pruning, through inner joins and residual-free outer joins.

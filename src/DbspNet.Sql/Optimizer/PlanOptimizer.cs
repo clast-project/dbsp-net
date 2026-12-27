@@ -221,11 +221,11 @@ public static class PlanOptimizer
                     inner.Input,
                     ExpressionRewriter.AndAll(new[] { filter.Predicate, inner.Predicate })), memo);
 
-            case ProjectPlan proj:
-                // Push past a projection via expression substitution. We can
-                // always substitute — at worst, complex projection expressions
-                // get re-evaluated in the filter, but that's still cheaper than
-                // materializing the projected stream first.
+            case ProjectPlan proj when !ExpressionRewriter.IsBetterApart([filter.Predicate], proj.Projections):
+                // Push past a projection via expression substitution. At worst,
+                // complex projection expressions get re-evaluated in the filter,
+                // but that's still cheaper than materializing the projected
+                // stream first, unless they are huge.
                 var pushed = ExpressionRewriter.SubstituteViaProjection(filter.Predicate, proj.Projections);
                 return OptimizeNode(proj with
                 {
@@ -448,7 +448,8 @@ public static class PlanOptimizer
 
     private static LogicalPlan SimplifyProject(ProjectPlan plan, Dictionary<LogicalPlan, LogicalPlan> memo)
     {
-        if (plan.Input is ProjectPlan inner)
+        if (plan.Input is ProjectPlan inner
+            && !ExpressionRewriter.IsBetterApart(plan.Projections.Select(p => p.Expression), inner.Projections))
         {
             // Project(Project(x, inner), outer) → Project(x, composed) where
             // each composed[i] is outer[i] with every ResolvedColumn(j)
