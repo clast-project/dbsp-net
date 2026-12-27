@@ -252,11 +252,18 @@ public sealed record InSubqueryExpression(
 /// Pre-cached <c>(SELECT SIGN(COUNT(*)) FROM (Subquery) AS __exists_inner)</c>
 /// subquery — the scalar value used by the COALESCE-desugar. Computed
 /// once by the parser so reference-equality dedup works across
-/// <c>CollectSubqueriesInto</c> and the resolver's synthesised expression.
+/// <c>CollectSubqueriesIntoExcludingBound</c> and the resolver's synthesised expression.
 /// </param>
 public sealed record ExistsExpression(
     SubqueryExpression Subquery,
-    SubqueryExpression CountSubquery) : Expression;
+    SubqueryExpression CountSubquery) : Expression
+{
+    // CountSubquery holds Subquery's query again. Compared and hashed as well, it would double the work at every
+    // level of nesting; it adds nothing, as it is made from Subquery.
+    public bool Equals(ExistsExpression? other) => other is not null && Subquery.Equals(other.Subquery);
+
+    public override int GetHashCode() => Subquery.GetHashCode();
+}
 
 /// <summary>
 /// A single <c>WHEN <see cref="Condition"/> THEN <see cref="Result"/></c>

@@ -161,7 +161,7 @@ public sealed record CteDefinition(string Name, SqlQuery Query, bool IsRecursive
 
 public abstract record SelectItem;
 
-public sealed record ExpressionSelectItem(Expression Expression, string? Alias) : SelectItem;
+public record ExpressionSelectItem(Expression Expression, string? Alias) : SelectItem;
 
 /// <summary>
 /// <c>*</c> (unqualified) when <see cref="TableQualifier"/> is null, or
