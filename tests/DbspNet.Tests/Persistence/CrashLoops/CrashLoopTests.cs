@@ -168,6 +168,29 @@ public sealed class CrashLoopTests(ITestOutputHelper output)
 
     internal static int? Workers(CrashConfig config, Random r) =>
         config.RestartWorkers is { Length: > 0 } ws ? ws[r.Next(ws.Length)] : null;
+
+    /// <summary>A child that never ends is killed at the limit, and the failure prints what it had written: here one
+    /// whose every sync sleeps, given up on once it has restored.</summary>
+    [Fact]
+    public async Task AChildThatNeverEnds_FailsWithWhatItWrote()
+    {
+        using var h = new CrashHarness(Config("serial runs, snapshot every batch"), PrSeed);
+        using var giveUp = new CancellationTokenSource();
+        h.GiveUp = giveUp.Token;
+        h.ChildWrote = text =>
+        {
+            if (text.Contains("restored 0", StringComparison.Ordinal))
+            {
+                giveUp.Cancel();
+            }
+        };
+        var e = await Assert.ThrowsAsync<TimeoutException>(() => h.RunAsync(h.Spec(s => s with { Fault = CrashFault.Slow, SlowMs = 600_000 })));
+        Assert.Contains("having written:\nrestored 0", e.Message.ReplaceLineEndings("\n"), StringComparison.Ordinal);
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Matches(@"processes when it was killed:\s+PID .*\n(.*\n)*.*dotnet", e.Message);
+        }
+    }
 }
 
 /// <summary>Real-process crash loops: a full disk in each category (see <see cref="CrashLoopTests"/>).</summary>

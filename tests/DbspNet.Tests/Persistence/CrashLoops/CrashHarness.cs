@@ -292,11 +292,13 @@ internal sealed class CrashHarness : IDisposable
 
         var sw = Stopwatch.StartNew();
         using var process = Process.Start(psi) ?? throw new InvalidOperationException("could not start a crash-loop child");
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
+        var (outText, errText) = (new StringBuilder(), new StringBuilder());
+        var stdout = PumpAsync(process.StandardOutput, outText, ChildWrote);
+        var stderr = PumpAsync(process.StandardError, errText, null);
         var killedByParent = false;
-        using (var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3)))
+        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(GiveUp))
         {
+            timeout.CancelAfter(TimeSpan.FromMinutes(3));
             if (killAfter is { } delay)
             {
                 var exited = process.WaitForExitAsync(timeout.Token);
@@ -320,15 +322,27 @@ internal sealed class CrashHarness : IDisposable
             }
             catch (OperationCanceledException)
             {
+                // What it was doing, for a failure nobody can rerun: the processes while they live, then all it wrote.
+                var processes = Processes();
                 process.Kill(entireProcessTree: true);
-                throw new TimeoutException($"a crash-loop child ran for 3 minutes\n{Log}");
+                try
+                {
+                    await Task.WhenAll(stdout, stderr).WaitAsync(TimeSpan.FromSeconds(10));
+                }
+                catch (TimeoutException)
+                {
+                    // A process that outlived the kill holds the pipes: what was read so far will do.
+                }
+
+                _log.Append(CultureInfo.InvariantCulture, $"  killed after {sw.Elapsed.TotalSeconds:F0} s, having written:\n{Text(outText)}\n  stderr: {Text(errText)}\n{processes}");
+                throw new TimeoutException($"a crash-loop child ran for {sw.Elapsed.TotalSeconds:F0} s without ending\n{Log}");
             }
         }
 
         var launch = new Launch(
             process.ExitCode,
-            (await stdout).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
-            await stderr,
+            (await Finished(stdout, outText)).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+            await Finished(stderr, errText),
             sw.Elapsed,
             killedByParent);
         _log.Append(CultureInfo.InvariantCulture, $"  exit {launch.ExitCode} after {launch.Elapsed.TotalMilliseconds:F0} ms: {string.Join(" | ", launch.Lines.Where(l => !l.StartsWith("count ", StringComparison.Ordinal) && !l.StartsWith("drained ", StringComparison.Ordinal)))}\n");
@@ -347,6 +361,71 @@ internal sealed class CrashHarness : IDisposable
 
         Check(launch, spec);
         return launch;
+    }
+
+    /// <summary>Tests: ends a launch as its 3-minute limit would.</summary>
+    internal CancellationToken GiveUp { get; set; }
+
+    /// <summary>Tests: called with all a child has written to stdout so far, each time it writes; null: nothing.</summary>
+    internal Action<string>? ChildWrote { get; set; }
+
+    // Read a child's pipe to its end into text, so that what it wrote is there even if it never ends.
+    private static async Task PumpAsync(StreamReader from, StringBuilder text, Action<string>? wrote)
+    {
+        var buffer = new char[4096];
+        int n;
+        while ((n = await from.ReadAsync(buffer)) > 0)
+        {
+            lock (text)
+            {
+                text.Append(buffer, 0, n);
+            }
+
+            wrote?.Invoke(Text(text));
+        }
+    }
+
+    private static string Text(StringBuilder text)
+    {
+        lock (text)
+        {
+            return text.ToString();
+        }
+    }
+
+    private static async Task<string> Finished(Task pump, StringBuilder text)
+    {
+        await pump;
+        return Text(text);
+    }
+
+    // Every process that may be the child's: its state and its CPU time tell one that is stuck from one that is slow,
+    // and from a wrapper (sudo, systemd-run) that never started it. Unix only; best effort.
+    private static string Processes()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            var psi = new ProcessStartInfo("ps") { RedirectStandardOutput = true, UseShellExecute = false };
+            foreach (var a in new[] { "-eo", "pid,ppid,stat,etime,time,rss,comm" })
+            {
+                psi.ArgumentList.Add(a);
+            }
+
+            using var ps = Process.Start(psi)!;
+            var lines = ps.StandardOutput.ReadToEnd().Split('\n')
+                .Where((l, i) => i == 0 || l.Contains("dotnet", StringComparison.Ordinal) || l.Contains("sudo", StringComparison.Ordinal)
+                    || l.Contains("systemd-run", StringComparison.Ordinal) || l.Contains("bash", StringComparison.Ordinal));
+            return "  processes when it was killed:\n" + string.Join('\n', lines) + "\n";
+        }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
+        {
+            return $"  processes: ps failed ({e.Message})\n";
+        }
     }
 
     /// <summary>
