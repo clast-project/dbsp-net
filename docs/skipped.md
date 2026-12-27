@@ -149,8 +149,9 @@ reflect that shape, not a backlog.
     - **[P2]** Non-equi correlation (`outer.col > inner.col`), two
       equalities with the same outer column, and correlation anywhere but
       in the subquery's own WHERE: its select list, the argument of an
-      aggregate, GROUP BY, HAVING, the ON of a join, a window function, a
-      derived table, a branch of a set operation, or the left of an IN.
+      aggregate, GROUP BY, HAVING, ORDER BY, the ON of a join, a window
+      function, a derived table, a CTE of its WITH, a branch of a set
+      operation, or the left of an IN.
       Refused where the clause is resolved, by the column and the clause
       ("reads the outer column 'a.v' in its HAVING; only equi-correlation
       is supported"). The sqllogictest gate classifies the first as
@@ -966,9 +967,9 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   refused. As in `ORDER BY`, any other expression (`-1`, `1 + 0`) is a key.
   A key, and an aggregate's argument, may hold a subquery (scalar, `EXISTS`,
   `IN`): it is a hidden column of the aggregate's input, evaluated for each row
-  before the rows are grouped. SELECT and HAVING read such a key where the item
-  is the key's, by position; the same subquery written out again in GROUP BY is
-  not recognised as the item (see the subquery CSE entry below).
+  before the rows are grouped. The select list reads such a key where the item is
+  the key's, by position; the same subquery written out again, in GROUP BY or
+  HAVING, is not recognised as the item (see the subquery CSE entry below).
   A position naming an item with a subquery stays the constant n when the item
   reads no column but column keys, its subqueries' correlations included. Its
   value is then the same for every row of a group, the constant groups as the

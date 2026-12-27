@@ -41,6 +41,28 @@ internal sealed class OuterScope
     /// <summary>Every level's columns end to end, the nearest first: what a correlation reference indexes.</summary>
     public Schema Columns { get; }
 
+    /// <summary>Whether this is <paramref name="other"/>, or has more columns after its <see cref="Local"/> ones. What
+    /// is laid on a level later are hidden columns, which no name means, so a plan that reads columns of that level alone
+    /// is the same under both.</summary>
+    public bool Extends(OuterScope other)
+    {
+        if (!ReferenceEquals(Parent, other.Parent) || Ungrouped is not null || other.Ungrouped is not null
+            || Local.Count < other.Local.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < other.Local.Count; i++)
+        {
+            if (Local[i] != other.Local[i])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>The levels, the nearest first, each with the index its first column has in <see cref="Columns"/>.</summary>
     public IEnumerable<(int Start, OuterScope Level)> Levels()
     {

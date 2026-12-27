@@ -1308,8 +1308,8 @@ expect  = "killed"
 [[mutant]]
 id      = "group-by-position-subquery-reads-no-key"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "return reads.IsSubsetOf(keyColumns);"
-replace = "return reads.Count == 0;"
+find    = "return reads.All(i => i >= schema.Count || keyColumns.Contains(i));"
+replace = "return reads.All(i => i >= schema.Count);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByPositionTests"
 expect  = "killed"
 
@@ -1317,8 +1317,26 @@ expect  = "killed"
 [[mutant]]
 id      = "group-by-position-subquery-always-a-constant"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "return reads.IsSubsetOf(keyColumns);"
-replace = "return reads.IsSubsetOf(reads);"
+find    = "return reads.All(i => i >= schema.Count || keyColumns.Contains(i));"
+replace = "return reads.All(i => i >= 0);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByPositionTests"
+expect  = "killed"
+
+# An item that cannot be resolved is a key, refused for what is wrong with it ...
+[[mutant]]
+id      = "group-by-position-that-cannot-be-resolved-is-a-constant"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "return TryCollectReads(item, keys, cteScope, groups) is not null;"
+replace = "return TryCollectReads(item, keys, cteScope, groups) is not null || keys.Count > 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+# ... unless only a name is ambiguous in the FROM that is not among the groups.
+[[mutant]]
+id      = "group-by-position-ambiguous-outside-the-keys-is-a-key"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "return TryCollectReads(item, keys, cteScope, groups) is not null;"
+replace = "return TryCollectReads(item, keys, cteScope, groups) is not null && keys.Count == 0;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByPositionTests"
 expect  = "killed"
 
@@ -1352,6 +1370,14 @@ id      = "per-row-subquery-in-having-not-laid"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "AddAggregateArguments(stmt.Having, perRow);"
 replace = "AddAggregateArguments(stmt.Having, []);"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.SubqueriesPerRowDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "per-row-boolean-in-having-evaluated-for-the-groups"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "CollectNonWhereBooleanSubqueries(stmt.Having, havingExists, havingIns, perRow.Bound);"
+replace = "CollectNonWhereBooleanSubqueries(stmt.Having, havingExists, havingIns);"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.SubqueriesPerRowDuckDbTests"
 expect  = "killed"
 
@@ -2150,16 +2176,8 @@ expect  = "killed"
 [[mutant]]
 id      = "exists-in-a-condition-not-lifted"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "if (!liftUncorrelatedExists && FindAllCorrelations(subPlan).Count == 0) { continue; }"
+find    = "if (!liftUncorrelatedExists && ResolveAhead(e.Subquery.Query, cteScope, scope).Count == 0) { continue; }"
 replace = "if (!liftUncorrelatedExists) { continue; }"
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.ExistsInConditionsDuckDbTests"
-expect  = "killed"
-
-[[mutant]]
-id      = "exists-in-a-condition-count-stays"
-file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "if (wherePreBound is not null)"
-replace = "if (whereIns.Count > 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.ExistsInConditionsDuckDbTests"
 expect  = "killed"
 
@@ -2178,6 +2196,88 @@ file    = "src/DbspNet.Sql/Plan/OuterScope.cs"
 find    = "start += level.Local.Count;"
 replace = "start += 0;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "outer-read-in-a-topk-not-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''var plan = WithoutOuterReads(ResolveFrom(stmt.From, scope, outer), outer, "in a derived table of its FROM");'''
+replace = "var plan = ResolveFrom(stmt.From, scope, outer);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "outer-read-in-a-cte-not-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''WithoutOuterReads(ResolveQuery(body, scope, outer), outer, "in a CTE of its WITH");'''
+replace = "ResolveQuery(body, scope, outer);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "outer-read-in-an-order-by-named-select-list"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''item is HiddenSelectItem hidden ? hidden.Clause : "in its select list";'''
+replace = '''item is HiddenSelectItem { Clause: "" } hidden ? hidden.Clause : "in its select list";'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "in-over-groups-reads-an-ungrouped-column-further-out"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "ungrouped is null ? outer : new OuterScope(NoColumns, outer, ungrouped)"
+replace = "ungrouped is null ? outer : new OuterScope(NoColumns, outer)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+# A subquery is resolved once: a plan made to see what it reads is kept for the place that uses it ...
+[[mutant]]
+id      = "nested-subquery-resolved-again"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "return ReferenceEquals(ctes, Ctes)"
+replace = "return !ReferenceEquals(ctes, Ctes)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SubqueryPlanTests"
+expect  = "killed"
+
+# ... if it means the same there.
+[[mutant]]
+id      = "kept-plan-used-under-any-scope"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "(Reads.All(i => i < own) && scope?.Extends(Scope) == true)"
+replace = "(Reads.All(i => i < own) && scope is not null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByPositionTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "kept-plan-of-a-read-further-out-used-under-more-columns"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "(Reads.All(i => i < own) && scope?.Extends(Scope) == true)"
+replace = "(Reads.All(i => i < int.MaxValue) && scope?.Extends(Scope) == true)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "exists-compared-with-its-count"
+file    = "src/DbspNet.Sql/Parser/Ast/Expressions.cs"
+find    = "other is not null && Subquery.Equals(other.Subquery);"
+replace = "other is not null && Subquery.Equals(other.Subquery) && CountSubquery.Equals(other.CountSubquery);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SubqueryPlanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "nullable-in-resolves-its-subquery-twice"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "= DecorrelateSubqueryPlan(probeSub, scope);"
+replace = "= DecorrelateSubqueryPlan(ResolveQuery(isq.Subquery.Query, cteScope, scope), scope);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SubqueryPlanTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "uncorrelated-exists-in-a-condition-lifted"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "plan, scope, outer, whereExists, whereIns, liftUncorrelatedExists: false);"
+replace = "plan, scope, outer, whereExists, whereIns, liftUncorrelatedExists: true);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SubqueryPlanTests"
 expect  = "killed"
 
 [[mutant]]

@@ -105,6 +105,12 @@ public class GroupByPositionTests
             "SELECT k, (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k) AS m, COUNT(*) AS c FROM t GROUP BY k, 'x'"),
         ("SELECT k, k IN (SELECT u.k FROM t AS u WHERE u.v > 21) AS i, COUNT(*) AS c FROM t GROUP BY 1, 2",
             "SELECT k, k IN (SELECT u.k FROM t AS u WHERE u.v > 21) AS i, COUNT(*) AS c FROM t GROUP BY k, 'x'"),
+        // The key is not the first column of t, but it is of the groups.
+        ("SELECT v, (SELECT MAX(u.k) FROM t AS u WHERE u.v = t.v) AS m, COUNT(*) AS c FROM t GROUP BY 1, 2",
+            "SELECT v, (SELECT MAX(u.k) FROM t AS u WHERE u.v = t.v) AS m, COUNT(*) AS c FROM t GROUP BY v, 'x'"),
+        // k is ambiguous in the FROM, but the select list reads the groups, where one key has that name.
+        ("SELECT t.k, (SELECT MAX(d.x) FROM (SELECT k AS w, v AS x FROM t) AS d WHERE d.w = k) AS m, COUNT(*) AS c FROM t JOIN t AS r ON t.v = r.v GROUP BY t.k, 2",
+            "SELECT t.k, (SELECT MAX(d.x) FROM (SELECT k AS w, v AS x FROM t) AS d WHERE d.w = t.k) AS m, COUNT(*) AS c FROM t JOIN t AS r ON t.v = r.v GROUP BY t.k, 'x'"),
         ("SELECT (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k) AS m, COUNT(*) AS c FROM t GROUP BY 1",
             "SELECT m, COUNT(*) AS c FROM (SELECT (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k) AS m FROM t) AS d GROUP BY m"),
         ("SELECT k + (SELECT MAX(k) FROM t) AS m, COUNT(*) AS c FROM t GROUP BY 1",
