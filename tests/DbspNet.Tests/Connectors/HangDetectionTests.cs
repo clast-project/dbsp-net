@@ -336,6 +336,7 @@ public sealed class HangDetectionTests : IDisposable
     [Fact]
     public async Task AHangReportOutOfMemory_StillFailsTheStep()
     {
+        var abandonedBefore = ParallelCircuit.AbandonedWorkers;
         var (r, p, versions) = await ParallelRunner(2, "none");
         using var block = new HangHarness.Block();
         try
@@ -343,9 +344,14 @@ public sealed class HangDetectionTests : IDisposable
             versions.AddRange(FailStopTests.Versions());
             block.Arm(tick: 0, FirstExchange(p.Circuit.Replicas[0]), worker: 1, StepFaultPoint.BeforeOperator);
             HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(5);
+            var detected = HangWatch.Detected;
+            HangWatch.Detected = h =>
+            {
+                detected!(h); // stops the clock, or a peer not yet running again looks stalled too
 #pragma warning disable CA2201 // the runtime's own exception is what is injected
-            HangWatch.Detected = _ => throw new OutOfMemoryException("injected: reporting a hang");
+                throw new OutOfMemoryException("injected: reporting a hang");
 #pragma warning restore CA2201
+            };
             var batch = Task.Run(async () => await r.RunBatchAsync());
             block.WaitEntered();
             HangHarness.WaitForPeers(p.Circuit, [0], "the peer to wait");
@@ -353,9 +359,61 @@ public sealed class HangDetectionTests : IDisposable
             var hang = Assert.IsType<DbspHangException>(Root(await Assert.ThrowsAnyAsync<Exception>(() => HangHarness.Bounded(batch))));
             Assert.Equal([1], hang.Abandoned);
             Assert.True(r.Poisoned);
+
+            block.Release();
+            HangHarness.WaitUntil(() => ParallelCircuit.AbandonedWorkers == abandonedBefore, "the abandoned worker to exit");
         }
         finally
         {
+            block.Release();
+            await HangHarness.Bounded(Task.Run(() => r.ParallelProgram?.Dispose()));
+        }
+    }
+
+    /// <summary>A hang whose dump can never be allocated (its blocked workers hold the heap, and free nothing) fails
+    /// the step all the same, with the exception allocated up front: a deadlock, and a stall.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AHangDumpAlwaysOutOfMemory_StillFailsTheStep(bool stall)
+    {
+        var abandonedBefore = ParallelCircuit.AbandonedWorkers;
+        var (r, p, versions) = await ParallelRunner(2, "none");
+        using var block = new HangHarness.Block();
+        try
+        {
+            versions.AddRange(FailStopTests.Versions());
+#pragma warning disable CA2201 // the runtime's own exception is what is injected
+            HangWatch.Dumping = () => throw new OutOfMemoryException("injected: a hang's dump");
+#pragma warning restore CA2201
+            var exchange = FirstExchange(p.Circuit.Replicas[0]);
+            Task batch;
+            if (stall)
+            {
+                block.Arm(tick: 0, exchange, worker: 1, StepFaultPoint.BeforeOperator);
+                HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(5);
+                batch = Task.Run(async () => await r.RunBatchAsync());
+                block.WaitEntered();
+                HangHarness.WaitForPeers(p.Circuit, [0], "the peer to wait");
+                _harness.MoveClock();
+            }
+            else
+            {
+                HangHarness.SkipOnce(tick: 0, exchange, worker: 1, StepFaultPoint.InExchange);
+                batch = Task.Run(async () => await r.RunBatchAsync());
+            }
+
+            var hang = Assert.IsType<DbspHangException>(Root(await Assert.ThrowsAnyAsync<Exception>(() => HangHarness.Bounded(batch))));
+            Assert.Equal(HangWatch.OutOfMemoryMessage, hang.Message);
+            Assert.Equal(stall ? [1] : [], hang.Abandoned);
+            Assert.True(r.Poisoned);
+
+            block.Release();
+            HangHarness.WaitUntil(() => ParallelCircuit.AbandonedWorkers == abandonedBefore, "the abandoned worker to exit");
+        }
+        finally
+        {
+            HangWatch.Dumping = null;
             block.Release();
             await HangHarness.Bounded(Task.Run(() => r.ParallelProgram?.Dispose()));
         }
@@ -963,6 +1021,7 @@ internal sealed class HangHarness : IDisposable
         HangWatch.Now = Stopwatch.GetTimestamp;
         HangWatch.StallTimeoutOverride = null;
         HangWatch.Detected = null;
+        HangWatch.Dumping = null;
         HangWatch.BetweenPasses = null;
     }
 

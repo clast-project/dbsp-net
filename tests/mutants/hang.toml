@@ -124,12 +124,12 @@ timeout = 60
 id      = "hang-stall-never-fires"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
 find    = """
-                (stalled ??= []).Add(w);
+                Interlocked.CompareExchange(ref _status[w], Abandoned, Running);
 """
 replace = """
                 if (Environment.ProcessorCount < 0)
                 {
-                    (stalled ??= []).Add(w);
+                    Interlocked.CompareExchange(ref _status[w], Abandoned, Running);
                 }
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
@@ -585,9 +585,13 @@ id      = "hang-look-out-of-memory-escapes"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
 find    = """
             catch (OutOfMemoryException)
+            {
+                // The workers are still running, and may hold the whole heap: this look is lost, and the next one
 """
 replace = """
             catch (OutOfMemoryException) when (Environment.ProcessorCount < 0)
+            {
+                // The workers are still running, and may hold the whole heap: this look is lost, and the next one
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
@@ -613,15 +617,32 @@ find    = """
         _hang = hang;
         Abandon(abandoned);
         _abort.Cancel();
-        Console.Error.WriteLine("dbspnet: " + dump);
+        Console.Error.WriteLine("dbspnet: " + hang.Message);
         HangWatch.Detected?.Invoke(hang);
 """
 replace = """
         _hang = hang;
-        Console.Error.WriteLine("dbspnet: " + dump);
+        Console.Error.WriteLine("dbspnet: " + hang.Message);
         HangWatch.Detected?.Invoke(hang);
         Abandon(abandoned);
         _abort.Cancel();
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "hang-dump-needs-memory"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = """
+        catch (OutOfMemoryException)
+        {
+            hang = _hangWithoutDump;
+"""
+replace = """
+        catch (OutOfMemoryException) when (Environment.ProcessorCount < 0)
+        {
+            hang = _hangWithoutDump;
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"

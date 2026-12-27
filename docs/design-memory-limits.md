@@ -866,8 +866,9 @@ waited at "done", the hang watch's look allocated an array (`HangWatch.Deadlock`
 out of the wait. The driver then reported over workers still running and still holding the heap (22 of 300 children
 on Windows x64, 2026-12-27). That fits #144, a bare out-of-memory from a report that could not be allocated either,
 though #144 itself was not reproduced. The driver was also one rendezvous off its workers, so disposing the program
-in process (`/recover` does) could wait for ever. A look now allocates nothing unless it finds a hang, and one that
-runs out of memory is retried at the next slice; the test requires a worker in an operator again.
+in process (`/recover` does) could wait for ever. A look now needs no memory: one that finds a hang tries to
+allocate its dump, but fails the step and releases the workers without it, since hung workers may hold the heap for
+good. The test requires a worker in an operator again.
 
 **A fourth way out: the runtime's own abort.** Once, in PR #85's sixth CI run (arm64, run 50457639830), the W=2
 step child at 128 MiB died with exit 134 (SIGABRT) and the runtime's bare "Out of memory." on stderr, after

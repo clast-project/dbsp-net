@@ -373,9 +373,16 @@ internal static class HangWatch
         return "every worker is waiting, at rendezvous that are not all the same one (a deadlock)";
     }
 
+    /// <summary>A hang's message when there is no memory for its dump.</summary>
+    internal const string OutOfMemoryMessage = "The parallel step hung (out of memory while describing it).";
+
+    /// <summary>Tests: called before a hang's dump is formatted; null: nothing.</summary>
+    internal static volatile Action? Dumping;
+
     /// <summary>Format a hang's dump: the verdict, then every worker's position.</summary>
     internal static string Dump(string verdict, WorkerProgress[] workers)
     {
+        Dumping?.Invoke();
         var sb = new StringBuilder();
         sb.Append(CultureInfo.InvariantCulture, $"The parallel step hung (W={workers.Length}): {verdict}.");
         foreach (var w in workers)
@@ -410,11 +417,13 @@ public sealed class DbspHangException : Exception
     {
     }
 
-    internal DbspHangException(string message, IReadOnlyList<WorkerPosition> workers, IReadOnlyList<int> abandoned)
+    // Room for every worker of the circuit, so that AlsoAbandoned allocates nothing.
+    internal DbspHangException(string message, IReadOnlyList<WorkerPosition> workers, IReadOnlyList<int> abandoned, int capacity)
         : base(message)
     {
         Workers = workers;
-        _abandoned = [.. abandoned];
+        _abandoned = new List<int>(capacity);
+        _abandoned.AddRange(abandoned);
     }
 
     private readonly List<int> _abandoned = [];
@@ -428,7 +437,7 @@ public sealed class DbspHangException : Exception
         }
     }
 
-    /// <summary>Every worker's position when the hang was detected.</summary>
+    /// <summary>Every worker's position when the hang was detected; empty if there was no memory to record them.</summary>
     public IReadOnlyList<WorkerPosition> Workers { get; } = [];
 
     /// <summary>The workers the step stopped waiting for (a stall): their threads are left running, and
