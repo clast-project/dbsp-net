@@ -1,8 +1,12 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Collections;
+using System.Reflection;
 using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful;
+using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Persistence;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Optimizer;
@@ -100,8 +104,8 @@ public class ScalarOuterPredicateTests
         p.Step();
         Assert.Equal(50, p.Outputs["v"].CurrentView.Count);
 
-        // 100 outer rows and the scalar's group; without the pushdown, 1000 outer rows.
-        Assert.InRange(p.Circuit.CollectStats().Where(s => s.Name.Contains("Join", StringComparison.Ordinal)).Max(s => s.RetainedRows), 1, 110);
+        // Without the pushdown, all 1000. (The operator's RetainedRows counts keys, of which there are few either way.)
+        Assert.Equal(100, StoredOuterRows(p.Circuit));
         p.Table("i").Push([([1L, 1L, 100L], 1)]);
         p.Step();
         Assert.Equal(40, p.Outputs["v"].CurrentView.Count);
@@ -109,6 +113,24 @@ public class ScalarOuterPredicateTests
         {
             Assert.Equal(100, fold.ScannedRows);
         }
+    }
+
+    /// <summary>The rows in the left trace of the circuit's one join, whichever operator and trace hold them.</summary>
+    private static long StoredOuterRows(RootCircuit circuit)
+    {
+        const BindingFlags Any = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        var trace = Assert.Single(circuit.Operators.Select(o => o.GetType().GetField("_leftTrace", Any)?.GetValue(o)).OfType<object>());
+        if (trace is BlockedGroupTrace blocked)
+        {
+            return blocked.Trace.Entries;
+        }
+
+        var groups = (IEnumerable)trace.GetType().GetProperty("Current", Any)!.GetValue(trace)!;
+        return groups.Cast<object>().Sum(g =>
+        {
+            var group = g.GetType().GetProperty("Value")!.GetValue(g)!;
+            return (long)(int)group.GetType().GetProperty("Count")!.GetValue(group)!;
+        });
     }
 
     /// <summary>When the whole filter goes below and nothing shows the scalar, a move emits nothing.</summary>
@@ -125,5 +147,24 @@ public class ScalarOuterPredicateTests
         p.Step();
         Assert.Equal(1000, p.Outputs["v"].CurrentView.Count);
         Assert.InRange(p.Circuit.CollectStats().Max(s => s.LastOutputRows), 0, 1);
+    }
+
+    /// <summary>With no filter, a move still reads the key's outer rows, but allocates nothing for each.</summary>
+    [Fact]
+    public void NoFilterLeft_AScannedRowAllocatesNothing()
+    {
+        const int Rows = 10_000;
+        var p = SqlProgram.Compile(Program($"SELECT x.id FROM (SELECT o.id, {Sum} AS s FROM o) x"), Output);
+        p.Table("o").Push([.. Enumerable.Range(0, Rows).Select(n => (new object?[] { (long)n, 1L, (long)n }, 1L))]);
+        p.Step();
+        p.Table("i").Push([([0L, 1L, 5L], 1)]);
+        p.Step();
+
+        p.Table("i").Push([([1L, 1L, 5L], 1)]);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        p.Step();
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(2 * Rows, Assert.Single(p.Circuit.Operators.OfType<FilteredScalarJoinOp>()).ScannedRows);
+        Assert.InRange(allocated, 0, 24 * Rows); // the step's own is about 25 KB; one object a row is at least 24 bytes each
     }
 }

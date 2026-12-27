@@ -4298,7 +4298,12 @@ public static partial class PlanToCircuit
 
         var codec = ctx.Codec;
         var fold = new ScalarFold(
-            filters.Length == 1 ? filters[0] : row => Array.TrueForAll(filters, f => f(row)),
+            filters.Length switch
+            {
+                0 => static _ => true, // called twice for each row a move scans: no closure
+                1 => filters[0],
+                _ => row => Array.TrueForAll(filters, f => f(row)),
+            },
             row => ApplyMap(map, row, codec),
             map.OutSchema!);
         stages.RemoveRange(0, filters.Length + 1);

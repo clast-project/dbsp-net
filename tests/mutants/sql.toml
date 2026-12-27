@@ -1298,6 +1298,15 @@ replace = "|| filters.Length == 0 || filters.Length == stages.Count\n"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOuterPredicateTests"
 expect  = "killed"
 
+# The empty filter makes a closure and a delegate for each row a move scans.
+[[mutant]]
+id      = "scalar-join-empty-filter-allocates"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "0 => static _ => true,"
+replace = "0 => row => Array.TrueForAll(filters, f => f(row)),"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOuterPredicateTests"
+expect  = "killed"
+
 # The probe of an IN outside WHERE's top-level AND is cast to the operands' common type, as the value is.
 [[mutant]]
 id      = "select-list-in-probe-not-cast"
