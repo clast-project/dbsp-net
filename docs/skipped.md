@@ -90,9 +90,13 @@ reflect that shape, not a backlog.
       WHERE b.k = a.k) END` therefore fails the step on an unmatched row
       the `CASE` excludes; guard inside the subquery instead:
       `100 / NULLIF(COUNT(*), 0)`.
-  All shapes share the same `outerSchema: Schema?` plumbing,
+  All shapes share the `OuterScope` a subquery is resolved in, the
   `ResolvedCorrelationRef` expression node, and
-  `TryMatchEquiCorrelation` / `FindAllCorrelations` helpers. `NOT IN`
+  `TryMatchEquiCorrelation` / `FindAllCorrelations` helpers. The scope
+  holds the columns of every enclosing query, the nearest first, so a
+  name is looked up level by level and a nearer one hides one further
+  out; the join is with the rows of the query around the subquery, so a
+  read further out is refused by name (below). `NOT IN`
   covers the full SQL three-valued logic: over a (per-correlation-group)
   subquery with no rows every outer row stays; otherwise a NULL probe
   drops the row, and a NULL in the subquery drops the outer rows that
@@ -103,8 +107,9 @@ reflect that shape, not a backlog.
   (`LayerStatusAndFilter`).
 
   Non-WHERE positions (`IN` / `EXISTS` / `NOT IN` / `NOT EXISTS` in
-  SELECT / HAVING / nested boolean, and an `IN` below WHERE's top-level
-  AND, under OR / NOT / CASE) ship as a separate per-row
+  SELECT / HAVING / nested boolean, and an `IN` or a correlated `EXISTS`
+  below WHERE's top-level AND, under OR / NOT / CASE; an uncorrelated
+  `EXISTS` there stays the scalar `COUNT` above) ship as a separate per-row
   boolean shape: the resolver runs a pre-pass that lifts each such
   expression into a hidden per-correlation-group `COUNT(*)` column
   layered via `CorrelatedScalarSubqueryJoinPlan` (or
@@ -128,22 +133,28 @@ reflect that shape, not a backlog.
   negation. Deferred:
     - **[P2]** Correlated scalar subquery without an aggregate — would
       need a uniqueness guarantee on the inner per correlation key.
-    - **[P2]** Correlation refs inside the aggregate expressions
-      themselves (`SELECT MAX(outer.k + y) FROM t WHERE ...`).
-      Rejected today as "unknown column" via the existing
-      column-resolution path.
+    - **[P2]** `DISTINCT`, `GROUP BY` or an aggregate, `HAVING`, a window
+      function, or a subquery in the select list, above the correlation of
+      an `IN` / `EXISTS` subquery (a scalar one needs its aggregate, and may
+      group). Rejected as "with DISTINCT is not supported" and so on. Likewise
+      a subquery in the argument of a correlated scalar subquery's aggregate, or
+      in its GROUP BY.
     - **[P2]** `LIMIT` / `OFFSET` over the correlation, in any of the
       forms above. It would have to bound each outer row's matches
       separately. Rejected as "not supported"; a bound in a derived table
       that does not refer to the outer row works.
     - **[P2]** Nested correlation (subquery inside subquery
-      referencing grand-outer columns). v1 supports a single level.
-    - **[P2]** Non-equi correlation (`outer.col > inner.col`) and
-      correlation in JOIN ON / HAVING / GROUP BY / aggregates.
-      Rejected with explicit "only equi-correlation in inner WHERE
-      supported" errors; a correlated scalar subquery whose only
-      correlation is non-equi is rejected as "inner aggregate must filter
-      the input directly". The sqllogictest gate classifies both as
+      referencing grand-outer columns). A single level is supported; the
+      message names the column "of a query further out".
+    - **[P2]** Non-equi correlation (`outer.col > inner.col`), two
+      equalities with the same outer column, and correlation anywhere but
+      in the subquery's own WHERE: its select list, the argument of an
+      aggregate, GROUP BY, HAVING, ORDER BY, the ON of a join, a window
+      function, a derived table, a CTE of its WITH, a branch of a set
+      operation, or the left of an IN.
+      Refused where the clause is resolved, by the column and the clause
+      ("reads the outer column 'a.v' in its HAVING; only equi-correlation
+      is supported"). The sqllogictest gate classifies the first as
       `non-equi-correlation`: it is most of select1–3's skips
       (`(SELECT count(*) FROM t1 AS x WHERE x.b<t1.b)`). Feldera
       decorrelates these through Calcite.
@@ -954,16 +965,20 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   a star is expanded (`SELECT k, COUNT(*) FROM t GROUP BY 1` groups by `k`), as
   in PostgreSQL and Calcite; one past the list, or naming an aggregate, is
   refused. As in `ORDER BY`, any other expression (`-1`, `1 + 0`) is a key.
-  A key cannot hold a subquery, so a position naming a select item with one
-  (scalar, `EXISTS`, `IN`) stays the constant n when the item reads no column
-  but column keys, its subqueries' correlations included. Its value is then the
-  same for every row of a group, and the constant groups as the item would:
+  A key, and an aggregate's argument, may hold a subquery (scalar, `EXISTS`,
+  `IN`): it is a hidden column of the aggregate's input, evaluated for each row
+  before the rows are grouped. The select list reads such a key where the item is
+  the key's, by position; the same subquery written out again, in GROUP BY or
+  HAVING, is not recognised as the item (see the subquery CSE entry below).
+  A position naming an item with a subquery stays the constant n when the item
+  reads no column but column keys, its subqueries' correlations included. Its
+  value is then the same for every row of a group, the constant groups as the
+  item would, and a change of the value moves the groups instead of every row:
   `SELECT (SELECT MAX(k) FROM t), COUNT(*) FROM t GROUP BY 1` has one group, and
   `GROUP BY 1, 2` under
   `SELECT k, (SELECT MAX(u.v) FROM t AS u WHERE u.k = t.k), COUNT(*) FROM t`
-  groups by `k`. A position naming an item with a subquery that reads another
-  column is refused with the position, e.g. `GROUP BY 1` under
-  `SELECT k + (SELECT MAX(k) FROM t), COUNT(*) FROM t`.
+  groups by `k`. An item that reads another column is a key like any other, e.g.
+  `GROUP BY 1` under `SELECT k + (SELECT MAX(k) FROM t), COUNT(*) FROM t`.
 - ~~Outer joins require an equi-key~~ — **lifted.** `LEFT` / `RIGHT` / `FULL`
   joins accept a non-equi residual and need no equi-key at all (see the
   `[DONE]` outer-join entry under SQL surface → Query constructs).
@@ -1043,8 +1058,9 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   dedups by structural AST equality, but C# record equality on
   `SelectStatement` (which embeds `IReadOnlyList` fields by reference)
   means two separate parses of the same subquery text do NOT compare
-  equal. Workaround: use a CTE for guaranteed sharing. Fix would require
-  a custom equality/hash on the parser AST.
+  equal. Workaround: use a CTE for guaranteed sharing, and a position for a
+  `GROUP BY` key (`SELECT (SELECT …), COUNT(*) FROM t GROUP BY 1`). Fix would
+  require a custom equality/hash on the parser AST.
 
 ## Runtime
 

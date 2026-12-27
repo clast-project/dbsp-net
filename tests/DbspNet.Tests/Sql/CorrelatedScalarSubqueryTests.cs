@@ -438,7 +438,7 @@ public class CorrelatedScalarSubqueryTests
     public void ACorrelationInADerivedTable_IsNotSupported(string sql)
     {
         var e = Assert.Throws<ResolveException>(() => Plan(EdgesAndStarts, sql));
-        Assert.Contains("correlation inside a derived table", e.Message, StringComparison.Ordinal);
+        Assert.Contains("in a derived table of its FROM", e.Message, StringComparison.Ordinal);
     }
 
     /// <summary>A correlation under any other node the resolver cannot lift it out of is refused by the
