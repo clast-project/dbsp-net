@@ -44,6 +44,14 @@ public sealed class ParallelCircuit : IDisposable
     private readonly RootCircuit[] _replicas;
     private readonly WorkerProgress[] _progress;
     private readonly int[] _status;
+
+    // The hang watch's records, the driver's alone, allocated with the circuit: a look runs while the workers do,
+    // so it must not need memory (issue #144). Each worker's version when last seen to move, and when that was; the
+    // deadlock rule's versions; and whether the worker, abandoned, has left the barrier.
+    private readonly int[] _seen;
+    private readonly long[] _since;
+    private readonly int[] _versions;
+    private readonly bool[] _left;
     private readonly IReadOnlyList<IExchangeCoordinator> _coordinators;
 
     /// <summary>The build's exchanges, by id (tests).</summary>
@@ -95,6 +103,10 @@ public sealed class ParallelCircuit : IDisposable
         _budgetReport = new MemoryBudgetReport(replicas.Length);
         _progress = replicas.Select(r => r.Progress).ToArray();
         _status = new int[replicas.Length];
+        _seen = new int[replicas.Length];
+        _since = new long[replicas.Length];
+        _versions = new int[replicas.Length];
+        _left = new bool[replicas.Length];
         foreach (var progress in _progress)
         {
             progress.Status = _status; // a worker in pressure relief at "done" can be abandoned
@@ -502,73 +514,99 @@ public sealed class ParallelCircuit : IDisposable
             return;
         }
 
-        var workers = _replicas.Length;
-        var seen = new int[workers];
-        var since = new long[workers];
         var now = HangWatch.Now();
-        for (var w = 0; w < workers; w++)
+        for (var w = 0; w < _replicas.Length; w++)
         {
-            seen[w] = _progress[w].Version;
-            since[w] = now;
+            _seen[w] = _progress[w].Version;
+            _since[w] = now;
         }
 
         while (!barrier.SignalAndWait(HangWatch.SliceMs))
         {
             Interlocked.Increment(ref HangWatch.Looks);
-
-            // Once a hang is detected the released workers are on their way to "done", but one still
-            // running may yet block in an operator, which the abort cannot release: keep looking for stalls.
-            if (_hang is null && HangWatch.Deadlock(_progress) is { } deadlock)
+            try
             {
-                Hang(deadlock, []);
-                continue;
+                Look();
             }
-
-            if (HangWatch.StallTimeout is not { } limit)
+            catch (OutOfMemoryException)
             {
-                continue;
+                // The workers are still running, and may hold the whole heap: this look is lost, and the next one
+                // tries again. Leaving instead would report over (and drop the streams of) replicas in use, and put
+                // the driver one rendezvous off its workers, so that Dispose never returned (issue #144). A step
+                // that is out of memory fails on its own, in a worker.
             }
+        }
+    }
 
-            now = HangWatch.Now();
-            // Saturating: the setting is at most a year, but the test override is any TimeSpan.
-            var limitTicks = (long)Math.Min(limit.TotalSeconds * System.Diagnostics.Stopwatch.Frequency, long.MaxValue / 2.0);
-            List<int>? stalled = null;
-            for (var w = 0; w < workers; w++)
-            {
-                var version = _progress[w].Version;
-                if (version != seen[w])
-                {
-                    seen[w] = version;
-                    since[w] = now;
-                }
-                else if (Volatile.Read(ref _status[w]) == Running
-                         && _progress[w].LiveWait() is null
-                         && now - since[w] >= limitTicks)
-                {
-                    (stalled ??= []).Add(w);
-                }
-            }
+    // One look between slices of WaitDone. A healthy one allocates nothing. One that finds a hang does, and may run
+    // out of memory part way: what it had claimed or recorded by then, the next look picks up.
+    private void Look()
+    {
+        // Once a hang is detected the released workers are on their way to "done", but one still
+        // running may yet block in an operator, which the abort cannot release: keep looking for stalls.
+        if (_hang is null && HangWatch.Deadlock(_progress, _versions) is { } deadlock)
+        {
+            Hang(deadlock, []);
+            return;
+        }
 
-            if (stalled is null)
-            {
-                continue;
-            }
+        if (HangWatch.StallTimeout is not { } limit)
+        {
+            return;
+        }
 
-            // Give up on each stalled worker that has not finished in the meantime. The scan above is not
-            // atomic with this claim, and need not be: the status CAS is the claim. A worker that moved
-            // just after the scan (it had made no progress for the whole timeout) is abandoned all the
-            // same, and cannot signal "done", which it reaches only by moving its status off Running
-            // first; it meets the cancelled abort at its next exchange or phase sync (barriers it never
-            // left), or a failed CAS at the end of its job, and exits. A worker relieving at "done" is
-            // Running only while it relieves, and claims Finished back before it waits again.
-            var abandoned = stalled.Where(w => Interlocked.CompareExchange(ref _status[w], Abandoned, Running) == Running).ToList();
-            if (abandoned.Count > 0)
+        var now = HangWatch.Now();
+        // Saturating: the setting is at most a year, but the test override is any TimeSpan.
+        var limitTicks = (long)Math.Min(limit.TotalSeconds * System.Diagnostics.Stopwatch.Frequency, long.MaxValue / 2.0);
+        List<int>? stalled = null;
+        for (var w = 0; w < _replicas.Length; w++)
+        {
+            var version = _progress[w].Version;
+            if (version != _seen[w])
             {
-                Hang(
-                    string.Create(System.Globalization.CultureInfo.InvariantCulture,
-                        $"worker(s) {string.Join(", ", abandoned)} made no progress for {limit.TotalSeconds:F0} s (DBSPNET_STALL_TIMEOUT_SECS) and were abandoned"),
-                    abandoned);
+                _seen[w] = version;
+                _since[w] = now;
             }
+            else if (Volatile.Read(ref _status[w]) == Running
+                     && _progress[w].LiveWait() is null
+                     && now - _since[w] >= limitTicks)
+            {
+                (stalled ??= []).Add(w);
+            }
+        }
+
+        // Give up on each stalled worker that has not finished in the meantime. The scan above is not
+        // atomic with this claim, and need not be: the status CAS is the claim. A worker that moved
+        // just after the scan (it had made no progress for the whole timeout) is abandoned all the
+        // same, and cannot signal "done", which it reaches only by moving its status off Running
+        // first; it meets the cancelled abort at its next exchange or phase sync (barriers it never
+        // left), or a failed CAS at the end of its job, and exits. A worker relieving at "done" is
+        // Running only while it relieves, and claims Finished back before it waits again.
+        if (stalled is not null)
+        {
+            foreach (var w in stalled)
+            {
+                Interlocked.CompareExchange(ref _status[w], Abandoned, Running);
+            }
+        }
+
+        // Every worker claimed and still among the barrier's participants: this look's, and any an earlier look
+        // claimed before it ran out of memory.
+        List<int>? abandoned = null;
+        for (var w = 0; w < _replicas.Length; w++)
+        {
+            if (!_left[w] && Volatile.Read(ref _status[w]) == Abandoned)
+            {
+                (abandoned ??= []).Add(w);
+            }
+        }
+
+        if (abandoned is not null)
+        {
+            Hang(
+                string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                    $"worker(s) {string.Join(", ", abandoned)} made no progress for {limit.TotalSeconds:F0} s (DBSPNET_STALL_TIMEOUT_SECS) and were abandoned"),
+                abandoned);
         }
     }
 
@@ -582,19 +620,21 @@ public sealed class ParallelCircuit : IDisposable
         {
             // A later stall in the same dispatch: the step has failed already; stop waiting for these too.
             var more = HangWatch.Dump(verdict, _progress);
-            Console.Error.WriteLine("dbspnet: " + more);
             first.AlsoAbandoned(abandoned);
             Abandon(abandoned);
+            Console.Error.WriteLine("dbspnet: " + more);
             return;
         }
 
         var dump = HangWatch.Dump(verdict, _progress);
         var hang = new DbspHangException(dump, _progress.Select(p => p.Position()).ToArray(), abandoned);
+
+        // Release the workers before reporting: a report that runs out of memory must not leave them waiting.
         _hang = hang;
-        Console.Error.WriteLine("dbspnet: " + dump);
-        HangWatch.Detected?.Invoke(hang);
         Abandon(abandoned);
         _abort.Cancel();
+        Console.Error.WriteLine("dbspnet: " + dump);
+        HangWatch.Detected?.Invoke(hang);
     }
 
     // Stop waiting at "done" for workers the watch gave up on (their status is Abandoned already).
@@ -605,6 +645,10 @@ public sealed class ParallelCircuit : IDisposable
             _abandoned += abandoned.Count;
             Interlocked.Add(ref s_abandonedAlive, abandoned.Count);
             _barrier!.RemoveParticipants(abandoned.Count);
+            foreach (var w in abandoned)
+            {
+                _left[w] = true;
+            }
         }
     }
 

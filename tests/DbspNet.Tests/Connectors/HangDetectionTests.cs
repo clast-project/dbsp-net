@@ -289,6 +289,79 @@ public sealed class HangDetectionTests : IDisposable
     }
 
     /// <summary>
+    /// Issue #144: the watch looks while the workers run, so with the heap full its own look can run out of memory.
+    /// The driver must wait on all the same: leaving "done" early, it would report over (and drop the streams of)
+    /// replicas still running, and a later dispose would meet the workers one rendezvous off and never return. Here a
+    /// look throws while a worker is blocked: the step still waits for it, completes, and the program disposes.
+    /// </summary>
+    [Fact]
+    public async Task ALookOutOfMemory_IsNotTheSteps_TheDriverWaitsOn()
+    {
+        var (r, p, versions) = await ParallelRunner(2, "none");
+        using var block = new HangHarness.Block();
+        try
+        {
+            versions.AddRange(FailStopTests.Versions());
+            block.Arm(tick: 0, FirstExchange(p.Circuit.Replicas[0]), worker: 1, StepFaultPoint.BeforeOperator);
+            HangWatch.StallTimeoutOverride = TimeSpan.FromHours(1); // so each look reads the clock, which throws
+            var batch = Task.Run(async () => await r.RunBatchAsync());
+            block.WaitEntered();
+            HangHarness.WaitForPeers(p.Circuit, [0], "the peer to wait");
+
+            // Past the wait's first clock read, which is not part of a look (the real clock cannot throw).
+            var looks = HangWatch.Looks;
+            HangHarness.WaitUntil(() => HangWatch.Looks > looks, "the watch to look");
+            var clock = HangWatch.Now;
+            var thrown = 0;
+#pragma warning disable CA2201 // the runtime's own exception is what is injected
+            HangWatch.Now = () => Interlocked.Increment(ref thrown) <= 3 ? throw new OutOfMemoryException("injected: a look") : clock();
+#pragma warning restore CA2201
+            HangHarness.WaitUntil(() => Volatile.Read(ref thrown) >= 5 || batch.IsCompleted, "the watch to look past its failures");
+            Assert.False(batch.IsCompleted, "the driver left while a worker was running");
+
+            block.Release();
+            await HangHarness.Bounded(batch);
+            Assert.False(r.Poisoned);
+            AssertOracle(r);
+        }
+        finally
+        {
+            block.Release();
+            await HangHarness.Bounded(Task.Run(() => r.ParallelProgram?.Dispose()));
+        }
+    }
+
+    /// <summary>A hang whose reporting runs out of memory still releases the peers and gives up on the stalled
+    /// worker: the step fails with the hang, and does not wait for ever.</summary>
+    [Fact]
+    public async Task AHangReportOutOfMemory_StillFailsTheStep()
+    {
+        var (r, p, versions) = await ParallelRunner(2, "none");
+        using var block = new HangHarness.Block();
+        try
+        {
+            versions.AddRange(FailStopTests.Versions());
+            block.Arm(tick: 0, FirstExchange(p.Circuit.Replicas[0]), worker: 1, StepFaultPoint.BeforeOperator);
+            HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(5);
+#pragma warning disable CA2201 // the runtime's own exception is what is injected
+            HangWatch.Detected = _ => throw new OutOfMemoryException("injected: reporting a hang");
+#pragma warning restore CA2201
+            var batch = Task.Run(async () => await r.RunBatchAsync());
+            block.WaitEntered();
+            HangHarness.WaitForPeers(p.Circuit, [0], "the peer to wait");
+            _harness.MoveClock();
+            var hang = Assert.IsType<DbspHangException>(Root(await Assert.ThrowsAnyAsync<Exception>(() => HangHarness.Bounded(batch))));
+            Assert.Equal([1], hang.Abandoned);
+            Assert.True(r.Poisoned);
+        }
+        finally
+        {
+            block.Release();
+            await HangHarness.Bounded(Task.Run(() => r.ParallelProgram?.Dispose()));
+        }
+    }
+
+    /// <summary>
     /// The deadlock rule itself, on recorded waits: every worker waiting at one barrier is no deadlock
     /// (the barrier will complete), at two barriers is one, and a worker whose barrier has moved on since
     /// it arrived (released, not yet back) is not waiting at all.
@@ -308,6 +381,12 @@ public sealed class HangDetectionTests : IDisposable
         }
 
         Assert.Null(HangWatch.Deadlock(same));
+
+        // The rule allocates nothing over the caller's slots: it runs while the workers may hold the whole heap (#144).
+        var versions = new int[same.Length];
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        HangWatch.Deadlock(same, versions);
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
 
         var mixed = Fresh();
         mixed[0].EnterWait(WorkerState.AtExchange, one);

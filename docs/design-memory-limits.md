@@ -859,11 +859,15 @@ Three things the first CI runs found, fixed before this one:
   kill, `memory.peak` 1000 MiB), so the restore phase went untested; x64's commit in 1 GiB finished, at 1024 MiB of
   page cache. The commit is setup, so it now runs in a 4 GiB scope and the restore always runs in the 1 GiB one.
 
-**A step's out-of-memory can land after the workers finish.** In run 50488577707 (arm64) the W=2 step child's
-budget error had both workers done ("finished its part", no operator): the out-of-memory struck in the runner's
-accumulation of the step's output changes, which the runner maps to Step (§6.1's `ProgramRunner` row). The report
-was right. The test was wrong to require a worker inside an operator, and now takes either case, each with its own
-wording. The position mutants still die (checked).
+**The hang watch could run out of memory over running workers (#144, fixed).** In run 50488577707 (arm64) the W=2
+step child's budget error had both workers done ("finished its part", no operator). It was first put down to the
+runner's accumulation after the step, and the test was made to take it. The stack says otherwise: while the driver
+waited at "done", the hang watch's look allocated an array (`HangWatch.Deadlock`), and with the heap full that threw
+out of the wait. The driver then reported over workers still running and still holding the heap (22 of 300 children
+on Windows x64, 2026-12-27). That fits #144, a bare out-of-memory from a report that could not be allocated either,
+though #144 itself was not reproduced. The driver was also one rendezvous off its workers, so disposing the program
+in process (`/recover` does) could wait for ever. A look now allocates nothing unless it finds a hang, and one that
+runs out of memory is retried at the next slice; the test requires a worker in an operator again.
 
 **A fourth way out: the runtime's own abort.** Once, in PR #85's sixth CI run (arm64, run 50457639830), the W=2
 step child at 128 MiB died with exit 134 (SIGABRT) and the runtime's bare "Out of memory." on stderr, after

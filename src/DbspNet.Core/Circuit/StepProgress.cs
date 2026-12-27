@@ -319,12 +319,13 @@ internal static class HangWatch
     /// that then completes, and worker 1 read at "done" after it, look deadlocked. A second pass checks
     /// that every worker's version is unchanged and its wait still live: each was then in the wait it was
     /// first read in from before the second pass began (no barrier moves back), so all were at once.
+    /// Allocates nothing when given <paramref name="versions"/>, one slot per worker for the first pass.
     /// </remarks>
-    internal static string? Deadlock(WorkerProgress[] workers)
+    internal static string? Deadlock(WorkerProgress[] workers, int[]? versions = null)
     {
         Barrier? first = null;
         var mixed = false;
-        var versions = new int[workers.Length];
+        versions ??= new int[workers.Length];
         for (var i = 0; i < workers.Length; i++)
         {
             versions[i] = workers[i].Version;
