@@ -379,6 +379,9 @@ internal static class HangWatch
     /// <summary>Tests: called before a hang's dump is formatted; null: nothing.</summary>
     internal static volatile Action? Dumping;
 
+    /// <summary>Tests: called before a hung step's failures are gathered into one exception; null: nothing.</summary>
+    internal static volatile Action? Aggregating;
+
     /// <summary>Format a hang's dump: the verdict, then every worker's position.</summary>
     internal static string Dump(string verdict, WorkerProgress[] workers)
     {

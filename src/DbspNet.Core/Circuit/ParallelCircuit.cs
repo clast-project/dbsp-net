@@ -706,13 +706,31 @@ public sealed class ParallelCircuit : IDisposable
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(oom).Throw();
         }
 
-        var failures = CollectFailures();
+        List<Exception>? failures;
         if (_hang is { } hang)
         {
-            // The hang is the root; the cancellations it caused are not.
-            failures = [hang, .. failures?.Where(e => e is not OperationCanceledException) ?? []];
+            AggregateException hung;
+            try
+            {
+                HangWatch.Aggregating?.Invoke();
+
+                // The hang is the root; the cancellations it caused are not.
+                failures = CollectFailures();
+                failures = [hang, .. failures?.Where(e => e is not OperationCanceledException) ?? []];
+                hung = new AggregateException(message, failures);
+            }
+            catch (OutOfMemoryException)
+            {
+                // An abandoned worker may still hold the heap: the hang alone, which needs no memory and has poisoned
+                // the circuit already, rather than an out-of-memory that hides it.
+                throw hang;
+            }
+
+            _fault = hung;
+            throw hung;
         }
 
+        failures = CollectFailures();
         if (failures is not null)
         {
             var fault = new AggregateException(message, failures);

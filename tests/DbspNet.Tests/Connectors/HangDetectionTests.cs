@@ -371,11 +371,16 @@ public sealed class HangDetectionTests : IDisposable
     }
 
     /// <summary>A hang whose dump can never be allocated (its blocked workers hold the heap, and free nothing) fails
-    /// the step all the same, with the exception allocated up front: a deadlock, and a stall.</summary>
+    /// the step all the same, with the exception allocated up front: a deadlock, and a stall. So does one whose
+    /// failures cannot be gathered into an aggregate (an abandoned worker holds the heap still): the hang is thrown
+    /// alone, not hidden by the out-of-memory.</summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AHangDumpAlwaysOutOfMemory_StillFailsTheStep(bool stall)
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
+    public async Task AHangAlwaysOutOfMemory_StillFailsTheStep(bool stall, bool inDump, bool inAggregate)
     {
         var abandonedBefore = ParallelCircuit.AbandonedWorkers;
         var (r, p, versions) = await ParallelRunner(2, "none");
@@ -384,7 +389,8 @@ public sealed class HangDetectionTests : IDisposable
         {
             versions.AddRange(FailStopTests.Versions());
 #pragma warning disable CA2201 // the runtime's own exception is what is injected
-            HangWatch.Dumping = () => throw new OutOfMemoryException("injected: a hang's dump");
+            HangWatch.Dumping = inDump ? () => throw new OutOfMemoryException("injected: a hang's dump") : null;
+            HangWatch.Aggregating = inAggregate ? () => throw new OutOfMemoryException("injected: a hang's aggregate") : null;
 #pragma warning restore CA2201
             var exchange = FirstExchange(p.Circuit.Replicas[0]);
             Task batch;
@@ -403,10 +409,13 @@ public sealed class HangDetectionTests : IDisposable
                 batch = Task.Run(async () => await r.RunBatchAsync());
             }
 
-            var hang = Assert.IsType<DbspHangException>(Root(await Assert.ThrowsAnyAsync<Exception>(() => HangHarness.Bounded(batch))));
-            Assert.Equal(HangWatch.OutOfMemoryMessage, hang.Message);
+            var e = await Assert.ThrowsAnyAsync<Exception>(() => HangHarness.Bounded(batch));
+            var hang = Assert.IsType<DbspHangException>(Root(e));
+            Assert.Equal(inAggregate, ReferenceEquals(hang, e));
+            Assert.Equal(inDump, hang.Message == HangWatch.OutOfMemoryMessage);
             Assert.Equal(stall ? [1] : [], hang.Abandoned);
-            Assert.True(r.Poisoned);
+            Assert.Same(hang, Root(r.Fault!));
+            Assert.Same(hang, Root(p.Circuit.Fault!));
 
             block.Release();
             HangHarness.WaitUntil(() => ParallelCircuit.AbandonedWorkers == abandonedBefore, "the abandoned worker to exit");
@@ -414,6 +423,7 @@ public sealed class HangDetectionTests : IDisposable
         finally
         {
             HangWatch.Dumping = null;
+            HangWatch.Aggregating = null;
             block.Release();
             await HangHarness.Bounded(Task.Run(() => r.ParallelProgram?.Dispose()));
         }
@@ -1022,6 +1032,7 @@ internal sealed class HangHarness : IDisposable
         HangWatch.StallTimeoutOverride = null;
         HangWatch.Detected = null;
         HangWatch.Dumping = null;
+        HangWatch.Aggregating = null;
         HangWatch.BetweenPasses = null;
     }
 
