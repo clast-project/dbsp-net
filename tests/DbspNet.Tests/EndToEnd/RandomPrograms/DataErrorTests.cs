@@ -430,20 +430,17 @@ public sealed class DataErrorTests
             + "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s FROM a", rows);
     }
 
-    /// <summary>A correlated key compares the converted value, and a join key can't raise: a cast that can
-    /// fail is not stripped to make one. Such a predicate is refused at compile time, where it used to
-    /// compare the raw text and skip a malformed row silently (#48 review).</summary>
+    /// <summary>A correlated key compares the converted value: a cast that can fail is not stripped to
+    /// make a key of the raw text, which skipped a malformed row silently (#48 review), but computed as
+    /// it is written, for every row.</summary>
     [Theory]
     [InlineData("edge-text")]
     [InlineData("edge-text-feldera")]
     public void ACorrelatedKeysFailingCast_IsNotStripped(string family)
     {
-        var fam = TypeFamily.ByName(family);
-        var program = new RandomProgram(fam, 0, false,
-            [new ProgramView("v", "SELECT k FROM a AS o WHERE o.z IN (SELECT i.z FROM a AS i WHERE CAST(i.x AS INT) = o.k)", "")], []);
-        var e = Assert.Throws<ResolveException>(() => SqlProgram.Compile(
-            program.Statements.ToList(), new HashSet<string>(["v"], StringComparer.Ordinal), dialect: fam.Dialect));
-        Assert.Contains("equi-correlation", e.Message, StringComparison.Ordinal);
+        const string Sql = "SELECT k FROM a AS o WHERE o.z IN (SELECT i.z FROM a AS i WHERE CAST(i.x AS INT) = o.k)";
+        ExpectFallback("(n1)x1", family, Sql, Tick("a", A(1, " 1", 0L, z: 5), A(2, "3", 0L, z: 5)));
+        ExpectFallback("error FormatException: invalid integer input", family, Sql, Tick("a", A(1, "1", 0L, z: 5), A(2, "a", 0L, z: 5)));
 
         // A widening cast is still stripped: the INT outer key against the BIGINT inner column decorrelates.
         ExpectFallback("(n1)x1", family, "SELECT k FROM a AS o WHERE o.z IN (SELECT i.z FROM a AS i WHERE i.y = o.k)",

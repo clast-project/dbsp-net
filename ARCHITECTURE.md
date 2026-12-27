@@ -85,8 +85,11 @@ lists) uses flat nodes, not nested binary ones, which avoids deep recursion.
 
 **Resolver.** It binds names to column indices and types every expression. It
 expands `*` and splits aggregates. It lifts subqueries into semi-join and
-scalar-subquery-join plans, including decorrelation, and recognises the
-window, rank, TOP-K and temporal-filter shapes. Errors throw `ResolveException`.
+scalar-subquery-join plans, and recognises the window, rank, TOP-K and
+temporal-filter shapes. A correlated subquery is decorrelated: on the
+equalities of its WHERE where they hold all its outer columns, else by
+evaluating it for the distinct values the outer rows have
+(`Resolver.Decorrelation.cs`). Errors throw `ResolveException`.
 
 **Logical plan.** A record algebra in `LogicalPlan.cs`. It covers Scan, Filter,
 Project, Join, Aggregate, UnionAll, Distinct, Difference, SemiJoin,

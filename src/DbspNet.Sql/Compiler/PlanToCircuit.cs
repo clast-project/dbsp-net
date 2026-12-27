@@ -5764,8 +5764,9 @@ public static partial class PlanToCircuit
 
         // Filter NULL probes (NULL = anything is NULL, never TRUE in WHERE)
         // and NULL inner-key tuples (same reason).
-        var outerNonNull = builder.Filter(outer, row => HasNoNullProbe(probeFns, row));
-        var subqNonNull = builder.Filter(subqueryDistinct, row => HasNoNullKeyRow(row));
+        var nullSafe = NullSafeKeys(plan.EquiKeys);
+        var outerNonNull = builder.Filter(outer, row => HasNoNullProbe(probeFns, nullSafe, row));
+        var subqNonNull = builder.Filter(subqueryDistinct, row => HasNoNullKeyRow(row, nullSafe));
 
         StructuralRow ProbeKeyOf(StructuralRow row)
         {
@@ -5841,12 +5842,25 @@ public static partial class PlanToCircuit
         return indices;
     }
 
+    /// <summary>Which of <paramref name="keys"/> match NULL to NULL (<see cref="NullSafeSemiJoinEqui"/>); a
+    /// NULL in any other key matches nothing, so a row with one is not joined.</summary>
+    internal static bool[] NullSafeKeys(IReadOnlyList<SemiJoinEqui> keys)
+    {
+        var nullSafe = new bool[keys.Count];
+        for (var i = 0; i < nullSafe.Length; i++)
+        {
+            nullSafe[i] = keys[i] is NullSafeSemiJoinEqui;
+        }
+
+        return nullSafe;
+    }
+
     private static bool HasNoNullProbe(
-        Func<IReadOnlyList<object?>, object?>[] probeFns, StructuralRow row)
+        Func<IReadOnlyList<object?>, object?>[] probeFns, bool[] nullSafe, StructuralRow row)
     {
         for (var i = 0; i < probeFns.Length; i++)
         {
-            if (probeFns[i](row) is null)
+            if (!nullSafe[i] && probeFns[i](row) is null)
             {
                 return false;
             }
@@ -5855,11 +5869,25 @@ public static partial class PlanToCircuit
         return true;
     }
 
-    private static bool HasNoNullKeyRow(StructuralRow row)
+    private static bool HasNoNullKeyRow(StructuralRow row, bool[] nullSafe)
     {
         for (var i = 0; i < row.Count; i++)
         {
-            if (row[i] is null)
+            if (!nullSafe[i] && row[i] is null)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Whether the row's key columns <paramref name="indices"/> hold no NULL, a null-safe one aside.</summary>
+    private static bool HasNoNullKey(StructuralRow row, int[] indices, bool[] nullSafe)
+    {
+        for (var i = 0; i < indices.Length; i++)
+        {
+            if (!nullSafe[i] && row[indices[i]] is null)
             {
                 return false;
             }
@@ -6036,23 +6064,13 @@ public static partial class PlanToCircuit
         // Outer rows with a NULL component in the correlation key tuple
         // can never match (NULL = anything is NULL); route them to the
         // padded branch directly rather than through the join.
-        var validKeyOuter = builder.Filter(outer, row => HasNoNullProbe(probeFns, row));
-        var nullKeyOuter = builder.Filter(outer, row => !HasNoNullProbe(probeFns, row));
+        var nullSafe = NullSafeKeys(plan.CorrelationKeys);
+        var validKeyOuter = builder.Filter(outer, row => HasNoNullProbe(probeFns, nullSafe, row));
+        var nullKeyOuter = builder.Filter(outer, row => !HasNoNullProbe(probeFns, nullSafe, row));
 
         // Drop inner rows whose correlation tuple has any NULL — they
-        // wouldn't match a non-NULL outer key either.
-        var validInner = builder.Filter(subqueryStream, row =>
-        {
-            for (var i = 0; i < innerIndices.Length; i++)
-            {
-                if (row[innerIndices[i]] is null)
-                {
-                    return false;
-                }
-            }
-
-            return true;
-        });
+        // wouldn't match a non-NULL outer key either (a null-safe key aside).
+        var validInner = builder.Filter(subqueryStream, row => HasNoNullKey(row, innerIndices, nullSafe));
 
         var outerIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
             validKeyOuter, OuterKeyOf, row => row);

@@ -32,8 +32,8 @@ internal static class SltClasses
             "`DISTINCT` on non-COUNT aggregates", R(@"DISTINCT is not supported for (SUM|AVG)")),
         new(DivisionByZero, "dialect: an integer division by zero is an error, as in PostgreSQL and Feldera (sqllib's div panics); SQLite, the corpus's reference, answers NULL", null, null),
         new(IntegerOverflow, "dialect: INTEGER is 32 bits and an overflow is an error, as in PostgreSQL and Feldera (sqllib's checked arithmetic panics); SQLite computes in 64 bits (and then floats)", null, null),
-        new("non-equi-correlation", "docs/skipped.md, Query constructs: a correlated subquery whose correlation is not outer.col = inner.col",
-            "Non-equi correlation (`outer.col > inner.col`)", R(@"in its WHERE other than in an equality with a column of its own")),
+        new("non-equi-correlation", "docs/skipped.md, Query constructs: a correlated subquery no equality links to the outer row",
+            "Correlation without an equality (`outer.col > inner.col` alone)", R(@"but no equality \(own column = outer column\) links the rows it reads")),
     ];
 
     /// <summary>A division by zero the batch evaluator raises too.</summary>

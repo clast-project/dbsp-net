@@ -13,7 +13,8 @@ namespace DbspNet.Sql.Plan;
 /// <remarks>
 /// A <see cref="ResolvedCorrelationRef"/> indexes <see cref="Columns"/>: all levels laid end to end, the nearest
 /// first. An index below <see cref="Local"/>'s count is a column of the query around the subquery, which the
-/// subquery's rows are joined to; any other belongs to a query further out, a read that is refused by its name.
+/// subquery's rows are joined to; any other belongs to a query further out, and is a read of the query around
+/// (<see cref="Value"/>).
 /// </remarks>
 internal sealed class OuterScope
 {
@@ -41,13 +42,12 @@ internal sealed class OuterScope
     /// <summary>Every level's columns end to end, the nearest first: what a correlation reference indexes.</summary>
     public Schema Columns { get; }
 
-    /// <summary>Whether this is <paramref name="other"/>, or has more columns after its <see cref="Local"/> ones. What
-    /// is laid on a level later are hidden columns, which no name means, so a plan that reads columns of that level alone
-    /// is the same under both.</summary>
-    public bool Extends(OuterScope other)
+    /// <summary>Whether every name means the same column in this scope and in <paramref name="other"/>, so that a plan
+    /// resolved in one is that of the other too.</summary>
+    public bool HasColumnsOf(OuterScope other)
     {
-        if (!ReferenceEquals(Parent, other.Parent) || Ungrouped is not null || other.Ungrouped is not null
-            || Local.Count < other.Local.Count)
+        if (!ReferenceEquals(Parent, other.Parent) || !ReferenceEquals(Ungrouped, other.Ungrouped)
+            || Local.Count != other.Local.Count)
         {
             return false;
         }
@@ -73,4 +73,10 @@ internal sealed class OuterScope
             start += level.Local.Count;
         }
     }
+
+    /// <summary>The column of <see cref="Columns"/> at <paramref name="index"/> as the query around the subquery reads
+    /// it: a column of its own, or a correlation reference to what it sees outside itself.</summary>
+    public ResolvedExpression Value(int index) => index < Local.Count
+        ? new ResolvedColumn(index, Local[index].Type)
+        : new ResolvedCorrelationRef(index - Local.Count, Columns[index].Type);
 }

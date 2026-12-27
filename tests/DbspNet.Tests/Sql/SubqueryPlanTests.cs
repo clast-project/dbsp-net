@@ -41,6 +41,9 @@ public class SubqueryPlanTests
     [InlineData("SELECT v FROM b WHERE v = 1 OR v IN (@)")]
     [InlineData("SELECT (SELECT MAX(v) FROM (@) AS q) AS v, COUNT(*) AS n FROM b GROUP BY 1")]
     [InlineData("SELECT (SELECT MAX(v) FROM (@) AS q WHERE q.v = b.k) AS v, COUNT(*) AS n FROM b GROUP BY 1")]
+    // Evaluated for the values the outer rows have.
+    [InlineData("SELECT b.v FROM b WHERE EXISTS (SELECT 1 FROM (@) AS q WHERE q.v = b.v AND q.v < b.k)")]
+    [InlineData("SELECT (SELECT MAX(v) FROM (@) AS q WHERE q.v = b.k AND q.v < b.v) AS v, COUNT(*) AS n FROM b GROUP BY 1")]
     public void ANestedSubquery_IsResolvedOnce(string level)
     {
         Bytes(6);
@@ -59,6 +62,29 @@ public class SubqueryPlanTests
             var before = GC.GetAllocatedBytesForCurrentThread();
             Plan(sql);
             return GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+    }
+
+    /// <summary>Nor does a subquery cost more at each level that reads two queries around it: what is evaluated for the
+    /// values of one is evaluated for those of the other too, and a plan read twice is still one.</summary>
+    [Fact]
+    public void ANestedSubquery_ThatReadsTwoLevels_DoesNotDoubleThePlan()
+    {
+        Nodes(6);
+        var six = Nodes(6);
+        var twelve = Nodes(12);
+        Assert.True(twelve < 6 * six, $"{six} nodes for 6 levels, {twelve} for 12");
+
+        static int Nodes(int depth)
+        {
+            var sql = $"SELECT 1 FROM b AS t{depth} WHERE t{depth}.k = t{depth - 1}.k AND t{depth}.v < t{depth - 2}.v";
+            for (var i = depth - 1; i >= 2; i--)
+            {
+                sql = $"SELECT 1 FROM b AS t{i} WHERE t{i}.k = t{i - 1}.k AND t{i}.v < t{i - 2}.v AND EXISTS ({sql})";
+            }
+
+            sql = $"SELECT v FROM a AS t0 WHERE EXISTS (SELECT 1 FROM b AS t1 WHERE t1.k = t0.k AND EXISTS ({sql}))";
+            return Distinct(PlanOptimizer.Optimize(Plan(sql))).Count;
         }
     }
 
@@ -93,6 +119,11 @@ public class SubqueryPlanTests
     public void ANullableIn_HasOnePlanOfItsSubquery()
     {
         var plan = Plan("SELECT v IN (SELECT v FROM b WHERE k IN (SELECT k FROM c)) AS i FROM a");
+        Assert.Single(Distinct(plan).OfType<SemiJoinPlan>());
+    }
+
+    private static HashSet<LogicalPlan> Distinct(LogicalPlan plan)
+    {
         var seen = new HashSet<LogicalPlan>(ReferenceEqualityComparer.Instance);
         var pending = new Stack<LogicalPlan>([plan]);
         while (pending.TryPop(out var next))
@@ -106,6 +137,6 @@ public class SubqueryPlanTests
             }
         }
 
-        Assert.Single(seen.OfType<SemiJoinPlan>());
+        return seen;
     }
 }
