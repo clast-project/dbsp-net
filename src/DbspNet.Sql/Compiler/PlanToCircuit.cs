@@ -2561,7 +2561,7 @@ public static partial class PlanToCircuit
     /// <see cref="CteScanPlan"/> is a leaf). Exhaustive, like <see cref="CollectScans"/>:
     /// an unknown node type throws rather than being silently skipped.
     /// </summary>
-    private static void ForEachChild(LogicalPlan p, Action<LogicalPlan> visit)
+    internal static void ForEachChild(LogicalPlan p, Action<LogicalPlan> visit)
     {
         switch (p)
         {

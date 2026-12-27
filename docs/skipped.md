@@ -193,6 +193,9 @@ reflect that shape, not a backlog.
   column changes. Before 2026-12-21 the base alone decided, and the typed path
   failed on the first NULL in a column it held NOT NULL.
   <br/>
+  The base and the step are optimized like any query (2026-12-27; before, they compiled as
+  written, so a step `FROM r, e WHERE r.y = e.x` built all pairs in every round).
+  <br/>
   Remaining v1 restrictions on the recursive body:
   - body must be a `UNION ALL` with at least one base case and one recursive branch
   - body may reference only tables, views and the self-reference (not other
@@ -230,9 +233,23 @@ reflect that shape, not a backlog.
   separated table references in `FROM` fold left-deep into `INNER JOIN ... ON
   TRUE` cross joins (the comma binds lower than any explicit `JOIN`, so
   `a, b JOIN c ON p` parses as `a × (b JOIN c)`). Rides the same keyless
-  unit-key path as the `CROSS JOIN` keyword; `FROM a, b WHERE a.k = b.k` is the
-  classic pre-ANSI inner-join spelling (cross product + residual filter, which
-  the optimizer's predicate pushdown can later fold into an equi-join).
+  unit-key path as the `CROSS JOIN` keyword. `FROM a, b WHERE a.k = b.k`, the
+  classic pre-ANSI spelling, is a join on `k` once optimized (2026-12-27;
+  before, all pairs under a residual): an inner join without a key takes the
+  equalities between its sides as its keys, from the WHERE above it and from its
+  own `ON` (`PlanOptimizer`, `Resolver.JoinOfWhere`), so a query has one plan with
+  a comma and with `ON`. The rest stays its residual.
+    - **An equality of expressions that may raise** (`CAST(a.s AS INT) = b.v`) is
+      computed as a key for every row of a side, so it is one only where the join
+      has no other key and no conjunct is written before it; else it stays in the
+      residual and is computed for the pairs that the rest lets through. As the
+      only key it raises also where the other side is empty, as in `ON`.
+    - **A join that has a key** takes no more: its state, and what shares it,
+      stay as they were.
+    - **The order of FROM is kept.** In `FROM a, b, c WHERE a.x = c.x AND b.y =
+      c.y` nothing links `a` and `b`, so their join is all pairs. The optimizer
+      does not look below a filter on `NOW()` or a rank it cannot make a TOP-K
+      either.
 - **[DONE]** **Computed equi-keys.** An equality whose operands are each
   side-pure but not both bare columns (`ON CAST(a.x AS VARCHAR) = CAST(b.y AS
   VARCHAR)`, `ON UPPER(a.x) = b.y`) is now a real equi-key. Lowered in the
@@ -1175,8 +1192,9 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   the input carries more columns than the aggregate references). Still
   deferred: <b>general top-down column liveness</b> across joins,
   <b>constant folding</b>, and <b>join reordering</b> (needs
-  statistics). Without it a comma join builds its tables' product in FROM
-  order: the sqllogictest gate skips a query whose join would build more
+  statistics). Without it a comma join of tables that nothing links to those before
+  them builds their product. The batch evaluator, which evaluates a query as written, builds
+  that of every comma join: the sqllogictest gate skips a query whose join would build more
   than 100,000 pairs (class `join-reordering`; most of select5, whose
   joins of up to 23 tables are linked only by later predicates). The optimizer is not invoked automatically from
   <c>PlanToCircuit.Compile</c> — callers opt in with

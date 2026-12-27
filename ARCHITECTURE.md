@@ -96,6 +96,8 @@ carries its output `Schema`.
 
 **Optimizer** (`Sql/Optimizer/`). It rewrites bottom-up to a fixed point.
 - Predicate pushdown (respecting outer-join rules) and filter merging.
+- Join keys from a WHERE: an inner join without a key takes the equalities between its sides
+  (`FROM a, b WHERE a.x = b.y`).
 - Projection composition.
 - Aggregate-input narrowing, including non-linear aggregates when the input's
   weights are provably positive.
