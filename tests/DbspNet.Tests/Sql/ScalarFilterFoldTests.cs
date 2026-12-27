@@ -77,6 +77,11 @@ public class ScalarFilterFoldTests
             "SELECT x.id, x.amt FROM (SELECT o.id, o.k, o.amt, (SELECT SUM(i.qty) FROM i WHERE i.k = o.k) AS s FROM o) x WHERE x.amt > 0",
             (o, _) => (o.Amt > 0, o.Amt)),
 
+        // Nor here, and nothing reads the scalar: a group that loses its last inner row still makes it raise.
+        ["raise_unread"] = new(
+            "SELECT x.id, x.amt FROM (SELECT o.id, o.amt, (SELECT 12 / COUNT(*) FROM i WHERE i.k = o.k) AS s FROM o) x",
+            (o, i) => (12 / Matching(o, i).LongCount() >= 0, o.Amt), Raises: true, KeysMatch: true),
+
         // The rows with amt = 0 are dropped before anything divides by it, wherever the predicate is written.
         ["outer_guards"] = Filter(
             "12 / o.amt > (SELECT SUM(i.qty) FROM i) AND o.amt <> 0", (o, i) => o.Amt is not (null or 0) && 12 / o.Amt > Sum(i)),

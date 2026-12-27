@@ -4263,7 +4263,7 @@ public static partial class PlanToCircuit
 
     /// <summary>The filter, if any, and projection a scalar subquery's join runs itself.</summary>
     private sealed record ScalarFold(
-        Func<IReadOnlyList<object?>, bool> Filter, Func<IReadOnlyList<object?>, StructuralRow> Project, Schema OutSchema);
+        Func<IReadOnlyList<object?>, bool>? Filter, Func<IReadOnlyList<object?>, StructuralRow> Project, Schema OutSchema);
 
     /// <summary>
     /// A filter on a scalar subquery's join, then a projection that drops the scalar, run inside the join
@@ -4300,7 +4300,7 @@ public static partial class PlanToCircuit
         var fold = new ScalarFold(
             filters.Length switch
             {
-                0 => static _ => true, // called twice for each row a move scans: no closure
+                0 => null, // every row passes: a move need not scan them
                 1 => filters[0],
                 _ => row => Array.TrueForAll(filters, f => f(row)),
             },

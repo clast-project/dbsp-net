@@ -1298,12 +1298,21 @@ replace = "|| filters.Length == 0 || filters.Length == stages.Count\n"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOuterPredicateTests"
 expect  = "killed"
 
-# The empty filter makes a closure and a delegate for each row a move scans.
+# With no filter a move still reads every outer row of its key.
 [[mutant]]
-id      = "scalar-join-empty-filter-allocates"
-file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "0 => static _ => true,"
-replace = "0 => row => Array.TrueForAll(filters, f => f(row)),"
+id      = "scalar-join-without-filter-scans"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = "(_filter is not null || was is EmptyError || now is EmptyError)"
+replace = "(_filter is not null || _scalarColumn >= 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOuterPredicateTests"
+expect  = "killed"
+
+# With no filter a scalar that becomes an error fails no step.
+[[mutant]]
+id      = "scalar-join-without-filter-misses-error"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = "(_filter is not null || was is EmptyError || now is EmptyError)"
+replace = "_filter is not null"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOuterPredicateTests"
 expect  = "killed"
 

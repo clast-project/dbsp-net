@@ -149,22 +149,47 @@ public class ScalarOuterPredicateTests
         Assert.InRange(p.Circuit.CollectStats().Max(s => s.LastOutputRows), 0, 1);
     }
 
-    /// <summary>With no filter, a move still reads the key's outer rows, but allocates nothing for each.</summary>
-    [Fact]
-    public void NoFilterLeft_AScannedRowAllocatesNothing()
+    /// <summary>With no filter a move changes no row's answer, so it reads none of them.</summary>
+    [Theory]
+    [InlineData(Sum)]
+    [InlineData(Correlated)]
+    public void NoFilterLeft_AMoveScansNothing(string scalar)
     {
-        const int Rows = 10_000;
-        var p = SqlProgram.Compile(Program($"SELECT x.id FROM (SELECT o.id, {Sum} AS s FROM o) x"), Output);
-        p.Table("o").Push([.. Enumerable.Range(0, Rows).Select(n => (new object?[] { (long)n, 1L, (long)n }, 1L))]);
+        var p = SqlProgram.Compile(Program($"SELECT x.id FROM (SELECT o.id, {scalar} AS s FROM o) x"), Output);
+        p.Table("o").Push([.. Enumerable.Range(0, 1000).Select(n => (new object?[] { (long)n, 1L, (long)n }, 1L))]);
         p.Step();
         p.Table("i").Push([([0L, 1L, 5L], 1)]);
         p.Step();
-
         p.Table("i").Push([([1L, 1L, 5L], 1)]);
-        var before = GC.GetAllocatedBytesForCurrentThread();
+        p.Table("o").Push([([1000L, 1L, 1L], 1), ([0L, 1L, 0L], -1)]); // the tick's own rows still come and go
         p.Step();
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        Assert.Equal(2 * Rows, Assert.Single(p.Circuit.Operators.OfType<FilteredScalarJoinOp>()).ScannedRows);
-        Assert.InRange(allocated, 0, 24 * Rows); // the step's own is about 25 KB; one object a row is at least 24 bytes each
+        Assert.Equal(Enumerable.Range(1, 1000).Select(n => (long)n), p.Outputs["v"].CurrentView.Select(e => (long)e.Key[0]!).Order());
+        Assert.Equal(0, Assert.Single(p.Circuit.Operators.OfType<FilteredScalarJoinOp>()).ScannedRows);
+    }
+
+    /// <summary>But a scalar that becomes an error fails the step for each row still there, and only for those.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NoFilterLeft_AScalarThatBecomesAnError_IsStillRaised(bool rowGoesToo)
+    {
+        var p = SqlProgram.Compile(Program("SELECT x.id FROM (SELECT o.id, (SELECT 12 / COUNT(*) FROM i WHERE i.k = o.k) AS s FROM o) x"), Output);
+        p.Table("o").Push([([0L, 1L, 0L], 1), ([1L, 2L, 0L], 1)]);
+        p.Table("i").Push([([0L, 1L, 5L], 1), ([1L, 2L, 5L], 1)]);
+        p.Step();
+        Assert.Equal(2, p.Outputs["v"].CurrentView.Count);
+
+        p.Table("i").Push([([0L, 1L, 5L], -1)]);
+        if (rowGoesToo)
+        {
+            p.Table("o").Push([([0L, 1L, 0L], -1)]);
+            p.Step();
+            Assert.Equal(1L, Assert.Single(p.Outputs["v"].CurrentView).Key[0]);
+        }
+        else
+        {
+            var error = Assert.ThrowsAny<Exception>(p.Step);
+            Assert.Contains(nameof(DivideByZeroException), error.ToString(), StringComparison.Ordinal);
+        }
     }
 }

@@ -241,8 +241,9 @@ The predicate keeps 1 row in 4, except in `and_all`, where it keeps all. Every a
   (`DOTNET_GCgen0size=0x60000000`, one process of 5 runs) no step has a pause, and they read 121 → 108 and 120 → 113 ms.
 - **A predicate that drops nothing costs a filter pass on the bulk load:** 232 → 259 ms serial (+12%) and 132 → 138 ms
   at W=12 with that budget. Its ticks are twice as fast, because a scan no longer evaluates it for each row and scalar.
-- **An empty filter no longer allocates (2026-12-27, after the table).** The fold with no filter made a closure and a delegate
-  each time it tested a row, twice for each row a move scans. Without them `and_unread` goes from 7.6 to 2.7 ms serial and 1.8 to
-  1.0 ms at W=12 on 100-row ticks, and from 10.1 to 5.0 and 3.1 to 2.3 ms on 10k-row ones. Its bulk step allocates 21 MiB less and
-  takes as long. These are from an i9-12900K on Windows, the settings of §2, two interleaved processes of 5 runs per build, so
-  they do not compare with the table, which predates the change. No other shape there has an empty filter.
+- **With no filter a move now scans nothing (2026-12-27, after the table).** Every row passes with any scalar, so the join
+  reads its outer rows only when the scalar was or becomes an error, which must fail the step for the rows still there.
+  `and_unread` goes from 7.6 to 0.20 ms serial and 2.0 to 0.49 ms at W=12 on 100-row ticks, and from 9.8 to 2.4 and 3.2 to
+  2.0 ms on 10k-row ones. Its bulk step allocates 21 MiB less. These are from an i9-12900K on Windows, the settings of §2,
+  two processes of 5 runs per build, so they do not compare with the table, which predates the change. No other shape
+  there has an empty filter.
