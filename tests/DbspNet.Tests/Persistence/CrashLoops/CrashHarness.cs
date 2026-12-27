@@ -323,8 +323,19 @@ internal sealed class CrashHarness : IDisposable
             catch (OperationCanceledException)
             {
                 // What it was doing, for a failure nobody can rerun: the processes while they live, then all it wrote.
-                var processes = Processes();
-                process.Kill(entireProcessTree: true);
+                var pid = process.Id;
+                var processes = await ProcessesAsync();
+                var kill = string.Empty;
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch (Exception e) when (e is AggregateException or System.ComponentModel.Win32Exception or InvalidOperationException)
+                {
+                    // A child under sudo is root's, and may not be ours to kill: still report what there is.
+                    kill = $"  the kill failed: {e.Message}\n";
+                }
+
                 try
                 {
                     await Task.WhenAll(stdout, stderr).WaitAsync(TimeSpan.FromSeconds(10));
@@ -334,7 +345,7 @@ internal sealed class CrashHarness : IDisposable
                     // A process that outlived the kill holds the pipes: what was read so far will do.
                 }
 
-                _log.Append(CultureInfo.InvariantCulture, $"  killed after {sw.Elapsed.TotalSeconds:F0} s, having written:\n{Text(outText)}\n  stderr: {Text(errText)}\n{processes}");
+                _log.Append(CultureInfo.InvariantCulture, $"  pid {pid} killed after {sw.Elapsed.TotalSeconds:F0} s, having written:\n{Text(outText)}\n  stderr: {Text(errText)}\n{kill}{processes}");
                 throw new TimeoutException($"a crash-loop child ran for {sw.Elapsed.TotalSeconds:F0} s without ending\n{Log}");
             }
         }
@@ -400,8 +411,9 @@ internal sealed class CrashHarness : IDisposable
     }
 
     // Every process that may be the child's: its state and its CPU time tell one that is stuck from one that is slow,
-    // and from a wrapper (sudo, systemd-run) that never started it. Unix only; best effort.
-    private static string Processes()
+    // and from a wrapper (sudo, systemd-run) that never started it. Unix only; best effort, and bounded: the child is
+    // not killed until this returns.
+    private static async Task<string> ProcessesAsync()
     {
         if (OperatingSystem.IsWindows())
         {
@@ -410,21 +422,30 @@ internal sealed class CrashHarness : IDisposable
 
         try
         {
-            var psi = new ProcessStartInfo("ps") { RedirectStandardOutput = true, UseShellExecute = false };
-            foreach (var a in new[] { "-eo", "pid,ppid,stat,etime,time,rss,comm" })
-            {
-                psi.ArgumentList.Add(a);
-            }
-
-            using var ps = Process.Start(psi)!;
-            var lines = ps.StandardOutput.ReadToEnd().Split('\n')
+            var lines = (await OutputAsync(TimeSpan.FromSeconds(10), "ps", "-eo", "pid,ppid,stat,etime,time,rss,comm")).Split('\n')
                 .Where((l, i) => i == 0 || l.Contains("dotnet", StringComparison.Ordinal) || l.Contains("sudo", StringComparison.Ordinal)
                     || l.Contains("systemd-run", StringComparison.Ordinal) || l.Contains("bash", StringComparison.Ordinal));
             return "  processes when it was killed:\n" + string.Join('\n', lines) + "\n";
         }
-        catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or IOException or TimeoutException)
         {
             return $"  processes: ps failed ({e.Message})\n";
+        }
+    }
+
+    /// <summary>All a command writes to stdout; one that has not closed it within <paramref name="limit"/> is killed,
+    /// and a <see cref="TimeoutException"/> thrown.</summary>
+    internal static async Task<string> OutputAsync(TimeSpan limit, string command, params string[] args)
+    {
+        using var process = Process.Start(new ProcessStartInfo(command, args) { RedirectStandardOutput = true, UseShellExecute = false })!;
+        try
+        {
+            return await process.StandardOutput.ReadToEndAsync().WaitAsync(limit);
+        }
+        catch (TimeoutException)
+        {
+            process.Kill();
+            throw;
         }
     }
 

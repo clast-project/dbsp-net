@@ -186,10 +186,25 @@ public sealed class CrashLoopTests(ITestOutputHelper output)
         };
         var e = await Assert.ThrowsAsync<TimeoutException>(() => h.RunAsync(h.Spec(s => s with { Fault = CrashFault.Slow, SlowMs = 600_000 })));
         Assert.Contains("having written:\nrestored 0", e.Message.ReplaceLineEndings("\n"), StringComparison.Ordinal);
+        var pid = System.Text.RegularExpressions.Regex.Match(e.Message, @"  pid (\d+) killed after").Groups[1].Value;
+        Assert.NotEmpty(pid);
         if (!OperatingSystem.IsWindows())
         {
-            Assert.Matches(@"processes when it was killed:\s+PID .*\n(.*\n)*.*dotnet", e.Message);
+            Assert.Matches($@"processes when it was killed:\s+PID .*\n(.*\n)*\s*{pid} .*dotnet", e.Message);
         }
+    }
+
+    /// <summary>The process listing is taken before a stuck child is killed, so a listing that never ends must not
+    /// hold that up.</summary>
+    [Fact]
+    public async Task ACommandThatNeverEnds_IsGivenUpOn()
+    {
+        var limit = TimeSpan.FromMilliseconds(200);
+        var run = OperatingSystem.IsWindows()
+            ? CrashHarness.OutputAsync(limit, "ping", "-n", "120", "127.0.0.1")
+            : CrashHarness.OutputAsync(limit, "sleep", "120");
+        await Assert.ThrowsAsync<TimeoutException>(() => run.WaitAsync(TimeSpan.FromSeconds(60)));
+        Assert.True(run.IsCompleted, "the command was still being read after 60 s");
     }
 }
 
