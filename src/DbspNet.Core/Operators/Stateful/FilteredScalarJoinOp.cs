@@ -13,7 +13,8 @@ namespace DbspNet.Core.Operators.Stateful;
 /// the scalar (<c>o.amt &gt; (SELECT SUM(i.qty) FROM i)</c>, issue #165). When a key's scalar moves, the join alone
 /// retracts and re-inserts every outer row of the key, and the filter then drops or cancels nearly all of them.
 /// This operator reads those rows, tests each against the old and the new scalar, and emits only the ones whose
-/// answer differs. A move still reads the key's whole outer side, but builds no row for it.
+/// answer differs. A move still reads the key's whole outer side, but builds no row for it; with no filter it need not
+/// read it either.
 /// </summary>
 /// <remarks>
 /// <para>State and its files are those of <see cref="IncrementalLeftJoinOp{TKey,TLeft,TRight,TOut,TWeight}"/>.</para>
@@ -34,7 +35,7 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
     private readonly Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> _rightIn;
     private readonly Stream<ZSet<StructuralRow, Z64>>? _unkeyed;
     private readonly Stream<ZSet<StructuralRow, Z64>> _output;
-    private readonly Func<IReadOnlyList<object?>, bool> _filter;
+    private readonly Func<IReadOnlyList<object?>, bool>? _filter;
     private readonly Func<IReadOnlyList<object?>, StructuralRow> _project;
     private readonly int _scalarColumn;
     private readonly Func<object?> _empty;
@@ -50,7 +51,8 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
 
     /// <param name="unkeyed">Outer rows whose key holds a NULL. They match nothing, so their scalar is always
     /// <paramref name="empty"/> and they are not kept, but their output adds up with that of the other rows.</param>
-    /// <param name="filter">The predicate, over the outer row's columns and then the scalar.</param>
+    /// <param name="filter">The predicate, over the outer row's columns and then the scalar; null when every row
+    /// passes, and a move then reads no outer row unless the scalar was or is now an error.</param>
     /// <param name="project">The output row, over the same columns; it must not read the scalar.</param>
     /// <param name="outerColumns">Columns of an outer row.</param>
     /// <param name="scalarColumn">The scalar's column in a right row.</param>
@@ -60,7 +62,7 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
         Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> rightIn,
         Stream<ZSet<StructuralRow, Z64>>? unkeyed,
         Stream<ZSet<StructuralRow, Z64>> output,
-        Func<IReadOnlyList<object?>, bool> filter,
+        Func<IReadOnlyList<object?>, bool>? filter,
         Func<IReadOnlyList<object?>, StructuralRow> project,
         int outerColumns,
         int scalarColumn,
@@ -107,7 +109,10 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
             var oldR = _rightTrace.GroupFor(key);
             var was = ScalarOf(oldR);
             var now = drK.IsEmpty ? was : ScalarOf(oldR + drK);
-            if (!Equals(was, now))
+
+            // With no filter a row passes with any scalar, so a move changes no answer. One that is an error does: its
+            // rows do not pass, and the step must fail for those that are left.
+            if (!Equals(was, now) && (_filter is not null || was is EmptyError || now is EmptyError))
             {
                 var scan = new Scan(this, was, now, builder);
                 if (_leftTrace is BlockedGroupTrace blocked)
@@ -214,7 +219,7 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
 
         try
         {
-            return _filter(_row);
+            return _filter is null || _filter(_row);
         }
         catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
         {
