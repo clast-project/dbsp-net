@@ -327,6 +327,7 @@ public sealed class OutputFromBlocksTests : IDisposable
         // other sign (dropped, or passed off as in range).
         foreach (var (a, b) in new[] { (long.MaxValue, 1L), (long.MinValue, -1L) })
         {
+            using var pressure = MemoryPressure.Use(PressureLevel.Low); // the pending row stays unfrozen: at High or above every insert freezes (§5.28), and the merge refuses the overflow
             var shard = Shard([new(x, a)]);
             var pending = new DbspNet.Core.Collections.ZSetBuilder<DbspNet.Core.Collections.StructuralRow, DbspNet.Core.Algebra.Z64>();
             pending.Add(x, new DbspNet.Core.Algebra.Z64(b));

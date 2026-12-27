@@ -55,6 +55,15 @@ internal static class ScalarSubqueryParallelBenchmark
         new("gt_corr_small", "SELECT o.id, o.amt FROM o WHERE o.amt * 5 > (SELECT SUM(i.qty) FROM i WHERE i.k = o.k)", outer, inner, inner / 5, Fine),
         // The scalar jumps between 100 and 900 each tick, so 80% of the outer rows really change.
         new("gt_jump", "SELECT o.id, o.amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i WHERE i.g = 8)", outer, inner, inner / 5, [(100, 6)]),
+        // A predicate on outer columns alone beside the comparison: the join need not store the rows it drops, 3 of 4 here.
+        new("and_sum", "SELECT o.id, o.amt FROM o WHERE o.g = 1 AND o.amt * 1000000 > (SELECT SUM(i.qty) FROM i)", outer, inner, inner / 5, Coarse),
+        new("and_corr", "SELECT o.id, o.amt FROM o WHERE o.g = 1 AND o.amt * 5 > (SELECT SUM(i.qty) FROM i WHERE i.k = o.k)", outer, inner, inner / 5, Fine),
+        // The scalar is shown, so a move rewrites every row that passes. (A WHERE beside a select-list scalar is below its join anyway.)
+        new("and_shown", "SELECT x.id, x.s FROM (SELECT o.id, o.g, (SELECT SUM(i.qty) FROM i) AS s FROM o) x WHERE x.g = 1", outer, inner, inner / 5, Coarse),
+        // Nothing but the outer predicate reads a row, and no one reads the scalar.
+        new("and_unread", "SELECT x.id FROM (SELECT o.id, o.g, (SELECT SUM(i.qty) FROM i) AS s FROM o) x WHERE x.g = 1", outer, inner, inner / 5, Coarse),
+        // The worst case: the predicate drops nothing.
+        new("and_all", "SELECT o.id, o.amt FROM o WHERE o.g < 4 AND o.amt * 1000000 > (SELECT SUM(i.qty) FROM i)", outer, inner, inner / 5, Coarse),
         new("corr", "SELECT o.id, o.amt, (SELECT SUM(i.qty) FROM i WHERE i.k = o.k) AS s FROM o", outer, inner, inner / 5, Fine),
         // The exchange's worst case: one inner row per group, and few outer rows to join.
         new("corr_wide", "SELECT o.id, o.amt, (SELECT SUM(i.qty) FROM i WHERE i.k = o.k) AS s FROM o", outer / 10, inner, inner, Fine),

@@ -44,6 +44,19 @@ public sealed class ParallelCircuit : IDisposable
     private readonly RootCircuit[] _replicas;
     private readonly WorkerProgress[] _progress;
     private readonly int[] _status;
+
+    // The hang watch's records, the driver's alone, allocated with the circuit: a look runs while the workers do,
+    // so it must not need memory (issue #144). Each worker's version when last seen to move, and when that was; the
+    // deadlock rule's versions; and whether the worker, abandoned, has left the barrier.
+    private readonly int[] _seen;
+    private readonly long[] _since;
+    private readonly int[] _versions;
+    private readonly bool[] _left;
+
+    // For a hang whose workers hold the heap: the workers a look gives up on, and the exception to fail with when
+    // the dump, or its exception, cannot be allocated. Blocked workers free nothing, so a retry might never succeed.
+    private readonly List<int> _leaving;
+    private readonly DbspHangException _hangWithoutDump;
     private readonly IReadOnlyList<IExchangeCoordinator> _coordinators;
 
     /// <summary>The build's exchanges, by id (tests).</summary>
@@ -95,6 +108,12 @@ public sealed class ParallelCircuit : IDisposable
         _budgetReport = new MemoryBudgetReport(replicas.Length);
         _progress = replicas.Select(r => r.Progress).ToArray();
         _status = new int[replicas.Length];
+        _seen = new int[replicas.Length];
+        _since = new long[replicas.Length];
+        _versions = new int[replicas.Length];
+        _left = new bool[replicas.Length];
+        _leaving = new List<int>(replicas.Length);
+        _hangWithoutDump = new DbspHangException(HangWatch.OutOfMemoryMessage, [], [], replicas.Length);
         foreach (var progress in _progress)
         {
             progress.Status = _status; // a worker in pressure relief at "done" can be abandoned
@@ -502,99 +521,142 @@ public sealed class ParallelCircuit : IDisposable
             return;
         }
 
-        var workers = _replicas.Length;
-        var seen = new int[workers];
-        var since = new long[workers];
         var now = HangWatch.Now();
-        for (var w = 0; w < workers; w++)
+        for (var w = 0; w < _replicas.Length; w++)
         {
-            seen[w] = _progress[w].Version;
-            since[w] = now;
+            _seen[w] = _progress[w].Version;
+            _since[w] = now;
         }
 
         while (!barrier.SignalAndWait(HangWatch.SliceMs))
         {
             Interlocked.Increment(ref HangWatch.Looks);
-
-            // Once a hang is detected the released workers are on their way to "done", but one still
-            // running may yet block in an operator, which the abort cannot release: keep looking for stalls.
-            if (_hang is null && HangWatch.Deadlock(_progress) is { } deadlock)
+            try
             {
-                Hang(deadlock, []);
-                continue;
+                Look();
             }
-
-            if (HangWatch.StallTimeout is not { } limit)
+            catch (OutOfMemoryException)
             {
-                continue;
-            }
-
-            now = HangWatch.Now();
-            // Saturating: the setting is at most a year, but the test override is any TimeSpan.
-            var limitTicks = (long)Math.Min(limit.TotalSeconds * System.Diagnostics.Stopwatch.Frequency, long.MaxValue / 2.0);
-            List<int>? stalled = null;
-            for (var w = 0; w < workers; w++)
-            {
-                var version = _progress[w].Version;
-                if (version != seen[w])
-                {
-                    seen[w] = version;
-                    since[w] = now;
-                }
-                else if (Volatile.Read(ref _status[w]) == Running
-                         && _progress[w].LiveWait() is null
-                         && now - since[w] >= limitTicks)
-                {
-                    (stalled ??= []).Add(w);
-                }
-            }
-
-            if (stalled is null)
-            {
-                continue;
-            }
-
-            // Give up on each stalled worker that has not finished in the meantime. The scan above is not
-            // atomic with this claim, and need not be: the status CAS is the claim. A worker that moved
-            // just after the scan (it had made no progress for the whole timeout) is abandoned all the
-            // same, and cannot signal "done", which it reaches only by moving its status off Running
-            // first; it meets the cancelled abort at its next exchange or phase sync (barriers it never
-            // left), or a failed CAS at the end of its job, and exits. A worker relieving at "done" is
-            // Running only while it relieves, and claims Finished back before it waits again.
-            var abandoned = stalled.Where(w => Interlocked.CompareExchange(ref _status[w], Abandoned, Running) == Running).ToList();
-            if (abandoned.Count > 0)
-            {
-                Hang(
-                    string.Create(System.Globalization.CultureInfo.InvariantCulture,
-                        $"worker(s) {string.Join(", ", abandoned)} made no progress for {limit.TotalSeconds:F0} s (DBSPNET_STALL_TIMEOUT_SECS) and were abandoned"),
-                    abandoned);
+                // The workers are still running, and may hold the whole heap: this look is lost, and the next one
+                // tries again. Leaving instead would report over (and drop the streams of) replicas in use, and put
+                // the driver one rendezvous off its workers, so that Dispose never returned (issue #144). A step
+                // that is out of memory fails on its own, in a worker.
             }
         }
     }
+
+    // One look between slices of WaitDone. It needs no memory, even to fail a hang and release its workers: only the
+    // hang's dump allocates, and Hang does without it if it must.
+    private void Look()
+    {
+        // Once a hang is detected the released workers are on their way to "done", but one still
+        // running may yet block in an operator, which the abort cannot release: keep looking for stalls.
+        if (_hang is null && HangWatch.Deadlock(_progress, _versions) is { } deadlock)
+        {
+            _leaving.Clear();
+            Hang(deadlock, default, _leaving);
+            return;
+        }
+
+        if (HangWatch.StallTimeout is not { } limit)
+        {
+            return;
+        }
+
+        var now = HangWatch.Now();
+        // Saturating: the setting is at most a year, but the test override is any TimeSpan.
+        var limitTicks = (long)Math.Min(limit.TotalSeconds * System.Diagnostics.Stopwatch.Frequency, long.MaxValue / 2.0);
+
+        // Give up on each stalled worker that has not finished in the meantime. The check is not
+        // atomic with this claim, and need not be: the status CAS is the claim. A worker that moved
+        // just after the check (it had made no progress for the whole timeout) is abandoned all the
+        // same, and cannot signal "done", which it reaches only by moving its status off Running
+        // first; it meets the cancelled abort at its next exchange or phase sync (barriers it never
+        // left), or a failed CAS at the end of its job, and exits. A worker relieving at "done" is
+        // Running only while it relieves, and claims Finished back before it waits again.
+        for (var w = 0; w < _replicas.Length; w++)
+        {
+            var version = _progress[w].Version;
+            if (version != _seen[w])
+            {
+                _seen[w] = version;
+                _since[w] = now;
+            }
+            else if (Volatile.Read(ref _status[w]) == Running
+                     && _progress[w].LiveWait() is null
+                     && now - _since[w] >= limitTicks)
+            {
+                Interlocked.CompareExchange(ref _status[w], Abandoned, Running);
+            }
+        }
+
+        // Every worker claimed and still among the barrier's participants.
+        _leaving.Clear();
+        for (var w = 0; w < _replicas.Length; w++)
+        {
+            if (!_left[w] && Volatile.Read(ref _status[w]) == Abandoned)
+            {
+                _leaving.Add(w);
+            }
+        }
+
+        if (_leaving.Count > 0)
+        {
+            Hang(null, limit, _leaving);
+        }
+    }
+
+    private string HangDump(string? deadlock, TimeSpan limit, List<int> abandoned) => HangWatch.Dump(
+        deadlock ?? string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"worker(s) {string.Join(", ", abandoned)} made no progress for {limit.TotalSeconds:F0} s (DBSPNET_STALL_TIMEOUT_SECS) and were abandoned"),
+        _progress);
 
     /// <summary>
     /// Fail the dispatch with a hang: record the dump, release every worker waiting at a rendezvous (the
     /// abort), and stop waiting for the abandoned ones (they leave the "done" barrier's participants).
     /// </summary>
-    private void Hang(string verdict, List<int> abandoned)
+    /// <remarks><paramref name="deadlock"/> is the verdict of a deadlock; null for a stall of <paramref name="limit"/>.
+    /// The hung workers may hold the whole heap, so releasing them must not wait on an allocation: without memory for
+    /// the dump, the step fails with the exception allocated up front.</remarks>
+    private void Hang(string? deadlock, TimeSpan limit, List<int> abandoned)
     {
         if (_hang is { } first)
         {
             // A later stall in the same dispatch: the step has failed already; stop waiting for these too.
-            var more = HangWatch.Dump(verdict, _progress);
-            Console.Error.WriteLine("dbspnet: " + more);
+            string more;
+            try
+            {
+                more = HangDump(deadlock, limit, abandoned);
+            }
+            catch (OutOfMemoryException)
+            {
+                more = HangWatch.OutOfMemoryMessage;
+            }
+
             first.AlsoAbandoned(abandoned);
             Abandon(abandoned);
+            Console.Error.WriteLine("dbspnet: " + more);
             return;
         }
 
-        var dump = HangWatch.Dump(verdict, _progress);
-        var hang = new DbspHangException(dump, _progress.Select(p => p.Position()).ToArray(), abandoned);
+        DbspHangException hang;
+        try
+        {
+            var dump = HangDump(deadlock, limit, abandoned);
+            hang = new DbspHangException(dump, _progress.Select(p => p.Position()).ToArray(), abandoned, _replicas.Length);
+        }
+        catch (OutOfMemoryException)
+        {
+            hang = _hangWithoutDump;
+            hang.AlsoAbandoned(abandoned);
+        }
+
+        // Release the workers before reporting: a report that runs out of memory must not leave them waiting.
         _hang = hang;
-        Console.Error.WriteLine("dbspnet: " + dump);
-        HangWatch.Detected?.Invoke(hang);
         Abandon(abandoned);
         _abort.Cancel();
+        Console.Error.WriteLine("dbspnet: " + hang.Message);
+        HangWatch.Detected?.Invoke(hang);
     }
 
     // Stop waiting at "done" for workers the watch gave up on (their status is Abandoned already).
@@ -605,6 +667,10 @@ public sealed class ParallelCircuit : IDisposable
             _abandoned += abandoned.Count;
             Interlocked.Add(ref s_abandonedAlive, abandoned.Count);
             _barrier!.RemoveParticipants(abandoned.Count);
+            foreach (var w in abandoned)
+            {
+                _left[w] = true;
+            }
         }
     }
 
@@ -640,13 +706,31 @@ public sealed class ParallelCircuit : IDisposable
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(oom).Throw();
         }
 
-        var failures = CollectFailures();
+        List<Exception>? failures;
         if (_hang is { } hang)
         {
-            // The hang is the root; the cancellations it caused are not.
-            failures = [hang, .. failures?.Where(e => e is not OperationCanceledException) ?? []];
+            AggregateException hung;
+            try
+            {
+                HangWatch.Aggregating?.Invoke();
+
+                // The hang is the root; the cancellations it caused are not.
+                failures = CollectFailures();
+                failures = [hang, .. failures?.Where(e => e is not OperationCanceledException) ?? []];
+                hung = new AggregateException(message, failures);
+            }
+            catch (OutOfMemoryException)
+            {
+                // An abandoned worker may still hold the heap: the hang alone, which needs no memory and has poisoned
+                // the circuit already, rather than an out-of-memory that hides it.
+                throw hang;
+            }
+
+            _fault = hung;
+            throw hung;
         }
 
+        failures = CollectFailures();
         if (failures is not null)
         {
             var fault = new AggregateException(message, failures);

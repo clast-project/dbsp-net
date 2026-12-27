@@ -725,7 +725,8 @@ internal sealed class CrashHarness : IDisposable
                 var report = await CheckpointVerifier.VerifyAsync(store);
                 if (report.Problems.Count > 0)
                 {
-                    Fail($"the finished store {Path.GetFileName(store)} does not verify: " + string.Join("; ", report.Problems));
+                    var state = await StoreStateAsync(store);
+                    Fail($"the finished store {Path.GetFileName(store)} does not verify: {string.Join("; ", report.Problems)}\n{state}");
                 }
             }
         }
@@ -736,6 +737,38 @@ internal sealed class CrashHarness : IDisposable
         {
             Fail("spill directories left behind: " + string.Join(", ", left.Select(Path.GetFileName)));
         }
+    }
+
+    /// <summary>A store that did not verify, looked at again: <c>verify</c> sees only what one listing of the directory
+    /// returned, so a file it calls missing may be gone, or only left out of that listing (issue #185).</summary>
+    private static async Task<string> StoreStateAsync(string store)
+    {
+        var sb = new StringBuilder();
+        try
+        {
+            // By name before anything lists the directory again.
+            var pointer = Path.Combine(store, "current.txt");
+            sb.Append(CultureInfo.InvariantCulture, $"  current.txt by name: {(File.Exists(pointer) ? "exists" : "does not exist")}\n");
+            var top = new DirectoryInfo(store).EnumerateFileSystemInfos().OrderBy(f => f.Name, StringComparer.Ordinal).ToList();
+            sb.Append(CultureInfo.InvariantCulture, $"  listed again: {(top.Any(f => f.Name == "current.txt") ? "current.txt is there" : "no current.txt")}; ");
+            sb.AppendJoin(", ", top.Select(f => string.Create(
+                CultureInfo.InvariantCulture, $"{f.Name}{(f is FileInfo file ? $" ({file.Length} bytes)" : "/")} {f.LastWriteTimeUtc:HH:mm:ss.fff}")));
+            sb.Append(CultureInfo.InvariantCulture, $" (now {DateTime.UtcNow:HH:mm:ss.fff})\n");
+            var again = await CheckpointVerifier.VerifyAsync(store);
+            sb.Append("  verified again: ").Append(again.Ok ? "ok" : string.Join("; ", again.Problems)).Append('\n');
+            if (File.Exists(pointer))
+            {
+                sb.Append("  current.txt holds: ").Append(Convert.ToHexString(await File.ReadAllBytesAsync(pointer))).Append('\n');
+            }
+
+            sb.Append(CultureInfo.InvariantCulture, $"  on {new DriveInfo(store).DriveFormat}, {System.Runtime.InteropServices.RuntimeInformation.OSDescription}\n");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            sb.Append(CultureInfo.InvariantCulture, $"  could not look further: {e.GetType().Name}: {e.Message}\n");
+        }
+
+        return sb.ToString();
     }
 
     /// <summary>A fresh store (and spill directory), as before the first launch.</summary>
