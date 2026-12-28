@@ -153,7 +153,9 @@ reflect that shape, not a backlog.
       row the subquery reads: the work and the pairs that pass are those of a join by hand on
       `b.v < a.v`, and a change of either side is compared with all of the other. The
       join has both sides as its state, not the pairs. On several workers the pairs are
-      spread over all of them (`docs/design-structural-parallel.md` §9.7).
+      spread over all of them (`docs/design-structural-parallel.md` §9.7). Of several tables that no
+      equality links to each other either (`FROM b, c WHERE b.v < a.v AND c.v > a.v`), the
+      pairs of the tables come first, on one worker, and are compared with the values.
     - The outer rows are read twice, for the join and for their values. A plan with
       state is computed once for both (a CTE named `$outer`); filters and
       projections over a table are done twice.

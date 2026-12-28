@@ -322,6 +322,68 @@ the index the join needs anyway. The larger savings are on tiny ticks at high W,
 more. Not built. A skip would need the subquery stream's `PartitionInfo` to name the correlation columns in key
 order with the same types; `c_elided` would not match and would keep its exchange.
 
+### 9.7 The pairs of a subquery without an equality (2026-12-28, #115 step 4)
+
+`(SELECT COUNT(*) FROM b WHERE b.v < a.v)` compares every value D of the outer rows with every row L the subquery
+reads. There is no key to exchange by. An ordinary join without a key gathers both sides on worker 0; here the pairs are
+the whole work, so they are spread (`JoinPlan.Spread`, set only by `Resolver.Decorrelation.cs`: a cross join
+that a query writes stays where it is, and so does its state).
+
+**The grid.** The W workers are laid out in r rows of c (`WorkerGrid`): r is the largest divisor of W up to √W, 2 × 4 for
+8, 1 × 7 for 7. A row of D goes to all c workers of one grid row, a row of L to all r workers of one grid column
+(`GridExchangeOp`). Each pair meets on the one worker where the two lines cross, so the sum of the workers' joins
+is the join. A row's line is the one through the worker that a hash exchange of the whole row would send it to.
+
+The other ways to place such a join are grids too, which is why there is one operator and one re-shard placement for all:
+
+| placement | grid | rows held | rows sent for a change | when |
+|---|---|---|---|---|
+| grid | r × c | c·D + r·L | c·ΔD + r·ΔL | neither side is known to be small |
+| L on every worker | W × 1 | D + W·L | ΔD + W·ΔL | L is small, or one row |
+| D on every worker | 1 × W | W·D + L | W·ΔD + ΔL | the outer rows are few |
+| one worker | 1 × 1 | D + L | ΔD + ΔL | `DBSPNET_SUBQUERY_PAIRS=gather`, or a column type without a stable hash |
+
+"Small" is the rule of broadcast joins (`BroadcastMaxRows` over the recorded row counts). D has at most as many values
+as the outer rows, so their count is the bound. Of two small sides L is sent everywhere: D then stays
+partitioned by its columns, and the aggregate by them needs no exchange. That claim is carried past the
+projection between the two, which leaves them in their places, for these joins only: for others the exchange it would save is in the snapshots there
+are. A grid claims no partition. The choice depends on the sizes and not on W, so a program has the same
+operators for every W ≥ 2.
+
+**State.** Both sides are kept, one copy per worker of the line. A checkpoint records the setting
+(`compile.subquery_pairs`) beside the row counts, and a restore compiles with what was recorded. The re-shard
+placement is `ReshardPlacement.OnLine`: the hash and, as a function of W, the grid. A re-shard takes each line's rows from its first
+worker (the others must have as many), checks that they belong to the line at the old W, and writes them to the workers of
+their line at the new one. A re-shard cannot turn one placement into another.
+
+Open: an ordinary join without a key could use the grid too, but its state would move. COUNT and SUM could be computed for
+each worker's pairs before the exchange, so that a group is one row per worker.
+
+Tests: `WorkerGridTests`, `SubqueriesWithoutEqualityDuckDbTests` (every step against DuckDB, serial and in six placements),
+`ReshardSubqueryPairsTests`, `SubqueryPairsTests`.
+
+#### Measured (2026-12-28, Intel i9-10900, 10 cores and 20 threads, Windows, nothing else running)
+
+`dotnet run --project src/DbspNet.Benchmarks -c Release -- scalarpar pairs all 4,8 5`, with
+`DOTNET_GCDynamicAdaptationMode=0 DOTNET_TC_CallCountingDelayMs=0`. About 3M pairs each, half of which match, but for
+`lt_near`, where 1 in 200 does. Every arm's final view was identical. Bulk is the median of 5 runs, a tick the median
+over runs of the mean tick.
+
+First step / a tick of 40 changed rows, in ms:
+
+| query | outer × inner rows | serial | 4: grid | outer on every | inner on every | one worker | 8: grid | outer on every | inner on every | one worker |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `lt_even` | 1,800 × 1,800 | 1,287 / 299 | 405 / 127 | 411 / 123 | 368 / 125 | 1,262 / 295 | 249 / 92 | 236 / 88 | 266 / 89 | 1,334 / 311 |
+| `lt_few` | 30,000 × 3,000 | 1,088 / 129 | 354 / 40 | 373 / 42 | 346 / 40 | 1,153 / 107 | 230 / 26 | 272 / 25 | 218 / 26 | 1,134 / 101 |
+| `lt_many` | 10,000 × 300 | 1,246 / 347 | 379 / 108 | 398 / 110 | 353 / 98 | 1,314 / 316 | 256 / 76 | 225 / 79 | 217 / 76 | 1,353 / 325 |
+| `lt_near` | 30,000 × 3,000 | 225 / 7.7 | 74 / 4.2 | 82 / 4.2 | 78 / 3.7 | 235 / 4.7 | 60 / 2.8 | 49 / 3.2 | 53 / 2.6 | 231 / 3.7 |
+
+- On 8 workers the first step is 3.8 to 5.2 times as fast as on one. On one worker of the 8 it gains nothing.
+- The grid is within 23 % of the better broadcast on the first step and within 13 % on a tick. Which broadcast is the better
+  one changes from query to query, and mostly by less than that.
+- What is held after the first step differs by less than 3 MiB between the placements (87 to 88 MiB for `lt_even`): in one
+  process the workers of a line share the rows. Between processes the table of placements above is what counts.
+
 ## 10. Per-batch state persistence (2026-07-21)
 
 §9.5 left the program path **stateless across batches**: `DeployAsync` compiled with
