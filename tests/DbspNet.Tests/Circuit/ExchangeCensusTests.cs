@@ -108,7 +108,7 @@ public class ExchangeCensusTests
         pc.Step();
 
         var lines = new System.Text.StringBuilder();
-        ExchangeCensus.Graph(7, pc.Replicas[0].Operators, pc.Coordinators, lines);
+        ExchangeCensus.Graph(7, pc.Replicas[0].Operators, pc.Exchanges, lines);
         var graph = lines.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
 
         Assert.StartsWith("graphinfo,7,", graph[0]);

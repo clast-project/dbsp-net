@@ -57,14 +57,18 @@ public sealed class ParallelCircuit : IDisposable
     // the dump, or its exception, cannot be allocated. Blocked workers free nothing, so a retry might never succeed.
     private readonly List<int> _leaving;
     private readonly DbspHangException _hangWithoutDump;
-    private readonly IReadOnlyList<IExchangeCoordinator> _coordinators;
+    private readonly IReadOnlyList<IExchange> _exchanges;
 
     /// <summary>The build's exchanges, by id (tests).</summary>
-    internal IReadOnlyList<IExchangeCoordinator> Coordinators => _coordinators;
-    private readonly IStepBoundaryReduction[] _reductions;
+    internal IReadOnlyList<IExchange> Exchanges => _exchanges;
 
-    /// <summary>The build's step-boundary reductions, in build order (tests).</summary>
-    internal IReadOnlyList<IStepBoundaryReduction> Reductions => _reductions;
+    // The step boundary's two sides (docs/design-distributed.md, D8(c)): this process's collectives, and the control
+    // plane's combine over every process, of which there is one.
+    private readonly BoundaryCombiner _combiner;
+
+    /// <summary>This process's step-boundary collectives (tests, benchmarks).</summary>
+    internal StepBoundary Boundary { get; }
+
     private readonly CancellationTokenSource _abort;
     private readonly Thread[]? _threads;
     private readonly Barrier? _barrier;
@@ -100,14 +104,15 @@ public sealed class ParallelCircuit : IDisposable
     private ParallelCircuit(
         ExecutionShape shape,
         RootCircuit[] replicas,
-        IReadOnlyList<IExchangeCoordinator> coordinators,
-        IStepBoundaryReduction[] reductions,
+        IReadOnlyList<IExchange> exchanges,
+        StepBoundary boundary,
         CancellationTokenSource abort)
     {
         Shape = shape;
         _replicas = replicas;
-        _coordinators = coordinators;
-        _reductions = reductions;
+        _exchanges = exchanges;
+        Boundary = boundary;
+        _combiner = new BoundaryCombiner(boundary.Kinds, processes: 1);
         _abort = abort;
         _stepErrors = new Exception?[replicas.Length];
         _budgetReport = new MemoryBudgetReport(replicas.Length);
@@ -127,7 +132,7 @@ public sealed class ParallelCircuit : IDisposable
         if (ExchangeCensus.Enabled)
         {
             _census = ExchangeCensus.NextCircuit();
-            ExchangeCensus.BeginCircuit(_census, shape.Workers, coordinators, replicas[0].Operators);
+            ExchangeCensus.BeginCircuit(_census, shape.Workers, exchanges, replicas[0].Operators);
         }
 
         if (replicas.Length == 1)
@@ -191,20 +196,20 @@ public sealed class ParallelCircuit : IDisposable
         ArgumentNullException.ThrowIfNull(shape);
         ArgumentNullException.ThrowIfNull(configure);
 
-        // One coordinator registry and one abort signal shared across replicas;
+        // One exchange registry and one abort signal shared across replicas;
         // the per-replica context carries the worker id. Replicas are built
         // sequentially so the registry fills without locking.
-        var coordinators = new List<IExchangeCoordinator>();
+        var exchanges = new List<IExchange>();
         var reductions = new List<IStepBoundaryReduction>();
         var abort = new CancellationTokenSource();
         var replicas = new RootCircuit[shape.LocalWorkers];
         for (var i = 0; i < replicas.Length; i++)
         {
-            var context = new ParallelBuildContext(shape, i, coordinators, abort.Token, reductions);
+            var context = new ParallelBuildContext(shape, i, exchanges, abort.Token, reductions);
             replicas[i] = RootCircuit.Build(configure, context);
         }
 
-        return new ParallelCircuit(shape, replicas, coordinators, reductions.ToArray(), abort);
+        return new ParallelCircuit(shape, replicas, exchanges, new StepBoundary(shape, reductions), abort);
     }
 
     /// <summary>The number of workers <c>W</c> the circuit's rows are partitioned over.</summary>
@@ -362,8 +367,9 @@ public sealed class ParallelCircuit : IDisposable
 
     /// <summary>
     /// Advance every replica's logical clock to <paramref name="microsSinceEpoch"/>
-    /// before a <see cref="Step"/>. Fans the value out to all workers (which are
-    /// parked, so this is race-free). See <see cref="RootCircuit.AdvanceTime"/>.
+    /// before a <see cref="Step"/>. Fans the value out to this process's workers at once (they are
+    /// parked, so this is race-free); the step's "go" carries it to any other process. See
+    /// <see cref="RootCircuit.AdvanceTime"/>.
     /// </summary>
     public void AdvanceTime(long microsSinceEpoch)
     {
@@ -397,8 +403,75 @@ public sealed class ParallelCircuit : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ThrowIfPoisoned();
-        Shape.RequireWhole("step");
+        Shape.RequireWhole("step"); // the combiner below has this process's partial alone
 
+        var done = RunTick(new TickGo(TickCount + 1, LogicalTime, _combiner.Last));
+
+        // Combine and apply here, before anything can read the circuit: a checkpoint must save the combined values. Only a
+        // tick that every worker finished gets here.
+        try
+        {
+            Boundary.Apply(_combiner.Combine(new ReadOnlySpan<TickDone>(in done)));
+        }
+        catch (Exception e)
+        {
+            // The tick ran, but the replicas may hold different values now.
+            _fault = e;
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// This process's part of a tick: from "go" to "done". A tick that faults or is aborted throws, poisons the circuit,
+    /// and folds nothing: the collectives keep the last completed tick's result, and nothing reads the operators again.
+    /// </summary>
+    /// <remarks>What a control plane over several processes calls instead of <see cref="Step"/>: a partial circuit can run
+    /// it, up to its first exchange, which refuses until it has a transport.</remarks>
+    internal TickDone RunTick(in TickGo go)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ThrowIfPoisoned();
+        try
+        {
+            Begin(go);
+        }
+        catch (Exception e)
+        {
+            _fault = e;
+            throw;
+        }
+
+        StepReplicas();
+
+        try
+        {
+            return Boundary.Fold(go.Tick);
+        }
+        catch (Exception e)
+        {
+            _fault = e;
+            throw;
+        }
+    }
+
+    /// <summary>Bring this process's replicas to the start of <paramref name="go"/>'s tick: the last boundary's result, if
+    /// they do not hold it yet, and the clock. In one process both are there already.</summary>
+    private void Begin(in TickGo go)
+    {
+        if (go.Tick != TickCount + 1)
+        {
+            throw new InvalidOperationException($"told to run tick {go.Tick} after tick {TickCount}");
+        }
+
+        Boundary.Apply(go.Previous);
+        if (go.Clock != LogicalTime)
+        {
+            AdvanceTime(go.Clock);
+        }
+    }
+
+    private void StepReplicas()
+    {
         if (_barrier is null)
         {
             // W == 1: run inline, no handoff. A throw poisons the run as at W > 1: the replica is
@@ -438,15 +511,7 @@ public sealed class ParallelCircuit : IDisposable
 
         if (ExchangeCensus.Enabled)
         {
-            ExchangeCensus.EndTick(_census, _replicas[0].TickCount, _coordinators);
-        }
-
-        // Every worker is parked between "done" and the next "go": combine the replicas' step-boundary
-        // scalars (a LATENESS column's global max) here, on the driver, with no extra rendezvous. Empty
-        // unless the program declares something that needs one (docs/design-parallel-frontier.md).
-        foreach (var reduction in _reductions)
-        {
-            reduction.Reduce();
+            ExchangeCensus.EndTick(_census, _replicas[0].TickCount, _exchanges);
         }
 
         if (StepProfiler.Enabled)
@@ -1056,11 +1121,11 @@ public sealed class ParallelCircuit : IDisposable
         }
 
         // Threads are joined (or never started, for W == 1), so no worker but an abandoned one can be
-        // inside an exchange; safe to release the coordinators and abort signal (an abandoned worker's
+        // inside an exchange; safe to release the exchanges and abort signal (an abandoned worker's
         // next wait throws, and it exits).
-        foreach (var coordinator in _coordinators)
+        foreach (var exchange in _exchanges)
         {
-            coordinator.Dispose();
+            exchange.Dispose();
         }
 
         _abort.Dispose();
@@ -1085,7 +1150,7 @@ public sealed class ParallelCircuit : IDisposable
 
             Array.Clear(_replicas);
             Array.Clear(_progress); // each holds its replica
-            Array.Clear(_reductions);
+            Boundary.Clear();
             _job = null;
         }
     }

@@ -40,7 +40,7 @@ internal static class CodecInterning
         return sb.ToString();
     }
 
-    private static string Shape(SqlSchema keySchema, SqlSchema valueSchema)
+    internal static string Shape(SqlSchema keySchema, SqlSchema valueSchema)
     {
         var sb = new StringBuilder("k=");
         Append(sb, keySchema);

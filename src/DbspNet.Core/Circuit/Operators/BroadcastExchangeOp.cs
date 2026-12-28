@@ -9,7 +9,7 @@ namespace DbspNet.Core.Circuit.Operators;
 /// The all-gather (broadcast) exchange: replicates a sharded Z-set stream so
 /// that, after it, <em>every</em> worker holds the union of all workers' shards.
 /// One instance runs per replica; they coordinate through a shared
-/// <see cref="ExchangeCoordinator{T}"/>.
+/// exchange (<see cref="ExchangePort{TBatch}"/>).
 /// </summary>
 /// <remarks>
 /// <para>Used to broadcast a small dimension for a broadcast join: instead of
@@ -21,9 +21,8 @@ namespace DbspNet.Core.Circuit.Operators;
 /// because every fact row is on one worker and every worker sees the whole
 /// dimension.</para>
 /// <para>Self-synchronizing like <see cref="ExchangeOp{TKey,TWeight}"/>: each
-/// worker publishes its whole shard to every cell of its grid row, rendezvous at
-/// the barrier, then reads its column (every worker's shard) and unions. A given
-/// input row lives on exactly one worker, so the union never double-counts.</para>
+/// worker broadcasts its whole shard, completes, then receives every worker's shard and
+/// unions them. A given input row lives on exactly one worker, so the union never double-counts.</para>
 /// </remarks>
 internal sealed class BroadcastExchangeOp<TRow, TWeight> : IOperator
     where TRow : notnull
@@ -31,61 +30,54 @@ internal sealed class BroadcastExchangeOp<TRow, TWeight> : IOperator
 {
     private readonly Stream<ZSet<TRow, TWeight>> _input;
     private readonly Stream<ZSet<TRow, TWeight>> _output;
-    private readonly ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>> _coordinator;
-    private readonly int _worker;
+    private readonly ExchangePort<IReadOnlyList<KeyValuePair<TRow, TWeight>>> _port;
     private readonly int _slot; // this worker's StepProfiler slot
-    private readonly int _workers;
-    private readonly CancellationToken _abort;
 
     internal BroadcastExchangeOp(
         Stream<ZSet<TRow, TWeight>> input,
         Stream<ZSet<TRow, TWeight>> output,
-        ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>> coordinator,
-        WorkerIdentity worker,
-        CancellationToken abort)
+        ExchangePort<IReadOnlyList<KeyValuePair<TRow, TWeight>>> port)
     {
         _input = input;
         _output = output;
-        _coordinator = coordinator;
-        _worker = worker.GlobalId;
-        _slot = worker.LocalIndex;
-        _workers = coordinator.Workers;
-        _abort = abort;
+        _port = port;
+        _slot = port.Worker.LocalIndex;
     }
 
     public void Step()
     {
-        var workers = _workers;
         var profile = StepProfiler.Active;
         var t0 = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
 
-        // This worker's whole shard becomes one bucket, published to every cell of
-        // our grid row so any reader's column sees it. The Z-set's keys are already
-        // distinct, so a plain list suffices.
+        // This worker's whole shard becomes one bucket, sent once to every worker, which
+        // share it. The Z-set's keys are already distinct, so a plain list suffices.
         IReadOnlyList<KeyValuePair<TRow, TWeight>>? shard = new ChunkedList<KeyValuePair<TRow, TWeight>>();
         foreach (var kv in _input.Current)
         {
             ExchangeBuckets.Add(ref shard, kv);
         }
 
-        var census = ExchangeCensus.Enabled ? ExchangeCensus.Measure(_coordinator, _worker, -1, shard) : default;
-        for (var j = 0; j < workers; j++)
+        var rows = shard!.Count;
+        if (ExchangeCensus.Enabled)
         {
-            _coordinator.Publish(_worker, j, shard!);
-            if (ExchangeCensus.Enabled)
+            var census = ExchangeCensus.Measure(_port, -1, shard);
+            for (var j = 0; j < _port.Workers; j++)
             {
-                _coordinator.Count(_worker, j, census);
+                _port.Count(j, census);
             }
         }
+
+        _port.Broadcast(shard, rows);
+        _port.Complete();
 
         if (profile)
         {
             var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordSplit(_slot, t1 - t0, shard!.Count);
+            StepProfiler.RecordSplit(_slot, t1 - t0, rows);
             t0 = t1;
         }
 
-        _coordinator.Wait(_abort);
+        _port.Await();
 
         if (profile)
         {
@@ -94,22 +86,19 @@ internal sealed class BroadcastExchangeOp<TRow, TWeight> : IOperator
             t0 = t2;
         }
 
-        // Gather every worker's shard from our column into the full replica. Each
+        // Gather every worker's shard into the full replica. Each
         // input row lives on one worker, so the union is a concatenation; the
         // builder still sums, harmless if an upstream ever duplicates a row.
         // Exact-size the gather before filling it — see the note in ExchangeOp.
         // Here the union really is a concatenation (each row lives on one
         // worker), so the sum is the exact final count.
-        long gatherRows = 0;
-        for (var src = 0; src < workers; src++)
-        {
-            gatherRows += _coordinator.Read(src, _worker)?.Count ?? 0;
-        }
-
+        var column = _port.ReceiveAll();
+        var gatherRows = _port.ReceivedRows;
         var gathered = new ZSetBuilder<TRow, TWeight>((int)Math.Min(gatherRows, int.MaxValue));
-        for (var src = 0; src < workers; src++)
+        for (var i = 0; i < column.Length; i++)
         {
-            var bucket = _coordinator.Take(src, _worker);
+            var bucket = column[i];
+            column[i] = null; // released once read
             if (bucket is not null)
             {
                 gathered.AddRange(bucket);

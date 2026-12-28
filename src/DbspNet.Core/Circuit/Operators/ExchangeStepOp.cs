@@ -25,35 +25,27 @@ internal sealed class ExchangeStepOp<TIn, TKey, TWeight> : IOperator
     private readonly Func<TIn, (bool Keep, TKey Row)> _step;
     private readonly Stream<ZSet<TKey, TWeight>> _output;
     private readonly Func<TKey, int> _partition;
-    private readonly ExchangeCoordinator<IReadOnlyList<KeyValuePair<TKey, TWeight>>> _coordinator;
-    private readonly int _worker;
+    private readonly ExchangePort<IReadOnlyList<KeyValuePair<TKey, TWeight>>> _port;
     private readonly int _slot; // this worker's StepProfiler slot
-    private readonly int _workers;
-    private readonly CancellationToken _abort;
 
     internal ExchangeStepOp(
         Stream<ZSet<TIn, TWeight>> input,
         Stream<ZSet<TKey, TWeight>> output,
         Func<TIn, (bool Keep, TKey Row)> step,
         Func<TKey, int> partition,
-        ExchangeCoordinator<IReadOnlyList<KeyValuePair<TKey, TWeight>>> coordinator,
-        WorkerIdentity worker,
-        CancellationToken abort)
+        ExchangePort<IReadOnlyList<KeyValuePair<TKey, TWeight>>> port)
     {
         _input = input;
         _output = output;
         _step = step;
         _partition = partition;
-        _coordinator = coordinator;
-        _worker = worker.GlobalId;
-        _slot = worker.LocalIndex;
-        _workers = coordinator.Workers;
-        _abort = abort;
+        _port = port;
+        _slot = port.Worker.LocalIndex;
     }
 
     public void Step()
     {
-        var workers = _workers;
+        var workers = _port.Workers;
         var profile = StepProfiler.Active;
         var t0 = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
         var mark = profile ? StepProfiler.PhaseMark.Now() : default;
@@ -67,7 +59,7 @@ internal sealed class ExchangeStepOp<TIn, TKey, TWeight> : IOperator
         {
             // A block-backed input: mapped here, where each row is decoded anyway, into one spilling
             // builder per destination (in the output's layout), as the plain operator splits (§5.27).
-            splitRows = ExchangeBuckets.SplitSpilling(_input.Current, buckets, _step, _partition, format);
+            splitRows = ExchangeBuckets.SplitSpilling(_input.Current, buckets, _step, _partition, format, _port.HeldBuckets);
         }
         else
         {
@@ -85,17 +77,7 @@ internal sealed class ExchangeStepOp<TIn, TKey, TWeight> : IOperator
             }
         }
 
-        // Publish our row of the grid, then rendezvous: after the barrier every
-        // worker's row is visible, so reading our column below is race-free.
-        // Publishing null for empty cells still overwrites last tick's payload.
-        for (var j = 0; j < workers; j++)
-        {
-            _coordinator.Publish(_worker, j, buckets[j]!);
-            if (ExchangeCensus.Enabled)
-            {
-                _coordinator.Count(_worker, j, ExchangeCensus.Measure(_coordinator, _worker, j, buckets[j]));
-            }
-        }
+        ExchangeBuckets.Send(_port, buckets);
 
         if (profile)
         {
@@ -105,7 +87,7 @@ internal sealed class ExchangeStepOp<TIn, TKey, TWeight> : IOperator
             t0 = t1;
         }
 
-        _coordinator.Wait(_abort);
+        _port.Await();
 
         if (profile)
         {
@@ -117,26 +99,17 @@ internal sealed class ExchangeStepOp<TIn, TKey, TWeight> : IOperator
 
         // Gather our column: the buckets every worker addressed to us, summed (the step can map two
         // rows to one, within a source or across sources).
-        // Size the gather to the exact row total first. Reads are plain array
-        // loads off the mailbox, so the counting pass is W loads; growing from
+        // Size the gather to the exact row total, which the completions carry: growing from
         // empty instead reallocates the backing ~log2(rows) times, which at
         // exchange widths is the dominant allocation of the gather
         // (docs/design-row-representation.md §16.7). The sum is an upper bound,
         // not exact, only when duplicate keys arrive from two sources (see
         // above) — over-sizing by the duplicate count is the safe direction.
-        long gatherRows = 0;
-        for (var src = 0; src < workers; src++)
-        {
-            gatherRows += _coordinator.Read(src, _worker)?.Count ?? 0;
-        }
 
         // With a block format the gather spills past the step threshold like any delta builder
         // (§5.27): a skewed key can land most of a large delta on one worker.
-        var column = new IReadOnlyList<KeyValuePair<TKey, TWeight>>?[workers];
-        for (var src = 0; src < workers; src++)
-        {
-            column[src] = _coordinator.Take(src, _worker);
-        }
+        var column = _port.ReceiveAll();
+        var gatherRows = _port.ReceivedRows;
 
         // Spilled buckets are summed as the union of their runs, never decoded here (§5.35).
         if (format is null || ExchangeBuckets.GatherBlocked(column, format) is not { } result)
