@@ -23,7 +23,7 @@ internal static class ParallelStepErrors
         {
             circuit.Step();
         }
-        catch (AggregateException e) when (circuit.Workers > 1 && e.InnerExceptions is [var first, ..] && first is not (DbspHangException or OperationCanceledException))
+        catch (AggregateException e) when (circuit.Shape.LocalWorkers > 1 && e.InnerExceptions is [var first, ..] && first is not (DbspHangException or OperationCanceledException))
         {
             ExceptionDispatchInfo.Throw(first);
         }

@@ -27,6 +27,7 @@ internal sealed class ExchangeOp<TKey, TWeight> : IOperator
     private readonly Func<TKey, int> _partition;
     private readonly ExchangeCoordinator<IReadOnlyList<KeyValuePair<TKey, TWeight>>> _coordinator;
     private readonly int _worker;
+    private readonly int _slot; // this worker's StepProfiler slot
     private readonly int _workers;
     private readonly CancellationToken _abort;
 
@@ -35,14 +36,15 @@ internal sealed class ExchangeOp<TKey, TWeight> : IOperator
         Stream<ZSet<TKey, TWeight>> output,
         Func<TKey, int> partition,
         ExchangeCoordinator<IReadOnlyList<KeyValuePair<TKey, TWeight>>> coordinator,
-        int worker,
+        WorkerIdentity worker,
         CancellationToken abort)
     {
         _input = input;
         _output = output;
         _partition = partition;
         _coordinator = coordinator;
-        _worker = worker;
+        _worker = worker.GlobalId;
+        _slot = worker.LocalIndex;
         _workers = coordinator.Workers;
         _abort = abort;
     }
@@ -97,7 +99,7 @@ internal sealed class ExchangeOp<TKey, TWeight> : IOperator
         if (profile)
         {
             var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordSplit(_worker, t1 - t0, splitRows);
+            StepProfiler.RecordSplit(_slot, t1 - t0, splitRows);
             StepProfiler.RecordPhase(StepProfiler.XPhase.Split, ref mark);
             t0 = t1;
         }
@@ -107,7 +109,7 @@ internal sealed class ExchangeOp<TKey, TWeight> : IOperator
         if (profile)
         {
             var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordWait(_worker, t2 - t0);
+            StepProfiler.RecordWait(_slot, t2 - t0);
             StepProfiler.RecordPhase(StepProfiler.XPhase.Wait, ref mark);
             t0 = t2;
         }
@@ -160,7 +162,7 @@ internal sealed class ExchangeOp<TKey, TWeight> : IOperator
         if (profile)
         {
             var t3 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordGather(_worker, t3 - t0, gatherRows);
+            StepProfiler.RecordGather(_slot, t3 - t0, gatherRows);
             StepProfiler.RecordPhase(StepProfiler.XPhase.Gather, ref mark);
         }
     }

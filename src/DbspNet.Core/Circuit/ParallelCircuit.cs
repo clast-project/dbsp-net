@@ -62,6 +62,9 @@ public sealed class ParallelCircuit : IDisposable
     /// <summary>The build's exchanges, by id (tests).</summary>
     internal IReadOnlyList<IExchangeCoordinator> Coordinators => _coordinators;
     private readonly IStepBoundaryReduction[] _reductions;
+
+    /// <summary>The build's step-boundary reductions, in build order (tests).</summary>
+    internal IReadOnlyList<IStepBoundaryReduction> Reductions => _reductions;
     private readonly CancellationTokenSource _abort;
     private readonly Thread[]? _threads;
     private readonly Barrier? _barrier;
@@ -95,11 +98,13 @@ public sealed class ParallelCircuit : IDisposable
     private static long s_abandonedAlive;
 
     private ParallelCircuit(
+        ExecutionShape shape,
         RootCircuit[] replicas,
         IReadOnlyList<IExchangeCoordinator> coordinators,
         IStepBoundaryReduction[] reductions,
         CancellationTokenSource abort)
     {
+        Shape = shape;
         _replicas = replicas;
         _coordinators = coordinators;
         _reductions = reductions;
@@ -122,7 +127,7 @@ public sealed class ParallelCircuit : IDisposable
         if (ExchangeCensus.Enabled)
         {
             _census = ExchangeCensus.NextCircuit();
-            ExchangeCensus.BeginCircuit(_census, replicas.Length, coordinators, replicas[0].Operators);
+            ExchangeCensus.BeginCircuit(_census, shape.Workers, coordinators, replicas[0].Operators);
         }
 
         if (replicas.Length == 1)
@@ -177,7 +182,14 @@ public sealed class ParallelCircuit : IDisposable
     public static ParallelCircuit Build(int workers, Action<CircuitBuilder> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
-        ArgumentOutOfRangeException.ThrowIfLessThan(workers, 1);
+        return Build(ExecutionShape.SingleProcess(workers), configure);
+    }
+
+    /// <summary>Build the replicas <paramref name="shape"/> places in this process.</summary>
+    internal static ParallelCircuit Build(ExecutionShape shape, Action<CircuitBuilder> configure)
+    {
+        ArgumentNullException.ThrowIfNull(shape);
+        ArgumentNullException.ThrowIfNull(configure);
 
         // One coordinator registry and one abort signal shared across replicas;
         // the per-replica context carries the worker id. Replicas are built
@@ -185,18 +197,21 @@ public sealed class ParallelCircuit : IDisposable
         var coordinators = new List<IExchangeCoordinator>();
         var reductions = new List<IStepBoundaryReduction>();
         var abort = new CancellationTokenSource();
-        var replicas = new RootCircuit[workers];
-        for (var w = 0; w < workers; w++)
+        var replicas = new RootCircuit[shape.LocalWorkers];
+        for (var i = 0; i < replicas.Length; i++)
         {
-            var context = new ParallelBuildContext(w, workers, coordinators, abort.Token, reductions);
-            replicas[w] = RootCircuit.Build(configure, context);
+            var context = new ParallelBuildContext(shape, i, coordinators, abort.Token, reductions);
+            replicas[i] = RootCircuit.Build(configure, context);
         }
 
-        return new ParallelCircuit(replicas, coordinators, reductions.ToArray(), abort);
+        return new ParallelCircuit(shape, replicas, coordinators, reductions.ToArray(), abort);
     }
 
-    /// <summary>Number of replicas (the <c>W</c> the driver coordinates).</summary>
-    public int Workers => _replicas.Length;
+    /// <summary>The number of workers <c>W</c> the circuit's rows are partitioned over.</summary>
+    public int Workers => Shape.Workers;
+
+    /// <summary>The circuit's workers, and which of them this process hosts.</summary>
+    internal ExecutionShape Shape { get; }
 
     /// <summary>
     /// Identifies the partition function the circuit's sharded inputs and exchanges place keys
@@ -220,7 +235,7 @@ public sealed class ParallelCircuit : IDisposable
     }
 
     /// <summary>
-    /// The <c>W</c> replica circuits, in worker order. Exposed to the persistence
+    /// The replica circuits this process hosts, in worker order (all <c>W</c> in a single process). Exposed to the persistence
     /// layer so it can snapshot/restore each replica's operator state into a
     /// per-worker subtree. Only safe to read between <see cref="Step"/>s, when the
     /// worker threads are parked on the barrier and no replica is mutating.
@@ -382,6 +397,7 @@ public sealed class ParallelCircuit : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ThrowIfPoisoned();
+        Shape.RequireWhole("step");
 
         if (_barrier is null)
         {
@@ -871,10 +887,10 @@ public sealed class ParallelCircuit : IDisposable
         var shards = new InputHandle<ZSet<TKey, TWeight>>[_replicas.Length];
         for (var w = 0; w < _replicas.Length; w++)
         {
-            shards[w] = WorkerInput<ZSet<TKey, TWeight>>(name, w);
+            shards[w] = WorkerInput<ZSet<TKey, TWeight>>(name, Shape.GlobalId(w));
         }
 
-        return new ShardedInputHandle<TKey, TWeight>(shards, partition);
+        return new ShardedInputHandle<TKey, TWeight>(Shape, shards, partition);
     }
 
     /// <summary>
@@ -889,23 +905,29 @@ public sealed class ParallelCircuit : IDisposable
         var shards = new OutputHandle<ZSet<TKey, TWeight>>[_replicas.Length];
         for (var w = 0; w < _replicas.Length; w++)
         {
-            shards[w] = WorkerOutput<ZSet<TKey, TWeight>>(name, w);
+            shards[w] = WorkerOutput<ZSet<TKey, TWeight>>(name, Shape.GlobalId(w));
         }
 
-        return new ShardedOutputHandle<TKey, TWeight>(shards);
+        return new ShardedOutputHandle<TKey, TWeight>(Shape, shards);
     }
 
     private TPort Port<TPort>(string name, int worker)
         where TPort : class
     {
         ArgumentNullException.ThrowIfNull(name);
-        if ((uint)worker >= (uint)_replicas.Length)
+        if ((uint)worker >= (uint)Workers)
         {
             throw new ArgumentOutOfRangeException(
-                nameof(worker), worker, $"worker must be in [0, {_replicas.Length}).");
+                nameof(worker), worker, $"worker must be in [0, {Workers}).");
         }
 
-        var port = _replicas[worker].FindNamedPort(name)
+        var local = Shape.LocalIndexOf(worker);
+        if (local < 0)
+        {
+            throw new NotSupportedException($"worker {worker} is not hosted by this process");
+        }
+
+        var port = _replicas[local].FindNamedPort(name)
             ?? throw new KeyNotFoundException(
                 $"No circuit port named '{name}'. Pass a name to Input/Output when building.");
 
@@ -1121,7 +1143,7 @@ internal sealed class WorkerPhaseSync : IPhaseSync
         var progress = WorkerProgress.Current;
         if (progress is not null)
         {
-            StepFaults.InPhaseSync(_replicas[progress.Worker]);
+            StepFaults.InPhaseSync(_replicas[progress.LocalIndex]);
         }
 
         progress?.EnterWait(WorkerState.AtPhaseSync, _barrier);

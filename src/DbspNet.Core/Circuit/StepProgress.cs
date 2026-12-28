@@ -84,10 +84,11 @@ internal sealed class WorkerProgress
     private long _phase;
     private long _since = Stopwatch.GetTimestamp();
 
-    internal WorkerProgress(RootCircuit circuit, int worker)
+    internal WorkerProgress(RootCircuit circuit, WorkerIdentity worker)
     {
         _circuit = circuit;
-        Worker = worker;
+        Worker = worker.GlobalId;
+        LocalIndex = worker.LocalIndex;
     }
 
     /// <summary>The worker whose thread this is (a parallel worker's thread), or null.</summary>
@@ -97,7 +98,11 @@ internal sealed class WorkerProgress
         set => _current = value;
     }
 
+    /// <summary>The worker's global id, as a position reports it.</summary>
     internal int Worker { get; }
+
+    /// <summary>Its index in this process: its slot in <see cref="Status"/>, and its replica.</summary>
+    internal int LocalIndex { get; }
 
     // A parallel worker's status, as its circuit's hang watch sees it (ParallelCircuit's _status, shared).
     internal const int Running = 0;
@@ -175,11 +180,11 @@ internal sealed class WorkerProgress
         // At "done" the worker is Finished, or Failed (its CAS to Finished lost to its own failure). It
         // goes back to that, not to Finished: a Failed worker's peers, released by the abort, may still
         // read as waiting, and only Failed tells the deadlock rule so (HangWatch.Deadlock).
-        var completed = finished ? Volatile.Read(ref status![Worker]) : Running;
+        var completed = finished ? Volatile.Read(ref status![LocalIndex]) : Running;
         ExitWait();
         if (finished)
         {
-            Volatile.Write(ref status![Worker], Running); // only this worker moves itself off Finished / Failed
+            Volatile.Write(ref status![LocalIndex], Running); // only this worker moves itself off Finished / Failed
         }
 
         StepFaults.InRelief(_circuit, _op);
@@ -187,8 +192,8 @@ internal sealed class WorkerProgress
         var now = status is null
             ? Running
             : finished
-                ? Interlocked.CompareExchange(ref status[Worker], completed, Running)
-                : Volatile.Read(ref status[Worker]);
+                ? Interlocked.CompareExchange(ref status[LocalIndex], completed, Running)
+                : Volatile.Read(ref status[LocalIndex]);
         if (now == Abandoned)
         {
             return false;
@@ -364,7 +369,7 @@ internal static class HangWatch
         // can outlast both passes). Read after the passes: a failed worker sets Failed before it waits.
         foreach (var w in workers)
         {
-            if (w.Status is { } status && Volatile.Read(ref status[w.Worker]) == WorkerProgress.Failed)
+            if (w.Status is { } status && Volatile.Read(ref status[w.LocalIndex]) == WorkerProgress.Failed)
             {
                 return null;
             }
