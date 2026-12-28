@@ -206,7 +206,11 @@ public static partial class PlanToCircuit
                     }
                 }
 
-                late.AddRange(replicaLate);
+                // Every replica's drop counts read the same total over the workers: register one's.
+                if (first)
+                {
+                    late.AddRange(replicaLate);
+                }
             });
             circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
             circuit.PlanFingerprint = PlanFingerprint.OfQuery(plan);
@@ -997,7 +1001,12 @@ public static partial class PlanToCircuit
 
                 }
 
-                late.AddRange(replicaLate);
+                // Every replica's drop counts read the same total over the workers: register one's.
+                if (builder.IsFirstReplica)
+                {
+                    late.AddRange(replicaLate);
+                }
+
                 if (buildErrorView)
                 {
                     var (_, stream) = builder.ZSetInput<StructuralRow, Z64>(ErrorView.Name);

@@ -173,6 +173,90 @@ public class ParallelLatenessCheckpointTests
         }
     }
 
+    // A checkpoint right after a tick that moved the frontier holds the tick's combined max on every worker, not the
+    // worker's own (docs/design-distributed.md, D8(c)): at every tick, LATENESS and NOW() in one program, restored at the
+    // same W and re-sharded, and the next tick as serial.
+    [Theory]
+    [InlineData(2, 3)]
+    [InlineData(4, 3)]
+    public async Task CheckpointAfterEachTick_HoldsTheGlobalMax_AndContinuesAsSerial(int workers, int newW)
+    {
+        const long Sec = 1_000_000L;
+        string[] sql =
+        [
+            "CREATE TABLE e (ts TIMESTAMP NOT NULL LATENESS 3000000, v INT NOT NULL)",
+            "CREATE VIEW recent AS SELECT ts, v FROM e WHERE ts > NOW() - INTERVAL '5' SECOND",
+            "CREATE VIEW per_ts AS SELECT ts, COUNT(*) AS c, SUM(v) AS s FROM recent GROUP BY ts",
+        ];
+        var views = new HashSet<string>(["recent", "per_ts"], StringComparer.Ordinal);
+        var serial = SqlProgram.Compile(sql, views, ArrowSqlSnapshotCodecs.Instance);
+
+        ParallelCompiledProgram CompileAt(int w)
+        {
+            Assert.True(SqlProgram.TryCompileParallel(sql, views, w, out var p, ArrowSqlSnapshotCodecs.Instance));
+            return p!;
+        }
+
+        static void TickOf(int tick, Action<object?[]> insert, Action<long> clock, Action step)
+        {
+            clock((tick * 2 + 1) * Sec);
+            for (var i = 0; i < 6; i++)
+            {
+                // One row at the new max, on one worker; the others below it, some late.
+                insert([new DbspNet.Sql.TypeSystem.Timestamp((tick * 2 - i) * Sec), 10 * tick + i]);
+            }
+
+            step();
+        }
+
+        void Parallel(ParallelCompiledProgram p, int tick) => TickOf(tick, r => p.Table("e").Insert(r), p.AdvanceClock, p.Step);
+
+        string Of(Func<string, DbspNet.Core.Collections.ZSet<DbspNet.Core.Collections.StructuralRow, DbspNet.Core.Algebra.Z64>> view) =>
+            string.Join("\n", views.Order(StringComparer.Ordinal).Select(
+                v => string.Join("; ", view(v).Select(e => $"{e.Key}#{e.Value.Value}").Order(StringComparer.Ordinal))));
+
+        using var producer = CompileAt(workers);
+        for (var tick = 0; tick < 7; tick++)
+        {
+            Parallel(producer, tick);
+            TickOf(tick, r => serial.Table("e").Insert(r), serial.AdvanceClock, serial.Step);
+            Assert.Equal(Of(v => serial.Outputs[v].CurrentView), Of(v => producer.Outputs[v].CurrentView));
+
+            var fs = new DbspNet.Persistence.IO.InMemoryTableFileSystem();
+            await ParallelSnapshot.WriteAsync(producer.Circuit, fs);
+            var files = new List<byte[]>();
+            await foreach (var f in fs.ListAsync(string.Empty))
+            {
+                if (f.Path.EndsWith("/frontier.bin", StringComparison.Ordinal))
+                {
+                    files.Add(await fs.ReadAllBytesAsync(f.Path));
+                }
+            }
+
+            Assert.Equal(workers, files.Count);
+            byte[] max = [1, .. BitConverter.GetBytes(tick * 2 * Sec)];
+            Assert.All(files, f => Assert.Equal(max, f));
+
+            using var same = CompileAt(workers);
+            await ParallelSnapshot.ReadAsync(same.Circuit, fs);
+            using var resharded = CompileAt(newW);
+            await ParallelReshard.RewriteAsync(fs, resharded);
+            await ParallelSnapshot.ReadAsync(resharded.Circuit, fs);
+            Parallel(same, tick + 1);
+            Parallel(resharded, tick + 1);
+
+            // The uninterrupted run at the next tick, which this loop compares with serial.
+            var next = SqlProgram.Compile(sql, views, ArrowSqlSnapshotCodecs.Instance);
+            for (var t = 0; t <= tick + 1; t++)
+            {
+                TickOf(t, r => next.Table("e").Insert(r), next.AdvanceClock, next.Step);
+            }
+
+            Assert.Equal(Of(v => next.Outputs[v].CurrentView), Of(v => same.Outputs[v].CurrentView));
+            Assert.Equal(Of(v => next.Outputs[v].CurrentView), Of(v => resharded.Outputs[v].CurrentView));
+        }
+    }
+
     [Fact]
     public void EveryStatefulOperator_HasAStatedPlacement_IncludingTheLatenessFrontiers()
     {

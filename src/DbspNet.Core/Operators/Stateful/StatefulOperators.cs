@@ -46,8 +46,9 @@ public static class StatefulOperators
 
     /// <summary>
     /// <see cref="EnforceLateness{TRow}"/> that also returns a reader of how many rows it has dropped
-    /// so far and, when <paramref name="withRows"/>, the rows it drops each tick, with their weights
-    /// (<c>error_view</c>'s late rows); without, it keeps no copy of them and the stream is null.
+    /// so far (on a parallel build, all workers together, as of the last completed tick) and, when
+    /// <paramref name="withRows"/>, the rows it drops each tick, with their weights (<c>error_view</c>'s
+    /// late rows); without, it keeps no copy of them and the stream is null.
     /// </summary>
     internal static (Stream<ZSet<TRow, Z64>> Output, Stream<ZSet<TRow, Z64>>? Late, Func<long> Dropped) EnforceLatenessWithLate<TRow>(
         this CircuitBuilder builder,
@@ -64,7 +65,7 @@ public static class StatefulOperators
         var op = new LatenessOperator<TRow>(input, output, monotone, lateness, frontier, late);
         builder.AddRawOperator(op);
         builder.JoinGlobalMax(op);
-        return (output, late, () => op.DroppedCount);
+        return (output, late, builder.JoinGlobalSum(() => op.DroppedCount));
     }
 
     /// <summary>
