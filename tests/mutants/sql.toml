@@ -939,6 +939,24 @@ replace = "residual: row => residualScalar(row) is not false,"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinResidualTests"
 expect  = "killed"
 
+# An anti-join on several workers takes a row out on the worker that has it,
+[[mutant]]
+id      = "anti-join-takes-back-elsewhere"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'var moves = plan.IsAnti && ctx.Workers > 1;'
+replace = 'var moves = plan.IsAnti && ctx.Workers > 99;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.AntiJoinOnWorkersTests"
+expect  = "killed"
+
+# and keeps the rows that have a NULL key.
+[[mutant]]
+id      = "anti-join-on-workers-loses-null-keys"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'if (plan.EquiKeys.Any(k => k.OuterKey.Type.Nullable))'
+replace = 'if (plan.EquiKeys.Any(k => k.OuterKey.Type.Nullable && ctx.Workers > 99))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.AntiJoinOnWorkersTests"
+expect  = "killed"
+
 [[mutant]]
 id      = "emit-outer-residual-blocked-null-matches"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"

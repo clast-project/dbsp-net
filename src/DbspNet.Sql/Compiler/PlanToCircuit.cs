@@ -5751,8 +5751,8 @@ public static partial class PlanToCircuit
 
         // Parallel: both sides shard on the key tuple's whole-row hash. The narrowed
         // subquery rows ARE key tuples, so shuffle them before the Distinct (which must
-        // see every copy of a tuple); the outer rows shuffle by their probe tuple inside
-        // ExchangeIndex below. Identity / GroupProject at W<=1.
+        // see every copy of a tuple); the outer rows shuffle by their probe tuple below.
+        // Identity / GroupProject at W<=1.
         int KeyPart(StructuralRow keyRow) => StablePartitionHash.OfWholeRow(keyRow, keySchema);
         subqueryProjected = builder.Exchange(subqueryProjected, KeyPart);
 
@@ -5767,6 +5767,16 @@ public static partial class PlanToCircuit
         var outerNonNull = builder.Filter(outer, row => HasNoNullProbe(probeFns, row));
         var subqNonNull = builder.Filter(subqueryDistinct, row => HasNoNullKeyRow(row));
 
+        // An anti-join's outer rows move to their key's worker first: the Difference below takes the matched ones
+        // back there. A row on one worker and what takes it back on another sum to nothing, but an operator that
+        // looks at a worker's rows by themselves would see both: a filter on NOW() drops what is below zero, an
+        // expression fails for a row that is not there (docs/design-program-temporal.md §2 Q3).
+        var moves = plan.IsAnti && ctx.Workers > 1;
+        if (moves)
+        {
+            outerNonNull = builder.Exchange(outerNonNull, row => KeyPart(ProbeKeyOf(row)));
+        }
+
         StructuralRow ProbeKeyOf(StructuralRow row)
         {
             var vs = new object?[probeFns.Length];
@@ -5778,8 +5788,9 @@ public static partial class PlanToCircuit
             return codec.AdoptRow(keySchema, vs);
         }
 
-        var outerIndexed = builder.ExchangeIndex<StructuralRow, StructuralRow, Z64>(
-            outerNonNull, row => KeyPart(ProbeKeyOf(row)), ProbeKeyOf);
+        var outerIndexed = moves
+            ? builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(outerNonNull, ProbeKeyOf, static row => row)
+            : builder.ExchangeIndex<StructuralRow, StructuralRow, Z64>(outerNonNull, row => KeyPart(ProbeKeyOf(row)), ProbeKeyOf);
         // The subquery's distinct key tuples are the keys; the value would repeat them, so it is
         // empty (docs/design-flat-trace-state.md §3.26).
         var subqIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
@@ -5807,12 +5818,21 @@ public static partial class PlanToCircuit
             // matches nothing, so an outer row with a NULL probe or correlation key is kept: a
             // correlated NOT EXISTS over no rows is TRUE, and NOT IN's filter above (the resolver's
             // LayerStatusAndFilter) decides a NULL probe by whether the subquery is empty.
-            // Difference is linear, so at W>1 the unshuffled outer and the key-sharded matched rows
-            // need not share a worker; the result is unpartitioned.
-            return builder.Difference(outer, matched);
+            if (!moves)
+            {
+                return builder.Difference(outer, matched);
+            }
+
+            matched = builder.Difference(outerNonNull, matched);
+            if (plan.EquiKeys.Any(k => k.OuterKey.Type.Nullable))
+            {
+                // A row with a NULL key is taken back by nothing here. It stays on its worker, so that many of them
+                // are not one worker's; the result is then partitioned by no key.
+                return builder.Union(matched, builder.Filter(outer, row => !HasNoNullProbe(probeFns, row)));
+            }
         }
 
-        // A semi-join emits each outer row on the worker its probe tuple hashed to.
+        // A semi-join, and an anti-join without NULL keys, emits each outer row on the worker its probe tuple hashed to.
         // When every probe is a bare outer column, that is an honest partition on
         // those columns (the output schema is the outer schema).
         if (ctx.Workers > 1 && BareProbeIndices(plan.EquiKeys) is { } probeIndices)
