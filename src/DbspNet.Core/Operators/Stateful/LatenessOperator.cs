@@ -36,7 +36,7 @@ namespace DbspNet.Core.Operators.Stateful;
 /// <para>
 /// <b>Parallel.</b> Each replica sees only its shard, so its own max would drop different rows than
 /// the serial path. The operator therefore joins a <see cref="GlobalMaxReduction"/>: after every
-/// parallel step the driver takes the max over the replicas' <c>maxSeen</c> and hands it back to
+/// parallel step the max over the workers' <c>maxSeen</c>, in every process, is handed back to
 /// each (<see cref="AdoptGlobalMax"/>), so every replica starts the next tick from the same
 /// frontier as the serial path would. Within a tick a replica's frontier advances by its own shard's
 /// max, which is never above the serial in-tick value, so GC stays sound. A snapshot is taken

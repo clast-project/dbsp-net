@@ -1,0 +1,234 @@
+# Mutants over the step-boundary collectives (scripts/ci/run_mutants.py; docs/design-distributed.md, D8(c)). Each breaks
+# something the boundary promises: a worker, a process or a missing value combined wrongly; a result that is not applied, or
+# not before the tick that needs it; a clock that "go" does not bring; an incomplete or mixed set of "done" combined; a
+# circuit whose replicas may disagree left usable; a worker's two ids mixed up; a drop count registered once per replica.
+
+[[mutant]]
+id      = "collective-max-keeps-the-first"
+file    = "src/DbspNet.Core/Circuit/StepBoundary.cs"
+find    = '''CollectiveKind.Max => a.Value > b.Value ? a.Value : b.Value,'''
+replace = '''CollectiveKind.Max => a.Value,'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "collective-sum-is-max"
+file    = "src/DbspNet.Core/Circuit/StepBoundary.cs"
+find    = '''CollectiveKind.Sum => checked(a.Value + b.Value),'''
+replace = '''CollectiveKind.Sum => a.Value > b.Value ? a.Value : b.Value,'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "collective-missing-value-wins"
+file    = "src/DbspNet.Core/Circuit/StepBoundary.cs"
+find    = '''
+        if (!b.HasValue)
+        {
+            return a;'''
+replace = '''
+        if (!b.HasValue)
+        {
+            return b;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "collective-applies-no-value-as-zero"
+file    = "src/DbspNet.Core/Circuit/StepBoundary.cs"
+find    = '''            if (values[i].HasValue)'''
+replace = '''            if (values[i].HasValue || true)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "collective-result-length-unchecked"
+file    = "src/DbspNet.Core/Circuit/StepBoundary.cs"
+find    = '''        if (values.Length != _reductions.Length)'''
+replace = '''        if (false)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "collective-rerun-tick-not-applied"
+file    = "src/DbspNet.Core/Circuit/StepBoundary.cs"
+find    = '''
+        _applied = -1;
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "collective-combines-an-incomplete-set"
+file    = "src/DbspNet.Core/Circuit/StepBoundary.cs"
+find    = '''        if (dones.Length != processes)'''
+replace = '''        if (dones.Length > processes)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "collective-combines-two-ticks"
+file    = "src/DbspNet.Core/Circuit/StepBoundary.cs"
+find    = '''done.Tick != tick || done'''
+replace = '''done'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "collective-missing-worker-builds"
+file    = "src/DbspNet.Core/Circuit/StepBoundary.cs"
+find    = '''is >= 0 and var missing)'''
+replace = '''is >= 1000 and var missing)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "collective-missing-worker-named-by-local-index"
+file    = "src/DbspNet.Core/Circuit/StepBoundary.cs"
+find    = '''{shape.GlobalId(missing)}'''
+replace = '''{missing}'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "collective-sum-joins-by-global-id"
+file    = "src/DbspNet.Core/Circuit/CircuitBuilder.cs"
+find    = '''reduction.Join(_parallel.Identity.LocalIndex, counter);'''
+replace = '''reduction.Join(_parallel.Identity.GlobalId, counter);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "collective-one-local-worker-has-none"
+file    = "src/DbspNet.Core/Circuit/CircuitBuilder.cs"
+find    = '''
+        ArgumentNullException.ThrowIfNull(counter);
+        if (_parallel is null || _parallel.Workers <= 1)'''
+replace = '''
+        ArgumentNullException.ThrowIfNull(counter);
+        if (_parallel is null || _parallel.Shape.LocalWorkers <= 1)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "collective-sum-reader-holds-the-workers"
+file    = "src/DbspNet.Core/Circuit/CircuitBuilder.cs"
+find    = '''return reduction.Total.Read;'''
+replace = '''return () => reduction.Total.Read();'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.ParallelLatenessOperatorTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "collective-step-applies-nothing"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''            Boundary.Apply(_combiner.Combine(new ReadOnlySpan<TickDone>(in done)));'''
+replace = '''            _combiner.Combine(new ReadOnlySpan<TickDone>(in done));'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ParallelLatenessCheckpointTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "collective-go-brings-no-result"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''
+        Boundary.Apply(go.Previous);
+'''
+replace = '''
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "collective-go-brings-no-clock"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''        if (go.Clock != LogicalTime)'''
+replace = '''        if (false)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "collective-go-for-another-tick-runs"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''        if (go.Tick != TickCount + 1)'''
+replace = '''        if (false)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "collective-failed-apply-does-not-poison"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''
+            // The tick ran, but the replicas may hold different values now.
+            _fault = e;
+'''
+replace = '''
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "collective-faulted-tick-is-applied"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''        Dispatch(_stepJob);
+'''
+replace = '''        Dispatch(_stepJob);
+        var early = Boundary.Fold(-2);
+        Boundary.Apply(new BoundaryResult(-2, early.Partials));
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests|FullyQualifiedName~DbspNet.Tests.Sql.IngestQuarantineTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "late-count-registered-per-replica-query"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''
+                if (first)
+                {
+                    late.AddRange(replicaLate);'''
+replace = '''
+                if (true)
+                {
+                    late.AddRange(replicaLate);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestQuarantineTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "late-count-registered-per-replica-program"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''
+                if (builder.IsFirstReplica)
+                {
+                    late.AddRange(replicaLate);'''
+replace = '''
+                if (true)
+                {
+                    late.AddRange(replicaLate);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.IngestQuarantineTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "release-plan-follows-the-collectives"
+file    = "src/DbspNet.Core/Circuit/StreamRelease.cs"
+find    = '''        else if (t == typeof(ParallelBuildContext) || typeof(IStepBoundaryReduction).IsAssignableFrom(t) || t == typeof(StepBoundary))'''
+replace = '''        else if (false)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.ParallelLatenessOperatorTests"
+expect  = "killed"
+timeout = 60

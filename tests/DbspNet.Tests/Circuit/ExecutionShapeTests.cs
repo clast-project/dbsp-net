@@ -181,9 +181,9 @@ public class ExecutionShapeTests
 
         Assert.Equal([90L, 190L], frontiers.Select(f => f.Value));
 
-        // What Step does between ticks, which a partial circuit refuses.
-        Assert.Single(pc.Reductions).Reduce();
-        Assert.Equal([190L, 190L], frontiers.Select(f => f.Value));
+        // The partial that goes with "done" (StepBoundaryTests combines them over processes).
+        Assert.Equal(CollectiveValue.Of(200), Assert.Single(pc.Boundary.Fold(1).Partials));
+        Assert.Equal([90L, 190L], frontiers.Select(f => f.Value));
     }
 
     [Fact]
