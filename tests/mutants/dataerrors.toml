@@ -332,7 +332,7 @@ id      = "dataerrors-correlated-key-refuses-a-truncating-cast"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "(IsNonRaisingWidening(c.Operand.Type, c.Type) || (c.Operand.Type is SqlTimestampType && c.Type is SqlDateType))"
 replace = "IsNonRaisingWidening(c.Operand.Type, c.Type)"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedExistsTests"
 expect  = "killed"
 
 [[mutant]]

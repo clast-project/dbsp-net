@@ -281,6 +281,9 @@ public class CorrelatedExistsTests
             ],
             $"SELECT cust FROM orders WHERE {(negated ? "NOT " : "")}EXISTS (SELECT 1 FROM evts WHERE CAST(evts.ts AS DATE) = orders.d)");
 
+        // An equality like any other: the one join is with the outer rows, none is with the values they have.
+        Assert.Single(q.Circuit.Operators, o => o.GetType().Name.StartsWith("BlockedJoinOp", StringComparison.Ordinal));
+
         const long MicrosPerDay = 86_400_000_000L;
         const long OneAm = 3_600_000_000L;
         q.Table("orders").Insert(1, new Date32(10));
