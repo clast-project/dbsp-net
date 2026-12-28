@@ -43,8 +43,8 @@ public class SubqueriesWithoutEqualityDuckDbTests
         { "null-to-null", "SELECT g, v, (SELECT COUNT(*) FROM b WHERE b.v IS NOT DISTINCT FROM a.v) AS n FROM a" },
         { "a-filter-of-its-own", "SELECT g, v, (SELECT COUNT(*) FROM b WHERE b.v < a.v AND b.g = 1) AS n FROM a" },
         { "distinct-values", "SELECT g, v, (SELECT COUNT(DISTINCT b.g) FROM b WHERE b.v <= a.v) AS n FROM a" },
-        // The distinct values are not the rows of b any more, by which its side may be spread.
-        { "distinct-values-of-both", "SELECT g, v, (SELECT COUNT(*) FROM (SELECT DISTINCT ABS(b.v - a.v) AS d FROM b) AS u) AS n FROM a" },
+        // The value is not a column of b any more, by which b's rows may be spread.
+        { "grouped-by-a-value-of-both", "SELECT g, v, (SELECT MAX(u.c) FROM (SELECT t.d, COUNT(*) AS c FROM (SELECT ABS(b.v - a.v) AS d FROM b) AS t GROUP BY t.d) AS u) AS n FROM a" },
         { "in-of-a-distinct", "SELECT g, v FROM a WHERE g IN (SELECT DISTINCT b.g FROM b WHERE b.v <= a.v)" },
         { "one-outer-column-twice", "SELECT g, (SELECT COUNT(*) FROM b WHERE b.g < a.g AND b.v <> a.g) AS n FROM a" },
         // It reads the outer row, but not in its WHERE: every row there is with every value.
