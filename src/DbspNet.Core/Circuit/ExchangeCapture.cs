@@ -78,11 +78,11 @@ internal static class ExchangeCapture
     /// <paramref name="raw"/> bytes go beside the rows (in the estimate, not saved); a bucket with no
     /// rows is saved only if there are some.</summary>
     internal static void Save<TKey, TWeight>(
-        IExchangeCoordinator coordinator, int from, int to, int part, IReadOnlyList<KeyValuePair<TKey, TWeight>>? bucket, long estimate,
+        IExchange exchange, int from, int to, int part, IReadOnlyList<KeyValuePair<TKey, TWeight>>? bucket, long estimate,
         long raw = 0)
         where TWeight : struct
     {
-        if (from != Source || ((bucket is null || bucket.Count == 0) && raw == 0) || coordinator.Census is not { } census)
+        if (from != Source || ((bucket is null || bucket.Count == 0) && raw == 0) || exchange.Census is not { } census)
         {
             return;
         }
@@ -91,8 +91,8 @@ internal static class ExchangeCapture
         buffer.SetLength(0);
         using var w = new BinaryWriter(buffer, Encoding.UTF8, leaveOpen: true);
         w.Write((byte)'B');
-        w.Write(coordinator.Id);
-        w.Write(coordinator.Label);
+        w.Write(exchange.Id);
+        w.Write(exchange.Label);
         w.Write(from);
         w.Write(to);
         w.Write(part);
@@ -110,7 +110,7 @@ internal static class ExchangeCapture
             entries++;
             if (!WriteCell(w, kv.Key, out var unknown))
             {
-                Unknown(census.Circuit, coordinator, unknown!);
+                Unknown(census.Circuit, exchange, unknown!);
                 return;
             }
 
@@ -125,7 +125,7 @@ internal static class ExchangeCapture
 
     /// <summary>Save a list of rows with no weights (<c>RangeRankOp</c>'s samples), each as weight 1,
     /// with <paramref name="raw"/> bytes sent beside them.</summary>
-    internal static void SaveRows(IExchangeCoordinator coordinator, int from, int to, List<StructuralRow>? rows, long estimate, long raw)
+    internal static void SaveRows(IExchange exchange, int from, int to, List<StructuralRow>? rows, long estimate, long raw)
     {
         var bucket = new List<KeyValuePair<StructuralRow, long>>(rows?.Count ?? 0);
         foreach (var r in rows ?? [])
@@ -133,7 +133,7 @@ internal static class ExchangeCapture
             bucket.Add(new(r, 1));
         }
 
-        Save(coordinator, from, to, 0, bucket, estimate, raw);
+        Save(exchange, from, to, 0, bucket, estimate, raw);
     }
 
     /// <summary>Driver thread, every worker parked: mark the end of <paramref name="tick"/>.</summary>
@@ -164,14 +164,14 @@ internal static class ExchangeCapture
         }
     }
 
-    private static void Unknown(int circuit, IExchangeCoordinator coordinator, string type)
+    private static void Unknown(int circuit, IExchange exchange, string type)
     {
         var buffer = t_buffer!;
         buffer.SetLength(0);
         using var w = new BinaryWriter(buffer, Encoding.UTF8, leaveOpen: true);
         w.Write((byte)'U');
-        w.Write(coordinator.Id);
-        w.Write(coordinator.Label);
+        w.Write(exchange.Id);
+        w.Write(exchange.Label);
         w.Write(type);
         w.Flush();
         Write(circuit, buffer.GetBuffer().AsSpan(0, (int)buffer.Length));

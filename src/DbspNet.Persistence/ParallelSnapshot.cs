@@ -274,6 +274,9 @@ public static class ParallelSnapshot
         using var gcMode = CheckpointGcMode.Enter();
         ArgumentNullException.ThrowIfNull(circuit);
         ArgumentNullException.ThrowIfNull(fs);
+
+        // Before anything is read: whatever the store holds, a partial circuit cannot restore it.
+        circuit.Shape.RequireWhole("restore a checkpoint");
         await CheckpointCleanup.WaitAsync(fs).ConfigureAwait(false);
 
         // As Snapshot.ReadAsync: the store's files are read as they are now, not through a handle kept on a
@@ -321,7 +324,6 @@ public static class ParallelSnapshot
                 "(the hash partition depends on W); rebuild the circuit with the recorded worker count.");
         }
 
-        circuit.Shape.RequireWhole("restore a checkpoint");
         var replicas = circuit.Replicas;
 
         // Validate every worker before restoring any, so a mismatch leaves the circuit untouched.

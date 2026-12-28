@@ -8,7 +8,7 @@ internal enum StepFaultPoint
     /// <summary>Before an operator steps.</summary>
     BeforeOperator,
 
-    /// <summary>Inside an exchange, after this worker published its buckets and before it waits for
+    /// <summary>Inside an exchange, after this worker sent its buckets and before it waits for
     /// its peers'.</summary>
     InExchange,
 
@@ -24,7 +24,7 @@ internal enum StepFaultPoint
 
 /// <summary>
 /// Fault injection for the fail-stop tests (docs/design-robustness.md, Phase 3): every step calls
-/// <see cref="Hook"/> before each operator, and every exchange between publishing and waiting, with
+/// <see cref="Hook"/> before each operator, and every exchange between sending and waiting, with
 /// the circuit (a replica, for a parallel program) and the operator's index. A test throws from it, or
 /// blocks in it (a stuck worker, for the hang watch), or throws <see cref="SkipRest"/> (a worker that
 /// skips a rendezvous its peers wait at: a deadlock).
