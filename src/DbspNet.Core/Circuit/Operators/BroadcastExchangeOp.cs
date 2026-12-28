@@ -33,6 +33,7 @@ internal sealed class BroadcastExchangeOp<TRow, TWeight> : IOperator
     private readonly Stream<ZSet<TRow, TWeight>> _output;
     private readonly ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>> _coordinator;
     private readonly int _worker;
+    private readonly int _slot; // this worker's StepProfiler slot
     private readonly int _workers;
     private readonly CancellationToken _abort;
 
@@ -40,13 +41,14 @@ internal sealed class BroadcastExchangeOp<TRow, TWeight> : IOperator
         Stream<ZSet<TRow, TWeight>> input,
         Stream<ZSet<TRow, TWeight>> output,
         ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>> coordinator,
-        int worker,
+        WorkerIdentity worker,
         CancellationToken abort)
     {
         _input = input;
         _output = output;
         _coordinator = coordinator;
-        _worker = worker;
+        _worker = worker.GlobalId;
+        _slot = worker.LocalIndex;
         _workers = coordinator.Workers;
         _abort = abort;
     }
@@ -79,7 +81,7 @@ internal sealed class BroadcastExchangeOp<TRow, TWeight> : IOperator
         if (profile)
         {
             var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordSplit(_worker, t1 - t0, shard!.Count);
+            StepProfiler.RecordSplit(_slot, t1 - t0, shard!.Count);
             t0 = t1;
         }
 
@@ -88,7 +90,7 @@ internal sealed class BroadcastExchangeOp<TRow, TWeight> : IOperator
         if (profile)
         {
             var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordWait(_worker, t2 - t0);
+            StepProfiler.RecordWait(_slot, t2 - t0);
             t0 = t2;
         }
 
@@ -119,7 +121,7 @@ internal sealed class BroadcastExchangeOp<TRow, TWeight> : IOperator
         if (profile)
         {
             var t3 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordGather(_worker, t3 - t0, gatherRows);
+            StepProfiler.RecordGather(_slot, t3 - t0, gatherRows);
         }
     }
 }

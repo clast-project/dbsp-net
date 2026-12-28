@@ -997,6 +997,15 @@ replace = "        if (plan.EmptyValue is null || true)\n        {\n            
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
 expect  = "killed"
 
+# The merged key of a FULL JOIN ... USING is NULL where a kept row's own key is.
+[[mutant]]
+id      = "full-join-using-key-not-null"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "var mergedType = equi[i].KeyType;"
+replace = "var mergedType = equi[i].KeyType.WithNullable(false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FullJoinUsingNullKeyTests"
+expect  = "killed"
+
 # A LIMIT over the correlation is refused with its own message.
 [[mutant]]
 id      = "correlated-limit-not-refused"
@@ -1956,8 +1965,8 @@ expect  = "killed"
 [[mutant]]
 id      = "parallel-step-unwraps-at-one-worker"
 file    = "src/DbspNet.Sql/Compiler/ParallelStepErrors.cs"
-find    = "catch (AggregateException e) when (circuit.Workers > 1 && e.InnerExceptions"
-replace = "catch (AggregateException e) when (circuit.Workers > 0 && e.InnerExceptions"
+find    = "catch (AggregateException e) when (circuit.Shape.LocalWorkers > 1 && e.InnerExceptions"
+replace = "catch (AggregateException e) when (circuit.Shape.LocalWorkers > 0 && e.InnerExceptions"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelStepErrorTests"
 expect  = "killed"
 

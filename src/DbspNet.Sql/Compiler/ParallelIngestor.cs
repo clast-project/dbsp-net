@@ -14,6 +14,10 @@ namespace DbspNet.Sql.Compiler;
 /// </summary>
 internal interface ITableIngestor
 {
+    /// <summary>Throw unless this process hosts every worker; asked before the rows are checked, since a row the check
+    /// rejects is never pushed.</summary>
+    void RequireWhole();
+
     /// <summary>Push a batch of raw boundary rows, sharded across the replicas.</summary>
     void Push(IReadOnlyList<(object?[] Values, long Weight)> raw);
 
@@ -76,16 +80,19 @@ internal sealed class ParallelIngestor<TRow> : ITableIngestor
         _schema = schema;
         _factory = factory;
         _partition = partition;
-        _handles = new InputHandle<ZSet<TRow, Z64>>[_workers];
-        for (var w = 0; w < _workers; w++)
+        _handles = new InputHandle<ZSet<TRow, Z64>>[circuit.Shape.LocalWorkers];
+        for (var w = 0; w < _handles.Length; w++)
         {
-            _handles[w] = circuit.WorkerInput<ZSet<TRow, Z64>>(name, w);
+            _handles[w] = circuit.WorkerInput<ZSet<TRow, Z64>>(name, circuit.Shape.GlobalId(w));
         }
     }
+
+    public void RequireWhole() => _circuit.Shape.RequireWhole("push an input");
 
     public void Push(IReadOnlyList<(object?[] Values, long Weight)> raw)
     {
         ArgumentNullException.ThrowIfNull(raw);
+        RequireWhole();
         var n = raw.Count;
         if (n == 0)
         {
@@ -103,6 +110,7 @@ internal sealed class ParallelIngestor<TRow> : ITableIngestor
 
     public void PushOne(object?[] values, long weight)
     {
+        RequireWhole();
         var row = Encode(values);
         var shard = NonNegativeShard(_partition(row));
         var builder = new ZSetBuilder<TRow, Z64>(1);

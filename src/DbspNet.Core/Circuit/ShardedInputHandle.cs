@@ -23,17 +23,26 @@ public sealed class ShardedInputHandle<TKey, TWeight>
     where TKey : notnull
     where TWeight : struct, IZRing<TWeight>
 {
+    private readonly ExecutionShape _shape;
     private readonly InputHandle<ZSet<TKey, TWeight>>[] _shards;
     private readonly Func<TKey, int> _partition;
 
-    internal ShardedInputHandle(InputHandle<ZSet<TKey, TWeight>>[] shards, Func<TKey, int> partition)
+    internal ShardedInputHandle(ExecutionShape shape, InputHandle<ZSet<TKey, TWeight>>[] shards, Func<TKey, int> partition)
     {
+        _shape = shape;
         _shards = shards;
         _partition = partition;
     }
 
     /// <summary>The replica count <c>W</c> this input is split across.</summary>
-    public int Workers => _shards.Length;
+    public int Workers => _shape.Workers;
+
+    /// <summary>The workers in this process: how many threads to split a large input over.</summary>
+    internal int LocalWorkers => _shape.LocalWorkers;
+
+    /// <summary>Throw unless this process hosts every worker. An input that checks its rows first asks before it does:
+    /// a row the check rejects never reaches <see cref="Push"/>.</summary>
+    internal void RequireWhole() => _shape.RequireWhole("push an input");
 
     /// <summary>Drop every value queued on any replica since the last step
     /// (<see cref="InputHandle{T}.Discard"/>).</summary>
@@ -52,7 +61,8 @@ public sealed class ShardedInputHandle<TKey, TWeight>
     public void Push(ZSet<TKey, TWeight> delta)
     {
         ArgumentNullException.ThrowIfNull(delta);
-        var workers = _shards.Length;
+        RequireWhole();
+        var workers = _shape.Workers;
         if (workers == 1)
         {
             _shards[0].Push(delta);
@@ -108,7 +118,8 @@ public sealed class ShardedInputHandle<TKey, TWeight>
             throw new ArgumentOutOfRangeException(nameof(count));
         }
 
-        var workers = _shards.Length;
+        RequireWhole();
+        var workers = _shape.Workers;
         if (workers == 1 || count < ParallelSplitThreshold)
         {
             var b = new ZSetBuilder<TKey, TWeight>(count);
@@ -122,7 +133,7 @@ public sealed class ShardedInputHandle<TKey, TWeight>
         }
 
         var target = new int[count];
-        var options = new ParallelOptions { MaxDegreeOfParallelism = workers };
+        var options = new ParallelOptions { MaxDegreeOfParallelism = _shape.LocalWorkers };
         Parallel.ForEach(
             System.Collections.Concurrent.Partitioner.Create(0, count, Math.Max(4096, count / (workers * 4))),
             options,
