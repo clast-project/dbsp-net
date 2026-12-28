@@ -1449,7 +1449,7 @@ public class BlockedDeltaTests
         Assert.True(input.IsExternal);
         var buckets = new IReadOnlyList<KeyValuePair<StructuralRow, Z64>>?[4];
 
-        var rows = DbspNet.Core.Circuit.Operators.ExchangeBuckets.SplitSpilling(input, buckets, static row => (int)row[0]! % 4);
+        var rows = DbspNet.Core.Circuit.Operators.ExchangeBuckets.SplitSpilling(input, buckets, static row => (int)row[0]! % 4, buckets.Length);
 
         Assert.Equal(400, rows);
         var sum = ZSet.Empty<StructuralRow, Z64>();

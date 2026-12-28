@@ -57,10 +57,10 @@ public sealed class ParallelCircuit : IDisposable
     // the dump, or its exception, cannot be allocated. Blocked workers free nothing, so a retry might never succeed.
     private readonly List<int> _leaving;
     private readonly DbspHangException _hangWithoutDump;
-    private readonly IReadOnlyList<IExchangeCoordinator> _coordinators;
+    private readonly IReadOnlyList<IExchange> _exchanges;
 
     /// <summary>The build's exchanges, by id (tests).</summary>
-    internal IReadOnlyList<IExchangeCoordinator> Coordinators => _coordinators;
+    internal IReadOnlyList<IExchange> Exchanges => _exchanges;
     private readonly IStepBoundaryReduction[] _reductions;
 
     /// <summary>The build's step-boundary reductions, in build order (tests).</summary>
@@ -100,13 +100,13 @@ public sealed class ParallelCircuit : IDisposable
     private ParallelCircuit(
         ExecutionShape shape,
         RootCircuit[] replicas,
-        IReadOnlyList<IExchangeCoordinator> coordinators,
+        IReadOnlyList<IExchange> exchanges,
         IStepBoundaryReduction[] reductions,
         CancellationTokenSource abort)
     {
         Shape = shape;
         _replicas = replicas;
-        _coordinators = coordinators;
+        _exchanges = exchanges;
         _reductions = reductions;
         _abort = abort;
         _stepErrors = new Exception?[replicas.Length];
@@ -127,7 +127,7 @@ public sealed class ParallelCircuit : IDisposable
         if (ExchangeCensus.Enabled)
         {
             _census = ExchangeCensus.NextCircuit();
-            ExchangeCensus.BeginCircuit(_census, shape.Workers, coordinators, replicas[0].Operators);
+            ExchangeCensus.BeginCircuit(_census, shape.Workers, exchanges, replicas[0].Operators);
         }
 
         if (replicas.Length == 1)
@@ -191,20 +191,20 @@ public sealed class ParallelCircuit : IDisposable
         ArgumentNullException.ThrowIfNull(shape);
         ArgumentNullException.ThrowIfNull(configure);
 
-        // One coordinator registry and one abort signal shared across replicas;
+        // One exchange registry and one abort signal shared across replicas;
         // the per-replica context carries the worker id. Replicas are built
         // sequentially so the registry fills without locking.
-        var coordinators = new List<IExchangeCoordinator>();
+        var exchanges = new List<IExchange>();
         var reductions = new List<IStepBoundaryReduction>();
         var abort = new CancellationTokenSource();
         var replicas = new RootCircuit[shape.LocalWorkers];
         for (var i = 0; i < replicas.Length; i++)
         {
-            var context = new ParallelBuildContext(shape, i, coordinators, abort.Token, reductions);
+            var context = new ParallelBuildContext(shape, i, exchanges, abort.Token, reductions);
             replicas[i] = RootCircuit.Build(configure, context);
         }
 
-        return new ParallelCircuit(shape, replicas, coordinators, reductions.ToArray(), abort);
+        return new ParallelCircuit(shape, replicas, exchanges, reductions.ToArray(), abort);
     }
 
     /// <summary>The number of workers <c>W</c> the circuit's rows are partitioned over.</summary>
@@ -438,7 +438,7 @@ public sealed class ParallelCircuit : IDisposable
 
         if (ExchangeCensus.Enabled)
         {
-            ExchangeCensus.EndTick(_census, _replicas[0].TickCount, _coordinators);
+            ExchangeCensus.EndTick(_census, _replicas[0].TickCount, _exchanges);
         }
 
         // Every worker is parked between "done" and the next "go": combine the replicas' step-boundary
@@ -1056,11 +1056,11 @@ public sealed class ParallelCircuit : IDisposable
         }
 
         // Threads are joined (or never started, for W == 1), so no worker but an abandoned one can be
-        // inside an exchange; safe to release the coordinators and abort signal (an abandoned worker's
+        // inside an exchange; safe to release the exchanges and abort signal (an abandoned worker's
         // next wait throws, and it exits).
-        foreach (var coordinator in _coordinators)
+        foreach (var exchange in _exchanges)
         {
-            coordinator.Dispose();
+            exchange.Dispose();
         }
 
         _abort.Dispose();

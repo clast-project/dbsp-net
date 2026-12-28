@@ -68,12 +68,31 @@ public class ExecutionShapeTests
         return ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
     }
 
-    private static object? Field(IOperator op, string name) =>
-        op.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(op);
+    // The exchange ports an operator holds (a range rank holds three).
+    private static IExchangePort[] Ports(IOperator op) =>
+        [.. op.GetType().GetFields(BindingFlags.Instance | BindingFlags.NonPublic).Select(f => f.GetValue(op)).OfType<IExchangePort>()];
 
-    // An operator, with the global worker id and count it was built for if it exchanges.
+    // An operator, with the exchanges it takes part in, and the global worker id and count it does so as.
     private static string[] Describe(RootCircuit replica) =>
-        [.. replica.Operators.Select(o => $"{o.GetType()} worker={Field(o, "_worker")} of {Field(o, "_workers")}")];
+        [.. replica.Operators.Select(o =>
+            $"{o.GetType()} {string.Join(",", Ports(o).Select(p => $"{p.Exchange.Id}:{p.Exchange.Label} worker={p.Worker.GlobalId} of {p.Workers}"))}")];
+
+    // Every exchange of the circuit is reached through a port, as the local worker it was built for.
+    private static void AssertPorts(ParallelCircuit circuit, int localIndex)
+    {
+        var ports = circuit.Replicas[localIndex].Operators.SelectMany(Ports).ToArray();
+        Assert.Equal(circuit.Exchanges.Select(e => e.Id), ports.Select(p => p.Exchange.Id).Order());
+        Assert.All(ports, p => Assert.Equal(localIndex, p.Worker.LocalIndex));
+
+        // An exchange operator records in the profiler's slot of its local index.
+        foreach (var op in circuit.Replicas[localIndex].Operators)
+        {
+            if (op.GetType().GetField("_slot", BindingFlags.Instance | BindingFlags.NonPublic) is { } slot)
+            {
+                Assert.Equal(localIndex, slot.GetValue(op));
+            }
+        }
+    }
 
     [Theory]
     [MemberData(nameof(Queries))]
@@ -89,15 +108,12 @@ public class ExecutionShapeTests
             {
                 Assert.Equal(Describe(whole.Circuit.Replicas[ids[i]]), Describe(part.Circuit.Replicas[i]));
                 Assert.Equal(ids[i], part.Circuit.Progress[i].Worker);
-                foreach (var op in part.Circuit.Replicas[i].Operators.Where(o => Field(o, "_slot") is not null))
-                {
-                    Assert.Equal(i, Field(op, "_slot"));
-                }
+                AssertPorts(part.Circuit, i);
             }
 
             // Recorded once, while building the first local replica, whichever worker that is.
             Assert.Equal(whole.ReshardSpecs.Keys.Order(), part.ReshardSpecs.Keys.Order());
-            Assert.Equal(whole.Circuit.Coordinators.Select(c => c.Label), part.Circuit.Coordinators.Select(c => c.Label));
+            Assert.Equal(whole.Circuit.Exchanges.Select(c => c.Label), part.Circuit.Exchanges.Select(c => c.Label));
         }
     }
 
@@ -118,6 +134,7 @@ public class ExecutionShapeTests
             for (var i = 0; i < ids.Length; i++)
             {
                 Assert.Equal(Describe(whole!.Circuit.Replicas[ids[i]]), Describe(part.Circuit.Replicas[i]));
+                AssertPorts(part.Circuit, i);
             }
         }
     }
