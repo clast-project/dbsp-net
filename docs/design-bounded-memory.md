@@ -1251,6 +1251,12 @@ every run.
   counter would keep a dropped program's bytes, and every later program in the process would run
   over budget.
 - **`SpillSettings`** holds the knob, the first of §5.5's.
+- **The queue is summed on the way** (2026-12-28, #184). It took every change as it came, so rows that come and go in a small
+  partition left all their changes there until the next flush, and a partition that had emptied read them all with the next
+  change to it. Equal rows are now summed when the partition empties, and when its queue has doubled since it was last summed
+  (and has more than 64 entries). So it holds at most about twice what is left, at a constant cost for each change. Sums are
+  exact (#55): one past a `long` stays in parts. What is taken out of the queue, and a partition that leaves the cache, leave
+  the estimate too (`OrderedPartitionStoreTests`).
 
 **Tests.** `WindowWriteBackBudgetTests` covers LAG, RANK and a framed SUM OVER, with small and
 large partitions:

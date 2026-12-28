@@ -231,4 +231,155 @@ public class OrderedPartitionStoreTests
 
         Assert.True(promoteAt > 40 || store.LargePartitions > 0, "no partition was promoted");
     }
+
+    private static OrderedPartitionStore Cold() => new(
+        BlockSchema.TryCreate(Schema.Empty, RowSchema)!,
+        row => (long)row[0]!,
+        StructuralRowComparer.Instance,
+        new CountSum(),
+        coldFormat: BlockSchema.TryCreate(KeySchema, RowSchema));
+
+    private static StructuralRow Row(long v, int p) => new(v, null, p);
+
+    // Rows v < `rows` of partition p, with this weight, as a step.
+    private static void Tick(OrderedPartitionStore store, int p, int rows, long weight)
+    {
+        store.Integrate([.. Enumerable.Range(0, rows).Select(v => (new StructuralRow(p), Row(v, p), weight))]);
+        store.EndTick();
+    }
+
+    /// <summary>What a partition's rows changed by waits for a checkpoint to write it, and without one for ever. Rows that come and
+    /// go are nothing once the partition is empty, however few they are, and nothing is counted for them.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    [InlineData(100)]
+    public void APartitionThatEmpties_LeavesNothing(int rows)
+    {
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        for (var cycle = 0; cycle < 50; cycle++)
+        {
+            Tick(store, cycle, rows, 1);
+            Assert.Equal(rows, store.Entries);
+            Assert.True(store.CacheBytes > 0);
+            Tick(store, cycle, rows, -1);
+            Assert.Equal((0, 0), (store.Entries, store.CacheBytes));
+        }
+    }
+
+    /// <summary>One that keeps a row holds at most twice what is left, or a few.</summary>
+    [Fact]
+    public void APartitionThatKeepsARow_HoldsFewChanges()
+    {
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        store.Integrate([(new StructuralRow(0), Row(100, 0), 1)]);
+        long most = 0, bytes = 0;
+        for (var cycle = 0; cycle < 500; cycle++)
+        {
+            foreach (var weight in new[] { 1, -1 })
+            {
+                Tick(store, 0, 8, weight);
+                most = Math.Max(most, store.Entries);
+                bytes = Math.Max(bytes, store.CacheBytes);
+            }
+        }
+
+        Assert.InRange(most, 9, 64);
+        Assert.InRange(bytes, 1, 20_000);
+        store.DropCache();
+        Assert.Equal((1, 0), (store.Entries, store.CacheBytes));
+        Assert.Equal([(Row(100, 0), 1L, 100L)], store.Read(new StructuralRow(0), long.MinValue, long.MaxValue, false, out _));
+    }
+
+    /// <summary>Once the record has the rows, the queue is the difference to it: a deletion for each while they are gone.</summary>
+    [Fact]
+    public void AfterAFlush_TheQueueIsTheDifferenceToTheRecord()
+    {
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        Tick(store, 0, 8, 1);
+        store.DropCache();
+        Assert.Equal((8, 0), (store.Entries, store.CacheBytes));
+        for (var cycle = 0; cycle < 50; cycle++)
+        {
+            Tick(store, 0, 8, -1);
+            Assert.Equal(16, store.Entries);
+            Assert.Empty(store.Read(new StructuralRow(0), long.MinValue, long.MaxValue, false, out _));
+            Tick(store, 0, 8, 1);
+            Assert.InRange(store.Entries, 8, 8 + 64);
+            Assert.InRange(store.CacheBytes, 1, 20_000);
+        }
+
+        store.DropCache();
+        Assert.Equal(0, store.CacheBytes);
+        Assert.Equal(8, store.Read(new StructuralRow(0), long.MinValue, long.MaxValue, false, out _).Count);
+    }
+
+    /// <summary>A partition that grows into chunks is counted in the cache no more.</summary>
+    [Fact]
+    public void APartitionThatLeavesForChunks_IsCountedNoMore()
+    {
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        for (var v = 0; v < 40; v++)
+        {
+            store.Integrate([.. Enumerable.Range(0, 500).Select(i => (new StructuralRow(0), Row((v * 500) + i, 0), 1L))]);
+            store.Read(new StructuralRow(0), 0, 1, false, out _);
+        }
+
+        Assert.Equal((0, 0L), (store.SmallManaged.Partitions, store.CacheBytes));
+        Assert.Equal(20_000, store.Entries);
+    }
+
+    /// <summary>A partition loaded from its record and a queue that was summed on the way has the model's rows.</summary>
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(2, 1)]
+    [InlineData(3, long.MaxValue / 3)]
+    public void AQueueSummedOnTheWay_IsTheModelsRows(int seed, long unit)
+    {
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var rnd = new Random(seed);
+        var store = Cold();
+        var model = new[] { new Dictionary<StructuralRow, long>(), new Dictionary<StructuralRow, long>() };
+        for (var batch = 0; batch < 600; batch++)
+        {
+            var changes = new List<(StructuralRow Key, StructuralRow Row, long Weight)>();
+            foreach (var p in new[] { 0, 1 })
+            {
+                foreach (var v in Enumerable.Range(0, 100).OrderBy(_ => rnd.Next()).Take(rnd.Next(1, 9)))
+                {
+                    var row = Row(v, p);
+                    var had = model[p].GetValueOrDefault(row);
+                    var has = rnd.Next(3) == 0 ? 0 : unit * rnd.Next(1, 4);
+                    if (has != had)
+                    {
+                        changes.Add((new StructuralRow(p), row, has - had));
+                        model[p][row] = has;
+                    }
+                }
+            }
+
+            store.Integrate(changes);
+            store.EndTick();
+            if (rnd.Next(5) == 0)
+            {
+                store.DropCache();
+            }
+
+            if (rnd.Next(100) == 0)
+            {
+                store.Freeze();
+            }
+
+            foreach (var p in new[] { 0, 1 })
+            {
+                Assert.Equal(
+                    model[p].Where(m => m.Value != 0).Select(m => (m.Key, m.Value)).OrderBy(m => m.Key, StructuralRowComparer.Instance),
+                    store.Read(new StructuralRow(p), long.MinValue, long.MaxValue, false, out _).Select(r => (r.Row, r.Weight)));
+            }
+        }
+    }
 }
