@@ -2482,8 +2482,32 @@ expect  = "killed"
 [[mutant]]
 id      = "domain-holds-the-values-of-dropped-rows"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = '''plan = FilterFirst(plan, scalarConjuncts, outer);'''
-replace = '''_ = FilterFirst(plan, [.. scalarConjuncts], outer);'''
+find    = '''plan = FilterFirst(plan, scalarConjuncts, temporalBounds, outer);'''
+replace = '''_ = FilterFirst(plan, [.. scalarConjuncts], [.. temporalBounds], outer);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-holds-the-values-of-expired-rows"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''plan = FilterFirst(plan, scalarConjuncts, temporalBounds, outer);'''
+replace = '''plan = FilterFirst(plan, scalarConjuncts, [], outer);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-time-that-may-raise-goes-first"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''temporalBounds.FindAll(b => CannotRaiseForAnyOuterRow(b.TimeKey));'''
+replace = '''temporalBounds.FindAll(_ => true);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-subquery-of-a-simple-case-twice"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''exists.Distinct().ToDictionary(x => x, _ => default(BooleanSubqueryBinding)!),'''
+replace = '''exists.ToDictionary(x => x, _ => default(BooleanSubqueryBinding)!),'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
 expect  = "killed"
 
