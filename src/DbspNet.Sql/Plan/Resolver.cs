@@ -2965,11 +2965,11 @@ public sealed class Resolver
 
         var joinPlan = new JoinPlan(left, right, join.Type, equi, Residual: null, joinOutputSchema);
 
-        // INNER and LEFT keep the (non-null) left copy of each shared column;
-        // RIGHT keeps the (non-null) right copy. FULL has no non-null side, so
-        // each shared column merges via COALESCE(left, right) — at least one
-        // side is non-null for any output row (the join key is present on the
-        // preserved side).
+        // INNER and LEFT keep the left copy of each shared column; RIGHT keeps
+        // the right copy. In FULL either side may be the padded one, so each
+        // shared column merges via COALESCE(left, right). It is NULL for a
+        // preserved row whose own key is NULL, so it is nullable when either
+        // side's column is, as KeyType is.
         var takeLeftForMerged = join.Type != JoinType.RightOuter;
         var mergedLeft = new HashSet<int>(usingLeftIdx);
         var mergedRight = new HashSet<int>(usingRightCombinedIdx);
@@ -2988,7 +2988,7 @@ public sealed class Resolver
             {
                 var leftCol = joinOutputSchema[usingLeftIdx[i]];
                 var rightCol = joinOutputSchema[usingRightCombinedIdx[i]];
-                var mergedType = equi[i].KeyType.WithNullable(false);
+                var mergedType = equi[i].KeyType;
                 var coalesce = new ResolvedFunctionCall(
                     "coalesce",
                     new ResolvedExpression[]

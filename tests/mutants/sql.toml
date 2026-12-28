@@ -1006,6 +1006,15 @@ replace = "        var values = PlanToCircuit.EmptySetRow(aggregate);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
 expect  = "killed"
 
+# The merged key of a FULL JOIN ... USING is NULL where a kept row's own key is.
+[[mutant]]
+id      = "full-join-using-key-not-null"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "var mergedType = equi[i].KeyType;"
+replace = "var mergedType = equi[i].KeyType.WithNullable(false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.FullJoinUsingNullKeyTests"
+expect  = "killed"
+
 # A LIMIT over the correlation is refused with its own message.
 [[mutant]]
 id      = "correlated-limit-not-refused"
