@@ -154,10 +154,26 @@ public class ExecutionShapeTests
     [Fact]
     public void PortsAreNamedByGlobalId()
     {
-        using var whole = ParallelCircuit.Build(ExecutionShape.Partial(4, 1, 3), b => b.ZSetInput<int, Z64>("in"));
-        Assert.NotNull(whole.WorkerInput<ZSet<int, Z64>>("in", 3));
-        Assert.Throws<NotSupportedException>(() => whole.WorkerInput<ZSet<int, Z64>>("in", 0));
-        Assert.Throws<ArgumentOutOfRangeException>(() => whole.WorkerInput<ZSet<int, Z64>>("in", 4));
+        using var pc = ParallelCircuit.Build(ExecutionShape.Partial(4, 1, 2, 3), b =>
+            b.Output(b.Input(0, (x, y) => x + y, "in").Stream, "out"));
+        for (var w = 1; w < 4; w++)
+        {
+            pc.WorkerInput<int>("in", w).Push(w);
+        }
+
+        foreach (var replica in pc.Replicas)
+        {
+            replica.Step();
+        }
+
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.Equal(i + 1, ((OutputHandle<int>)pc.Replicas[i].FindNamedPort("out")!).Current);
+            Assert.Equal(i + 1, pc.WorkerOutput<int>("out", i + 1).Current);
+        }
+
+        Assert.Throws<NotSupportedException>(() => pc.WorkerInput<int>("in", 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => pc.WorkerInput<int>("in", 4));
     }
 
     [Fact]
