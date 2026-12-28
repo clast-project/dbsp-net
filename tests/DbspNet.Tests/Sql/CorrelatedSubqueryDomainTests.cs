@@ -287,6 +287,62 @@ public class CorrelatedSubqueryDomainTests
         Assert.Contains(q.Outputs["o"].CurrentView, r => r.Value.Value == 1 && Convert.ToInt64(r.Key[2], System.Globalization.CultureInfo.InvariantCulture) == value);
     }
 
+    /// <summary>Of two tables that only the outer row links, each keeps its own conditions, also the one that is joined second.</summary>
+    [Theory]
+    [InlineData("c.g = a.g AND b.v = c.v - a.v AND b.g > 0", 22)]
+    [InlineData("c.g = a.g AND b.v = c.v - a.v AND b.g < 2", 2)]
+    [InlineData("b.g = a.g AND c.v = b.v - a.v AND c.g > 0", 11)]
+    public void OfTwoTables_EachKeepsItsOwnConditions(string where, long value)
+    {
+        var q = Compile($"SELECT a.g, (SELECT SUM(10 * b.g + c.v) FROM b, b AS c WHERE {where}) AS s FROM a");
+        q.Table("a").Insert(1, 1);
+        foreach (var (g, v) in new[] { (1, 2), (0, 1), (2, 1) })
+        {
+            q.Table("b").Insert(g, v);
+        }
+
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Outputs["o"].CurrentView, 1, value));
+    }
+
+    /// <summary>An outer NULL is a value of the domain like any other: two sides that both read it meet at it.</summary>
+    [Fact]
+    public void TwoSidesThatReadANull_MeetAtIt()
+    {
+        var q = Compile(
+            "SELECT g, v, (SELECT COUNT(*) FROM (SELECT b.v FROM b WHERE b.g = a.g AND (a.v IS NULL OR b.v <> a.v)) AS p "
+            + "JOIN (SELECT b.v FROM b WHERE b.g = a.g) AS q ON p.v = q.v) AS n FROM a");
+        q.Table("a").Insert(1, null);
+        q.Table("a").Insert(1, 5);
+        q.Table("b").Insert(1, 5);
+        q.Table("b").Insert(1, 6);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Outputs["o"].CurrentView, 1, null, 2L));
+        Assert.Equal(1, WeightOf(q.Outputs["o"].CurrentView, 1, 5, 1L));
+    }
+
+    /// <summary>What only the innermost of three levels reads is the outermost row's column there too.</summary>
+    [Fact]
+    public void TheInnermostOfThreeLevels_ReadsTheOutermostRow()
+    {
+        var q = Compile(
+            "SELECT g, v FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.g = a.g AND EXISTS (SELECT 1 FROM b AS c WHERE c.g = b.v "
+            + "AND EXISTS (SELECT 1 FROM b AS d WHERE d.v = a.v + 1)))");
+        foreach (var v in new[] { 1, 3, 4 })
+        {
+            q.Table("a").Insert(1, v);
+        }
+
+        foreach (var (g, v) in new[] { (1, 2), (2, 0), (5, 4) })
+        {
+            q.Table("b").Insert(g, v);
+        }
+
+        q.Step();
+        Assert.Equal((1, 1, 0), (
+            WeightOf(q.Outputs["o"].CurrentView, 1, 1), WeightOf(q.Outputs["o"].CurrentView, 1, 3), WeightOf(q.Outputs["o"].CurrentView, 1, 4)));
+    }
+
     /// <summary>A simple CASE has its operand once for each WHEN: a subquery in it is still one.</summary>
     [Theory]
     [InlineData("SUM(CASE EXISTS (SELECT 1 FROM b AS c WHERE c.g = b.v) WHEN TRUE THEN b.v WHEN FALSE THEN 0 END)", 2)]

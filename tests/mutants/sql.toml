@@ -2554,7 +2554,7 @@ id      = "domain-two-sides-do-not-match-a-null"
 file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
 find    = '''                AllowNullKeys: true);'''
 replace = '''                AllowNullKeys: false);'''
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
 expect  = "killed"
 
 [[mutant]]
@@ -2574,7 +2574,7 @@ id      = "domain-reads-further-out-not-moved"
 file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
 find    = '''reads ? Push(sj.Subquery) : _farther.Of(sj.Subquery),'''
 replace = '''reads ? Push(sj.Subquery) : sj.Subquery,'''
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
 expect  = "killed"
 
 [[mutant]]
@@ -2614,7 +2614,7 @@ id      = "domain-tables-joined-side-by-side-stay-swapped"
 file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
 find    = '''.. Enumerable.Range(w + rightCount, leftCount), .. Enumerable.Range(w, rightCount)]);'''
 replace = '''.. Enumerable.Range(w, rightCount), .. Enumerable.Range(w + rightCount, leftCount)]);'''
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
 expect  = "killed"
 
 [[mutant]]
@@ -2622,7 +2622,7 @@ id      = "domain-second-tables-own-conditions-lost"
 file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
 find    = '''var filtered = own.Count == 0 ? other : new FilterPlan(other, ExpressionRewriter.AndAll([.. own.Select(alone)]));'''
 replace = '''var filtered = other;'''
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
 expect  = "killed"
 
 [[mutant]]
