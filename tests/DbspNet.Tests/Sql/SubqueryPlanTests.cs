@@ -44,6 +44,7 @@ public class SubqueryPlanTests
     // Evaluated for the values the outer rows have.
     [InlineData("SELECT b.v FROM b WHERE EXISTS (SELECT 1 FROM (@) AS q WHERE q.v = b.v AND q.v < b.k)")]
     [InlineData("SELECT (SELECT MAX(v) FROM (@) AS q WHERE q.v = b.k AND q.v < b.v) AS v, COUNT(*) AS n FROM b GROUP BY 1")]
+    [InlineData("SELECT v FROM a WHERE a.v > (SELECT SUM(b.v + (SELECT MAX(v) FROM (@) AS q WHERE q.v = b.k)) FROM b WHERE b.k = a.v)")]
     public void ANestedSubquery_IsResolvedOnce(string level)
     {
         Bytes(6);

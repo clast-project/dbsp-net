@@ -1431,7 +1431,7 @@ expect  = "killed"
 [[mutant]]
 id      = "per-row-subquery-in-having-not-laid"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "AddAggregateArguments(stmt.Having, perRow);"
+find    = "AddAggregateArguments(stmt.Having, arguments);"
 replace = "AddAggregateArguments(stmt.Having, []);"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.SubqueriesPerRowDuckDbTests"
 expect  = "killed"
@@ -2586,6 +2586,47 @@ id      = "domain-refusal-names-a-column-of-the-branch-before"
 file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
 find    = '''_reader = around;'''
 replace = '''_ = around;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-now-without-the-outer-values"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = ''', Schema = Widen(t.Schema) });'''
+replace = ''' });'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+# An aggregate is that of the nearest query its argument reads: a subquery's result is no read, what the subquery reads is.
+[[mutant]]
+id      = "aggregate-reads-a-subquerys-result"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''.Where(i => i < own)'''
+replace = '''.Where(i => i < own || perRow is not null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "aggregate-does-not-read-what-its-subquery-does"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''.Concat(perRow?.Reads.GetValueOrDefault(e) ?? []).ToList();'''
+replace = '''.ToList();'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "aggregate-does-not-read-the-left-of-an-in"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''reads.UnionWith(ExpressionRewriter.CollectColumnIndices(probe));'''
+replace = '''_ = probe;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "aggregate-does-not-read-the-outer-left-of-an-in"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''reads.UnionWith(ExpressionRewriter.CollectCorrelationIndices(probe).Select(i => scope.Local.Count + i));'''
+replace = '''_ = probe;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
 expect  = "killed"
 
