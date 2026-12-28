@@ -72,10 +72,14 @@ public class ExecutionShapeTests
     private static IExchangePort[] Ports(IOperator op) =>
         [.. op.GetType().GetFields(BindingFlags.Instance | BindingFlags.NonPublic).Select(f => f.GetValue(op)).OfType<IExchangePort>()];
 
+    // The worker id and count an operator keeps for itself, besides its ports' (a range rank's range is its worker's).
+    private static string Own(IOperator op) => string.Join(",", new[] { "_worker", "_workers" }.Select(name =>
+        op.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(op)));
+
     // An operator, with the exchanges it takes part in, and the global worker id and count it does so as.
     private static string[] Describe(RootCircuit replica) =>
         [.. replica.Operators.Select(o =>
-            $"{o.GetType()} {string.Join(",", Ports(o).Select(p => $"{p.Exchange.Id}:{p.Exchange.Label} worker={p.Worker.GlobalId} of {p.Workers}"))}")];
+            $"{o.GetType()} {Own(o)} {string.Join(",", Ports(o).Select(p => $"{p.Exchange.Id}:{p.Exchange.Label} worker={p.Worker.GlobalId} of {p.Workers}"))}")];
 
     // Every exchange of the circuit is reached through a port, as the local worker it was built for.
     private static void AssertPorts(ParallelCircuit circuit, int localIndex)
