@@ -302,7 +302,7 @@ public sealed partial class Resolver
                         PushProjection(pr, PushOrShare(pr.Input, [.. below.Select(OfInput)])));
                 case TemporalFilterPlan t:
                     return Above(where, CannotRaiseForAnyOuterRow, below =>
-                        t with { Input = PushOrShare(t.Input, below), TimeKey = Shift(t.TimeKey) });
+                        t with { Input = PushOrShare(t.Input, below), TimeKey = Shift(t.TimeKey), Schema = Widen(t.Schema) });
                 case SemiJoinPlan sj:
                     return Above(where, CannotRaiseForAnyOuterRow, below => PushSemiJoin(sj, below));
                 case ScalarSubqueryJoinPlan s:

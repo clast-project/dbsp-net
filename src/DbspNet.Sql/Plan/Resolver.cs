@@ -6049,13 +6049,17 @@ public sealed partial class Resolver
     }
 
     /// <summary>The argument of an aggregate. With outer columns and none of its own query it would be an aggregate of
-    /// the query it reads, in SQL: refused.</summary>
+    /// the query it reads, in SQL: refused. What a subquery in it reads counts, the subquery's own result does not.</summary>
     private static ResolvedExpression ResolveAggregateArgument(
         Expression e, Schema schema, OuterScope? outer, RowSubqueries? perRow)
     {
         var argument = ResolveScalarExpression(e, schema, perRow?.Scalars, outer, perRow?.Booleans);
-        return ExpressionRewriter.CollectColumnIndices(argument).Count == 0
-            ? WithoutOuterReads(argument, outer, "in the argument of an aggregate that reads no column of its own query")
+        var own = perRow?.Scope.Local.Count ?? schema.Count;
+        var reads = ExpressionRewriter.CollectColumnIndices(argument).Where(i => i < own)
+            .Concat(ExpressionRewriter.CollectCorrelationIndices(argument).Select(i => own + i))
+            .Concat(perRow?.Reads.GetValueOrDefault(e) ?? []).ToList();
+        return reads.Count > 0 && reads.Min() >= own
+            ? throw OuterReadRefused(outer!, reads.Min() - own, "in the argument of an aggregate that reads no column of its own query")
             : argument;
     }
 
@@ -6772,11 +6776,15 @@ public sealed partial class Resolver
     /// The subqueries a grouped query evaluates for each row, before it groups: those in its keys and in the arguments
     /// of its aggregates. <paramref name="Scalars"/> and <paramref name="Booleans"/> bind them to hidden columns of the
     /// rows; <see cref="Bound"/> binds each key and each aggregate call that holds one to its column of the groups, so
-    /// that SELECT and HAVING read it there and do not evaluate the subquery again.
+    /// that SELECT and HAVING read it there and do not evaluate the subquery again. <paramref name="Reads"/> has, for each
+    /// aggregate's argument that holds a subquery, the columns those read, the left of an IN included, by their index in
+    /// <paramref name="Scope"/>.
     /// </summary>
     private sealed record RowSubqueries(
         IReadOnlyDictionary<SubqueryExpression, SubqueryBinding> Scalars,
-        IReadOnlyDictionary<Expression, ResolvedExpression>? Booleans)
+        IReadOnlyDictionary<Expression, ResolvedExpression>? Booleans,
+        OuterScope Scope,
+        IReadOnlyDictionary<Expression, HashSet<int>> Reads)
     {
         private readonly Dictionary<Expression, ResolvedExpression> _bound = new(ReferenceEqualityComparer.Instance);
 
@@ -6794,17 +6802,18 @@ public sealed partial class Resolver
     private (LogicalPlan Plan, RowSubqueries PerRow) LayerRowSubqueries(
         LogicalPlan plan, IReadOnlyDictionary<string, CteRef> cteScope, OuterScope? outer, SelectStatement stmt)
     {
-        var perRow = new List<Expression>(stmt.GroupBy);
+        var arguments = new List<Expression>();
         foreach (var item in stmt.Items.OfType<ExpressionSelectItem>())
         {
-            AddAggregateArguments(item.Expression, perRow);
+            AddAggregateArguments(item.Expression, arguments);
         }
 
         if (stmt.Having is not null)
         {
-            AddAggregateArguments(stmt.Having, perRow);
+            AddAggregateArguments(stmt.Having, arguments);
         }
 
+        List<Expression> perRow = [.. stmt.GroupBy, .. arguments];
         var exists = new List<ExistsExpression>();
         var ins = new List<InSubqueryExpression>();
         foreach (var e in perRow)
@@ -6813,6 +6822,12 @@ public sealed partial class Resolver
         }
 
         var scope = new OuterScope(plan.Schema, outer);
+        var reads = new Dictionary<Expression, HashSet<int>>(ReferenceEqualityComparer.Instance);
+        foreach (var argument in arguments.Where(a => outer is not null && HasSubquery(a)))
+        {
+            reads[argument] = ReadsOfSubqueries(argument, cteScope, scope);
+        }
+
         (plan, var existsMap, var inMap) = WrapWithNonWhereBooleanSubqueries(plan, cteScope, scope, exists, ins);
         var scalars = new List<SubqueryExpression>();
         foreach (var e in perRow)
@@ -6821,7 +6836,34 @@ public sealed partial class Resolver
         }
 
         plan = WrapWithScalarSubqueries(plan, cteScope, scope, scalars, out var scalarMap);
-        return (plan, new RowSubqueries(scalarMap, BuildPreBoundFromBoolMaps(existsMap, inMap)));
+        return (plan, new RowSubqueries(scalarMap, BuildPreBoundFromBoolMaps(existsMap, inMap), scope, reads));
+    }
+
+    /// <summary>The columns of <paramref name="scope"/> that the subqueries in <paramref name="expr"/> read, and the left
+    /// sides of its INs.</summary>
+    private HashSet<int> ReadsOfSubqueries(Expression expr, IReadOnlyDictionary<string, CteRef> cteScope, OuterScope scope)
+    {
+        var exists = new List<ExistsExpression>();
+        var ins = new List<InSubqueryExpression>();
+        CollectNonWhereBooleanSubqueries(expr, exists, ins);
+        var scalars = new List<SubqueryExpression>();
+        CollectSubqueriesIntoExcludingBound(
+            expr, scalars,
+            exists.ToDictionary(e => e, _ => default(BooleanSubqueryBinding)), ins.ToDictionary(i => i, _ => default(BooleanSubqueryBinding)));
+        var reads = new HashSet<int>();
+        foreach (var query in exists.Select(e => e.Subquery).Concat(ins.Select(i => i.Subquery)).Concat(scalars).Select(s => s.Query))
+        {
+            reads.UnionWith(ResolveAhead(query, cteScope, scope));
+        }
+
+        foreach (var isq in ins)
+        {
+            var probe = ResolveProbe(isq, scope.Local, scope);
+            reads.UnionWith(ExpressionRewriter.CollectColumnIndices(probe));
+            reads.UnionWith(ExpressionRewriter.CollectCorrelationIndices(probe).Select(i => scope.Local.Count + i));
+        }
+
+        return reads;
     }
 
     /// <summary>Adds the arguments of the aggregate calls in <paramref name="expr"/>, those in a subquery aside.</summary>

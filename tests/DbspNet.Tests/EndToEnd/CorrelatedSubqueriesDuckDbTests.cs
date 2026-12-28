@@ -68,6 +68,9 @@ public class CorrelatedSubqueriesDuckDbTests
         { "by-the-left-of-a-left-join", "SELECT g, v, (SELECT COUNT(c.v) + COUNT(*) FROM (SELECT b.v FROM b WHERE b.g = a.g) AS p LEFT JOIN b AS c ON p.v = c.v AND c.g < a.v) AS n FROM a" },
         { "by-the-right-of-a-right-join", "SELECT g, (SELECT COUNT(c.g) + COUNT(*) FROM b AS c RIGHT JOIN (SELECT b.v FROM b WHERE b.g = a.g) AS p ON p.v = c.v) AS n FROM a" },
         // Subqueries of its own, that read the row two levels out or not.
+        { "a-scalar-in-an-aggregate", "SELECT g, v, (SELECT SUM(b.v + a.v + (SELECT COUNT(*) FROM b AS c)) FROM b WHERE b.g = a.g) AS s FROM a" },
+        { "an-exists-in-an-aggregate", "SELECT g, v, (SELECT SUM(CASE WHEN EXISTS (SELECT 1 FROM b AS c WHERE c.g = b.v AND c.v = a.v) THEN 1 ELSE 0 END) FROM b WHERE b.g = a.g) AS s FROM a" },
+        { "an-in-in-an-aggregate", "SELECT g, v, (SELECT SUM(CASE WHEN b.v IN (SELECT c.g FROM b AS c WHERE c.v = a.v) THEN 1 ELSE 0 END) FROM b WHERE b.g = a.g) AS s FROM a" },
         { "a-scalar-of-its-own", "SELECT g, (SELECT COUNT(*) FROM b WHERE b.g = a.g AND b.v > (SELECT MIN(c.v) FROM b AS c)) AS n FROM a" },
         { "a-correlated-scalar-of-its-own", "SELECT g, v, (SELECT COUNT(*) FROM b WHERE b.g = a.g AND b.v < a.v AND b.v >= (SELECT MIN(c.v) FROM b AS c WHERE c.g = b.g)) AS n FROM a" },
         { "two-levels-exists", "SELECT g, v, (SELECT COUNT(*) FROM b WHERE b.g = a.g AND EXISTS (SELECT 1 FROM b AS c WHERE c.g = b.v AND c.v = a.v)) AS n FROM a" },

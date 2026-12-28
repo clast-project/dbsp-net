@@ -2,16 +2,20 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful;
+using DbspNet.Persistence;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
+using DbspNet.Tests.Persistence;
 using Xunit;
 
 namespace DbspNet.Tests.Sql;
@@ -224,6 +228,25 @@ public class CorrelatedSubqueryDomainTests
         Assert.ThrowsAny<Exception>(() => q.Step());
     }
 
+    /// <summary>An aggregate is that of the query around it if a subquery in its argument reads that query. DuckDB takes this
+    /// one for the outer query's and refuses it; PostgreSQL does not.</summary>
+    [Theory]
+    [InlineData("MAX(a.v + (SELECT COUNT(*) FROM b AS c WHERE c.g = b.v))", 7)]
+    [InlineData("SUM(CASE WHEN EXISTS (SELECT 1 FROM b AS c WHERE c.g = b.v) THEN a.v ELSE 1 END)", 6)]
+    [InlineData("SUM(CASE WHEN b.v IN (SELECT c.g FROM b AS c) THEN a.v ELSE 1 END)", 6)]
+    public void AnAggregate_IsOfTheQueryASubqueryInItReads(string aggregate, long value)
+    {
+        var q = Compile($"SELECT a.g, a.v, (SELECT {aggregate} FROM b WHERE b.g = a.g) AS x FROM a");
+        q.Table("a").Insert(1, 5);
+        foreach (var (g, v) in new[] { (1, 2), (1, 9), (2, 0), (2, 1) })
+        {
+            q.Table("b").Insert(g, v);
+        }
+
+        q.Step();
+        Assert.Contains(q.Outputs["o"].CurrentView, r => r.Value.Value == 1 && Convert.ToInt64(r.Key[2], System.Globalization.CultureInfo.InvariantCulture) == value);
+    }
+
     /// <summary>A comparison with NOW() lets the rows of a combination come and go as it does without one.</summary>
     [Fact]
     public void AComparisonWithNow_WorksForEachCombination()
@@ -251,5 +274,51 @@ public class CorrelatedSubqueryDomainTests
         q.Table("a").Insert(1, 4);
         q.Step();
         Assert.Equal(1, WeightOf(q.Outputs["o"].CurrentView, 1, 4, 1L));
+    }
+
+    /// <summary>A comparison with NOW() keeps the rows that will leave, with the outer values before them if what is below it
+    /// reads the outer row. A checkpoint holds them all, and they leave after a restart as they would have without one.</summary>
+    [Theory]
+    [InlineData("e WHERE e.g = a.g AND e.v < a.v AND e.ts > NOW() - INTERVAL '1' HOUR")]
+    [InlineData("(SELECT v, ts FROM e WHERE e.g = a.g AND e.v < a.v) AS x WHERE x.ts > NOW() - INTERVAL '1' HOUR")]
+    [InlineData("(SELECT DISTINCT e.v + a.v AS s, ts FROM e WHERE e.g = a.g) AS x WHERE x.ts > NOW() - INTERVAL '1' HOUR AND x.s < 2 * a.v")]
+    public async Task AComparisonWithNow_GoesOnAfterARestart(string from)
+    {
+        const long Hour = 3_600_000_000;
+        CompiledProgram Program() => SqlProgram.Compile(
+            [Tables[0], "CREATE TABLE e (g INT, v INT, ts TIMESTAMP NOT NULL)", $"CREATE VIEW o AS SELECT a.g, a.v, (SELECT COUNT(*) FROM {from}) AS n FROM a"],
+            new HashSet<string>(["o"], StringComparer.Ordinal), ArrowSqlSnapshotCodecs.Instance);
+        var directory = Path.Combine(Path.GetTempPath(), "dbspnet-domain-now-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var before = Program();
+            before.AdvanceClock(10 * Hour);
+            before.Table("a").Insert(1, 5);
+            before.Table("a").Insert(null, 7);
+            before.Table("e").Insert(1, 0, new Timestamp(10 * Hour));
+            before.Table("e").Insert(1, 3, new Timestamp((10 * Hour) + 100));
+            before.Step();
+            await Snapshot.WriteAsync(before.Circuit, directory);
+
+            var after = Program();
+            await Snapshot.ReadAsync(after.Circuit, directory);
+            foreach (var q in new[] { before, after })
+            {
+                q.AdvanceClock((11 * Hour) + 50);
+                q.Step();
+                Assert.Equal(1, WeightOf(q.Outputs["o"].CurrentView, 1, 5, 1L));
+                Assert.Equal(1, WeightOf(q.Outputs["o"].CurrentView, null, 7, 0L));
+                q.AdvanceClock(12 * Hour);
+                q.Step();
+                Assert.Equal(1, WeightOf(q.Outputs["o"].CurrentView, 1, 5, 0L));
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+            {
+                TestDirectory.Delete(directory);
+            }
+        }
     }
 }

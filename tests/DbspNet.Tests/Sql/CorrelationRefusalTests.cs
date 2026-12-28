@@ -65,6 +65,13 @@ public class CorrelationRefusalTests
     [Theory]
     [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT MAX(a.v) FROM b WHERE b.k = a.k) FROM a")]
     [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT MEDIAN(a.v) FROM b WHERE b.k = a.k) FROM a")]
+    // A subquery beside the column, or the only one to read it, makes the aggregate no other query's.
+    [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT k, EXISTS (SELECT MAX(a.v + (SELECT COUNT(*) FROM b AS c)) FROM b WHERE b.k = a.k) FROM a GROUP BY k, v")]
+    [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT MAX((SELECT COUNT(*) FROM c WHERE c.k = a.v)) FROM b WHERE b.k = a.k) FROM a")]
+    [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT SUM(CASE WHEN EXISTS (SELECT 1 FROM c WHERE c.k = a.v) THEN 1 ELSE 0 END) FROM b WHERE b.k = a.k) FROM a")]
+    [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT SUM(CASE WHEN a.v IN (SELECT v FROM c) THEN 1 ELSE 0 END) FROM b WHERE b.k = a.k) FROM a")]
+    [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT MEDIAN((SELECT MAX(v) FROM c) + a.v) FROM b WHERE b.k = a.k) FROM a")]
+    [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT k FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k GROUP BY b.v HAVING MIN(a.v + (SELECT COUNT(*) FROM c)) > 1)")]
     [InlineData("a.v", "below a window function", "SELECT k FROM a WHERE EXISTS (SELECT 1 FROM (SELECT k, RANK() OVER (PARTITION BY a.v ORDER BY v) AS rn FROM b) AS t WHERE rn <= 2 AND t.k = a.k)")]
     [InlineData("a.k", "in a window function", "SELECT k FROM a WHERE v IN (SELECT SUM(v) OVER (PARTITION BY a.k ORDER BY v) FROM b WHERE b.k = a.k)")]
     [InlineData("a.k", "below a window function", "SELECT k FROM a WHERE v IN (SELECT SUM(v) OVER (PARTITION BY k ORDER BY v) FROM b WHERE b.k = a.k)")]
