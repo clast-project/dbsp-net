@@ -914,8 +914,8 @@ expect  = "killed"
 [[mutant]]
 id      = "emit-anti-join-drops-null-key"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "return builder.Difference(outer, matched);"
-replace = "return builder.Difference(outerNonNull, matched);"
+find    = "matched = builder.Difference(probed, matched);"
+replace = "matched = builder.Difference(outerNonNull, matched);"
 tests   = "FullyQualifiedName~RandomProgramFindingsTests.CorrelatedNotExists|FullyQualifiedName~RandomProgramFindingsTests.NullNotInAnEmptySubquery"
 expect  = "killed"
 
@@ -937,6 +937,33 @@ file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
 find    = "residual: row => residualScalar(row) is true,"
 replace = "residual: row => residualScalar(row) is not false,"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinResidualTests"
+expect  = "killed"
+
+# An anti-join on several workers takes a row out on the worker that has it,
+[[mutant]]
+id      = "anti-join-takes-back-elsewhere"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'var moves = plan.IsAnti && ctx.Workers > 1;'
+replace = 'var moves = plan.IsAnti && ctx.Workers > 99;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.AntiJoinOnWorkersTests"
+expect  = "killed"
+
+# keeps the rows that have a NULL key,
+[[mutant]]
+id      = "anti-join-on-workers-loses-null-keys"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'if (nullsStay)'
+replace = 'if (nullsStay && ctx.Workers > 99)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.AntiJoinOnWorkersTests"
+expect  = "killed"
+
+# also where the key's type says that it has none.
+[[mutant]]
+id      = "anti-join-on-workers-believes-not-null"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'var probed = nullsStay ? '
+replace = 'var probed = moves ? '
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.AntiJoinOnWorkersTests"
 expect  = "killed"
 
 [[mutant]]
@@ -2455,8 +2482,32 @@ expect  = "killed"
 [[mutant]]
 id      = "domain-holds-the-values-of-dropped-rows"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = '''plan = FilterFirst(plan, scalarConjuncts, outer);'''
-replace = '''_ = FilterFirst(plan, [.. scalarConjuncts], outer);'''
+find    = '''plan = FilterFirst(plan, scalarConjuncts, temporalBounds, outer);'''
+replace = '''_ = FilterFirst(plan, [.. scalarConjuncts], [.. temporalBounds], outer);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-holds-the-values-of-expired-rows"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''plan = FilterFirst(plan, scalarConjuncts, temporalBounds, outer);'''
+replace = '''plan = FilterFirst(plan, scalarConjuncts, [], outer);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-time-that-may-raise-goes-first"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''temporalBounds.FindAll(b => CannotRaiseForAnyOuterRow(b.TimeKey));'''
+replace = '''temporalBounds.FindAll(_ => true);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-subquery-of-a-simple-case-twice"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''exists.Distinct().ToDictionary(x => x, _ => default(BooleanSubqueryBinding)!),'''
+replace = '''exists.ToDictionary(x => x, _ => default(BooleanSubqueryBinding)!),'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
 expect  = "killed"
 

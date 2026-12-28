@@ -384,7 +384,7 @@ public sealed partial class Resolver
             var whereScope = new OuterScope(fromSchema, outer);
             if (SubqueriesIn(stmt.Where).Exists(s => ReadsTheDomain(s, scope, whereScope) || ReadsFurtherOut(s, scope, whereScope)))
             {
-                plan = FilterFirst(plan, scalarConjuncts, outer);
+                plan = FilterFirst(plan, scalarConjuncts, temporalBounds, outer);
             }
 
             plan = ReadTwice(
@@ -6843,19 +6843,14 @@ public sealed partial class Resolver
     /// sides of its INs.</summary>
     private HashSet<int> ReadsOfSubqueries(Expression expr, IReadOnlyDictionary<string, CteRef> cteScope, OuterScope scope)
     {
-        var exists = new List<ExistsExpression>();
-        var ins = new List<InSubqueryExpression>();
-        CollectNonWhereBooleanSubqueries(expr, exists, ins);
-        var scalars = new List<SubqueryExpression>();
-        CollectSubqueriesIntoExcludingBound(
-            expr, scalars,
-            exists.ToDictionary(e => e, _ => default(BooleanSubqueryBinding)), ins.ToDictionary(i => i, _ => default(BooleanSubqueryBinding)));
         var reads = new HashSet<int>();
-        foreach (var query in exists.Select(e => e.Subquery).Concat(ins.Select(i => i.Subquery)).Concat(scalars).Select(s => s.Query))
+        foreach (var (query, _) in SubqueriesIn(expr))
         {
             reads.UnionWith(ResolveAhead(query, cteScope, scope));
         }
 
+        var ins = new List<InSubqueryExpression>();
+        CollectNonWhereBooleanSubqueries(expr, [], ins);
         foreach (var isq in ins)
         {
             var probe = ResolveProbe(isq, scope.Local, scope);

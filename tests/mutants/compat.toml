@@ -277,7 +277,7 @@ file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
 find    = '''StablePartitionHash.Fingerprint;
             circuit.PlanFingerprint = PlanFingerprint.OfProgram(tables, prepared, errorViewOutput);'''
 replace = '''StablePartitionHash.Fingerprint;
-            circuit.PlanFingerprint = PlanFingerprint.OfProgram(tables, prepared, errorViewOutput) + workers;'''
+            circuit.PlanFingerprint = PlanFingerprint.OfProgram(tables, prepared, errorViewOutput) + shape.Workers;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.StateVersioningTests"
 expect  = "killed"
 

@@ -551,6 +551,56 @@ public class IngestQuarantineTests
     }
 
     /// <summary>
+    /// On several workers the drop counts are summed over them with each tick's "done" (docs/design-distributed.md, D8):
+    /// the same counts, log lines and last error as serial, two columns dropping in one tick included, and a tick that
+    /// fails adds nothing.
+    /// </summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(4)]
+    public void LateRows_OnSeveralWorkers_AreCountedAndLoggedAsSerial(int workers)
+    {
+        string[] sql =
+        [
+            "CREATE TABLE l (ts BIGINT NOT NULL LATENESS 10, u BIGINT NOT NULL LATENESS 10, x INT NOT NULL)",
+            "CREATE VIEW v AS SELECT ts, 10 / x AS q FROM l",
+        ];
+        var views = new HashSet<string>(["v"], StringComparer.Ordinal);
+        var serial = SqlProgram.Compile(sql, views);
+        Assert.True(SqlProgram.TryCompileParallel(sql, views, workers, out var parallel));
+        using var p = parallel!;
+        var expected = new List<(string, string)>();
+        var logged = new List<(string, string)>();
+        serial.ErrorSink.Logged += (t, m) => expected.Add((t, m));
+        p.ErrorSink.Logged += (t, m) => logged.Add((t, m));
+
+        void Tick(params (object?[] Row, long Weight)[] rows)
+        {
+            serial.Inputs["l"].Push(rows);
+            serial.Step();
+            p.Table("l").Push(rows);
+            p.Step();
+            Assert.Equal(serial.IngestErrorStats(), p.IngestErrorStats());
+            Assert.Equal(expected, logged);
+        }
+
+        Tick(([100L, 100L, 1], 1));
+        Tick([.. Enumerable.Range(0, 12).Select(i => ((object?[])[i % 3 == 0 ? 50L : 100L, i % 3 == 1 ? 50L : 100L, 1 + i], 1L))]);
+        Assert.Equal(8, logged.Count);
+        Assert.Equal(8, Assert.Single(p.IngestErrorStats()).LateRows);
+        Tick();
+        Tick(([40L, 200L, 3], 1), ([200L, 40L, 4], 1));
+
+        // The failed tick drops rows on every worker first, then divides by zero.
+        var before = p.IngestErrorStats();
+        p.Table("l").Push([.. Enumerable.Range(0, 40).Select(i => ((object?[])[1L, 1L, i + 1], 1L)), ([300L, 300L, 0], 1L)]);
+        Assert.ThrowsAny<Exception>(p.Step);
+        Assert.NotNull(p.Circuit.Fault);
+        Assert.Equal(before, p.IngestErrorStats());
+        Assert.Equal(expected, logged);
+    }
+
+    /// <summary>
     /// A program's LATENESS operator keeps a copy of the rows it drops only when something reads
     /// error_view (they become its late rows); else it only counts them, serial and parallel.
     /// </summary>

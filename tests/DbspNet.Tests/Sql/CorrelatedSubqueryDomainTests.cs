@@ -173,6 +173,44 @@ public class CorrelatedSubqueryDomainTests
         Assert.Throws<DivideByZeroException>(() => q.Step());
     }
 
+    /// <summary>Nor is that of a row the clock has passed: a comparison with NOW() is one more conjunct.</summary>
+    [Theory]
+    [InlineData("a.v IN (SELECT 6 / b.v FROM b WHERE b.g = a.g AND b.v < a.v)")]
+    [InlineData("a.v NOT IN (SELECT 6 / b.v FROM b WHERE b.g = a.g AND b.v < a.v)")]
+    [InlineData("EXISTS (SELECT b.v FROM b WHERE b.g = a.g AND b.v < a.v GROUP BY b.v HAVING 6 / b.v > 0)")]
+    [InlineData("(SELECT SUM(6 / b.v) FROM b WHERE b.g = a.g AND b.v < a.v) > 0")]
+    public void AValueOfARowTheClockHasPassed_IsNotEvaluated(string conjunct)
+    {
+        const long Hour = 3_600_000_000;
+        var q = Compile(
+            $"SELECT a.g FROM a WHERE a.ts > NOW() - INTERVAL '1' HOUR AND {conjunct}",
+            "CREATE TABLE a (g INT, v INT, ts TIMESTAMP NOT NULL)", Tables[1]);
+        q.AdvanceClock(10 * Hour);
+        q.Table("a").Insert(1, 1, new Timestamp(Hour));
+        q.Table("b").Insert(1, 0);
+        q.Step();
+        Assert.Empty(q.Outputs["o"].CurrentView);
+
+        q.Table("a").Insert(1, 1, new Timestamp(10 * Hour));
+        Assert.Throws<DivideByZeroException>(() => q.Step());
+    }
+
+    /// <summary>A comparison with NOW() whose time may raise stays behind the subqueries, as any conjunct that may.</summary>
+    [Fact]
+    public void AComparisonWithNowThatMayRaise_IsNotMovedBeforeTheSubquery()
+    {
+        const long Hour = 3_600_000_000;
+        var q = Compile(
+            "SELECT a.g FROM a WHERE CAST(a.ts AS TIMESTAMP) > NOW() - INTERVAL '1' HOUR AND EXISTS (SELECT 1 FROM b WHERE b.g = a.g AND b.v < a.v)",
+            "CREATE TABLE a (g INT, v INT, ts VARCHAR NOT NULL)", Tables[1]);
+        q.AdvanceClock(10 * Hour);
+        q.Table("a").Insert(1, 1, "no time");
+        q.Table("a").Insert(2, 1, "1970-01-01 10:00:00");
+        q.Table("b").Insert(2, 0);
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Outputs["o"].CurrentView, 2));
+    }
+
     /// <summary>What may raise is not moved in front of what keeps rows from it.</summary>
     [Theory]
     [InlineData("SELECT (SELECT COUNT(*) FROM b WHERE b.g = a.g AND b.v IN (SELECT c.v FROM b AS c WHERE c.g = 9) AND 6 / b.v > a.v) AS n FROM a")]
@@ -271,6 +309,24 @@ public class CorrelatedSubqueryDomainTests
 
         q.Step();
         Assert.Contains(q.Outputs["o"].CurrentView, r => r.Value.Value == 1 && Convert.ToInt64(r.Key[2], System.Globalization.CultureInfo.InvariantCulture) == value);
+    }
+
+    /// <summary>A simple CASE has its operand once for each WHEN: a subquery in it is still one.</summary>
+    [Theory]
+    [InlineData("SUM(CASE EXISTS (SELECT 1 FROM b AS c WHERE c.g = b.v) WHEN TRUE THEN b.v WHEN FALSE THEN 0 END)", 2)]
+    [InlineData("SUM(CASE EXISTS (SELECT 1 FROM b AS c) WHEN TRUE THEN b.v WHEN FALSE THEN 0 END)", 11)]
+    [InlineData("SUM(CASE b.v IN (SELECT c.g FROM b AS c) WHEN TRUE THEN b.v WHEN FALSE THEN 0 END)", 2)]
+    public void ASubqueryOfASimpleCase_IsOne(string aggregate, long value)
+    {
+        var q = Compile($"SELECT a.g, (SELECT {aggregate} FROM b WHERE b.g = a.g) AS x FROM a");
+        q.Table("a").Insert(1, 5);
+        foreach (var (g, v) in new[] { (1, 2), (1, 9), (2, 0), (2, 1) })
+        {
+            q.Table("b").Insert(g, v);
+        }
+
+        q.Step();
+        Assert.Equal(1, WeightOf(q.Outputs["o"].CurrentView, 1, value));
     }
 
     /// <summary>A comparison with NOW() lets the rows of a combination come and go as it does without one.</summary>

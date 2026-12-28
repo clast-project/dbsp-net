@@ -31,10 +31,10 @@ public sealed class CircuitBuilder
     internal DbspNet.Core.Operators.Stateful.IFrontier LogicalClock => _root.Clock;
 
     /// <summary>
-    /// Enter <paramref name="participant"/> into the global-max reduction at this build position
-    /// (docs/design-parallel-frontier.md): after every parallel step the driver takes the max over
-    /// the W replicas' participants and hands it back to each. A no-op on a serial build and at
-    /// W == 1, where the local value already is the global one.
+    /// Enter <paramref name="participant"/> into the global-max collective at this build position
+    /// (docs/design-parallel-frontier.md): after every parallel step the max over the W workers'
+    /// participants is handed back to each. A no-op on a serial build and at W == 1, where the local
+    /// value already is the global one.
     /// </summary>
     internal void JoinGlobalMax(IGlobalMaxParticipant participant)
     {
@@ -44,9 +44,28 @@ public sealed class CircuitBuilder
             return;
         }
 
-        // The driver folds the replicas it hosts, so the slots are local.
+        // A process folds the replicas it hosts, so the slots are local.
         var local = _parallel.Shape.LocalWorkers;
         _parallel.NextReduction(() => new GlobalMaxReduction(local)).Join(_parallel.Identity.LocalIndex, participant);
+    }
+
+    /// <summary>
+    /// Enter <paramref name="counter"/>, a running total of this replica, into the sum at this build position, and return a
+    /// reader of it over the W workers, as of the last completed tick. The reader is the same in every replica. On a serial
+    /// build and at W == 1 it is <paramref name="counter"/> itself.
+    /// </summary>
+    internal Func<long> JoinGlobalSum(Func<long> counter)
+    {
+        ArgumentNullException.ThrowIfNull(counter);
+        if (_parallel is null || _parallel.Workers <= 1)
+        {
+            return counter;
+        }
+
+        var local = _parallel.Shape.LocalWorkers;
+        var reduction = _parallel.NextReduction(() => new GlobalSumReduction(local));
+        reduction.Join(_parallel.Identity.LocalIndex, counter);
+        return reduction.Total.Read;
     }
 
     /// <summary>The global worker count W this replica is built for; 1 outside a parallel build.</summary>

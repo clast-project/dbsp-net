@@ -139,11 +139,13 @@ public sealed partial class Resolver
 
     /// <summary>
     /// The conjuncts of a WHERE that hold no subquery, in front of those that do: taken out of
-    /// <paramref name="conjuncts"/> and applied to <paramref name="plan"/>. Then the subqueries are evaluated only for
+    /// <paramref name="conjuncts"/>, or out of <paramref name="temporalBounds"/> if they compare with NOW(), and applied
+    /// to <paramref name="plan"/>. Then the subqueries are evaluated only for
     /// the values of rows that pass them, and where one brings in a value of a query further out, the rows are linked
     /// to that query already. One that may raise an error stays, since another may keep a row from it.
     /// </summary>
-    private static LogicalPlan FilterFirst(LogicalPlan plan, List<Expression> conjuncts, OuterScope? outer)
+    private static LogicalPlan FilterFirst(
+        LogicalPlan plan, List<Expression> conjuncts, List<TemporalHalfBound> temporalBounds, OuterScope? outer)
     {
         var first = new List<ResolvedExpression>();
         conjuncts.RemoveAll(c =>
@@ -162,7 +164,10 @@ public sealed partial class Resolver
             first.Add(resolved);
             return true;
         });
-        return first.Count == 0 ? plan : new FilterPlan(plan, ExpressionRewriter.AndAll(first));
+        var filtered = first.Count == 0 ? plan : new FilterPlan(plan, ExpressionRewriter.AndAll(first));
+        var bounds = temporalBounds.FindAll(b => CannotRaiseForAnyOuterRow(b.TimeKey));
+        temporalBounds.RemoveAll(bounds.Contains);
+        return ApplyTemporalFilters(filtered, bounds);
     }
 
     /// <summary>The subqueries of an expression, those within them aside.</summary>

@@ -416,7 +416,7 @@ internal static class StreamRelease
             // the process-wide spiller, whose leases other threads' traces change while this walks.
             result = false;
         }
-        else if (t == typeof(ParallelBuildContext) || typeof(IStepBoundaryReduction).IsAssignableFrom(t))
+        else if (t == typeof(ParallelBuildContext) || typeof(IStepBoundaryReduction).IsAssignableFrom(t) || t == typeof(StepBoundary))
         {
             // Registries shared by every replica of a ParallelCircuit: a closure that captured the
             // CircuitBuilder reaches them, and through a global-max reduction every OTHER replica's
