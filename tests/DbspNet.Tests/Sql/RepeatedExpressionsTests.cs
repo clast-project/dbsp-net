@@ -173,6 +173,84 @@ public class RepeatedExpressionsTests(Xunit.Abstractions.ITestOutputHelper outpu
         Assert.Single(Nodes(Optimized($"SELECT {sum} AS y FROM (SELECT k + 1 AS k, 7 AS x FROM t) AS q")).OfType<ProjectPlan>());
     }
 
+    // Read twice, a column of this is computed once in a projection of its own.
+    private static readonly string Big = Sum("x", 256);
+
+    private static string Sum(string column, int terms) => string.Join(" + ", Enumerable.Repeat(column, terms));
+
+    private static readonly Dictionary<string, (string Sql, Func<IEnumerable<object?[]>> Rows)> Filtered = new(StringComparer.Ordinal)
+    {
+        ["join"] = (
+            $"SELECT k, w FROM (SELECT t.k, u.w, {Sum("t.x", 256)} AS y FROM t JOIN u ON t.k = u.k) AS q WHERE y + y > 0 AND w = 2",
+            () => T.Where(t => t.X > 0 && W(t.K) == 2).Select(t => new object?[] { t.K, 2 })),
+        ["rank"] = (
+            $"WITH q AS (SELECT k, {Big} AS y, ROW_NUMBER() OVER (PARTITION BY k % 4 ORDER BY k DESC) AS rn FROM t) SELECT k, y FROM q WHERE rn = 1 AND y + y > 0",
+            () => T.GroupBy(t => t.K % 4).Select(g => g.MaxBy(t => t.K)).Where(t => t.X > 0).Select(t => new object?[] { t.K, t.X * 256 })),
+
+        // 100 / x raises where x = 0.
+        ["not read"] = (
+            $"SELECT k, y + y AS z FROM (SELECT k, {Big} AS y, 100 / x AS boom FROM t) AS q",
+            () => T.Select(t => new object?[] { t.K, t.X * 512 })),
+        ["not read over a filter"] = (
+            $"SELECT k FROM (SELECT 100 / x AS boom, k, {Big} AS y FROM t) AS q WHERE y + y > 600",
+            () => T.Where(t => t.X * 512 > 600).Select(t => new object?[] { t.K })),
+    };
+
+    public static TheoryData<string> AllFiltered() => [.. Filtered.Keys];
+
+    [Theory]
+    [MemberData(nameof(AllFiltered))]
+    public void WhatStaysApart_GivesTheRows(string query)
+    {
+        var (sql, rows) = Filtered[query];
+        Assert.Equal(2, Nodes(Optimized(sql)).OfType<ProjectPlan>().Count(p => p.Projections.Any(i => i.Expression is not ResolvedColumn) || p.Input is FilterPlan));
+        var expected = Lines(rows());
+        Assert.NotEmpty(expected);
+
+        string[] program = [.. Tables, $"CREATE VIEW v AS {sql}"];
+        var serial = SqlProgram.Compile(program, Views);
+        Fill(serial.Table);
+        serial.Step();
+        Assert.Equal(expected, Lines(serial.Outputs["v"].CurrentView, serial.Outputs["v"].Schema.Count));
+
+        Assert.True(SqlProgram.TryCompileParallel(program, Views, 3, out var compiled));
+        using var parallel = compiled!;
+        Fill(parallel.Table);
+        parallel.Step();
+        Assert.Equal(expected, Lines(parallel.Outputs["v"].CurrentView, parallel.Outputs["v"].Schema.Count));
+    }
+
+    /// <summary>The conjunct beside the big one keeps rows out of the join, and makes the rank a TOP-K, as without the big one.</summary>
+    [Fact]
+    public void TheOtherConjuncts_GoBelow()
+    {
+        var join = Nodes(Optimized(Filtered["join"].Sql)).OfType<JoinPlan>().Single();
+        Assert.Contains(Nodes(join.Right), n => n is FilterPlan);
+        var ranked = Nodes(Optimized(Filtered["rank"].Sql)).ToList();
+        Assert.Contains(ranked, n => n is PartitionedTopKPlan);
+        Assert.DoesNotContain(ranked, n => n is PartitionedRankPlan);
+    }
+
+    /// <summary>Which of the conjuncts are above the projection. A column costs its reads times its nodes.</summary>
+    [Theory]
+    [InlineData("y + y > 0 AND k > 3 AND x < 9", 1)] // columns are free
+    [InlineData("y + y > 0 AND k > 3 AND y < 9", 2)] // what reads y
+    [InlineData("y > 0 AND k > 3 AND y < 9", 2)] // read twice in all
+    [InlineData("y + y > 0 AND s > 0 AND s < 99", 1)] // 2 * 49 more are little beside it
+    [InlineData("y + y > 0 AND m > 0 AND m < 99", 3)] // 2 * 51 are not
+    [InlineData("y + y > 0 AND m > 0 AND k > 3", 1)] // m is read once
+    [InlineData("s0 + s0 > 0 AND s1 + s1 > 0 AND s2 + s2 > 0 AND s3 + s3 > 0 AND s4 + s4 > 0 AND s5 + s5 > 0 AND s6 + s6 > 0 AND s7 + s7 > 0 AND s8 + s8 > 0 AND s9 + s9 > 0", 0)] // 980
+    [InlineData("s0 + s0 > 0 AND s1 + s1 > 0 AND s2 + s2 > 0 AND s3 + s3 > 0 AND s4 + s4 > 0 AND s5 + s5 > 0 AND s6 + s6 > 0 AND s7 + s7 > 0 AND s8 + s8 > 0 AND s9 + s9 > 0 AND s + s > 0 AND k > 3", 11)] // 1,078
+    public void Conjuncts_ThatReadWhatIsHuge_StayAbove(string where, int above)
+    {
+        var columns = string.Join(", ", Enumerable.Range(0, 10).Select(i => $"{Sum("x", 25)} AS s{i}"));
+        var plan = Optimized($"SELECT k FROM (SELECT k, x, {Big} AS y, {Sum("x", 25)} AS s, {Sum("x", 26)} AS m, {columns} FROM t) AS q WHERE {where}");
+        var filters = Nodes(plan).OfType<FilterPlan>().ToList();
+        Assert.Equal(above, filters.Where(f => f.Input is ProjectPlan).Sum(f => ExpressionRewriter.SplitAnd(f.Predicate).Count));
+        var all = where.Split(" AND ").Length;
+        Assert.Equal(all - above, filters.Where(f => f.Input is ScanPlan).Sum(f => ExpressionRewriter.SplitAnd(f.Predicate).Count));
+    }
+
     /// <summary>Left joins of one star with layers between the first and the second: few are computed in the star, for many it
     /// begins above them.</summary>
     [Theory]

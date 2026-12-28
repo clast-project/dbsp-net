@@ -221,16 +221,8 @@ public static class PlanOptimizer
                     inner.Input,
                     ExpressionRewriter.AndAll(new[] { filter.Predicate, inner.Predicate })), memo);
 
-            case ProjectPlan proj when !ExpressionRewriter.IsBetterApart([filter.Predicate], proj.Projections):
-                // Push past a projection via expression substitution. At worst,
-                // complex projection expressions get re-evaluated in the filter,
-                // but that's still cheaper than materializing the projected
-                // stream first, unless they are huge.
-                var pushed = ExpressionRewriter.SubstituteViaProjection(filter.Predicate, proj.Projections);
-                return OptimizeNode(proj with
-                {
-                    Input = OptimizeNode(new FilterPlan(proj.Input, pushed), memo),
-                }, memo);
+            case ProjectPlan proj:
+                return PushFilterPastProject(filter, proj, memo);
 
             case JoinPlan join:
                 return PushFilterPastJoin(filter.Predicate, join, memo);
@@ -268,6 +260,35 @@ public static class PlanOptimizer
             default:
                 return filter;
         }
+    }
+
+    /// <summary>
+    /// Push past a projection via expression substitution. At worst, complex projection expressions get re-evaluated in the
+    /// filter, but that's still cheaper than materializing the projected stream first, unless they are huge. Then the
+    /// conjuncts that read those stay above, and only those: below, the others may keep rows out of a join's state, or turn a
+    /// rank into a TOP-K.
+    /// </summary>
+    private static LogicalPlan PushFilterPastProject(FilterPlan filter, ProjectPlan projection, Dictionary<LogicalPlan, LogicalPlan> memo)
+    {
+        var columns = projection.Projections;
+        var huge = ExpressionRewriter.BetterReadAsTheyAre(filter.Predicate, columns);
+        List<ResolvedExpression> below = [], above = [];
+        foreach (var conjunct in huge.Count == 0 ? [filter.Predicate] : ExpressionRewriter.SplitAnd(filter.Predicate))
+        {
+            (huge.Overlaps(ExpressionRewriter.CollectColumnIndices(conjunct)) ? above : below).Add(conjunct);
+        }
+
+        if (below.Count == 0)
+        {
+            return filter;
+        }
+
+        var pushed = ExpressionRewriter.SubstituteViaProjection(ExpressionRewriter.AndAll(below), columns);
+        var filtered = OptimizeNode(projection with
+        {
+            Input = OptimizeNode(new FilterPlan(projection.Input, pushed), memo),
+        }, memo);
+        return above.Count == 0 ? filtered : new FilterPlan(filtered, ExpressionRewriter.AndAll(above));
     }
 
     private static LogicalPlan PushFilterPastJoin(
@@ -465,7 +486,41 @@ public static class PlanOptimizer
             return OptimizeNode(new ProjectPlan(inner.Input, composed, plan.Schema), memo);
         }
 
-        return plan;
+        return plan.Input switch
+        {
+            ProjectPlan apart => DropUnread(plan, null, apart),
+            FilterPlan { Input: ProjectPlan apart } filter => DropUnread(plan, filter, apart),
+            _ => plan,
+        };
+    }
+
+    // `apart` stays a projection of its own, so it would compute the columns too that nobody reads. (Under a filter one is left
+    // only if it stays apart from that: PushFilterPastProject.)
+    private static ProjectPlan DropUnread(ProjectPlan plan, FilterPlan? filter, ProjectPlan apart)
+    {
+        var read = plan.Projections.Select(p => p.Expression).Concat(filter is null ? [] : [filter.Predicate])
+            .SelectMany(ExpressionRewriter.CollectColumnIndices).ToHashSet();
+        if (apart.Projections.Where((p, i) => !read.Contains(i)).All(p => p.Expression is ResolvedColumn or ResolvedLiteral))
+        {
+            return plan;
+        }
+
+        var kept = read.Order().ToList();
+        var remap = new int[apart.Projections.Count];
+        Array.Fill(remap, -1);
+        for (var i = 0; i < kept.Count; i++)
+        {
+            remap[kept[i]] = i;
+        }
+
+        LogicalPlan input = new ProjectPlan(
+            apart.Input, [.. kept.Select(c => apart.Projections[c])], new Schema([.. kept.Select(c => apart.Schema[c])]));
+        if (filter is not null)
+        {
+            input = new FilterPlan(input, ExpressionRewriter.RemapColumnIndices(filter.Predicate, remap));
+        }
+
+        return plan with { Input = input, Projections = RemapProjections(plan.Projections, remap) };
     }
 
     // ---------- Aggregate-input column pruning ----------

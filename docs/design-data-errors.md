@@ -238,7 +238,9 @@ Two relaxations of the gate's error rule, both confined to the edge families:
 - **Evaluation order.** When the engines all raise and the batch oracle doesn't (or the reverse),
   the oracle re-evaluates the view's *optimized* plan, which the engines run, and that decides. A
   filter pushed below a join meets rows the join would have dropped, and SQL leaves that order to
-  the implementation. Counted in the test output ("ticks whose error the optimizer's evaluation
+  the implementation. So does a projection that stays one of its own because what reads it would
+  compute a huge expression again and again (`ExpressionRewriter.IsBetterApart`): it computes its
+  columns also for a row that the filter above it drops, or that a `CASE` above it skips. Counted in the test output ("ticks whose error the optimizer's evaluation
   order decided").
 
 **PR 2, ingest.** Everything listed under PR 2 above, on every ingest path: `object?[]` pushes
