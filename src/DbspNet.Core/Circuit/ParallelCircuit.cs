@@ -62,6 +62,9 @@ public sealed class ParallelCircuit : IDisposable
     /// <summary>The build's exchanges, by id (tests).</summary>
     internal IReadOnlyList<IExchangeCoordinator> Coordinators => _coordinators;
     private readonly IStepBoundaryReduction[] _reductions;
+
+    /// <summary>The build's step-boundary reductions, in build order (tests).</summary>
+    internal IReadOnlyList<IStepBoundaryReduction> Reductions => _reductions;
     private readonly CancellationTokenSource _abort;
     private readonly Thread[]? _threads;
     private readonly Barrier? _barrier;

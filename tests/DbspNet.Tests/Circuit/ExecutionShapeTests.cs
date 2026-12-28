@@ -142,13 +142,27 @@ public class ExecutionShapeTests
     [Fact]
     public void AGlobalMaxFoldsTheLocalWorkers()
     {
-        // Slots by global id would be out of range, or leave the first ones empty.
+        // Slots by global id would be out of range; a slot for every global worker would leave some empty.
+        var frontiers = new List<MutableFrontier>();
         using var pc = ParallelCircuit.Build(ExecutionShape.Partial(4, 2, 3), b =>
         {
             var (_, s) = b.ZSetInput<int, Z64>("in");
-            b.Output(b.EnforceLateness(s, x => (long)x, 10, new MutableFrontier()), "out");
+            var frontier = new MutableFrontier();
+            frontiers.Add(frontier);
+            b.Output(b.EnforceLateness(s, x => (long)x, 10, frontier), "out");
         });
-        Assert.Equal(2, pc.Replicas.Count);
+        pc.WorkerInput<ZSet<int, Z64>>("in", 2).Push(ZSet.FromEntries([(100, Z64.One)]));
+        pc.WorkerInput<ZSet<int, Z64>>("in", 3).Push(ZSet.FromEntries([(200, Z64.One)]));
+        foreach (var replica in pc.Replicas)
+        {
+            replica.Step();
+        }
+
+        Assert.Equal([90L, 190L], frontiers.Select(f => f.Value));
+
+        // What Step does between ticks, which a partial circuit refuses.
+        Assert.Single(pc.Reductions).Reduce();
+        Assert.Equal([190L, 190L], frontiers.Select(f => f.Value));
     }
 
     [Fact]

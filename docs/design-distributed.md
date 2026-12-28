@@ -1103,7 +1103,7 @@ budget's loops over the replicas are all L. What was built differs from the sket
 `ExecutionShapeTests` compiles 12 program shapes and 3 typed ones for W = 4, and for five partial processes of that
 cluster, and compares each replica with the whole circuit's replica of the same global id: the operators, and the
 worker id and count of each that exchanges. Reading a local count for the global one, or mixing up the two ids, fails
-it; 14 such faults, put in one at a time, are all caught.
+it; 15 such faults, put in one at a time, are all caught.
 
 Still by local index, and left for D10: the workers a hang report lists as abandoned, and the order of the positions
 in a memory-budget report. The shard formula still has four copies (D6).
