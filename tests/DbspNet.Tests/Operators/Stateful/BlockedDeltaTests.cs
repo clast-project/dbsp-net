@@ -1464,6 +1464,150 @@ public class BlockedDeltaTests
         AssertSame(Managed(adds), sum);
     }
 
+    // The share is the exchange's to say (docs/design-distributed.md, D4): a sender whose exchange takes each
+    // bucket as it fills would hold fewer than one per destination. The same split, told it holds one bucket,
+    // gives each the whole 120-row chunk, and none is past it.
+    [Theory]
+    [InlineData("exchange")]
+    [InlineData("exchange-step")]
+    [InlineData("exchange-index")]
+    [InlineData("exchange-index-flat")]
+    [InlineData("exchange-index-step")]
+    public void An_exchange_split_takes_its_share_from_the_port(string op)
+    {
+        var adds = Enumerable.Range(0, 400).Select(i => (i, i % 4, 1L)).ToArray();
+        using var _ = SpillSettings.UseStepSpill(120, 10);
+        static int Partition(StructuralRow row) => (int)row[0]! % 4;
+        static StructuralRow Key(StructuralRow row) => new([row[0]]);
+        static (bool, StructuralRow) Keep(StructuralRow row) => (true, row);
+        foreach (var held in new[] { 4, 1 })
+        {
+            var port = new RecordingPort(workers: 4, held);
+            var input = new DbspNet.Core.Circuit.Stream<ZSet<StructuralRow, Z64>>(Spilled(adds, 120, 10));
+            var rows = new DbspNet.Core.Circuit.Stream<ZSet<StructuralRow, Z64>>(ZSet.Empty<StructuralRow, Z64>()) { DeltaFormat = Format };
+            var indexed = new DbspNet.Core.Circuit.Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>>(
+                IndexedZSet<StructuralRow, StructuralRow, Z64>.Empty) { DeltaFormat = op == "exchange-index-flat" ? null : IndexedFormat };
+            DbspNet.Core.Circuit.IOperator exchange = op switch
+            {
+                "exchange" => new DbspNet.Core.Circuit.Operators.ExchangeOp<StructuralRow, Z64>(input, rows, Partition, port),
+                "exchange-step" => new DbspNet.Core.Circuit.Operators.ExchangeStepOp<StructuralRow, StructuralRow, Z64>(input, rows, Keep, Partition, port),
+                "exchange-index-step" => new DbspNet.Core.Circuit.Operators.ExchangeIndexStepOp<StructuralRow, StructuralRow, StructuralRow, Z64>(
+                    input, indexed, Keep, Partition, Key, port),
+                _ => new DbspNet.Core.Circuit.Operators.ExchangeIndexOp<StructuralRow, StructuralRow, Z64>(input, indexed, Partition, Key, port),
+            };
+            exchange.Step();
+            Assert.Equal(4, port.Sent.Count);
+            foreach (var bucket in port.Sent)
+            {
+                Assert.Equal(100, bucket.Count);
+                var external = bucket switch
+                {
+                    DbspNet.Core.Circuit.Operators.ExchangeBuckets.SetBucket<StructuralRow, Z64> set => set.Set.IsExternal,
+                    DbspNet.Core.Circuit.Operators.GroupedBucket<StructuralRow, StructuralRow, Z64> grouped => grouped.Set.External is not null,
+                    _ => throw new InvalidOperationException($"a {bucket.GetType()} from a block-backed input"),
+                };
+                Assert.Equal(held == 4, external);
+            }
+        }
+    }
+
+    // A port that records what is sent, and to which nobody sends.
+    private sealed class RecordingPort(int workers, int held)
+        : DbspNet.Core.Circuit.ExchangePort<IReadOnlyList<KeyValuePair<StructuralRow, Z64>>>(
+            new DbspNet.Core.Circuit.LocalExchange<int>(DbspNet.Core.Circuit.ExecutionShape.SingleProcess(1)),
+            new DbspNet.Core.Circuit.WorkerIdentity(0, 0), workers)
+    {
+        internal List<IReadOnlyList<KeyValuePair<StructuralRow, Z64>>> Sent { get; } = [];
+
+        internal override int HeldBuckets => held;
+
+        internal override long ReceivedRows => 0;
+
+        internal override void Send(int destination, IReadOnlyList<KeyValuePair<StructuralRow, Z64>> batch, long rows)
+        {
+            Assert.Equal(batch.Count, rows);
+            Sent.Add(batch);
+        }
+
+        internal override void Broadcast(IReadOnlyList<KeyValuePair<StructuralRow, Z64>> batch, long rows) => throw new NotSupportedException();
+
+        internal override void Complete(Int128[]? metadata = null)
+        {
+        }
+
+        internal override void Await()
+        {
+        }
+
+        internal override bool Receive(out int source, out IReadOnlyList<KeyValuePair<StructuralRow, Z64>> batch)
+        {
+            source = -1;
+            batch = null!;
+            return false;
+        }
+
+        internal override Int128[]? Metadata(int source) => null;
+    }
+
+    // A gather knows a spilled bucket of its own layout by the format's id, not by the format object: another
+    // process's is another object (docs/design-distributed.md, D4).
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_gather_unions_spilled_buckets_whose_format_has_its_id(bool sameId)
+    {
+        var adds = Enumerable.Range(0, 60).Select(i => (i, i % 4, 1L)).ToArray();
+        using var _ = SpillSettings.UseStepSpill(0, 10);
+        var theirs = new OtherObject(Format, sameId ? Format.Id : "another layout");
+        var b = DeltaSpill.Rows(theirs, 0);
+        foreach (var (k, s, w) in adds)
+        {
+            b.Add(Row(k, s), new Z64(w));
+        }
+
+        var set = b.Build();
+        Assert.True(set.IsExternal);
+        var gathered = DbspNet.Core.Circuit.Operators.ExchangeBuckets.GatherBlocked(
+            [new DbspNet.Core.Circuit.Operators.ExchangeBuckets.SetBucket<StructuralRow, Z64>(set)], Format);
+        Assert.Equal(sameId, gathered is not null);
+        if (gathered is { } g)
+        {
+            AssertSame(Managed(adds), g);
+        }
+
+        static StructuralRow Key(StructuralRow row) => new([row[0]]);
+        var ib = DeltaSpillGroups.Blocked(new OtherObject(IndexedFormat, sameId ? IndexedFormat.Id : "another layout"));
+        foreach (var (k, s, w) in adds)
+        {
+            ib.Add(Key(Row(k, s)), Row(k, s), new Z64(w));
+        }
+
+        var groups = DbspNet.Core.Circuit.Operators.ExchangeBuckets.GatherGrouped(
+            [new DbspNet.Core.Circuit.Operators.GroupedBucket<StructuralRow, StructuralRow, Z64>(ib.Build(), adds.Length)], Key, IndexedFormat, out var rows);
+        Assert.Equal(sameId, groups is not null);
+        Assert.Equal(0, rows); // nothing decoded and keyed again
+        Assert.Equal(sameId ? adds.Length : 0, groups?.GroupCount ?? 0);
+    }
+
+    // The format of the same layout as another object, as a second process would have.
+    private sealed class OtherObject(ITraceBlockFormat inner, string id) : ITraceBlockFormat
+    {
+        public string Id => id;
+
+        public int ValueColumns => inner.ValueColumns;
+
+        public IBlockedTraceCodec? BackingCodec => inner.BackingCodec;
+
+        public bool Adopts(ITraceBlockFormat other) => inner.Adopts(other is OtherObject o ? o.Inner : other);
+
+        public int EntryBytes(StructuralRow key, StructuralRow value) => inner.EntryBytes(key, value);
+
+        public ITraceBlock Encode(StructuralRow[] keys, StructuralRow[] values, long[] weights, int[] hashes, int count) =>
+            inner.Encode(keys, values, weights, hashes, count);
+
+        private ITraceBlockFormat Inner => inner;
+    }
+
     // §5.33: a stored view's handle reads the tick's delta after the step, so the integrate op kept its input's
     // value to the end of the tick: a managed set of the view's whole tick of output (~20 GB across extended
     // TPC-DS tick 18). Past the step threshold the op re-stores it as blocks the view adopts; below it, and

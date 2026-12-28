@@ -1,0 +1,200 @@
+# Mutants over the exchange contract (scripts/ci/run_mutants.py; docs/design-distributed.md, D4 and §6.5 "Seam 2").
+# Each breaks something a port promises: a batch lost, kept alive or delivered into the wrong tick; sizes or metadata of
+# another tick; misuse, a partial process or an abort that goes unnoticed; a worker's two ids mixed up; a split that takes
+# its spill share from the worker count; a spilled bucket matched by its format object. The exchange's wait as the hang
+# watch sees it is in hang.toml. Not listed: a gather's builder capacity (ReceivedRows), which changes no result.
+
+[[mutant]]
+id      = "exchange-second-batch-overwrites-first"
+file    = "src/DbspNet.Core/Circuit/LocalExchange.cs"
+find    = '''                (cell.More ??= []).Add(batch);'''
+replace = '''                cell.First = batch;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ExchangePortTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "exchange-overflow-batch-kept"
+file    = "src/DbspNet.Core/Circuit/LocalExchange.cs"
+find    = '''
+                    cell.More[_next - 1] = default!;
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ExchangePortTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "exchange-first-batch-kept"
+file    = "src/DbspNet.Core/Circuit/LocalExchange.cs"
+find    = '''
+                    cell.First = default!;
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ExchangePortTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "exchange-rows-not-reset"
+file    = "src/DbspNet.Core/Circuit/LocalExchange.cs"
+find    = '''
+                exchange._rows[me, j] = 0;
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ExchangePortTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "exchange-stale-metadata-kept"
+file    = "src/DbspNet.Core/Circuit/LocalExchange.cs"
+find    = '''            exchange._metadata[Worker.GlobalId] = metadata;'''
+replace = '''            exchange._metadata[Worker.GlobalId] = metadata ?? exchange._metadata[Worker.GlobalId];'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ExchangePortTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "exchange-undrained-cell-not-refused"
+file    = "src/DbspNet.Core/Circuit/LocalExchange.cs"
+find    = '''                if (exchange._cells[me, j].Full)'''
+replace = '''                if (exchange._cells[me, j].Full && Environment.ProcessorCount < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ExchangePortTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "exchange-state-not-checked"
+file    = "src/DbspNet.Core/Circuit/LocalExchange.cs"
+find    = '''            if (_state != state)'''
+replace = '''            if (_state != state && Environment.ProcessorCount < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ExchangePortTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "exchange-partial-completes"
+file    = "src/DbspNet.Core/Circuit/LocalExchange.cs"
+find    = '''
+            exchange._shape.RequireWhole("complete an exchange");
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ExchangePortTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "exchange-wait-ignores-abort"
+file    = "src/DbspNet.Core/Circuit/LocalExchange.cs"
+find    = '''WaitRelieving(barrier, PressureRelief.Current, abort, progress)'''
+replace = '''WaitRelieving(barrier, PressureRelief.Current, CancellationToken.None, progress)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ExchangePortTests|FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "exchange-fault-point-gone"
+file    = "src/DbspNet.Core/Circuit/LocalExchange.cs"
+find    = '''
+            StepFaults.InExchange();
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests|FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "exchange-operator-sends-local-slot-as-global"
+file    = "src/DbspNet.Core/Circuit/Operators/ExchangeOp.cs"
+find    = '''        _slot = port.Worker.LocalIndex;'''
+replace = '''        _slot = port.Worker.GlobalId;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ExecutionShapeTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "range-rank-ranks-as-local-worker"
+file    = "src/DbspNet.Core/Operators/Stateful/RangeRankOp.cs"
+find    = '''        _worker = sizes.Worker.GlobalId;'''
+replace = '''        _worker = sizes.Worker.LocalIndex;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ExecutionShapeTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "exchange-split-share-ignores-port"
+file    = "src/DbspNet.Core/Circuit/Operators/ExchangeOp.cs"
+find    = '''_port.HeldBuckets'''
+replace = '''_port.Workers'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.BlockedDeltaTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "exchange-step-split-share-ignores-port"
+file    = "src/DbspNet.Core/Circuit/Operators/ExchangeStepOp.cs"
+find    = '''_port.HeldBuckets'''
+replace = '''_port.Workers'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.BlockedDeltaTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "exchange-index-step-split-share-ignores-port"
+file    = "src/DbspNet.Core/Circuit/Operators/ExchangeIndexStepOp.cs"
+find    = '''_port.HeldBuckets'''
+replace = '''_port.Workers'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.BlockedDeltaTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "exchange-index-split-share-ignores-port"
+file    = "src/DbspNet.Core/Circuit/Operators/ExchangeIndexOp.cs"
+find    = '''_port.HeldBuckets'''
+replace = '''_port.Workers'''
+count   = 2
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.BlockedDeltaTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "exchange-spilled-format-matched-by-object"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/ITraceBlock.cs"
+find    = ''' || string.Equals(Id, other.Id, StringComparison.Ordinal);'''
+replace = ''';'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.BlockedDeltaTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "range-rank-nets-not-summed"
+file    = "src/DbspNet.Core/Operators/Stateful/RangeRankOp.cs"
+find    = '''                newCounts[j] += senderNets[j];'''
+replace = '''                newCounts[j] = senderNets[j];'''
+tests   = "FullyQualifiedName~RangeRank"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "restore-partial-circuit-not-refused-first"
+file    = "src/DbspNet.Persistence/ParallelSnapshot.cs"
+find    = '''
+        circuit.Shape.RequireWhole("restore a checkpoint");
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ExecutionShapeTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "reshard-partial-circuit-not-refused-first"
+file    = "src/DbspNet.Persistence/ParallelReshard.cs"
+find    = '''
+        program.Circuit.Shape.RequireWhole("re-shard a checkpoint");
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ExecutionShapeTests"
+expect  = "killed"
+timeout = 60
