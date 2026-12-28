@@ -341,7 +341,7 @@ step-boundary `GlobalMaxReduction`. At the end of every `ParallelCircuit.Step`,
 the max of the replicas' `max_seen` is handed back to each (`StepBoundary`,
 which also sums their counts of dropped rows).
 - The driver does this between the "done" rendezvous and the next "go", so it
-  needs no extra barrier or exchange: about 15 ns per column per step at W=12.
+  needs no extra barrier or exchange: about 40 ns per column per step at W=12.
 - Every replica therefore drops against the global frontier as of the start of
   the tick, which is the serial rule and Feldera's (it filters on the delayed
   waterline).

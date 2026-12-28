@@ -7,7 +7,8 @@ between them.
 
 Status: **goal decided (Q1, 2026-12-17: G1 capacity and G2 throughput on bulk loads); bars and
 deployment target decided (I0.3, Q3, Q4, 2026-12-18); no other design decision taken;
-seams 1 and 2 of step 1 built (2026-12-27 and 12-28), behaviour unchanged.**
+step 1 (seams 1 and 2, step-boundary collectives) built (2026-12-27 and 12-28), behaviour unchanged but for two
+diagnostics (§6.5).**
 Survey taken 2026-12-17 on `main` @ `e61ea47`. I0.1 and I0.2 measured 2026-12-17 (§6): on bulk
 loads the network cost is bandwidth, not latency, and D1(b) needs no asynchronous dataflow (D1(c)).
 I3.1 and I7.1 measured 2026-12-18 (§6.3): the block encoding with zstd sends 0.31× the estimated
@@ -17,7 +18,8 @@ while the codec runs up to 3× slower.
 Step 1 began 2026-12-18 with the worker-count audit (§6.5): 370 sites, 96 worker-count checks of which
 88 mean the global count, so `Workers` stays global and seam 1 adds a local count. It found a
 wrong-answer bug in the typed parallel compiler (RIGHT/FULL join then GROUP BY; since fixed, #82). Seam 1 itself, `ExecutionShape`, was built on
-2026-12-27 (§6.5, "Built"), and seam 2, the exchange contract (D4(b)), on 2026-12-28 (§6.5, "Seam 2").
+2026-12-27 (§6.5, "Built"), and seam 2, the exchange contract (D4(b)), on 2026-12-28 (§6.5, "Seam 2"), as were the
+step-boundary collectives (D8(c)), which end step 1.
 It started from an architecture note of 2026-12-14 (journal, `research/dbsp/distributed.md`).
 That note's model is kept as the starting point and revised here: flat logical workers,
 topology-aware execution, exchanges as the data-plane seam, synchronous ticks, abort on
@@ -305,6 +307,43 @@ folded in-process today, and no decision names them. Lean: counters needed every
 metadata alone, the samples a broadcast whose metadata is the rows it stands for, and the net weights metadata beside the
 routed rows. So a multi-process build need not refuse range rank.
 
+**Decided and built: (c)** (2026-12-28), as `StepBoundary` (a process's side) and `BoundaryCombiner` (the control plane's).
+
+- **When a result is applied.** The combined result of tick t travels in **the first control message after the last "done" of
+  t, whatever it is**: the next "go", a checkpoint's "prepare" (D11), a request for stats. A process applies it before it does
+  anything else. Carried by "go" alone, a checkpoint between ticks would save each worker's own max: the frontier files would
+  differ between workers, a re-shard would refuse them, and a restore would admit rows that serial drops. A message of its own
+  after every tick would be right too, and costs one more per process per tick. In one process `Step` combines and applies
+  before it returns, so a checkpoint is what it was, byte for byte. A shutdown without a checkpoint applies nothing: replay
+  computes it again. The first "go" after a restore carries no value: the restored max is already global.
+- **Contract.** A partial, like a result, is `CollectiveValue(HasValue, Int128 Value)`: a plain value, whose default is the
+  identity ("no value seen yet"). The kinds are a closed set, `Max` and `Sum`. A generic collective would need a codec per
+  type, and nothing needs one. A sum is of running totals, so applying a result twice does no harm. Collectives match by
+  position. The combiner refuses a set that lacks a process, mixes ticks, or differs in length; that every process has the
+  same kinds in the same order is for D13's fingerprint (`StepBoundary.Kinds`; not built).
+- **"Go"** (`TickGo`) carries the tick, the clock, and the last boundary's result. **"Done"** (`TickDone`) carries the tick and
+  the partials.
+- **The clock** is part of "go". `AdvanceTime` still checks it and writes the replicas of its own process at once, since
+  `LogicalTime` and a checkpoint between ticks read it there; a process whose clock differs from the "go" takes the go's. The
+  journal records what it did.
+- **Failure.** A process that fails a tick never says "done", so the tick is never combined, and nothing is applied. A poisoned
+  circuit's collectives hold the last completed tick's result. Its operators may hold more, but it can neither step nor be
+  checkpointed. If a result cannot be applied, the circuit is poisoned, since its replicas may disagree.
+
+Counters, checked against their readers:
+
+| counter | read by, and when | ruling |
+|---|---|---|
+| LATENESS drops | `PublishLate` after every step (the log, the last error); `/stats`, during a batch too | with "done", a `Sum`: **built** |
+| view row counts | `/stats` between batches; the first read runs a job on the workers | on request, an exact `Int128` sum (#49) |
+| view bytes | every full output write | with egest (D9) |
+| ingest errors | counted by the driver at the push, not by the replicas | with ingest (D9) |
+| operator profiles | the runner's report at the end of a batch | on request |
+| operator memory | `/stats` between batches; a budget error | on request; the budget error is per process (D12) |
+| worker progress, abandoned workers | `/stats` during a tick, above all one that hangs | on request, or with a heartbeat (D10): a hung process never says "done" |
+
+So only one counter is needed every tick. The requests wait for a control plane (D2).
+
 ### D9. Ingest and output
 
 Ingest:
@@ -437,7 +476,7 @@ stays offline), and availability (D10(b)/(c)).
    context adds `LocalWorkers`, a global id and a local index, and `CompileContext.Workers` is read
    from the builder. Gates: everything in §1.3, B/ev and batch-1 step neutral.
    **Seam 1 is built** (§6.5, "Built"), **and so is the exchange contract** (I4.1; §6.5, "Seam 2"), with `RangeRankOp`'s
-   collectives on it. What is left of this step is the step-boundary collectives (D8(c)).
+   collectives on it, **and so are the step-boundary collectives** (D8(c); §6.5, "Step-boundary collectives"). This step is done.
 2. **In-process simulation backend (D14(b)):** encoded transport, completion, flow
    control, fencing and abort, all under a seeded fault injector. Distributed ≡ single
    process.
@@ -1059,7 +1098,7 @@ The W=1 ≡ W=N oracle has no typed RIGHT/FULL-join-then-GROUP-BY case.
   only because both parallel entry points pass an empty shareable set (`:139/927`); its W > 1 partition
   claim (`:4422`) is dead code. Keep that gate keyed on the parallel path, not on a worker count.
 - `GlobalMaxReduction.Reduce` dereferences every slot; a replica that never joined throws a null
-  reference instead of a clear error (D13).
+  reference instead of a clear error (D13). (Fixed 2026-12-28: it fails the build.)
 - `SpineBatchId` is unique per process, not per cluster. It is diagnostic today. If batch ids ever
   become durable, D11's manifest must qualify them by part.
 - Diagnostic counters (`RangeRankMode.Built`, `StarJoinMode.Built`, `HotKeySplitMode.Built`) count once
@@ -1164,12 +1203,39 @@ queries) it is within 0.2%, with the same output digests. TPC-DI SF=3 batch 1 at
 before and after: drain 6.75 and 6.77 s (ranges 6.61–6.98 and 6.50–6.91), allocation 30.06 GiB in both, drain plus output
 without the output's GC pauses 7.81 and 7.88 s (7.67–8.14 and 7.55–8.03). The mutants are in `tests/mutants/exchange.toml`.
 
+**Step-boundary collectives (2026-12-28).** The sites of the audit's three rows, as built:
+
+- **Step-boundary reduction.** `IStepBoundaryReduction` is `Fold` and `Apply` instead of one `Reduce`; `IGlobalMaxParticipant`
+  did not change, as the audit foresaw. `ParallelCircuit.Step` is now `RunTick(go)`, which returns "done", then combine and
+  apply. `RunTick` runs on a partial circuit up to its first exchange, which refuses, so tests drive several partial circuits
+  as the processes of a cluster; `Step` refuses a partial shape as before. A replica that never joined fails the build, where
+  it was a null reference in the first step.
+- **Clock.** In "go". `AdvanceTime`, the journal and replay did not change.
+- **Counters.** The LATENESS drops ride with "done". The audit listed ingest-error counts as folded over the replicas; they are
+  not (D8). Two diagnostics changed at W > 1. `/stats` counts late rows as of the last completed tick, where it could
+  include part of a tick that was running or had failed. When two LATENESS columns of a table drop rows in one tick, the log
+  and the last error follow the order of the columns, as serial does, not of the workers.
+- **Release planner.** The collectives stay opaque to it, and the reader of a sum holds no worker.
+
+Left for the simulation backend (step 2): who sends "go" and "done", and the requests in D8's table. Its processes call
+`RunTick`.
+
+Gates, against `main` @ `984bbb6b`, on the M4: the default, forced and forced+critical suites pass. Nexmark B/ev at W = 1 is
+identical on all ten queries. At W = 4 and 12 (`r3par`, 500k events, seven queries) it is within 0.03%, with the same digests.
+TPC-DI SF=3 batch 1 at W = 12, medians of 5 interleaved runs per arm, before and after: drain 6.35 and 6.30 s (ranges
+6.25–6.46 and 6.21–6.55), allocation 30.06 and 30.07 GiB, drain plus output without the output's GC pauses 7.43 and 7.39 s,
+the same view digests. The boundary itself, timed alone at W = 12 (`parlat`): 24–27 ns per LATENESS column, where the old
+reduction took 14–16, and 36–39 ns with the drop count, which used to be read after the step instead; 0 B. That is 0.1–0.2%
+of a one-row tick of 16 µs, below what a run can show: medians over 10 processes per arm of 17.6 and 17.8 µs without LATENESS,
+15.7 and 15.9 µs with. The mutants are in `tests/mutants/collectives.toml`.
+
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into
 shared-memory internals: `GlobalRankStandIn` (an in-process all-gather through `Rendezvous` and a raw
 `ExchangeCoordinator`, the `RangeRankOp` shape; D4/D8) and `ParallelLatenessBenchmark:111–114`
 (builds a `GlobalMaxReduction` and joins replicas directly; D8). Both must move to whatever replaces
-those APIs, or be dropped (`GlobalRankStandIn` moved with seam 2).
+those APIs, or be dropped (`GlobalRankStandIn` moved with seam 2, `ParallelLatenessBenchmark` with the step-boundary
+collectives).
 
 **Sites**
 
