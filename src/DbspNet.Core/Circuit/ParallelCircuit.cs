@@ -403,8 +403,8 @@ public sealed class ParallelCircuit : IDisposable
 
     /// <summary>
     /// Fail this circuit because of something outside it (another process of the cluster failed the tick,
-    /// docs/design-distributed.md, D10): poison it, and release every worker that waits. A step in progress throws
-    /// <paramref name="reason"/>, even if its workers all finish. The first reason stands. From any thread; nothing after
+    /// docs/design-distributed.md, D10): poison it, and release every worker that waits. A tick that <see cref="RunTick"/> has
+    /// not yet reported done throws <paramref name="reason"/>, even if its workers all finish. The first reason stands. From any thread; nothing after
     /// <see cref="Dispose"/>.
     /// </summary>
     internal void Abort(Exception reason)
@@ -453,7 +453,7 @@ public sealed class ParallelCircuit : IDisposable
 
     /// <summary>
     /// This process's part of a tick: from "go" to "done". A tick that faults or is aborted throws, poisons the circuit,
-    /// and folds nothing: the collectives keep the last completed tick's result, and nothing reads the operators again.
+    /// and reports nothing: the collectives keep the last completed tick's result, and nothing reads the operators again.
     /// </summary>
     /// <remarks>What a control plane over several processes calls instead of <see cref="Step"/>: a partial circuit can run
     /// it, up to its first exchange, which refuses until it has a transport.</remarks>
@@ -472,21 +472,26 @@ public sealed class ParallelCircuit : IDisposable
         }
 
         StepReplicas();
-        if (Volatile.Read(ref _aborted) is { } reason)
-        {
-            // Every worker got through, but the tick failed elsewhere: it must not be reported done.
-            throw new AggregateException("The parallel circuit was aborted from outside during a step.", reason);
-        }
 
+        TickDone done;
         try
         {
-            return Boundary.Fold(go.Tick);
+            done = Boundary.Fold(go.Tick);
         }
         catch (Exception e)
         {
             _fault = e;
             throw;
         }
+
+        // Every worker got through, but the tick failed elsewhere: it must not be reported done. Read last, so that an
+        // abort during the fold counts too.
+        if (Volatile.Read(ref _aborted) is { } reason)
+        {
+            throw new AggregateException("The parallel circuit was aborted from outside during a step.", reason);
+        }
+
+        return done;
     }
 
     /// <summary>Bring this process's replicas to the start of <paramref name="go"/>'s tick: the last boundary's result, if
@@ -667,8 +672,9 @@ public sealed class ParallelCircuit : IDisposable
     {
         // Once a hang is detected the released workers are on their way to "done", but one still
         // running may yet block in an operator, which the abort cannot release: keep looking for stalls.
-        // After an abort from outside there is nothing to detect: every wait is released already.
-        if (_hang is null && Volatile.Read(ref _aborted) is null && HangWatch.Deadlock(_progress, _versions) is { } deadlock)
+        // After an abort from outside there is no deadlock: every wait is released, though a worker's record says so
+        // only once its thread runs again. Read after the rule's passes: an abort during them may have released what they read.
+        if (_hang is null && HangWatch.Deadlock(_progress, _versions) is { } deadlock && Volatile.Read(ref _aborted) is null)
         {
             _leaving.Clear();
             Hang(deadlock, default, _leaving);

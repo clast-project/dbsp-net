@@ -246,6 +246,22 @@ public sealed class WaitPointTests : IDisposable
     }
 
     [Fact]
+    public void AnAbortWhileTheBoundaryIsFolded_IsNotReportedDone()
+    {
+        var reason = new InvalidOperationException("elsewhere");
+        ParallelCircuit? pc = null;
+        pc = ParallelCircuit.Build(2, b => b.JoinGlobalSum(() =>
+        {
+            pc?.Abort(reason);
+            return 1;
+        }));
+        using var _ = pc;
+        var e = Assert.Throws<AggregateException>(() => pc.RunTick(new TickGo(1, 0, default)));
+        Assert.Same(reason, Assert.Single(e.InnerExceptions));
+        Assert.Same(reason, pc.Fault);
+    }
+
+    [Fact]
     public async Task AWorkersOwnFault_IsReportedRatherThanTheAbort()
     {
         using var pc = Build(ExecutionShape.Partial(4, 0, 1), new Gate(outside: true), null);
@@ -272,6 +288,28 @@ public sealed class WaitPointTests : IDisposable
         var reason = new InvalidOperationException("elsewhere");
         pc.Abort(reason);
         slow.NothingOutside();
+        WaitForLooks();
+        slow.Open();
+        var e = await Assert.ThrowsAsync<AggregateException>(() => HangHarness.Bounded(tick));
+        Assert.Same(reason, Assert.Single(e.InnerExceptions));
+    }
+
+    [Fact]
+    public async Task AnAbortBetweenTheDeadlockRulesPasses_IsNoDeadlock()
+    {
+        // Worker 0 waits and worker 1 has finished: a deadlock, but for the abort that comes while the rule looks. The
+        // gate ignores it, as a released worker whose thread has not run yet still looks like it waits.
+        var slow = new Gate(outside: false, ignoresAbort: true);
+        using var pc = Build(ExecutionShape.Partial(4, 0, 1), slow, null);
+        var reason = new InvalidOperationException("elsewhere");
+        var aborted = 0;
+        HangWatch.BetweenPasses = () =>
+        {
+            pc.Abort(reason);
+            Interlocked.Increment(ref aborted);
+        };
+        var tick = Tick(pc);
+        HangHarness.WaitUntil(() => Volatile.Read(ref aborted) > 0, "the rule to look");
         WaitForLooks();
         slow.Open();
         var e = await Assert.ThrowsAsync<AggregateException>(() => HangHarness.Bounded(tick));

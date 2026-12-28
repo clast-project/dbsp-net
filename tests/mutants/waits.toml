@@ -73,10 +73,12 @@ timeout = 60
 [[mutant]]
 id      = "abort-tick-reported-done"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
-find    = '''        StepReplicas();
-        if (Volatile.Read(ref _aborted) is { } reason)'''
-replace = '''        StepReplicas();
-        if (Environment.ProcessorCount < 0 && Volatile.Read(ref _aborted) is { } reason)'''
+find    = '''        if (Volatile.Read(ref _aborted) is { } reason)
+        {
+            throw new AggregateException('''
+replace = '''        if (Environment.ProcessorCount < 0 && Volatile.Read(ref _aborted) is { } reason)
+        {
+            throw new AggregateException('''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
 expect  = "killed"
 timeout = 60
@@ -102,8 +104,31 @@ timeout = 60
 [[mutant]]
 id      = "abort-read-as-deadlock"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
-find    = '''if (_hang is null && Volatile.Read(ref _aborted) is null && '''
-replace = '''if (_hang is null && '''
+find    = ''' is { } deadlock && Volatile.Read(ref _aborted) is null)'''
+replace = ''' is { } deadlock)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "abort-during-fold-missed"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''            done = Boundary.Fold(go.Tick);'''
+replace = '''            if (Volatile.Read(ref _aborted) is null)
+            {
+                return Boundary.Fold(go.Tick);
+            }
+
+            done = Boundary.Fold(go.Tick);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "abort-during-deadlock-rule-missed"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''if (_hang is null && HangWatch.Deadlock(_progress, _versions) is { } deadlock && Volatile.Read(ref _aborted) is null)'''
+replace = '''if (_hang is null && Volatile.Read(ref _aborted) is null && HangWatch.Deadlock(_progress, _versions) is { } deadlock)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
 expect  = "killed"
 timeout = 60
