@@ -50,7 +50,7 @@ timeout = 60
 id      = "hang-deadlock-rule-ignores-barrier"
 file    = "src/DbspNet.Core/Circuit/StepProgress.cs"
 find    = """
-            else if (!ReferenceEquals(first, wait.Barrier))
+            else if (!ReferenceEquals(first, wait.Point))
 """
 replace = """
             else
@@ -63,10 +63,10 @@ timeout = 60
 id      = "hang-released-wait-counts-as-live"
 file    = "src/DbspNet.Core/Circuit/StepProgress.cs"
 find    = """
-            return barrier.CurrentPhaseNumber == phase ? (barrier, state) : null;
+            return point.Phase == phase ? (point, state) : null;
 """
 replace = """
-            return (barrier, state);
+            return (point, state);
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
@@ -76,12 +76,12 @@ timeout = 60
 id      = "hang-exchange-wait-not-recorded"
 file    = "src/DbspNet.Core/Circuit/LocalExchange.cs"
 find    = """
-            progress?.EnterWait(WorkerState.AtExchange, barrier);
+            progress?.EnterWait(WorkerState.AtExchange, point);
 """
 replace = """
             if (Environment.ProcessorCount < 0)
             {
-                progress?.EnterWait(WorkerState.AtExchange, barrier);
+                progress?.EnterWait(WorkerState.AtExchange, point);
             }
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
@@ -92,12 +92,12 @@ timeout = 60
 id      = "hang-phase-sync-wait-not-recorded"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
 find    = """
-        progress?.EnterWait(WorkerState.AtPhaseSync, _barrier);
+        progress?.EnterWait(WorkerState.AtPhaseSync, _point);
 """
 replace = """
         if (Environment.ProcessorCount < 0)
         {
-            progress?.EnterWait(WorkerState.AtPhaseSync, _barrier);
+            progress?.EnterWait(WorkerState.AtPhaseSync, _point);
         }
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
@@ -108,12 +108,12 @@ timeout = 60
 id      = "hang-done-wait-not-recorded"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
 find    = """
-            progress.EnterWait(WorkerState.AtDone, barrier);
+            progress.EnterWait(WorkerState.AtDone, _doneWait!);
 """
 replace = """
             if (Environment.ProcessorCount < 0)
             {
-                progress.EnterWait(WorkerState.AtDone, barrier);
+                progress.EnterWait(WorkerState.AtDone, _doneWait!);
             }
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"

@@ -72,6 +72,7 @@ public sealed class ParallelCircuit : IDisposable
     private readonly CancellationTokenSource _abort;
     private readonly Thread[]? _threads;
     private readonly Barrier? _barrier;
+    private readonly BarrierWait? _doneWait; // _barrier, as a worker waits at it
     private readonly Barrier? _workerBarrier;
     private readonly IPhaseSync? _phaseSync;
     private readonly Action<int> _stepJob;
@@ -79,6 +80,10 @@ public sealed class ParallelCircuit : IDisposable
     private volatile Action<int>? _job;
     private volatile bool _stopping;
     private Exception? _fault;
+
+    // Why something outside this circuit aborted it; null while nothing has. The lock is against Dispose.
+    private Exception? _aborted;
+    private readonly Lock _abortLock = new();
     private DbspHangException? _hang;
 
     // The memory-budget report's slots, allocated with the circuit (docs/design-memory-limits.md, D4).
@@ -135,10 +140,12 @@ public sealed class ParallelCircuit : IDisposable
             ExchangeCensus.BeginCircuit(_census, shape.Workers, exchanges, replicas[0].Operators);
         }
 
-        if (replicas.Length == 1)
+        if (replicas.Length == 1 && shape.IsWhole)
         {
             // Single worker: no thread, no barrier — Step runs inline so the
-            // hot path is identical to a plain RootCircuit.
+            // hot path is identical to a plain RootCircuit. (One worker of a larger
+            // circuit has a thread like any other: it waits for the other processes, so
+            // it needs the hang watch, the pressure relief and the abort.)
             _threads = null;
             _barrier = null;
             return;
@@ -148,6 +155,7 @@ public sealed class ParallelCircuit : IDisposable
         // calls Step. Each tick is two rendezvous — "go" then "done" — so the
         // controller and workers stay in lockstep with no scheduler.
         _barrier = new Barrier(replicas.Length + 1);
+        _doneWait = new BarrierWait(_barrier);
 
         // A workers-only barrier (the controller is not a participant) lets a
         // RunDataParallel job rendezvous its W workers between phases — e.g. the
@@ -394,6 +402,28 @@ public sealed class ParallelCircuit : IDisposable
     }
 
     /// <summary>
+    /// Fail this circuit because of something outside it (another process of the cluster failed the tick,
+    /// docs/design-distributed.md, D10): poison it, and release every worker that waits. A step in progress throws
+    /// <paramref name="reason"/>, even if its workers all finish. The first reason stands. From any thread; nothing after
+    /// <see cref="Dispose"/>.
+    /// </summary>
+    internal void Abort(Exception reason)
+    {
+        ArgumentNullException.ThrowIfNull(reason);
+        lock (_abortLock)
+        {
+            if (_disposed || _aborted is not null)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _aborted, reason);
+            Interlocked.CompareExchange(ref _fault, reason, null);
+            _abort.Cancel();
+        }
+    }
+
+    /// <summary>
     /// Advance every replica by one logical tick, running their <see cref="RootCircuit.Step"/>
     /// loops concurrently. Returns once all workers have finished the tick. If
     /// any worker's step throws, the others still complete and the failures are
@@ -442,6 +472,11 @@ public sealed class ParallelCircuit : IDisposable
         }
 
         StepReplicas();
+        if (Volatile.Read(ref _aborted) is { } reason)
+        {
+            // Every worker got through, but the tick failed elsewhere: it must not be reported done.
+            throw new AggregateException("The parallel circuit was aborted from outside during a step.", reason);
+        }
 
         try
         {
@@ -632,7 +667,8 @@ public sealed class ParallelCircuit : IDisposable
     {
         // Once a hang is detected the released workers are on their way to "done", but one still
         // running may yet block in an operator, which the abort cannot release: keep looking for stalls.
-        if (_hang is null && HangWatch.Deadlock(_progress, _versions) is { } deadlock)
+        // After an abort from outside there is nothing to detect: every wait is released already.
+        if (_hang is null && Volatile.Read(ref _aborted) is null && HangWatch.Deadlock(_progress, _versions) is { } deadlock)
         {
             _leaving.Clear();
             Hang(deadlock, default, _leaving);
@@ -916,7 +952,8 @@ public sealed class ParallelCircuit : IDisposable
             }
         }
 
-        return roots ?? cancellations;
+        // Aborted from outside: the reason, not the waits it ended.
+        return roots ?? (cancellations is not null && Volatile.Read(ref _aborted) is { } reason ? [reason] : cancellations);
     }
 
     /// <summary>
@@ -1054,10 +1091,10 @@ public sealed class ParallelCircuit : IDisposable
             }
 
             // "done". A worker that finished first waits relieving its traces under pressure (§5.28).
-            progress.EnterWait(WorkerState.AtDone, barrier);
+            progress.EnterWait(WorkerState.AtDone, _doneWait!);
             try
             {
-                PressureRelief.WaitRelieving(barrier, relief, CancellationToken.None, progress);
+                PressureRelief.WaitRelieving(_doneWait!, relief, CancellationToken.None, progress);
             }
             catch (OperationCanceledException)
             {
@@ -1095,7 +1132,10 @@ public sealed class ParallelCircuit : IDisposable
             return;
         }
 
-        _disposed = true;
+        lock (_abortLock)
+        {
+            _disposed = true;
+        }
 
         if (ExchangeCensus.Enabled)
         {
@@ -1191,13 +1231,13 @@ internal sealed class NoopPhaseSync : IPhaseSync
 /// </summary>
 internal sealed class WorkerPhaseSync : IPhaseSync
 {
-    private readonly Barrier _barrier;
+    private readonly BarrierWait _point;
     private readonly CancellationToken _abort;
     private readonly RootCircuit[] _replicas;
 
     internal WorkerPhaseSync(Barrier barrier, RootCircuit[] replicas, CancellationToken abort)
     {
-        _barrier = barrier;
+        _point = new BarrierWait(barrier);
         _abort = abort;
         _replicas = replicas;
     }
@@ -1211,10 +1251,10 @@ internal sealed class WorkerPhaseSync : IPhaseSync
             StepFaults.InPhaseSync(_replicas[progress.LocalIndex]);
         }
 
-        progress?.EnterWait(WorkerState.AtPhaseSync, _barrier);
+        progress?.EnterWait(WorkerState.AtPhaseSync, _point);
         try
         {
-            _barrier.SignalAndWait(_abort);
+            _point.Wait(_abort);
         }
         finally
         {

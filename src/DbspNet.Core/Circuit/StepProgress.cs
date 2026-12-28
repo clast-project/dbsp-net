@@ -80,7 +80,7 @@ internal sealed class WorkerProgress
     private int _version;
     private int _op = -1;
     private WorkerState _state;
-    private Barrier? _barrier;
+    private WaitPoint? _waitPoint;
     private long _phase;
     private long _since = Stopwatch.GetTimestamp();
 
@@ -144,12 +144,12 @@ internal sealed class WorkerProgress
         Volatile.Write(ref _version, _version + 2);
     }
 
-    /// <summary>About to wait at <paramref name="barrier"/> (before signalling it).</summary>
-    internal void EnterWait(WorkerState state, Barrier barrier)
+    /// <summary>About to wait at <paramref name="point"/> (before arriving at it).</summary>
+    internal void EnterWait(WorkerState state, WaitPoint point)
     {
         Interlocked.Increment(ref _version); // odd: changing
-        _phase = barrier.CurrentPhaseNumber;
-        _barrier = barrier;
+        _phase = point.Phase;
+        _waitPoint = point;
         _state = state;
         _since = Stopwatch.GetTimestamp();
         Volatile.Write(ref _version, _version + 1); // even again
@@ -159,19 +159,19 @@ internal sealed class WorkerProgress
     internal void ExitWait()
     {
         Interlocked.Increment(ref _version);
-        _barrier = null;
+        _waitPoint = null;
         _state = WorkerState.Running;
         Volatile.Write(ref _version, _version + 1);
     }
 
     /// <summary>
-    /// Pressure relief between the slices of a wait at <paramref name="barrier"/>
+    /// Pressure relief between the slices of a wait at <paramref name="point"/>
     /// (<see cref="DbspNet.Core.Operators.Stateful.Blocks.PressureRelief.WaitRelieving"/>): a freeze, which spills, so
     /// it may block like any operator. While it runs the worker is not waiting, so the hang watch can see
     /// it stall; at "done" it is running again, so the watch can abandon it. False: it was abandoned
     /// meanwhile, and must not wait again (a stuck worker left the barrier's participants).
     /// </summary>
-    internal bool Relieve(DbspNet.Core.Operators.Stateful.Blocks.PressureRelief relief, Barrier barrier)
+    internal bool Relieve(DbspNet.Core.Operators.Stateful.Blocks.PressureRelief relief, WaitPoint point)
     {
         var state = _state;
         var status = Status;
@@ -199,15 +199,15 @@ internal sealed class WorkerProgress
             return false;
         }
 
-        EnterWait(state, barrier);
+        EnterWait(state, point);
         return true;
     }
 
     /// <summary>
     /// The wait this worker is in, read whole: null when it is not waiting, the read was torn, or the
-    /// barrier it waits at has already moved on (the worker was released and has not yet said so).
+    /// place it waits at has already moved on (the worker was released and has not yet said so).
     /// </summary>
-    internal (Barrier Barrier, WorkerState State)? LiveWait()
+    internal (WaitPoint Point, WorkerState State)? LiveWait()
     {
         var v1 = Volatile.Read(ref _version);
         if ((v1 & 1) != 0)
@@ -215,18 +215,18 @@ internal sealed class WorkerProgress
             return null;
         }
 
-        var barrier = _barrier;
+        var point = _waitPoint;
         var phase = _phase;
         var state = _state;
         Interlocked.MemoryBarrier();
-        if (Volatile.Read(ref _version) != v1 || barrier is null)
+        if (Volatile.Read(ref _version) != v1 || point is null)
         {
             return null;
         }
 
         try
         {
-            return barrier.CurrentPhaseNumber == phase ? (barrier, state) : null;
+            return point.Phase == phase ? (point, state) : null;
         }
         catch (ObjectDisposedException)
         {
@@ -317,33 +317,34 @@ internal static class HangWatch
     internal static volatile Action? BetweenPasses;
 
     /// <summary>
-    /// A deadlock: every worker is in a live wait, and not all at the same barrier. Null: none.
+    /// A deadlock: every worker is in a live wait, not all at the same place, and none that something outside the circuit
+    /// can end (<see cref="WaitPoint.EndsFromOutside"/>). Null: none.
     /// </summary>
     /// <remarks>
     /// The workers are read one after another, so one pass is no snapshot: worker 0 read at an exchange
     /// that then completes, and worker 1 read at "done" after it, look deadlocked. A second pass checks
     /// that every worker's version is unchanged and its wait still live: each was then in the wait it was
-    /// first read in from before the second pass began (no barrier moves back), so all were at once.
+    /// first read in from before the second pass began (no wait point moves back), so all were at once.
     /// Allocates nothing when given <paramref name="versions"/>, one slot per worker for the first pass.
     /// </remarks>
     internal static string? Deadlock(WorkerProgress[] workers, int[]? versions = null)
     {
-        Barrier? first = null;
+        WaitPoint? first = null;
         var mixed = false;
         versions ??= new int[workers.Length];
         for (var i = 0; i < workers.Length; i++)
         {
             versions[i] = workers[i].Version;
-            if (workers[i].LiveWait() is not { } wait)
+            if (workers[i].LiveWait() is not { } wait || wait.Point.EndsFromOutside)
             {
                 return null;
             }
 
             if (first is null)
             {
-                first = wait.Barrier;
+                first = wait.Point;
             }
-            else if (!ReferenceEquals(first, wait.Barrier))
+            else if (!ReferenceEquals(first, wait.Point))
             {
                 mixed = true;
             }
