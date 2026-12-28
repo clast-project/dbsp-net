@@ -46,16 +46,31 @@ public sealed class Resolver
         }
     }
 
+    // The sides' own columns of USING keys that the statement reads, by table and column (ColumnQualifier).
+    private readonly HashSet<(string Table, string Column)> _ownKeysRead = [];
+
     public PlanStatement Resolve(SqlStatement statement)
     {
-        _resolvedAhead.Clear();
-        return statement switch
+        _ownKeysRead.Clear();
+        while (true)
         {
-            CreateTableStatement ct => ResolveCreateTable(ct),
-            CreateViewStatement cv => ResolveCreateView(cv),
-            SqlQuery q => new SelectPlan(ResolveQuery(q, EmptyCteScope)),
-            _ => throw new ResolveException($"unsupported statement kind: {statement.GetType().Name}"),
-        };
+            _resolvedAhead.Clear();
+            try
+            {
+                return statement switch
+                {
+                    CreateTableStatement ct => ResolveCreateTable(ct),
+                    CreateViewStatement cv => ResolveCreateView(cv),
+                    SqlQuery q => new SelectPlan(ResolveQuery(q, EmptyCteScope)),
+                    _ => throw new ResolveException($"unsupported statement kind: {statement.GetType().Name}"),
+                };
+            }
+            catch (UncarriedKeyException e) when (_ownKeysRead.Add(e.Key))
+            {
+                // FROM is resolved before what reads it. Now the key is carried, by all joins of that table and
+                // column in the statement, so each pass finds a key that none before it did.
+            }
+        }
     }
 
     private LogicalPlan ResolveQuery(
@@ -1655,7 +1670,7 @@ public sealed class Resolver
         // partition / order / argument expressions resolve against the full
         // source schema and the operator can compute them per row.
         var baseQuery = new SelectStatement(
-            Items: new SelectItem[] { new StarSelectItem(null) },
+            Items: new SelectItem[] { new StarSelectItem(null) { WithOwnKeys = true } },
             From: stmt.From,
             Where: stmt.Where,
             GroupBy: System.Array.Empty<Expression>(),
@@ -2905,13 +2920,13 @@ public sealed class Resolver
     /// single unqualified copy (taken from the preserved side for outer
     /// joins). Output order follows the SQL standard: the merged USING columns
     /// first (in USING order), then the remaining left columns, then the
-    /// remaining right columns.
+    /// remaining right columns. A side the merged column is no copy of has its own
+    /// column of the key after the merged ones, if the statement reads it
+    /// (<see cref="ColumnQualifier"/>).
     /// </summary>
     private LogicalPlan ResolveUsingJoin(JoinClause join, LogicalPlan left, LogicalPlan right, int leftCount)
     {
         var equi = new List<JoinEquality>();
-        var usingLeftIdx = new List<int>();
-        var usingRightCombinedIdx = new List<int>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var leftCasts = new Dictionary<int, SqlType>();
         var rightCasts = new Dictionary<int, SqlType>();
@@ -2945,14 +2960,50 @@ public sealed class Resolver
             }
 
             equi.Add(new JoinEquality(li, ri, keyType));
-            usingLeftIdx.Add(li);
-            usingRightCombinedIdx.Add(leftCount + ri);
+        }
+
+        // The merged column is a copy of a side's key where the join pads no row of that side and does not cast the key:
+        // the side's name finds it. Another side has a column of its own, from before the cast.
+        var merged = new List<ColumnQualifier>(equi.Count);
+        var ownKeys = new List<(bool Left, int Index, string Name, ColumnQualifier Tables)>();
+        foreach (var e in equi)
+        {
+            var copyOf = new List<string>();
+            var uncarried = new List<string>();
+            foreach (var isLeft in new[] { true, false })
+            {
+                var index = isLeft ? e.LeftIndex : e.RightIndex;
+                var key = (isLeft ? left : right).Schema[index];
+                var tables = key.Qualifier?.Tables ?? [];
+                var padded = join.Type is JoinType.FullOuter || join.Type == (isLeft ? JoinType.RightOuter : JoinType.LeftOuter);
+                if (!padded && !(isLeft ? leftCasts : rightCasts).ContainsKey(index))
+                {
+                    copyOf.AddRange(tables);
+                }
+                else if (tables.Any(t => _ownKeysRead.Contains((t, key.Name))))
+                {
+                    ownKeys.Add((isLeft, index, key.Name, ColumnQualifier.OwnKey(tables)));
+                }
+                else
+                {
+                    uncarried.AddRange(tables);
+                }
+
+                uncarried.AddRange(key.Qualifier?.Uncarried ?? []);
+            }
+
+            merged.Add(ColumnQualifier.Merged(left.Schema[e.LeftIndex].Qualifier, right.Schema[e.RightIndex].Qualifier, copyOf, uncarried));
         }
 
         // Cast mismatched key columns to the common type in place (schema shape/indices
-        // preserved). No-op when every key already shares a type.
-        left = CoerceKeyColumns(left, leftCasts);
-        right = CoerceKeyColumns(right, rightCasts);
+        // preserved), with the values from before the cast that are read after them. No-op when
+        // every key already shares a type.
+        var leftOwn = ownKeys.Where(k => k.Left && leftCasts.ContainsKey(k.Index)).Select(static k => k.Index).ToList();
+        var rightOwn = ownKeys.Where(k => !k.Left && rightCasts.ContainsKey(k.Index)).Select(static k => k.Index).ToList();
+        var (leftColumns, rightColumns) = (leftCount, right.Schema.Count);
+        left = CoerceKeyColumns(left, leftCasts, leftOwn);
+        right = CoerceKeyColumns(right, rightCasts, rightOwn);
+        leftCount = left.Schema.Count;
 
         var joinOutputSchema = join.Type switch
         {
@@ -2971,19 +3022,15 @@ public sealed class Resolver
         // preserved row whose own key is NULL, so it is nullable when either
         // side's column is, as KeyType is.
         var takeLeftForMerged = join.Type != JoinType.RightOuter;
+        var usingLeftIdx = equi.Select(static e => e.LeftIndex).ToList();
+        var usingRightCombinedIdx = equi.Select(e => leftCount + e.RightIndex).ToList();
         var mergedLeft = new HashSet<int>(usingLeftIdx);
         var mergedRight = new HashSet<int>(usingRightCombinedIdx);
 
         var projections = new List<ProjectionItem>();
         for (var i = 0; i < join.UsingColumns!.Count; i++)
         {
-            // The merged column carries the source side's qualifier (the side it
-            // is taken from; the left side for FULL's COALESCE), NOT null. This
-            // matches PostgreSQL, where `t1.*` includes the USING key — and a
-            // null qualifier would be dropped by qualified-star expansion
-            // (`s1.*` keeps only `Qualifier == "s1"`), which is how the ivm-bench
-            // SCD2 models (`select s1.* … using (symbol)`) lost the key. Bare-name
-            // access still works: an unqualified reference ignores the qualifier.
+            // `t1.*` includes the USING key, as in PostgreSQL: the merged column, or t1's own.
             if (join.Type == JoinType.FullOuter)
             {
                 var leftCol = joinOutputSchema[usingLeftIdx[i]];
@@ -2997,16 +3044,23 @@ public sealed class Resolver
                         new ResolvedColumn(usingRightCombinedIdx[i], rightCol.Type),
                     },
                     mergedType);
-                projections.Add(new ProjectionItem(coalesce, join.UsingColumns[i], leftCol.Qualifier));
+                projections.Add(new ProjectionItem(coalesce, join.UsingColumns[i], merged[i]));
                 continue;
             }
 
             var idx = takeLeftForMerged ? usingLeftIdx[i] : usingRightCombinedIdx[i];
             var c = joinOutputSchema[idx];
-            projections.Add(new ProjectionItem(new ResolvedColumn(idx, c.Type), join.UsingColumns[i], c.Qualifier));
+            projections.Add(new ProjectionItem(new ResolvedColumn(idx, c.Type), join.UsingColumns[i], merged[i]));
         }
 
-        for (var i = 0; i < leftCount; i++)
+        foreach (var (isLeft, index, name, tables) in ownKeys)
+        {
+            var before = (isLeft ? leftOwn : rightOwn).IndexOf(index);
+            var i = (isLeft ? 0 : leftCount) + (before < 0 ? index : (isLeft ? leftColumns : rightColumns) + before);
+            projections.Add(new ProjectionItem(new ResolvedColumn(i, joinOutputSchema[i].Type), name, tables));
+        }
+
+        for (var i = 0; i < leftColumns; i++)
         {
             if (mergedLeft.Contains(i))
             {
@@ -3017,7 +3071,7 @@ public sealed class Resolver
             projections.Add(new ProjectionItem(new ResolvedColumn(i, c.Type), c.Name, c.Qualifier));
         }
 
-        for (var i = leftCount; i < joinOutputSchema.Count; i++)
+        for (var i = leftCount; i < leftCount + rightColumns; i++)
         {
             if (mergedRight.Contains(i))
             {
@@ -3032,8 +3086,9 @@ public sealed class Resolver
     }
 
     /// <summary>Return <paramref name="input"/> with the given columns cast to a new type
-    /// in place (same column names/qualifiers/indices), or unchanged if no casts.</summary>
-    private static LogicalPlan CoerceKeyColumns(LogicalPlan input, Dictionary<int, SqlType> casts)
+    /// in place (same column names/qualifiers/indices), or unchanged if no casts. The columns
+    /// <paramref name="uncast"/> come once more after all others, as they were.</summary>
+    private static LogicalPlan CoerceKeyColumns(LogicalPlan input, Dictionary<int, SqlType> casts, List<int> uncast)
     {
         if (casts.Count == 0)
         {
@@ -3048,6 +3103,11 @@ public sealed class Resolver
                 ? MaybeCast(new ResolvedColumn(i, c.Type), target)
                 : new ResolvedColumn(i, c.Type);
             projections.Add(new ProjectionItem(expr, c.Name, c.Qualifier));
+        }
+
+        foreach (var i in uncast)
+        {
+            projections.Add(new ProjectionItem(new ResolvedColumn(i, input.Schema[i].Type), input.Schema[i].Name));
         }
 
         return new ProjectPlan(input, projections, BuildProjectSchema(projections));
@@ -3100,21 +3160,13 @@ public sealed class Resolver
 
     private static void CheckNoDuplicateQualifiers(Schema left, Schema right)
     {
-        var leftQuals = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var c in left.Columns)
-        {
-            if (c.Qualifier is { } q)
-            {
-                leftQuals.Add(q);
-            }
-        }
+        static IEnumerable<string> Tables(Schema side) =>
+            side.Columns.SelectMany(static c => c.Qualifier is { } q ? q.Tables.Concat(q.Uncarried) : []);
 
-        foreach (var c in right.Columns)
+        var leftTables = Tables(left).ToHashSet(StringComparer.Ordinal);
+        if (Tables(right).FirstOrDefault(leftTables.Contains) is { } twice)
         {
-            if (c.Qualifier is { } q && leftQuals.Contains(q))
-            {
-                throw new ResolveException($"duplicate table alias '{q}' in FROM clause");
-            }
+            throw new ResolveException($"duplicate table alias '{twice}' in FROM clause");
         }
     }
 
@@ -3216,7 +3268,7 @@ public sealed class Resolver
                     {
                         var c = schema[i];
                         // Don't expand the hidden subquery-join columns.
-                        if (IsHiddenSubqueryColumn(c))
+                        if (IsHiddenSubqueryColumn(c) || (c.Qualifier is { QualifiedOnly: true } && !s.WithOwnKeys))
                         {
                             continue;
                         }
@@ -3225,21 +3277,21 @@ public sealed class Resolver
                     }
 
                     break;
-                case StarSelectItem s:
+                case StarSelectItem { TableQualifier: { } table }:
                     var any = false;
                     for (var i = 0; i < starLimit; i++)
                     {
                         var c = schema[i];
-                        if (string.Equals(c.Qualifier, s.TableQualifier, StringComparison.Ordinal))
+                        if (IsOfTable(c, table))
                         {
-                            result.Add(new ProjectionItem(new ResolvedColumn(i, c.Type), c.Name, c.Qualifier));
+                            result.Add(new ProjectionItem(new ResolvedColumn(i, c.Type), c.Name, table));
                             any = true;
                         }
                     }
 
                     if (!any)
                     {
-                        throw new ResolveException($"unknown table '{s.TableQualifier}' in SELECT {s.TableQualifier}.*");
+                        throw new ResolveException($"unknown table '{table}' in SELECT {table}.*");
                     }
 
                     break;
@@ -3256,6 +3308,12 @@ public sealed class Resolver
 
         return result;
     }
+
+    /// <summary>Whether <c>table.*</c> has the column.</summary>
+    private static bool IsOfTable(SchemaColumn column, string table) =>
+        column.Qualifier?.Lacks(table) == true
+            ? throw new UncarriedKeyException(table, column.Name)
+            : column.Qualifier?.Finds(table) == true;
 
     private static (string Name, string? Qualifier) DeriveProjectionName(Expression expr, string? alias)
     {
@@ -4529,7 +4587,7 @@ public sealed class Resolver
     private static ResolveException OuterReadRefused(OuterScope outer, int index, string where)
     {
         var column = outer.Columns[index];
-        var name = column.Qualifier is null ? column.Name : column.Qualifier + "." + column.Name;
+        var name = ColumnQualifier.Show(column.Qualifier?.Reference, column.Name);
         return new ResolveException(
             $"a correlated subquery reads the outer column '{name}' {where}; only equi-correlation is supported: "
             + "a conjunct (own column = outer column) of the subquery's WHERE");
@@ -5481,7 +5539,7 @@ public sealed class Resolver
             if (level.Ungrouped is { } ungrouped && ungrouped.TryResolve(cr.Qualifier, cr.Name) >= 0)
             {
                 throw new ResolveException(
-                    $"column '{(cr.Qualifier is null ? cr.Name : cr.Qualifier + "." + cr.Name)}' must appear in GROUP BY or in an aggregate");
+                    $"column '{ColumnQualifier.Show(cr.Qualifier, cr.Name)}' must appear in GROUP BY or in an aggregate");
             }
         }
 
@@ -6219,7 +6277,7 @@ public sealed class Resolver
             ColumnReference cr when preSchema.TryResolve(cr.Qualifier, cr.Name) < 0
                 && ResolveOuterColumn(cr, outer) is { } outerColumn => outerColumn,
             ColumnReference cr => throw new ResolveException(
-                $"column '{(cr.Qualifier is null ? cr.Name : cr.Qualifier + "." + cr.Name)}' must appear in GROUP BY or in an aggregate"),
+                $"column '{ColumnQualifier.Show(cr.Qualifier, cr.Name)}' must appear in GROUP BY or in an aggregate"),
             _ => throw new ResolveException($"unsupported expression in aggregate query: {expr.GetType().Name}"),
         };
     }
@@ -6954,9 +7012,9 @@ public sealed class Resolver
                     continue;
                 }
 
-                if (star.TableQualifier is null || string.Equals(c.Qualifier, star.TableQualifier, StringComparison.Ordinal))
+                if (star.TableQualifier is { } table ? IsOfTable(c, table) : c.Qualifier is not { QualifiedOnly: true })
                 {
-                    result.Add(new ExpressionSelectItem(new ColumnReference(c.Qualifier, c.Name), null));
+                    result.Add(new ExpressionSelectItem(new ColumnReference(star.TableQualifier ?? c.Qualifier?.Reference, c.Name), null));
                     any = true;
                 }
             }

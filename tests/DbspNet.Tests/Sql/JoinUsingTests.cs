@@ -171,4 +171,123 @@ public class JoinUsingTests
         Assert.ThrowsAny<Exception>(() =>
             resolver.Resolve(Parser.ParseStatement("SELECT * FROM a JOIN b USING (nope)")));
     }
+
+    private static LogicalPlan Resolve(string query)
+    {
+        var resolver = new Resolver(new Catalog());
+        foreach (var table in new[] { "a (g INT, v INT)", "b (g INT, v INT)", "l (g BIGINT, w INT)", "n (g INT NOT NULL, w INT NOT NULL)" })
+        {
+            resolver.Resolve(Parser.ParseStatement("CREATE TABLE " + table));
+        }
+
+        return ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
+    }
+
+    /// <summary>A table's key is a column of its own only where the merged column is no copy of it (issue #180).</summary>
+    [Theory]
+    [InlineData("SELECT b.g FROM a FULL JOIN b USING (g) GROUP BY g", "b.g")]
+    [InlineData("SELECT a.g FROM a FULL JOIN b USING (g) GROUP BY g", "a.g")]
+    [InlineData("SELECT b.g FROM a LEFT JOIN b USING (g) GROUP BY g", "b.g")]
+    [InlineData("SELECT g FROM a LEFT JOIN b USING (g) GROUP BY b.g", "g")]
+    [InlineData("SELECT * FROM a FULL JOIN (SELECT g FROM b) AS d USING (g) GROUP BY d.g, a.v", "g")]
+    [InlineData("SELECT l.g FROM a LEFT JOIN l USING (g) GROUP BY g", "l.g")]
+    [InlineData("SELECT a.g FROM a JOIN l USING (g) GROUP BY g", "a.g")]
+    public void AnotherColumnThanTheGroupKey_IsRefusedByItsName(string query, string column) =>
+        Assert.Equal(
+            $"column '{column}' must appear in GROUP BY or in an aggregate",
+            Assert.Throws<ResolveException>(() => Resolve(query)).Message);
+
+    [Theory]
+    [InlineData("SELECT a.g FROM a LEFT JOIN b USING (g) GROUP BY g")]
+    [InlineData("SELECT b.g FROM a RIGHT JOIN b USING (g) GROUP BY g")]
+    [InlineData("SELECT a.g, b.g AS bg FROM a JOIN b USING (g) GROUP BY g")]
+    [InlineData("SELECT g FROM a JOIN b USING (g) GROUP BY b.g")]
+    [InlineData("SELECT l.g FROM a JOIN l USING (g) GROUP BY g")]
+    public void ACopyOfTheGroupKey_IsTheGroupKey(string query) => Assert.NotNull(Resolve(query));
+
+    [Theory]
+    [InlineData("SELECT z.g FROM a FULL JOIN b USING (g)", "unknown column 'z.g'")]
+    [InlineData("SELECT b.h FROM a FULL JOIN b USING (g)", "unknown column 'b.h'")]
+    [InlineData("SELECT z.* FROM a FULL JOIN b USING (g)", "unknown table 'z' in SELECT z.*")]
+    [InlineData("SELECT 1 AS x FROM a FULL JOIN b USING (g) JOIN n AS b ON b.w = a.v", "duplicate table alias 'b' in FROM clause")]
+    [InlineData("SELECT 1 AS x FROM (SELECT g FROM a) AS a FULL JOIN (SELECT g FROM b) AS d USING (g) JOIN n AS d ON d.w = 1", "duplicate table alias 'd' in FROM clause")]
+    public void ANameThatIsNotThere_IsRefusedAsBefore(string query, string message) =>
+        Assert.Equal(message, Assert.Throws<ResolveException>(() => Resolve(query)).Message);
+
+    [Theory]
+    [InlineData("a JOIN l", "g BIGINT, ag INTEGER, og BIGINT")]
+    [InlineData("a LEFT JOIN l", "g BIGINT, ag INTEGER, og BIGINT")]
+    [InlineData("a RIGHT JOIN l", "g BIGINT, ag INTEGER, og BIGINT")]
+    [InlineData("a FULL JOIN l", "g BIGINT, ag INTEGER, og BIGINT")]
+    [InlineData("a JOIN n", "g INTEGER, ag INTEGER, og INTEGER")]
+    [InlineData("a RIGHT JOIN n", "g INTEGER NOT NULL, ag INTEGER, og INTEGER NOT NULL")]
+    [InlineData("a LEFT JOIN n", "g INTEGER, ag INTEGER, og INTEGER")]
+    [InlineData("a FULL JOIN n", "g INTEGER, ag INTEGER, og INTEGER")]
+    public void ATablesKey_HasThatTablesType(string from, string columns)
+    {
+        var other = from[^1];
+        var schema = Resolve($"SELECT g, a.g AS ag, {other}.g AS og FROM {from} USING (g)").Schema;
+        Assert.Equal(columns, string.Join(", ", schema.Columns.Select(c => c.Name + " " + c.Type.Display)));
+    }
+
+    [Theory]
+    [InlineData("SELECT * FROM a FULL JOIN b USING (g)", "g, v, v")]
+    [InlineData("SELECT b.* FROM a FULL JOIN b USING (g)", "g, v")]
+    [InlineData("SELECT a.*, b.* FROM a JOIN b USING (g)", "g, v, g, v")]
+    [InlineData("SELECT *, b.g AS x FROM a FULL JOIN b USING (g)", "g, v, v, x")]
+    [InlineData("SELECT *, ROW_NUMBER() OVER (PARTITION BY b.g ORDER BY a.v) AS n FROM a LEFT JOIN b USING (g)", "g, v, v, n")]
+    public void AStar_HasTheKeyOnce_AndATablesStarItsOwn(string query, string columns) =>
+        Assert.Equal(columns, string.Join(", ", Resolve(query).Schema.Columns.Select(c => c.Name)));
+
+    /// <summary>A join carries a table's own key only for a statement that reads it: another has the plan it had.</summary>
+    [Theory]
+    [InlineData("SELECT g, a.v FROM a LEFT JOIN b USING (g)", 3)]
+    [InlineData("SELECT * FROM a FULL JOIN b USING (g)", 3)]
+    [InlineData("SELECT a.*, b.v AS w FROM a LEFT JOIN b USING (g)", 3)]
+    [InlineData("SELECT a.*, b.* FROM a JOIN b USING (g)", 3)]
+    [InlineData("SELECT b.g FROM a LEFT JOIN b USING (g)", 4)]
+    [InlineData("SELECT b.* FROM a LEFT JOIN b USING (g)", 4)]
+    [InlineData("SELECT b.g FROM a FULL JOIN b USING (g)", 4)]
+    [InlineData("SELECT a.g, b.g AS h FROM a FULL JOIN b USING (g)", 5)]
+    [InlineData("SELECT g, a.v FROM a LEFT JOIN b USING (g) WHERE EXISTS (SELECT 1 FROM n WHERE n.w = b.g)", 4)]
+    public void AJoin_CarriesTheKeysThatAreRead(string query, int columns) =>
+        Assert.Equal(columns, Assert.Single(MergesOfA(Resolve(query))).Projections.Count);
+
+    [Fact]
+    public void AJoin_CarriesNoKeyThatAnEarlierStatementRead()
+    {
+        var resolver = new Resolver(new Catalog());
+        LogicalPlan? plan = null;
+        foreach (var sql in new[]
+        {
+            "CREATE TABLE a (g INT, v INT)", "CREATE TABLE b (g INT, v INT)",
+            "SELECT b.g FROM a LEFT JOIN b USING (g)", "SELECT g FROM a LEFT JOIN b USING (g)",
+        })
+        {
+            plan = (resolver.Resolve(Parser.ParseStatement(sql)) as SelectPlan)?.Query;
+        }
+
+        Assert.Equal(3, Assert.Single(MergesOfA(plan!)).Projections.Count);
+    }
+
+    // The projections that merge the keys of a join of the table a.
+    private static List<ProjectPlan> MergesOfA(LogicalPlan plan)
+    {
+        var joins = new List<ProjectPlan>();
+        Collect(plan);
+        return joins;
+
+        void Collect(LogicalPlan plan)
+        {
+            if (plan is ProjectPlan { Input: JoinPlan { Left: ScanPlan { TableName: "a" } } } merged)
+            {
+                joins.Add(merged);
+            }
+
+            foreach (var input in PlanColumnLiveness.Children(plan))
+            {
+                Collect(input);
+            }
+        }
+    }
 }
