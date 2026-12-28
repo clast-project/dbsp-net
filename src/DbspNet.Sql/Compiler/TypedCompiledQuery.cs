@@ -164,6 +164,7 @@ public sealed class TypedTableInput
     // A single insert or delete: false when it was quarantined (logged, not pushed).
     private bool CheckSingle(object?[] values, long weight)
     {
+        _ingestor?.RequireWhole();
         ValidateArity(values);
         var faults = Errors.NewFaults();
         if (_contract.Check(values, weight, row: 0, faults))
@@ -227,6 +228,8 @@ public sealed class TypedTableInput
         ArgumentNullException.ThrowIfNull(deltas);
         if (_ingestor is not null)
         {
+            _ingestor.RequireWhole();
+
             // Hand the raw rows straight to the ingestor — it encodes on the
             // worker threads. Reuse the caller's list when it is already one
             // (the common large-batch case), else materialize once.

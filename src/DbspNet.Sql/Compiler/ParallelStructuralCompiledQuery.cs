@@ -465,6 +465,7 @@ public sealed class ShardedTableInput
     public void Push(IEnumerable<(object?[] Values, long Weight)> deltas)
     {
         ArgumentNullException.ThrowIfNull(deltas);
+        _handle.RequireWhole();
         var b = deltas.TryGetNonEnumeratedCount(out var n)
             ? new ZSetBuilder<StructuralRow, Z64>(n)
             : new ZSetBuilder<StructuralRow, Z64>();
@@ -545,6 +546,7 @@ public sealed class ShardedTableInput
         int rowCount, long[]? weights, Func<int, int, object?[][]> decode, bool decoded, RowFaults? faults)
     {
         ArgumentNullException.ThrowIfNull(decode);
+        _handle.RequireWhole();
         if (weights is not null && Array.IndexOf(weights, 0L, 0, rowCount) >= 0)
         {
             // Zero weights drop rows, so the built rows are not contiguous source rows; decode
@@ -635,6 +637,7 @@ public sealed class ShardedTableInput
     private void PushColumns(object?[][] columns, long[]? weights, int rowCount, bool decoded, RowFaults? faults)
     {
         ArgumentNullException.ThrowIfNull(columns);
+        _handle.RequireWhole();
         if (columns.Length != Schema.Count)
         {
             throw new ArgumentException(
@@ -707,6 +710,7 @@ public sealed class ShardedTableInput
 
     private void PushSingle(object?[] values, long weight)
     {
+        _handle.RequireWhole();
         ValidateArity(values);
         var faults = Errors.NewFaults();
         if (!_contract.Check(values, weight, row: 0, faults))

@@ -40,6 +40,10 @@ public sealed class ShardedInputHandle<TKey, TWeight>
     /// <summary>The workers in this process: how many threads to split a large input over.</summary>
     internal int LocalWorkers => _shape.LocalWorkers;
 
+    /// <summary>Throw unless this process hosts every worker. An input that checks its rows first asks before it does:
+    /// a row the check rejects never reaches <see cref="Push"/>.</summary>
+    internal void RequireWhole() => _shape.RequireWhole("push an input");
+
     /// <summary>Drop every value queued on any replica since the last step
     /// (<see cref="InputHandle{T}.Discard"/>).</summary>
     internal void Discard()
@@ -57,7 +61,7 @@ public sealed class ShardedInputHandle<TKey, TWeight>
     public void Push(ZSet<TKey, TWeight> delta)
     {
         ArgumentNullException.ThrowIfNull(delta);
-        _shape.RequireWhole("push an input");
+        RequireWhole();
         var workers = _shape.Workers;
         if (workers == 1)
         {
@@ -114,7 +118,7 @@ public sealed class ShardedInputHandle<TKey, TWeight>
             throw new ArgumentOutOfRangeException(nameof(count));
         }
 
-        _shape.RequireWhole("push an input");
+        RequireWhole();
         var workers = _shape.Workers;
         if (workers == 1 || count < ParallelSplitThreshold)
         {

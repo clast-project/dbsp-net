@@ -209,6 +209,30 @@ public class ExecutionShapeTests
     }
 
     [Fact]
+    public void ARowThatWouldBeQuarantined_IsRefusedToo()
+    {
+        // The input contract's check comes before the push, and a bad row stops there.
+        var options = new CompileOptions { IngestErrors = IngestErrorPolicy.Quarantine };
+        var shape = ExecutionShape.Partial(4, 1);
+        const string Query = "SELECT k, COUNT(*) AS n FROM a GROUP BY k";
+        Assert.True(SqlProgram.TryCompileParallel(
+            [.. Tables, "CREATE VIEW q AS " + Query], new HashSet<string> { "q" }, shape, out var program, options: options));
+        using var p = program!;
+        var a = p.Table("a");
+        Assert.Throws<NotSupportedException>(() => a.Insert(null, 1, "x"));
+        Assert.Throws<NotSupportedException>(() => a.Delete(null, 1, "x"));
+        Assert.Throws<NotSupportedException>(() => a.Push([([null, 1, "x"], 1L)]));
+        Assert.Throws<NotSupportedException>(() => a.PushColumns([[null], [1], ["x"]], null, 1));
+        Assert.Throws<NotSupportedException>(() => a.PushColumnBlocks(1, null, (_, _) => [[null], [1], ["x"]]));
+        Assert.All(p.IngestErrorStats(), s => Assert.Equal(0, s.IngestErrors));
+
+        Assert.True(TypedPlanCompiler.TryCompileParallel(Plan(Query), shape, out var typed, options: options));
+        using var t = typed!;
+        Assert.Throws<NotSupportedException>(() => t.Table("a").Insert(null, 1, "x"));
+        Assert.Throws<NotSupportedException>(() => t.Table("a").Push([([null, 1, "x"], 1L)]));
+    }
+
+    [Fact]
     public void Partial_RejectsBadIds()
     {
         Assert.Throws<ArgumentException>(() => ExecutionShape.Partial(4));
