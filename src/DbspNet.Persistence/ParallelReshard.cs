@@ -46,6 +46,9 @@ public static class ParallelReshard
     {
         ArgumentNullException.ThrowIfNull(fs);
         ArgumentNullException.ThrowIfNull(program);
+
+        // Before anything is read: whatever the store holds, a partial circuit cannot re-shard it.
+        program.Circuit.Shape.RequireWhole("re-shard a checkpoint");
         using var gcMode = CheckpointGcMode.Enter();
         await CheckpointCleanup.WaitAsync(fs).ConfigureAwait(false);
 

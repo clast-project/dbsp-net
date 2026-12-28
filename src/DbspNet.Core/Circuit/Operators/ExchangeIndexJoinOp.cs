@@ -10,7 +10,7 @@ namespace DbspNet.Core.Circuit.Operators;
 /// <b>one</b> cross-worker rendezvous: re-partitions both the left and the right
 /// Z-set stream by <c>hash(key)%W</c> (same join key, so matching rows co-locate)
 /// and gathers each into an <see cref="IndexedZSet{TKey,TRow,TWeight}"/> — across a
-/// single <see cref="ExchangeCoordinator{T}"/> barrier instead of the two that a
+/// single <see cref="ExchangePort{TBatch}"/> wait instead of the two that a
 /// pair of independent <see cref="ExchangeIndexOp{TKey,TRow,TWeight}"/>s would use.
 /// </summary>
 /// <remarks>
@@ -25,11 +25,10 @@ namespace DbspNet.Core.Circuit.Operators;
 /// two indexed outputs are identical to the unfused form), and because the two
 /// exchanges were independent and adjacent (no data dependency between them — see
 /// <c>TypedPlanCompiler.CompileJoin</c>) one barrier is sufficient.</para>
-/// <para>The shared coordinator carries a per-cell pair — the left bucket and the
-/// right bucket worker <c>from</c> is sending to worker <c>to</c>. Coordination is
-/// otherwise identical to <see cref="ExchangeIndexOp{TKey,TRow,TWeight}"/>: the
-/// self-synchronising mailbox grid, the publish-then-<see cref="ExchangeCoordinator{T}.Wait"/>,
-/// the column gather. See that type for the rendezvous contract.</para>
+/// <para>The exchange's batch is a pair — the left bucket and the right bucket one
+/// worker sends another. Coordination is otherwise identical to
+/// <see cref="ExchangeIndexOp{TKey,TRow,TWeight}"/>; see
+/// <see cref="ExchangePort{TBatch}"/> for the contract.</para>
 /// </remarks>
 internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : IOperator
     where TKey : notnull
@@ -47,10 +46,8 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
     private readonly Func<TRightRow, TKey> _rightKeyOf;
     private readonly StructuralKeyColumns? _leftProbe;
     private readonly StructuralKeyColumns? _rightProbe;
-    private readonly ExchangeCoordinator<DualBucket> _coordinator;
-    private readonly int _worker;
-    private readonly int _workers;
-    private readonly CancellationToken _abort;
+    private readonly ExchangePort<DualBucket> _port;
+    private readonly int _slot; // this worker's StepProfiler slot
 
     internal ExchangeIndexJoinOp(
         Stream<ZSet<TLeftRow, TWeight>> leftInput,
@@ -61,9 +58,7 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
         Func<TRightRow, int> rightPartition,
         Func<TLeftRow, TKey> leftKeyOf,
         Func<TRightRow, TKey> rightKeyOf,
-        ExchangeCoordinator<DualBucket> coordinator,
-        int worker,
-        CancellationToken abort)
+        ExchangePort<DualBucket> port)
     {
         _leftInput = leftInput;
         _rightInput = rightInput;
@@ -75,10 +70,8 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
         _rightKeyOf = rightKeyOf;
         _leftProbe = IndexedZSetBuilder<TKey, TLeftRow, TWeight>.ProbeFor(leftKeyOf);
         _rightProbe = IndexedZSetBuilder<TKey, TRightRow, TWeight>.ProbeFor(rightKeyOf);
-        _coordinator = coordinator;
-        _worker = worker;
-        _workers = coordinator.Workers;
-        _abort = abort;
+        _port = port;
+        _slot = port.Worker.LocalIndex;
     }
 
     /// <summary>The pair of per-destination buckets one worker sends another in a tick.</summary>
@@ -88,13 +81,13 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
 
     public void Step()
     {
-        var workers = _workers;
+        var workers = _port.Workers;
         var profile = StepProfiler.Active;
         var t0 = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
 
         // Split each side's rows into one append-only bucket per destination. The
         // inputs are Z-sets so their keys are distinct, so a bucket never merges
-        // (see ExchangeIndexOp). Buckets are allocated lazily; empty cells stay null.
+        // (see ExchangeIndexOp). Buckets are allocated lazily; empty ones stay null.
         var leftBuckets = new IReadOnlyList<KeyValuePair<TLeftRow, TWeight>>?[workers];
         var rightBuckets = new IReadOnlyList<KeyValuePair<TRightRow, TWeight>>?[workers];
         long splitRows = 0;
@@ -112,32 +105,39 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
             splitRows++;
         }
 
-        // Publish both sides' rows of the grid as one pair-payload per destination,
-        // then rendezvous ONCE — the whole point of fusing the two exchanges.
+        // Send both sides' buckets for a destination as one pair, then wait for the peers ONCE — the whole
+        // point of fusing the two exchanges.
         for (var j = 0; j < workers; j++)
         {
-            _coordinator.Publish(_worker, j, new DualBucket(leftBuckets[j], rightBuckets[j]));
             if (ExchangeCensus.Enabled)
             {
-                var (lr, lb) = ExchangeCensus.Measure(_coordinator, _worker, j, leftBuckets[j], part: 0);
-                var (rr, rb) = ExchangeCensus.Measure(_coordinator, _worker, j, rightBuckets[j], part: 1);
-                _coordinator.Count(_worker, j, (lr + rr, lb < 0 || rb < 0 ? -1 : lb + rb));
+                var (lr, lb) = ExchangeCensus.Measure(_port, j, leftBuckets[j], part: 0);
+                var (rr, rb) = ExchangeCensus.Measure(_port, j, rightBuckets[j], part: 1);
+                _port.Count(j, (lr + rr, lb < 0 || rb < 0 ? -1 : lb + rb));
+            }
+
+            var rows = (leftBuckets[j]?.Count ?? 0L) + (rightBuckets[j]?.Count ?? 0L);
+            if (rows > 0)
+            {
+                _port.Send(j, new DualBucket(leftBuckets[j], rightBuckets[j]), rows);
             }
         }
+
+        _port.Complete();
 
         if (profile)
         {
             var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordSplit(_worker, t1 - t0, splitRows);
+            StepProfiler.RecordSplit(_slot, t1 - t0, splitRows);
             t0 = t1;
         }
 
-        _coordinator.Wait(_abort);
+        _port.Await();
 
         if (profile)
         {
             var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordWait(_worker, t2 - t0);
+            StepProfiler.RecordWait(_slot, t2 - t0);
             t0 = t2;
         }
 
@@ -147,9 +147,8 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
         var leftIndexed = new IndexedZSetBuilder<TKey, TLeftRow, TWeight>();
         var rightIndexed = new IndexedZSetBuilder<TKey, TRightRow, TWeight>();
         long gatherRows = 0;
-        for (var src = 0; src < workers; src++)
+        while (_port.Receive(out _, out var pair))
         {
-            var pair = _coordinator.Take(src, _worker);
             if (pair.Left is not null)
             {
                 foreach (var (row, weight) in ExchangeBuckets.Items(pair.Left))
@@ -175,7 +174,7 @@ internal sealed class ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight> : 
         if (profile)
         {
             var t3 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordGather(_worker, t3 - t0, gatherRows);
+            StepProfiler.RecordGather(_slot, t3 - t0, gatherRows);
         }
     }
 }

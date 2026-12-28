@@ -104,21 +104,22 @@ public static partial class PlanToCircuit
         out ParallelStructuralCompiledQuery? compiled,
         ISqlSnapshotCodecs? snapshotCodecs = null,
         CompileOptions? options = null) =>
-        TryCompileParallel(plan, workers, out compiled, snapshotCodecs, options, StructuralRowCodec.Instance);
+        TryCompileParallel(
+            plan, ExecutionShape.SingleProcess(workers), out compiled, snapshotCodecs, options, StructuralRowCodec.Instance);
 
     /// <summary><see cref="TryCompileParallel(LogicalPlan, int, out ParallelStructuralCompiledQuery?, ISqlSnapshotCodecs?, CompileOptions?)"/>
     /// under another row codec (tests: a recording codec sees every row the circuit and its inputs
     /// build).</summary>
     internal static bool TryCompileParallel(
         LogicalPlan plan,
-        int workers,
+        ExecutionShape shape,
         out ParallelStructuralCompiledQuery? compiled,
         ISqlSnapshotCodecs? snapshotCodecs,
         CompileOptions? options,
         IRowCodec<StructuralRow> codec)
     {
         ArgumentNullException.ThrowIfNull(plan);
-        ArgumentOutOfRangeException.ThrowIfLessThan(workers, 1);
+        ArgumentNullException.ThrowIfNull(shape);
         compiled = null;
         options ??= CompileOptions.Default;
 
@@ -151,12 +152,11 @@ public static partial class PlanToCircuit
         var prevStagingCapacity = SpineStagingConfig.Capacity;
         SpineStagingConfig.Capacity = options.TraceFamily == TraceFamily.Spine ? options.SpineStagingCapacity : 0;
         ParallelCircuit circuit;
-        var replica = 0;
         try
         {
-            circuit = ParallelCircuit.Build(workers, builder =>
+            circuit = ParallelCircuit.Build(shape, builder =>
             {
-                var first = replica++ == 0;
+                var first = builder.IsFirstReplica;
                 var replicaLate = new List<LateSource>();
                 var streams = new Dictionary<string, Stream<ZSet<StructuralRow, Z64>>>(StringComparer.Ordinal);
 
@@ -165,8 +165,8 @@ public static partial class PlanToCircuit
                 // the step-boundary global max.
                 var frontiers = new Dictionary<LatenessSource, IFrontier>();
                 var ctx = new CompileContext(
-                    streams, tableSchemas, codec, snapshotCodecs, options, monotonicity,
-                    frontiers, emptyShareable, workers, options.RelationRowCounts)
+                    builder.Workers, streams, tableSchemas, codec, snapshotCodecs, options, monotonicity,
+                    frontiers, emptyShareable, options.RelationRowCounts)
                 {
                     SharedPlans = SharedPlanNodes(plan),
                 };
@@ -442,7 +442,7 @@ public static partial class PlanToCircuit
                     ? CollectShareableArrangements(plan)
                     : (IReadOnlySet<ArrangementKey>)System.Collections.Immutable.ImmutableHashSet<ArrangementKey>.Empty;
                 var ctx = new CompileContext(
-                    streams, tableSchemas, codec, snapshotCodecs, options, monotonicity, frontiers, shareable)
+                    builder.Workers, streams, tableSchemas, codec, snapshotCodecs, options, monotonicity, frontiers, shareable)
                 {
                     SingleUseCtes = SingleUseCtes(plan),
                     SharedPlans = SharedPlanNodes(plan),
@@ -716,7 +716,7 @@ public static partial class PlanToCircuit
                         ? CollectShareableArrangements(optimizedQuery)
                         : emptyShareable;
                     var ctx = new CompileContext(
-                        streams, schemas, codec, snapshotCodecs, options, monotonicity, frontiers, shareable)
+                        builder.Workers, streams, schemas, codec, snapshotCodecs, options, monotonicity, frontiers, shareable)
                     {
                         InlineViews = inlineViews,
                         SingleUseCtes = SingleUseCtes(optimizedQuery, inlineViews),
@@ -843,14 +843,15 @@ public static partial class PlanToCircuit
         out ParallelCompiledProgram? compiled,
         ISqlSnapshotCodecs? snapshotCodecs = null,
         CompileOptions? options = null) =>
-        TryCompileProgramParallel(tables, views, workers, out compiled, snapshotCodecs, options, errorViewOutput: false);
+        TryCompileProgramParallel(
+            tables, views, ExecutionShape.SingleProcess(workers), out compiled, snapshotCodecs, options, errorViewOutput: false);
 
     /// <param name="errorViewOutput">Materialise the built-in <c>error_view</c> as an output, as
     /// <see cref="CompileProgram(IReadOnlyList{CreateTablePlan}, IReadOnlyList{ProgramView}, ISqlSnapshotCodecs?, CompileOptions?, bool)"/>.</param>
     internal static bool TryCompileProgramParallel(
         IReadOnlyList<CreateTablePlan> tables,
         IReadOnlyList<ProgramView> views,
-        int workers,
+        ExecutionShape shape,
         out ParallelCompiledProgram? compiled,
         ISqlSnapshotCodecs? snapshotCodecs,
         CompileOptions? options,
@@ -858,7 +859,7 @@ public static partial class PlanToCircuit
     {
         ArgumentNullException.ThrowIfNull(tables);
         ArgumentNullException.ThrowIfNull(views);
-        ArgumentOutOfRangeException.ThrowIfLessThan(workers, 1);
+        ArgumentNullException.ThrowIfNull(shape);
         compiled = null;
         options ??= CompileOptions.Default;
         var codec = StructuralRowCodec.Instance;
@@ -961,14 +962,13 @@ public static partial class PlanToCircuit
         SpineStagingConfig.Capacity = options.TraceFamily == TraceFamily.Spine ? options.SpineStagingCapacity : 0;
         ParallelCircuit circuit;
         var reshard = new ReshardRecorder();
-        var replica = 0;
         try
         {
-            circuit = ParallelCircuit.Build(workers, builder =>
+            circuit = ParallelCircuit.Build(shape, builder =>
             {
                 // The closure runs once per replica, in worker order; record placements while
                 // building replica 0 only.
-                reshard.Active = replica++ == 0;
+                reshard.Active = builder.IsFirstReplica;
                 var streams = new Dictionary<string, Stream<ZSet<StructuralRow, Z64>>>(StringComparer.Ordinal);
                 var schemas = new Dictionary<string, Schema>(StringComparer.Ordinal);
 
@@ -1014,7 +1014,7 @@ public static partial class PlanToCircuit
                         builder.Output(integrated.Output, "view:" + ErrorView.Name);
                         if (!viewShards.TryGetValue(ErrorView.Name, out var shardList))
                         {
-                            shardList = new List<IntegratedViewHandle<StructuralRow>>(workers);
+                            shardList = new List<IntegratedViewHandle<StructuralRow>>(shape.LocalWorkers);
                             viewShards[ErrorView.Name] = shardList;
                         }
 
@@ -1033,8 +1033,8 @@ public static partial class PlanToCircuit
                     // operators get their own codec instances — exactly what the
                     // per-worker snapshot subtree expects.
                     var ctx = new CompileContext(
-                        streams, schemas, codec, snapshotCodecs, options, monotonicity,
-                        frontiers, emptyShareable, workers, rowCounts)
+                        builder.Workers, streams, schemas, codec, snapshotCodecs, options, monotonicity,
+                        frontiers, emptyShareable, rowCounts)
                     {
                         Reshard = reshard,
                         SharedPlans = SharedPlanNodes(optimized),
@@ -1088,7 +1088,7 @@ public static partial class PlanToCircuit
                         // handles in shard order.
                         if (!viewShards.TryGetValue(v.ViewName, out var shardList))
                         {
-                            shardList = new List<IntegratedViewHandle<StructuralRow>>(workers);
+                            shardList = new List<IntegratedViewHandle<StructuralRow>>(shape.LocalWorkers);
                             viewShards[v.ViewName] = shardList;
                         }
 
@@ -1632,6 +1632,7 @@ public static partial class PlanToCircuit
     private sealed class CompileContext
     {
         public CompileContext(
+            int workers,
             IReadOnlyDictionary<string, Stream<ZSet<StructuralRow, Z64>>> scans,
             IReadOnlyDictionary<string, Schema> tableSchemas,
             IRowCodec<StructuralRow> codec,
@@ -1640,7 +1641,6 @@ public static partial class PlanToCircuit
             MonotonicityInfo monotonicity,
             IReadOnlyDictionary<LatenessSource, IFrontier> frontiers,
             IReadOnlySet<ArrangementKey> shareableArrangements,
-            int workers = 1,
             IReadOnlyDictionary<string, long>? rowCounts = null)
         {
             Scans = scans;
@@ -1701,8 +1701,9 @@ public static partial class PlanToCircuit
         }
 
         /// <summary>
-        /// Replica count W when this compile targets a <see cref="ParallelCircuit"/>;
-        /// 1 for a plain single circuit. When &gt; 1 the key-sensitive operators
+        /// Global worker count W when this compile targets a <see cref="ParallelCircuit"/>, read from its
+        /// builder (<see cref="CircuitBuilder.Workers"/>) so that it cannot differ from the count the exchanges
+        /// are built with; 1 for a plain single circuit. When &gt; 1 the key-sensitive operators
         /// (join / aggregate / distinct / partitioned window / partitioned top-K)
         /// re-shard by their key so equal keys co-locate on one worker; at W&lt;=1
         /// every <c>Exchange*</c> the compiler emits degrades to the identical
@@ -2561,7 +2562,7 @@ public static partial class PlanToCircuit
     /// <see cref="CteScanPlan"/> is a leaf). Exhaustive, like <see cref="CollectScans"/>:
     /// an unknown node type throws rather than being silently skipped.
     /// </summary>
-    private static void ForEachChild(LogicalPlan p, Action<LogicalPlan> visit)
+    internal static void ForEachChild(LogicalPlan p, Action<LogicalPlan> visit)
     {
         switch (p)
         {

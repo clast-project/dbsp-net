@@ -96,6 +96,13 @@ internal interface ITraceBlock
 /// key and value schema.</summary>
 internal interface ITraceBlockFormat
 {
+    /// <summary>Names the layout: two formats with one id encode and read the same blocks, whichever process made
+    /// them. An exchange matches its spilled buckets by it (docs/design-distributed.md, D4).</summary>
+    string Id { get; }
+
+    /// <summary>Whether <paramref name="other"/> is this format, by <see cref="Id"/>.</summary>
+    bool SameAs(ITraceBlockFormat other) => ReferenceEquals(this, other) || string.Equals(Id, other.Id, StringComparison.Ordinal);
+
     /// <summary>Columns in a value row.</summary>
     int ValueColumns { get; }
 

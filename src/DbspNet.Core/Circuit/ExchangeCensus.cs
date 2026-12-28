@@ -15,8 +15,8 @@ namespace DbspNet.Core.Circuit;
 /// <remarks>
 /// <para><b>Free when off.</b> <see cref="Enabled"/> is a static readonly read of the settings, so the
 /// JIT folds every call site away.</para>
-/// <para><b>Recording.</b> A publishing worker adds its bucket's rows and bytes to its own row of the
-/// coordinator's source-by-destination matrix, so workers never write the same cell. The driver reads
+/// <para><b>Recording.</b> A sending worker adds its bucket's rows and bytes to its own row of the
+/// exchange's source-by-destination matrix, so workers never write the same cell. The driver reads
 /// and clears every matrix between ticks (<see cref="EndTick"/>), when the workers are parked.</para>
 /// <para><b>Bytes are an estimate</b> of a compact encoding: fixed widths, strings as length plus
 /// UTF-8 bytes, a null bitmap per row, and the weight. A key type the estimator does not know
@@ -69,17 +69,16 @@ internal static class ExchangeCensus
     }
 
     /// <summary><see cref="Measure{TKey,TWeight}(IReadOnlyList{KeyValuePair{TKey,TWeight}})"/> of the bucket
-    /// worker <paramref name="from"/> publishes to <paramref name="to"/> (-1: to every worker) in
-    /// <paramref name="coordinator"/>, saving it when <c>DBSPNET_EXCHANGE_CAPTURE</c> is set
+    /// <paramref name="port"/>'s worker sends to <paramref name="to"/> (-1: to every worker), saving it when <c>DBSPNET_EXCHANGE_CAPTURE</c> is set
     /// (<see cref="ExchangeCapture"/>). <paramref name="part"/> tells a fused join's two sides apart.</summary>
     internal static (long Rows, long Bytes) Measure<TKey, TWeight>(
-        IExchangeCoordinator coordinator, int from, int to, IReadOnlyList<KeyValuePair<TKey, TWeight>>? bucket, int part = 0)
+        IExchangePort port, int to, IReadOnlyList<KeyValuePair<TKey, TWeight>>? bucket, int part = 0)
         where TWeight : struct
     {
         var measured = Measure(bucket);
         if (ExchangeCapture.Enabled)
         {
-            ExchangeCapture.Save(coordinator, from, to, part, bucket, measured.Bytes);
+            ExchangeCapture.Save(port.Exchange, port.Worker.GlobalId, to, part, bucket, measured.Bytes);
         }
 
         return measured;
@@ -150,16 +149,16 @@ internal static class ExchangeCensus
 
     // Circuits built and not yet ended: one process-exit handler writes their matrices if the host
     // exits without disposing them. An ended circuit leaves, so the census never keeps it alive.
-    private static readonly Dictionary<int, (IReadOnlyList<IExchangeCoordinator> Coordinators, IReadOnlyList<IOperator> Operators)> Active = [];
+    private static readonly Dictionary<int, (IReadOnlyList<IExchange> Exchanges, IReadOnlyList<IOperator> Operators)> Active = [];
     private static bool _exitHooked;
 
     /// <summary>Record the circuit's shape once, at build, and make sure its matrices and dependency
     /// graph are written even if the host exits without disposing it. <paramref name="operators"/> is
     /// one replica's operator list (every replica has the same shape), read at the end.</summary>
-    internal static void BeginCircuit(int circuit, int workers, IReadOnlyList<IExchangeCoordinator> coordinators, IReadOnlyList<IOperator> operators)
+    internal static void BeginCircuit(int circuit, int workers, IReadOnlyList<IExchange> exchanges, IReadOnlyList<IOperator> operators)
     {
-        Append(FormattableString.Invariant($"circuit,{circuit},workers={workers},exchanges={coordinators.Count}"));
-        foreach (var c in coordinators)
+        Append(FormattableString.Invariant($"circuit,{circuit},workers={workers},exchanges={exchanges.Count}"));
+        foreach (var c in exchanges)
         {
             if (c.Census is { } m)
             {
@@ -169,7 +168,7 @@ internal static class ExchangeCensus
 
         lock (Gate)
         {
-            Active[circuit] = (coordinators, operators);
+            Active[circuit] = (exchanges, operators);
             if (!_exitHooked)
             {
                 _exitHooked = true;
@@ -194,13 +193,13 @@ internal static class ExchangeCensus
 
     /// <summary>Driver thread only, every worker parked: write one line per exchange that moved rows
     /// in <paramref name="tick"/>, fold the tick into the whole-run matrices, and clear it.</summary>
-    internal static void EndTick(int circuit, long tick, IReadOnlyList<IExchangeCoordinator> coordinators)
+    internal static void EndTick(int circuit, long tick, IReadOnlyList<IExchange> exchanges)
     {
         // A step line every tick, even when nothing moved: the analyzer pairs ticks with other
         // per-tick output (DBSPNET_TICK_TIMES) in order, whatever the tick numbers (a restored
         // circuit's start past 1).
         var lines = new StringBuilder(FormattableString.Invariant($"step,{circuit},{tick}\n"));
-        foreach (var c in coordinators)
+        foreach (var c in exchanges)
         {
             if (c.Census is { } m && m.EndTick() is { } line)
             {
@@ -219,7 +218,7 @@ internal static class ExchangeCensus
     /// dependency graph, and one whole-run source-by-destination line per exchange that moved rows.</summary>
     internal static void EndCircuit(int circuit)
     {
-        IReadOnlyList<IExchangeCoordinator> coordinators;
+        IReadOnlyList<IExchange> exchanges;
         IReadOnlyList<IOperator> operators;
         lock (Gate)
         {
@@ -228,7 +227,7 @@ internal static class ExchangeCensus
                 return;
             }
 
-            (coordinators, operators) = entry;
+            (exchanges, operators) = entry;
         }
 
         if (ExchangeCapture.Enabled)
@@ -239,7 +238,7 @@ internal static class ExchangeCensus
         var lines = new StringBuilder();
         try
         {
-            Graph(circuit, operators, coordinators, lines);
+            Graph(circuit, operators, exchanges, lines);
         }
         catch (InvalidOperationException e)
         {
@@ -247,7 +246,7 @@ internal static class ExchangeCensus
             lines.Clear().Append(CultureInfo.InvariantCulture, $"graphinfo,{circuit},error={e.GetType().Name}\n");
         }
 
-        foreach (var c in coordinators)
+        foreach (var c in exchanges)
         {
             if (c.Census is { } m && m.Matrix() is { } matrix)
             {
@@ -270,7 +269,7 @@ internal static class ExchangeCensus
     /// written is last tick's value (feedback through a delay), not a dependency within the tick.
     /// Exchanges in one operator (<c>RangeRankOp</c>'s rendezvous) run in id order, each after the last.
     /// </summary>
-    internal static void Graph(int circuit, IReadOnlyList<IOperator> operators, IReadOnlyList<IExchangeCoordinator> coordinators, StringBuilder lines)
+    internal static void Graph(int circuit, IReadOnlyList<IOperator> operators, IReadOnlyList<IExchange> exchanges, StringBuilder lines)
     {
         var n = operators.Count;
         var readers = StreamRelease.ScanReaders(operators, recordDiagnostics: false);
@@ -297,13 +296,13 @@ internal static class ExchangeCensus
         }
 
         // Which operator holds each exchange.
-        var opOf = new int[coordinators.Count];
+        var opOf = new int[exchanges.Count];
         Array.Fill(opOf, -1);
-        var held = new List<IExchangeCoordinator>?[n];
+        var held = new List<IExchange>?[n];
         for (var i = 0; i < n; i++)
         {
-            var found = new List<IExchangeCoordinator>();
-            FindCoordinators(operators[i], 0, operators, found, new HashSet<object>(ReferenceEqualityComparer.Instance));
+            var found = new List<IExchange>();
+            FindExchanges(operators[i], 0, operators, found, new HashSet<object>(ReferenceEqualityComparer.Instance));
             if (found.Count > 0)
             {
                 found.Sort((a, b) => a.Id.CompareTo(b.Id));
@@ -320,7 +319,7 @@ internal static class ExchangeCensus
 
         // Nearest exchanges upstream of each operator's output, in step (topological) order.
         var outOf = new HashSet<int>[n];
-        var feeds = new SortedSet<int>?[coordinators.Count];
+        var feeds = new SortedSet<int>?[exchanges.Count];
         for (var i = 0; i < n; i++)
         {
             var up = new HashSet<int>();
@@ -354,7 +353,7 @@ internal static class ExchangeCensus
         var unmapped = opOf.Count(o => o < 0);
         lines.Append(CultureInfo.InvariantCulture,
             $"graphinfo,{circuit},operators={n},streams_with_producer={producers},opaque={readers.Opaque.Count},unmapped={unmapped},release={(StreamRelease.Enabled ? "on" : "off")}\n");
-        foreach (var c in coordinators)
+        foreach (var c in exchanges)
         {
             var id = c.Id;
             var op = id >= 0 && id < opOf.Length ? opOf[id] : -1;
@@ -365,9 +364,9 @@ internal static class ExchangeCensus
 
     // The exchanges an operator holds: its fields, through wrappers and closures, never into another
     // operator, a stream or a Z-set's rows. Shallow: exchanges sit in an operator's own fields.
-    private static void FindCoordinators(object o, int depth, IReadOnlyList<IOperator> operators, List<IExchangeCoordinator> found, HashSet<object> seen)
+    private static void FindExchanges(object o, int depth, IReadOnlyList<IOperator> operators, List<IExchange> found, HashSet<object> seen)
     {
-        if (o is IExchangeCoordinator c)
+        if ((o as IExchangePort)?.Exchange is { } c)
         {
             if (!found.Contains(c))
             {
@@ -395,7 +394,7 @@ internal static class ExchangeCensus
             {
                 if (inner.Target is { } target)
                 {
-                    FindCoordinators(target, depth + 1, operators, found, seen);
+                    FindExchanges(target, depth + 1, operators, found, seen);
                 }
             }
 
@@ -408,7 +407,7 @@ internal static class ExchangeCensus
             {
                 if (e is not null)
                 {
-                    FindCoordinators(e, depth + 1, operators, found, seen);
+                    FindExchanges(e, depth + 1, operators, found, seen);
                 }
             }
 
@@ -427,7 +426,7 @@ internal static class ExchangeCensus
             {
                 if (!field.FieldType.IsPointer && !field.FieldType.IsPrimitive && field.GetValue(o) is { } v)
                 {
-                    FindCoordinators(v, depth + 1, operators, found, seen);
+                    FindExchanges(v, depth + 1, operators, found, seen);
                 }
             }
         }
@@ -459,7 +458,7 @@ internal static class ExchangeCensus
 }
 
 /// <summary>One exchange's census: this tick's source-by-destination rows and bytes, and the whole
-/// run's bytes. Each publishing worker writes only its own row.</summary>
+/// run's bytes. Each sending worker writes only its own row.</summary>
 internal sealed class ExchangeCensusMatrix(int workers)
 {
     private readonly long[,] _rows = new long[workers, workers];

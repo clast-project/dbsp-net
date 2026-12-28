@@ -96,6 +96,8 @@ carries its output `Schema`.
 
 **Optimizer** (`Sql/Optimizer/`). It rewrites bottom-up to a fixed point.
 - Predicate pushdown (respecting outer-join rules) and filter merging.
+- Join keys from a WHERE: an inner join without a key takes the equalities between its sides
+  (`FROM a, b WHERE a.x = b.y`).
 - Projection composition.
   A projection stays apart where expressions of more than about a thousand nodes would be computed more than once.
 - Aggregate-input narrowing, including non-linear aggregates when the input's
@@ -179,7 +181,7 @@ across W workers.
 - Inputs are hash-sharded (`ShardedInputHandle`, `StablePartitionHash`), and
   outputs are gathered.
 - Exchange operators (`Circuit/Operators/Exchange*`, `BroadcastExchangeOp`)
-  repartition streams at a barrier coordinated by `ExchangeCoordinator`.
+  repartition streams through an `ExchangePort` (send, complete, receive); in one process, a mailbox grid and a barrier.
 - The SQL compilers insert exchanges where a keyed operator needs
   co-partitioned input.
 - Small dimensions in INNER and LEFT joins can be broadcast instead of

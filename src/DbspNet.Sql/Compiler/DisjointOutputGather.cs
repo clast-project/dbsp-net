@@ -44,15 +44,16 @@ internal sealed class DisjointOutputGather<TRow> : IOutputGather
     {
         _circuit = circuit;
         _getters = getters;
-        _handles = new OutputHandle<ZSet<TRow, Z64>>[circuit.Workers];
+        _handles = new OutputHandle<ZSet<TRow, Z64>>[circuit.Shape.LocalWorkers];
         for (var w = 0; w < _handles.Length; w++)
         {
-            _handles[w] = circuit.WorkerOutput<ZSet<TRow, Z64>>(outputName, w);
+            _handles[w] = circuit.WorkerOutput<ZSet<TRow, Z64>>(outputName, circuit.Shape.GlobalId(w));
         }
     }
 
     public IReadOnlyList<(object?[] Values, long Weight)> Gather()
     {
+        _circuit.Shape.RequireWhole("gather an output");
         var workers = _handles.Length;
         var perWorker = new List<(object?[] Values, long Weight)>[workers];
 

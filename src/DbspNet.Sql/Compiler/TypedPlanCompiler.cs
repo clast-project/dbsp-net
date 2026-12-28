@@ -159,10 +159,18 @@ public static partial class TypedPlanCompiler
         int workers,
         out ParallelTypedCompiledQuery? compiled,
         ISqlSnapshotCodecs? snapshotCodecs = null,
+        CompileOptions? options = null) =>
+        TryCompileParallel(plan, ExecutionShape.SingleProcess(workers), out compiled, snapshotCodecs, options);
+
+    internal static bool TryCompileParallel(
+        LogicalPlan plan,
+        ExecutionShape shape,
+        out ParallelTypedCompiledQuery? compiled,
+        ISqlSnapshotCodecs? snapshotCodecs = null,
         CompileOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(plan);
-        ArgumentOutOfRangeException.ThrowIfLessThan(workers, 1);
+        ArgumentNullException.ThrowIfNull(shape);
         compiled = null;
         var compileOptions = options ?? CompileOptions.Default;
 
@@ -183,9 +191,9 @@ public static partial class TypedPlanCompiler
         ParallelCircuit? circuit = null;
         try
         {
-            circuit = ParallelCircuit.Build(workers, builder =>
+            circuit = ParallelCircuit.Build(shape, builder =>
             {
-                var ctx = new CompileContext(builder, meta, workers, snapshotCodecs, compileOptions);
+                var ctx = new CompileContext(builder, meta, snapshotCodecs, compileOptions);
                 var top = TryCompileNode(plan, ctx) ?? throw new UnsupportedPlanException();
                 InvokeNamedOutput(builder, top.RowType, top.Stream, OutputPortName);
                 topNode = top;
@@ -226,7 +234,7 @@ public static partial class TypedPlanCompiler
             // sum. Only worth the parallel hand-off for W > 1; W == 1 keeps the
             // lazy serial decode. A non-disjoint output keeps the summing path.
             IOutputGather? disjointGather = null;
-            if (workers > 1 && topNode!.ShardDisjoint)
+            if (shape.Workers > 1 && topNode!.ShardDisjoint)
             {
                 var getters = TypedRowEmitter.BuildFieldGetters(outputSchema)
                     ?? throw new UnsupportedPlanException();
@@ -461,7 +469,7 @@ public static partial class TypedPlanCompiler
         public CompileOptions Options { get; }
 
         /// <summary>
-        /// Replica count when compiling for a <see cref="ParallelCircuit"/>; 1 for
+        /// Global worker count (<see cref="CircuitBuilder.Workers"/>) when compiling for a <see cref="ParallelCircuit"/>; 1 for
         /// a single circuit. When &gt; 1 the lowering emits an <c>exchange</c>
         /// before each key-sensitive operator (join / aggregate / distinct).
         /// </summary>
@@ -482,7 +490,7 @@ public static partial class TypedPlanCompiler
             StructuralScans = null;
             SnapshotCodecs = null;
             Options = CompileOptions.Default;
-            Workers = 1;
+            Workers = builder.Workers;
         }
 
         public CompileContext(
@@ -496,13 +504,12 @@ public static partial class TypedPlanCompiler
             StructuralScans = structuralScans;
             SnapshotCodecs = snapshotCodecs;
             Options = options;
-            Workers = 1;
+            Workers = builder.Workers;
         }
 
         public CompileContext(
             CircuitBuilder builder,
             Dictionary<string, ParallelInputMeta> parallelInputs,
-            int workers,
             ISqlSnapshotCodecs? snapshotCodecs,
             CompileOptions options)
         {
@@ -512,7 +519,7 @@ public static partial class TypedPlanCompiler
             StructuralScans = null;
             SnapshotCodecs = snapshotCodecs;
             Options = options;
-            Workers = workers;
+            Workers = builder.Workers;
         }
     }
 
@@ -1368,7 +1375,7 @@ public static partial class TypedPlanCompiler
     {
         if (!ctx.CteCache.TryGetValue(plan.Cte, out var cached))
         {
-            var compiled = TryCompileNode(plan.Cte.Plan, ctx);
+            var compiled = TryCompileNode(DbspNet.Sql.Optimizer.PlanOptimizer.OptimizeCteBody(plan.Cte.Plan), ctx);
             if (compiled is null) return null;
             cached = compiled;
             ctx.CteCache[plan.Cte] = cached;

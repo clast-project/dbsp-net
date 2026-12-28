@@ -19,15 +19,17 @@ public sealed class ShardedOutputHandle<TKey, TWeight>
     where TKey : notnull
     where TWeight : struct, IZRing<TWeight>
 {
+    private readonly ExecutionShape _shape;
     private readonly OutputHandle<ZSet<TKey, TWeight>>[] _shards;
 
-    internal ShardedOutputHandle(OutputHandle<ZSet<TKey, TWeight>>[] shards)
+    internal ShardedOutputHandle(ExecutionShape shape, OutputHandle<ZSet<TKey, TWeight>>[] shards)
     {
+        _shape = shape;
         _shards = shards;
     }
 
     /// <summary>The replica count <c>W</c> this output is gathered from.</summary>
-    public int Workers => _shards.Length;
+    public int Workers => _shape.Workers;
 
     /// <summary>
     /// The gathered output of the most recent <see cref="ParallelCircuit.Step"/>:
@@ -37,6 +39,8 @@ public sealed class ShardedOutputHandle<TKey, TWeight>
     {
         get
         {
+            _shape.RequireWhole("gather an output");
+
             // Every shard is already materialised, so Count is O(1) and the
             // total is known before the first insert — size once instead of
             // growing the backing from empty.

@@ -304,7 +304,7 @@ public sealed class RootCircuit
     {
         ArgumentNullException.ThrowIfNull(configure);
         var circuit = new RootCircuit();
-        circuit.Progress = new WorkerProgress(circuit, parallel?.WorkerId ?? 0);
+        circuit.Progress = new WorkerProgress(circuit, parallel?.Identity ?? default);
         circuit.IsReplica = parallel is not null;
         circuit._self = [circuit];
         configure(new CircuitBuilder(circuit, parallel));
