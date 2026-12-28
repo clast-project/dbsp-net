@@ -192,6 +192,13 @@ I0.1 (done, §6.3: (a) with zstd, a third of the estimated bytes); **I3.2** loop
 Lean: transport (a), framed TCP, with encoding and decoding on the workers, never on a connection's
 thread; codec (a), block with zstd below 10 GbE (§6.3).
 
+**Decided for the simulation (2026-12-28; not built):** the block encoding, with each exchange's row schema given by the
+compiler. The row format hangs on the stream, as `DeltaFormat` does, is set only when the circuit has a transport, and a
+build that lacks one for an exchange fails and names it. Self-describing cells would need nothing from the compiler, but
+they are not what §6.3 measured. Refused at first: INTERVAL and untyped NULL columns, which have no block encoding, and typed
+rows, whose parallel compile only benchmarks and tests call. A spilled bucket goes as rows and is rebuilt, as the kind of bucket
+it was, in the receiver's own spill. Compression waits for a real link (step 3).
+
 ### D4. Exchange contract (seam 2)
 
 - **(a) Abstract today's `Publish/Wait/Read/Take`.** Smallest change; freezes mailbox
@@ -232,6 +239,11 @@ backend:
 - **Spill.** Formats are matched by `ITraceBlockFormat.Id`, the string they are interned by, and `HeldBuckets` is the spill
   divisor.
 
+**One rule to add with the second backend:** one `Send` is one `Receive`. A backend that cuts a batch into frames puts it together
+again. Two operators rely on it: `RangeRankOp` keeps one sample batch per source, and `ExchangeIndexStepOp` reads any bucket that
+is not grouped as a list, so a batch also has to come back as the kind of bucket it was. The simulation delivers in source
+order, as `LocalExchange` does, so the two can be compared bit for bit; a test option permutes the sources.
+
 ### D5. Flow control and memory for exchanges in flight
 
 **Requirement, whatever the option: receiving always makes progress.** An independent
@@ -251,6 +263,14 @@ budget error (D12) rather than hanging.
 
 Investigation: **I5.1** a skew test where one destination receives most of a tick, under
 a memory limit, in-process first (D14(b)).
+
+**Decided for the simulation (2026-12-28; not built):** links are bounded, and a receive thread per process only files what arrives
+and never waits for a worker, so full links drain while every worker is sending. The inbox it files into has no bound at first.
+It then gets a byte budget, past which it appends encoded frames to a file: (c), measured by I5.1. Left for later: credits (b),
+and charging received bytes to `MemoryBudget`.
+
+A waiting worker still relieves memory pressure, whatever it waits for: `PressureRelief.WaitRelieving` takes a `WaitPoint`
+(built 2026-12-28; §6.5, "Wait points").
 
 ### D6. Partitioning and ownership
 
@@ -385,6 +405,31 @@ workers behind a wait abstraction, with the cluster rule applied at the control 
 Lean: (a) first. Never retry a partly run tick: some operators already changed state, and a
 duplicated message double-counts weights.
 
+**Decided and built, in part (2026-12-28; §6.5, "Wait points"):**
+
+- **Waits** are behind an abstraction, `WaitPoint`. It says whether something outside the circuit can still end the wait.
+- **The local deadlock rule** gives no verdict while any of the process's workers is in such a wait. In a healthy cluster all
+  the workers of one process can wait at different exchanges, which the rule used to call a deadlock.
+- **Abort.** `ParallelCircuit.Abort(reason)` releases every worker, poisons the circuit, and makes the tick throw the reason even
+  if its workers all finish. The control side calls it on every process when one fails.
+- **One worker of a larger circuit** runs on a thread of its own, like any other, so the hang watch, the pressure relief and
+  the abort reach it. A whole circuit of one worker still runs inline.
+
+**Decided, not built.** The control side applies the cluster's rule: a deadlock is every worker of every process waiting, the
+sent and received counts of every link equal, and two rounds of reports the same (termination detection by channel
+counting; Mattern 1987). What a transport's faults must lead to:
+
+| fault | outcome |
+|---|---|
+| delay; reordering on a link or between links | the right result: a message carries its position, the completion the count |
+| duplicate | the right result: ignored |
+| message of an older incarnation, or of a finished tick | ignored, and counted |
+| dropped message | the tick fails: the counts stay unequal while every worker waits |
+| a process or an operator that fails | the tick fails |
+
+A failed tick is a clean failure in every process, never retried. A process may then hold part of tick t, or all of it
+without its boundary; neither can be stepped or read, and the cluster is discarded.
+
 ### D11. Checkpoints
 
 - **(a) Two-phase at a tick boundary.** Prepare: each process writes its part. Commit: the
@@ -428,6 +473,12 @@ of them change which exchanges get built (`RangeRankMode`, `PartitionedTopKState
 `RangeRankOp`'s agreement check omits `MinRows`, and processes that disagree on it would hang rather
 than fail.
 
+**Decided for the simulation (2026-12-28; not built):** the processes are compared before the first tick, and the first difference
+is named. Covered: W and the placement, the plan and partition fingerprints, the kinds of the step-boundary collectives, the
+exchanges in order with their payload formats, the operators, and the values in force of the thread-static compile switches,
+`MinRows` included. A test fails when a new switch is not covered. The binary version and the environment's settings wait
+for step 3: in one real process they cannot differ.
+
 ### D14. Testing
 
 - **(a) Several processes on one host** over loopback, in CI.
@@ -446,6 +497,21 @@ Oracles: distributed ≡ single-process on the existing oracles; crash loops ext
 kill processes; mutation testing over the new code. The worker-count special cases (§1.2)
 get a specific test: one worker per process, so every exchange is remote.
 Lean: (b) as the main correctness tool, (a) in CI, (c) for measurements.
+
+**Decided (2026-12-28), as step 2 of §4.** The backend (`GroupExchange`: an inbox per worker and exchange, framing, the codec) goes
+in `src`, because step 3 uses it over TCP. The simulated transport, the fault injector and the cluster that drives the
+groups are test code. An `ExecutionShape` carries the backend, so no compile signature changes and a circuit without one
+uses `LocalExchange`. The cluster is a harness: a driver thread per group, which calls `RunTick`; every group is given
+every push and queues its own workers' rows; the groups' shards are summed. "Go" and "done" are direct calls and are not faulted.
+
+A seed reproduces the program, the placement and the fault schedule. Whether a message is hit depends on the seed and the
+message's identity (tick, exchange, source, destination, position), not on when it arrives, so thread timing cannot change
+it. Delays are counted in later messages, and end when the link goes idle, so a slow machine does not turn one into a failure. Thread
+interleaving, the hang watch's timing and memory pressure are not reproduced. What the simulation cannot show: two groups that
+share a static by mistake, since they live in one real process.
+
+In PRs: (1) wait points, **built**; (2) the codec; (3) the backend, a reliable transport, the cluster, and D13's comparison;
+(4) faults and fencing; (5) the bounded inbox and I5.1.
 
 ### D15. Out of scope at first
 
@@ -479,7 +545,7 @@ stays offline), and availability (D10(b)/(c)).
    collectives on it, **and so are the step-boundary collectives** (D8(c); §6.5, "Step-boundary collectives"). This step is done.
 2. **In-process simulation backend (D14(b)):** encoded transport, completion, flow
    control, fencing and abort, all under a seeded fault injector. Distributed ≡ single
-   process.
+   process. Designed 2026-12-28 (D14); its first part, the wait points, is built (§6.5, "Wait points").
 3. **Multiprocess over TCP**, fixed membership, on one host (I7.2), then two machines. Measure
    against the bars from I0.3 (§0): first the one-host G2 bar (SF10 batch 1, 2 × 6 within 5% of
    1 × 12 on the M4), then ≥1.6× one machine on two machines at 10 GbE, and the G1 bar (SF100
@@ -1228,6 +1294,18 @@ the same view digests. The boundary itself, timed alone at W = 12 (`parlat`): 24
 reduction took 14–16, and 36–39 ns with the drop count, which used to be read after the step instead; 0 B. That is 0.1–0.2%
 of a one-row tick of 16 µs, below what a run can show: medians over 10 processes per arm of 17.6 and 17.8 µs without LATENESS,
 15.7 and 15.9 µs with. The mutants are in `tests/mutants/collectives.toml`.
+
+**Wait points (2026-12-28).** The abstraction that seam 2 left for step 2. `WorkerProgress`, `HangWatch.Deadlock` and
+`PressureRelief.WaitRelieving` take a `WaitPoint`: a phase that moves when the waiters are released, a wait, a wait for at most a
+slice, and `EndsFromOutside` (D10). `BarrierWait` wraps a `Barrier`, one object per barrier, because the deadlock rule compares
+them by reference. The exchange, the phase sync and "done" each have one; the driver still waits at the barrier itself, which
+it must be able to remove an abandoned worker from. `ParallelCircuit.Abort` and the thread for one worker of many came with it. No
+exchange waits for the outside yet, so `WaitPointTests` uses an operator that waits at a gate the test opens.
+
+Gates, against main (327f9f53): `w1profile` B/ev is identical on all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9,
+q12, q18, q19 and q20, has the same digests, and B/ev within 0.1% (q3 at W=4 reads 47.3 and 47.2, one unit of its last printed
+digit). TPC-DI batch 1 (SF=3, W=12, 8 interleaved runs per arm, native macOS) has a median drain of 6.42 s on main and 6.43 s with
+the change, and allocates 30.07 and 30.06 GiB. The mutants are in `tests/mutants/waits.toml`.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into
