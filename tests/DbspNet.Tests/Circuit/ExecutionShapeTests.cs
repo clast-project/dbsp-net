@@ -1,0 +1,205 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Reflection;
+using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
+using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Linear;
+using DbspNet.Core.Operators.Stateful;
+using DbspNet.Persistence;
+using DbspNet.Persistence.IO.Local;
+using DbspNet.Sql.Compiler;
+using DbspNet.Sql.Parser;
+using DbspNet.Sql.Parser.Ast;
+using DbspNet.Sql.Plan;
+
+namespace DbspNet.Tests.Circuit;
+
+/// <summary>
+/// The global and the local worker count (docs/design-distributed.md §6.5, seam 1). In one process they are equal, so a
+/// site that reads the wrong one shows only when a process hosts some of the workers. Such a circuit has no transport
+/// yet, but it can be built: its replicas must be the ones the whole circuit has at the same global ids, and everything
+/// that would need the other workers must refuse, not answer from its own share.
+/// </summary>
+public class ExecutionShapeTests
+{
+    private static readonly string[] Tables =
+    [
+        "CREATE TABLE a (k INT NOT NULL, v INT, s VARCHAR)",
+        "CREATE TABLE b (k INT NOT NULL, w INT)",
+        "CREATE TABLE e (k INT, t BIGINT NOT NULL LATENESS 10)",
+    ];
+
+    public static TheoryData<string> Queries => new()
+    {
+        "SELECT k, v + 1 AS v FROM a WHERE v > 0",
+        "SELECT k, SUM(v) AS s FROM a GROUP BY k",
+        "SELECT COUNT(*) AS n FROM a",
+        "SELECT DISTINCT s FROM a",
+        "SELECT a.k, a.v, b.w FROM a JOIN b ON a.k = b.k",
+        "SELECT a.k, SUM(b.w) AS w FROM a LEFT JOIN b ON a.k = b.k GROUP BY a.k",
+        "SELECT a.v, b.w FROM a FULL JOIN b ON a.k = b.k",
+        "SELECT v FROM a WHERE v NOT IN (SELECT w FROM b)",
+        "SELECT k, v, RANK() OVER (PARTITION BY k ORDER BY v) AS r FROM a",
+        "SELECT k, v, RANK() OVER (ORDER BY v) AS r FROM a",
+        "SELECT k, v FROM a WHERE v > (SELECT AVG(w) FROM b)",
+        "SELECT t, COUNT(*) AS n FROM e GROUP BY t",
+    };
+
+    private static readonly int[][] Processes = [[0], [1], [0, 1], [2, 3], [1, 3]];
+
+    private static ParallelCompiledProgram Compile(string query, ExecutionShape shape)
+    {
+        Assert.True(SqlProgram.TryCompileParallel(
+            [.. Tables, "CREATE VIEW q AS " + query], new HashSet<string> { "q" }, shape, out var program,
+            ArrowSqlSnapshotCodecs.Instance));
+        return program!;
+    }
+
+    private static LogicalPlan Plan(string query)
+    {
+        var catalog = new Catalog();
+        var resolver = new Resolver(catalog);
+        foreach (var ddl in Tables)
+        {
+            resolver.Resolve(Parser.ParseStatement(ddl));
+        }
+
+        return ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
+    }
+
+    private static object? Field(IOperator op, string name) =>
+        op.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(op);
+
+    // An operator, with the global worker id and count it was built for if it exchanges.
+    private static string[] Describe(RootCircuit replica) =>
+        [.. replica.Operators.Select(o => $"{o.GetType()} worker={Field(o, "_worker")} of {Field(o, "_workers")}")];
+
+    [Theory]
+    [MemberData(nameof(Queries))]
+    public void AProcessBuildsTheReplicasOfItsWorkers(string query)
+    {
+        using var whole = Compile(query, ExecutionShape.SingleProcess(4));
+        foreach (var ids in Processes)
+        {
+            using var part = Compile(query, ExecutionShape.Partial(4, ids));
+            Assert.Equal(4, part.Workers);
+            Assert.Equal(ids.Length, part.Circuit.Replicas.Count);
+            for (var i = 0; i < ids.Length; i++)
+            {
+                Assert.Equal(Describe(whole.Circuit.Replicas[ids[i]]), Describe(part.Circuit.Replicas[i]));
+                Assert.Equal(ids[i], part.Circuit.Progress[i].Worker);
+                foreach (var op in part.Circuit.Replicas[i].Operators.Where(o => Field(o, "_slot") is not null))
+                {
+                    Assert.Equal(i, Field(op, "_slot"));
+                }
+            }
+
+            // Recorded once, while building the first local replica, whichever worker that is.
+            Assert.Equal(whole.ReshardSpecs.Keys.Order(), part.ReshardSpecs.Keys.Order());
+            Assert.Equal(whole.Circuit.Coordinators.Select(c => c.Label), part.Circuit.Coordinators.Select(c => c.Label));
+        }
+    }
+
+    [Theory]
+    [InlineData("SELECT a.k, a.v, b.w FROM a JOIN b ON a.k = b.k")]
+    [InlineData("SELECT k, COUNT(*) AS n FROM a GROUP BY k")]
+    [InlineData("SELECT DISTINCT s FROM a")]
+    public void TypedCompile_AProcessBuildsTheReplicasOfItsWorkers(string query)
+    {
+        var plan = Plan(query);
+        Assert.True(TypedPlanCompiler.TryCompileParallel(plan, ExecutionShape.SingleProcess(4), out var whole));
+        using var _ = whole;
+        foreach (var ids in Processes)
+        {
+            Assert.True(TypedPlanCompiler.TryCompileParallel(plan, ExecutionShape.Partial(4, ids), out var part));
+            using var __ = part;
+            Assert.Equal(4, part!.Workers);
+            for (var i = 0; i < ids.Length; i++)
+            {
+                Assert.Equal(Describe(whole!.Circuit.Replicas[ids[i]]), Describe(part.Circuit.Replicas[i]));
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(new[] { 0 }, new[] { 7 })]
+    [InlineData(new[] { 1 }, new[] { 0 })]
+    [InlineData(new[] { 2, 3 }, new[] { 0, 0 })]
+    public void OnlyGlobalWorkerZeroEmitsTheFirstTick(int[] ids, int[] expected)
+    {
+        var outputs = new List<OutputHandle<int>>();
+        using var pc = ParallelCircuit.Build(
+            ExecutionShape.Partial(4, ids), b => outputs.Add(b.Output(b.FirstTick(7, 0))));
+        foreach (var replica in pc.Replicas)
+        {
+            replica.Step();
+        }
+
+        Assert.Equal(expected, outputs.Select(o => o.Current));
+    }
+
+    [Fact]
+    public void AGlobalMaxFoldsTheLocalWorkers()
+    {
+        // Slots by global id would be out of range, or leave the first ones empty.
+        using var pc = ParallelCircuit.Build(ExecutionShape.Partial(4, 2, 3), b =>
+        {
+            var (_, s) = b.ZSetInput<int, Z64>("in");
+            b.Output(b.EnforceLateness(s, x => (long)x, 10, new MutableFrontier()), "out");
+        });
+        Assert.Equal(2, pc.Replicas.Count);
+    }
+
+    [Fact]
+    public void PortsAreNamedByGlobalId()
+    {
+        using var whole = ParallelCircuit.Build(ExecutionShape.Partial(4, 1, 3), b => b.ZSetInput<int, Z64>("in"));
+        Assert.NotNull(whole.WorkerInput<ZSet<int, Z64>>("in", 3));
+        Assert.Throws<NotSupportedException>(() => whole.WorkerInput<ZSet<int, Z64>>("in", 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => whole.WorkerInput<ZSet<int, Z64>>("in", 4));
+    }
+
+    [Fact]
+    public async Task WhatNeedsEveryWorker_RefusesAPartialCircuit()
+    {
+        // One local worker is the dangerous case: each of these has a one-worker shortcut.
+        using var p = Compile("SELECT k, SUM(v) AS s FROM a GROUP BY k", ExecutionShape.Partial(4, 1));
+        var view = p.Outputs["q"];
+        Assert.Throws<NotSupportedException>(() => p.Step());
+        Assert.Throws<NotSupportedException>(() => p.Table("a").Insert(1, 2, "x"));
+        Assert.Throws<NotSupportedException>(() => view.CurrentView);
+        Assert.Throws<NotSupportedException>(() => view.CurrentDelta);
+        Assert.Throws<NotSupportedException>(() => view.RowCount);
+        Assert.Throws<NotSupportedException>(() => view.EnumerateView());
+
+        var dir = Directory.CreateTempSubdirectory("dbspnet-shape");
+        try
+        {
+            await Assert.ThrowsAsync<NotSupportedException>(
+                async () => await ParallelSnapshot.WriteAsync(p.Circuit, new LocalTableFileSystem(dir.FullName), null));
+            Assert.Empty(dir.EnumerateFileSystemInfos());
+
+            using var whole = Compile("SELECT k, SUM(v) AS s FROM a GROUP BY k", ExecutionShape.SingleProcess(4));
+            whole.Step();
+            await ParallelSnapshot.WriteAsync(whole.Circuit, new LocalTableFileSystem(dir.FullName), null);
+            await Assert.ThrowsAsync<NotSupportedException>(
+                async () => await ParallelSnapshot.ReadAsync(p.Circuit, new LocalTableFileSystem(dir.FullName)));
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Partial_RejectsBadIds()
+    {
+        Assert.Throws<ArgumentException>(() => ExecutionShape.Partial(4));
+        Assert.Throws<ArgumentException>(() => ExecutionShape.Partial(4, 4));
+        Assert.Throws<ArgumentException>(() => ExecutionShape.Partial(4, 2, 1));
+        Assert.Throws<ArgumentException>(() => ExecutionShape.Partial(4, 1, 1));
+        Assert.Throws<ArgumentException>(() => ExecutionShape.Partial(4, -1));
+        Assert.True(ExecutionShape.Partial(2, 0, 1).IsWhole);
+    }
+}

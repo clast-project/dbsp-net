@@ -76,16 +76,17 @@ internal sealed class ParallelIngestor<TRow> : ITableIngestor
         _schema = schema;
         _factory = factory;
         _partition = partition;
-        _handles = new InputHandle<ZSet<TRow, Z64>>[_workers];
-        for (var w = 0; w < _workers; w++)
+        _handles = new InputHandle<ZSet<TRow, Z64>>[circuit.Shape.LocalWorkers];
+        for (var w = 0; w < _handles.Length; w++)
         {
-            _handles[w] = circuit.WorkerInput<ZSet<TRow, Z64>>(name, w);
+            _handles[w] = circuit.WorkerInput<ZSet<TRow, Z64>>(name, circuit.Shape.GlobalId(w));
         }
     }
 
     public void Push(IReadOnlyList<(object?[] Values, long Weight)> raw)
     {
         ArgumentNullException.ThrowIfNull(raw);
+        _circuit.Shape.RequireWhole("push an input");
         var n = raw.Count;
         if (n == 0)
         {
@@ -103,6 +104,7 @@ internal sealed class ParallelIngestor<TRow> : ITableIngestor
 
     public void PushOne(object?[] values, long weight)
     {
+        _circuit.Shape.RequireWhole("push an input");
         var row = Encode(values);
         var shard = NonNegativeShard(_partition(row));
         var builder = new ZSetBuilder<TRow, Z64>(1);
