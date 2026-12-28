@@ -40,6 +40,11 @@ public abstract record ReshardPlacement
     /// <summary>A full, identical copy on every worker (the broadcast side of a join).</summary>
     public sealed record Replicated : ReshardPlacement;
 
+    /// <summary>A copy on every worker of one line of a grid: a side of a join without a key
+    /// (<see cref="JoinPlan.Spread"/>). The hash is computed from an indexed trace's value row and must be the one of the
+    /// exchange before the join; the grid is a function of the worker count.</summary>
+    public sealed record OnLine(Func<StructuralRow, int> Of, Func<int, WorkerLines> Lines) : ReshardPlacement;
+
     /// <summary>Any placement: the operator is linear and every consumer reads the sum over
     /// workers, so where an entry sits does not change the result. Not for an operator whose output
     /// claims a partition: a consumer that elides its exchange on the claim reads one worker (#145). Where the input's
@@ -74,7 +79,7 @@ public sealed record ZSetReshardFile(
 
 /// <summary>An indexed trace file (<c>trace.arrows</c>, <c>left.arrows</c>, <c>right.arrows</c>);
 /// placement over the key, or over each value row (<see cref="ReshardPlacement.HashOfValue"/>,
-/// <see cref="ReshardPlacement.Arrival"/>).</summary>
+/// <see cref="ReshardPlacement.Arrival"/>, <see cref="ReshardPlacement.OnLine"/>).</summary>
 public sealed record IndexedReshardFile(
     string Name, ReshardPlacement Placement, IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64> Codec)
     : ReshardFile(Name, Placement);

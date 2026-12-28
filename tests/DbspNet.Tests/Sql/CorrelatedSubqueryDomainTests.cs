@@ -191,6 +191,30 @@ public class CorrelatedSubqueryDomainTests
         Assert.Equal(1, WeightOf(q.Outputs["o"].CurrentView, 1L));
     }
 
+    /// <summary>Nor where the subquery's rows are paired with every value, on one worker or on several.</summary>
+    [Theory]
+    [InlineData("b.v <> 0 AND 6 / b.v > a.v")]
+    [InlineData("b.v IN (SELECT c.v FROM b AS c WHERE c.g = 9) AND 6 / (b.v - a.v) > 0")]
+    [InlineData("b.v IN (SELECT c.v FROM b AS c WHERE c.g > a.g) AND 6 / (b.v - a.v) > 0")]
+    public void APairOneConjunctKeepsOut_RaisesNothingInTheNext(string where)
+    {
+        string[] sql = [.. Tables, $"CREATE VIEW o AS SELECT (SELECT COUNT(*) FROM b WHERE {where}) AS n FROM a"];
+        var outputs = new HashSet<string>(["o"], StringComparer.Ordinal);
+        for (var workers = 1; workers <= 4; workers++)
+        {
+            Assert.True(SqlProgram.TryCompileParallel(sql, outputs, workers, out var q));
+            using (q)
+            {
+                q!.Table("a").Insert(1, 0);
+                q.Table("b").Insert(1, 0);
+                q.Table("b").Insert(1, 3);
+                q.Table("b").Insert(9, 3);
+                q.Step();
+                Assert.Equal(1, WeightOf(q.Outputs["o"].CurrentView, 2L));
+            }
+        }
+    }
+
     /// <summary>A conjunct of the outer WHERE that may raise is computed for the rows a subquery beside it leaves.</summary>
     [Fact]
     public void AnOuterConjunctThatMayRaise_IsNotMovedBeforeTheSubquery()
@@ -320,5 +344,22 @@ public class CorrelatedSubqueryDomainTests
                 TestDirectory.Delete(directory);
             }
         }
+    }
+
+    /// <summary>What joins the outer values, or what was joined to them, to every row there is, has its pairs spread over
+    /// the workers. An outer join has not: a row without a partner would be filled up on every worker that keeps it.</summary>
+    [Theory]
+    [InlineData("(SELECT v FROM b WHERE b.v < a.v) AS x CROSS JOIN b AS c", 2)]
+    [InlineData("b AS c CROSS JOIN (SELECT v FROM b WHERE b.v < a.v) AS x", 2)]
+    [InlineData("(SELECT v FROM b WHERE b.v < a.v) AS x LEFT JOIN b AS c ON c.v > x.v", 1)]
+    [InlineData("b AS c RIGHT JOIN (SELECT v FROM b WHERE b.v < a.v) AS x ON c.v > x.v", 1)]
+    [InlineData("(SELECT v FROM b WHERE b.v < a.v) AS x JOIN b AS c ON c.v = x.v", 1)]
+    [InlineData("(SELECT v FROM b WHERE b.g = a.g) AS x JOIN b AS c ON c.v = x.v", 0)]
+    [InlineData("b WHERE b.g = a.g AND b.v < a.v", 0)]
+    public void JoinsWithoutAKeyBesideTheOuterValues_AreSpread(string from, int spread)
+    {
+        var program = SqlProgram.Resolve(
+            [.. Tables, $"CREATE VIEW o AS SELECT a.g, (SELECT COUNT(*) FROM {from}) AS n FROM a"], new HashSet<string>(["o"], StringComparer.Ordinal));
+        Assert.Equal(spread, PlanFingerprint.Describe(program.Views[0].Query).Split("Spread=true").Length - 1);
     }
 }

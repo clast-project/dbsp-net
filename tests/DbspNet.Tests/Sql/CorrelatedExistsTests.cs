@@ -106,15 +106,18 @@ public class CorrelatedExistsTests
     }
 
     [Fact]
-    public void Resolver_NonEquiCorrelation_Rejected()
+    public void Resolver_NonEquiCorrelation_ComparesTheOuterValuesWithEveryRow()
     {
-        var ex = Assert.Throws<ResolveException>(() => Plan(
+        var plan = Plan(
             [
                 "CREATE TABLE orders (cust INT NOT NULL, region INT NOT NULL)",
                 "CREATE TABLE vips (vid INT NOT NULL, region INT NOT NULL)",
             ],
-            "SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM vips WHERE vips.region > orders.region)"));
-        Assert.Contains("no equality", ex.Message);
+            "SELECT cust FROM orders WHERE EXISTS (SELECT 1 FROM vips WHERE vips.region > orders.region)");
+
+        var semi = Assert.IsType<SemiJoinPlan>(Assert.IsType<ProjectPlan>(plan).Input);
+        Assert.Single(semi.EquiKeys);
+        Assert.Contains("Spread=true", PlanFingerprint.Describe(semi.Subquery), StringComparison.Ordinal);
     }
 
     // ---------- End-to-end ----------

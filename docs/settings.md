@@ -43,6 +43,7 @@ change behaviour through per-thread or per-async-context hooks, never through th
 | `DBSPNET_OUTPUT_MODE` | incremental | incremental commits each batch's net change; truncate rewrites every output view each batch. |
 | `DBSPNET_BROADCAST_MAX_ROWS` | 1000 | Broadcast dimensions of at most this many rows in parallel joins; 0 or off disables. |
 | `DBSPNET_BROADCAST_VIEWS` | unset | Comma-separated views to broadcast as small dimensions too. |
+| `DBSPNET_SUBQUERY_PAIRS` | spread | spread compares a correlated subquery without an equality on all workers; gather on one. |
 | `DBSPNET_INPUT_ORDER` | size | size reads inputs smallest first; spec keeps the spec's order. |
 | `DBSPNET_CLOCK_RESOLUTION_USECS` | 1000000 | Granularity of the clock NOW() reads, in microseconds. |
 | `DBSPNET_INGEST_VALIDATE` | on | Reject VARCHAR input that is not valid UTF-8. off passes the bytes through (garbage in, garbage out). |

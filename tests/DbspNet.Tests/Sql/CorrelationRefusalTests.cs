@@ -10,9 +10,8 @@ using Xunit;
 namespace DbspNet.Tests.Sql;
 
 /// <summary>
-/// A correlated subquery is evaluated for the values the outer rows have, all at once: an equality links the rows it
-/// reads to them. Where there is none, or where a clause would have to work for each outer row apart, it is refused, by
-/// the name of the outer column.
+/// A correlated subquery is evaluated for the values the outer rows have, all at once. Where a clause would have to work
+/// for each outer row apart, it is refused, by the name of the outer column.
 /// </summary>
 public class CorrelationRefusalTests
 {
@@ -35,31 +34,6 @@ public class CorrelationRefusalTests
         }
 
         return PlanFingerprint.OfQuery(((SelectPlan)resolver.Resolve(Parser.ParseStatement(sql))).Query);
-    }
-
-    [Theory]
-    [InlineData("a.v", "SELECT k FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.v > a.v)")]
-    [InlineData("t.v", "SELECT (SELECT COUNT(*) FROM b AS x WHERE x.v < t.v) FROM a AS t")]
-    [InlineData("a.v", "SELECT k FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.v = a.v OR b.v = 1)")]
-    [InlineData("a.v", "SELECT k FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.v + a.v = 0)")]
-    [InlineData("a.v", "SELECT (SELECT SUM(b.v * a.v) FROM b) FROM a")]
-    [InlineData("a.v", "SELECT (SELECT MAX(b.v) FROM b HAVING MAX(b.v) > a.v) FROM a")]
-    [InlineData("a.v", "SELECT EXISTS (SELECT 1 FROM b JOIN c ON b.k = c.k AND c.v > a.v) AS e, COUNT(*) FROM a GROUP BY 1")]
-    // One branch is linked, the other would be read for every outer row.
-    [InlineData("a.k", "SELECT k FROM a WHERE v IN (SELECT v FROM b WHERE b.k = a.k UNION ALL SELECT v FROM c)")]
-    [InlineData("a.v", "SELECT k FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a.v IN (SELECT v FROM c WHERE c.k = b.k))")]
-    // The rows a LEFT JOIN keeps are b's, and nothing links them.
-    [InlineData("a.k", "SELECT (SELECT COUNT(*) FROM b LEFT JOIN c ON c.k = b.k AND c.v = a.k) FROM a")]
-    // The rows of x are linked to no row of a, whatever links the subquery in their condition.
-    [InlineData("a.v", "SELECT k FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND EXISTS (SELECT 1 FROM b AS x WHERE EXISTS (SELECT 1 FROM c WHERE c.v = a.v)))")]
-    // The second branch: a.v links the first.
-    [InlineData("a.k", "SELECT k FROM a WHERE EXISTS (SELECT 1 FROM (SELECT b.k + a.k AS j FROM b WHERE b.k = a.v UNION ALL SELECT k FROM c) AS u WHERE u.j = 1)")]
-    // Two levels out, for the query around: b is linked to no row of a.
-    [InlineData("a.v", "SELECT k FROM a WHERE EXISTS (SELECT 1 FROM b WHERE NOT EXISTS (SELECT 1 FROM c WHERE c.k = b.k AND c.v = a.v))")]
-    public void AReadNoEqualityLinks_NamesTheColumn(string column, string sql)
-    {
-        var e = Assert.Throws<ResolveException>(() => Compile(sql));
-        Assert.Contains($"the outer column '{column}', but no equality", e.Message, StringComparison.Ordinal);
     }
 
     [Theory]

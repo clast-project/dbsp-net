@@ -355,6 +355,10 @@ public sealed record ProjectPlan(
     IReadOnlyList<ProjectionItem> Projections,
     Schema Schema) : LogicalPlan(Schema);
 
+/// <param name="Spread">The pairs of an inner join without a key are spread over the workers
+/// (<see cref="DbspNet.Core.Circuit.WorkerGrid"/>) instead of joined on one. Set where a correlated subquery is evaluated
+/// for the values of the outer rows and no equality links the two; the state of a cross join a query writes stays where
+/// it has been.</param>
 public sealed record JoinPlan(
     LogicalPlan Left,
     LogicalPlan Right,
@@ -362,7 +366,8 @@ public sealed record JoinPlan(
     IReadOnlyList<JoinEquality> EquiKeys,
     ResolvedExpression? Residual,
     Schema Schema,
-    bool AllowNullKeys = false) : LogicalPlan(Schema);
+    bool AllowNullKeys = false,
+    [property: FingerprintedWhenSet] bool Spread = false) : LogicalPlan(Schema);
 
 /// <summary>One equi-join key for a <see cref="SemiJoinPlan"/> or a <see cref="CorrelatedScalarSubqueryJoinPlan"/>:
 /// an outer-side expression matched against a fixed inner-side column index. A key is SQL's equality, where NULL

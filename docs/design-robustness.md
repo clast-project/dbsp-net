@@ -630,8 +630,6 @@ about finding those failures before users do.
     classified, and a wrong answer only by the one verified rule below. Each class names a
     `docs/skipped.md` entry (checked to exist) or a dialect difference:
     - `aggregate-distinct`: `SUM`/`AVG(DISTINCT x)` (skipped.md, Aggregate functions).
-    - `non-equi-correlation`: correlated subqueries correlated by `<` / `>` alone (skipped.md, Query
-      constructs); most of select1–3.
     - `join-reordering`: a join that would build more than 100,000 pairs, counted exactly before
       it runs (NULL keys pair with nothing; joins inside and between CTEs included) over the final
       tables and over every row the history ever inserted, which bounds each tick of the replay
@@ -644,6 +642,9 @@ about finding those failures before users do.
       fails. (All 163 in the corpus still classify under that rule.)
     - `slt-condition` (dialect): the record's own `skipif` / `onlyif` excludes postgresql.
 
+    Correlated subqueries correlated by `<` / `>` alone were a class (`non-equi-correlation`, 2,351
+    queries, most of select1–3) until the resolver took them (#115 step 4, 2026-12-28). All pass.
+
     `AVG` of an INTEGER was a class too (`avg-type`, 58 queries, all in `random/expr`): it was
     DOUBLE, and the corpus's answers need Calcite's INTEGER where an AVG sits in a COALESCE beside
     integers. `SqlDialect.Feldera`, which the gate runs under, now types it as the argument
@@ -653,12 +654,14 @@ about finding those failures before users do.
     `baseline.txt` (every record that does not pass, with its class) exactly. The nightly runs
     select4 and select5 whole and 20 more files a day in rotation, and fails on any failure no
     class explains. Failures print `file:line`, the SQL and a `DBSPNET_SLT_FILES` replay.
-  - *Numbers.* PR slice: 17,820 queries; 14,263 pass, 1,186 excluded by their own conditions,
-    2,371 classified (2,351 `non-equi-correlation`, 20 `aggregate-distinct`), 0 fail: 85.7% of the
-    queries run pass (select1–4 59.6%, every `index/*` and `random/*` slice 97.8–100%).
+  - *Numbers.* PR slice: 17,820 queries; 16,614 pass, 1,186 excluded by their own conditions,
+    20 classified (`aggregate-distinct`), 0 fail: 99.9% of the
+    queries run pass (select1–4 100%, every `index/*` and `random/*` slice 97.8–100%).
     The whole corpus, all 610 files (swept on the M4, 2026-12-09, Release; the files that failed
-    the first pass were rerun after their fixes): no query fails, and 99.24% of the queries run
-    pass. Classified: 38,157 `aggregate-distinct`, 2,351 `non-equi-correlation`, 642 `join-reordering`, 163 `integer-overflow`, 93 `division-by-zero`.
+    the first pass were rerun after their fixes): no query fails, and 99.29% of the queries run
+    pass. Classified: 38,157 `aggregate-distinct`, 642 `join-reordering`, 163 `integer-overflow`, 93 `division-by-zero`.
+    (The sweep had 2,351 more, the `non-equi-correlation` ones. They are all in select1–3, which the
+    PR slice runs whole; the rest was not swept again.)
 
   | corpus | files | pass | skip (condition) | skip (classified) | fail | pass rate (of run) |
   |---|---:|---:|---:|---:|---:|---:|
@@ -674,8 +677,8 @@ about finding those failures before users do.
   | random/expr | 120 | 1,174,453 | 683,071 | 24,473 | 0 | 98.0% |
   | random/groupby | 14 | 118,404 | 25,816 | 353 | 0 | 99.7% |
   | random/select | 127 | 1,120,329 | 342,667 | 0 | 0 | 100.0% |
-  | select1–5 | 5 | 5,891 | 0 | 2,993 | 0 | 66.3% |
-  | total | 610 | 5,422,835 | 1,730,783 | 41,406 | 0 | 99.24% |
+  | select1–5 | 5 | 8,242 | 0 | 642 | 0 | 92.8% |
+  | total | 610 | 5,425,186 | 1,730,783 | 39,055 | 0 | 99.29% |
 
   - *What it found* (each fixed, with a test in `SltFindingsTests` that fails with the fix
     undone; every fix mutation-checked with a `--no-incremental` rebuild):

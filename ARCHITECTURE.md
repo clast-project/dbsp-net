@@ -88,8 +88,8 @@ expands `*` and splits aggregates. It lifts subqueries into semi-join and
 scalar-subquery-join plans, and recognises the window, rank, TOP-K and
 temporal-filter shapes. A correlated subquery is decorrelated: on the
 equalities of its WHERE where they hold all its outer columns, else by
-evaluating it for the distinct values the outer rows have
-(`Resolver.Decorrelation.cs`). Errors throw `ResolveException`.
+evaluating it for the distinct values the outer rows have, joined to its rows
+on the equalities there are, or each to every row (`Resolver.Decorrelation.cs`). Errors throw `ResolveException`.
 
 **Logical plan.** A record algebra in `LogicalPlan.cs`. It covers Scan, Filter,
 Project, Join, Aggregate, UnionAll, Distinct, Difference, SemiJoin,

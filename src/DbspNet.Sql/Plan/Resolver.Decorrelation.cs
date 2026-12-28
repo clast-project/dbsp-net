@@ -198,9 +198,10 @@ public sealed partial class Resolver
     /// </summary>
     /// <remarks>
     /// Where the values are read, the subquery's rows are joined to the domain on the equalities there are between the
-    /// two; without one, every combination would be needed with every row, and the subquery is refused by the name of the
-    /// column. So its state is that of the rows that have a partner in the domain, and a change of the outer rows touches
-    /// only the subquery's rows of the values that come or go.
+    /// two. So its state is that of the rows that have a partner in the domain, and a change of the outer rows touches
+    /// only the subquery's rows of the values that come or go. Without an equality every combination is compared with every
+    /// row (<c>b.v &lt; a.v</c>), the pairs spread over the workers (<see cref="JoinPlan.Spread"/>): then a change of
+    /// either side is compared with all of the other.
     /// <para>Only the columns of the query around are in the domain. What the subquery reads of a query further out is,
     /// for the query around, a read of its own, and is decorrelated with it.</para>
     /// </remarks>
@@ -215,16 +216,12 @@ public sealed partial class Resolver
         private readonly Dictionary<CteRef, CteRef> _pushedCtes = new(ReferenceEqualityComparer.Instance);
         private readonly OuterReads _farther;
 
-        // The innermost node being pushed that reads the domain, for the message of a refusal.
-        private LogicalPlan _reader;
-
         /// <param name="subPlan">The subquery, resolved in <paramref name="scope"/>.</param>
         /// <param name="outerRows">The rows of the query around it.</param>
         /// <param name="scope">What the subquery sees outside itself.</param>
         public Domain(LogicalPlan subPlan, LogicalPlan outerRows, OuterScope scope)
         {
             _scope = scope;
-            _reader = subPlan;
             _farther = new OuterReads(scope);
             _reads = new ReadsMemo(_column.ContainsKey);
             int[] outer = [.. FindAllCorrelations(subPlan).Where(i => i < scope.Local.Count).Order()];
@@ -279,18 +276,10 @@ public sealed partial class Resolver
         {
             if (!Reads(p))
             {
-                return Join(_farther.Of(p), where) ?? throw Unlinked(where);
+                var rows = _farther.Of(p);
+                return Join(rows, where) ?? JoinEveryPair(rows, where);
             }
 
-            var around = _reader;
-            _reader = p;
-            var pushed = PushReader(p, where);
-            _reader = around;
-            return pushed;
-        }
-
-        private LogicalPlan PushReader(LogicalPlan p, IReadOnlyList<ResolvedExpression> where)
-        {
             switch (p)
             {
                 case FilterPlan f:
@@ -361,10 +350,29 @@ public sealed partial class Resolver
                 return joinedBySide;
             }
 
+            var (filtered, linking) = Split(rows, where);
+            return linking.Count > 0 ? JoinOfWhere(_values, filtered, linking) : null;
+        }
+
+        /// <summary><see cref="Join"/> where no equality links the rows to the domain: each of them is compared with every
+        /// combination.</summary>
+        private JoinPlan JoinEveryPair(LogicalPlan rows, IReadOnlyList<ResolvedExpression> where)
+        {
+            var (filtered, linking) = Split(rows, where);
+            return EveryPair(_values, filtered, linking);
+        }
+
+        private static JoinPlan EveryPair(LogicalPlan left, LogicalPlan right, IReadOnlyList<ResolvedExpression> on) => new(
+            left, right, JoinType.Inner, [], on.Count == 0 ? null : ExpressionRewriter.AndAll(on), left.Schema.Concat(right.Schema),
+            Spread: true);
+
+        // The rows that pass the conjuncts of their own, and the conjuncts that link them to the domain.
+        private (LogicalPlan Rows, List<ResolvedExpression> Linking) Split(LogicalPlan rows, IReadOnlyList<ResolvedExpression> where)
+        {
             var own = where.Where(c => ExpressionRewriter.CollectCorrelationIndices(c).Count == 0).ToList();
-            var filtered = own.Count == 0 ? rows : new FilterPlan(rows, ExpressionRewriter.AndAll(own));
-            var linking = where.Except(own, ReferenceEqualityComparer.Instance).Cast<ResolvedExpression>().ToList();
-            return linking.Count > 0 ? JoinOfWhere(_values, filtered, [.. linking.Select(Shift)]) : null;
+            return (
+                own.Count == 0 ? rows : new FilterPlan(rows, ExpressionRewriter.AndAll(own)),
+                [.. where.Except(own, ReferenceEqualityComparer.Instance).Cast<ResolvedExpression>().Select(Shift)]);
         }
 
         /// <summary>
@@ -415,10 +423,7 @@ public sealed partial class Resolver
                     .Where(c => ExpressionRewriter.CollectCorrelationIndices(c).Count == 0).ToList();
                 var filtered = own.Count == 0 ? other : new FilterPlan(other, ExpressionRewriter.AndAll([.. own.Select(alone)]));
                 var rest = where.Except([.. ofFirst, .. own], ReferenceEqualityComparer.Instance).Cast<ResolvedExpression>().Select(over).ToList();
-                return rest.Count == 0
-                    ? new JoinPlan(first, filtered, JoinType.Inner, [], null, first.Schema.Concat(filtered.Schema))
-                    : JoinOfWhere(first, filtered, rest)
-                        ?? new JoinPlan(first, filtered, JoinType.Inner, [], ExpressionRewriter.AndAll(rest), first.Schema.Concat(filtered.Schema));
+                return (rest.Count == 0 ? null : JoinOfWhere(first, filtered, rest)) ?? EveryPair(first, filtered, rest);
             }
         }
 
@@ -454,7 +459,8 @@ public sealed partial class Resolver
                     [.. j.EquiKeys.Select(e => e with { LeftIndex = e.LeftIndex + w })],
                     j.Residual is null ? null : Shift(j.Residual),
                     Widen(j.Schema),
-                    j.AllowNullKeys);
+                    j.AllowNullKeys,
+                    Spread: j.JoinType == JoinType.Inner && j.EquiKeys.Count == 0);
             }
 
             // The right side does: [left, domain, right], and the domain is moved to the front.
@@ -471,7 +477,8 @@ public sealed partial class Resolver
                     [.. j.EquiKeys.Select(e => e with { RightIndex = e.RightIndex + w })],
                     residual,
                     new Schema([.. j.Schema.Columns.Take(leftCount), .. _schema.Columns, .. j.Schema.Columns.Skip(leftCount)]),
-                    j.AllowNullKeys);
+                    j.AllowNullKeys,
+                    Spread: j.JoinType == JoinType.Inner && j.EquiKeys.Count == 0);
                 return ProjectColumns(
                     joined,
                     [
@@ -633,16 +640,6 @@ public sealed partial class Resolver
         private ResolveException Refused(LogicalPlan reader, string where) =>
             OuterReadRefused(_scope, FindAllCorrelations(reader).Where(_column.ContainsKey).Min(), where);
 
-        // Named by what reads the domain at the rows, or beside them.
-        private ResolveException Unlinked(IReadOnlyList<ResolvedExpression> where)
-        {
-            var read = where.SelectMany(ExpressionRewriter.CollectCorrelationIndices).Where(_column.ContainsKey).ToList();
-            var name = NameOf(_scope, (read.Count > 0 ? read : FindAllCorrelations(_reader).Where(_column.ContainsKey)).Min());
-            return new ResolveException(
-                $"a correlated subquery reads the outer column '{name}', "
-                + "but no equality (own column = outer column) links the rows it reads there to the outer query: "
-                + "it would need every combination of the two, which is not supported");
-        }
     }
 
     /// <summary>
