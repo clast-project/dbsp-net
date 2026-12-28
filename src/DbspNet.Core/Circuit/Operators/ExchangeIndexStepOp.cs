@@ -31,6 +31,7 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
     private readonly StructuralKeyColumns? _probe;
     private readonly ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>> _coordinator;
     private readonly int _worker;
+    private readonly int _slot; // this worker's StepProfiler slot
     private readonly int _workers;
     private readonly CancellationToken _abort;
 
@@ -41,7 +42,7 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
         Func<TRow, int> partition,
         Func<TRow, TKey> keyOf,
         ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>> coordinator,
-        int worker,
+        WorkerIdentity worker,
         CancellationToken abort)
     {
         _input = input;
@@ -51,7 +52,8 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
         _keyOf = keyOf;
         _probe = IndexedZSetBuilder<TKey, TRow, TWeight>.ProbeFor(keyOf);
         _coordinator = coordinator;
-        _worker = worker;
+        _worker = worker.GlobalId;
+        _slot = worker.LocalIndex;
         _workers = coordinator.Workers;
         _abort = abort;
     }
@@ -101,7 +103,7 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
         if (profile)
         {
             var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordSplit(_worker, t1 - t0, splitRows);
+            StepProfiler.RecordSplit(_slot, t1 - t0, splitRows);
             StepProfiler.RecordPhase(StepProfiler.XPhase.Split, ref mark);
             t0 = t1;
         }
@@ -111,7 +113,7 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
         if (profile)
         {
             var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordWait(_worker, t2 - t0);
+            StepProfiler.RecordWait(_slot, t2 - t0);
             StepProfiler.RecordPhase(StepProfiler.XPhase.Wait, ref mark);
             t0 = t2;
         }
@@ -131,7 +133,7 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
             _output.SetCurrent(union);
             if (profile)
             {
-                StepProfiler.RecordGather(_worker, System.Diagnostics.Stopwatch.GetTimestamp() - t0, gatherRows);
+                StepProfiler.RecordGather(_slot, System.Diagnostics.Stopwatch.GetTimestamp() - t0, gatherRows);
                 StepProfiler.RecordPhase(StepProfiler.XPhase.Gather, ref mark);
             }
 
@@ -171,7 +173,7 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
         if (profile)
         {
             var t3 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordGather(_worker, t3 - t0, gatherRows);
+            StepProfiler.RecordGather(_slot, t3 - t0, gatherRows);
             StepProfiler.RecordPhase(StepProfiler.XPhase.Build, ref build);
             StepProfiler.RecordPhase(StepProfiler.XPhase.Gather, ref mark);
         }

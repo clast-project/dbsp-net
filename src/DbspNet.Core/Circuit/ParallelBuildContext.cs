@@ -10,7 +10,7 @@ namespace DbspNet.Core.Circuit;
 /// passes none, in which case <c>exchange</c> degrades to the identity.
 /// </summary>
 /// <remarks>
-/// Every replica gets its own context (distinct <see cref="WorkerId"/>) but they
+/// Every replica gets its own context (distinct <see cref="Identity"/>) but they
 /// all share one <c>coordinators</c> registry. Replicas are built sequentially,
 /// so the first replica's <see cref="NextCoordinator"/> calls create the
 /// coordinators and later replicas reuse them by position: the i-th exchange in
@@ -25,14 +25,14 @@ internal sealed class ParallelBuildContext
     private int _nextReduction;
 
     internal ParallelBuildContext(
-        int workerId,
-        int workers,
+        ExecutionShape shape,
+        int localIndex,
         List<IExchangeCoordinator> coordinators,
         CancellationToken abort,
         List<IStepBoundaryReduction>? reductions = null)
     {
-        WorkerId = workerId;
-        Workers = workers;
+        Shape = shape;
+        Identity = shape.Identity(localIndex);
         _coordinators = coordinators;
         Abort = abort;
         _reductions = reductions ?? [];
@@ -55,11 +55,14 @@ internal sealed class ParallelBuildContext
         return (TReduction)_reductions[index];
     }
 
-    /// <summary>This replica's worker index in <c>[0, Workers)</c>.</summary>
-    internal int WorkerId { get; }
+    /// <summary>The circuit's workers, and which of them this process hosts.</summary>
+    internal ExecutionShape Shape { get; }
 
-    /// <summary>Total replica count <c>W</c>.</summary>
-    internal int Workers { get; }
+    /// <summary>This replica's worker: its global id and its local index.</summary>
+    internal WorkerIdentity Identity { get; }
+
+    /// <summary>The global worker count <c>W</c>: whether there is an exchange, and how many ways it splits.</summary>
+    internal int Workers => Shape.Workers;
 
     /// <summary>
     /// Cancelled when any worker faults mid-tick, to release peers parked on an

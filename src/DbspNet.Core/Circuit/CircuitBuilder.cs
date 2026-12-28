@@ -44,9 +44,17 @@ public sealed class CircuitBuilder
             return;
         }
 
-        var workers = _parallel.Workers;
-        _parallel.NextReduction(() => new GlobalMaxReduction(workers)).Join(_parallel.WorkerId, participant);
+        // The driver folds the replicas it hosts, so the slots are local.
+        var local = _parallel.Shape.LocalWorkers;
+        _parallel.NextReduction(() => new GlobalMaxReduction(local)).Join(_parallel.Identity.LocalIndex, participant);
     }
+
+    /// <summary>The global worker count W this replica is built for; 1 outside a parallel build.</summary>
+    internal int Workers => _parallel?.Workers ?? 1;
+
+    /// <summary>Whether this is the first replica this process builds (or the only one): what the replicas share is
+    /// recorded once, while building it.</summary>
+    internal bool IsFirstReplica => _parallel is null || _parallel.Identity.LocalIndex == 0;
 
     /// <summary>Operators registered so far (for compilers that annotate what they just built).</summary>
     internal int OperatorCount => _root.Operators.Count;
@@ -211,7 +219,7 @@ public sealed class CircuitBuilder
     public Stream<T> FirstTick<T>(T first, T rest)
     {
         var output = new Stream<T>(rest);
-        _root.AddOperator(new FirstTickOp<T>(_root, output, first, rest, _parallel is null || _parallel.WorkerId == 0));
+        _root.AddOperator(new FirstTickOp<T>(_root, output, first, rest, _parallel is null || _parallel.Identity.GlobalId == 0));
         return output;
     }
 
@@ -279,7 +287,7 @@ public sealed class CircuitBuilder
         // The shuffle keeps the rows' layout, so the output spills in-step as its input does (§5.27).
         var output = new Stream<ZSet<TKey, TWeight>>(ZSet<TKey, TWeight>.Empty) { DeltaFormat = input.DeltaFormat };
         _root.AddOperator(new ExchangeOp<TKey, TWeight>(
-            input, output, partition, coordinator, _parallel.WorkerId, _parallel.Abort));
+            input, output, partition, coordinator, _parallel.Identity, _parallel.Abort));
         return output;
     }
 
@@ -325,7 +333,7 @@ public sealed class CircuitBuilder
             () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TKey, TWeight>>>(workers, "exchange-step"));
         var output = new Stream<ZSet<TKey, TWeight>>(ZSet<TKey, TWeight>.Empty);
         _root.AddOperator(new ExchangeStepOp<TIn, TKey, TWeight>(
-            input, output, step, partition, coordinator, _parallel.WorkerId, _parallel.Abort));
+            input, output, step, partition, coordinator, _parallel.Identity, _parallel.Abort));
         return output;
     }
 
@@ -344,7 +352,7 @@ public sealed class CircuitBuilder
         }
 
         var workers = _parallel.Workers;
-        return (_parallel.NextCoordinator(() => new ExchangeCoordinator<T>(workers, label)), _parallel.WorkerId, _parallel.Abort);
+        return (_parallel.NextCoordinator(() => new ExchangeCoordinator<T>(workers, label)), _parallel.Identity.GlobalId, _parallel.Abort);
     }
 
     /// <summary>
@@ -376,7 +384,7 @@ public sealed class CircuitBuilder
             () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(workers, "broadcast"));
         var output = new Stream<ZSet<TRow, TWeight>>(ZSet<TRow, TWeight>.Empty);
         _root.AddOperator(new BroadcastExchangeOp<TRow, TWeight>(
-            input, output, coordinator, _parallel.WorkerId, _parallel.Abort));
+            input, output, coordinator, _parallel.Identity, _parallel.Abort));
         return output;
     }
 
@@ -409,7 +417,7 @@ public sealed class CircuitBuilder
             () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(workers, "grid"));
         var output = new Stream<ZSet<TRow, TWeight>>(ZSet<TRow, TWeight>.Empty) { DeltaFormat = input.DeltaFormat };
         _root.AddOperator(new GridExchangeOp<TRow, TWeight>(
-            input, output, hash, lines, coordinator, _parallel.WorkerId, _parallel.Abort));
+            input, output, hash, lines, coordinator, _parallel.Identity, _parallel.Abort));
         return output;
     }
 
@@ -450,7 +458,7 @@ public sealed class CircuitBuilder
         var output = new Stream<IndexedZSet<TKey, TRow, TWeight>>(
             IndexedZSet<TKey, TRow, TWeight>.Empty);
         _root.AddOperator(new ExchangeIndexOp<TKey, TRow, TWeight>(
-            input, output, partition, keyOf, coordinator, _parallel.WorkerId, _parallel.Abort));
+            input, output, partition, keyOf, coordinator, _parallel.Identity, _parallel.Abort));
         return output;
     }
 
@@ -488,7 +496,7 @@ public sealed class CircuitBuilder
         var output = new Stream<IndexedZSet<TKey, TRow, TWeight>>(
             IndexedZSet<TKey, TRow, TWeight>.Empty);
         _root.AddOperator(new ExchangeIndexStepOp<TKey, TIn, TRow, TWeight>(
-            input, output, step, partition, keyOf, coordinator, _parallel.WorkerId, _parallel.Abort));
+            input, output, step, partition, keyOf, coordinator, _parallel.Identity, _parallel.Abort));
         return output;
     }
 
@@ -541,7 +549,7 @@ public sealed class CircuitBuilder
         _root.AddOperator(new ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight>(
             leftInput, rightInput, leftOutput, rightOutput,
             leftPartition, rightPartition, leftKeyOf, rightKeyOf,
-            coordinator, _parallel.WorkerId, _parallel.Abort));
+            coordinator, _parallel.Identity, _parallel.Abort));
         return (leftOutput, rightOutput);
     }
 }

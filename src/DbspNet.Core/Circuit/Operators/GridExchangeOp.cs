@@ -26,6 +26,7 @@ internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
     private readonly WorkerLines _lines;
     private readonly ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>> _coordinator;
     private readonly int _worker;
+    private readonly int _slot; // this worker's StepProfiler slot
     private readonly CancellationToken _abort;
 
     internal GridExchangeOp(
@@ -34,7 +35,7 @@ internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
         Func<TRow, int> hash,
         WorkerLines lines,
         ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>> coordinator,
-        int worker,
+        WorkerIdentity worker,
         CancellationToken abort)
     {
         _input = input;
@@ -42,7 +43,8 @@ internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
         _hash = hash;
         _lines = lines;
         _coordinator = coordinator;
-        _worker = worker;
+        _worker = worker.GlobalId;
+        _slot = worker.LocalIndex;
         _abort = abort;
     }
 
@@ -67,7 +69,7 @@ internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
         if (profile)
         {
             var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordSplit(_worker, t1 - t0, rows);
+            StepProfiler.RecordSplit(_slot, t1 - t0, rows);
             t0 = t1;
         }
 
@@ -76,7 +78,7 @@ internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
         if (profile)
         {
             var t2 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordWait(_worker, t2 - t0);
+            StepProfiler.RecordWait(_slot, t2 - t0);
             t0 = t2;
         }
 
@@ -93,7 +95,7 @@ internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
         if (profile)
         {
             var t3 = System.Diagnostics.Stopwatch.GetTimestamp();
-            StepProfiler.RecordGather(_worker, t3 - t0, gatherRows);
+            StepProfiler.RecordGather(_slot, t3 - t0, gatherRows);
         }
     }
 

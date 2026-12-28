@@ -70,6 +70,7 @@ public static class ParallelReshard
         // restore: its fingerprint is absent, which an unset circuit fingerprint would match.
         manifest.EnsureSchemaVersion(current);
         manifest.EnsurePartitionHash(current, program.Circuit.PartitionFingerprint);
+        program.Circuit.Shape.RequireWhole("re-shard a checkpoint");
         var oldW = manifest.Workers;
         var newW = program.Workers;
         if (oldW == newW)
