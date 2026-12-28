@@ -222,6 +222,44 @@ public class ExecutionShapeTests
         }
     }
 
+    /// <summary>A partial circuit is told that it is partial, whatever the store holds: nothing there, a snapshot at another
+    /// worker count, or a manifest that cannot be read.</summary>
+    [Theory]
+    [InlineData("empty")]
+    [InlineData("other-w")]
+    [InlineData("corrupt")]
+    public async Task RestoreAndReshard_RefuseAPartialCircuit_BeforeReadingAManifest(string store)
+    {
+        const string Query = "SELECT k, SUM(v) AS s FROM a GROUP BY k";
+        using var p = Compile(Query, ExecutionShape.Partial(4, 1));
+        var dir = Directory.CreateTempSubdirectory("dbspnet-shape");
+        try
+        {
+            var fs = new LocalTableFileSystem(dir.FullName);
+            if (store != "empty")
+            {
+                using var other = Compile(Query, ExecutionShape.SingleProcess(2));
+                other.Step();
+                await ParallelSnapshot.WriteAsync(other.Circuit, fs, null);
+            }
+
+            if (store == "corrupt")
+            {
+                var manifest = Assert.Single(Directory.GetFiles(dir.FullName, ParallelSnapshot.ParallelManifestFile, SearchOption.AllDirectories));
+                await File.WriteAllTextAsync(manifest, "not a manifest");
+            }
+
+            var before = Directory.GetFiles(dir.FullName, "*", SearchOption.AllDirectories).Order().ToArray();
+            await Assert.ThrowsAsync<NotSupportedException>(async () => await ParallelSnapshot.ReadAsync(p.Circuit, fs));
+            await Assert.ThrowsAsync<NotSupportedException>(async () => await ParallelReshard.RewriteAsync(fs, p));
+            Assert.Equal(before, Directory.GetFiles(dir.FullName, "*", SearchOption.AllDirectories).Order());
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public void ARowThatWouldBeQuarantined_IsRefusedToo()
     {
