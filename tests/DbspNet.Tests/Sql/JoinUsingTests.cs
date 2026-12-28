@@ -175,7 +175,7 @@ public class JoinUsingTests
     private static LogicalPlan Resolve(string query)
     {
         var resolver = new Resolver(new Catalog());
-        foreach (var table in new[] { "a (g INT, v INT)", "b (g INT, v INT)", "l (g BIGINT, w INT)", "n (g INT NOT NULL, w INT NOT NULL)" })
+        foreach (var table in new[] { "a (g INT, v INT)", "b (g INT, v INT)", "l (g BIGINT, w INT)", "n (g INT NOT NULL, w INT NOT NULL)", "k (p INT, v INT, q INT, g INT, r INT)" })
         {
             resolver.Resolve(Parser.ParseStatement("CREATE TABLE " + table));
         }
@@ -238,6 +238,24 @@ public class JoinUsingTests
     [InlineData("SELECT *, ROW_NUMBER() OVER (PARTITION BY b.g ORDER BY a.v) AS n FROM a LEFT JOIN b USING (g)", "g, v, v, n")]
     public void AStar_HasTheKeyOnce_AndATablesStarItsOwn(string query, string columns) =>
         Assert.Equal(columns, string.Join(", ", Resolve(query).Schema.Columns.Select(c => c.Name)));
+
+    /// <summary>A table's star has the table's columns in the table's order, wherever the join puts its keys.</summary>
+    [Theory]
+    [InlineData("SELECT k.* FROM a JOIN k USING (g)")]
+    [InlineData("SELECT k.* FROM k JOIN a USING (g)")]
+    [InlineData("SELECT k.* FROM a LEFT JOIN k USING (g)")]
+    [InlineData("SELECT k.* FROM k FULL JOIN a USING (g)")]
+    [InlineData("SELECT k.* FROM k JOIN l USING (g)")]
+    [InlineData("SELECT k.* FROM a JOIN k USING (g, v)")]
+    [InlineData("SELECT k.* FROM a JOIN k USING (v, g)")]
+    [InlineData("SELECT k.* FROM k LEFT JOIN (SELECT CAST(g AS BIGINT) AS g, v FROM a) AS d USING (g, v)")] // one key is k's own, the other the merged
+    [InlineData("SELECT k.* FROM k LEFT JOIN (SELECT g, CAST(v AS BIGINT) AS v FROM a) AS d USING (g, v)")]
+    [InlineData("SELECT k.* FROM k JOIN n USING (g) LEFT JOIN (SELECT v FROM a) AS d USING (v)")]
+    [InlineData("SELECT k.* FROM (SELECT v FROM a) AS d FULL JOIN k USING (v) FULL JOIN n USING (g)")]
+    [InlineData("SELECT k.* FROM a JOIN k USING (g) GROUP BY k.p, k.v, k.q, k.g, k.r")]
+    [InlineData("SELECT k.* FROM a LEFT JOIN k USING (g, v) GROUP BY k.p, k.v, k.q, k.g, k.r")]
+    public void ATablesStar_IsInTheTablesOrder(string query) =>
+        Assert.Equal("p, v, q, g, r", string.Join(", ", Resolve(query).Schema.Columns.Select(c => c.Name)));
 
     /// <summary>A join carries a table's own key only for a statement that reads it: another has the plan it had.</summary>
     [Theory]

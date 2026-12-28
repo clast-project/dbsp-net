@@ -459,9 +459,9 @@ reflect that shape, not a backlog.
   merged column where it is a copy of t1's: the join pads no row of t1's side and does not cast
   its key. Otherwise it is a column of its own, NULL in the rows the join pads and of the type from
   before the cast, which the join gives only to a statement that reads it, a correlated subquery of
-  it included, so others have the plans they had (`ColumnQualifier`). Output order is
+  it included, so others have the plans they had (`ColumnQualifier`). The output order of `*` is
   SQL-standard: merged USING columns, then remaining
-  left, then remaining right. Supported for INNER / LEFT / RIGHT / FULL.
+  left, then remaining right; `t1.*` has t1's columns in t1's order. Supported for INNER / LEFT / RIGHT / FULL.
 - **[P2]** `VALUES (...), (...) AS t(a, b)` as a row source.
   `ParsePrimaryTableRef` accepts only `(SELECT ...)` or a base table;
   would need a literal-table constructor.

@@ -2968,25 +2968,26 @@ public sealed class Resolver
         var ownKeys = new List<(bool Left, int Index, string Name, ColumnQualifier Tables)>();
         foreach (var e in equi)
         {
-            var copyOf = new List<string>();
+            var copyOf = new List<(string Table, int Place)>();
             var uncarried = new List<string>();
             foreach (var isLeft in new[] { true, false })
             {
                 var index = isLeft ? e.LeftIndex : e.RightIndex;
-                var key = (isLeft ? left : right).Schema[index];
-                var tables = key.Qualifier?.Tables ?? [];
+                var side = (isLeft ? left : right).Schema;
+                var key = side[index];
+                var tables = (key.Qualifier?.Tables ?? []).Select(t => (Table: t, Place: ColumnsOf(side, side.Count, t).IndexOf(index))).ToList();
                 var padded = join.Type is JoinType.FullOuter || join.Type == (isLeft ? JoinType.RightOuter : JoinType.LeftOuter);
                 if (!padded && !(isLeft ? leftCasts : rightCasts).ContainsKey(index))
                 {
                     copyOf.AddRange(tables);
                 }
-                else if (tables.Any(t => _ownKeysRead.Contains((t, key.Name))))
+                else if (tables.Any(t => _ownKeysRead.Contains((t.Table, key.Name))))
                 {
                     ownKeys.Add((isLeft, index, key.Name, ColumnQualifier.OwnKey(tables)));
                 }
                 else
                 {
-                    uncarried.AddRange(tables);
+                    uncarried.AddRange(tables.Select(static t => t.Table));
                 }
 
                 uncarried.AddRange(key.Qualifier?.Uncarried ?? []);
@@ -3278,20 +3279,9 @@ public sealed class Resolver
 
                     break;
                 case StarSelectItem { TableQualifier: { } table }:
-                    var any = false;
-                    for (var i = 0; i < starLimit; i++)
+                    foreach (var i in StarOf(schema, starLimit, table))
                     {
-                        var c = schema[i];
-                        if (IsOfTable(c, table))
-                        {
-                            result.Add(new ProjectionItem(new ResolvedColumn(i, c.Type), c.Name, table));
-                            any = true;
-                        }
-                    }
-
-                    if (!any)
-                    {
-                        throw new ResolveException($"unknown table '{table}' in SELECT {table}.*");
+                        result.Add(new ProjectionItem(new ResolvedColumn(i, schema[i].Type), schema[i].Name, table));
                     }
 
                     break;
@@ -3309,11 +3299,47 @@ public sealed class Resolver
         return result;
     }
 
-    /// <summary>Whether <c>table.*</c> has the column.</summary>
-    private static bool IsOfTable(SchemaColumn column, string table) =>
-        column.Qualifier?.Lacks(table) == true
-            ? throw new UncarriedKeyException(table, column.Name)
-            : column.Qualifier?.Finds(table) == true;
+    /// <summary>The columns of <c>table.*</c> among the first <paramref name="limit"/>, in the table's order.</summary>
+    private static List<int> StarOf(Schema schema, int limit, string table)
+    {
+        if (schema.Columns.Take(limit).FirstOrDefault(c => c.Qualifier?.Lacks(table) == true) is { } key)
+        {
+            throw new UncarriedKeyException(table, key.Name);
+        }
+
+        return ColumnsOf(schema, limit, table) is { Count: > 0 } columns
+            ? columns
+            : throw new ResolveException($"unknown table '{table}' in SELECT {table}.*");
+    }
+
+    /// <summary>The columns of <paramref name="table"/>, in the table's order: a join puts its USING keys in front, and here each is
+    /// back at its place.</summary>
+    private static List<int> ColumnsOf(Schema schema, int limit, string table)
+    {
+        var columns = new List<int>();
+        var keys = new List<(int Place, int Index)>();
+        for (var i = 0; i < limit; i++)
+        {
+            if (schema[i].Qualifier is { } q && q.Finds(table))
+            {
+                if (q.PlaceIn(table) is { } place)
+                {
+                    keys.Add((place, i));
+                }
+                else
+                {
+                    columns.Add(i);
+                }
+            }
+        }
+
+        foreach (var (place, i) in keys.Order())
+        {
+            columns.Insert(Math.Min(place, columns.Count), i);
+        }
+
+        return columns;
+    }
 
     private static (string Name, string? Qualifier) DeriveProjectionName(Expression expr, string? alias)
     {
@@ -7004,24 +7030,19 @@ public sealed class Resolver
                 continue;
             }
 
-            var any = false;
-            foreach (var c in schema.Columns)
+            if (star.TableQualifier is { } table)
             {
-                if (IsHiddenSubqueryColumn(c))
-                {
-                    continue;
-                }
-
-                if (star.TableQualifier is { } table ? IsOfTable(c, table) : c.Qualifier is not { QualifiedOnly: true })
-                {
-                    result.Add(new ExpressionSelectItem(new ColumnReference(star.TableQualifier ?? c.Qualifier?.Reference, c.Name), null));
-                    any = true;
-                }
+                result.AddRange(StarOf(schema, schema.Count, table)
+                    .Select(i => new ExpressionSelectItem(new ColumnReference(table, schema[i].Name), null)));
+                continue;
             }
 
-            if (!any && star.TableQualifier is not null)
+            foreach (var c in schema.Columns)
             {
-                throw new ResolveException($"unknown table '{star.TableQualifier}' in SELECT {star.TableQualifier}.*");
+                if (!IsHiddenSubqueryColumn(c) && c.Qualifier is not { QualifiedOnly: true })
+                {
+                    result.Add(new ExpressionSelectItem(new ColumnReference(c.Qualifier?.Reference, c.Name), null));
+                }
             }
         }
 

@@ -70,9 +70,15 @@ public class JoinUsingDuckDbTests
                 { "chain-star", "SELECT * FROM a FULL JOIN b USING (g) LEFT JOIN (SELECT v AS g FROM a) AS c USING (g) WHERE b.g IS NULL" },
                 { "chain-casts", $"SELECT a.g AS ag, d.g AS dg, c.g AS cg, g FROM a JOIN {Wide} USING (g) FULL JOIN (SELECT v AS g FROM a) AS c USING (g)" },
             };
+            // A table's star by position, its key last or one of its two keys cast.
+            queries.Add("star-before-the-table", "SELECT k.* FROM a JOIN (SELECT v, g FROM b) AS k USING (g) UNION ALL SELECT v, g FROM b");
+            queries.Add("star-one-key-cast", "SELECT a.* FROM a LEFT JOIN (SELECT CAST(g AS BIGINT) AS g, v FROM b) AS d USING (g, v) UNION ALL SELECT g, v FROM a");
+            queries.Add("star-chained", "SELECT x.* FROM (SELECT v + 5 AS p, v, g, g + 7 AS r FROM a) AS x LEFT JOIN (SELECT g FROM b) AS y USING (g) FULL JOIN (SELECT v FROM b) AS z USING (v)");
+            queries.Add("star-grouped-key-last", "SELECT k.*, COUNT(*) AS n FROM a LEFT JOIN (SELECT v, g FROM b) AS k USING (g) GROUP BY k.v, k.g");
             foreach (var join in new[] { "JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN" })
             {
                 var name = join.Split(' ')[0].ToLowerInvariant();
+                queries.Add(name + "-stars-key-last", $"SELECT x.*, y.* FROM (SELECT v, g FROM a) AS x {join} (SELECT v + 10 AS w, g FROM b) AS y USING (g)");
                 foreach (var (kind, right, alias) in new[] { ("", "b", "b"), ("-cast-left", Wide, "d") })
                 {
                     queries.Add(name + kind + "-names", $"SELECT g, a.g AS ag, {alias}.g AS bg, a.v, {alias}.v AS bv FROM a {join} {right} USING (g)");

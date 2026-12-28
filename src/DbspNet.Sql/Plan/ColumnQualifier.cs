@@ -23,10 +23,12 @@ public sealed class ColumnQualifier : IEquatable<ColumnQualifier>
     private const char Unspellable = '\0';
 
     private readonly string[] _tables;
+    private readonly int[] _places; // of a USING key in each of _tables, else empty
     private readonly string[] _uncarried;
 
-    private ColumnQualifier(string[] tables, string[] uncarried, string reference, bool qualifiedOnly = false) =>
-        (_tables, _uncarried, Reference, QualifiedOnly) = (tables, uncarried, reference, qualifiedOnly);
+    private ColumnQualifier(
+        IEnumerable<string> tables, IEnumerable<int> places, IEnumerable<string> uncarried, string reference, bool qualifiedOnly = false) =>
+        (_tables, _places, _uncarried, Reference, QualifiedOnly) = ([.. tables], [.. places], [.. uncarried], reference, qualifiedOnly);
 
     /// <summary>The names of tables whose own column of this key is not in the schema.</summary>
     internal IReadOnlyList<string> Uncarried => _uncarried;
@@ -40,15 +42,23 @@ public sealed class ColumnQualifier : IEquatable<ColumnQualifier>
     /// <summary>A name that finds this column and no other of a FROM, for a reference that is made, not read.</summary>
     internal string Reference { get; }
 
-    public static implicit operator ColumnQualifier?(string? table) => table is null ? null : new([table], [], table);
+    public static implicit operator ColumnQualifier?(string? table) => table is null ? null : new([table], [], [], table);
 
     /// <summary>The merged column of the USING keys <paramref name="left"/> and <paramref name="right"/>: a copy of the
     /// columns <paramref name="copyOf"/>, and what <paramref name="uncarried"/> names is not in the schema.</summary>
-    internal static ColumnQualifier Merged(ColumnQualifier? left, ColumnQualifier? right, List<string> copyOf, List<string> uncarried) =>
-        new([.. copyOf], [.. uncarried], copyOf.Count > 0 ? copyOf[0] : $"{Unspellable}{left?.Reference}{Unspellable}{right?.Reference}");
+    internal static ColumnQualifier Merged(
+        ColumnQualifier? left, ColumnQualifier? right, List<(string Table, int Place)> copyOf, List<string> uncarried) =>
+        new(copyOf.Select(static t => t.Table), copyOf.Select(static t => t.Place), uncarried,
+            copyOf.Count > 0 ? copyOf[0].Table : $"{Unspellable}{left?.Reference}{Unspellable}{right?.Reference}");
 
     /// <summary>A side's own column of a USING key.</summary>
-    internal static ColumnQualifier OwnKey(IReadOnlyList<string> tables) => new([.. tables], [], tables[0], qualifiedOnly: true);
+    internal static ColumnQualifier OwnKey(IReadOnlyList<(string Table, int Place)> tables) =>
+        new(tables.Select(static t => t.Table), tables.Select(static t => t.Place), [], tables[0].Table, qualifiedOnly: true);
+
+    /// <summary>The position of a USING key among the columns of <paramref name="table"/>, which the join takes it from; null for
+    /// another column, which stands behind those that stand before it in the table.</summary>
+    internal int? PlaceIn(string table) =>
+        Array.IndexOf(_tables, table) is >= 0 and var i && i < _places.Length ? _places[i] : null;
 
     /// <summary>Whether <c>table.c</c> finds the column.</summary>
     internal bool Finds(string table) => Array.IndexOf(_tables, table) >= 0 || Reference == table;
@@ -62,7 +72,8 @@ public sealed class ColumnQualifier : IEquatable<ColumnQualifier>
 
     public bool Equals(ColumnQualifier? other) =>
         other is not null && QualifiedOnly == other.QualifiedOnly && Reference == other.Reference
-        && _tables.AsSpan().SequenceEqual(other._tables) && _uncarried.AsSpan().SequenceEqual(other._uncarried);
+        && _tables.AsSpan().SequenceEqual(other._tables) && _places.AsSpan().SequenceEqual(other._places)
+        && _uncarried.AsSpan().SequenceEqual(other._uncarried);
 
     public override bool Equals(object? obj) => Equals(obj as ColumnQualifier);
 
