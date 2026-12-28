@@ -66,6 +66,11 @@ public sealed class StepFaultInjectionTests : IDisposable
             "CREATE VIEW sf AS SELECT k, v FROM t WHERE v > (SELECT COUNT(*) FROM u)",
             "CREATE VIEW sfc AS SELECT k, v FROM t WHERE v > (SELECT COUNT(*) FROM u WHERE u.k = t.k)",
         ]),
+        // No equality links the subquery to the outer row: its pairs go through the grid exchange at W=2.
+        new("pairs", TU,
+        [
+            "CREATE VIEW pc AS SELECT k, v, (SELECT COUNT(*) FROM u WHERE u.k < t.k) AS n FROM t",
+        ]),
         new("windows", ["CREATE TABLE t (k INT NOT NULL, g INT NOT NULL, v DOUBLE NOT NULL)"],
         [
             "CREATE VIEW wagg AS SELECT k, g, SUM(v) OVER (PARTITION BY g ORDER BY k) AS rs FROM t",
@@ -125,7 +130,7 @@ public sealed class StepFaultInjectionTests : IDisposable
         {
             c with { Name = c.Name + "/spine", Family = "spine" },
             c with { Name = c.Name + "/blocks", Family = "blocks" },
-        })).Concat(Cases.Where(c => c.Name is "relational").Select(c => c with { Name = c.Name + "/spill", Family = "spill" }));
+        })).Concat(Cases.Where(c => c.Name is "relational" or "pairs").Select(c => c with { Name = c.Name + "/spill", Family = "spill" }));
 
     public static TheoryData<string, int> Runs()
     {

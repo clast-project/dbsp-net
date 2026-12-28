@@ -4000,8 +4000,8 @@ public static partial class PlanToCircuit
 
     /// <summary>
     /// The partition of a subquery's pairs (<see cref="JoinPlan.Spread"/>) past a chain that projects: that of the pairs,
-    /// where the chain keeps the columns. None for any other input: there the exchange this would save is in the snapshots
-    /// there are.
+    /// where the chain leaves its columns in their places, as it does the values of the outer rows. None for any other
+    /// input: there the exchange this would save is in the snapshots there are.
     /// </summary>
     private static PartitionInfo PartitionPast(LogicalPlan inputPlan, IEnumerable<LinearStage> stages, PartitionInfo input)
     {
@@ -4010,19 +4010,8 @@ public static partial class PlanToCircuit
             return default;
         }
 
-        foreach (var stage in stages)
-        {
-            if (stage.Columns is { } columns)
-            {
-                key = [.. key.Select(k => Array.IndexOf(columns, k))];
-                if (key.Contains(-1))
-                {
-                    return default;
-                }
-            }
-        }
-
-        return input with { PartitionKey = key };
+        var kept = stages.All(stage => stage.Columns is not { } columns || key.All(k => k < columns.Length && columns[k] == k));
+        return kept ? input : default;
     }
 
     /// <summary>

@@ -3,9 +3,12 @@
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Persistence;
 using DbspNet.Persistence.IO;
 using DbspNet.Sql.Compiler;
+using DbspNet.Sql.Parser;
+using DbspNet.Sql.Plan;
 
 namespace DbspNet.Tests.Persistence;
 
@@ -222,12 +225,59 @@ public class ReshardSubqueryPairsTests
     {
         int Exchanges(string query)
         {
-            using var p = Compile(query, RightSmall, 4);
+            using var p = Compile(query, Grid, 4);
             return Operators(p).Count(o => o.Contains("Exchange", StringComparison.Ordinal));
         }
 
-        const string Join = "SELECT x.v, x.k, e.v AS w FROM (SELECT DISTINCT k, v FROM o) x JOIN e ON e.k = x.k";
-        Assert.Equal(Exchanges(Join) + 1, Exchanges($"SELECT j.v, j.k, SUM(j.w) AS s FROM ({Join}) j GROUP BY j.v, j.k"));
+        const string Join = "SELECT x.k, x.v, e.v AS w FROM (SELECT DISTINCT k, v FROM o) x JOIN e ON e.k = x.k";
+        Assert.Equal(Exchanges(Join) + 1, Exchanges($"SELECT j.k, j.v, SUM(j.w) AS s FROM ({Join}) j GROUP BY j.k, j.v"));
+    }
+
+    /// <summary>A side whose rows spill within a step (docs/design-bounded-memory.md §5.27) reaches its whole line too.</summary>
+    [Theory]
+    [InlineData(Grid)]
+    [InlineData(LeftSmall)]
+    [InlineData(RightSmall)]
+    [InlineData(Gathered)]
+    public void RowsThatSpillInAStep_ReachTheirWholeLine(string placement)
+    {
+        using var blocks = TraceBlocksMode.Use(join: true, freezeEntries: 4, blockEntries: 2);
+        using var spill = SpillSettings.UseStepSpill(rows: 4, forcedChunk: 4);
+        var serial = SqlProgram.Compile(Sql(Queries["count"]), Views);
+        using var p = Compile(Queries["count"], placement, 6);
+        for (var tick = 0; tick < 4; tick++)
+        {
+            foreach (var table in Feed(tick).GroupBy(r => r.Table))
+            {
+                serial.Table(table.Key).Push([.. table.Select(r => (r.Row, r.Weight))]);
+            }
+
+            serial.Step();
+            Push(p, Feed(tick));
+            Assert.Equal(Dump(serial.Outputs["v"].CurrentView, 3), Dump(p.Outputs["v"].CurrentView, 3));
+        }
+    }
+
+    /// <summary>The typed compiler joins without a key on one worker only, so it leaves these pairs to the other one.</summary>
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(4, false)]
+    public void TheTypedCompiler_LeavesThePairsOfSeveralWorkers(int workers, bool typed)
+    {
+        var resolver = new Resolver(new Catalog());
+        foreach (var ddl in Sql("")[..2])
+        {
+            resolver.Resolve(Parser.ParseStatement(ddl));
+        }
+
+        var query = ((SelectPlan)resolver.Resolve(Parser.ParseStatement("SELECT o.k, e.v FROM o, e"))).Query;
+        var pairs = Assert.IsType<JoinPlan>(Assert.IsType<ProjectPlan>(query).Input);
+        foreach (var (spread, expected) in new[] { (false, true), (true, typed) })
+        {
+            var compiled = TypedPlanCompiler.TryCompileParallel(pairs with { Spread = spread }, workers, out var typedQuery);
+            typedQuery?.Dispose();
+            Assert.Equal(expected, compiled);
+        }
     }
 
     private static List<string> Operators(ParallelCompiledProgram p) => [.. p.Circuit.Replicas[0].Operators.Select(o => o.GetType().Name)];

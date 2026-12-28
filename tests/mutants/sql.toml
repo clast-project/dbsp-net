@@ -2687,7 +2687,7 @@ id      = "grid-exchange-spilled-reaches-the-first-worker-of-a-line"
 file    = "src/DbspNet.Core/Circuit/Operators/GridExchangeOp.cs"
 find    = '''for (var i = 0; i < _lines.Length; i++)'''
 replace = '''for (var i = 0; i < 1; i++)'''
-tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WorkerGridTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardSubqueryPairsTests"
 expect  = "killed"
 
 [[mutant]]
@@ -2757,18 +2757,10 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardSubqueryPairsTest
 expect  = "killed"
 
 [[mutant]]
-id      = "partition-past-a-projection-that-drops-a-column"
+id      = "partition-past-a-projection-that-moves-a-column"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = '''if (key.Contains(-1))'''
-replace = '''if (key.Contains(-2))'''
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.SubqueriesWithoutEqualityDuckDbTests"
-expect  = "killed"
-
-[[mutant]]
-id      = "partition-past-a-projection-keeps-the-old-columns"
-file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = '''key = [.. key.Select(k => Array.IndexOf(columns, k))];'''
-replace = '''key = [.. key.Select(k => Array.IndexOf(columns, k) < 0 ? -1 : k)];'''
+find    = '''columns[k] == k'''
+replace = '''columns[k] >= -1'''
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.SubqueriesWithoutEqualityDuckDbTests"
 expect  = "killed"
 
