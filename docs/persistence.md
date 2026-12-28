@@ -418,7 +418,7 @@ that makes a change adds its entry:
 |---|---|---|
 | gives other results | `StateChange`: the PR, what changed, and which programs it affects | **wrong state gets through**, unless the plan changed too |
 | plans a program differently, with the same state | `PlanRewrite`: why state is unchanged, and a switch that plans the old way | the programs it touches are refused |
-| gives a plan or expression record a property | `AddedPlanField`: the values that mean what N meant | the programs that use the record are refused |
+| gives a plan or expression record a property | `AddedPlanField`: the values that mean what N meant. None if the property is `[FingerprintedWhenSet]`: null means what N meant, and leaves the fingerprint as it was | the programs that use the record are refused |
 | moves the version of `manifest.json` or `parallel.json` | `OldManifest`: how the old JSON becomes the new | everything is refused |
 
 A `StateChange` must say yes when it cannot tell: a program refused in error starts from empty state, one

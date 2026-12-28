@@ -423,6 +423,11 @@ public sealed record SemiJoinPlan(
 /// outer row with no match, also one whose key is NULL; null pads NULL (the subquery has no row,
 /// or a lifted count read through <c>COALESCE</c>). Without it <c>(SELECT COUNT(*) …)</c> read
 /// NULL instead of 0 (the decorrelation "COUNT bug").</para>
+/// <para><b>A value that may raise:</b> the subquery has a group for every key of its own table, also for
+/// one no outer row has, and <c>6 / COUNT(e.d)</c> must not fail the step for such a key (issue #183).
+/// <see cref="Value"/> is then the scalar as an expression over the subquery's columns, which are its keys
+/// and aggregates, and the join computes it, for a key that an outer row has. A key's outer rows still
+/// change only when their value does.</para>
 /// </remarks>
 public sealed record CorrelatedScalarSubqueryJoinPlan(
     LogicalPlan Input,
@@ -430,7 +435,8 @@ public sealed record CorrelatedScalarSubqueryJoinPlan(
     IReadOnlyList<SemiJoinEqui> CorrelationKeys,
     int ScalarColumnIndex,
     Schema Schema,
-    ResolvedExpression? EmptyValue = null) : LogicalPlan(Schema);
+    ResolvedExpression? EmptyValue = null,
+    [property: FingerprintedWhenSet] ResolvedExpression? Value = null) : LogicalPlan(Schema);
 
 /// <summary>One equi-join conjunct: <c>left[LeftIndex] = right[RightIndex]</c>.</summary>
 public sealed record JoinEquality(int LeftIndex, int RightIndex, SqlType KeyType);

@@ -247,3 +247,19 @@ The predicate keeps 1 row in 4, except in `and_all`, where it keeps all. Every a
   2.0 ms on 10k-row ones. Its bulk step allocates 21 MiB less. These are from an i9-12900K on Windows, the settings of §2,
   two processes of 5 runs per build, so they do not compare with the table, which predates the change. No other shape
   there has an empty filter.
+
+## 9. A correlated scalar that may raise (2026-12-28, #183)
+
+A correlated subquery has a group for every key of its own table, and `6 / COUNT(e.d)` failed the step for a key no
+outer row has. The scalar is now computed where the outer rows are: the join's right side is the aggregate alone, and
+`CorrelatedScalarSubqueryJoinPlan.Value` is the scalar over its columns. `FilteredScalarJoinOp` computes it for a key
+that has outer rows, holds an error until it knows whether an outer row is left with it, and reads the key's outer rows
+only if the value moved, so `SUM(x) / COUNT(*)` costs nothing when its parts move and the quotient does not. A
+predicate that would move into the subquery (`ScalarPredicatePushdown`) moves into `Value` instead.
+
+**Where.** A subquery whose select list may raise (not `CannotRaise`) and that has no GROUP BY of its own. All others
+keep their plan. With a GROUP BY of its own there may be no group or several, which the projection's rows show.
+
+**State.** The right trace holds the aggregates in place of the scalar, one row per key as before. `Value` is part of
+the plan's fingerprint only when it is set (`FingerprintedWhenSet`), so only the queries whose plan changed refuse an
+older checkpoint.

@@ -1141,6 +1141,50 @@ internal sealed class BlockedIndexedTrace
         }
     }
 
+    /// <summary>Whether a level has an entry of the key: the first one found answers, so a large group costs what a small
+    /// one does. A group whose entries cancel across levels has some.</summary>
+    public bool HasEntries(StructuralRow key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        var projected = _monotoneKey is { } mk ? mk(key) : long.MaxValue;
+        foreach (var level in _managed)
+        {
+            if (projected >= level.Floor && !level.Group(key).IsEmpty)
+            {
+                return true;
+            }
+        }
+
+        if (_runs.Count == 0)
+        {
+            return false;
+        }
+
+        var hash = (uint)_hash(key);
+        foreach (var run in _runs)
+        {
+            if (projected < run.Floor || run.Find(hash) is var b && b < 0)
+            {
+                continue;
+            }
+
+            for (; b < run.Blocks.Length && run.FirstOf(b) <= hash; b++)
+            {
+                var block = run.Blocks[b].Body;
+                var hashes = block.Hashes;
+                for (var i = block.LowerBound(hash); i < hashes.Length && hashes[i] == hash; i++)
+                {
+                    if (block.KeyEquals(i, key))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>The key's group as a view that decodes nothing until asked to enumerate
     /// (<see cref="BlockedGroupView"/>): its managed groups and its entry ranges per run.</summary>
     public BlockedGroupView GroupView(StructuralRow key)

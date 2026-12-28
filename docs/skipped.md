@@ -89,7 +89,11 @@ reflect that shape, not a backlog.
       reads it. `CASE WHEN a.k = 1 THEN (SELECT 100 / COUNT(*) FROM b
       WHERE b.k = a.k) END` therefore fails the step on an unmatched row
       the `CASE` excludes; guard inside the subquery instead:
-      `100 / NULLIF(COUNT(*), 0)`.
+      `100 / NULLIF(COUNT(*), 0)`. It is not computed for a key no outer
+      row has: the subquery has a group for every key of `b`, and until
+      2026-12-28 such a group's `100 / COUNT(b.x)` failed the step (#183).
+      An error in the aggregate itself still does, wherever the group is:
+      in its argument (`SUM(6 / b.x)`), or a SUM past its range.
   All shapes share the `OuterScope` a subquery is resolved in, the
   `ResolvedCorrelationRef` expression node, and
   `TryMatchEquiCorrelation` / `FindAllCorrelations` helpers. The scope
