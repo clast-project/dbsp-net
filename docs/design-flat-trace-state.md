@@ -1839,8 +1839,10 @@ of 300,000 rows cost 6 ms.
 Three reads of the group per step, and what became of them:
 
 - **`SumWeights`**, a key comparison per entry, to see whether the group is still there. The
-  composite now keeps the sum in its state (`CompositeState`) and adds the delta's. It is not in a
-  snapshot: a restore folds the group anyway, and the state's format stays.
+  composite now keeps the sum in its state (`CompositeState`) and adds the delta's. The sum and the
+  aggregates' states are one object, as large as the array of the states was (up to eight
+  aggregates; more have an array beside it). It is not in a snapshot: a restore folds the group
+  anyway, and the state's format stays.
 - **`WeightOf`**, a hash comparison per entry for each value that changes. It now searches the
   block's stored value hashes as a span (`IndexOf`, vectorized).
 - **The end of the group's range** in a block, entry by entry. It is now the lower bound of the

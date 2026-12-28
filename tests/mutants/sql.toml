@@ -344,8 +344,8 @@ expect  = "killed"
 [[mutant]]
 id      = "composite-weight-without-the-delta"
 file    = "src/DbspNet.Sql/Compiler/CompositeState.cs"
-find    = '_known ? _weight + delta.SumWeightsExact() :'
-replace = '_known ? _weight :'
+find    = '_weight != Unknown ? _weight + delta.SumWeightsExact() :'
+replace = '_weight != Unknown ? _weight :'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
 expect  = "killed"
 
@@ -361,9 +361,17 @@ expect  = "killed"
 id      = "composite-weight-known-after-an-overflow"
 file    = "src/DbspNet.Sql/Compiler/CompositeState.cs"
 find    = '''
-        _known = false;
+        _weight = Unknown;
 '''
 replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "composite-state-in-two-objects"
+file    = "src/DbspNet.Sql/Compiler/CompositeState.cs"
+find    = '2 => new Of2(),'
+replace = '2 => new OfMany(2),'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
 expect  = "killed"
 

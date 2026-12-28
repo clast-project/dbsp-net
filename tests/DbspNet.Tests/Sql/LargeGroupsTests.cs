@@ -216,10 +216,57 @@ public class LargeGroupsTests
         Assert.Equal(1L, composite.Update(ref state, default, Rows((3, 1)), new Unread()).Value[0]);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    [InlineData(7)]
+    [InlineData(8)]
+    [InlineData(9)]
+    public void EachAggregate_HasASlot(int aggregates)
+    {
+        var state = CompositeState.Create(aggregates);
+        for (var i = 0; i < aggregates; i++)
+        {
+            Assert.Null(state.Slots[i]);
+            state.Slots[i] = i;
+        }
+
+        Assert.False(state.IsZeroAfter(Rows((1, 1)), Rows((1, 1)))); // the weight has a place of its own
+        Assert.Equal(Enumerable.Range(0, aggregates).Cast<object?>(), state.Slots.ToArray());
+    }
+
+    [Fact]
+    public void AState_IsAsLargeAsAnArrayOfItsSlots()
+    {
+        var kept = new object[1000];
+        for (var aggregates = 1; aggregates <= 8; aggregates++)
+        {
+            var n = aggregates;
+            var more = Allocated(() => CompositeState.Create(n)) - Allocated(() => new object?[n]);
+            Assert.InRange(more, -4 * kept.Length, 4 * kept.Length); // one field more would be 8 bytes each
+        }
+
+        long Allocated(Func<object> create)
+        {
+            kept[0] = create(); // what the first call allocates besides
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < kept.Length; i++)
+            {
+                kept[i] = create();
+            }
+
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+    }
+
     [Fact]
     public void AWeightNotKnown_IsReadFromTheGroup()
     {
-        var state = new CompositeState(1);
+        var state = CompositeState.Create(1);
         Assert.False(state.IsZeroAfter(Rows((3, -3)), Rows((1, 2)))); // the group held (1, 2) and (3, 3)
         Assert.True(state.IsZeroAfter(Rows((1, -2)), new Unread()));
     }
@@ -227,7 +274,7 @@ public class LargeGroupsTests
     [Fact]
     public void AWeightThatDoesNotFit_IsAnError_AndIsNotKept()
     {
-        var state = new CompositeState(1);
+        var state = CompositeState.Create(1);
         Assert.False(state.IsZeroAfter(Rows((1, long.MaxValue)), Rows((1, long.MaxValue))));
 
         // Within one delta the order does not matter.

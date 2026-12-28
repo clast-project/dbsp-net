@@ -1480,7 +1480,7 @@ internal sealed class CompositeAggregator : IAggregator<StructuralRow, Structura
         // SqlSumAggregator.DistinctNonNullRows) and would corrupt
         // if we short-circuited on the linear emission gate. The
         // gate is applied to the *output wrapping* below.
-        var composite = state as CompositeState ?? new CompositeState(_aggs.Count);
+        var composite = state as CompositeState ?? CompositeState.Create(_aggs.Count);
         var subStates = composite.Slots;
         var results = new object?[_aggs.Count];
         for (var i = 0; i < _aggs.Count; i++)
@@ -1536,12 +1536,12 @@ internal sealed class CompositeAggregator : IAggregator<StructuralRow, Structura
     public void WriteState(IBufferWriter<byte> writer, object? state)
     {
         ArgumentNullException.ThrowIfNull(writer);
-        var slots = (state as CompositeState)?.Slots;
+        var slots = state is CompositeState composite ? composite.Slots : default;
 
         var scratch = new ArrayBufferWriter<byte>();
         for (var i = 0; i < _aggs.Count; i++)
         {
-            var slot = slots is not null && i < slots.Length ? slots[i] : null;
+            var slot = i < slots.Length ? slots[i] : null;
             if (!_aggs[i].CanPersistState || slot is null)
             {
                 var absent = writer.GetSpan(1);
@@ -1566,7 +1566,7 @@ internal sealed class CompositeAggregator : IAggregator<StructuralRow, Structura
     {
         // The caller has already folded the restored group into every slot, so an
         // absent entry simply keeps that folded value.
-        var composite = state as CompositeState ?? new CompositeState(_aggs.Count);
+        var composite = state as CompositeState ?? CompositeState.Create(_aggs.Count);
         var slots = composite.Slots;
         var cursor = 0;
         for (var i = 0; i < _aggs.Count; i++)
