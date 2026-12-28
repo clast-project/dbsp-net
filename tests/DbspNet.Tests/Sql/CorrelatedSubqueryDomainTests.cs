@@ -253,14 +253,16 @@ public class CorrelatedSubqueryDomainTests
     }
 
     /// <summary>An aggregate is that of the query around it if a subquery in its argument reads that query. DuckDB takes this
-    /// one for the outer query's and refuses it; PostgreSQL does not.</summary>
+    /// one for the outer query's and refuses it; PostgreSQL does not. No column of b can be NULL, so an IN's value does not
+    /// read its left side again.</summary>
     [Theory]
     [InlineData("MAX(a.v + (SELECT COUNT(*) FROM b AS c WHERE c.g = b.v))", 7)]
     [InlineData("SUM(CASE WHEN EXISTS (SELECT 1 FROM b AS c WHERE c.g = b.v) THEN a.v ELSE 1 END)", 6)]
     [InlineData("SUM(CASE WHEN b.v IN (SELECT c.g FROM b AS c) THEN a.v ELSE 1 END)", 6)]
     public void AnAggregate_IsOfTheQueryASubqueryInItReads(string aggregate, long value)
     {
-        var q = Compile($"SELECT a.g, a.v, (SELECT {aggregate} FROM b WHERE b.g = a.g) AS x FROM a");
+        var q = Compile(
+            $"SELECT a.g, a.v, (SELECT {aggregate} FROM b WHERE b.g = a.g) AS x FROM a", Tables[0], "CREATE TABLE b (g INT NOT NULL, v INT NOT NULL)");
         q.Table("a").Insert(1, 5);
         foreach (var (g, v) in new[] { (1, 2), (1, 9), (2, 0), (2, 1) })
         {

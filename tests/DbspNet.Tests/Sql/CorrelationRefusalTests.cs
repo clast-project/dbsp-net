@@ -44,6 +44,7 @@ public class CorrelationRefusalTests
     [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT MAX((SELECT COUNT(*) FROM c WHERE c.k = a.v)) FROM b WHERE b.k = a.k) FROM a")]
     [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT SUM(CASE WHEN EXISTS (SELECT 1 FROM c WHERE c.k = a.v) THEN 1 ELSE 0 END) FROM b WHERE b.k = a.k) FROM a")]
     [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT SUM(CASE WHEN a.v IN (SELECT v FROM c) THEN 1 ELSE 0 END) FROM b WHERE b.k = a.k) FROM a")]
+    [InlineData("a.k", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT SUM(CASE WHEN a.k IN (SELECT k FROM c) THEN 1 ELSE 0 END) FROM b WHERE b.k = a.k) FROM a")]
     [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT (SELECT MEDIAN((SELECT MAX(v) FROM c) + a.v) FROM b WHERE b.k = a.k) FROM a")]
     [InlineData("a.v", "in the argument of an aggregate that reads no column of its own query", "SELECT k FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k GROUP BY b.v HAVING MIN(a.v + (SELECT COUNT(*) FROM c)) > 1)")]
     [InlineData("a.v", "below a window function", "SELECT k FROM a WHERE EXISTS (SELECT 1 FROM (SELECT k, RANK() OVER (PARTITION BY a.v ORDER BY v) AS rn FROM b) AS t WHERE rn <= 2 AND t.k = a.k)")]
