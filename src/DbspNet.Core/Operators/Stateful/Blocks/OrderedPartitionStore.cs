@@ -640,8 +640,8 @@ internal sealed class OrderedPartitionStore
                 CollectionsMarshal.GetValueRefOrAddDefault(sums, row, out _) += weight;
             }
 
-            var count = Rows.Count;
             Rows.Clear();
+            _rowBytes = 0;
             foreach (var (row, sum) in sums)
             {
                 // Past a long it stays in parts, as it came (#55).
@@ -649,11 +649,11 @@ internal sealed class OrderedPartitionStore
                 {
                     var part = (long)Int128.Clamp(rest, -long.MaxValue, long.MaxValue);
                     Rows.Add((row, part));
+                    _rowBytes += ManagedSize.Row(row) + CachedRowOverhead; // not a mean: a wide row may be among those left
                     rest -= part;
                 }
             }
 
-            _rowBytes = (long)((Int128)_rowBytes * Rows.Count / count);
             _sumAt = Math.Max(Few, 2 * Rows.Count);
             if (Rows.Capacity > 2 * _sumAt)
             {

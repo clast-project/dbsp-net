@@ -1161,8 +1161,8 @@ expect  = "killed"
 [[mutant]]
 id      = "partition-store-counts-what-was-summed"
 file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
-find    = "_rowBytes = (long)((Int128)_rowBytes * Rows.Count / count);"
-replace = "_ = count;"
+find    = "            _rowBytes = 0;"
+replace = ""
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
 expect  = "killed"
 

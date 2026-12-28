@@ -256,6 +256,7 @@ public class OrderedPartitionStoreTests
     [InlineData(100)]
     public void APartitionThatEmpties_LeavesNothing(int rows)
     {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the cache these assert stays
         using var blocks = TraceBlocksMode.Use(join: true);
         var store = Cold();
         for (var cycle = 0; cycle < 50; cycle++)
@@ -272,6 +273,7 @@ public class OrderedPartitionStoreTests
     [Fact]
     public void APartitionThatKeepsARow_HoldsFewChanges()
     {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the cache these assert stays
         using var blocks = TraceBlocksMode.Use(join: true);
         var store = Cold();
         store.Integrate([(new StructuralRow(0), Row(100, 0), 1)]);
@@ -293,10 +295,31 @@ public class OrderedPartitionStoreTests
         Assert.Equal([(Row(100, 0), 1L, 100L)], store.Read(new StructuralRow(0), long.MinValue, long.MaxValue, false, out _));
     }
 
+    /// <summary>The rows left are counted by their own sizes: one wide row among narrow ones that come and go stays counted.</summary>
+    [Fact]
+    public void AWideRowThatStays_IsCountedAsWide()
+    {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the cache these assert stays
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        store.Integrate([(new StructuralRow(0), new StructuralRow(100L, new string('x', 50_000), 0), 1)]);
+        store.EndTick();
+        var alone = store.CacheBytes;
+        for (var cycle = 0; cycle < 50; cycle++)
+        {
+            foreach (var weight in new[] { 1, -1 })
+            {
+                Tick(store, 0, 8, weight);
+                Assert.InRange(store.CacheBytes, alone, alone + 20_000);
+            }
+        }
+    }
+
     /// <summary>Once the record has the rows, the queue is the difference to it: a deletion for each while they are gone.</summary>
     [Fact]
     public void AfterAFlush_TheQueueIsTheDifferenceToTheRecord()
     {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the cache these assert stays
         using var blocks = TraceBlocksMode.Use(join: true);
         var store = Cold();
         Tick(store, 0, 8, 1);
