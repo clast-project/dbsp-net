@@ -32,8 +32,14 @@ internal static class DuckDbStepOracle
         ParallelProgram,
     }
 
-    public static void EveryStep_EqualsDuckDb(string name, string sql, int iterations = 30)
+    /// <param name="name">Names the query in a failure.</param>
+    /// <param name="sql">The query, over <c>a</c> and <c>b</c>.</param>
+    /// <param name="iterations">How many histories of the tables.</param>
+    /// <param name="onWorkers">Whether it runs on several workers too; a recursion does not.</param>
+    /// <param name="duckSql">The query as DuckDB is asked it, if in other words.</param>
+    public static void EveryStep_EqualsDuckDb(string name, string sql, int iterations = 30, bool onWorkers = true, string? duckSql = null)
     {
+        var paths = Enum.GetValues<CompilePath>().Where(p => onWorkers || p != CompilePath.ParallelProgram).ToList();
         string[] program = [TableA, TableB, "CREATE VIEW v AS " + sql];
         var plan = SqlProgram.Resolve(program, new HashSet<string>(["v"])).Views.Single(v => v.ViewName == "v").Query;
 
@@ -46,7 +52,7 @@ internal static class DuckDbStepOracle
             duck.Open();
             Execute(duck, TableA);
             Execute(duck, TableB);
-            var engines = Enum.GetValues<CompilePath>().ToDictionary(p => p, p => Engine.Of(p, plan, program));
+            var engines = paths.ToDictionary(p => p, p => Engine.Of(p, plan, program));
             try
             {
                 var bags = new Dictionary<string, Dictionary<string, (object?[] Row, long Count)>>
@@ -114,7 +120,7 @@ internal static class DuckDbStepOracle
                         }
                     }
 
-                    var expected = Query(duck, sql);
+                    var expected = Query(duck, duckSql ?? sql);
                     var tables = bags.ToDictionary(t => t.Key, t => ZSetOf(t.Value.Values), StringComparer.Ordinal);
                     var batch = Normalize(BatchPlanEvaluator.Evaluate(plan, new BatchEvalContext(tables, [])));
                     Assert.True(

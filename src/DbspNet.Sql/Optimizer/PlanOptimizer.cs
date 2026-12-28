@@ -135,10 +135,12 @@ public static class PlanOptimizer
             // the rank beside its cut costs the TOP-K's input none of its rewrites.
             PartitionedRankPlan { Input: not PartitionedTopKPlan } or TemporalFilterPlan => plan,
 
+            // An iteration evaluates the base and the step as queries over the tables and the rows so far, so what holds
+            // for a query holds for them.
+            RecursiveCtePlan r => OptimizeRecursion(r, memo),
+
             // ScanPlan / CteScanPlan are leaves of MapChildren (a CTE body was already optimized at
-            // its defining site, or we skip it to avoid breaking sharing). So is RecursiveCtePlan:
-            // the base/step subplans are executed by a dedicated runtime that handles its own
-            // semantics; leaving them unoptimized is the safe default for v1.
+            // its defining site, or we skip it to avoid breaking sharing).
             _ => RankTopK.MapChildren(plan, child => OptimizeNode(child, memo)),
         };
 
@@ -150,6 +152,14 @@ public static class PlanOptimizer
             SemiJoinPlan sj => NarrowSemiJoinSubquery(sj),
             _ => withOptChildren,
         };
+    }
+
+    private static RecursiveCtePlan OptimizeRecursion(RecursiveCtePlan plan, Dictionary<LogicalPlan, LogicalPlan> memo)
+    {
+        var (first, step) = (OptimizeNode(plan.BasePlan, memo), OptimizeNode(plan.RecursivePlan, memo));
+        return ReferenceEquals(first, plan.BasePlan) && ReferenceEquals(step, plan.RecursivePlan)
+            ? plan
+            : plan with { BasePlan = first, RecursivePlan = step };
     }
 
     // ---------- Semi-join subquery narrowing ----------
@@ -363,6 +373,18 @@ public static class PlanOptimizer
         // residual — it would drop NULL-padded rows the outer join must emit.
         if (join.JoinType == JoinType.Inner)
         {
+            // An equality of the two sides is a key of a join that has none, as it is in ON: FROM a, b WHERE a.x = b.y is
+            // a join on x = y, not all pairs with a residual. A join that has keys keeps them, and with them its state
+            // and what shares it.
+            if (join.EquiKeys.Count == 0
+                && Resolver.JoinOfWhere(
+                    newLeft,
+                    newRight,
+                    join.Residual is null ? keepAbove : [.. ExpressionRewriter.SplitAnd(join.Residual), .. keepAbove]) is { } keyed)
+            {
+                return OptimizeNode(keyed, memo);
+            }
+
             var folded = ExpressionRewriter.AndAll(keepAbove);
             var combined = newJoin.Residual is null
                 ? folded

@@ -2391,3 +2391,77 @@ find    = "filter is not null && ExpressionRewriter.CollectCorrelationIndices(fi
 replace = "filter is not null;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
 expect  = "killed"
+
+# ---- Join keys from a WHERE, and recursive CTEs optimized (docs/skipped.md, comma joins) ----
+
+[[mutant]]
+id      = "sql-where-key-also-of-a-join-that-has-one"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = 'if (join.EquiKeys.Count == 0'
+replace = 'if (join.EquiKeys.Count >= 0'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-where-key-forgets-the-residual"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = 'join.Residual is null ? keepAbove : [.. ExpressionRewriter.SplitAnd(join.Residual), .. keepAbove]) is { } keyed'
+replace = 'keepAbove) is { } keyed'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-where-key-that-may-raise"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '&& !key.MayRaise)).ToHashSet'
+replace = '&& (key.MayRaise || true))).ToHashSet'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-where-key-that-may-raise-after-another"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'if (!TryExtractComputedEquiKey(on[0], leftCount, out _))'
+replace = 'if (!TryExtractComputedEquiKey(on[^1], leftCount, out _))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-where-key-behind-the-commas-true"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = 'conjuncts.Where(static c => c is not ResolvedLiteral { Value: true }).ToList();'
+replace = 'conjuncts.ToList();'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-where-key-its-casts-may-raise"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '!ScalarPredicatePushdown.CannotRaise(MaybeCast(LeftExpr, KeyType)) || '
+replace = 'false || '
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-typed-cte-as-resolved"
+file    = "src/DbspNet.Sql/Compiler/TypedPlanCompiler.cs"
+find    = 'TryCompileNode(DbspNet.Sql.Optimizer.PlanOptimizer.OptimizeCteBody(plan.Cte.Plan), ctx)'
+replace = 'TryCompileNode(plan.Cte.Plan, ctx)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-recursive-cte-as-resolved"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = 'var (first, step) = (OptimizeNode(plan.BasePlan, memo), OptimizeNode(plan.RecursivePlan, memo));'
+replace = 'var (first, step) = (OptimizeNode(plan.BasePlan, memo), plan.RecursivePlan);'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "sql-recursive-cte-base-as-resolved"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = 'var (first, step) = (OptimizeNode(plan.BasePlan, memo), OptimizeNode(plan.RecursivePlan, memo));'
+replace = 'var (first, step) = (plan.BasePlan, OptimizeNode(plan.RecursivePlan, memo));'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"

@@ -2595,16 +2595,28 @@ public sealed class Resolver
         var combined = left.Schema.Concat(right.Schema);
         var onResolved = ResolveWithoutOuterReads(join.OnCondition!, combined, outer, "in the ON of a join");
         EnsureBooleanCoercible(onResolved, "JOIN ON");
+        return BuildJoin(left, right, join.Type, onResolved, static _ => true);
+    }
+
+    /// <summary>
+    /// The join of <paramref name="left"/> and <paramref name="right"/> under <paramref name="on"/>, which is resolved
+    /// over their columns side by side: its equalities between the sides are the join's keys, those of expressions only
+    /// where <paramref name="mayKey"/> takes the conjunct, and the rest is its residual.
+    /// </summary>
+    private static LogicalPlan BuildJoin(
+        LogicalPlan left, LogicalPlan right, JoinType type, ResolvedExpression on, Func<ResolvedExpression, bool> mayKey)
+    {
+        var leftCount = left.Schema.Count;
         var equi = new List<JoinEquality>();
         var residuals = new List<ResolvedExpression>();
         var computed = new List<ComputedEquiKey>();
-        foreach (var conjunct in SplitAnd(onResolved))
+        foreach (var conjunct in SplitAnd(on))
         {
             if (TryExtractEquiKey(conjunct, leftCount, out var eq))
             {
                 equi.Add(eq);
             }
-            else if (TryExtractComputedEquiKey(conjunct, leftCount, out var ck))
+            else if (TryExtractComputedEquiKey(conjunct, leftCount, out var ck) && mayKey(conjunct))
             {
                 computed.Add(ck);
             }
@@ -2668,16 +2680,16 @@ public sealed class Resolver
             residual = ExpressionRewriter.RemapColumnIndices(residual, remap);
         }
 
-        var outputSchema = join.Type switch
+        var outputSchema = type switch
         {
             JoinType.Inner => joinLeft.Schema.Concat(joinRight.Schema),
             JoinType.LeftOuter => MakeSideNullable(joinLeft.Schema, joinRight.Schema, makeLeftNullable: false),
             JoinType.RightOuter => MakeSideNullable(joinLeft.Schema, joinRight.Schema, makeLeftNullable: true),
             JoinType.FullOuter => MakeBothNullable(joinLeft.Schema, joinRight.Schema),
-            _ => throw new ResolveException($"unsupported join type {join.Type}"),
+            _ => throw new ResolveException($"unsupported join type {type}"),
         };
 
-        var joinPlan = new JoinPlan(joinLeft, joinRight, join.Type, equi, residual, outputSchema);
+        var joinPlan = new JoinPlan(joinLeft, joinRight, type, equi, residual, outputSchema);
         if (leftSynth.Count == 0 && rightSynth.Count == 0)
         {
             return joinPlan;
@@ -2701,6 +2713,36 @@ public sealed class Resolver
         return ProjectColumns(joinPlan, keep);
     }
 
+    /// <summary>
+    /// The inner join of <paramref name="left"/> and <paramref name="right"/> under the <paramref name="conjuncts"/> of its
+    /// ON and of a WHERE that read both sides: its equalities are the join's keys, as those of an ON are (<c>FROM a, b
+    /// WHERE a.x = b.y</c>). Null when none can be one.
+    /// </summary>
+    /// <remarks>
+    /// An equality of expressions is computed for every row of a side, also for one that no row of the other side is
+    /// there for, or that a conjunct before it keeps from it. One that may raise an error is therefore a key only where
+    /// the join had none without it, and no conjunct stands before it: then it raises for no row it did not, but where
+    /// the other side is empty.
+    /// </remarks>
+    internal static LogicalPlan? JoinOfWhere(LogicalPlan left, LogicalPlan right, IReadOnlyList<ResolvedExpression> conjuncts)
+    {
+        var leftCount = left.Schema.Count;
+        var on = conjuncts.Where(static c => c is not ResolvedLiteral { Value: true }).ToList(); // a comma is ON TRUE
+        var safe = on.Where(c => TryExtractEquiKey(c, leftCount, out _)
+            || (TryExtractComputedEquiKey(c, leftCount, out var key) && !key.MayRaise)).ToHashSet(ReferenceEqualityComparer.Instance);
+        if (safe.Count == 0)
+        {
+            if (!TryExtractComputedEquiKey(on[0], leftCount, out _))
+            {
+                return null;
+            }
+
+            safe.Add(on[0]);
+        }
+
+        return BuildJoin(left, right, JoinType.Inner, ExpressionRewriter.AndAll(on), safe.Contains);
+    }
+
     /// <summary>Side of a join a resolved expression reads from.</summary>
     private enum JoinSide
     {
@@ -2716,7 +2758,12 @@ public sealed class Resolver
     private sealed record ComputedEquiKey(
         ResolvedExpression LeftExpr,
         ResolvedExpression RightExpr,
-        SqlType KeyType);
+        SqlType KeyType)
+    {
+        /// <summary>Whether computing the key may raise an error, its casts to the common type included.</summary>
+        public bool MayRaise =>
+            !ScalarPredicatePushdown.CannotRaise(MaybeCast(LeftExpr, KeyType)) || !ScalarPredicatePushdown.CannotRaise(MaybeCast(RightExpr, KeyType));
+    }
 
     private static JoinSide SideOf(ResolvedExpression e, int leftCount)
     {

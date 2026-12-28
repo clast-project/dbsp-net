@@ -1368,7 +1368,7 @@ public static partial class TypedPlanCompiler
     {
         if (!ctx.CteCache.TryGetValue(plan.Cte, out var cached))
         {
-            var compiled = TryCompileNode(plan.Cte.Plan, ctx);
+            var compiled = TryCompileNode(DbspNet.Sql.Optimizer.PlanOptimizer.OptimizeCteBody(plan.Cte.Plan), ctx);
             if (compiled is null) return null;
             cached = compiled;
             ctx.CteCache[plan.Cte] = cached;
