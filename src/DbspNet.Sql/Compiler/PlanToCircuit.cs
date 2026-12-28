@@ -5762,20 +5762,24 @@ public static partial class PlanToCircuit
             snapshotCodec: ctx.SnapshotCodecs?.CreateZSetTraceCodec(keySchema),
             reshard: keyPlace);
 
-        // Filter NULL probes (NULL = anything is NULL, never TRUE in WHERE)
-        // and NULL inner-key tuples (same reason).
-        var outerNonNull = builder.Filter(outer, row => HasNoNullProbe(probeFns, row));
-        var subqNonNull = builder.Filter(subqueryDistinct, row => HasNoNullKeyRow(row));
-
         // An anti-join's outer rows move to their key's worker first: the Difference below takes the matched ones
         // back there. A row on one worker and what takes it back on another sum to nothing, but an operator that
         // looks at a worker's rows by themselves would see both: a filter on NOW() drops what is below zero, an
         // expression fails for a row that is not there (docs/design-program-temporal.md §2 Q3).
+        // Rows with a NULL key are taken back by nothing. They stay where they are, so that many of them are not one
+        // worker's. Where the key's type has no NULL, every row moves, also one that has a NULL all the same.
         var moves = plan.IsAnti && ctx.Workers > 1;
+        var nullsStay = moves && plan.EquiKeys.Any(k => k.OuterKey.Type.Nullable);
+        var probed = nullsStay ? builder.Filter(outer, row => HasNoNullProbe(probeFns, row)) : outer;
         if (moves)
         {
-            outerNonNull = builder.Exchange(outerNonNull, row => KeyPart(ProbeKeyOf(row)));
+            probed = builder.Exchange(probed, row => KeyPart(ProbeKeyOf(row)));
         }
+
+        // Filter NULL probes (NULL = anything is NULL, never TRUE in WHERE)
+        // and NULL inner-key tuples (same reason).
+        var outerNonNull = nullsStay ? probed : builder.Filter(probed, row => HasNoNullProbe(probeFns, row));
+        var subqNonNull = builder.Filter(subqueryDistinct, row => HasNoNullKeyRow(row));
 
         StructuralRow ProbeKeyOf(StructuralRow row)
         {
@@ -5818,21 +5822,15 @@ public static partial class PlanToCircuit
             // matches nothing, so an outer row with a NULL probe or correlation key is kept: a
             // correlated NOT EXISTS over no rows is TRUE, and NOT IN's filter above (the resolver's
             // LayerStatusAndFilter) decides a NULL probe by whether the subquery is empty.
-            if (!moves)
+            matched = builder.Difference(probed, matched);
+            if (nullsStay)
             {
-                return builder.Difference(outer, matched);
-            }
-
-            matched = builder.Difference(outerNonNull, matched);
-            if (plan.EquiKeys.Any(k => k.OuterKey.Type.Nullable))
-            {
-                // A row with a NULL key is taken back by nothing here. It stays on its worker, so that many of them
-                // are not one worker's; the result is then partitioned by no key.
+                // Partitioned by no key: the rows with a NULL one are anywhere.
                 return builder.Union(matched, builder.Filter(outer, row => !HasNoNullProbe(probeFns, row)));
             }
         }
 
-        // A semi-join, and an anti-join without NULL keys, emits each outer row on the worker its probe tuple hashed to.
+        // A semi-join, and an anti-join whose key has no NULL, emits each outer row on the worker its probe tuple hashed to.
         // When every probe is a bare outer column, that is an honest partition on
         // those columns (the output schema is the outer schema).
         if (ctx.Workers > 1 && BareProbeIndices(plan.EquiKeys) is { } probeIndices)

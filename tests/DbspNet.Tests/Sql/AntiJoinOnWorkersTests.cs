@@ -3,6 +3,7 @@
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
 using DbspNet.Sql.Compiler;
+using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
 
 namespace DbspNet.Tests.Sql;
@@ -25,6 +26,7 @@ public class AntiJoinOnWorkersTests
             "CREATE TABLE e (k INT, d DATE NOT NULL, z VARCHAR)",
             "CREATE TABLE h (k INT)",
             "CREATE TABLE f (k INT NOT NULL, v INT NOT NULL)",
+            "CREATE TABLE n (k INT, v INT NOT NULL)",
             "CREATE VIEW v AS " + view,
         ];
         Assert.True(SqlProgram.TryCompileParallel(program, new HashSet<string>(["v"], StringComparer.Ordinal), workers, out var compiled));
@@ -99,6 +101,40 @@ public class AntiJoinOnWorkersTests
             var result = Run(view, workers, [.. E(1, 2), ("e", [null, new Date32(1), "7"], 1), .. H(2, null)]);
             Assert.Equal((workers, rows), (workers, result.Split(' ').Length));
             Assert.Contains(",NULL)*1", result, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>The merged key of a FULL JOIN is NULL in a row whose own key is.</summary>
+    [Theory]
+    [InlineData("SELECT x.k, x.v FROM (SELECT k, n.v AS v FROM n FULL JOIN f USING (k)) x WHERE NOT EXISTS (SELECT 1 FROM h WHERE h.k = x.k)", "(1,8)*1 (4,NULL)*1 (NULL,6)*1 (NULL,7)*1")]
+    [InlineData("SELECT x.k, COUNT(*) AS c FROM (SELECT k FROM n FULL JOIN f USING (k)) x WHERE NOT EXISTS (SELECT 1 FROM h WHERE h.k = x.k) GROUP BY x.k", "(1,1)*1 (4,1)*1 (NULL,2)*1")]
+    public void ANullInAMergedKey_Stays(string view, string expected)
+    {
+        foreach (var workers in new[] { 1, 2, 3, 5 })
+        {
+            Assert.Equal((workers, expected), (workers, Run(
+                view, workers, [("n", [null, 7], 1), ("n", [null, 6], 1), ("n", [1, 8], 1), ("n", [2, 9], 1), ("f", [4, 5], 1), .. H(2)])));
+        }
+    }
+
+    /// <summary>The key's type says there is no NULL, and there is one: the row is no other than on one worker.</summary>
+    [Fact]
+    public void ANullKeyItsTypeDoesNotTellOf_Stays()
+    {
+        var plan = Assert.IsType<ProjectPlan>(OuterJoinLatenessTests.Plan(
+            ["CREATE TABLE n (k INT, v INT NOT NULL)", "CREATE TABLE h (k INT)"], "SELECT k, v FROM n WHERE NOT EXISTS (SELECT 1 FROM h WHERE h.k = n.k)"));
+        var anti = Assert.IsType<SemiJoinPlan>(plan.Input);
+        var key = Assert.IsType<ResolvedColumn>(Assert.Single(anti.EquiKeys).OuterKey);
+        Assert.True(anti.IsAnti && key.Type.Nullable);
+        plan = plan with { Input = anti with { EquiKeys = [anti.EquiKeys[0] with { OuterKey = key with { Type = key.Type.WithNullable(false) } }] } };
+        foreach (var workers in new[] { 1, 2, 3, 5 })
+        {
+            Assert.True(PlanToCircuit.TryCompileParallel(plan, workers, out var compiled));
+            using var p = compiled!;
+            p.Table("n").Push([([null, 7], 1), ([null, 6], 1), ([1, 8], 1), ([2, 9], 1)]);
+            p.Table("h").Push([([2], 1)]);
+            p.Step();
+            Assert.Equal((workers, "(1,8)*1 (NULL,6)*1 (NULL,7)*1"), (workers, Show(p.Current, 2)));
         }
     }
 
