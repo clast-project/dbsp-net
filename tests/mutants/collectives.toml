@@ -49,7 +49,7 @@ timeout = 60
 id      = "collective-result-length-unchecked"
 file    = "src/DbspNet.Core/Circuit/StepBoundary.cs"
 find    = '''        if (values.Length != _reductions.Length)'''
-replace = '''        if (false)'''
+replace = '''        if (values.Length < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
 expect  = "killed"
 timeout = 60
@@ -156,7 +156,7 @@ timeout = 60
 id      = "collective-go-brings-no-clock"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
 find    = '''        if (go.Clock != LogicalTime)'''
-replace = '''        if (false)'''
+replace = '''        if (go.Tick < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
 expect  = "killed"
 timeout = 60
@@ -165,7 +165,7 @@ timeout = 60
 id      = "collective-go-for-another-tick-runs"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
 find    = '''        if (go.Tick != TickCount + 1)'''
-replace = '''        if (false)'''
+replace = '''        if (go.Tick < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
 expect  = "killed"
 timeout = 60
@@ -178,6 +178,7 @@ find    = '''
             _fault = e;
 '''
 replace = '''
+            _ = e;
 '''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.StepBoundaryTests"
 expect  = "killed"
@@ -228,7 +229,7 @@ expect  = "killed"
 id      = "release-plan-follows-the-collectives"
 file    = "src/DbspNet.Core/Circuit/StreamRelease.cs"
 find    = '''        else if (t == typeof(ParallelBuildContext) || typeof(IStepBoundaryReduction).IsAssignableFrom(t) || t == typeof(StepBoundary))'''
-replace = '''        else if (false)'''
+replace = '''        else if (t == typeof(StepBoundary))'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.ParallelLatenessOperatorTests"
 expect  = "killed"
 timeout = 60
