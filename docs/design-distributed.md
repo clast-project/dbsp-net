@@ -7,7 +7,7 @@ between them.
 
 Status: **goal decided (Q1, 2026-12-17: G1 capacity and G2 throughput on bulk loads); bars and
 deployment target decided (I0.3, Q3, Q4, 2026-12-18); no other design decision taken;
-seam 1 of step 1 built (2026-12-27), behaviour unchanged.**
+seams 1 and 2 of step 1 built (2026-12-27 and 12-28), behaviour unchanged.**
 Survey taken 2026-12-17 on `main` @ `e61ea47`. I0.1 and I0.2 measured 2026-12-17 (§6): on bulk
 loads the network cost is bandwidth, not latency, and D1(b) needs no asynchronous dataflow (D1(c)).
 I3.1 and I7.1 measured 2026-12-18 (§6.3): the block encoding with zstd sends 0.31× the estimated
@@ -17,7 +17,7 @@ while the codec runs up to 3× slower.
 Step 1 began 2026-12-18 with the worker-count audit (§6.5): 370 sites, 96 worker-count checks of which
 88 mean the global count, so `Workers` stays global and seam 1 adds a local count. It found a
 wrong-answer bug in the typed parallel compiler (RIGHT/FULL join then GROUP BY; since fixed, #82). Seam 1 itself, `ExecutionShape`, was built on
-2026-12-27 (§6.5, "Built").
+2026-12-27 (§6.5, "Built"), and seam 2, the exchange contract (D4(b)), on 2026-12-28 (§6.5, "Seam 2").
 It started from an architecture note of 2026-12-14 (journal, `research/dbsp/distributed.md`).
 That note's model is kept as the starting point and revised here: flat logical workers,
 topology-aware execution, exchanges as the data-plane seam, synchronous ticks, abort on
@@ -98,7 +98,8 @@ exchange.
 
 ### 1.2 Where shared memory does the work
 
-Every item below works today because all replicas share one address space and one driver
+Every item below works today (the survey's day: seam 2 has since replaced the coordinator and the raw
+`Rendezvous`, D4) because all replicas share one address space and one driver
 thread. Each needs a replacement, or an explicit "stays local" ruling.
 
 | coupling | what it does today | what distribution needs |
@@ -208,7 +209,27 @@ sends a small `Int128[]` beside each bucket, which fits in `Complete`. **The spi
 splits its spill budget across the buckets it holds (`parts`), so the exchange, not the worker count,
 should say how many.
 Investigation: **I4.1** build (b) with the single-process backend only and show
-it is neutral: B/ev (`w1profile`), TPC-DI batch-1 step at W=12, all gates green.
+it is neutral: B/ev (`w1profile`), TPC-DI batch-1 step at W=12, all gates green. Done (§6.5, "Seam 2").
+
+**Decided and built: (b)** (2026-12-28), as `ExchangePort<TBatch>`, one worker's end of an exchange. Its rules, for every
+backend:
+
+- **Send.** `Send(destination, batch, rows)` any number of times, or `Broadcast(batch, rows)`, or
+  `Multicast(destinations, batch, rows)` for the workers of a grid line (`GridExchangeOp`), then `Complete(metadata)`.
+  The completion carries the rows sent to each destination, which the port adds up, so sizes cannot disagree with what
+  was sent. Metadata is a short `Int128[]` for every worker, sent a batch or not.
+- **Receive.** `Receive(out source, out batch)` returns batches until every source has completed. Only then are
+  `ReceivedRows` (exact, to size a gather) and `Metadata(source)` readable. Batches of one source arrive in order;
+  between sources there is no order.
+- **Ownership.** A sent batch belongs to its receiver, and the exchange drops it on delivery. A broadcast or
+  multicast batch and metadata are shared, and nobody changes them. A spilled batch's files travel with the object in one process; across
+  processes the backend writes the rows into the receiver's own spill, so a file lease never leaves its process.
+- **Progress (D5).** Workers send before they receive, so a send must not wait for a peer to receive unless the backend
+  itself keeps receiving meanwhile.
+- **Failure.** A source that fails never completes; the abort releases its peers. A tick is never retried, so what they had
+  received is lost with it.
+- **Spill.** Formats are matched by `ITraceBlockFormat.Id`, the string they are interned by, and `HeldBuckets` is the spill
+  divisor.
 
 ### D5. Flow control and memory for exchanges in flight
 
@@ -281,8 +302,9 @@ exchange contract (D4).
 The audit (§6.5) found more of these than the list above: per-replica LATENESS drop counters, view
 row counts (an exact `Int128` sum), ingest-error counts, operator profiles and worker progress, all
 folded in-process today, and no decision names them. Lean: counters needed every tick ride (c) with
-"done"; diagnostics are gathered on request. Until `RangeRankOp`'s three rendezvous move onto D4,
-a multi-process build refuses range rank; the gather fallback is already correct.
+"done"; diagnostics are gathered on request. `RangeRankOp`'s three rendezvous moved onto D4 with seam 2: the sizes are
+metadata alone, the samples a broadcast whose metadata is the rows it stands for, and the net weights metadata beside the
+routed rows. So a multi-process build need not refuse range rank.
 
 ### D9. Ingest and output
 
@@ -415,7 +437,8 @@ stays offline), and availability (D10(b)/(c)).
    370 sites). Seam 1's shape and edit list come from the audit: `Workers` keeps meaning global, the
    context adds `LocalWorkers`, a global id and a local index, and `CompileContext.Workers` is read
    from the builder. Gates: everything in §1.3, B/ev and batch-1 step neutral.
-   **Seam 1 is built** (§6.5, "Built"); next is the exchange contract (I4.1).
+   **Seam 1 is built** (§6.5, "Built"), **and so is the exchange contract** (I4.1; §6.5, "Seam 2"), with `RangeRankOp`'s
+   collectives on it. What is left of this step is the step-boundary collectives (D8(c)).
 2. **In-process simulation backend (D14(b)):** encoded transport, completion, flow
    control, fencing and abort, all under a seeded fault injector. Distributed ≡ single
    process.
@@ -1114,12 +1137,40 @@ digests at W = 4. TPC-DI SF=3 batch 1 at W = 12, medians of 11 interleaved runs 
 a collection fell inside it in more of the later arm's runs; without the pauses it was 1.08 and 1.12 s, with overlapping
 ranges. The forced-spill suite and the mutation scripts were not run locally.
 
+**Seam 2: the exchange contract (2026-12-28).** `LocalExchange<TBatch>` is the one backend: the mailbox grid and barrier
+`ExchangeCoordinator` was. All six exchange operators (seven since `GridExchangeOp`), `RangeRankOp` and `GlobalRankStandIn` hold ports;
+`ExchangeCoordinator` and `CircuitBuilder.Rendezvous` are gone. The `CircuitBuilder.Exchange*` signatures did not change.
+The sites below, as built:
+
+- **Mailbox** (`Publish`, `Wait`, `Read`, `Take`). `Complete` records, and the first `Receive` does what `Wait` did: the
+  fault point, the hang watch's record, and the barrier wait that relieves memory pressure. All sources complete at once,
+  so in one process nothing is received early. An empty bucket is no longer sent. Since the grid is therefore not
+  overwritten each tick, a tick that finds a batch of the last one still there throws.
+- **Spilled buckets.** Matched by id. Formats were already interned by that string, so in one process the same buckets
+  match as before.
+- **Spill divisor.** The four splits take `parts` from the port. Locally it is W.
+- **`Rendezvous` collectives.** On the contract, with no API of their own.
+- **Release planner.** Exchanges and ports are opaque to it.
+- **Partial shapes.** The fan-out is `Workers`, the barrier `LocalWorkers`. Such a barrier would complete an exchange that
+  lacks the other processes' rows, so `Complete` refuses a partial shape, behind the refusals seam 1 put in front of a step.
+
+Left for the simulation backend (step 2): a wait abstraction. `WorkerProgress`, `HangWatch.Deadlock` and
+`PressureRelief.WaitRelieving` still take a `Barrier`, and a wait for a remote completion needs all three (D5, D10).
+The census counts `RangeRankOp`'s sizes and population at 16 bytes a number instead of 8. A restore and a re-shard now
+refuse a partial circuit before they read a manifest, so a wrong store cannot hide that error.
+
+Gates, against `main` @ `23908bb5`, on the M4: the default, forced and forced+critical suites pass, and so do the TPC-DI gold
+digests at W = 4. Nexmark B/ev at W = 1 is identical on all ten queries. At W = 4 and 12 (`r3par`, 500k events, seven
+queries) it is within 0.2%, with the same output digests. TPC-DI SF=3 batch 1 at W = 12, medians of 5 interleaved runs per arm,
+before and after: drain 6.75 and 6.77 s (ranges 6.61–6.98 and 6.50–6.91), allocation 30.06 GiB in both, drain plus output
+without the output's GC pauses 7.81 and 7.88 s (7.67–8.14 and 7.55–8.03). The mutants are in `tests/mutants/exchange.toml`.
+
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into
 shared-memory internals: `GlobalRankStandIn` (an in-process all-gather through `Rendezvous` and a raw
 `ExchangeCoordinator`, the `RangeRankOp` shape; D4/D8) and `ParallelLatenessBenchmark:111–114`
 (builds a `GlobalMaxReduction` and joins replicas directly; D8). Both must move to whatever replaces
-those APIs, or be dropped.
+those APIs, or be dropped (`GlobalRankStandIn` moved with seam 2).
 
 **Sites**
 

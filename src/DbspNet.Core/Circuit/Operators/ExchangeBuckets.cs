@@ -37,15 +37,38 @@ internal static class ExchangeBuckets
 
     public static Items<T> Items<T>(IReadOnlyList<T> bucket) => new(bucket);
 
+    /// <summary>Send each destination its bucket, whole, and complete. An empty destination has none (null).</summary>
+    public static void Send<TRow, TWeight>(
+        ExchangePort<IReadOnlyList<KeyValuePair<TRow, TWeight>>> port, IReadOnlyList<KeyValuePair<TRow, TWeight>>?[] buckets)
+        where TWeight : struct
+    {
+        for (var j = 0; j < buckets.Length; j++)
+        {
+            if (ExchangeCensus.Enabled)
+            {
+                port.Count(j, ExchangeCensus.Measure(port, j, buckets[j]));
+            }
+
+            if (buckets[j] is { } bucket)
+            {
+                port.Send(j, bucket, bucket.Count);
+            }
+        }
+
+        port.Complete();
+    }
+
     /// <summary>
     /// Split a block-backed delta into one builder per destination, each spilling as the delta does at its share of the step chunk (so the split holds one chunk managed, not one per destination) (docs/design-bounded-memory.md
-    /// §5.27, §5.32), so a large bucket stays blocks. Each non-empty bucket is a <see cref="SetBucket{TKey,TWeight}"/>,
+    /// §5.27, §5.32), so a large bucket stays blocks. The share is one in <paramref name="parts"/>
+    /// (<see cref="ExchangePort{TBatch}.HeldBuckets"/>). Each non-empty bucket is a <see cref="SetBucket{TKey,TWeight}"/>,
     /// which a gather enumerates directly (<see cref="Items{T}"/> reads only the list buckets).
     /// </summary>
     public static long SplitSpilling<TKey, TWeight>(
         ZSet<TKey, TWeight> input,
         IReadOnlyList<KeyValuePair<TKey, TWeight>>?[] buckets,
-        Func<TKey, int> partition)
+        Func<TKey, int> partition,
+        int parts)
         where TKey : notnull
         where TWeight : struct, DbspNet.Core.Algebra.IZRing<TWeight>
     {
@@ -56,7 +79,7 @@ internal static class ExchangeBuckets
         foreach (var kv in input)
         {
             var j = ((partition(kv.Key) % workers) + workers) % workers;
-            (builders[j] ??= external.NewBuilder(0, workers)).Add(kv.Key, kv.Value);
+            (builders[j] ??= external.NewBuilder(0, parts)).Add(kv.Key, kv.Value);
             rows++;
         }
 
@@ -82,7 +105,8 @@ internal static class ExchangeBuckets
         IReadOnlyList<KeyValuePair<TKey, TWeight>>?[] buckets,
         Func<TIn, (bool Keep, TKey Row)> step,
         Func<TKey, int> partition,
-        object format)
+        object format,
+        int parts)
         where TIn : notnull
         where TKey : notnull
         where TWeight : struct, DbspNet.Core.Algebra.IZRing<TWeight>
@@ -99,7 +123,7 @@ internal static class ExchangeBuckets
             }
 
             var j = ((partition(row) % workers) + workers) % workers;
-            (builders[j] ??= DbspNet.Core.Operators.Stateful.Blocks.DeltaSpill.For<TKey, TWeight>(format, 0, workers)).Add(row, kv.Value);
+            (builders[j] ??= DbspNet.Core.Operators.Stateful.Blocks.DeltaSpill.For<TKey, TWeight>(format, 0, parts)).Add(row, kv.Value);
             rows++;
         }
 
@@ -119,7 +143,7 @@ internal static class ExchangeBuckets
     /// §5.41): each row keyed by <paramref name="keyOf"/> here, where it is decoded anyway, so the gather
     /// unions the grouped runs (<see cref="GatherGrouped"/>) instead of decoding every row a second time to
     /// key it. Each builder spills at its share of the step chunk. Each non-empty bucket is a
-    /// <see cref="GroupedBucket{TKey,TRow,TWeight}"/>. Null, and nothing published, unless the rows are
+    /// <see cref="GroupedBucket{TKey,TRow,TWeight}"/>. Null, and nothing split, unless the rows are
     /// structural and <paramref name="format"/> a block format.
     /// </summary>
     public static long? SplitGrouping<TKey, TRow, TWeight>(
@@ -127,7 +151,8 @@ internal static class ExchangeBuckets
         IReadOnlyList<KeyValuePair<TRow, TWeight>>?[] buckets,
         Func<TRow, int> partition,
         Func<TRow, TKey> keyOf,
-        object? format)
+        object? format,
+        int parts)
         where TKey : notnull
         where TRow : notnull
         where TWeight : struct, DbspNet.Core.Algebra.IZRing<TWeight>
@@ -146,7 +171,7 @@ internal static class ExchangeBuckets
         foreach (var kv in input)
         {
             var j = ((partition(kv.Key) % workers) + workers) % workers;
-            (builders[j] ??= DbspNet.Core.Operators.Stateful.Blocks.DeltaSpillGroups.For<TKey, TRow, TWeight>(format, workers))
+            (builders[j] ??= DbspNet.Core.Operators.Stateful.Blocks.DeltaSpillGroups.For<TKey, TRow, TWeight>(format, parts))
                 .Add(keyOf(kv.Key), kv.Key, kv.Value);
             counts[j]++;
             rows++;
@@ -168,7 +193,7 @@ internal static class ExchangeBuckets
     /// §5.55): each decoded row is first rewritten or dropped by <paramref name="step"/>, then partitioned, keyed and
     /// grouped by its rewritten form, so the upstream map/filter never builds a delta of its own. Two input rows the
     /// step maps to one row land in the same builder (they partition alike) and merge there, or in the gather's union.
-    /// Null, and nothing published, under the same conditions.
+    /// Null, and nothing split, under the same conditions.
     /// </summary>
     public static long? SplitGrouping<TKey, TIn, TRow, TWeight>(
         ZSet<TIn, TWeight> input,
@@ -176,7 +201,8 @@ internal static class ExchangeBuckets
         Func<TIn, (bool Keep, TRow Row)> step,
         Func<TRow, int> partition,
         Func<TRow, TKey> keyOf,
-        object? format)
+        object? format,
+        int parts)
         where TKey : notnull
         where TIn : notnull
         where TRow : notnull
@@ -202,7 +228,7 @@ internal static class ExchangeBuckets
             }
 
             var j = ((partition(row) % workers) + workers) % workers;
-            (builders[j] ??= DbspNet.Core.Operators.Stateful.Blocks.DeltaSpillGroups.For<TKey, TRow, TWeight>(format, workers))
+            (builders[j] ??= DbspNet.Core.Operators.Stateful.Blocks.DeltaSpillGroups.For<TKey, TRow, TWeight>(format, parts))
                 .Add(keyOf(row), row, kv.Value);
             counts[j]++;
             rows++;
@@ -243,9 +269,9 @@ internal static class ExchangeBuckets
             return null;
         }
 
-        static DbspNet.Core.Operators.Stateful.Blocks.BlockedGroups? Blocked(object? bucket, object format) =>
+        static DbspNet.Core.Operators.Stateful.Blocks.BlockedGroups? Blocked(object? bucket, DbspNet.Core.Operators.Stateful.Blocks.ITraceBlockFormat format) =>
             bucket is GroupedBucket<StructuralRow, StructuralRow, Z64> { Set.External: DbspNet.Core.Operators.Stateful.Blocks.BlockedGroups g }
-            && ReferenceEquals(g.Format, format) ? g : null;
+            && g.Format.SameAs(format) ? g : null;
 
         var blocked = new List<DbspNet.Core.Operators.Stateful.Blocks.BlockedGroups>();
         var rest = false;
@@ -338,7 +364,7 @@ internal static class ExchangeBuckets
         foreach (var bucket in column)
         {
             if (bucket is SetBucket<TKey, TWeight> { Set.External: DbspNet.Core.Operators.Stateful.Blocks.BlockedRows b }
-                && ReferenceEquals(b.Format, blockFormat))
+                && b.Format.SameAs(blockFormat))
             {
                 blocked.Add(b);
             }
@@ -360,7 +386,7 @@ internal static class ExchangeBuckets
             foreach (var bucket in column)
             {
                 if (bucket is not null && !(bucket is SetBucket<TKey, TWeight> { Set.External: DbspNet.Core.Operators.Stateful.Blocks.BlockedRows b }
-                    && ReferenceEquals(b.Format, blockFormat)))
+                    && b.Format.SameAs(blockFormat)))
                 {
                     builder.AddRange(Unsafe.As<IReadOnlyList<KeyValuePair<StructuralRow, Z64>>>(bucket));
                 }
@@ -372,7 +398,7 @@ internal static class ExchangeBuckets
         return Unsafe.As<ZSet<TKey, TWeight>>(sum);
     }
 
-    /// <summary>A built (possibly block-backed) Z-set published as a bucket: a gather only enumerates it.</summary>
+    /// <summary>A built (possibly block-backed) Z-set sent as a bucket: a gather only enumerates it.</summary>
     internal sealed class SetBucket<TKey, TWeight>(ZSet<TKey, TWeight> set) : IReadOnlyList<KeyValuePair<TKey, TWeight>>
         where TKey : notnull
         where TWeight : struct, DbspNet.Core.Algebra.IZRing<TWeight>
@@ -389,7 +415,7 @@ internal static class ExchangeBuckets
     }
 }
 
-/// <summary>A split's grouped (possibly block-backed) indexed set published as a bucket (§5.41): an
+/// <summary>A split's grouped (possibly block-backed) indexed set sent as a bucket (§5.41): an
 /// exchange-index gather unions it; read as rows it is its entries.</summary>
 internal sealed class GroupedBucket<TKey, TRow, TWeight>(IndexedZSet<TKey, TRow, TWeight> set, int count) : IReadOnlyList<KeyValuePair<TRow, TWeight>>
     where TKey : notnull

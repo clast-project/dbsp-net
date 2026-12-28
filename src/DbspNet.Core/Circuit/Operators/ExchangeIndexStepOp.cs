@@ -29,11 +29,8 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
     private readonly Func<TRow, int> _partition;
     private readonly Func<TRow, TKey> _keyOf;
     private readonly StructuralKeyColumns? _probe;
-    private readonly ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>> _coordinator;
-    private readonly int _worker;
+    private readonly ExchangePort<IReadOnlyList<KeyValuePair<TRow, TWeight>>> _port;
     private readonly int _slot; // this worker's StepProfiler slot
-    private readonly int _workers;
-    private readonly CancellationToken _abort;
 
     internal ExchangeIndexStepOp(
         Stream<ZSet<TIn, TWeight>> input,
@@ -41,9 +38,7 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
         Func<TIn, (bool Keep, TRow Row)> step,
         Func<TRow, int> partition,
         Func<TRow, TKey> keyOf,
-        ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>> coordinator,
-        WorkerIdentity worker,
-        CancellationToken abort)
+        ExchangePort<IReadOnlyList<KeyValuePair<TRow, TWeight>>> port)
     {
         _input = input;
         _output = output;
@@ -51,16 +46,13 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
         _partition = partition;
         _keyOf = keyOf;
         _probe = IndexedZSetBuilder<TKey, TRow, TWeight>.ProbeFor(keyOf);
-        _coordinator = coordinator;
-        _worker = worker.GlobalId;
-        _slot = worker.LocalIndex;
-        _workers = coordinator.Workers;
-        _abort = abort;
+        _port = port;
+        _slot = port.Worker.LocalIndex;
     }
 
     public void Step()
     {
-        var workers = _workers;
+        var workers = _port.Workers;
         var profile = StepProfiler.Active;
         var t0 = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
         var mark = profile ? StepProfiler.PhaseMark.Now() : default;
@@ -70,7 +62,7 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
         var buckets = new IReadOnlyList<KeyValuePair<TRow, TWeight>>?[workers];
         long splitRows = 0;
         if (_input.Current.IsExternal
-            && ExchangeBuckets.SplitGrouping(_input.Current, buckets, _step, _partition, _keyOf, _output.DeltaFormat) is { } grouped)
+            && ExchangeBuckets.SplitGrouping(_input.Current, buckets, _step, _partition, _keyOf, _output.DeltaFormat, _port.HeldBuckets) is { } grouped)
         {
             // A block-backed input (docs/design-bounded-memory.md §5.55): mapped, keyed and grouped here, where
             // each row is decoded anyway, into one spilling builder per destination, as ExchangeIndexOp does
@@ -91,14 +83,7 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
             splitRows++;
         }
 
-        for (var j = 0; j < workers; j++)
-        {
-            _coordinator.Publish(_worker, j, buckets[j]!);
-            if (ExchangeCensus.Enabled)
-            {
-                _coordinator.Count(_worker, j, ExchangeCensus.Measure(_coordinator, _worker, j, buckets[j]));
-            }
-        }
+        ExchangeBuckets.Send(_port, buckets);
 
         if (profile)
         {
@@ -108,7 +93,7 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
             t0 = t1;
         }
 
-        _coordinator.Wait(_abort);
+        _port.Await();
 
         if (profile)
         {
@@ -121,11 +106,7 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
         // Block backed past the step threshold when the consumer gave the output a format, as the
         // single-worker StepGroupProject does (D4; docs/design-bounded-memory.md §5.32).
         long gatherRows = 0;
-        var column = new IReadOnlyList<KeyValuePair<TRow, TWeight>>?[workers];
-        for (var src = 0; src < workers; src++)
-        {
-            column[src] = _coordinator.Take(src, _worker);
-        }
+        var column = _port.ReceiveAll();
 
         // Grouped block-backed buckets (§5.55) are unioned run by run, no row decoded again.
         if (ExchangeBuckets.GatherGrouped(column, _keyOf, _output.DeltaFormat, out gatherRows) is { } union)
@@ -141,10 +122,10 @@ internal sealed class ExchangeIndexStepOp<TKey, TIn, TRow, TWeight> : IOperator
         }
 
         var indexed = DbspNet.Core.Operators.Stateful.Blocks.DeltaSpillGroups.For<TKey, TRow, TWeight>(_output.DeltaFormat);
-        for (var src = 0; src < workers; src++)
+        for (var i = 0; i < column.Length; i++)
         {
-            var bucket = column[src];
-            column[src] = null; // released once read
+            var bucket = column[i];
+            column[i] = null; // released once read
             if (bucket is GroupedBucket<TKey, TRow, TWeight> managed)
             {
                 // A grouped split's bucket kept managed (every bucket small: no union above).

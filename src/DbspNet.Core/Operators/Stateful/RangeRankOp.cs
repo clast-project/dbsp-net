@@ -16,11 +16,11 @@ namespace DbspNet.Core.Operators.Stateful;
 /// any range boundaries; the boundaries only decide how evenly the work spreads.
 /// </summary>
 /// <remarks>
-/// <para>One step, three rendezvous: (1) every worker publishes its state's row count and its delta's
+/// <para>One step, three exchanges (<see cref="ExchangePort{TBatch}"/>): (1) every worker publishes its state's row count and its delta's
 /// size, so every replica knows the old range counts (hence the old offsets) and decides alike whether
 /// to re-split; (2) on a re-split only, every worker publishes a sample of its delta and state, and
 /// every replica picks the same splitters from the merged sample; every worker then gives up its rows
-/// and retracts its output; (3) the rows are routed to their ranges' owners, each cell carrying the
+/// and retracts its output; (3) the rows are routed to their ranges' owners, each completion carrying the
 /// sender's net weight per destination, so every replica learns every range's new count.</para>
 /// <para>Splitters compare the ORDER BY keys alone, so a tie group never straddles two ranges: RANK's
 /// offset is then the rows before the range, as ROW_NUMBER's. DENSE_RANK would need each range's
@@ -55,12 +55,11 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
     private readonly IComparer<StructuralRow> _order;
     private readonly IComparer<StructuralRow> _sortKeyOnly;
     private readonly IZSetTraceCodec<StructuralRow, Z64>? _codec;
-    private readonly ExchangeCoordinator<long[]> _sizes;
-    private readonly ExchangeCoordinator<(List<StructuralRow> Rows, long Population)> _samples;
-    private readonly ExchangeCoordinator<(List<KeyValuePair<StructuralRow, Z64>>? Rows, Int128[] Nets)> _route;
+    private readonly ExchangePort<NoBatch> _sizes; // metadata: rows, delta size, rows at the last split, splitters
+    private readonly ExchangePort<List<StructuralRow>> _samples; // metadata: the rows the sample stands for
+    private readonly ExchangePort<List<KeyValuePair<StructuralRow, Z64>>> _route; // metadata: net weight by destination
     private readonly int _worker;
     private readonly int _workers;
-    private readonly CancellationToken _abort;
     private readonly long _minRows;
 
     // Range r is owned by worker r; a row's range is the number of splitters at or below it (by the
@@ -85,12 +84,10 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
         RankFunction function,
         Func<StructuralRow, long, StructuralRow> widen,
         IZSetTraceCodec<StructuralRow, Z64>? codec,
-        ExchangeCoordinator<long[]> sizes,
-        ExchangeCoordinator<(List<StructuralRow> Rows, long Population)> samples,
-        ExchangeCoordinator<(List<KeyValuePair<StructuralRow, Z64>>? Rows, Int128[] Nets)> route,
-        int worker,
-        long minRows,
-        CancellationToken abort)
+        ExchangePort<NoBatch> sizes,
+        ExchangePort<List<StructuralRow>> samples,
+        ExchangePort<List<KeyValuePair<StructuralRow, Z64>>> route,
+        long minRows)
     {
         if (function == RankFunction.DenseRank)
         {
@@ -105,15 +102,17 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
         _sizes = sizes;
         _samples = samples;
         _route = route;
-        _worker = worker;
+        _worker = sizes.Worker.GlobalId;
         _workers = sizes.Workers;
-        _abort = abort;
         _minRows = minRows;
         _localIn = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
         _localOut = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
         _local = new PartitionedRankOp<StructuralRow, StructuralRow, StructuralRow>(
             _localIn, _localOut, partitionOf, order, sortKeyOnly, function, widen, null, codec);
     }
+
+    /// <summary>The batch of an exchange that sends metadata only.</summary>
+    internal readonly struct NoBatch;
 
     /// <summary>Re-splits this operator has made (tests, diagnostics).</summary>
     internal long Resplits { get; private set; }
@@ -155,29 +154,33 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
         // (1) Sizes: every worker's rows (the old range counts) and its delta's size, with the split
         // state every replica must share: a replica that disagreed would wait at a different barrier
         // than the rest, so a disagreement throws instead.
-        var mine = new[] { _localRows, delta.Count, _rowsAtSplit, _splitters.Length };
-        for (var j = 0; j < workers; j++)
+        var mine = new Int128[] { _localRows, delta.Count, _rowsAtSplit, _splitters.Length };
+        if (ExchangeCensus.Enabled)
         {
-            _sizes.Publish(_worker, j, mine);
-            if (ExchangeCensus.Enabled)
+            var bytes = mine.Length * 16L;
+            for (var j = 0; j < workers; j++)
             {
-                _sizes.Count(_worker, j, (1, mine.Length * sizeof(long)));
+                _sizes.Count(j, (1, bytes));
                 if (ExchangeCapture.Enabled)
                 {
-                    // No rows, only raw longs: saved as such, so re-pricing does not compress them.
-                    ExchangeCapture.Save<StructuralRow, Z64>(_sizes, _worker, j, 0, null, mine.Length * sizeof(long), raw: mine.Length * sizeof(long));
+                    // No rows, only raw numbers: saved as such, so re-pricing does not compress them.
+                    ExchangeCapture.Save<StructuralRow, Z64>(_sizes.Exchange, _worker, j, 0, null, bytes, raw: bytes);
                 }
             }
         }
 
-        _sizes.Wait(_abort);
+        _sizes.Complete(mine);
+        while (_sizes.Receive(out _, out _))
+        {
+        }
+
         var oldCounts = new long[workers];
         long total = 0;
         for (var src = 0; src < workers; src++)
         {
-            var s = _sizes.Read(src, _worker);
-            oldCounts[src] = s[0];
-            total += s[0] + s[1];
+            var s = _sizes.Metadata(src)!;
+            oldCounts[src] = (long)s[0];
+            total += (long)(s[0] + s[1]);
             if (s[2] != _rowsAtSplit || s[3] != _splitters.Length)
             {
                 throw new InvalidOperationException(
@@ -197,8 +200,7 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
         if (resplit)
         {
             // (2) Samples, then splitters every replica computes alike; this worker's rows leave it.
-            Publish(Sample(delta));
-            _samples.Wait(_abort);
+            SendSample(Sample(delta));
             _splitters = ChooseSplitters();
             _local.SetOffsets(oldOffset, oldOffset);
             retract = new ZSetBuilder<StructuralRow, Z64>((int)Math.Min(int.MaxValue, _localRows));
@@ -206,8 +208,8 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
             Resplits++;
         }
 
-        // (3) Route the delta (and the moved rows) to their ranges; every cell carries the sender's
-        // net weight for each destination.
+        // (3) Route the delta (and the moved rows) to their ranges; the completion carries the
+        // sender's net weight for each destination.
         var buckets = new List<KeyValuePair<StructuralRow, Z64>>?[workers];
         // Each destination's net weight, exact (#49): a delta's partial sums can cross ±2^63 when the
         // range's count after the tick doesn't; that count is narrowed once, when it is stored.
@@ -234,22 +236,27 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
 
         for (var j = 0; j < workers; j++)
         {
-            _route.Publish(_worker, j, (buckets[j], nets));
             if (ExchangeCensus.Enabled)
             {
                 // The nets go to every destination, rows or not: the capture keeps their bytes beside the rows.
                 var (sent, bytes) = ExchangeCensus.Measure(buckets[j]);
                 var netBytes = nets.Length * 16L;
                 var estimate = bytes < 0 ? -1 : bytes + netBytes;
-                _route.Count(_worker, j, (sent, estimate));
+                _route.Count(j, (sent, estimate));
                 if (ExchangeCapture.Enabled)
                 {
-                    ExchangeCapture.Save(_route, _worker, j, 0, buckets[j], estimate, raw: netBytes);
+                    ExchangeCapture.Save(_route.Exchange, _worker, j, 0, buckets[j], estimate, raw: netBytes);
                 }
+            }
+
+            if (buckets[j] is { } bucket)
+            {
+                _route.Send(j, bucket, bucket.Count);
             }
         }
 
-        _route.Wait(_abort);
+        _route.Complete(nets);
+        var received = _route.ReceiveAll();
         var newCounts = new Int128[workers];
         if (!resplit)
         {
@@ -259,21 +266,17 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
             }
         }
 
-        long rows = 0;
-        var cells = new List<KeyValuePair<StructuralRow, Z64>>?[workers];
         for (var src = 0; src < workers; src++)
         {
-            var (bucket, senderNets) = _route.Take(src, _worker);
-            cells[src] = bucket;
-            rows += bucket?.Count ?? 0;
+            var senderNets = _route.Metadata(src)!;
             for (var j = 0; j < workers; j++)
             {
                 newCounts[j] += senderNets[j];
             }
         }
 
-        var gathered = new ZSetBuilder<StructuralRow, Z64>((int)Math.Min(rows, int.MaxValue));
-        foreach (var bucket in cells)
+        var gathered = new ZSetBuilder<StructuralRow, Z64>((int)Math.Min(_route.ReceivedRows, int.MaxValue));
+        foreach (var bucket in received)
         {
             if (bucket is not null)
             {
@@ -318,22 +321,27 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
         _output.SetCurrent(retract.Build());
     }
 
-    private void Publish((List<StructuralRow> Rows, long Population) sample)
+    private void SendSample((List<StructuralRow> Rows, long Population) sample)
     {
-        for (var j = 0; j < _workers; j++)
+        if (ExchangeCensus.Enabled)
         {
-            _samples.Publish(_worker, j, sample);
-            if (ExchangeCensus.Enabled)
+            const long Raw = 16; // the population
+            var (rows, bytes) = ExchangeCensus.MeasureRows(sample.Rows);
+            var estimate = bytes < 0 ? -1 : bytes + Raw;
+            for (var j = 0; j < _workers; j++)
             {
-                var (rows, bytes) = ExchangeCensus.MeasureRows(sample.Rows);
-                if (ExchangeCapture.Enabled && j == 0)
-                {
-                    // The same sample goes to every worker: saved once, as a broadcast.
-                    ExchangeCapture.SaveRows(_samples, _worker, -1, sample.Rows, bytes < 0 ? -1 : bytes + sizeof(long), raw: sizeof(long));
-                }
-                _samples.Count(_worker, j, (rows, bytes < 0 ? -1 : bytes + sizeof(long)));
+                _samples.Count(j, (rows, estimate));
+            }
+
+            if (ExchangeCapture.Enabled)
+            {
+                // The same sample goes to every worker: saved once, as a broadcast.
+                ExchangeCapture.SaveRows(_samples.Exchange, _worker, -1, sample.Rows, estimate, raw: Raw);
             }
         }
+
+        _samples.Broadcast(sample.Rows, sample.Rows.Count);
+        _samples.Complete([sample.Population]);
     }
 
     // Up to SampleRows of this worker's inserted rows and its state, uniformly (a reservoir), with the
@@ -372,16 +380,23 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
         return (sample, seen);
     }
 
-    // The same splitters on every replica: the samples in worker order, each row standing for its
+    // The same splitters on every replica: the samples in worker order (whatever order they arrive in), each row standing for its
     // worker's population over its sample size, sorted by the total order; W − 1 weighted quantiles,
     // keeping only those strictly above the previous one by the ORDER BY keys.
     private StructuralRow[] ChooseSplitters()
     {
+        var samples = new List<StructuralRow>[_workers];
+        while (_samples.Receive(out var from, out var sample))
+        {
+            samples[from] = sample;
+        }
+
         var merged = new List<(StructuralRow Row, double Weight)>();
         double total = 0;
         for (var src = 0; src < _workers; src++)
         {
-            var (rows, population) = _samples.Read(src, _worker);
+            var rows = samples[src];
+            var population = (long)_samples.Metadata(src)![0];
             if (rows.Count == 0)
             {
                 continue;

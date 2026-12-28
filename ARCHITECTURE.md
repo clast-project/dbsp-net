@@ -183,7 +183,7 @@ across W workers.
 - Inputs are hash-sharded (`ShardedInputHandle`, `StablePartitionHash`), and
   outputs are gathered.
 - Exchange operators (`Circuit/Operators/Exchange*`, `BroadcastExchangeOp`)
-  repartition streams at a barrier coordinated by `ExchangeCoordinator`.
+  repartition streams through an `ExchangePort` (send, complete, receive); in one process, a mailbox grid and a barrier.
 - The SQL compilers insert exchanges where a keyed operator needs
   co-partitioned input.
 - Small dimensions in INNER and LEFT joins can be broadcast instead of

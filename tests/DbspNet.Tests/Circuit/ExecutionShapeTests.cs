@@ -68,12 +68,35 @@ public class ExecutionShapeTests
         return ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
     }
 
-    private static object? Field(IOperator op, string name) =>
-        op.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(op);
+    // The exchange ports an operator holds (a range rank holds three).
+    private static IExchangePort[] Ports(IOperator op) =>
+        [.. op.GetType().GetFields(BindingFlags.Instance | BindingFlags.NonPublic).Select(f => f.GetValue(op)).OfType<IExchangePort>()];
 
-    // An operator, with the global worker id and count it was built for if it exchanges.
+    // The worker id and count an operator keeps for itself, besides its ports' (a range rank's range is its worker's).
+    private static string Own(IOperator op) => string.Join(",", new[] { "_worker", "_workers" }.Select(name =>
+        op.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(op)));
+
+    // An operator, with the exchanges it takes part in, and the global worker id and count it does so as.
     private static string[] Describe(RootCircuit replica) =>
-        [.. replica.Operators.Select(o => $"{o.GetType()} worker={Field(o, "_worker")} of {Field(o, "_workers")}")];
+        [.. replica.Operators.Select(o =>
+            $"{o.GetType()} {Own(o)} {string.Join(",", Ports(o).Select(p => $"{p.Exchange.Id}:{p.Exchange.Label} worker={p.Worker.GlobalId} of {p.Workers}"))}")];
+
+    // Every exchange of the circuit is reached through a port, as the local worker it was built for.
+    private static void AssertPorts(ParallelCircuit circuit, int localIndex)
+    {
+        var ports = circuit.Replicas[localIndex].Operators.SelectMany(Ports).ToArray();
+        Assert.Equal(circuit.Exchanges.Select(e => e.Id), ports.Select(p => p.Exchange.Id).Order());
+        Assert.All(ports, p => Assert.Equal(localIndex, p.Worker.LocalIndex));
+
+        // An exchange operator records in the profiler's slot of its local index.
+        foreach (var op in circuit.Replicas[localIndex].Operators)
+        {
+            if (op.GetType().GetField("_slot", BindingFlags.Instance | BindingFlags.NonPublic) is { } slot)
+            {
+                Assert.Equal(localIndex, slot.GetValue(op));
+            }
+        }
+    }
 
     [Theory]
     [MemberData(nameof(Queries))]
@@ -89,15 +112,12 @@ public class ExecutionShapeTests
             {
                 Assert.Equal(Describe(whole.Circuit.Replicas[ids[i]]), Describe(part.Circuit.Replicas[i]));
                 Assert.Equal(ids[i], part.Circuit.Progress[i].Worker);
-                foreach (var op in part.Circuit.Replicas[i].Operators.Where(o => Field(o, "_slot") is not null))
-                {
-                    Assert.Equal(i, Field(op, "_slot"));
-                }
+                AssertPorts(part.Circuit, i);
             }
 
             // Recorded once, while building the first local replica, whichever worker that is.
             Assert.Equal(whole.ReshardSpecs.Keys.Order(), part.ReshardSpecs.Keys.Order());
-            Assert.Equal(whole.Circuit.Coordinators.Select(c => c.Label), part.Circuit.Coordinators.Select(c => c.Label));
+            Assert.Equal(whole.Circuit.Exchanges.Select(c => c.Label), part.Circuit.Exchanges.Select(c => c.Label));
         }
     }
 
@@ -118,6 +138,7 @@ public class ExecutionShapeTests
             for (var i = 0; i < ids.Length; i++)
             {
                 Assert.Equal(Describe(whole!.Circuit.Replicas[ids[i]]), Describe(part.Circuit.Replicas[i]));
+                AssertPorts(part.Circuit, i);
             }
         }
     }
@@ -215,6 +236,44 @@ public class ExecutionShapeTests
             await ParallelSnapshot.WriteAsync(whole.Circuit, new LocalTableFileSystem(dir.FullName), null);
             await Assert.ThrowsAsync<NotSupportedException>(
                 async () => await ParallelSnapshot.ReadAsync(p.Circuit, new LocalTableFileSystem(dir.FullName)));
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    /// <summary>A partial circuit is told that it is partial, whatever the store holds: nothing there, a snapshot at another
+    /// worker count, or a manifest that cannot be read.</summary>
+    [Theory]
+    [InlineData("empty")]
+    [InlineData("other-w")]
+    [InlineData("corrupt")]
+    public async Task RestoreAndReshard_RefuseAPartialCircuit_BeforeReadingAManifest(string store)
+    {
+        const string Query = "SELECT k, SUM(v) AS s FROM a GROUP BY k";
+        using var p = Compile(Query, ExecutionShape.Partial(4, 1));
+        var dir = Directory.CreateTempSubdirectory("dbspnet-shape");
+        try
+        {
+            var fs = new LocalTableFileSystem(dir.FullName);
+            if (store != "empty")
+            {
+                using var other = Compile(Query, ExecutionShape.SingleProcess(2));
+                other.Step();
+                await ParallelSnapshot.WriteAsync(other.Circuit, fs, null);
+            }
+
+            if (store == "corrupt")
+            {
+                var manifest = Assert.Single(Directory.GetFiles(dir.FullName, ParallelSnapshot.ParallelManifestFile, SearchOption.AllDirectories));
+                await File.WriteAllTextAsync(manifest, "not a manifest");
+            }
+
+            var before = Directory.GetFiles(dir.FullName, "*", SearchOption.AllDirectories).Order().ToArray();
+            await Assert.ThrowsAsync<NotSupportedException>(async () => await ParallelSnapshot.ReadAsync(p.Circuit, fs));
+            await Assert.ThrowsAsync<NotSupportedException>(async () => await ParallelReshard.RewriteAsync(fs, p));
+            Assert.Equal(before, Directory.GetFiles(dir.FullName, "*", SearchOption.AllDirectories).Order());
         }
         finally
         {

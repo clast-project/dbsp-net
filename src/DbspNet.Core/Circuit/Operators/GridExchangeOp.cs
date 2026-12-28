@@ -12,9 +12,9 @@ namespace DbspNet.Core.Circuit.Operators;
 /// on exactly one worker.
 /// </summary>
 /// <remarks>
-/// A bucket holds the rows of a line, and all its workers read the same one, as after a
-/// <see cref="BroadcastExchangeOp{TRow,TWeight}"/>. Only a block-backed delta (in-step spilling,
-/// docs/design-bounded-memory.md §5.27) is written once for each worker: a trace may take over the runs it is given.
+/// The workers of a line share its batch, as all of them do after a <see cref="BroadcastExchangeOp{TRow,TWeight}"/>. Only a
+/// block-backed delta (in-step spilling, docs/design-bounded-memory.md §5.27) is written once for each worker: a trace may
+/// take over the runs it is given.
 /// </remarks>
 internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
     where TRow : notnull
@@ -24,47 +24,33 @@ internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
     private readonly Stream<ZSet<TRow, TWeight>> _output;
     private readonly Func<TRow, int> _hash;
     private readonly WorkerLines _lines;
-    private readonly ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>> _coordinator;
-    private readonly int _worker;
+    private readonly int[][] _workers; // of each line
+    private readonly ExchangePort<IReadOnlyList<KeyValuePair<TRow, TWeight>>> _port;
     private readonly int _slot; // this worker's StepProfiler slot
-    private readonly CancellationToken _abort;
 
     internal GridExchangeOp(
         Stream<ZSet<TRow, TWeight>> input,
         Stream<ZSet<TRow, TWeight>> output,
         Func<TRow, int> hash,
         WorkerLines lines,
-        ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>> coordinator,
-        WorkerIdentity worker,
-        CancellationToken abort)
+        ExchangePort<IReadOnlyList<KeyValuePair<TRow, TWeight>>> port)
     {
         _input = input;
         _output = output;
         _hash = hash;
         _lines = lines;
-        _coordinator = coordinator;
-        _worker = worker.GlobalId;
-        _slot = worker.LocalIndex;
-        _abort = abort;
+        _workers = [.. Enumerable.Range(0, lines.Count).Select(
+            line => Enumerable.Range(0, lines.Length).Select(i => lines.Worker(line, i)).ToArray())];
+        _port = port;
+        _slot = port.Worker.LocalIndex;
     }
 
     public void Step()
     {
-        var workers = _coordinator.Workers;
         var profile = StepProfiler.Active;
         var t0 = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
 
-        // A cell without a bucket is published too: it still holds the last tick's.
-        var buckets = new IReadOnlyList<KeyValuePair<TRow, TWeight>>?[workers];
-        var rows = Split(buckets);
-        for (var j = 0; j < workers; j++)
-        {
-            _coordinator.Publish(_worker, j, buckets[j]!);
-            if (ExchangeCensus.Enabled)
-            {
-                _coordinator.Count(_worker, j, ExchangeCensus.Measure(_coordinator, _worker, j, buckets[j]));
-            }
-        }
+        var rows = _output.DeltaFormat is not null && _input.Current.External is { } external ? SendSpilling(external) : SendLines();
 
         if (profile)
         {
@@ -73,7 +59,7 @@ internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
             t0 = t1;
         }
 
-        _coordinator.Wait(_abort);
+        _port.Await();
 
         if (profile)
         {
@@ -82,14 +68,8 @@ internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
             t0 = t2;
         }
 
-        long gatherRows = 0;
-        var column = new IReadOnlyList<KeyValuePair<TRow, TWeight>>?[workers];
-        for (var src = 0; src < workers; src++)
-        {
-            column[src] = _coordinator.Take(src, _worker);
-            gatherRows += column[src]?.Count ?? 0;
-        }
-
+        var column = _port.ReceiveAll();
+        var gatherRows = _port.ReceivedRows;
         _output.SetCurrent(Gather(column, gatherRows));
 
         if (profile)
@@ -99,46 +79,64 @@ internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
         }
     }
 
-    private long Split(IReadOnlyList<KeyValuePair<TRow, TWeight>>?[] buckets)
+    // One bucket a line.
+    private long SendLines()
     {
         long rows = 0;
-        if (_output.DeltaFormat is not null && _input.Current.External is { } external)
-        {
-            var builders = new ZSetBuilder<TRow, TWeight>?[_lines.Grid.Size];
-            foreach (var kv in _input.Current)
-            {
-                var line = _lines.LineOf(_hash(kv.Key));
-                for (var i = 0; i < _lines.Length; i++)
-                {
-                    (builders[_lines.Worker(line, i)] ??= external.NewBuilder(0, builders.Length)).Add(kv.Key, kv.Value);
-                }
-
-                rows++;
-            }
-
-            for (var j = 0; j < builders.Length; j++)
-            {
-                if (builders[j]?.Build() is { IsEmpty: false } set)
-                {
-                    buckets[j] = new ExchangeBuckets.SetBucket<TRow, TWeight>(set);
-                }
-            }
-
-            return rows;
-        }
-
-        // The first worker of a line has its bucket; the others get the same one.
+        var buckets = new IReadOnlyList<KeyValuePair<TRow, TWeight>>?[_lines.Count];
         foreach (var kv in _input.Current)
         {
-            ExchangeBuckets.Add(ref buckets[_lines.Worker(_lines.LineOf(_hash(kv.Key)), 0)], kv);
+            ExchangeBuckets.Add(ref buckets[_lines.LineOf(_hash(kv.Key))], kv);
             rows++;
         }
 
-        for (var j = 0; j < _lines.Grid.Size; j++)
+        for (var line = 0; line < buckets.Length; line++)
         {
-            buckets[j] = buckets[_lines.Worker(_lines.Through(j), 0)];
+            if (buckets[line] is not { } bucket)
+            {
+                continue;
+            }
+
+            if (ExchangeCensus.Enabled)
+            {
+                foreach (var j in _workers[line])
+                {
+                    _port.Count(j, ExchangeCensus.Measure(_port, j, bucket));
+                }
+            }
+
+            _port.Multicast(_workers[line], bucket, bucket.Count);
         }
 
+        _port.Complete();
+        return rows;
+    }
+
+    // One bucket a worker, each with its own files.
+    private long SendSpilling(ZSetExternalStore<TRow, TWeight> external)
+    {
+        long rows = 0;
+        var builders = new ZSetBuilder<TRow, TWeight>?[_port.Workers];
+        foreach (var kv in _input.Current)
+        {
+            foreach (var j in _workers[_lines.LineOf(_hash(kv.Key))])
+            {
+                (builders[j] ??= external.NewBuilder(0, _port.HeldBuckets)).Add(kv.Key, kv.Value);
+            }
+
+            rows++;
+        }
+
+        var buckets = new IReadOnlyList<KeyValuePair<TRow, TWeight>>?[builders.Length];
+        for (var j = 0; j < builders.Length; j++)
+        {
+            if (builders[j]?.Build() is { IsEmpty: false } set)
+            {
+                buckets[j] = new ExchangeBuckets.SetBucket<TRow, TWeight>(set);
+            }
+        }
+
+        ExchangeBuckets.Send(_port, buckets);
         return rows;
     }
 

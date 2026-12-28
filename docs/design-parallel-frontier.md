@@ -76,7 +76,7 @@ so the workers see the write when they wake.
   - `IStepBoundaryReduction` (`void Reduce()`): run by the driver after every parallel step, with
     all workers parked.
   - `GlobalMaxReduction`: groups the same-position participant from each replica, using the
-    positional registry pattern `NextCoordinator` already uses for exchanges. The i-th registration
+    positional registry pattern `OpenExchange` already uses for exchanges. The i-th registration
     in every replica's identical build maps to `reductions[i]`.
   - `IGlobalMaxParticipant` (`TryGetLocalMax`, `AdoptGlobalMax`): implemented by
     `LatenessOperator`.

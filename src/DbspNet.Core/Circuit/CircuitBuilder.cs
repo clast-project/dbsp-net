@@ -281,13 +281,11 @@ public sealed class CircuitBuilder
             return input;
         }
 
-        var workers = _parallel.Workers;
-        var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TKey, TWeight>>>(workers, "exchange"));
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TKey, TWeight>>>("exchange");
         // The shuffle keeps the rows' layout, so the output spills in-step as its input does (§5.27).
         var output = new Stream<ZSet<TKey, TWeight>>(ZSet<TKey, TWeight>.Empty) { DeltaFormat = input.DeltaFormat };
         _root.AddOperator(new ExchangeOp<TKey, TWeight>(
-            input, output, partition, coordinator, _parallel.Identity, _parallel.Abort));
+            input, output, partition, port));
         return output;
     }
 
@@ -328,32 +326,21 @@ public sealed class CircuitBuilder
             });
         }
 
-        var workers = _parallel.Workers;
-        var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TKey, TWeight>>>(workers, "exchange-step"));
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TKey, TWeight>>>("exchange-step");
         var output = new Stream<ZSet<TKey, TWeight>>(ZSet<TKey, TWeight>.Empty);
         _root.AddOperator(new ExchangeStepOp<TIn, TKey, TWeight>(
-            input, output, step, partition, coordinator, _parallel.Identity, _parallel.Abort));
+            input, output, step, partition, port));
         return output;
     }
 
     /// <summary>
-    /// A shared W×W rendezvous for an operator that coordinates across workers itself (a
-    /// range-partitioned rank's count all-gather, docs/design-bounded-memory.md §5.50), with this
-    /// replica's worker id and the circuit's abort signal. Null outside a parallel build or at
-    /// W ≤ 1. Like <see cref="Exchange{TKey,TWeight}"/>, every replica must ask at the same point
+    /// This replica's port of an exchange for an operator that coordinates across workers itself (a
+    /// range-partitioned rank's collectives, docs/design-bounded-memory.md §5.50). Null outside a parallel
+    /// build or at W ≤ 1. Like <see cref="Exchange{TKey,TWeight}"/>, every replica must ask at the same point
     /// of its build.
     /// </summary>
-    internal (ExchangeCoordinator<T> Coordinator, int Worker, CancellationToken Abort)? Rendezvous<T>(string label = "rendezvous")
-    {
-        if (_parallel is null || _parallel.Workers <= 1)
-        {
-            return null;
-        }
-
-        var workers = _parallel.Workers;
-        return (_parallel.NextCoordinator(() => new ExchangeCoordinator<T>(workers, label)), _parallel.Identity.GlobalId, _parallel.Abort);
-    }
+    internal ExchangePort<TBatch>? OpenExchange<TBatch>(string label) =>
+        _parallel is null || _parallel.Workers <= 1 ? null : _parallel.OpenExchange<TBatch>(label);
 
     /// <summary>
     /// The all-gather (broadcast) exchange: replicate a sharded Z-set stream so
@@ -379,12 +366,10 @@ public sealed class CircuitBuilder
             return input;
         }
 
-        var workers = _parallel.Workers;
-        var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(workers, "broadcast"));
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>("broadcast");
         var output = new Stream<ZSet<TRow, TWeight>>(ZSet<TRow, TWeight>.Empty);
         _root.AddOperator(new BroadcastExchangeOp<TRow, TWeight>(
-            input, output, coordinator, _parallel.Identity, _parallel.Abort));
+            input, output, port));
         return output;
     }
 
@@ -411,13 +396,10 @@ public sealed class CircuitBuilder
             return input;
         }
 
-        var workers = _parallel.Workers;
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(lines.Grid.Size, workers);
-        var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(workers, "grid"));
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(lines.Grid.Size, _parallel.Workers);
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>("grid");
         var output = new Stream<ZSet<TRow, TWeight>>(ZSet<TRow, TWeight>.Empty) { DeltaFormat = input.DeltaFormat };
-        _root.AddOperator(new GridExchangeOp<TRow, TWeight>(
-            input, output, hash, lines, coordinator, _parallel.Identity, _parallel.Abort));
+        _root.AddOperator(new GridExchangeOp<TRow, TWeight>(input, output, hash, lines, port));
         return output;
     }
 
@@ -452,13 +434,11 @@ public sealed class CircuitBuilder
             return this.GroupProject(input, keyOf, static row => row);
         }
 
-        var workers = _parallel.Workers;
-        var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(workers, "exchange-index"));
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>("exchange-index");
         var output = new Stream<IndexedZSet<TKey, TRow, TWeight>>(
             IndexedZSet<TKey, TRow, TWeight>.Empty);
         _root.AddOperator(new ExchangeIndexOp<TKey, TRow, TWeight>(
-            input, output, partition, keyOf, coordinator, _parallel.Identity, _parallel.Abort));
+            input, output, partition, keyOf, port));
         return output;
     }
 
@@ -490,13 +470,11 @@ public sealed class CircuitBuilder
             return this.StepGroupProject(input, step, keyOf);
         }
 
-        var workers = _parallel.Workers;
-        var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(workers, "exchange-index-step"));
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>("exchange-index-step");
         var output = new Stream<IndexedZSet<TKey, TRow, TWeight>>(
             IndexedZSet<TKey, TRow, TWeight>.Empty);
         _root.AddOperator(new ExchangeIndexStepOp<TKey, TIn, TRow, TWeight>(
-            input, output, step, partition, keyOf, coordinator, _parallel.Identity, _parallel.Abort));
+            input, output, step, partition, keyOf, port));
         return output;
     }
 
@@ -539,9 +517,7 @@ public sealed class CircuitBuilder
                 this.GroupProject(rightInput, rightKeyOf, static row => row));
         }
 
-        var workers = _parallel.Workers;
-        var coordinator = _parallel.NextCoordinator(
-            () => new ExchangeCoordinator<ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight>.DualBucket>(workers, "exchange-index-join"));
+        var port = _parallel.OpenExchange<ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight>.DualBucket>("exchange-index-join");
         var leftOutput = new Stream<IndexedZSet<TKey, TLeftRow, TWeight>>(
             IndexedZSet<TKey, TLeftRow, TWeight>.Empty);
         var rightOutput = new Stream<IndexedZSet<TKey, TRightRow, TWeight>>(
@@ -549,7 +525,7 @@ public sealed class CircuitBuilder
         _root.AddOperator(new ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight>(
             leftInput, rightInput, leftOutput, rightOutput,
             leftPartition, rightPartition, leftKeyOf, rightKeyOf,
-            coordinator, _parallel.Identity, _parallel.Abort));
+            port));
         return (leftOutput, rightOutput);
     }
 }

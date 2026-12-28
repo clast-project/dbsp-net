@@ -424,6 +424,12 @@ internal static class StreamRelease
             // thread, racing the replica that owns them (docs/design-parallel-frontier.md).
             result = false;
         }
+        else if (typeof(IExchangePort).IsAssignableFrom(t) || typeof(IExchange).IsAssignableFrom(t))
+        {
+            // An exchange is shared by every replica, like the registries above, and holds batches in flight, never
+            // a stream.
+            result = false;
+        }
         else if (typeof(DbspNet.Core.Operators.Stateful.Blocks.ITraceBlock).IsAssignableFrom(t))
         {
             // A trace block is bytes, a schema and a file handle: no wiring. A restored trace holds tens

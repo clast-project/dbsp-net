@@ -2677,16 +2677,16 @@ expect  = "killed"
 [[mutant]]
 id      = "grid-exchange-reaches-the-first-worker-of-a-line"
 file    = "src/DbspNet.Core/Circuit/Operators/GridExchangeOp.cs"
-find    = '''buckets[j] = buckets[_lines.Worker(_lines.Through(j), 0)];'''
-replace = '''buckets[j] = _lines.Worker(_lines.Through(j), 0) == j ? buckets[j] : null;'''
+find    = '''_port.Multicast(_workers[line], bucket, bucket.Count);'''
+replace = '''_port.Multicast(_workers[line].AsSpan(0, 1), bucket, bucket.Count);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WorkerGridTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "grid-exchange-spilled-reaches-the-first-worker-of-a-line"
 file    = "src/DbspNet.Core/Circuit/Operators/GridExchangeOp.cs"
-find    = '''for (var i = 0; i < _lines.Length; i++)'''
-replace = '''for (var i = 0; i < 1; i++)'''
+find    = '''foreach (var j in _workers[_lines.LineOf(_hash(kv.Key))])'''
+replace = '''foreach (var j in _workers[_lines.LineOf(_hash(kv.Key))].AsSpan(0, 1))'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardSubqueryPairsTests"
 expect  = "killed"
 
