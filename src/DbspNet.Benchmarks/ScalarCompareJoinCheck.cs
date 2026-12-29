@@ -48,7 +48,8 @@ internal static class ScalarCompareJoinCheck
         new("raise_pair", "12 / (o.amt + (SELECT COUNT(*) FROM i) - 4) > 2", (o, i) => (o.Amt + i.LongCount() - 4 is { } d ? 12 / d : null) > 2, Raises: true, Kinds: ["filter"]),
 
         // Raises for an outer row with no inner row, and only for one (the subquery's value over no rows).
-        new("raise_empty", "o.amt > (SELECT 12 / COUNT(*) FROM i WHERE i.k = o.k)", (o, i) => 12 / i.LongCount(r => r.K == o.K && r.K is not null) is var t && o.Amt > t, Raises: true, Kinds: ["filter"]),
+        // The engine alone: it computes that value for the keys of the outer rows, in the join, so there is no plain join to replace.
+        new("raise_empty", "o.amt > (SELECT 12 / COUNT(*) FROM i WHERE i.k = o.k)", (o, i) => 12 / i.LongCount(r => r.K == o.K && r.K is not null) is var t && o.Amt > t, Raises: true, Kinds: []),
 
         // The projection raises on a row that passes, and only on one.
         new("raise_select", "o.amt > (SELECT SUM(i.qty) FROM i)", (o, i) => o.Amt > Sum(i), Raises: true, Column: "12 / o.amt", Value: o => 12 / o.Amt),

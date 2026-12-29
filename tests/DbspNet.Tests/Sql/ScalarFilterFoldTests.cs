@@ -26,7 +26,9 @@ public class ScalarFilterFoldTests
 
     /// <summary>One query and its answer: the value shown for an outer row that passes, else no value. Throws
     /// where SQL raises.</summary>
-    private sealed record Case(string Sql, Func<Outer, IReadOnlyList<Inner>, (bool Passes, long? Shown)> Answer, bool Raises = false, bool KeysMatch = false);
+    private sealed record Case(
+        string Sql, Func<Outer, IReadOnlyList<Inner>, (bool Passes, long? Shown)> Answer, bool Raises = false, bool KeysMatch = false,
+        bool HasUnaskedKeys = false);
 
     private static long? Sum(IEnumerable<Inner> rows)
     {
@@ -38,8 +40,11 @@ public class ScalarFilterFoldTests
 
     private const string From = "SELECT o.id, o.amt FROM o WHERE ";
 
-    private static Case Filter(string where, Func<Outer, IReadOnlyList<Inner>, bool> passes, bool raises = false, bool keysMatch = false) =>
-        new(From + where, (o, i) => (passes(o, i), o.Amt), raises, keysMatch);
+    private static long? Max(Outer o, IReadOnlyList<Inner> i) => Matching(o, i).Max(r => r.Qty);
+
+    private static Case Filter(
+        string where, Func<Outer, IReadOnlyList<Inner>, bool> passes, bool raises = false, bool keysMatch = false, bool unasked = false) =>
+        new(From + where, (o, i) => (passes(o, i), o.Amt), raises, keysMatch, unasked);
 
     private static readonly Dictionary<string, Case> Cases = new(StringComparer.Ordinal)
     {
@@ -104,6 +109,28 @@ public class ScalarFilterFoldTests
         ["raise_select"] = new(
             "SELECT o.id, 12 / o.amt AS amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i)",
             (o, i) => o.Amt > Sum(i) ? (true, 12 / o.Amt) : (false, null), Raises: true),
+
+        // The join computes the scalar, for the keys of o only (issue #183): half the keys of i are not among them.
+        ["computed_shown"] = new(
+            "SELECT o.id, (SELECT 12 / (MAX(i.qty) - 4) FROM i WHERE i.k = o.k) AS amt FROM o",
+            (o, i) => (true, 12 / (Max(o, i) - 4)), HasUnaskedKeys: true),
+        ["computed_of_two"] = new(
+            "SELECT o.id, (SELECT SUM(i.qty) * 10 + 12 / (MAX(i.qty) - 4) + COUNT(*) FROM i WHERE i.k = o.k) AS amt FROM o",
+            (o, i) => (true, (Sum(Matching(o, i)) * 10) + (12 / (Max(o, i) - 4)) + Matching(o, i).LongCount()), HasUnaskedKeys: true),
+        ["computed_twice"] = new(
+            "SELECT o.id, (SELECT SUM(i.qty) + 1 FROM i WHERE i.k = o.k) * 100 + o.amt AS amt FROM o WHERE o.amt < 5",
+            (o, i) => (o.Amt < 5, ((Sum(Matching(o, i)) + 1) * 100) + o.Amt), HasUnaskedKeys: true),
+        ["computed_compared"] = Filter(
+            "o.amt > (SELECT 12 / (MAX(i.qty) - 4) FROM i WHERE i.k = o.k)", (o, i) => o.Amt > 12 / (Max(o, i) - 4),
+            unasked: true),
+        ["computed_predicate"] = Filter(
+            "(SELECT 12 / (MAX(i.qty) - 4) FROM i WHERE i.k = o.k) < -4", (o, i) => 12 / (Max(o, i) - 4) < -4, unasked: true),
+        ["computed_predicate_shown"] = new(
+            "SELECT o.id, CASE WHEN (SELECT 12 / (MAX(i.qty) - 4) FROM i WHERE i.k = o.k) < -4 THEN 1 ELSE 0 END AS amt FROM o",
+            (o, i) => (true, 12 / (Max(o, i) - 4) < -4 ? 1 : 0), HasUnaskedKeys: true),
+        ["computed_over_none"] = new(
+            "SELECT o.id, (SELECT COALESCE(SUM(i.qty), 7) + 1 FROM i WHERE i.k = o.k) AS amt FROM o",
+            (o, i) => (true, (Sum(Matching(o, i)) ?? 7) + 1), HasUnaskedKeys: true),
     };
 
     public static TheoryData<string> Names => [.. Cases.Keys];
@@ -126,7 +153,7 @@ public class ScalarFilterFoldTests
     private static string Show(ZSet<StructuralRow, Z64> view)
     {
         Assert.All(view, e => Assert.Equal(1, e.Value.Value));
-        return Show(view.Select(e => ((long)e.Key[0]!, (long?)e.Key[1])));
+        return Show(view.Select(e => ((long)e.Key[0]!, e.Key[1] is { } shown ? Convert.ToInt64(shown, CultureInfo.InvariantCulture) : (long?)null)));
     }
 
     // Up to the first tick that must raise.
@@ -136,6 +163,7 @@ public class ScalarFilterFoldTests
         var (outer, inner) = (new List<Outer>(), new List<Inner>());
         long id = 0;
         long? Key() => !c.KeysMatch && rng.Next(6) == 0 ? null : rng.Next(3);
+        long? InnerKey() => c.HasUnaskedKeys ? rng.Next(7) is var k && k == 6 ? null : k : Key();
         long? Amount(int lo, int hi) => rng.Next(6) == 0 ? null : rng.Next(lo, hi);
         long? Amt() => Amount(-6, 7) is { } a ? (c.Raises && a == 0 && rng.Next(40) > 0 ? 1 : a) : null;
         var ticks = new List<Tick>();
@@ -180,7 +208,9 @@ public class ScalarFilterFoldTests
 
             for (var n = rng.Next(t == 0 ? 12 : 3) + (c.KeysMatch && t == 0 ? 12 : 0); n > 0; n--)
             {
-                I(new Inner(id++, Key(), Amount(-3, 5)), 1);
+                // A maximum of 4 raises: often for a key that is not asked for, seldom for one that is.
+                var (k, qty) = (InnerKey(), Amount(-3, 5));
+                I(new Inner(id++, k, c.HasUnaskedKeys && k < 3 && qty == 4 && rng.Next(15) > 0 ? 3 : qty), 1);
             }
 
             for (var n = rng.Next(12) == 0 ? inner.Count : rng.Next(3); n > 0 && inner.Count > 0; n--)
@@ -333,6 +363,84 @@ public class ScalarFilterFoldTests
         Assert.InRange(run.Circuits[0].CollectStats().Max(s => s.LastOutputRows), 3, 3);
     }
 
+    /// <summary>A scalar the join computes, and a predicate on it: while the answer stays, no outer row is read, whatever
+    /// the aggregates do.</summary>
+    [Theory]
+    [InlineData("SELECT o.id, o.amt FROM o WHERE (SELECT 2 * SUM(i.qty) FROM i WHERE i.k = o.k) > 5", "0:0 1:1")]
+    [InlineData("SELECT o.id, CASE WHEN (SELECT 2 * SUM(i.qty) FROM i WHERE i.k = o.k) > 5 THEN 1 ELSE 0 END AS amt FROM o", "0:1 1:1")]
+    [InlineData("SELECT o.id, (SELECT SUM(i.qty) / COUNT(*) FROM i WHERE i.k = o.k) AS amt FROM o", "0:500 1:500")]
+    public void AComputedScalar_ThatStays_ReadsNoOuterRow(string sql, string first)
+    {
+        using var run = new Run(Program(sql), 0);
+        Assert.Equal(first, run.Step([([0L, 1L, 0L], 1), ([1L, 1L, 1L], 1)], [([0L, 1L, 500L], 1)]));
+        var scanned = Assert.Single(run.Folds).ScannedRows;
+        Assert.Equal(first, run.Step([], [([1L, 1L, 501L], 1)]));
+        Assert.Equal(scanned, run.Folds[0].ScannedRows);
+        Assert.Equal(0, run.Folds[0].LastOutputRows);
+    }
+
+    /// <summary>Nothing is computed for a key without outer rows, so nothing is raised and caught there either.</summary>
+    [Fact]
+    public void AnUnaskedKey_IsNotComputed()
+    {
+        using var run = new Run(Program("SELECT o.id, (SELECT 6 / COUNT(i.qty) FROM i WHERE i.k = o.k) AS amt FROM o"), 0);
+        var (thread, thrown) = (Environment.CurrentManagedThreadId, 0);
+        void Count(object? sender, System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs e) =>
+            thrown += e.Exception is DivideByZeroException && Environment.CurrentManagedThreadId == thread ? 1 : 0;
+        AppDomain.CurrentDomain.FirstChanceException += Count;
+        try
+        {
+            Assert.Equal("1:6", run.Step(
+                [([1L, 0L, 1L], 1)],
+                [([0L, 0L, 1L], 1), .. Enumerable.Range(1, 100).Select(n => (new object?[] { (long)n, (long)n, null }, 1L))]));
+            Assert.Equal(string.Empty, run.Step([([1L, 0L, 1L], -1)], [([0L, 0L, 1L], -1), ([0L, 0L, null], 1)]));
+        }
+        finally
+        {
+            AppDomain.CurrentDomain.FirstChanceException -= Count;
+        }
+
+        Assert.InRange(thrown, 0, 2); // a key without a row in i, and key 0 when its last asker leaves; not the other hundred
+        Assert.ThrowsAny<Exception>(() => run.Step([([2L, 0L, 1L], 1)], []));
+    }
+
+    /// <summary>Nor in a subquery that is itself evaluated for the outer rows' values.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public void AnUnaskedKey_OfANestedSubquery_IsNotComputed(int workers)
+    {
+        const string Sql = "SELECT o.id, (SELECT SUM((SELECT 6 / COUNT(i.qty) FROM i WHERE i.k = p.k)) FROM o AS p WHERE p.k = o.k AND p.amt < o.amt) AS amt FROM o";
+        using var run = new Run(Program(Sql), workers);
+        Assert.Equal("1:6 2:NULL", run.Step(
+            [([1L, 0L, 5L], 1), ([2L, 0L, 3L], 1)],
+            [([0L, 0L, 1L], 1), .. Enumerable.Range(1, 9).Select(n => (new object?[] { (long)n, (long)n, null }, 1L))]));
+        Assert.Equal("1:3 2:NULL 3:6", run.Step([([3L, 0L, 6L], 1)], [([10L, 0L, 1L], 1)]));
+        Assert.ThrowsAny<Exception>(() => run.Step([([4L, 1L, 1L], 1), ([5L, 1L, 2L], 1)], []));
+    }
+
+    /// <summary>An outer row and its count in one tick: the row that leaves as the count drops to zero, and the one that
+    /// comes as it leaves zero, raise nothing; a row that stays does.</summary>
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(0, true)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    public void ARowAndItsCount_InOneTick(int workers, bool blocks)
+    {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low);
+        using var _ = TraceBlocksMode.Use(join: blocks, freezeEntries: 100); // the rows stay in levels, not in runs yet
+        const string Sql = "SELECT o.id, (SELECT 6 / COUNT(i.qty) FROM i WHERE i.k = o.k) AS amt FROM o";
+        var some = new object?[] { 0L, 7L, 8L };
+        var none = new object?[] { 0L, 7L, null };
+        using var run = new Run(Program(Sql), workers);
+        Assert.Equal("1:6", run.Step([([1L, 7L, 0L], 1)], [(some, 1)]));
+        Assert.Equal(string.Empty, run.Step([([1L, 7L, 0L], -1)], [(some, -1), (none, 1)]));
+        Assert.Equal("2:6", run.Step([([2L, 7L, 0L], 1)], [(none, -1), (some, 1)]));
+        Assert.Equal("3:6", run.Step([([2L, 7L, 0L], -1), ([3L, 7L, 0L], 1)], []));
+        Assert.ThrowsAny<Exception>(() => run.Step([], [(some, -1), (none, 1)]));
+    }
+
     /// <summary>What stays a join and a filter: a view that shows the scalar, or no filter.</summary>
     [Theory]
     [InlineData("SELECT o.id, (SELECT SUM(i.qty) FROM i) AS amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i)")]
@@ -354,6 +462,23 @@ public class ScalarFilterFoldTests
     {
         using var run = new Run(Program(Cases["gt"].Sql), 0, new CompileOptions { TraceFamily = TraceFamily.Spine });
         Assert.Empty(run.Folds);
+    }
+
+    /// <summary>But not where the join computes the scalar: only this operator asks for it by key.</summary>
+    [Theory]
+    [InlineData("computed_shown")]
+    [InlineData("computed_compared")]
+    public void Spine_ComputesAScalarHere(string name)
+    {
+        for (var seed = 0; seed < 10; seed++)
+        {
+            using var run = new Run(Program(Cases[name].Sql), 0, new CompileOptions { TraceFamily = TraceFamily.Spine });
+            Assert.Single(run.Folds);
+            foreach (var tick in Ticks(Cases[name], seed).Where(t => t.View is not null))
+            {
+                Assert.Equal(tick.View, run.Step(tick.O, tick.I));
+            }
+        }
     }
 
     /// <summary>Under signed inputs a scalar can be several rows whose weights cancel, which the operator, reading
@@ -476,6 +601,9 @@ public class ScalarFilterFoldTests
     [InlineData("corr_count", 2, 3)]
     [InlineData("corr_count", 4, 2)]
     [InlineData("between_two", 3, 2)]
+    [InlineData("computed_of_two", 2, 2)]
+    [InlineData("computed_of_two", 2, 3)]
+    [InlineData("computed_of_two", 4, 2)]
     public async Task ACheckpoint_GoesOn(string name, int from, int to)
     {
         for (var seed = 0; seed < 5; seed++)
@@ -484,7 +612,7 @@ public class ScalarFilterFoldTests
             var fs = new InMemoryTableFileSystem();
             using (var before = new Run(Program(Cases[name].Sql), from))
             {
-                foreach (var tick in ticks.Take(12))
+                foreach (var tick in ticks.Take(12).Where(t => t.View is not null))
                 {
                     Assert.Equal(tick.View, before.Step(tick.O, tick.I));
                 }
@@ -499,7 +627,7 @@ public class ScalarFilterFoldTests
             }
 
             await ParallelSnapshot.ReadAsync(after.Parallel.Circuit, fs);
-            foreach (var tick in ticks.Skip(12))
+            foreach (var tick in ticks.Skip(12).Where(t => t.View is not null))
             {
                 Assert.Equal(tick.View, after.Step(tick.O, tick.I));
             }

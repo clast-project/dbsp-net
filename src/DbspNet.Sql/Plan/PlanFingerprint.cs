@@ -28,7 +28,8 @@ namespace DbspNet.Sql.Plan;
 /// <para><b>Nothing can be left out by accident.</b> The nodes are walked by reflection, each public
 /// property by name, so a field added to a plan or expression record is part of the fingerprint from
 /// the day it is added. A property whose type the walk does not know throws, in any test that compiles
-/// such a plan.</para>
+/// such a plan. One marked <see cref="FingerprintedWhenSetAttribute"/> is left out while it is null, so the
+/// plans that do not use it keep the fingerprint from before it.</para>
 /// <para><b>Stable.</b> The text hashed holds only type and property names, invariant-culture values and
 /// ordinal-sorted keys, so it is the same in every process and on every platform. It is taken before
 /// the plan is lowered, so it does not depend on the worker count. Renaming a plan record or property
@@ -215,7 +216,8 @@ internal static class PlanFingerprint
             foreach (var property in PropertiesOf(type))
             {
                 var value = property.GetValue(node);
-                if (EarlierPlans.Omits(type, property.Name, value))
+                if (EarlierPlans.Omits(type, property.Name, value)
+                    || (value is null && property.IsDefined(typeof(FingerprintedWhenSetAttribute))))
                 {
                     continue;
                 }
@@ -248,3 +250,10 @@ internal static class PlanFingerprint
         }
     }
 }
+
+/// <summary>
+/// A property that a plan record gained when snapshots of the record existed: <see cref="PlanFingerprint"/> writes it
+/// only when it is set, by name, so null is the plan of before and any value is another plan.
+/// </summary>
+[AttributeUsage(AttributeTargets.Property)]
+internal sealed class FingerprintedWhenSetAttribute : Attribute;

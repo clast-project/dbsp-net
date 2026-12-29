@@ -4294,10 +4294,14 @@ public sealed partial class Resolver
     /// prepends the correlation columns to the aggregate's GROUP BY, and
     /// rebuilds the outer Project to expose [corr_0, …, corr_N, scalar].
     /// Returns the rewritten plan plus the equi-key list and the index of
-    /// the scalar column in the new schema. Null for any other subquery, also for one with a GROUP BY of a column that is
+    /// the scalar column in the new schema. A scalar that may raise is not
+    /// projected: the plan is the aggregate, and the join computes the scalar
+    /// over its columns (<see cref="CorrelatedScalarSubqueryJoinPlan.Value"/>).
+    /// Null for any other subquery, also for one with a GROUP BY of a column that is
     /// not equated: it must have at most one group for the values the outer rows have, not for every one of its own.
     /// </summary>
-    private static (LogicalPlan Plan, IReadOnlyList<SemiJoinEqui> CorrelationKeys, int ScalarColumnIndex, ResolvedExpression? EmptyValue)?
+    private static (LogicalPlan Plan, IReadOnlyList<SemiJoinEqui> CorrelationKeys, int ScalarColumnIndex, ResolvedExpression? EmptyValue,
+        ResolvedExpression? Value)?
         TryDecorrelateScalarOnEqualities(LogicalPlan subPlan, OuterScope scope)
     {
         // Project(Aggregate(Filter(...))): the select list, the aggregate and the WHERE that holds the
@@ -4363,6 +4367,15 @@ public sealed partial class Resolver
         var newAggregate = new AggregatePlan(
             filteredInput, newGroupKeys, aggregate.Aggregates, new Schema(aggOutCols));
 
+        // The aggregate has a group for every key of the subquery's table, the outer rows ask only for theirs. A
+        // subquery with a GROUP BY of its own has no value without a group: it stays a projection.
+        var scalar = outerProject.Projections[^1].Expression;
+        if (aggregate.GroupKeys.Count == 0 && !ScalarPredicatePushdown.CannotRaise(scalar))
+        {
+            return (newAggregate, equiKeys, orderedOuter.Count, EmptyScalar(aggregate, scalar),
+                ExpressionRewriter.ShiftColumnIndices(scalar, delta: orderedOuter.Count));
+        }
+
         // Rebuild the outer Project: prepend correlation column refs
         // (now at indices [0, N) of the aggregate's schema), then re-emit
         // the user's original projections shifted by N.
@@ -4389,11 +4402,7 @@ public sealed partial class Resolver
 
         var newProject = new ProjectPlan(newAggregate, newProjs, new Schema(newProjCols));
         var scalarIdx = newProject.Schema.Count - 1;
-        return (
-            newProject,
-            equiKeys,
-            scalarIdx,
-            aggregate.GroupKeys.Count > 0 ? null : EmptyScalar(aggregate, outerProject.Projections[^1].Expression));
+        return (newProject, equiKeys, scalarIdx, aggregate.GroupKeys.Count > 0 ? null : EmptyScalar(aggregate, scalar), null);
     }
 
     /// <summary>
@@ -4512,6 +4521,7 @@ public sealed partial class Resolver
             case CorrelatedScalarSubqueryJoinPlan cs:
                 foreach (var k in cs.CorrelationKeys) expression(k.OuterKey);
                 if (cs.EmptyValue is { } empty) expression(empty);
+                if (cs.Value is { } value) expression(value);
                 child(cs.Input);
                 child(cs.Subquery);
                 break;
@@ -5115,7 +5125,7 @@ public sealed partial class Resolver
                     $"scalar subquery must return exactly 1 column; got {subPlan.Schema.Count}");
             }
 
-            if (DecorrelateScalarSubqueryPlan(subPlan, rows, scope) is not var (decorrelated, correlationKeys, scalarIdx, emptyValue))
+            if (DecorrelateScalarSubqueryPlan(subPlan, rows, scope) is not var (decorrelated, correlationKeys, scalarIdx, emptyValue, value))
             {
                 uncorrelatedSubPlans.Add(SingleRowGuard.Wrap(new OuterReads(scope).Of(subPlan), []));
                 uncorrelatedSubqueries.Add(sq);
@@ -5126,13 +5136,13 @@ public sealed partial class Resolver
             // LEFT JOIN. Layer one CorrelatedScalarSubqueryJoinPlan per
             // correlated subquery on top of the running plan; the binding
             // points at the appended scalar column on this new layer.
-            var scalarType = decorrelated.Schema[scalarIdx].Type.WithNullable(true);
+            var scalarType = (value?.Type ?? decorrelated.Schema[scalarIdx].Type).WithNullable(true);
             var hiddenColIdx = plan.Schema.Count;
             var hiddenColName = $"$sub{hiddenColIdx}";
             var newSchema = plan.Schema.Concat(
                 new Schema([new SchemaColumn(hiddenColName, scalarType)]));
             plan = new CorrelatedScalarSubqueryJoinPlan(
-                plan, decorrelated, correlationKeys, scalarIdx, newSchema, emptyValue);
+                plan, decorrelated, correlationKeys, scalarIdx, newSchema, emptyValue, value);
             map[sq] = new SubqueryBinding(hiddenColIdx, scalarType);
         }
 

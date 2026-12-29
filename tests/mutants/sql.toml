@@ -1235,6 +1235,49 @@ expect  = "killed"
 # A predicate over scalar subqueries that reads no outer column runs in the subquery
 # (Plan/ScalarPredicatePushdown.cs, #165).
 
+# Where the join computes the scalar, it computes the predicate over it.
+[[mutant]]
+id      = "scalar-predicate-over-a-computed-scalar-lost"
+file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
+find    = "layer with { Value = Substitute(predicate, _ => value), EmptyValue = empty }"
+replace = "layer with { EmptyValue = empty }"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# A scalar that may raise is the join's, also under a predicate that hides its error,
+[[mutant]]
+id      = "scalar-predicate-hides-a-computed-scalars-error"
+file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
+find    = "(IsCorrelated(column) && _correlated[column - FirstScalar].Value is not null)"
+replace = "(IsCorrelated(column) && column < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests|FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# (Plan/Resolver.cs, #183) and one that cannot raise stays a projection: its plan and checkpoints are what they were.
+[[mutant]]
+id      = "correlated-scalar-always-the-joins"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (aggregate.GroupKeys.Count == 0 && !ScalarPredicatePushdown.CannotRaise(scalar))"
+replace = "if (aggregate.GroupKeys.Count == 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "correlated-scalar-of-groups-the-joins"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (aggregate.GroupKeys.Count == 0 && !ScalarPredicatePushdown.CannotRaise(scalar))"
+replace = "if (!ScalarPredicatePushdown.CannotRaise(scalar))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "fingerprint-has-the-property-that-is-not-set"
+file    = "src/DbspNet.Sql/Plan/PlanFingerprint.cs"
+find    = "(value is null && property.IsDefined(typeof(FingerprintedWhenSetAttribute)))"
+replace = "(value is null && property.PropertyType == typeof(void))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
 # Never pushed: right results, but every outer row is re-emitted when the scalar moves.
 [[mutant]]
 id      = "scalar-predicate-not-pushed"
@@ -1422,8 +1465,8 @@ expect  = "killed"
 [[mutant]]
 id      = "scalar-join-without-filter-scans"
 file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
-find    = "(_filter is not null || was is EmptyError || now is EmptyError)"
-replace = "(_filter is not null || _scalarColumn >= 0)"
+find    = "(_filter is not null || _projectsScalar || was is ScalarError || now is ScalarError)"
+replace = "(_filter is not null || !Equals(was, now))"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOuterPredicateTests"
 expect  = "killed"
 
@@ -1431,8 +1474,8 @@ expect  = "killed"
 [[mutant]]
 id      = "scalar-join-without-filter-misses-error"
 file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
-find    = "(_filter is not null || was is EmptyError || now is EmptyError)"
-replace = "_filter is not null"
+find    = "(_filter is not null || _projectsScalar || was is ScalarError || now is ScalarError)"
+replace = "(_filter is not null || _projectsScalar)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOuterPredicateTests"
 expect  = "killed"
 
@@ -2759,8 +2802,8 @@ expect  = "killed"
 [[mutant]]
 id      = "domain-scalar-over-no-rows-is-null"
 file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
-find    = '''domain.Keys, width, EmptyScalar(groups, project.Projections[0].Expression));'''
-replace = '''domain.Keys, width, null);'''
+find    = '''domain.Keys, width, EmptyScalar(groups, project.Projections[0].Expression), null);'''
+replace = '''domain.Keys, width, null, null);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
 expect  = "killed"
 
