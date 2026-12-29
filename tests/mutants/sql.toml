@@ -588,6 +588,22 @@ replace = "BinOp.Divide => Expression.Divide(lv, rv),"
 tests   = "FullyQualifiedName~RandomProgramFindingsTests.NegativeZeroDivisor"
 expect  = "killed"
 
+[[mutant]]
+id      = "expr-power-of-negative-zero"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "nameof(Math.Pow))!, ExpressionCompiler.CanonicalDivisor(xd), yd);"
+replace = "nameof(Math.Pow))!, xd, yd);"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.NegativeZeroDivisor"
+expect  = "killed"
+
+[[mutant]]
+id      = "typed-expr-power-of-negative-zero"
+file    = "src/DbspNet.Sql/Expressions/TypedBuiltinScalarFunctions.cs"
+find    = "nameof(Math.Pow))!, ExpressionCompiler.CanonicalDivisor(xd), yd);"
+replace = "nameof(Math.Pow))!, xd, yd);"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.NegativeZeroDivisor"
+expect  = "killed"
+
 # #24 undone in part: SIGN(NaN) is 0 (DuckDB's answer), not NaN.
 [[mutant]]
 id      = "expr-sign-nan-is-zero"

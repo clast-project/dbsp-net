@@ -1275,9 +1275,9 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
 - **[P2]** Floating-point edge cases: NaN, ±Inf, subnormals. Done: NaN is one value, equal to
   itself and above every other value in comparisons, MIN / MAX, ORDER BY, TOP-K and GREATEST /
   LEAST (`SqlValueOrder`, Feldera's `OrderedFloat` order); DOUBLE / REAL text is Feldera's ryu
-  format. `SIGN(NaN)` is NaN (#24). A -0.0 divisor divides as +0.0, so `1 / x` is +Infinity for
-  both zeros (#23): equal values give equal results, at the cost of IEEE's signed infinity, where
-  Feldera's `fp_div` and DuckDB return -Infinity.
+  format. `SIGN(NaN)` is NaN (#24). A -0.0 divisor divides as +0.0, so `1 / x` and
+  `POWER(x, -1)` are +Infinity for both zeros (#23): equal values give equal results, at the
+  cost of IEEE's signed infinity, where Feldera's `fp_div` and DuckDB return -Infinity.
 - Decimal precision/scale overflow — **implemented** for arithmetic, casts, SUM (checked
   on the group's result, as Feldera's final cast) and ROUND / FLOOR / CEIL (a carry past the
   precision); docs/design-data-errors.md. The result type is still not widened as Calcite does
