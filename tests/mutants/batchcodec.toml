@@ -211,3 +211,30 @@ replace = '''if (previous != layout.Heap[c])'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
 expect  = "killed"
 timeout = 60
+
+[[mutant]]
+id      = "codec-repeated-rows-in-groups-accepted"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''return held == _entries ? grouped'''
+replace = '''return held <= _entries ? grouped'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-weight-overflow-escapes"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''catch (OverflowException e)'''
+replace = '''catch (OverflowException e) when (_entries < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-metadata-count-wraps"
+file    = "src/DbspNet.Core/Circuit/ExchangeFrame.cs"
+find    = '''fits != Math.Max(count, 0))'''
+replace = '''fits != (int)Math.Max(count, 0))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60

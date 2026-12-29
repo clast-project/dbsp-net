@@ -359,8 +359,27 @@ public class BatchCodecTests
         var schema = RandomSchema(rnd, rnd.Next(1, 7));
         var kinds = Kinds(schema);
         var codec = new BucketCodec(Name, Section(schema));
-        var list = ListOf(Enumerable.Range(0, rnd.Next(0, 40)).Select(_ => new Entry(RandomRow(rnd, kinds), new Z64(rnd.Next(-3, 4)))), rnd.Next(2) == 0);
-        return (codec, Encode(codec, list, list.Count));
+        var entries = Enumerable.Range(0, rnd.Next(0, 40)).Select(_ => new Entry(RandomRow(rnd, kinds), new Z64(rnd.Next(-3, 4)))).ToList();
+        var bucket = BucketOf((BucketKind)rnd.Next((int)BucketKind.List, (int)BucketKind.Grouped + 1), entries);
+        return (codec, Encode(codec, bucket, bucket.Count));
+    }
+
+    private static Bucket BucketOf(BucketKind kind, List<Entry> entries)
+    {
+        var set = new ZSetBuilder<StructuralRow, Z64>();
+        var groups = new IndexedZSetBuilder<StructuralRow, StructuralRow, Z64>();
+        foreach (var (row, weight) in entries)
+        {
+            set.Add(row, weight);
+            groups.Add(KeyOf(row), row, weight);
+        }
+
+        return kind switch
+        {
+            BucketKind.Set => new ExchangeBuckets.SetBucket<StructuralRow, Z64>(set.Build()),
+            BucketKind.Grouped => new GroupedBucket<StructuralRow, StructuralRow, Z64>(groups.Build(), entries.Count),
+            _ => ListOf(entries, kind == BucketKind.Chunked),
+        };
     }
 
     private static void Reseal(byte[] frame) =>
@@ -546,12 +565,44 @@ public class BatchCodecTests
         // Another plan's rows, a column's name apart.
         var renamed = new Schema([Simple[0], new SchemaColumn("t", Simple[1].Type)]);
         AssertRefused(() => new BucketCodec(Name, Section(renamed)).NewDecoder().Add(frames[0]));
+    }
 
-        // A set that repeats a row is not a set: here a list's frame, relabelled.
-        var twice = Encode(codec, ListOf([new(SimpleRow(1), Z64.One), new(SimpleRow(1), Z64.One)], false), 2);
-        twice[0][48] = (byte)BucketKind.Set;
-        Reseal(twice[0]);
-        AssertRefused(() => Decode(codec, twice, out _));
+    // No managed set or grouped set holds a row twice, whether or not the weights' sum fits a weight: here a list's frame,
+    // relabelled.
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(1, -1)]
+    [InlineData(long.MaxValue, 1)]
+    [InlineData(long.MinValue, -1)]
+    public void A_set_that_repeats_a_row_is_refused(long first, long second)
+    {
+        var codec = new BucketCodec(Name, Section(Simple));
+        foreach (var kind in new[] { BucketKind.Set, BucketKind.Grouped })
+        {
+            var twice = Encode(codec, ListOf([new(SimpleRow(1), new Z64(first)), new(SimpleRow(1), new Z64(second))], false), 2);
+            twice[0][48] = (byte)kind;
+            Reseal(twice[0]);
+            AssertRefused(() => Decode(codec, twice, out _));
+        }
+    }
+
+    [Theory]
+    [InlineData(1L << 60)] // 16 times it is 2^64, which wraps to the 0 bytes that are there
+    [InlineData((1L << 60) + 1)]
+    [InlineData(long.MaxValue)]
+    [InlineData(1)]
+    [InlineData(-2)]
+    [InlineData(long.MinValue)]
+    public void A_completion_with_a_wrong_metadata_count_is_refused(long count)
+    {
+        foreach (var metadata in new Int128[]?[] { null, [], [7, 8] })
+        {
+            using var frame = new ExchangeCompletion(1, 2, metadata).Encode();
+            var bad = frame.Memory.ToArray();
+            BinaryPrimitives.WriteInt64LittleEndian(bad.AsSpan(ExchangeFrames.HeaderBytes + 16), count);
+            Reseal(bad);
+            AssertRefused(() => ExchangeCompletion.Decode(Name, bad));
+        }
     }
 
     [Fact]

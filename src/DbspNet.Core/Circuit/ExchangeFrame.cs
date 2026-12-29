@@ -237,7 +237,8 @@ internal readonly record struct ExchangeCompletion(long Batches, long Rows, Int1
 
         var p = payload.Span;
         var count = p.Length < FixedBytes ? -2 : BinaryPrimitives.ReadInt64LittleEndian(p[16..]);
-        if (count < -1 || p.Length - FixedBytes != Math.Max(count, 0) * 16)
+        var (fits, over) = Math.DivRem(p.Length - FixedBytes, 16); // not count * 16, which a wrong count overflows
+        if (count < -1 || over != 0 || fits != Math.Max(count, 0))
         {
             throw new ExchangeFrameException(exchange, "a completion's length does not fit its metadata");
         }

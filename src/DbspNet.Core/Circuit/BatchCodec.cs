@@ -465,6 +465,20 @@ internal sealed class SectionCodec(string exchange, params SectionFormat[] secti
 
         public IReadOnlyList<KeyValuePair<StructuralRow, Z64>>? Build()
         {
+            try
+            {
+                return BuildCore();
+            }
+            catch (OverflowException e)
+            {
+                // Only a repeated row's weights are summed here: no managed bucket sends one, and a spilled bucket's runs
+                // may, but not past what its builder can hold.
+                throw new ExchangeFrameException(_exchange, "a repeated row's weights sum past what a weight holds", e);
+            }
+        }
+
+        private IReadOnlyList<KeyValuePair<StructuralRow, Z64>>? BuildCore()
+        {
             switch (_kind)
             {
                 case BucketKind.None:
@@ -478,7 +492,10 @@ internal sealed class SectionCodec(string exchange, params SectionFormat[] secti
                     return _spilled || set.Count == _entries ? new ExchangeBuckets.SetBucket<StructuralRow, Z64>(set)
                         : throw new ExchangeFrameException(_exchange, $"a set of {_entries} rows holds {set.Count} different ones");
                 default:
-                    return new GroupedBucket<StructuralRow, StructuralRow, Z64>(_groups!.Build(), _count);
+                    var grouped = new GroupedBucket<StructuralRow, StructuralRow, Z64>(_groups!.Build(), _count);
+                    var held = _spilled ? _entries : Entries(grouped);
+                    return held == _entries ? grouped
+                        : throw new ExchangeFrameException(_exchange, $"a grouped set of {_entries} rows holds {held} different ones");
             }
         }
     }
