@@ -256,3 +256,12 @@ replace = '''section.Parts, partial: false);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
 expect  = "killed"
 timeout = 60
+
+[[mutant]]
+id      = "codec-grouped-count-not-checked"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''kind == BucketKind.Grouped ? entries > count :'''
+replace = '''kind == BucketKind.Grouped ? entries < 0 :'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60

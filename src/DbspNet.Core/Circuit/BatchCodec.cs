@@ -368,7 +368,7 @@ internal sealed class SectionCodec(string exchange, params SectionFormat[] secti
                     || count is < 0 or > int.MaxValue
                     || (spilled && kind is not (BucketKind.Set or BucketKind.Grouped))
                     || (kind == BucketKind.None && (entries | count) != 0)
-                    || (!spilled && kind != BucketKind.Grouped && entries != count))
+                    || (!spilled && (kind == BucketKind.Grouped ? entries > count : entries != count))) // grouping only merges rows
                 {
                     throw Refused("it does not describe a batch this engine sends");
                 }

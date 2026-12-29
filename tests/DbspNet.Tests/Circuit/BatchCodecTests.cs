@@ -654,6 +654,27 @@ public class BatchCodecTests
         }
     }
 
+    // Grouping merges rows, so a grouped set can hold fewer than its split counted, never more.
+    [Theory]
+    [InlineData(2, false)]
+    [InlineData(1, true)]
+    [InlineData(0, true)]
+    public void A_grouped_set_of_more_rows_than_were_counted_is_refused(int count, bool refused)
+    {
+        var codec = new BucketCodec(Name, Section(Simple));
+        var frames = Encode(codec, BucketOf(BucketKind.Grouped, [new(SimpleRow(1), Z64.One), new(SimpleRow(2), Z64.One)]), 2);
+        BinaryPrimitives.WriteInt64LittleEndian(frames[0].AsSpan(64), count);
+        Reseal(frames[0]);
+        if (refused)
+        {
+            AssertRefused(() => codec.NewDecoder().Add(frames[0]));
+        }
+        else
+        {
+            Assert.Equal(count, Decode(codec, frames, out _).Count);
+        }
+    }
+
     [Theory]
     [InlineData(1L << 60)] // 16 times it is 2^64, which wraps to the 0 bytes that are there
     [InlineData((1L << 60) + 1)]
