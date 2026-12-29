@@ -1303,10 +1303,10 @@ it must be able to remove an abandoned worker from. `ParallelCircuit.Abort` and 
 exchange waits for the outside yet, so `WaitPointTests` uses an operator that waits at a gate the test opens.
 
 Gates, against main (327f9f53): `w1profile` B/ev is identical on all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9,
-q12, q18, q19 and q20, has the same digests, and B/ev within 0.1% but for two: q3 at W=4 (47.3 and 47.2, one unit of the last printed
-digit) and q4 at W=12, which ranges over 1276.3–1280.4 on both arms (medians of 6 runs: 1279.4 on main, 1276.7 with the change).
-TPC-DI batch 1 (SF=3, W=12, 6 interleaved runs per arm, native macOS) has a median drain of 6.54 s on main and 6.56 s with the
-change, and allocates 30.07 and 30.06 GiB. The mutants are in `tests/mutants/waits.toml`.
+q12, q18, q19 and q20, has the same digests, and B/ev within 0.2%. q4 at W=12 read up to 0.3% either way when it ran after other cases in one
+process; in a process of its own it is 1281.82 on both arms (means of 24 runs each). TPC-DI batch 1 (SF=3, W=12, 6 interleaved
+runs per arm, native macOS) has a median drain of 6.72 s on main and 6.66 s with the change, and allocates 30.07 GiB on both.
+The mutants are in `tests/mutants/waits.toml`.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into
