@@ -404,7 +404,8 @@ public sealed class ParallelCircuit : IDisposable
     /// <summary>
     /// Fail this circuit because of something outside it (another process of the cluster failed the tick,
     /// docs/design-distributed.md, D10): poison it, and release every worker that waits. A tick that <see cref="RunTick"/> has
-    /// not yet reported done throws <paramref name="reason"/>, even if its workers all finish. The first reason stands. From any thread; nothing after
+    /// not yet reported done, or a data-parallel job in progress, throws <paramref name="reason"/>, even if its workers all
+    /// finish. The first reason stands. From any thread; nothing after
     /// <see cref="Dispose"/>.
     /// </summary>
     internal void Abort(Exception reason)
@@ -486,12 +487,17 @@ public sealed class ParallelCircuit : IDisposable
 
         // Every worker got through, but the tick failed elsewhere: it must not be reported done. Read last, so that an
         // abort during the fold counts too.
+        ThrowIfAborted("The parallel circuit was aborted from outside during a step.");
+        return done;
+    }
+
+    // For the end of whatever an abort must not let succeed. A worker's own fault has been thrown by then.
+    private void ThrowIfAborted(string message)
+    {
         if (Volatile.Read(ref _aborted) is { } reason)
         {
-            throw new AggregateException("The parallel circuit was aborted from outside during a step.", reason);
+            throw new AggregateException(message, reason);
         }
-
-        return done;
     }
 
     /// <summary>Bring this process's replicas to the start of <paramref name="go"/>'s tick: the last boundary's result, if
@@ -603,12 +609,15 @@ public sealed class ParallelCircuit : IDisposable
                 _fault = e;
                 throw;
             }
-
-            return;
+        }
+        else
+        {
+            Dispatch(worker => job(worker, _phaseSync!));
+            ThrowOnFailures("One or more workers threw while running a data-parallel job.", MemoryBudgetPhase.DataParallelJob);
         }
 
-        Dispatch(worker => job(worker, _phaseSync!));
-        ThrowOnFailures("One or more workers threw while running a data-parallel job.", MemoryBudgetPhase.DataParallelJob);
+        // A job that never waits does not see the abort.
+        ThrowIfAborted("The parallel circuit was aborted from outside during a data-parallel job.");
     }
 
     /// <summary>

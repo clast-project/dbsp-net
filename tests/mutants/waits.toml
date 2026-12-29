@@ -143,3 +143,33 @@ replace = '''EnterWait(state, point);
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
 expect  = "killed"
 timeout = 60
+
+[[mutant]]
+id      = "abort-job-reported-done"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''        ThrowIfAborted("The parallel circuit was aborted from outside during a data-parallel job.");'''
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "abort-inline-job-reported-done"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''                _fault = e;
+                throw;
+            }
+        }
+        else
+        {'''
+replace = '''                _fault = e;
+                throw;
+            }
+
+            return;
+        }
+        else
+        {'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60

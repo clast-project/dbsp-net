@@ -283,6 +283,31 @@ public sealed class WaitPointTests : IDisposable
         Assert.Same(reason, pc.Fault);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void AnAbortDuringAJobThatNeverWaits_FailsTheJob(int workers)
+    {
+        using var pc = ParallelCircuit.Build(workers, _ => { });
+        var reason = new InvalidOperationException("elsewhere");
+        var e = Assert.Throws<AggregateException>(() => pc.RunDataParallel((_, _) => pc.Abort(reason)));
+        Assert.Same(reason, Assert.Single(e.InnerExceptions));
+        Assert.Same(reason, pc.Fault);
+        Assert.Throws<DbspPoisonedException>(() => pc.RunDataParallel((_, _) => { }));
+
+        // A worker's own fault comes first here too.
+        using var faulty = ParallelCircuit.Build(workers, _ => { });
+        var own = Assert.ThrowsAny<Exception>(() => faulty.RunDataParallel((w, _) =>
+        {
+            faulty.Abort(reason);
+            if (w == 0)
+            {
+                throw new FormatException("its own");
+            }
+        }));
+        Assert.IsType<FormatException>(own is AggregateException all ? Assert.Single(all.InnerExceptions) : own);
+    }
+
     [Fact]
     public async Task AWorkersOwnFault_IsReportedRatherThanTheAbort()
     {
