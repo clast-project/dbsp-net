@@ -158,16 +158,19 @@ public sealed class RandomProgramFindingsTests
     /// DOUBLE and REAL division followed IEEE, so <c>1 / x</c> was -Infinity for -0.0 and +Infinity for
     /// 0.0. The two are one value under row equality and a Z-set keeps whichever it saw first, so the
     /// batch oracle (whose table held (1, -0.0) twice) and the incremental program (each tick divided on
-    /// its own) disagreed, as CAST did before the test above. A -0.0 divisor now divides as +0.0 (#23).
+    /// its own) disagreed, as CAST did before the test above. A -0.0 divisor now divides as +0.0 (#23), also
+    /// where POWER divides: with a negative exponent.
     /// </summary>
     [Theory]
     [InlineData("1e0 / x")]
     [InlineData("CAST(-2 AS REAL) / CAST(x AS REAL)")]
+    [InlineData("POWER(x, -1)")]
+    [InlineData("POWER(x, -3e0)")]
     public void NegativeZeroDivisor_DividesAsZero_SoTheQuotientIsTheSameForEqualValues(string expression)
     {
         string[] ddl = ["CREATE TABLE a (k INT, x DOUBLE)"];
         var sql = $"SELECT k, {expression} AS e FROM a";
-        var isDouble = expression.StartsWith("1e0", StringComparison.Ordinal);
+        var isDouble = !expression.Contains("REAL", StringComparison.Ordinal);
         var inf = isDouble ? "dInfinity" : "f-Infinity";
         var results = RunAll(ddl, sql, "a", [([1, -0.0], 1), ([1, 0.0], 1)]);
         Assert.Equal(isDouble, results.ContainsKey("typed")); // the typed compiler takes no REAL cast

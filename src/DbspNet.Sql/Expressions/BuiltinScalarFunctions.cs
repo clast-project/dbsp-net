@@ -1111,13 +1111,13 @@ internal static class BuiltinScalarFunctions
 
     private static Expression BuildPowerOver(Expression x, Expression y, SqlType xType, SqlType yType)
     {
-        // Both operands widen to double; Math.Pow returns double.
+        // Both operands widen to double; Math.Pow returns double. A negative exponent divides by x.
         var isNull = Expression.OrElse(
             Expression.Equal(x, NullObject),
             Expression.Equal(y, NullObject));
         var xd = Expression.Convert(Expression.Convert(x, ClrOf(xType)), typeof(double));
         var yd = Expression.Convert(Expression.Convert(y, ClrOf(yType)), typeof(double));
-        var call = Expression.Call(typeof(Math).GetMethod(nameof(Math.Pow))!, xd, yd);
+        var call = Expression.Call(typeof(Math).GetMethod(nameof(Math.Pow))!, ExpressionCompiler.CanonicalDivisor(xd), yd);
         return Expression.Condition(isNull, NullObject, Expression.Convert(call, typeof(object)));
     }
 

@@ -454,12 +454,12 @@ internal static class TypedBuiltinScalarFunctions
     internal static Expression BuildPower(Expression x, Expression y)
     {
         // Both widen to double inside the propagate closure; result
-        // is Nullable<double> iff either operand is nullable.
+        // is Nullable<double> iff either operand is nullable. A negative exponent divides by x.
         return TypedExpressionCompiler.PropagateBinary(x, y, (xv, yv) =>
         {
             var xd = xv.Type == typeof(double) ? xv : Expression.Convert(xv, typeof(double));
             var yd = yv.Type == typeof(double) ? yv : Expression.Convert(yv, typeof(double));
-            return Expression.Call(typeof(Math).GetMethod(nameof(Math.Pow))!, xd, yd);
+            return Expression.Call(typeof(Math).GetMethod(nameof(Math.Pow))!, ExpressionCompiler.CanonicalDivisor(xd), yd);
         });
     }
 
