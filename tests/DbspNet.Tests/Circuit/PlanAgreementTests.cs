@@ -1,0 +1,447 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+// The groups of a cluster compare what they compiled before the first tick (docs/design-distributed.md, D13). Required:
+//   1. every kind of difference is refused, alone, before any tick, and the message names it and both groups;
+//   2. every compile option and every switch a thread or an async context can override is compared, and a new one that is
+//      neither compared nor exempt with a reason fails here.
+using System.Reflection;
+using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
+using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Linear;
+using DbspNet.Core.Operators.Stateful;
+using DbspNet.Core.Operators.Stateful.Spine;
+using DbspNet.Persistence.Blocks;
+using DbspNet.Sql.Compiler;
+using DbspNet.Sql.Plan;
+using DbspNet.Sql.TypeSystem;
+using Xunit;
+
+namespace DbspNet.Tests.Circuit;
+
+public class PlanAgreementTests
+{
+    private const string Count = "SELECT k, COUNT(*) AS n FROM t GROUP BY k";
+
+    private static GroupExchanges Exchanges(ClusterPlacement placement, int group, InMemoryNetwork network) =>
+        new(placement, group, network.Connect(group));
+
+    // Two groups, "0|1" unless said otherwise. What Admit says, in every group; and no group runs a tick after it.
+    private static string Refused(Func<ExecutionShape, int, ParallelCircuit> build, params ClusterPlacement[] placements)
+    {
+        var network = new InMemoryNetwork(4);
+        var circuits = new List<ParallelCircuit>();
+        try
+        {
+            for (var g = 0; g < 2; g++)
+            {
+                var (group, p) = (g, placements.Length == 0 ? new ClusterPlacement([0], [1]) : placements[g]);
+                circuits.Add(build(p.Shape(g, () => Exchanges(p, group, network)), g));
+            }
+
+            var signatures = circuits.Select(c => c.Signature()).ToArray();
+            var messages = circuits.Select(c => Assert.Throws<PlanDisagreementException>(() => c.Admit(signatures)).Message).ToArray();
+            Assert.Equal(messages[0], messages[1]);
+            Assert.All(circuits, c =>
+            {
+                var e = Assert.Throws<InvalidOperationException>(() => c.RunTick(new TickGo(1, long.MinValue, default)));
+                Assert.Contains("have not agreed", e.Message, StringComparison.Ordinal);
+                Assert.Equal(0, c.TickCount);
+            });
+            Assert.Equal(0, network.Messages);
+            return messages[0];
+        }
+        finally
+        {
+            circuits.ForEach(c => c.Dispose());
+        }
+    }
+
+    private static string RefusedSql(Func<ExecutionShape, int, ParallelCompiledProgram> compile) => Refused((shape, g) => compile(shape, g).Circuit);
+
+    private static ParallelCompiledProgram Compile(ExecutionShape shape, CompileOptions? options = null, SqlDialect dialect = SqlDialect.Default,
+        NullCollation nulls = NullCollation.High, bool coercion = false)
+    {
+        Assert.True(SqlProgram.TryCompileParallel(
+            [.. ClusterTests.Tables, $"CREATE VIEW q AS {Count}"], new HashSet<string> { "q" }, shape, out var p, options: options,
+            numericStringCoercion: coercion, nullCollation: nulls, dialect: dialect));
+        return p!;
+    }
+
+    // ---- one kind at a time ----
+
+    [Fact]
+    public void AnotherIncarnation_IsNamed()
+    {
+        var message = RefusedSql((shape, g) =>
+        {
+            var p = ClusterTests.Compile(shape, Count);
+            if (g == 0)
+            {
+                return p;
+            }
+
+            using (p)
+            {
+                return p.Rebuild!();
+            }
+        });
+        Assert.EndsWith("cluster incarnation: 1 in group 0, 2 in group 1", message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AnotherWorkerCountOrPlacement_IsNamed()
+    {
+        ParallelCircuit Build(ExecutionShape shape, int g) => ClusterTests.Compile(shape, Count).Circuit;
+        Assert.EndsWith(
+            "cluster workers: 2 in group 0, 3 in group 1",
+            Refused(Build, new ClusterPlacement([0], [1]), new ClusterPlacement([0], [1, 2])), StringComparison.Ordinal);
+        Assert.EndsWith(
+            "cluster placement: [0] [1,2] in group 0, [0,1] [2] in group 1",
+            Refused(Build, new ClusterPlacement([0], [1, 2]), new ClusterPlacement([0, 1], [2])), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AGroupThatIsMissingOrInAnotherPlace_IsRefused()
+    {
+        var network = new InMemoryNetwork(2);
+        var placement = new ClusterPlacement([0], [1]);
+        var circuits = Enumerable.Range(0, 2).Select(g => ClusterTests.Compile(placement.Shape(g, () => Exchanges(placement, g, network)), Count).Circuit).ToArray();
+        var all = circuits.Select(c => c.Signature()).ToArray();
+        Assert.Contains("1 groups came", Assert.Throws<PlanDisagreementException>(() => circuits[0].Admit(all[..1])).Message, StringComparison.Ordinal);
+        Assert.Contains("given as group 0's", Assert.Throws<PlanDisagreementException>(() => circuits[0].Admit([all[1], all[0]])).Message, StringComparison.Ordinal);
+        circuits[0].Admit(all);
+        Assert.Throws<InvalidOperationException>(() => circuits[0].Admit(all)); // once
+        Array.ForEach(circuits, c => c.Dispose());
+    }
+
+    [Fact]
+    public void AnotherPartitionFunctionOrPlan_IsNamed()
+    {
+        Assert.Contains("plan partition function: ", RefusedSql((shape, g) =>
+        {
+            var p = ClusterTests.Compile(shape, Count);
+            p.Circuit.PartitionFingerprint += g;
+            return p;
+        }), StringComparison.Ordinal);
+
+        // The same operators and exchanges: only the plan's fingerprint shows it.
+        Assert.Contains("plan fingerprint: ", RefusedSql((shape, g) =>
+            ClusterTests.Compile(shape, $"SELECT k, COUNT(*) AS n FROM t WHERE v > {g} GROUP BY k")), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AnotherResolveOption_IsNamed()
+    {
+        Assert.Contains("resolve option dialect: Default in group 0, Feldera in group 1",
+            RefusedSql((shape, g) => Compile(shape, dialect: g == 0 ? SqlDialect.Default : SqlDialect.Feldera)), StringComparison.Ordinal);
+        Assert.Contains("resolve option nullCollation: High in group 0, Low in group 1",
+            RefusedSql((shape, g) => Compile(shape, nulls: g == 0 ? NullCollation.High : NullCollation.Low)), StringComparison.Ordinal);
+        Assert.Contains("resolve option numericStringCoercion: False in group 0, True in group 1",
+            RefusedSql((shape, g) => Compile(shape, coercion: g == 1)), StringComparison.Ordinal);
+    }
+
+    /// <summary>The operators are the same with either value, and the groups would take different exchanges in one tick.</summary>
+    [Fact]
+    public void AnotherRangeRankThreshold_IsNamed()
+    {
+        var saved = RangeRankMode.MinRows;
+        try
+        {
+            var message = RefusedSql((shape, g) =>
+            {
+                RangeRankMode.MinRows = g == 0 ? 20 : 30;
+                return ClusterTests.Compile(shape, "SELECT k, RANK() OVER (ORDER BY v, k) AS r FROM t");
+            });
+            Assert.EndsWith("compile switch range rank min rows: 20 in group 0, 30 in group 1", message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            RangeRankMode.MinRows = saved;
+        }
+    }
+
+    // Circuits built by hand have no plan, so what differs is the circuit.
+    private static Stream<ZSet<StructuralRow, Z64>> Input(CircuitBuilder b, params SqlType[] types)
+    {
+        var (_, s) = b.ZSetInput<StructuralRow, Z64>();
+        s.RowFormat = ExchangeRowFormat.Of(new Schema([.. types.Select((t, i) => new SchemaColumn("c" + i, t))]));
+        return s;
+    }
+
+    private static string RefusedByHand(Action<CircuitBuilder, int> build) =>
+        Refused((shape, g) => ParallelCircuit.Build(shape, b => build(b, g)));
+
+    [Fact]
+    public void AnotherCollective_IsNamed()
+    {
+        // A sum in one group where the other has a maximum, then one that only one group has.
+        Assert.Contains("step-boundary collective 0: Max in group 0, Sum in group 1", RefusedByHand((b, g) =>
+        {
+            if (g == 0)
+            {
+                Watermark(b);
+            }
+            else
+            {
+                b.JoinGlobalSum(static () => 0);
+            }
+        }), StringComparison.Ordinal);
+        Assert.Contains("step-boundary collective 0 (Sum) in group 0, where group 1 has nothing more", RefusedByHand((b, g) =>
+        {
+            if (g == 0)
+            {
+                b.JoinGlobalSum(static () => 0);
+            }
+        }), StringComparison.Ordinal);
+
+        static void Watermark(CircuitBuilder b) => b.JoinGlobalMax(new Participant());
+    }
+
+    private sealed class Participant : IGlobalMaxParticipant
+    {
+        public bool TryGetLocalMax(out long max)
+        {
+            max = 0;
+            return false;
+        }
+
+        public void AdoptGlobalMax(long max)
+        {
+        }
+    }
+
+    [Fact]
+    public void AnotherExchange_IsNamed()
+    {
+        var integer = new SqlIntegerType(false);
+        var order = RefusedByHand((b, g) =>
+        {
+            var s = Input(b, integer);
+            _ = g == 0 ? b.Exchange(s, static r => 0) : b.BroadcastExchange(s);
+            _ = g == 0 ? b.BroadcastExchange(s) : b.Exchange(s, static r => 0);
+        });
+        Assert.Contains("exchange 0 (exchange)", order, StringComparison.Ordinal);
+        Assert.Contains("exchange 0 (broadcast)", order, StringComparison.Ordinal);
+
+        Assert.Contains("exchange 1 (exchange)", RefusedByHand((b, g) =>
+        {
+            var s = b.Exchange(Input(b, integer), static r => 0);
+            if (g == 1)
+            {
+                s.RowFormat = ExchangeRowFormat.Of(new Schema([new SchemaColumn("c0", integer)]));
+                b.Exchange(s, static r => 0);
+            }
+        }), StringComparison.Ordinal);
+
+        Assert.Contains("exchange 0 (exchange): view one", RefusedByHand((b, g) =>
+        {
+            b.BuildLabel = g == 0 ? "one" : "two";
+            b.Exchange(Input(b, integer), static r => 0);
+        }), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AnotherPayload_IsNamed()
+    {
+        static string Types(SqlType a, SqlType b) => RefusedByHand((builder, g) => builder.Exchange(Input(builder, g == 0 ? a : b), static r => 0));
+        Assert.Contains("exchange 0 (exchange): ", Types(new SqlIntegerType(false), new SqlBigintType(false)), StringComparison.Ordinal);
+
+        // The frames say nothing of the scale: the rows would be read, and be wrong.
+        var scale = Types(new SqlDecimalType(12, 2, false), new SqlDecimalType(12, 3, false));
+        Assert.Contains("decimal scales 2 in group 0", scale, StringComparison.Ordinal);
+        Assert.Contains("decimal scales 3 in group 1", scale, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AnotherOperator_IsNamed()
+    {
+        var message = RefusedByHand((b, g) =>
+        {
+            var s = Input(b, new SqlIntegerType(false));
+            if (g == 0)
+            {
+                b.Filter(s, static r => true);
+            }
+            else
+            {
+                b.Distinct(s);
+            }
+        });
+        Assert.Contains("operator 0: ", message, StringComparison.Ordinal);
+        Assert.Contains("DistinctOp", message, StringComparison.Ordinal);
+        Assert.Contains("operator 1 (", RefusedByHand((b, g) =>
+        {
+            var s = Input(b, new SqlIntegerType(false));
+            for (var i = 0; i <= g; i++)
+            {
+                b.Distinct(s);
+            }
+        }), StringComparison.Ordinal);
+    }
+
+    /// <summary>With several groups, the earliest difference of any of them, not the first group's that has one.</summary>
+    [Fact]
+    public void TheFirstDifference_IsTheEarliestOfAnyGroup()
+    {
+        static PlanSignature Of(int group, string plan, string op) => new(group, [new("plan", "fingerprint", plan), new("operator", "0", op)]);
+        Assert.Null(PlanSignature.Difference([Of(0, "a", "x"), Of(1, "a", "x"), Of(2, "a", "x")]));
+        Assert.Equal("plan fingerprint: a in group 0, b in group 2", PlanSignature.Difference([Of(0, "a", "x"), Of(1, "a", "y"), Of(2, "b", "z")]));
+        Assert.Equal("operator 0: x in group 0, y in group 1", PlanSignature.Difference([Of(0, "a", "x"), Of(1, "a", "y"), Of(2, "a", "z")]));
+
+        // A long value is cut to where it differs.
+        var same = new string('s', 5000);
+        var cut = PlanSignature.Difference([Of(0, same + "1", "x"), Of(1, same + "2", "x")])!;
+        Assert.True(cut.Length < 300);
+        Assert.Contains("s1 in group 0", cut, StringComparison.Ordinal);
+        Assert.Contains("s2 in group 1", cut, StringComparison.Ordinal);
+    }
+
+    // ---- options and switches ----
+
+    /// <summary>Every option changes what is compared.</summary>
+    [Fact]
+    public void EveryCompileOption_IsCompared()
+    {
+        var plain = CompileSettings.InForce(new CompileOptions());
+        foreach (var property in typeof(CompileOptions).GetProperties(BindingFlags.Instance | BindingFlags.Public))
+        {
+            var options = new CompileOptions();
+            property.SetValue(options, property.PropertyType == typeof(ICompactionStrategy) ? new TieredCompactionStrategy(7)
+                : property.PropertyType == typeof(IReadOnlyDictionary<string, long>) ? new Dictionary<string, long> { ["t"] = 5 }
+                : property.Name == nameof(CompileOptions.IngestErrors) ? options.ResolvedIngestErrors == IngestErrorPolicy.Reject ? IngestErrorPolicy.Quarantine : IngestErrorPolicy.Reject
+                : Another(property.PropertyType, property.GetValue(options)));
+            var difference = PlanSignature.Difference([new(0, plain), new(1, CompileSettings.InForce(options))]);
+            Assert.True(difference?.StartsWith($"compile option {property.Name}: ", StringComparison.Ordinal), $"{property.Name}: {difference ?? "is not compared"}");
+        }
+
+        Assert.NotNull(PlanSignature.Difference(
+            [new(0, CompileSettings.InForce(new() { Compaction = new TieredCompactionStrategy(4) })), new(1, CompileSettings.InForce(new() { Compaction = new TieredCompactionStrategy(7) }))]));
+        Assert.Null(PlanSignature.Difference(
+            [new(0, CompileSettings.InForce(new() { RelationRowCounts = new Dictionary<string, long> { ["a"] = 1, ["b"] = 2 } })),
+                new(1, CompileSettings.InForce(new() { RelationRowCounts = new Dictionary<string, long> { ["b"] = 2, ["a"] = 1 } }))]));
+    }
+
+    private static object Another(Type type, object? value)
+    {
+        type = Nullable.GetUnderlyingType(type) ?? type;
+        return type == typeof(bool) ? !(value as bool? ?? false)
+            : type == typeof(int) ? (value as int? ?? 0) + 7
+            : type == typeof(long) ? (value as long? ?? 0) + 7
+            : type.IsEnum ? Enum.GetValues(type).Cast<object>().First(v => !v.Equals(value))
+            : throw new NotSupportedException($"say here how to change a {type}");
+    }
+
+    // Fields that a group need not share, by why.
+    private static readonly Dictionary<string, string[]> Exempt = new()
+    {
+        ["set by the resolve from arguments, which are compared (CompileSettings.Resolve)"] =
+            ["NullCollationMode._collation", "NumericStringCoercionMode._enabled", "SqlDialectMode._dialect"],
+        ["set by the compile from an option, which is compared"] = ["SpineStagingConfig.Capacity", "IngestErrorPolicyMode.Override"],
+        ["a buffer or an object kept for reuse"] =
+        [
+            "Utf8TextBuffer.t_free", "TypedSqlMinMaxCompactAggregator`2.s_scratch", "JoinedRowView._cached", "ExchangeCapture.t_buffer",
+            "BlockCompression.t_compressor", "BlockCompression.t_compressorLevel", "BlockCompression.t_decompressor",
+        ],
+        ["a count or a record that only a test or a diagnostic reads"] =
+        [
+            "HotKeySplitMode.LastHotKey", "TypedPlanCompiler.MonomorphizedWindowOrderKeyCount", "TypedPlanCompiler.MonomorphizedTopKOrderKeyCount",
+            "BlockedGroups.ThreadProbes", "TraceBlock.ThreadValueHashComputes", "StepSpillProfile.CurrentOp", "StepSpillProfile._childTicks",
+            "StepSpillProfile._childBytes", "AllocCensus._log", "AllocCensus._counters", "AllocCensus._currentOpPlusOne",
+            "StepProfiler._operator", "StateAttribution.ForceCapture",
+        ],
+        ["where this thread is in a step"] =
+        [
+            "BlockAccess._maintenance", "PressureRelief._current", "StreamRelease._currentOp", "StreamRelease._firstTick", "WorkerProgress._current",
+            "StepFaults._circuit", "StepFaults._op", "RunSpiller._sweeping",
+        ],
+        ["this process's own memory and files: when it freezes, spills or reads back, which changes no row"] =
+        [
+            "CgroupMemory.DirectoryOverride", "ColdPromotion.Override", "BlockedIndexedTrace.CanonicalFreezeOverride", "MemoryPressure.Override",
+            "SpillSettings.WindowWriteBackOverride", "SpillSettings.SpillSuppressedHere", "BlockCompression.t_override",
+        ],
+        ["checkpoints, which a group refuses, and the reading of older ones"] =
+        [
+            "EarlierPlans.Added", "EngineStamp.Override", "OperationMarkers.LogOverride", "CheckpointCleanup.Override", "ViewArrow.BatchOverride",
+            "ViewArrow.RefuseAt", "ViewArrow.OutOfMemoryAt", "ViewArrow.NativeOverride", "MigrationRead.Scope", "RunCheckpoint.CompactionOverride",
+            "ThisRelease.Override", "StateLayout.Override",
+        ],
+    };
+
+    private static IEnumerable<FieldInfo> PerContextFields() =>
+        new[] { typeof(ParallelCircuit).Assembly, typeof(SqlProgram).Assembly, typeof(ExchangeRowFormat).Assembly }
+            .SelectMany(a => a.GetTypes())
+            .SelectMany(t => t.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+            .Where(f => f.IsDefined(typeof(ThreadStaticAttribute))
+                || (f.FieldType.IsGenericType && f.FieldType.GetGenericTypeDefinition() is var g && (g == typeof(AsyncLocal<>) || g == typeof(ThreadLocal<>))));
+
+    private static string Name(FieldInfo f) => $"{f.DeclaringType!.Name}.{f.Name}";
+
+    /// <summary>A switch that one thread can set differently is one that one group can. Whoever adds one says here whether
+    /// groups must agree on it: in <see cref="CompileSettings.Switches"/>, or in <see cref="Exempt"/> with the reason.</summary>
+    [Fact]
+    public void EverySwitchOfAThread_IsComparedOrExempt()
+    {
+        var fields = PerContextFields().Select(Name).ToList();
+        var known = CompileSettings.Switches.SelectMany(s => s.Fields).Concat(Exempt.Values.SelectMany(e => e)).ToList();
+        Assert.Equal([], known.GroupBy(k => k).Where(g => g.Count() > 1).Select(g => g.Key));
+        Assert.Equal([], fields.Except(known));
+        Assert.Equal([], known.Except(fields)); // and none that is gone
+        Assert.Equal(fields.Count, fields.Distinct().Count());
+    }
+
+    /// <summary>Each switch, set to another value than the one in force, is the difference that is named.</summary>
+    [Fact]
+    public void EverySwitchThatIsCompared_ChangesWhatIsCompared()
+    {
+        var fields = PerContextFields().ToDictionary(Name);
+        foreach (var s in CompileSettings.Switches)
+        {
+            foreach (var field in s.Fields.Select(f => fields[f]))
+            {
+                var before = CompileSettings.InForce(CompileOptions.Default);
+                IReadOnlyList<PlanFact> after;
+                if (field.IsDefined(typeof(ThreadStaticAttribute)))
+                {
+                    var saved = field.GetValue(null);
+                    try
+                    {
+                        // A null means the default, which is what is in force: change that.
+                        var inForce = s.Value();
+                        var type = Nullable.GetUnderlyingType(field.FieldType) ?? field.FieldType;
+                        field.SetValue(null, Another(type, saved ?? (inForce?.GetType() == type ? inForce : null)));
+                        after = CompileSettings.InForce(CompileOptions.Default);
+                    }
+                    finally
+                    {
+                        field.SetValue(null, saved);
+                    }
+                }
+                else
+                {
+                    using var scope = Override(Name(field));
+                    after = CompileSettings.InForce(CompileOptions.Default);
+                }
+
+                var difference = PlanSignature.Difference([new(0, before), new(1, after)]);
+
+                // Signed inputs turn others off too, so they come first.
+                Assert.True(difference?.StartsWith($"compile switch {s.Name}: ", StringComparison.Ordinal), $"{Name(field)}: {difference ?? "is not compared"}");
+            }
+        }
+    }
+
+    // The AsyncLocal ones, through their own scopes.
+    private static IDisposable Override(string field) => field switch
+    {
+        "StructuralKeyColumns.ProbeOverride" => StructuralKeyColumns.UseProbe(!StructuralKeyColumns.ProbeEnabled),
+        "TraceBlocksMode.Override" => Core.Operators.Stateful.Blocks.TraceBlocksMode.Use(
+            !Core.Operators.Stateful.Blocks.TraceBlocksMode.Join),
+        "TraceBlocksMode.PromoteOverride" => Core.Operators.Stateful.Blocks.TraceBlocksMode.UseChunks(
+            99, Core.Operators.Stateful.Blocks.TraceBlocksMode.ChunkRows),
+        "TraceBlocksMode.ChunkOverride" => Core.Operators.Stateful.Blocks.TraceBlocksMode.UseChunks(
+            Core.Operators.Stateful.Blocks.TraceBlocksMode.PromoteRows, 99),
+        "SpillSettings.StepSpillOverride" => Core.Operators.Stateful.Blocks.SpillSettings.UseStepSpill(12_345),
+        _ => throw new NotSupportedException($"say here how to set {field}"),
+    };
+}

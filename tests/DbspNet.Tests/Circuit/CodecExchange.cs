@@ -70,6 +70,10 @@ internal sealed class CodecExchanges(CodecStats stats) : IExchangeFactory
 
         return new CodecExchange<TBatch>(shape, label, stats, Before);
     }
+
+    public void Dispose()
+    {
+    }
 }
 
 internal sealed class CodecExchange<TBatch>(ExecutionShape shape, string label, CodecStats stats, Action<string, WorkerIdentity, bool>? before)

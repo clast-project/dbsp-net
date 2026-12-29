@@ -4,7 +4,9 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using DbspNet.Sql.Compiler;
+using DbspNet.Core.Circuit;
 using DbspNet.Sql.TypeSystem;
+using DbspNet.Tests.Circuit;
 
 namespace DbspNet.Tests.EndToEnd.RandomPrograms;
 
@@ -84,7 +86,11 @@ internal static class ProgramOracle
     /// <param name="heldWeights">#49's weight gate: an overflow every engine raises on a weight it
     /// holds and the batch oracle never forms is agreed, and a parallel program may raise a view row's
     /// overflow when the view is read rather than at the step (docs/design-data-errors.md).</param>
-    public static Outcome Run(RandomProgram program, int workers, ChaosPlan? chaos = null, bool heldWeights = false)
+    /// <param name="cluster">Instead of the other engines, the parallel program in the groups of this placement, whose
+    /// workers receive their sources in this order (null: ascending), compared with the serial program after every tick.</param>
+    public static Outcome Run(
+        RandomProgram program, int workers, ChaosPlan? chaos = null, bool heldWeights = false,
+        (ClusterPlacement Placement, Func<long, int, int, int[]>? Order)? cluster = null)
     {
         var engines = new List<IProgramEngine>();
         var retired = new List<IProgramEngine>(); // #49: engines that overflowed on a weight they hold
@@ -109,7 +115,11 @@ internal static class ProgramOracle
 
             // (engine, what it must equal: null = the batch oracle)
             List<(IProgramEngine Engine, IProgramEngine? Reference)> pairs = [(serial, null)];
-            if (chaos is null)
+            if (cluster is { } c)
+            {
+                AddCluster(program, c.Placement, c.Order, statements, viewSet, serial, engines, pairs, refused);
+            }
+            else if (chaos is null)
             {
                 AddOtherEngines(program, workers, statements, viewSet, serial, engines, pairs, refused);
             }
@@ -563,6 +573,42 @@ internal static class ProgramOracle
                 engines.Add(pt);
                 pairs.Add((pt, typed));
             }
+        }
+    }
+
+    private static void AddCluster(
+        RandomProgram program,
+        ClusterPlacement placement,
+        Func<long, int, int, int[]>? order,
+        List<string> statements,
+        HashSet<string> viewSet,
+        IProgramEngine serial,
+        List<IProgramEngine> engines,
+        List<(IProgramEngine Engine, IProgramEngine? Reference)> pairs,
+        List<string> refused)
+    {
+        if (!SqlProgram.TryCompileParallel(statements, viewSet, ExecutionShape.SingleProcess(placement.Workers), out var whole, dialect: program.Family.Dialect))
+        {
+            refused.Add("parallel program");
+            return;
+        }
+
+        whole!.Dispose();
+        try
+        {
+            var engine = new ClusterProgramEngine(new SimulatedCluster(
+                placement,
+                (shape, _) => SqlProgram.TryCompileParallel(statements, viewSet, shape, out var p, dialect: program.Family.Dialect)
+                    ? p!
+                    : throw new InvalidOperationException("the program compiles in one process and not in a group"),
+                order));
+            engines.Add(engine);
+            pairs.Add((engine, serial));
+        }
+        catch (ExchangeFormatException e)
+        {
+            // An INTERVAL or an untyped NULL crosses an exchange: no codec sends one (D3).
+            refused.Add("cluster program: " + string.Join(", ", e.Problems.Select(p => p.Reason).Distinct()));
         }
     }
 
