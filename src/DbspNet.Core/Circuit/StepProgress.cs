@@ -361,21 +361,22 @@ internal static class HangWatch
         }
 
         BetweenPasses?.Invoke();
-        for (var i = 0; i < workers.Length; i++)
+        // A worker that failed cancelled the abort before it went to "done", and the abort releases every
+        // exchange and phase-sync wait: its peers still recorded there are released and on their way to
+        // "done", not deadlocked (they say so only once their threads run again, which on a loaded machine
+        // can outlast both passes). Read between the passes: a failed worker sets Failed before it waits,
+        // and is Running for a moment when it relieves the pressure at "done", which only the second pass sees.
+        foreach (var w in workers)
         {
-            if (workers[i].LiveWait() is null || workers[i].Version != versions[i])
+            if (w.Status is { } status && Volatile.Read(ref status[w.LocalIndex]) == WorkerProgress.Failed)
             {
                 return null;
             }
         }
 
-        // A worker that failed cancelled the abort before it went to "done", and the abort releases every
-        // exchange and phase-sync wait: its peers still recorded there are released and on their way to
-        // "done", not deadlocked (they say so only once their threads run again, which on a loaded machine
-        // can outlast both passes). Read after the passes: a failed worker sets Failed before it waits.
-        foreach (var w in workers)
+        for (var i = 0; i < workers.Length; i++)
         {
-            if (w.Status is { } status && Volatile.Read(ref status[w.LocalIndex]) == WorkerProgress.Failed)
+            if (workers[i].LiveWait() is null || workers[i].Version != versions[i])
             {
                 return null;
             }
