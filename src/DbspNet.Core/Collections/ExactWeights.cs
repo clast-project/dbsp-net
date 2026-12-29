@@ -51,14 +51,16 @@ public static class ExactWeights
     /// MIN − runs · MAX) cannot come back in range: that is the overflow, raised here. A rest within
     /// the bound can still overflow; that is raised when the row is read. Each round takes a long's
     /// worth off the rest, so the rounds end.</summary>
+    /// <param name="partial">The delta is one part of a sum (a bucket rebuilt from another process's
+    /// runs): another part may bring any rest back in range, so none is an overflow here.</param>
     /// <returns>The piece to add now; the caller carries <paramref name="rest"/> minus it.</returns>
-    internal static long Piece(Int128 rest, int runs)
+    internal static long Piece(Int128 rest, int runs, bool partial = false)
     {
         // The runs at their far end (MIN against a positive rest, MAX against a negative one), the
         // total at its near one: the bounds are asymmetric, as long's range is.
         var most = long.MaxValue + (Int128)runs * -(Int128)long.MinValue;
         var least = long.MinValue - (Int128)runs * long.MaxValue;
-        if (rest > most || rest < least)
+        if (!partial && (rest > most || rest < least))
         {
             throw new OverflowException();
         }

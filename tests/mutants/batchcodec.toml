@@ -108,8 +108,8 @@ timeout = 60
 [[mutant]]
 id      = "codec-spill-share-ignored"
 file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedDeltas.cs"
-find    = '''alwaysBlocked: true, capacity: 0, parts));'''
-replace = '''alwaysBlocked: true, capacity: 0));'''
+find    = '''alwaysBlocked: true, capacity: 0, parts, partial: true));'''
+replace = '''alwaysBlocked: true, capacity: 0, partial: true));'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
 expect  = "killed"
 timeout = 60
@@ -235,6 +235,24 @@ id      = "codec-metadata-count-wraps"
 file    = "src/DbspNet.Core/Circuit/ExchangeFrame.cs"
 find    = '''fits != Math.Max(count, 0))'''
 replace = '''fits != (int)Math.Max(count, 0))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-spilled-set-bounded"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedDeltas.cs"
+find    = '''capacity: 0, parts, partial: true));'''
+replace = '''capacity: 0, parts, partial: false));'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-spilled-groups-bounded"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''section.Parts, partial: true);'''
+replace = '''section.Parts, partial: false);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
 expect  = "killed"
 timeout = 60

@@ -23,6 +23,7 @@ internal sealed class SpillingGroups : IndexedZSetSpillingStore<StructuralRow, S
     private int _entries;
     private BlockedIndexedTrace? _trace;
     private readonly int _parts;
+    private readonly bool _partial;
     private readonly List<uint[]> _hashes = []; // newest first, as the trace's runs
 
     // An entry's weight too wide for a long, kept exactly beside the chunk (#49, as SpillingRows'):
@@ -32,9 +33,11 @@ internal sealed class SpillingGroups : IndexedZSetSpillingStore<StructuralRow, S
     /// <param name="chunkBytes">Estimated managed bytes at which a chunk freezes sooner (0: entries only, §5.37).</param>
     /// <param name="parts">Builders filled side by side, this one of them: its runs spill at that share
     /// of the usual floor (§5.41).</param>
-    public SpillingGroups(ITraceBlockFormat format, int chunkEntries, bool alwaysBlocked, long chunkBytes = 0, int parts = 1)
+    /// <param name="partial">The built set is one part of a sum: see <see cref="ExactWeights.Piece"/>.</param>
+    public SpillingGroups(ITraceBlockFormat format, int chunkEntries, bool alwaysBlocked, long chunkBytes = 0, int parts = 1, bool partial = false)
     {
         _parts = Math.Max(1, parts);
+        _partial = partial;
         ArgumentOutOfRangeException.ThrowIfLessThan(chunkEntries, 1);
         _format = format;
         _alwaysBlocked = alwaysBlocked;
@@ -174,7 +177,7 @@ internal sealed class SpillingGroups : IndexedZSetSpillingStore<StructuralRow, S
 
         foreach (var (key, value, rest) in pieces ?? [])
         {
-            var piece = ExactWeights.Piece(rest, _hashes.Count);
+            var piece = ExactWeights.Piece(rest, _hashes.Count, _partial);
             _chunk.AddExact(key, value, piece);
             _chunk.AddExact(key, value, rest - piece); // refused beside the piece: carried to the next round
             _entries += 2;
@@ -910,13 +913,13 @@ internal static class DeltaSpillGroups
     }
 
     /// <summary>A builder whose result is always block backed (an exchange-index gather's managed
-    /// remainder, unioned with blocked buckets, §5.41; a bucket from another process), one of
-    /// <paramref name="parts"/> held side by side.</summary>
-    internal static IndexedZSetBuilder<StructuralRow, StructuralRow, Z64> Blocked(ITraceBlockFormat format, int parts = 1)
+    /// remainder, unioned with blocked buckets, §5.41; with <paramref name="partial"/>, a bucket from another
+    /// process, as <see cref="DeltaSpill.Blocked"/>), one of <paramref name="parts"/> held side by side.</summary>
+    internal static IndexedZSetBuilder<StructuralRow, StructuralRow, Z64> Blocked(ITraceBlockFormat format, int parts = 1, bool partial = false)
     {
         parts = Math.Max(1, parts);
         var rows = SpillSettings.StepSpillRows ?? 0;
         var chunk = rows == 0 ? SpillSettings.ForcedChunkRows : (int)Math.Min(rows, int.MaxValue);
-        return new IndexedZSetBuilder<StructuralRow, StructuralRow, Z64>(new SpillingGroups(format, Math.Max(1, chunk / parts), alwaysBlocked: true, parts: parts));
+        return new IndexedZSetBuilder<StructuralRow, StructuralRow, Z64>(new SpillingGroups(format, Math.Max(1, chunk / parts), alwaysBlocked: true, parts: parts, partial: partial));
     }
 }

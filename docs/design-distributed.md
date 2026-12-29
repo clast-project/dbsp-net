@@ -1331,6 +1331,7 @@ has a transport, and an exchange still hands over objects.
   the batches and rows sent and the metadata.
 - **Spilled buckets.** Their runs are sent one after the other, not merged. Merging narrows each row's total to a long, which can overflow where
   the sum over every source does not (#49). The receiver rebuilds the bucket with the same share of the step chunk.
+  Its chunks need not fall where the runs did, so its builder accepts a row's sum however far past a long: another source may cancel it.
 - **Grouped buckets.** The key is not sent: the receiver computes it from the row.
 - **Repeated rows.** A managed set or grouped set never sends a row twice, so one that does is refused, not summed. A spilled one may (its runs are not merged).
 - **Reading a block.** Its layout follows from the schema, the row count, and each column's NULLs and string bytes. The reader takes only those

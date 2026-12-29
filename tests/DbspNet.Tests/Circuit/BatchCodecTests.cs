@@ -316,6 +316,74 @@ public class BatchCodecTests
         Assert.Equal(long.MaxValue, sum.WeightOf(SimpleRow(1)).Value);
     }
 
+    // Five runs hold the same extreme weight of a row, and the receiver's one chunk takes all of them: the total is five
+    // times past a long, which only the other sources' rows bring back.
+    [Theory]
+    [InlineData(long.MaxValue, -long.MaxValue)]
+    [InlineData(long.MinValue + 1, long.MaxValue)]
+    public void Runs_that_meet_in_one_chunk_keep_their_exact_sum(long weight, long inverse)
+    {
+        var rowsFormat = TraceBlockFormats.Create(Simple, Schema.Empty)!;
+        var groupsFormat = TraceBlockFormats.Create(new Schema([Simple[0]]), Simple)!;
+        var row = SimpleRow(1);
+        (BlockedRows Set, BlockedGroups Groups) Runs(long w, int copies)
+        {
+            using var spill = SpillSettings.UseStepSpill(1, 1);
+            var set = DeltaSpill.Rows(rowsFormat, 0);
+            var groups = DeltaSpillGroups.For<StructuralRow, StructuralRow, Z64>(groupsFormat);
+            for (var i = 0; i < copies; i++)
+            {
+                set.Add(row, new Z64(w));
+                groups.Add(KeyOf(row), row, new Z64(w));
+            }
+
+            return ((BlockedRows)set.Build().External!, (BlockedGroups)groups.Build().External!);
+        }
+
+        var (set, groups) = Runs(weight, 5);
+        var (otherSet, otherGroups) = Runs(inverse, 4);
+        Assert.Equal((5, 5), (set.RunCount, groups.RunCount));
+
+        using var spill = SpillSettings.UseStepSpill(100, 100);
+        var codec = new BucketCodec(Name, Section(Simple));
+        var setBack = Assert.IsType<ExchangeBuckets.SetBucket<StructuralRow, Z64>>(
+            RoundTrip(codec, new ExchangeBuckets.SetBucket<StructuralRow, Z64>(new ZSet<StructuralRow, Z64>(set)), 5)).Set;
+        Assert.Equal(weight, BlockedRows.Union([(BlockedRows)setBack.External!, otherSet], rowsFormat).WeightOf(row).Value);
+
+        var groupsBack = Assert.IsType<GroupedBucket<StructuralRow, StructuralRow, Z64>>(
+            RoundTrip(codec, new GroupedBucket<StructuralRow, StructuralRow, Z64>(new IndexedZSet<StructuralRow, StructuralRow, Z64>(groups), 5), 5)).Set;
+        var union = BlockedGroups.Union([(BlockedGroups)groupsBack.External!, otherGroups], groupsFormat);
+        Assert.Equal(weight, union.GroupFor(KeyOf(row)).WeightOf(row).Value);
+    }
+
+    // The same with one chunk size at both ends: a grouped chunk counts adds, so each run here is eight of them and the
+    // four entries sent meet in one.
+    [Fact]
+    public void Grouped_runs_keep_their_exact_sum_under_the_senders_own_settings()
+    {
+        using var spill = SpillSettings.UseStepSpill(8, 8);
+        var format = TraceBlockFormats.Create(new Schema([Simple[0]]), Simple)!;
+        var row = SimpleRow(1);
+        BlockedGroups Runs(int sign, int runs)
+        {
+            var groups = DeltaSpillGroups.For<StructuralRow, StructuralRow, Z64>(format);
+            for (var i = 0; i < 8 * runs; i++)
+            {
+                groups.Add(KeyOf(row), row, new Z64(sign * (i % 8 == 0 ? long.MaxValue - 7 : 1)));
+            }
+
+            return (BlockedGroups)groups.Build().External!;
+        }
+
+        var sent = Runs(1, 4);
+        Assert.Equal(4, sent.RunCount);
+        var back = Assert.IsType<GroupedBucket<StructuralRow, StructuralRow, Z64>>(RoundTrip(
+            new BucketCodec(Name, Section(Simple)),
+            new GroupedBucket<StructuralRow, StructuralRow, Z64>(new IndexedZSet<StructuralRow, StructuralRow, Z64>(sent), 32), 32)).Set;
+        var union = BlockedGroups.Union([(BlockedGroups)back.External!, Runs(-1, 3)], format);
+        Assert.Equal(long.MaxValue, union.GroupFor(KeyOf(row)).WeightOf(row).Value);
+    }
+
     [Fact]
     public void A_spilled_grouped_bucket_with_no_layout_here_is_refused()
     {

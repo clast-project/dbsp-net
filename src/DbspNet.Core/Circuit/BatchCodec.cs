@@ -431,7 +431,7 @@ internal sealed class SectionCodec(string exchange, params SectionFormat[] secti
                     _keyOf = section.KeyOf ?? throw new ExchangeFrameException(exchange, "a grouped bucket, where rows are not grouped");
                     _groups = !spilled ? new() : DeltaSpillGroups.Blocked(
                         section.GroupFormat?.Invoke() ?? throw new ExchangeFrameException(exchange, "a spilled grouped bucket, where none has a layout"),
-                        section.Parts);
+                        section.Parts, partial: true);
                     break;
             }
         }
@@ -471,8 +471,8 @@ internal sealed class SectionCodec(string exchange, params SectionFormat[] secti
             }
             catch (OverflowException e)
             {
-                // Only a repeated row's weights are summed here: no managed bucket sends one, and a spilled bucket's runs
-                // may, but not past what its builder can hold.
+                // A repeated row's weights, which no managed bucket sends. A spilled bucket's runs may, and its builder takes
+                // any sum of them.
                 throw new ExchangeFrameException(_exchange, "a repeated row's weights sum past what a weight holds", e);
             }
         }
