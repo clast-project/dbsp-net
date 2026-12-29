@@ -2229,6 +2229,146 @@ replace = "projects ? null"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
 expect  = "killed"
 
+# Layers of expressions that read each other's columns twice double with each layer, wherever they are put into each other.
+[[mutant]]
+id      = "repeated-layers-composed"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "            && !ExpressionRewriter.IsBetterApart(plan.Projections.Select(p => p.Expression), inner.Projections))"
+replace = "            && (Environment.ProcessorCount > 0 || !ExpressionRewriter.IsBetterApart(plan.Projections.Select(p => p.Expression), inner.Projections)))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-layers-in-a-filter"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "var huge = ExpressionRewriter.BetterReadAsTheyAre(filter.Predicate, columns);"
+replace = "var huge = new HashSet<int>();"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-layers-in-a-hot-key"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HotKey.cs"
+find    = "else if (plan is ProjectPlan p && !ExpressionRewriter.IsBetterApart([expr], p.Projections))"
+replace = "else if (plan is ProjectPlan p)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-layers-in-a-star"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.StarJoin.cs"
+find    = "if (ExpressionRewriter.IsBetterApart(p.Projections.Select(i => i.Expression), below))"
+replace = "if (Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "star-goes-on-below-the-layers"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.StarJoin.cs"
+find    = '''
+                            runs = j;
+                            break;
+                        }
+
+                        cols'''
+replace = '''
+                            break;
+                        }
+
+                        cols'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-never-too-many"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "Repeated(outer, inner).Values.Sum() > MostRepeated;"
+replace = "Repeated(outer, inner).Count < 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-too-soon"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "private const int MostRepeated = 1_000;"
+replace = "private const int MostRepeated = 100;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-counts-what-is-read-once"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "uses.Where(u => u.Value > 1 && "
+replace = "uses.Where(u => u.Value > 0 && "
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-counts-columns"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "u.Value > 1 && inner[u.Key].Expression is not (ResolvedColumn or ResolvedLiteral))"
+replace = "u.Value > 1)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-counts-literals"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "u.Value > 1 && inner[u.Key].Expression is not (ResolvedColumn or ResolvedLiteral))"
+replace = "u.Value > 1 && inner[u.Key].Expression is not ResolvedColumn)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+# Only the conjuncts that read a huge column stay above the projection that computes it.
+[[mutant]]
+id      = "repeated-all-conjuncts-stay-above"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "(huge.Overlaps(ExpressionRewriter.CollectColumnIndices(conjunct)) ? above : below)"
+replace = "(huge.Count > 0 ? above : below)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-small-ones-stay-above-too"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "static bool IsSmall(long nodes) => nodes <= MostRepeated / 10;"
+replace = "static bool IsSmall(long nodes) => nodes < 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-small-ones-are-larger"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "nodes <= MostRepeated / 10;"
+replace = "nodes <= MostRepeated / 5;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-small-ones-never-add-up"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "var small = repeated.Values.Where(IsSmall).Sum() <= MostRepeated;"
+replace = "var small = repeated.Count > 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+# A projection that stays apart does not compute what nobody reads.
+[[mutant]]
+id      = "repeated-unread-is-computed"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "ProjectPlan apart => DropUnread(plan, null, apart),"
+replace = "ProjectPlan => plan,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-unread-is-computed-below-a-filter"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "FilterPlan { Input: ProjectPlan apart } filter => DropUnread(plan, filter, apart),"
+replace = "FilterPlan => plan,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Scalar subqueries at W > 1 (#115)
 

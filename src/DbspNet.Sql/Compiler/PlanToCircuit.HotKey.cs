@@ -53,7 +53,7 @@ public static partial class PlanToCircuit
         return ctx.Codec.AdoptRow(leftKeySchema, values);
     }
 
-    // Column `column` of `plan` as an expression over the first node below it that is not a projection,
+    // Column `column` of `plan` as an expression over the first node below it that is not a projection (or one better left apart),
     // looking into CTE bodies (the parallel program compile does not inline them; an analysis only, so
     // the body is read, never compiled here). A CTE seen twice (recursion) ends the walk.
     private static (ResolvedExpression Expr, LogicalPlan Below) ColumnSource(LogicalPlan plan, int column, CompileContext ctx)
@@ -71,7 +71,7 @@ public static partial class PlanToCircuit
             {
                 plan = c.Cte.Plan;
             }
-            else if (plan is ProjectPlan p)
+            else if (plan is ProjectPlan p && !ExpressionRewriter.IsBetterApart([expr], p.Projections))
             {
                 expr = ExpressionRewriter.SubstituteViaProjection(expr, p.Projections);
                 plan = p.Input;
