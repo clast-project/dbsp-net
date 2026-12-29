@@ -2713,26 +2713,24 @@ expect  = "killed"
 [[mutant]]
 id      = "domain-pairs-without-an-equality-gathered"
 file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
-find    = '''left.Schema.Concat(right.Schema),
-            Spread: true);'''
-replace = '''left.Schema.Concat(right.Schema),
-            Spread: false);'''
+find    = '''left.Plan.Schema.Concat(right.Plan.Schema), Spread: true),'''
+replace = '''left.Plan.Schema.Concat(right.Plan.Schema), Spread: false),'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "domain-pairs-lose-the-conditions-between-the-sides"
 file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
-find    = '''on.Count == 0 ? null : ExpressionRewriter.AndAll(on), left.Schema'''
-replace = '''on.Count <= 1 ? null : ExpressionRewriter.AndAll(on), left.Schema'''
+find    = '''Between(left, right) is { Count: > 0 } on ? ExpressionRewriter.AndAll(on) : null,'''
+replace = '''Between(left, right) is { Count: > 1 } on ? ExpressionRewriter.AndAll(on) : null,'''
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.SubqueriesWithoutEqualityDuckDbTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "domain-pairs-lose-the-rows-own-conditions"
 file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
-find    = '''own.Count == 0 ? rows : new FilterPlan(rows, ExpressionRewriter.AndAll(own)),'''
-replace = '''rows,'''
+find    = '''? t with { Plan = new FilterPlan(t.Plan, ExpressionRewriter.AndAll([.. own.Select(c => Over(c, t.Columns))])) }'''
+replace = '''? t'''
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.SubqueriesWithoutEqualityDuckDbTests"
 expect  = "killed"
 
@@ -2999,9 +2997,9 @@ expect  = "killed"
 [[mutant]]
 id      = "domain-link-read-further-out-filters-the-table"
 file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
-find    = '''var own = where.Where(c => ExpressionRewriter.CollectCorrelationIndices(c).Count == 0).ToList();'''
-replace = '''var own = where.Where(c => !Reads(c)).ToList();'''
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+find    = '''(reads.All(i => i >= w) && ExpressionRewriter.CollectCorrelationIndices(c).Count == 0)'''
+replace = '''reads.All(i => i >= w)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
 expect  = "killed"
 
 [[mutant]]
@@ -3015,32 +3013,64 @@ expect  = "killed"
 [[mutant]]
 id      = "domain-tables-paired-with-each-other"
 file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
-find    = '''&& JoinSideBySide(product, where) is { } joinedBySide)'''
-replace = '''&& JoinSideBySide(product, []) is { } joinedBySide)'''
+find    = '''EquiKeys.Count: 0 } pairs)'''
+replace = '''EquiKeys.Count: 99 } pairs)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "domain-tables-joined-side-by-side-stay-swapped"
 file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
-find    = '''.. Enumerable.Range(w + rightCount, leftCount), .. Enumerable.Range(w, rightCount)]);'''
-replace = '''.. Enumerable.Range(w, rightCount), .. Enumerable.Range(w + rightCount, leftCount)]);'''
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
-expect  = "killed"
-
-[[mutant]]
-id      = "domain-second-tables-own-conditions-lost"
-file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
-find    = '''var filtered = own.Count == 0 ? other : new FilterPlan(other, ExpressionRewriter.AndAll([.. own.Select(alone)]));'''
-replace = '''var filtered = other;'''
+find    = ''': ProjectColumns(joined.Plan, [.. Enumerable.Range(0, all).Select(i => Array.IndexOf(joined.Columns, i))]);'''
+replace = ''': joined.Plan;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "domain-condition-that-may-raise-on-the-first-table"
 file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
-find    = '''CannotRaiseForAnyOuterRow(conjunct) && ExpressionRewriter.CollectColumnIndices(conjunct).All(side);'''
-replace = '''ExpressionRewriter.CollectColumnIndices(conjunct).All(side);'''
+find    = '''&& (allInFront || CannotRaiseForAnyOuterRow(c));'''
+replace = ''';'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-condition-that-may-raise-without-an-outer-row"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''var allInFront = ofCombinations;'''
+replace = '''var allInFront = true;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-condition-that-may-raise-before-those-in-front"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''allInFront &= can;'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-condition-that-may-raise-beside-those-in-front"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''return guarded.Count == 0 ? on :'''
+replace = '''return guarded.Count >= 0 ? on :'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-tables-linked-to-each-other-joined-apart"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''others.Add(WithLinked(Take(tables, 0), tables));'''
+replace = '''others.Add(Take(tables, 0));'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-table-without-a-condition-first"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''Math.Max(0, others.FindIndex(o => Between(joined, o).Count > 0))'''
+replace = '''0'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
 expect  = "killed"
 

@@ -153,9 +153,13 @@ reflect that shape, not a backlog.
       row the subquery reads: the work and the pairs that pass are those of a join by hand on
       `b.v < a.v`, and a change of either side is compared with all of the other. The
       join has both sides as its state, not the pairs. On several workers the pairs are
-      spread over all of them (`docs/design-structural-parallel.md` §9.7). Of several tables that no
-      equality links to each other either (`FROM b, c WHERE b.v < a.v AND c.v > a.v`), the
-      pairs of the tables come first, on one worker, and are compared with the values.
+      spread over all of them (`docs/design-structural-parallel.md` §9.7). Several tables that no
+      equality links to each other either (`FROM b, c WHERE b.v < a.v AND c.v > a.v`) are joined to
+      the values one after the other. All but the last of these joins are state: the
+      pairs of values and rows of `b` that pass `b.v < a.v` are held, but never the pairs of `b` and `c`.
+    - A conjunct of the subquery that may raise an error, which includes arithmetic and most functions,
+      is evaluated for the rows of a value that the conjuncts in front of it leave. So the join with
+      the domain holds the rows it drops, too.
     - The outer rows are read twice, for the join and for their values. A plan with
       state is computed once for both (a CTE named `$outer`); filters and
       projections over a table are done twice.
