@@ -1369,8 +1369,8 @@ a transport, and each of its exchanges needs a codec:
 - **The rows' format.** `Stream.RowFormat`, beside `DeltaFormat`. The compiler sets it at every exchange, on the stream whose rows are sent (on the
   exchange's output, when a filter or projection runs in the sender). It is not set for every plan node, because an exchange may read a stream
   that no node's schema describes: the aggregates of `SELECT COUNT(*)` without GROUP BY, before the row for empty input is added.
-- **One stream, two schemas.** Two exchanges can read one stream under schemas that differ in names or nullability. The first stands, and every
-  process builds in the same order. Schemas that hold different cells fail the build. A row that is not as wide as its schema
+- **One stream, two schemas.** Two exchanges can read one stream under schemas that differ in names, nullability or a decimal's precision.
+  The first stands, and every process builds in the same order. Schemas that hold different cells, or decimals of different scales, fail the build. A row that is not as wide as its schema
   fails its encoding, where the block writer would lose cells.
 - **When.** Some delta formats are attached after the exchange is opened, so a port gets a `CodecSource` and its codec is made when its replica is
   built. All exchanges without one are listed in one `ExchangeFormatException`, with the id, label, view, column and type. The compile

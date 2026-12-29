@@ -29,16 +29,20 @@ internal sealed class ExchangeRowFormat : IExchangeRowFormat
 {
     private readonly BlockSchema _schema;
 
-    private ExchangeRowFormat(BlockSchema schema)
+    // Each decimal column's scale; 0 for any other.
+    private readonly int[] _scales;
+
+    private ExchangeRowFormat(BlockSchema blocks, Schema schema)
     {
-        _schema = schema;
-        Fingerprint = ContentChecksum.Of(Encoding.UTF8.GetBytes(schema.Id));
+        _schema = blocks;
+        _scales = [.. Enumerable.Range(0, schema.Count).Select(c => schema[c].Type is SqlDecimalType d ? d.Scale : 0)];
+        Fingerprint = ContentChecksum.Of(Encoding.UTF8.GetBytes(blocks.Id));
     }
 
     /// <summary>The format for rows of <paramref name="schema"/>, or null when a column's type has no block
     /// encoding.</summary>
     public static ExchangeRowFormat? TryCreate(Schema schema) =>
-        BlockSchema.TryCreate(schema, Schema.Empty) is { } blocks ? new ExchangeRowFormat(blocks) : null;
+        BlockSchema.TryCreate(schema, Schema.Empty) is { } blocks ? new ExchangeRowFormat(blocks, schema) : null;
 
     /// <summary>What the compiler attaches to a stream of <paramref name="schema"/>'s rows: the format, or the first column
     /// without one.</summary>
@@ -63,7 +67,9 @@ internal sealed class ExchangeRowFormat : IExchangeRowFormat
 
     public ulong Fingerprint { get; }
 
-    public bool SameLayout(IExchangeRowFormat other) => other is ExchangeRowFormat f && _schema.SameLayout(f._schema);
+    // A decimal cell holds a mantissa and not its scale, so two scales are two values. Two precisions are not.
+    public bool SameLayout(IExchangeRowFormat other) =>
+        other is ExchangeRowFormat f && _schema.SameLayout(f._schema) && _scales.AsSpan().SequenceEqual(f._scales);
 
     public ITraceBlockFormat Blocks => _schema;
 

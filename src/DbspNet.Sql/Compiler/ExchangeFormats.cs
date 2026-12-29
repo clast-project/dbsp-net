@@ -40,8 +40,8 @@ internal static class ExchangeFormats
         return stream;
     }
 
-    // Two exchanges can read one stream under schemas that differ in names or nullability: the first stands, in every process.
-    // One that holds other cells means that one of the two is wrong.
+    // Two exchanges can read one stream under schemas that differ in names, nullability or decimal precision: the
+    // first stands, in every process. One that holds other cells, or decimals of another scale, means that one of the two is wrong.
     private static ExchangeRows Combine(ExchangeRows? first, Schema schema)
     {
         var rows = Factory?.Invoke(schema) ?? new ExchangeRows(null, "no block encoding is installed (DbspNet.Persistence is not loaded)");

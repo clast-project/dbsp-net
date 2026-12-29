@@ -35,6 +35,15 @@ expect  = "killed"
 timeout = 120
 
 [[mutant]]
+id      = "exchange-rows-decimal-scale-ignored"
+file    = "src/DbspNet.Persistence/Blocks/ExchangeRowFormat.cs"
+find    = ''' && _scales.AsSpan().SequenceEqual(f._scales);'''
+replace = ''';'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchange"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
 id      = "exchange-rows-later-refusal-ignored"
 file    = "src/DbspNet.Sql/Compiler/ExchangeFormats.cs"
 find    = '''            _ when rows.Format is null => rows,

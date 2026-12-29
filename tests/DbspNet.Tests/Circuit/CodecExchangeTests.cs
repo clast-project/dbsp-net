@@ -144,6 +144,12 @@ public class CodecExchangeTests
             Assert.Equal(ExchangeRowFormat.Of(k).Format!.Fingerprint, Attached(k, renamed).RowFormat!.Format!.Fingerprint);
             Assert.Equal("its rows were given two layouts", Attached(k, wide).RowFormat!.Refusal);
             Assert.Equal("its rows were given two layouts", Attached(k, Columns(("k", new SqlBigintType(false))), k).RowFormat!.Refusal);
+
+            // A decimal's cell is its mantissa: under another scale it is another value, under another precision the same.
+            Schema Decimal(int precision, int scale) => Columns(("k", new SqlIntegerType(false)), ("d", new SqlDecimalType(precision, scale, false)));
+            Assert.Equal("its rows were given two layouts", Attached(Decimal(12, 2), Decimal(12, 3)).RowFormat!.Refusal);
+            Assert.Equal(
+                ExchangeRowFormat.Of(Decimal(12, 2)).Format!.Fingerprint, Attached(Decimal(12, 2), Decimal(14, 2)).RowFormat!.Format!.Fingerprint);
             Assert.Contains("INTERVAL", Attached(k, interval).RowFormat!.Refusal, StringComparison.Ordinal);
             Assert.Contains("INTERVAL", Attached(interval, k).RowFormat!.Refusal, StringComparison.Ordinal);
         }).Dispose();
