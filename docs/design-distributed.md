@@ -192,12 +192,17 @@ I0.1 (done, §6.3: (a) with zstd, a third of the estimated bytes); **I3.2** loop
 Lean: transport (a), framed TCP, with encoding and decoding on the workers, never on a connection's
 thread; codec (a), block with zstd below 10 GbE (§6.3).
 
-**Decided for the simulation (2026-12-28; not built):** the block encoding, with each exchange's row schema given by the
+**Decided for the simulation (2026-12-28; the codec is built, what the compiler gives it is not):** the block encoding, with each exchange's row schema given by the
 compiler. The row format hangs on the stream, as `DeltaFormat` does, is set only when the circuit has a transport, and a
 build that lacks one for an exchange fails and names it. Self-describing cells would need nothing from the compiler, but
 they are not what §6.3 measured. Refused at first: INTERVAL and untyped NULL columns, which have no block encoding, and typed
 rows, whose parallel compile only benchmarks and tests call. A spilled bucket goes as rows and is rebuilt, as the kind of bucket
 it was, in the receiver's own spill. Compression waits for a real link (step 3).
+
+**Built (2026-12-28):** `BatchCodec<TBatch>`, with one codec for each kind of batch in §6.5, "Batch codec". A batch becomes frames of at
+most 8,192 rows and about 1 MiB, in pooled buffers. The sending worker encodes, the receiving one decodes. A frame names neither its exchange nor the
+tick, source or destination: those belong to the transport's envelope. Only a frame's own bytes are checked by its checksum,
+so the reader also checks everything a wrong encoder could get wrong before it allocates for it.
 
 ### D4. Exchange contract (seam 2)
 
@@ -241,7 +246,7 @@ backend:
 
 **One rule to add with the second backend:** one `Send` is one `Receive`. A backend that cuts a batch into frames puts it together
 again. Two operators rely on it: `RangeRankOp` keeps one sample batch per source, and `ExchangeIndexStepOp` reads any bucket that
-is not grouped as a list, so a batch also has to come back as the kind of bucket it was. The simulation delivers in source
+is not grouped as a list, so a batch also has to come back as the kind of bucket it was. The batch codec does both (§6.5, "Batch codec"). The simulation delivers in source
 order, as `LocalExchange` does, so the two can be compared bit for bit; a test option permutes the sources.
 
 ### D5. Flow control and memory for exchanges in flight
@@ -510,7 +515,8 @@ it. Delays are counted in later messages, and end when the link goes idle, so a 
 interleaving, the hang watch's timing and memory pressure are not reproduced. What the simulation cannot show: two groups that
 share a static by mistake, since they live in one real process.
 
-In PRs: (1) wait points, **built**; (2) the codec; (3) the backend, a reliable transport, the cluster, and D13's comparison;
+In PRs: (1) wait points, **built**; (2) the codec, in two parts: (2a) the codec itself, **built** (§6.5, "Batch codec"), and
+(2b) the row formats from the compiler, the refusals, and real programs run through the codec; (3) the backend, a reliable transport, the cluster, and D13's comparison;
 (4) faults and fencing; (5) the bounded inbox and I5.1.
 
 ### D15. Out of scope at first
@@ -545,7 +551,7 @@ stays offline), and availability (D10(b)/(c)).
    collectives on it, **and so are the step-boundary collectives** (D8(c); §6.5, "Step-boundary collectives"). This step is done.
 2. **In-process simulation backend (D14(b)):** encoded transport, completion, flow
    control, fencing and abort, all under a seeded fault injector. Distributed ≡ single
-   process. Designed 2026-12-28 (D14); its first part, the wait points, is built (§6.5, "Wait points").
+   process. Designed 2026-12-28 (D14); the wait points and the batch codec are built (§6.5, "Wait points" and "Batch codec").
 3. **Multiprocess over TCP**, fixed membership, on one host (I7.2), then two machines. Measure
    against the bars from I0.3 (§0): first the one-host G2 bar (SF10 batch 1, 2 × 6 within 5% of
    1 × 12 on the M4), then ≥1.6× one machine on two machines at 10 GbE, and the G1 bar (SF100
@@ -1307,6 +1313,46 @@ q12, q18, q19 and q20, has the same digests, and B/ev within 0.2%. q4 at W=12 re
 process; in a process of its own it is 1281.82 on both arms (means of 24 runs each). TPC-DI batch 1 (SF=3, W=12, 6 interleaved
 runs per arm, native macOS) has a median drain of 6.72 s on main and 6.66 s with the change, and allocates 30.07 GiB on both.
 The mutants are in `tests/mutants/waits.toml`.
+
+**Batch codec (2026-12-28).** Every batch an exchange sends can be encoded and decoded to an equal one. Nothing calls it yet: no circuit
+has a transport, and an exchange still hands over objects.
+
+| exchange | batch | frames | codec |
+|---|---|---|---|
+| `exchange`, `exchange-step`, `broadcast`, `exchange-index`, `exchange-index-step` | a list, a set or a grouped set | rows, weights, hashes | `BucketCodec` |
+| `exchange-index-join` | two buckets, either may be missing | a section for each side | `DualBucketCodec` |
+| `range-rank-route` | a list of rows with weights | the same as a bucket | `WeightedRowsCodec` |
+| `range-rank-samples` | a list of rows | the same, each with weight 1 | `RowsCodec` |
+| `range-rank-sizes` | none | only completions | `NoBatchCodec` |
+
+- **Frame.** A 40-byte header (magic, version, type, section, last, length, position, rows, rows before it, the layout's fingerprint),
+  the rows as one trace block without its schema message, and an XxHash3 checksum. The first frame also describes the batch: the rows
+  its sender counted, and each bucket's kind, whether it was spilled, and its entries. A completion is a frame of its own, with
+  the batches and rows sent and the metadata.
+- **Spilled buckets.** Their runs are sent one after the other, not merged. Merging narrows each row's total to a long, which can overflow where
+  the sum over every source does not (#49). The receiver rebuilds the bucket with the same share of the step chunk.
+- **Grouped buckets.** The key is not sent: the receiver computes it from the row.
+- **Reading a block.** Its layout follows from the schema, the row count, and each column's NULLs and string bytes. The reader takes only those
+  from the header, lays the block out again and requires the same header, byte for byte. Then it checks NULL counts, string offsets and
+  padding. `TraceBlock.TryParseHeader` trusts its offsets and is not used here.
+- **Block code.** `BlockWriter.Write` is split into measuring and writing, so it can write into a frame. Its bytes did not change.
+- **Not caught:** a peer that encodes a wrong value, weight or hash under a right checksum.
+
+Speed on one core, on a new capture of §6.3's run (1,093 buckets, 2.34 M rows, the pinned digests), medians of 7 runs with both arms in one process:
+
+| | B/row | encode ns/row | decode ns/row | allocated B/row, encode and decode |
+|---|---|---|---|---|
+| block, as in §6.3 | 117.4 | 143 | 118 | 240, 509 |
+| frames | 117.5 | 80 | 89 | 1, 520 |
+
+Buckets of 64 K rows and more encode at 83 ns/row, against 251 for one large block: §6.3's guess, the large object heap, was right. Decoding includes
+every check and rebuilding the bucket, which the block arm does not do; it adopts the hashes sent. `exchangecodec <capture dir> --frames-only` repeats this.
+
+Gates, against main (`ad32311b`), on the M4: the default, forced and forced+critical suites pass. `w1profile` B/ev is identical on all ten queries. `r3par`
+at W=4 and 12, on q3, q4, q5, q8, q9, q18 and q20, has the same digests, and B/ev within 0.2%; q3 at W=4 read 0.4% high once, and in
+a process of its own is 47.2 on both arms (24 runs each). TPC-DI batch 1 (SF=3, W=12, 14 interleaved runs per arm, native macOS) has a
+median drain of 6.79 s on main and 6.75 s with the change, and allocates 30.06 GiB on both. The new tests add about a second to the default suite.
+The mutants are in `tests/mutants/batchcodec.toml`; the nightly `corruption` job flips 5,000 bits in frames of random batches.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into
