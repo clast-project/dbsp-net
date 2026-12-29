@@ -6,7 +6,9 @@ lists reasonable options for each decision, and names the investigation that sho
 between them.
 
 Status: **goal decided (Q1, 2026-12-17: G1 capacity and G2 throughput on bulk loads); bars and
-deployment target decided (I0.3, Q3, Q4, 2026-12-18); no design decision taken, nothing built.**
+deployment target decided (I0.3, Q3, Q4, 2026-12-18); no other design decision taken;
+step 1 (seams 1 and 2, step-boundary collectives) built (2026-12-27 and 12-28), behaviour unchanged but for two
+diagnostics (§6.5).**
 Survey taken 2026-12-17 on `main` @ `e61ea47`. I0.1 and I0.2 measured 2026-12-17 (§6): on bulk
 loads the network cost is bandwidth, not latency, and D1(b) needs no asynchronous dataflow (D1(c)).
 I3.1 and I7.1 measured 2026-12-18 (§6.3): the block encoding with zstd sends 0.31× the estimated
@@ -15,7 +17,9 @@ bytes, the codec costs ~2–3% of batch-1 step, and multiprocess on one host ~2%
 while the codec runs up to 3× slower.
 Step 1 began 2026-12-18 with the worker-count audit (§6.5): 370 sites, 96 worker-count checks of which
 88 mean the global count, so `Workers` stays global and seam 1 adds a local count. It found a
-wrong-answer bug in the typed parallel compiler (RIGHT/FULL join then GROUP BY; reported, not fixed).
+wrong-answer bug in the typed parallel compiler (RIGHT/FULL join then GROUP BY; since fixed, #82). Seam 1 itself, `ExecutionShape`, was built on
+2026-12-27 (§6.5, "Built"), and seam 2, the exchange contract (D4(b)), on 2026-12-28 (§6.5, "Seam 2"), as were the
+step-boundary collectives (D8(c)), which end step 1.
 It started from an architecture note of 2026-12-14 (journal, `research/dbsp/distributed.md`).
 That note's model is kept as the starting point and revised here: flat logical workers,
 topology-aware execution, exchanges as the data-plane seam, synchronous ticks, abort on
@@ -96,7 +100,8 @@ exchange.
 
 ### 1.2 Where shared memory does the work
 
-Every item below works today because all replicas share one address space and one driver
+Every item below works today (the survey's day: seam 2 has since replaced the coordinator and the raw
+`Rendezvous`, D4) because all replicas share one address space and one driver
 thread. Each needs a replacement, or an explicit "stays local" ruling.
 
 | coupling | what it does today | what distribution needs |
@@ -187,6 +192,13 @@ I0.1 (done, §6.3: (a) with zstd, a third of the estimated bytes); **I3.2** loop
 Lean: transport (a), framed TCP, with encoding and decoding on the workers, never on a connection's
 thread; codec (a), block with zstd below 10 GbE (§6.3).
 
+**Decided for the simulation (2026-12-28; not built):** the block encoding, with each exchange's row schema given by the
+compiler. The row format hangs on the stream, as `DeltaFormat` does, is set only when the circuit has a transport, and a
+build that lacks one for an exchange fails and names it. Self-describing cells would need nothing from the compiler, but
+they are not what §6.3 measured. Refused at first: INTERVAL and untyped NULL columns, which have no block encoding, and typed
+rows, whose parallel compile only benchmarks and tests call. A spilled bucket goes as rows and is rebuilt, as the kind of bucket
+it was, in the receiver's own spill. Compression waits for a real link (step 3).
+
 ### D4. Exchange contract (seam 2)
 
 - **(a) Abstract today's `Publish/Wait/Read/Take`.** Smallest change; freezes mailbox
@@ -206,7 +218,31 @@ sends a small `Int128[]` beside each bucket, which fits in `Complete`. **The spi
 splits its spill budget across the buckets it holds (`parts`), so the exchange, not the worker count,
 should say how many.
 Investigation: **I4.1** build (b) with the single-process backend only and show
-it is neutral: B/ev (`w1profile`), TPC-DI batch-1 step at W=12, all gates green.
+it is neutral: B/ev (`w1profile`), TPC-DI batch-1 step at W=12, all gates green. Done (§6.5, "Seam 2").
+
+**Decided and built: (b)** (2026-12-28), as `ExchangePort<TBatch>`, one worker's end of an exchange. Its rules, for every
+backend:
+
+- **Send.** `Send(destination, batch, rows)` any number of times, or `Broadcast(batch, rows)`, then
+  `Complete(metadata)`. The completion carries the rows sent to each destination, which the port adds up, so sizes cannot
+  disagree with what was sent. Metadata is a short `Int128[]` for every worker, sent a batch or not.
+- **Receive.** `Receive(out source, out batch)` returns batches until every source has completed. Only then are
+  `ReceivedRows` (exact, to size a gather) and `Metadata(source)` readable. Batches of one source arrive in order;
+  between sources there is no order.
+- **Ownership.** A sent batch belongs to its receiver, and the exchange drops it on delivery. A broadcast batch and
+  metadata are shared, and nobody changes them. A spilled batch's files travel with the object in one process; across
+  processes the backend writes the rows into the receiver's own spill, so a file lease never leaves its process.
+- **Progress (D5).** Workers send before they receive, so a send must not wait for a peer to receive unless the backend
+  itself keeps receiving meanwhile.
+- **Failure.** A source that fails never completes; the abort releases its peers. A tick is never retried, so what they had
+  received is lost with it.
+- **Spill.** Formats are matched by `ITraceBlockFormat.Id`, the string they are interned by, and `HeldBuckets` is the spill
+  divisor.
+
+**One rule to add with the second backend:** one `Send` is one `Receive`. A backend that cuts a batch into frames puts it together
+again. Two operators rely on it: `RangeRankOp` keeps one sample batch per source, and `ExchangeIndexStepOp` reads any bucket that
+is not grouped as a list, so a batch also has to come back as the kind of bucket it was. The simulation delivers in source
+order, as `LocalExchange` does, so the two can be compared bit for bit; a test option permutes the sources.
 
 ### D5. Flow control and memory for exchanges in flight
 
@@ -227,6 +263,14 @@ budget error (D12) rather than hanging.
 
 Investigation: **I5.1** a skew test where one destination receives most of a tick, under
 a memory limit, in-process first (D14(b)).
+
+**Decided for the simulation (2026-12-28; not built):** links are bounded, and a receive thread per process only files what arrives
+and never waits for a worker, so full links drain while every worker is sending. The inbox it files into has no bound at first.
+It then gets a byte budget, past which it appends encoded frames to a file: (c), measured by I5.1. Left for later: credits (b),
+and charging received bytes to `MemoryBudget`.
+
+A waiting worker still relieves memory pressure, whatever it waits for: `PressureRelief.WaitRelieving` takes a `WaitPoint`
+(built 2026-12-28; §6.5, "Wait points").
 
 ### D6. Partitioning and ownership
 
@@ -279,8 +323,46 @@ exchange contract (D4).
 The audit (§6.5) found more of these than the list above: per-replica LATENESS drop counters, view
 row counts (an exact `Int128` sum), ingest-error counts, operator profiles and worker progress, all
 folded in-process today, and no decision names them. Lean: counters needed every tick ride (c) with
-"done"; diagnostics are gathered on request. Until `RangeRankOp`'s three rendezvous move onto D4,
-a multi-process build refuses range rank; the gather fallback is already correct.
+"done"; diagnostics are gathered on request. `RangeRankOp`'s three rendezvous moved onto D4 with seam 2: the sizes are
+metadata alone, the samples a broadcast whose metadata is the rows it stands for, and the net weights metadata beside the
+routed rows. So a multi-process build need not refuse range rank.
+
+**Decided and built: (c)** (2026-12-28), as `StepBoundary` (a process's side) and `BoundaryCombiner` (the control plane's).
+
+- **When a result is applied.** The combined result of tick t travels in **the first control message after the last "done" of
+  t, whatever it is**: the next "go", a checkpoint's "prepare" (D11), a request for stats. A process applies it before it does
+  anything else. Carried by "go" alone, a checkpoint between ticks would save each worker's own max: the frontier files would
+  differ between workers, a re-shard would refuse them, and a restore would admit rows that serial drops. A message of its own
+  after every tick would be right too, and costs one more per process per tick. In one process `Step` combines and applies
+  before it returns, so a checkpoint is what it was, byte for byte. A shutdown without a checkpoint applies nothing: replay
+  computes it again. The first "go" after a restore carries no value: the restored max is already global.
+- **Contract.** A partial, like a result, is `CollectiveValue(HasValue, Int128 Value)`: a plain value, whose default is the
+  identity ("no value seen yet"). The kinds are a closed set, `Max` and `Sum`. A generic collective would need a codec per
+  type, and nothing needs one. A sum is of running totals, so applying a result twice does no harm. Collectives match by
+  position. The combiner refuses a set that lacks a process, mixes ticks, or differs in length; that every process has the
+  same kinds in the same order is for D13's fingerprint (`StepBoundary.Kinds`; not built).
+- **"Go"** (`TickGo`) carries the tick, the clock, and the last boundary's result. **"Done"** (`TickDone`) carries the tick and
+  the partials.
+- **The clock** is part of "go". `AdvanceTime` still checks it and writes the replicas of its own process at once, since
+  `LogicalTime` and a checkpoint between ticks read it there; a process whose clock differs from the "go" takes the go's. The
+  journal records what it did.
+- **Failure.** A process that fails a tick never says "done", so the tick is never combined, and nothing is applied. A poisoned
+  circuit's collectives hold the last completed tick's result. Its operators may hold more, but it can neither step nor be
+  checkpointed. If a result cannot be applied, the circuit is poisoned, since its replicas may disagree.
+
+Counters, checked against their readers:
+
+| counter | read by, and when | ruling |
+|---|---|---|
+| LATENESS drops | `PublishLate` after every step (the log, the last error); `/stats`, during a batch too | with "done", a `Sum`: **built** |
+| view row counts | `/stats` between batches; the first read runs a job on the workers | on request, an exact `Int128` sum (#49) |
+| view bytes | every full output write | with egest (D9) |
+| ingest errors | counted by the driver at the push, not by the replicas | with ingest (D9) |
+| operator profiles | the runner's report at the end of a batch | on request |
+| operator memory | `/stats` between batches; a budget error | on request; the budget error is per process (D12) |
+| worker progress, abandoned workers | `/stats` during a tick, above all one that hangs | on request, or with a heartbeat (D10): a hung process never says "done" |
+
+So only one counter is needed every tick. The requests wait for a control plane (D2).
 
 ### D9. Ingest and output
 
@@ -322,6 +404,31 @@ The hang watch's deadlock rule assumes it sees every waiter (`HangWatch.Deadlock
 workers behind a wait abstraction, with the cluster rule applied at the control plane (§6.5).
 Lean: (a) first. Never retry a partly run tick: some operators already changed state, and a
 duplicated message double-counts weights.
+
+**Decided and built, in part (2026-12-28; §6.5, "Wait points"):**
+
+- **Waits** are behind an abstraction, `WaitPoint`. It says whether something outside the circuit can still end the wait.
+- **The local deadlock rule** gives no verdict while any of the process's workers is in such a wait. In a healthy cluster all
+  the workers of one process can wait at different exchanges, which the rule used to call a deadlock.
+- **Abort.** `ParallelCircuit.Abort(reason)` releases every worker, poisons the circuit, and makes the tick throw the reason even
+  if its workers all finish. The control side calls it on every process when one fails.
+- **One worker of a larger circuit** runs on a thread of its own, like any other, so the hang watch, the pressure relief and
+  the abort reach it. A whole circuit of one worker still runs inline.
+
+**Decided, not built.** The control side applies the cluster's rule: a deadlock is every worker of every process waiting, the
+sent and received counts of every link equal, and two rounds of reports the same (termination detection by channel
+counting; Mattern 1987). What a transport's faults must lead to:
+
+| fault | outcome |
+|---|---|
+| delay; reordering on a link or between links | the right result: a message carries its position, the completion the count |
+| duplicate | the right result: ignored |
+| message of an older incarnation, or of a finished tick | ignored, and counted |
+| dropped message | the tick fails: the counts stay unequal while every worker waits |
+| a process or an operator that fails | the tick fails |
+
+A failed tick is a clean failure in every process, never retried. A process may then hold part of tick t, or all of it
+without its boundary; neither can be stepped or read, and the cluster is discarded.
 
 ### D11. Checkpoints
 
@@ -366,6 +473,12 @@ of them change which exchanges get built (`RangeRankMode`, `PartitionedTopKState
 `RangeRankOp`'s agreement check omits `MinRows`, and processes that disagree on it would hang rather
 than fail.
 
+**Decided for the simulation (2026-12-28; not built):** the processes are compared before the first tick, and the first difference
+is named. Covered: W and the placement, the plan and partition fingerprints, the kinds of the step-boundary collectives, the
+exchanges in order with their payload formats, the operators, and the values in force of the thread-static compile switches,
+`MinRows` included. A test fails when a new switch is not covered. The binary version and the environment's settings wait
+for step 3: in one real process they cannot differ.
+
 ### D14. Testing
 
 - **(a) Several processes on one host** over loopback, in CI.
@@ -384,6 +497,21 @@ Oracles: distributed ≡ single-process on the existing oracles; crash loops ext
 kill processes; mutation testing over the new code. The worker-count special cases (§1.2)
 get a specific test: one worker per process, so every exchange is remote.
 Lean: (b) as the main correctness tool, (a) in CI, (c) for measurements.
+
+**Decided (2026-12-28), as step 2 of §4.** The backend (`GroupExchange`: an inbox per worker and exchange, framing, the codec) goes
+in `src`, because step 3 uses it over TCP. The simulated transport, the fault injector and the cluster that drives the
+groups are test code. An `ExecutionShape` carries the backend, so no compile signature changes and a circuit without one
+uses `LocalExchange`. The cluster is a harness: a driver thread per group, which calls `RunTick`; every group is given
+every push and queues its own workers' rows; the groups' shards are summed. "Go" and "done" are direct calls and are not faulted.
+
+A seed reproduces the program, the placement and the fault schedule. Whether a message is hit depends on the seed and the
+message's identity (tick, exchange, source, destination, position), not on when it arrives, so thread timing cannot change
+it. Delays are counted in later messages, and end when the link goes idle, so a slow machine does not turn one into a failure. Thread
+interleaving, the hang watch's timing and memory pressure are not reproduced. What the simulation cannot show: two groups that
+share a static by mistake, since they live in one real process.
+
+In PRs: (1) wait points, **built**; (2) the codec; (3) the backend, a reliable transport, the cluster, and D13's comparison;
+(4) faults and fencing; (5) the bounded inbox and I5.1.
 
 ### D15. Out of scope at first
 
@@ -413,9 +541,11 @@ stays offline), and availability (D10(b)/(c)).
    370 sites). Seam 1's shape and edit list come from the audit: `Workers` keeps meaning global, the
    context adds `LocalWorkers`, a global id and a local index, and `CompileContext.Workers` is read
    from the builder. Gates: everything in §1.3, B/ev and batch-1 step neutral.
+   **Seam 1 is built** (§6.5, "Built"), **and so is the exchange contract** (I4.1; §6.5, "Seam 2"), with `RangeRankOp`'s
+   collectives on it, **and so are the step-boundary collectives** (D8(c); §6.5, "Step-boundary collectives"). This step is done.
 2. **In-process simulation backend (D14(b)):** encoded transport, completion, flow
    control, fencing and abort, all under a seeded fault injector. Distributed ≡ single
-   process.
+   process. Designed 2026-12-28 (D14); its first part, the wait points, is built (§6.5, "Wait points").
 3. **Multiprocess over TCP**, fixed membership, on one host (I7.2), then two machines. Measure
    against the bars from I0.3 (§0): first the one-host G2 bar (SF10 batch 1, 2 × 6 within 5% of
    1 × 12 on the M4), then ≥1.6× one machine on two machines at 10 GbE, and the G1 bar (SF100
@@ -1034,7 +1164,7 @@ The W=1 ≡ W=N oracle has no typed RIGHT/FULL-join-then-GROUP-BY case.
   only because both parallel entry points pass an empty shareable set (`:139/927`); its W > 1 partition
   claim (`:4422`) is dead code. Keep that gate keyed on the parallel path, not on a worker count.
 - `GlobalMaxReduction.Reduce` dereferences every slot; a replica that never joined throws a null
-  reference instead of a clear error (D13).
+  reference instead of a clear error (D13). (Fixed 2026-12-28: it fails the build.)
 - `SpineBatchId` is unique per process, not per cluster. It is diagnostic today. If batch ids ever
   become durable, D11's manifest must qualify them by part.
 - Diagnostic counters (`RangeRankMode.Built`, `StarJoinMode.Built`, `HotKeySplitMode.Built`) count once
@@ -1083,12 +1213,108 @@ seam 1 can land behaviour-neutral under §1.3's gates. Its edits are the 8 non-G
 G-by-meaning sites that read a local length, the split `WorkerId`, and `CompileContext.Workers`. The 88
 G checks are not edited.
 
+**Built (2026-12-27).** The audit was refreshed first, at `90444dbb`: the worker-count checks added since `ac06512`
+(partition claims of a join, a broadcast join's arrival placement, a semi-join's keys) are all G, and the memory
+budget's loops over the replicas are all L. What was built differs from the sketch above in these points:
+
+- The type is `ExecutionShape` with `Workers` (global), `LocalWorkers`, `GlobalId(localIndex)` and
+  `LocalIndexOf(worker)`. `ProcessId`, `ProcessCount` and `OwnerOf` wait for the transport that would use them.
+- `WorkerIdentity(GlobalId, LocalIndex)` replaces `WorkerId`. An exchange operator takes both: the global id for the
+  mailbox, the local index for its `StepProfiler` slot. A `GlobalMaxReduction` has a slot per local worker.
+- Both compile contexts read W from the builder. The closures ask it for `IsFirstReplica`.
+- `DbspNetEngine` still passes an `int`, which means one process, until there is a cluster spec to make a shape from.
+- **A partial shape can be built, but not run.** `RequireWhole` refuses a step, an input push, an output or view read,
+  a checkpoint, a restore and a re-shard when this process does not host every worker. Without it, a step would hang
+  at the first exchange, and a view read would return one process's share as the whole view.
+
+`ExecutionShapeTests` compiles 12 program shapes and 3 typed ones for W = 4, and for five partial processes of that
+cluster, and compares each replica with the whole circuit's replica of the same global id: the operators, and the
+worker id and count of each that exchanges. Reading a local count for the global one, or mixing up the two ids, fails
+it; 15 such faults, put in one at a time, are all caught.
+
+Still by local index, and left for D10: the workers a hang report lists as abandoned, and the order of the positions
+in a memory-budget report. The shard formula still has four copies (D6).
+
+Gates: the full suite passes; Nexmark B/ev at W = 1 is unchanged (at most +0.005 B/ev); the TPC-DI gold gate matches all 48
+digests at W = 4. TPC-DI SF=3 batch 1 at W = 12, medians of 11 interleaved runs per arm, before and after: drain
+6.54 and 6.41 s, allocation equal, drain plus output 7.67 and 7.63 s. The output write alone was 1.12 and 1.24 s, because
+a collection fell inside it in more of the later arm's runs; without the pauses it was 1.08 and 1.12 s, with overlapping
+ranges. The forced-spill suite and the mutation scripts were not run locally.
+
+**Seam 2: the exchange contract (2026-12-28).** `LocalExchange<TBatch>` is the one backend: the mailbox grid and barrier
+`ExchangeCoordinator` was. All six exchange operators, `RangeRankOp` and `GlobalRankStandIn` hold ports;
+`ExchangeCoordinator` and `CircuitBuilder.Rendezvous` are gone. The `CircuitBuilder.Exchange*` signatures did not change.
+The sites below, as built:
+
+- **Mailbox** (`Publish`, `Wait`, `Read`, `Take`). `Complete` records, and the first `Receive` does what `Wait` did: the
+  fault point, the hang watch's record, and the barrier wait that relieves memory pressure. All sources complete at once,
+  so in one process nothing is received early. An empty bucket is no longer sent. Since the grid is therefore not
+  overwritten each tick, a tick that finds a batch of the last one still there throws.
+- **Spilled buckets.** Matched by id. Formats were already interned by that string, so in one process the same buckets
+  match as before.
+- **Spill divisor.** The four splits take `parts` from the port. Locally it is W.
+- **`Rendezvous` collectives.** On the contract, with no API of their own.
+- **Release planner.** Exchanges and ports are opaque to it.
+- **Partial shapes.** The fan-out is `Workers`, the barrier `LocalWorkers`. Such a barrier would complete an exchange that
+  lacks the other processes' rows, so `Complete` refuses a partial shape, behind the refusals seam 1 put in front of a step.
+
+Left for the simulation backend (step 2): a wait abstraction. `WorkerProgress`, `HangWatch.Deadlock` and
+`PressureRelief.WaitRelieving` still take a `Barrier`, and a wait for a remote completion needs all three (D5, D10).
+The census counts `RangeRankOp`'s sizes and population at 16 bytes a number instead of 8. A restore and a re-shard now
+refuse a partial circuit before they read a manifest, so a wrong store cannot hide that error.
+
+Gates, against `main` @ `23908bb5`, on the M4: the default, forced and forced+critical suites pass, and so do the TPC-DI gold
+digests at W = 4. Nexmark B/ev at W = 1 is identical on all ten queries. At W = 4 and 12 (`r3par`, 500k events, seven
+queries) it is within 0.2%, with the same output digests. TPC-DI SF=3 batch 1 at W = 12, medians of 5 interleaved runs per arm,
+before and after: drain 6.75 and 6.77 s (ranges 6.61–6.98 and 6.50–6.91), allocation 30.06 GiB in both, drain plus output
+without the output's GC pauses 7.81 and 7.88 s (7.67–8.14 and 7.55–8.03). The mutants are in `tests/mutants/exchange.toml`.
+
+**Step-boundary collectives (2026-12-28).** The sites of the audit's three rows, as built:
+
+- **Step-boundary reduction.** `IStepBoundaryReduction` is `Fold` and `Apply` instead of one `Reduce`; `IGlobalMaxParticipant`
+  did not change, as the audit foresaw. `ParallelCircuit.Step` is now `RunTick(go)`, which returns "done", then combine and
+  apply. `RunTick` runs on a partial circuit up to its first exchange, which refuses, so tests drive several partial circuits
+  as the processes of a cluster; `Step` refuses a partial shape as before. A replica that never joined fails the build, where
+  it was a null reference in the first step.
+- **Clock.** In "go". `AdvanceTime`, the journal and replay did not change.
+- **Counters.** The LATENESS drops ride with "done". The audit listed ingest-error counts as folded over the replicas; they are
+  not (D8). Two diagnostics changed at W > 1. `/stats` counts late rows as of the last completed tick, where it could
+  include part of a tick that was running or had failed. When two LATENESS columns of a table drop rows in one tick, the log
+  and the last error follow the order of the columns, as serial does, not of the workers.
+- **Release planner.** The collectives stay opaque to it, and the reader of a sum holds no worker.
+
+Left for the simulation backend (step 2): who sends "go" and "done", and the requests in D8's table. Its processes call
+`RunTick`.
+
+Gates, against `main` @ `984bbb6b`, on the M4: the default, forced and forced+critical suites pass. Nexmark B/ev at W = 1 is
+identical on all ten queries. At W = 4 and 12 (`r3par`, 500k events, seven queries) it is within 0.03%, with the same digests.
+TPC-DI SF=3 batch 1 at W = 12, medians of 5 interleaved runs per arm, before and after: drain 6.35 and 6.30 s (ranges
+6.25–6.46 and 6.21–6.55), allocation 30.06 and 30.07 GiB, drain plus output without the output's GC pauses 7.43 and 7.39 s,
+the same view digests. The boundary itself, timed alone at W = 12 (`parlat`): 24–27 ns per LATENESS column, where the old
+reduction took 14–16, and 36–39 ns with the drop count, which used to be read after the step instead; 0 B. That is 0.1–0.2%
+of a one-row tick of 16 µs, below what a run can show: medians over 10 processes per arm of 17.6 and 17.8 µs without LATENESS,
+15.7 and 15.9 µs with. The mutants are in `tests/mutants/collectives.toml`.
+
+**Wait points (2026-12-28).** The abstraction that seam 2 left for step 2. `WorkerProgress`, `HangWatch.Deadlock` and
+`PressureRelief.WaitRelieving` take a `WaitPoint`: a phase that moves when the waiters are released, a wait, a wait for at most a
+slice, and `EndsFromOutside` (D10). `BarrierWait` wraps a `Barrier`, one object per barrier, because the deadlock rule compares
+them by reference. The exchange, the phase sync and "done" each have one; the driver still waits at the barrier itself, which
+it must be able to remove an abandoned worker from. `ParallelCircuit.Abort` and the thread for one worker of many came with it. No
+exchange waits for the outside yet, so `WaitPointTests` uses an operator that waits at a gate the test opens.
+
+Gates, against main (327f9f53): `w1profile` B/ev is identical on all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9,
+q12, q18, q19 and q20, has the same digests, and B/ev within 0.2%. q4 at W=12 read up to 0.3% either way when it ran after other cases in one
+process; in a process of its own it is 1281.82 on both arms (means of 24 runs each). TPC-DI batch 1 (SF=3, W=12, 6 interleaved
+runs per arm, native macOS) has a median drain of 6.72 s on main and 6.66 s with the change, and allocates 30.07 GiB on both.
+The mutants are in `tests/mutants/waits.toml`.
+
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into
 shared-memory internals: `GlobalRankStandIn` (an in-process all-gather through `Rendezvous` and a raw
 `ExchangeCoordinator`, the `RangeRankOp` shape; D4/D8) and `ParallelLatenessBenchmark:111–114`
 (builds a `GlobalMaxReduction` and joins replicas directly; D8). Both must move to whatever replaces
-those APIs, or be dropped.
+those APIs, or be dropped (`GlobalRankStandIn` moved with seam 2, `ParallelLatenessBenchmark` with the step-boundary
+collectives).
 
 **Sites**
 

@@ -438,9 +438,11 @@ public sealed class HangDetectionTests : IDisposable
     public void DeadlockRule_OnRecordedWaits()
     {
         var circuits = Enumerable.Range(0, 3).Select(_ => RootCircuit.Build(_ => { })).ToArray();
-        WorkerProgress[] Fresh() => circuits.Select((c, w) => new WorkerProgress(c, w)).ToArray();
-        using var one = new Barrier(4);
-        using var other = new Barrier(4);
+        WorkerProgress[] Fresh() => circuits.Select((c, w) => new WorkerProgress(c, new WorkerIdentity(w, w))).ToArray();
+        using var oneBarrier = new Barrier(4);
+        using var otherBarrier = new Barrier(4);
+        var one = new BarrierWait(oneBarrier);
+        var other = new BarrierWait(otherBarrier);
 
         var same = Fresh();
         foreach (var w in same)
@@ -510,8 +512,8 @@ public sealed class HangDetectionTests : IDisposable
         Assert.Null(HangWatch.Deadlock(mixed)); // one worker is running: no deadlock yet
 
         using var single = new Barrier(1);
-        var released = new WorkerProgress(circuits[0], 0);
-        released.EnterWait(WorkerState.AtExchange, single);
+        var released = new WorkerProgress(circuits[0], default);
+        released.EnterWait(WorkerState.AtExchange, new BarrierWait(single));
         Assert.NotNull(released.LiveWait());
         single.SignalAndWait(); // the barrier completes; the worker has not said so yet
         Assert.Null(released.LiveWait());

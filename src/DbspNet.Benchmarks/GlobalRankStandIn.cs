@@ -273,9 +273,9 @@ internal static class GlobalRankStandIn
             {
                 var routed = cb.Exchange(input, row => RangeOf(splitters, row));
                 var local = cb.PartitionedRank<int>(routed, static _ => 0, Order, SortKeyOnly, RankFunction.RowNumber);
-                var (coordinator, worker, abort) = cb.Rendezvous<long>()!.Value;
+                var port = cb.OpenExchange<long>("range-offset")!;
                 ranked = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
-                cb.AddRawOperator(new RangeOffsetOp(routed, local, ranked, coordinator, worker, abort));
+                cb.AddRawOperator(new RangeOffsetOp(routed, local, ranked, port));
             }
 
             var (view, _) = cb.Integrate(cb.MapRows(ranked, Project));
@@ -401,11 +401,9 @@ internal static class GlobalRankStandIn
         Stream<ZSet<StructuralRow, Z64>> routed,
         Stream<ZSet<StructuralRow, Z64>> local,
         Stream<ZSet<StructuralRow, Z64>> output,
-        ExchangeCoordinator<long> coordinator,
-        int worker,
-        CancellationToken abort) : IOperator
+        ExchangePort<long> port) : IOperator
     {
-        private readonly long[] _counts = new long[coordinator.Workers];
+        private readonly long[] _counts = new long[port.Workers];
         private readonly Dictionary<StructuralRow, long> _integrated = [];
 
         public void Step()
@@ -416,21 +414,21 @@ internal static class GlobalRankStandIn
                 change += w.Value;
             }
 
-            for (var j = 0; j < coordinator.Workers; j++)
+            port.Complete([change]);
+            while (port.Receive(out _, out _))
             {
-                coordinator.Publish(worker, j, change);
             }
 
-            coordinator.Wait(abort);
+            var worker = port.Worker.GlobalId;
             long before = 0, after = 0;
-            for (var src = 0; src < coordinator.Workers; src++)
+            for (var src = 0; src < port.Workers; src++)
             {
                 if (src < worker)
                 {
                     before += _counts[src];
                 }
 
-                _counts[src] += coordinator.Read(src, worker);
+                _counts[src] += (long)port.Metadata(src)![0];
                 if (src < worker)
                 {
                     after += _counts[src];

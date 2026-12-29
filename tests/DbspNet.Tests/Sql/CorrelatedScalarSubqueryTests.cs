@@ -92,33 +92,6 @@ public class CorrelatedScalarSubqueryTests
     }
 
     [Fact]
-    public void Resolver_CorrelatedNonAggregate_Rejected()
-    {
-        var ex = Assert.Throws<ResolveException>(() => Plan(
-            [
-                "CREATE TABLE orders (cust INT NOT NULL, region INT NOT NULL)",
-                "CREATE TABLE vips (vid INT NOT NULL, region INT NOT NULL)",
-            ],
-            "SELECT cust FROM orders WHERE cust > (SELECT vid FROM vips WHERE vips.region = orders.region)"));
-        Assert.Contains("aggregate", ex.Message);
-    }
-
-    [Fact]
-    public void Resolver_CorrelationInsideAggregate_Rejected()
-    {
-        // Correlation refs inside an aggregate argument fall out as
-        // "unknown column" because CollectAggregatesInto doesn't thread the
-        // outerSchema (correlation in aggregates isn't supported in v1
-        // anyway). Either error shape is acceptable as a rejection signal.
-        Assert.Throws<ResolveException>(() => Plan(
-            [
-                "CREATE TABLE orders (cust INT NOT NULL, region INT NOT NULL)",
-                "CREATE TABLE vips (vid INT NOT NULL, region INT NOT NULL, amt INT NOT NULL)",
-            ],
-            "SELECT cust FROM orders WHERE cust > (SELECT MAX(amt + orders.region) FROM vips WHERE vips.region = orders.region)"));
-    }
-
-    [Fact]
     public void Resolver_NonEquiCorrelation_Rejected()
     {
         var ex = Assert.Throws<ResolveException>(() => Plan(
@@ -127,7 +100,7 @@ public class CorrelatedScalarSubqueryTests
                 "CREATE TABLE vips (vid INT NOT NULL, region INT NOT NULL, amt INT NOT NULL)",
             ],
             "SELECT cust FROM orders WHERE amt > (SELECT MAX(amt) FROM vips WHERE vips.region > orders.region)"));
-        Assert.Contains("equi-correlation", ex.Message);
+        Assert.Contains("no equality", ex.Message);
     }
 
     // ---------- End-to-end ----------
@@ -456,18 +429,6 @@ public class CorrelatedScalarSubqueryTests
         }
 
         await Task.Run(() => Plan(EdgesAndStarts, sql)).WaitAsync(TimeSpan.FromSeconds(10));
-    }
-
-    /// <summary>A derived table's own correlation is not lifted; left in place beside one in the
-    /// subquery's WHERE, it reached the compiler.</summary>
-    [Theory]
-    [InlineData("SELECT e.dst, (SELECT COUNT(*) FROM (SELECT x FROM starts WHERE x = e.src) s WHERE s.x = e.src) AS c FROM edges e")]
-    [InlineData("SELECT e.dst FROM edges e WHERE e.dst IN (SELECT s.x FROM (SELECT x FROM starts WHERE x = e.src) s WHERE s.x = e.src)")]
-    [InlineData("SELECT e.dst FROM edges e WHERE EXISTS (SELECT s.x FROM (SELECT x FROM starts WHERE x = e.src) s WHERE s.x = e.src)")]
-    public void ACorrelationInADerivedTable_IsNotSupported(string sql)
-    {
-        var e = Assert.Throws<ResolveException>(() => Plan(EdgesAndStarts, sql));
-        Assert.Contains("in a derived table of its FROM", e.Message, StringComparison.Ordinal);
     }
 
     /// <summary>A correlation under any other node the resolver cannot lift it out of is refused by the

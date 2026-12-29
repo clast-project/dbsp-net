@@ -103,6 +103,7 @@ public static class ParallelSnapshot
                 nameof(retainCount), retainCount, "retainCount must be at least 1");
         }
 
+        circuit.Shape.RequireWhole("write a checkpoint");
         var replicas = circuit.Replicas;
         var (tick, generation) = await Snapshot.NextSnapDirAsync(fs, circuit.TickCount, cancellationToken)
             .ConfigureAwait(false);
@@ -118,7 +119,7 @@ public static class ParallelSnapshot
         for (var w = 0; w < replicas.Count; w++)
         {
             var replica = replicas[w];
-            var dir = WorkerDir(snapName, w);
+            var dir = WorkerDir(snapName, circuit.Shape.GlobalId(w));
             tasks[w] = Task.Run(
                 async () => await Snapshot.WriteDirAsync(
                     replica, fs, dir, metadata: null, durable: null, cancellationToken, session).ConfigureAwait(false),
@@ -150,7 +151,7 @@ public static class ParallelSnapshot
 
         var manifestKey = snapName + "/" + ParallelManifestFile;
         var manifest = new ParallelSnapshotManifest(
-            ParallelSnapshotManifest.CurrentSchemaVersion, replicas.Count, tick, metadata,
+            ParallelSnapshotManifest.CurrentSchemaVersion, circuit.Workers, tick, metadata,
             circuit.PartitionFingerprint, [.. counts.Select(c => ContentChecksum.Format(c.ManifestChecksum))]);
         var manifestChecksum = await manifest.WriteAsync(fs, manifestKey, cancellationToken).ConfigureAwait(false);
         if (durable is not null)
@@ -273,6 +274,9 @@ public static class ParallelSnapshot
         using var gcMode = CheckpointGcMode.Enter();
         ArgumentNullException.ThrowIfNull(circuit);
         ArgumentNullException.ThrowIfNull(fs);
+
+        // Before anything is read: whatever the store holds, a partial circuit cannot restore it.
+        circuit.Shape.RequireWhole("restore a checkpoint");
         await CheckpointCleanup.WaitAsync(fs).ConfigureAwait(false);
 
         // As Snapshot.ReadAsync: the store's files are read as they are now, not through a handle kept on a
@@ -312,20 +316,21 @@ public static class ParallelSnapshot
             .ConfigureAwait(false);
         manifest.EnsureSchemaVersion(current);
         manifest.EnsurePartitionHash(current, circuit.PartitionFingerprint);
-        var replicas = circuit.Replicas;
-        if (manifest.Workers != replicas.Count)
+        if (manifest.Workers != circuit.Workers)
         {
             throw new InvalidDataException(
                 $"parallel snapshot was written with {manifest.Workers} workers but this circuit " +
-                $"has {replicas.Count}. The worker count is fixed across a run and its recovery " +
+                $"has {circuit.Workers}. The worker count is fixed across a run and its recovery " +
                 "(the hash partition depends on W); rebuild the circuit with the recorded worker count.");
         }
+
+        var replicas = circuit.Replicas;
 
         // Validate every worker before restoring any, so a mismatch leaves the circuit untouched.
         var workerManifests = new SnapshotManifest[replicas.Count];
         for (var w = 0; w < replicas.Count; w++)
         {
-            var m = await Snapshot.ReadManifestAsync(replicas[w], fs, WorkerDir(current, w), cancellationToken, manifest.WorkerChecksum(current, w))
+            var m = await Snapshot.ReadManifestAsync(replicas[w], fs, WorkerDir(current, circuit.Shape.GlobalId(w)), cancellationToken, manifest.WorkerChecksum(current, circuit.Shape.GlobalId(w)))
                 .ConfigureAwait(false);
             if (m.Tick != manifest.Tick)
             {
@@ -353,7 +358,7 @@ public static class ParallelSnapshot
         for (var w = 0; w < replicas.Count; w++)
         {
             var replica = replicas[w];
-            var dir = WorkerDir(current, w);
+            var dir = WorkerDir(current, circuit.Shape.GlobalId(w));
             var workerManifest = workerManifests[w];
             tasks[w] = Task.Run(
                 async () => await Snapshot.LoadDirAsync(

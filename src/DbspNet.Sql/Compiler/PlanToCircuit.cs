@@ -104,21 +104,22 @@ public static partial class PlanToCircuit
         out ParallelStructuralCompiledQuery? compiled,
         ISqlSnapshotCodecs? snapshotCodecs = null,
         CompileOptions? options = null) =>
-        TryCompileParallel(plan, workers, out compiled, snapshotCodecs, options, StructuralRowCodec.Instance);
+        TryCompileParallel(
+            plan, ExecutionShape.SingleProcess(workers), out compiled, snapshotCodecs, options, StructuralRowCodec.Instance);
 
     /// <summary><see cref="TryCompileParallel(LogicalPlan, int, out ParallelStructuralCompiledQuery?, ISqlSnapshotCodecs?, CompileOptions?)"/>
     /// under another row codec (tests: a recording codec sees every row the circuit and its inputs
     /// build).</summary>
     internal static bool TryCompileParallel(
         LogicalPlan plan,
-        int workers,
+        ExecutionShape shape,
         out ParallelStructuralCompiledQuery? compiled,
         ISqlSnapshotCodecs? snapshotCodecs,
         CompileOptions? options,
         IRowCodec<StructuralRow> codec)
     {
         ArgumentNullException.ThrowIfNull(plan);
-        ArgumentOutOfRangeException.ThrowIfLessThan(workers, 1);
+        ArgumentNullException.ThrowIfNull(shape);
         compiled = null;
         options ??= CompileOptions.Default;
 
@@ -151,12 +152,11 @@ public static partial class PlanToCircuit
         var prevStagingCapacity = SpineStagingConfig.Capacity;
         SpineStagingConfig.Capacity = options.TraceFamily == TraceFamily.Spine ? options.SpineStagingCapacity : 0;
         ParallelCircuit circuit;
-        var replica = 0;
         try
         {
-            circuit = ParallelCircuit.Build(workers, builder =>
+            circuit = ParallelCircuit.Build(shape, builder =>
             {
-                var first = replica++ == 0;
+                var first = builder.IsFirstReplica;
                 var replicaLate = new List<LateSource>();
                 var streams = new Dictionary<string, Stream<ZSet<StructuralRow, Z64>>>(StringComparer.Ordinal);
 
@@ -165,8 +165,8 @@ public static partial class PlanToCircuit
                 // the step-boundary global max.
                 var frontiers = new Dictionary<LatenessSource, IFrontier>();
                 var ctx = new CompileContext(
-                    streams, tableSchemas, codec, snapshotCodecs, options, monotonicity,
-                    frontiers, emptyShareable, workers, options.RelationRowCounts)
+                    builder.Workers, streams, tableSchemas, codec, snapshotCodecs, options, monotonicity,
+                    frontiers, emptyShareable, options.RelationRowCounts)
                 {
                     SharedPlans = SharedPlanNodes(plan),
                 };
@@ -206,7 +206,11 @@ public static partial class PlanToCircuit
                     }
                 }
 
-                late.AddRange(replicaLate);
+                // Every replica's drop counts read the same total over the workers: register one's.
+                if (first)
+                {
+                    late.AddRange(replicaLate);
+                }
             });
             circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
             circuit.PlanFingerprint = PlanFingerprint.OfQuery(plan);
@@ -442,7 +446,7 @@ public static partial class PlanToCircuit
                     ? CollectShareableArrangements(plan)
                     : (IReadOnlySet<ArrangementKey>)System.Collections.Immutable.ImmutableHashSet<ArrangementKey>.Empty;
                 var ctx = new CompileContext(
-                    streams, tableSchemas, codec, snapshotCodecs, options, monotonicity, frontiers, shareable)
+                    builder.Workers, streams, tableSchemas, codec, snapshotCodecs, options, monotonicity, frontiers, shareable)
                 {
                     SingleUseCtes = SingleUseCtes(plan),
                     SharedPlans = SharedPlanNodes(plan),
@@ -716,7 +720,7 @@ public static partial class PlanToCircuit
                         ? CollectShareableArrangements(optimizedQuery)
                         : emptyShareable;
                     var ctx = new CompileContext(
-                        streams, schemas, codec, snapshotCodecs, options, monotonicity, frontiers, shareable)
+                        builder.Workers, streams, schemas, codec, snapshotCodecs, options, monotonicity, frontiers, shareable)
                     {
                         InlineViews = inlineViews,
                         SingleUseCtes = SingleUseCtes(optimizedQuery, inlineViews),
@@ -843,14 +847,15 @@ public static partial class PlanToCircuit
         out ParallelCompiledProgram? compiled,
         ISqlSnapshotCodecs? snapshotCodecs = null,
         CompileOptions? options = null) =>
-        TryCompileProgramParallel(tables, views, workers, out compiled, snapshotCodecs, options, errorViewOutput: false);
+        TryCompileProgramParallel(
+            tables, views, ExecutionShape.SingleProcess(workers), out compiled, snapshotCodecs, options, errorViewOutput: false);
 
     /// <param name="errorViewOutput">Materialise the built-in <c>error_view</c> as an output, as
     /// <see cref="CompileProgram(IReadOnlyList{CreateTablePlan}, IReadOnlyList{ProgramView}, ISqlSnapshotCodecs?, CompileOptions?, bool)"/>.</param>
     internal static bool TryCompileProgramParallel(
         IReadOnlyList<CreateTablePlan> tables,
         IReadOnlyList<ProgramView> views,
-        int workers,
+        ExecutionShape shape,
         out ParallelCompiledProgram? compiled,
         ISqlSnapshotCodecs? snapshotCodecs,
         CompileOptions? options,
@@ -858,7 +863,7 @@ public static partial class PlanToCircuit
     {
         ArgumentNullException.ThrowIfNull(tables);
         ArgumentNullException.ThrowIfNull(views);
-        ArgumentOutOfRangeException.ThrowIfLessThan(workers, 1);
+        ArgumentNullException.ThrowIfNull(shape);
         compiled = null;
         options ??= CompileOptions.Default;
         var codec = StructuralRowCodec.Instance;
@@ -961,14 +966,13 @@ public static partial class PlanToCircuit
         SpineStagingConfig.Capacity = options.TraceFamily == TraceFamily.Spine ? options.SpineStagingCapacity : 0;
         ParallelCircuit circuit;
         var reshard = new ReshardRecorder();
-        var replica = 0;
         try
         {
-            circuit = ParallelCircuit.Build(workers, builder =>
+            circuit = ParallelCircuit.Build(shape, builder =>
             {
                 // The closure runs once per replica, in worker order; record placements while
                 // building replica 0 only.
-                reshard.Active = replica++ == 0;
+                reshard.Active = builder.IsFirstReplica;
                 var streams = new Dictionary<string, Stream<ZSet<StructuralRow, Z64>>>(StringComparer.Ordinal);
                 var schemas = new Dictionary<string, Schema>(StringComparer.Ordinal);
 
@@ -997,7 +1001,12 @@ public static partial class PlanToCircuit
 
                 }
 
-                late.AddRange(replicaLate);
+                // Every replica's drop counts read the same total over the workers: register one's.
+                if (builder.IsFirstReplica)
+                {
+                    late.AddRange(replicaLate);
+                }
+
                 if (buildErrorView)
                 {
                     var (_, stream) = builder.ZSetInput<StructuralRow, Z64>(ErrorView.Name);
@@ -1014,7 +1023,7 @@ public static partial class PlanToCircuit
                         builder.Output(integrated.Output, "view:" + ErrorView.Name);
                         if (!viewShards.TryGetValue(ErrorView.Name, out var shardList))
                         {
-                            shardList = new List<IntegratedViewHandle<StructuralRow>>(workers);
+                            shardList = new List<IntegratedViewHandle<StructuralRow>>(shape.LocalWorkers);
                             viewShards[ErrorView.Name] = shardList;
                         }
 
@@ -1033,8 +1042,8 @@ public static partial class PlanToCircuit
                     // operators get their own codec instances — exactly what the
                     // per-worker snapshot subtree expects.
                     var ctx = new CompileContext(
-                        streams, schemas, codec, snapshotCodecs, options, monotonicity,
-                        frontiers, emptyShareable, workers, rowCounts)
+                        builder.Workers, streams, schemas, codec, snapshotCodecs, options, monotonicity,
+                        frontiers, emptyShareable, rowCounts)
                     {
                         Reshard = reshard,
                         SharedPlans = SharedPlanNodes(optimized),
@@ -1088,7 +1097,7 @@ public static partial class PlanToCircuit
                         // handles in shard order.
                         if (!viewShards.TryGetValue(v.ViewName, out var shardList))
                         {
-                            shardList = new List<IntegratedViewHandle<StructuralRow>>(workers);
+                            shardList = new List<IntegratedViewHandle<StructuralRow>>(shape.LocalWorkers);
                             viewShards[v.ViewName] = shardList;
                         }
 
@@ -1632,6 +1641,7 @@ public static partial class PlanToCircuit
     private sealed class CompileContext
     {
         public CompileContext(
+            int workers,
             IReadOnlyDictionary<string, Stream<ZSet<StructuralRow, Z64>>> scans,
             IReadOnlyDictionary<string, Schema> tableSchemas,
             IRowCodec<StructuralRow> codec,
@@ -1640,7 +1650,6 @@ public static partial class PlanToCircuit
             MonotonicityInfo monotonicity,
             IReadOnlyDictionary<LatenessSource, IFrontier> frontiers,
             IReadOnlySet<ArrangementKey> shareableArrangements,
-            int workers = 1,
             IReadOnlyDictionary<string, long>? rowCounts = null)
         {
             Scans = scans;
@@ -1701,8 +1710,9 @@ public static partial class PlanToCircuit
         }
 
         /// <summary>
-        /// Replica count W when this compile targets a <see cref="ParallelCircuit"/>;
-        /// 1 for a plain single circuit. When &gt; 1 the key-sensitive operators
+        /// Global worker count W when this compile targets a <see cref="ParallelCircuit"/>, read from its
+        /// builder (<see cref="CircuitBuilder.Workers"/>) so that it cannot differ from the count the exchanges
+        /// are built with; 1 for a plain single circuit. When &gt; 1 the key-sensitive operators
         /// (join / aggregate / distinct / partitioned window / partitioned top-K)
         /// re-shard by their key so equal keys co-locate on one worker; at W&lt;=1
         /// every <c>Exchange*</c> the compiler emits degrades to the identical
@@ -5753,8 +5763,8 @@ public static partial class PlanToCircuit
 
         // Parallel: both sides shard on the key tuple's whole-row hash. The narrowed
         // subquery rows ARE key tuples, so shuffle them before the Distinct (which must
-        // see every copy of a tuple); the outer rows shuffle by their probe tuple inside
-        // ExchangeIndex below. Identity / GroupProject at W<=1.
+        // see every copy of a tuple); the outer rows shuffle by their probe tuple below.
+        // Identity / GroupProject at W<=1.
         int KeyPart(StructuralRow keyRow) => StablePartitionHash.OfWholeRow(keyRow, keySchema);
         subqueryProjected = builder.Exchange(subqueryProjected, KeyPart);
 
@@ -5764,10 +5774,25 @@ public static partial class PlanToCircuit
             snapshotCodec: ctx.SnapshotCodecs?.CreateZSetTraceCodec(keySchema),
             reshard: keyPlace);
 
+        // An anti-join's outer rows move to their key's worker first: the Difference below takes the matched ones
+        // back there. A row on one worker and what takes it back on another sum to nothing, but an operator that
+        // looks at a worker's rows by themselves would see both: a filter on NOW() drops what is below zero, an
+        // expression fails for a row that is not there (docs/design-program-temporal.md §2 Q3).
+        // Rows with a NULL key (a null-safe one aside, which matches) are taken back by nothing. They stay where
+        // they are, so that many of them are not one worker's. Where the key's type has no NULL, every row moves, also one that has a NULL all the same.
+        var nullSafe = NullSafeKeys(plan.EquiKeys);
+        var moves = plan.IsAnti && ctx.Workers > 1;
+        var nullsStay = moves && plan.EquiKeys.Any(k => k is not NullSafeSemiJoinEqui && k.OuterKey.Type.Nullable);
+        var probed = nullsStay ? builder.Filter(outer, row => HasNoNullProbe(probeFns, nullSafe, row)) : outer;
+        if (moves)
+        {
+            probed = builder.Exchange(probed, row => KeyPart(ProbeKeyOf(row)));
+        }
+
         // Filter NULL probes (NULL = anything is NULL, never TRUE in WHERE)
         // and NULL inner-key tuples (same reason).
-        var outerNonNull = builder.Filter(outer, row => HasNoNullProbe(probeFns, row));
-        var subqNonNull = builder.Filter(subqueryDistinct, row => HasNoNullKeyRow(row));
+        var outerNonNull = nullsStay ? probed : builder.Filter(probed, row => HasNoNullProbe(probeFns, nullSafe, row));
+        var subqNonNull = builder.Filter(subqueryDistinct, row => HasNoNullKeyRow(row, nullSafe));
 
         StructuralRow ProbeKeyOf(StructuralRow row)
         {
@@ -5780,8 +5805,9 @@ public static partial class PlanToCircuit
             return codec.AdoptRow(keySchema, vs);
         }
 
-        var outerIndexed = builder.ExchangeIndex<StructuralRow, StructuralRow, Z64>(
-            outerNonNull, row => KeyPart(ProbeKeyOf(row)), ProbeKeyOf);
+        var outerIndexed = moves
+            ? builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(outerNonNull, ProbeKeyOf, static row => row)
+            : builder.ExchangeIndex<StructuralRow, StructuralRow, Z64>(outerNonNull, row => KeyPart(ProbeKeyOf(row)), ProbeKeyOf);
         // The subquery's distinct key tuples are the keys; the value would repeat them, so it is
         // empty (docs/design-flat-trace-state.md §3.26).
         var subqIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
@@ -5809,12 +5835,15 @@ public static partial class PlanToCircuit
             // matches nothing, so an outer row with a NULL probe or correlation key is kept: a
             // correlated NOT EXISTS over no rows is TRUE, and NOT IN's filter above (the resolver's
             // LayerStatusAndFilter) decides a NULL probe by whether the subquery is empty.
-            // Difference is linear, so at W>1 the unshuffled outer and the key-sharded matched rows
-            // need not share a worker; the result is unpartitioned.
-            return builder.Difference(outer, matched);
+            matched = builder.Difference(probed, matched);
+            if (nullsStay)
+            {
+                // Partitioned by no key: the rows with a NULL one are anywhere.
+                return builder.Union(matched, builder.Filter(outer, row => !HasNoNullProbe(probeFns, nullSafe, row)));
+            }
         }
 
-        // A semi-join emits each outer row on the worker its probe tuple hashed to.
+        // A semi-join, and an anti-join whose key has no NULL, emits each outer row on the worker its probe tuple hashed to.
         // When every probe is a bare outer column, that is an honest partition on
         // those columns (the output schema is the outer schema).
         if (ctx.Workers > 1 && BareProbeIndices(plan.EquiKeys) is { } probeIndices)
@@ -5843,12 +5872,25 @@ public static partial class PlanToCircuit
         return indices;
     }
 
+    /// <summary>Which of <paramref name="keys"/> match NULL to NULL (<see cref="NullSafeSemiJoinEqui"/>); a
+    /// NULL in any other key matches nothing, so a row with one is not joined.</summary>
+    internal static bool[] NullSafeKeys(IReadOnlyList<SemiJoinEqui> keys)
+    {
+        var nullSafe = new bool[keys.Count];
+        for (var i = 0; i < nullSafe.Length; i++)
+        {
+            nullSafe[i] = keys[i] is NullSafeSemiJoinEqui;
+        }
+
+        return nullSafe;
+    }
+
     private static bool HasNoNullProbe(
-        Func<IReadOnlyList<object?>, object?>[] probeFns, StructuralRow row)
+        Func<IReadOnlyList<object?>, object?>[] probeFns, bool[] nullSafe, StructuralRow row)
     {
         for (var i = 0; i < probeFns.Length; i++)
         {
-            if (probeFns[i](row) is null)
+            if (!nullSafe[i] && probeFns[i](row) is null)
             {
                 return false;
             }
@@ -5857,11 +5899,25 @@ public static partial class PlanToCircuit
         return true;
     }
 
-    private static bool HasNoNullKeyRow(StructuralRow row)
+    private static bool HasNoNullKeyRow(StructuralRow row, bool[] nullSafe)
     {
         for (var i = 0; i < row.Count; i++)
         {
-            if (row[i] is null)
+            if (!nullSafe[i] && row[i] is null)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Whether the row's key columns <paramref name="indices"/> hold no NULL, a null-safe one aside.</summary>
+    private static bool HasNoNullKey(StructuralRow row, int[] indices, bool[] nullSafe)
+    {
+        for (var i = 0; i < indices.Length; i++)
+        {
+            if (!nullSafe[i] && row[indices[i]] is null)
             {
                 return false;
             }
@@ -6039,23 +6095,13 @@ public static partial class PlanToCircuit
         // Outer rows with a NULL component in the correlation key tuple
         // can never match (NULL = anything is NULL); route them to the
         // padded branch directly rather than through the join.
-        var validKeyOuter = builder.Filter(outer, row => HasNoNullProbe(probeFns, row));
-        var nullKeyOuter = builder.Filter(outer, row => !HasNoNullProbe(probeFns, row));
+        var nullSafe = NullSafeKeys(plan.CorrelationKeys);
+        var validKeyOuter = builder.Filter(outer, row => HasNoNullProbe(probeFns, nullSafe, row));
+        var nullKeyOuter = builder.Filter(outer, row => !HasNoNullProbe(probeFns, nullSafe, row));
 
         // Drop inner rows whose correlation tuple has any NULL — they
-        // wouldn't match a non-NULL outer key either.
-        var validInner = builder.Filter(subqueryStream, row =>
-        {
-            for (var i = 0; i < innerIndices.Length; i++)
-            {
-                if (row[innerIndices[i]] is null)
-                {
-                    return false;
-                }
-            }
-
-            return true;
-        });
+        // wouldn't match a non-NULL outer key either (a null-safe key aside).
+        var validInner = builder.Filter(subqueryStream, row => HasNoNullKey(row, innerIndices, nullSafe));
 
         var outerIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
             validKeyOuter, OuterKeyOf, row => row);

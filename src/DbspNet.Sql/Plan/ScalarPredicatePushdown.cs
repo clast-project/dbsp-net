@@ -247,8 +247,8 @@ internal static class ScalarPredicatePushdown
         }
     }
 
-    /// <summary>The joins <see cref="Resolver"/> layered on an input: the correlated ones from the bottom
-    /// up, one column each, then one join for all the uncorrelated.</summary>
+    /// <summary>The joins <see cref="Resolver"/> layered on an input, or on a CTE of it: the correlated ones from the
+    /// bottom up, one column each, then one join for all the uncorrelated.</summary>
     private sealed class Layers
     {
         private readonly LogicalPlan _input;
@@ -258,7 +258,6 @@ internal static class ScalarPredicatePushdown
 
         private Layers(LogicalPlan input, LogicalPlan joined)
         {
-            _input = input;
             _schema = joined.Schema;
             var plan = joined;
             if (!ReferenceEquals(plan, input) && plan is ScalarSubqueryJoinPlan s)
@@ -267,12 +266,13 @@ internal static class ScalarPredicatePushdown
                 plan = s.Input;
             }
 
-            while (!ReferenceEquals(plan, input))
+            while (!ReferenceEquals(plan, input) && plan is CorrelatedScalarSubqueryJoinPlan layer)
             {
-                var layer = (CorrelatedScalarSubqueryJoinPlan)plan;
                 _correlated.Insert(0, layer);
                 plan = layer.Input;
             }
+
+            _input = plan;
         }
 
         public static Layers Of(LogicalPlan input, LogicalPlan joined) => new(input, joined);

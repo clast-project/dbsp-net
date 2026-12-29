@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Runtime.CompilerServices;
 using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Sql.Compiler;
@@ -92,7 +93,7 @@ public class RowAdoptionTests
     {
         using var _ = SpillSettings.UseStepSpill(null);
         var codec = new RecordingCodec();
-        Assert.True(PlanToCircuit.TryCompileParallel(Resolve(sql), 2, out var q, null, null, codec));
+        Assert.True(PlanToCircuit.TryCompileParallel(Resolve(sql), ExecutionShape.SingleProcess(2), out var q, null, null, codec));
         using (q)
         {
             for (var tick = 0; tick < 3; tick++)
@@ -173,7 +174,7 @@ public class RowAdoptionTests
         using var _ = SpillSettings.UseStepSpill(null);
         var codec = new RecordingCodec();
         Assert.True(PlanToCircuit.TryCompileParallel(
-            Resolve("SELECT a + b AS s FROM t"), 2, out var q, null, null, codec));
+            Resolve("SELECT a + b AS s FROM t"), ExecutionShape.SingleProcess(2), out var q, null, null, codec));
         using (q)
         {
             var scratch = new object?[2];

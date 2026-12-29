@@ -1251,6 +1251,12 @@ every run.
   counter would keep a dropped program's bytes, and every later program in the process would run
   over budget.
 - **`SpillSettings`** holds the knob, the first of §5.5's.
+- **The queue is summed on the way** (2026-12-28, #184). It took every change as it came, so rows that come and go in a small
+  partition left all their changes there until the next flush, and a partition that had emptied read them all with the next
+  change to it. Equal rows are now summed when the partition empties, and when its queue has doubled since it was last summed
+  (and has more than 64 entries). So it holds at most about twice what is left, at a constant cost for each change. Sums are
+  exact (#55): one past a `long` stays in parts. What is taken out of the queue, and a partition that leaves the cache, leave
+  the estimate too (`OrderedPartitionStoreTests`).
 
 **Tests.** `WindowWriteBackBudgetTests` covers LAG, RANK and a framed SUM OVER, with small and
 large partitions:
@@ -4173,7 +4179,7 @@ the work is spread, so choosing them is a performance decision that can be revis
 #### 5.50.3 The per-tick protocol
 
 One operator, `RangeRankOp`, replaces the `GatherToWorkerZero` exchange and the rank. It owns its
-exchange coordinators (`ParallelBuildContext.NextCoordinator`, like `ExchangeOp`). Every replica holds the
+exchanges (`ParallelBuildContext.OpenExchange`, like `ExchangeOp`). Every replica holds the
 same splitters and the same vector of W range counts.
 
 1. **Count barrier** (every tick, W longs). Each worker publishes its delta's net weight. Every replica
@@ -4292,7 +4298,7 @@ given an offset, plus routing, the protocol and the snapshot), compiler ~80, tes
 #### 5.50.8 Stage 1: the stand-in, measured
 
 `dotnet run -c Release -- globalrank [rows] [runs] [arms] [workers]` (`GlobalRankStandIn`; it needs the new
-internal hook `CircuitBuilder.Rendezvous<T>()`, a shared W×W coordinator for an operator that does its
+internal hook `CircuitBuilder.OpenExchange<T>()`, a port of a shared exchange for an operator that does its
 own all-gather). 15,159,841 rows, W = 12, Mac mini M4, server GC, one run per arm. **All three arms have
 identical output checksums on every tick**, in both settings below. A 200K-row W = 4 smoke run agreed too.
 
@@ -4351,7 +4357,7 @@ Built as §5.50.3–4 describe, default on. `DBSPNET_RANGE_RANK=off` gathers; `D
 (default 65,536) is `T_min`.
 
 - **`RangeRankOp`** (Core) does the routing and the three rendezvous itself. It gets its coordinators from
-  `CircuitBuilder.Rendezvous<T>()`: sizes every tick, samples on a re-split, route every tick. It steps a
+  `CircuitBuilder.OpenExchange<T>()`: sizes every tick, samples on a re-split, route every tick. It steps a
   private single-partition `PartitionedRankOp`, which is not registered with the circuit, with the
   gathered rank's constant key. Ranks are offset inside that operator: `SetOffsets(old, new)` shifts the
   old and new rankings in `EmitDiff` and `ComputeWindow`. A changed offset touches every partition, delta

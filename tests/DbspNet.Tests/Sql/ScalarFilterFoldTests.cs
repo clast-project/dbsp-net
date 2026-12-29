@@ -404,6 +404,21 @@ public class ScalarFilterFoldTests
         Assert.ThrowsAny<Exception>(() => run.Step([([2L, 0L, 1L], 1)], []));
     }
 
+    /// <summary>Nor in a subquery that is itself evaluated for the outer rows' values.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public void AnUnaskedKey_OfANestedSubquery_IsNotComputed(int workers)
+    {
+        const string Sql = "SELECT o.id, (SELECT SUM((SELECT 6 / COUNT(i.qty) FROM i WHERE i.k = p.k)) FROM o AS p WHERE p.k = o.k AND p.amt < o.amt) AS amt FROM o";
+        using var run = new Run(Program(Sql), workers);
+        Assert.Equal("1:6 2:NULL", run.Step(
+            [([1L, 0L, 5L], 1), ([2L, 0L, 3L], 1)],
+            [([0L, 0L, 1L], 1), .. Enumerable.Range(1, 9).Select(n => (new object?[] { (long)n, (long)n, null }, 1L))]));
+        Assert.Equal("1:3 2:NULL 3:6", run.Step([([3L, 0L, 6L], 1)], [([10L, 0L, 1L], 1)]));
+        Assert.ThrowsAny<Exception>(() => run.Step([([4L, 1L, 1L], 1), ([5L, 1L, 2L], 1)], []));
+    }
+
     /// <summary>An outer row and its count in one tick: the row that leaves as the count drops to zero, and the one that
     /// comes as it leaves zero, raise nothing; a row that stays does.</summary>
     [Theory]

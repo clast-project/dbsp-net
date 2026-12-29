@@ -85,8 +85,11 @@ lists) uses flat nodes, not nested binary ones, which avoids deep recursion.
 
 **Resolver.** It binds names to column indices and types every expression. It
 expands `*` and splits aggregates. It lifts subqueries into semi-join and
-scalar-subquery-join plans, including decorrelation, and recognises the
-window, rank, TOP-K and temporal-filter shapes. Errors throw `ResolveException`.
+scalar-subquery-join plans, and recognises the window, rank, TOP-K and
+temporal-filter shapes. A correlated subquery is decorrelated: on the
+equalities of its WHERE where they hold all its outer columns, else by
+evaluating it for the distinct values the outer rows have
+(`Resolver.Decorrelation.cs`). Errors throw `ResolveException`.
 
 **Logical plan.** A record algebra in `LogicalPlan.cs`. It covers Scan, Filter,
 Project, Join, Aggregate, UnionAll, Distinct, Difference, SemiJoin,
@@ -99,6 +102,7 @@ carries its output `Schema`.
 - Join keys from a WHERE: an inner join without a key takes the equalities between its sides
   (`FROM a, b WHERE a.x = b.y`).
 - Projection composition.
+  A projection stays apart where expressions of more than about a thousand nodes would be computed more than once.
 - Aggregate-input narrowing, including non-linear aggregates when the input's
   weights are provably positive.
 - Join column pruning, through inner joins and residual-free outer joins.
@@ -180,7 +184,7 @@ across W workers.
 - Inputs are hash-sharded (`ShardedInputHandle`, `StablePartitionHash`), and
   outputs are gathered.
 - Exchange operators (`Circuit/Operators/Exchange*`, `BroadcastExchangeOp`)
-  repartition streams at a barrier coordinated by `ExchangeCoordinator`.
+  repartition streams through an `ExchangePort` (send, complete, receive); in one process, a mailbox grid and a barrier.
 - The SQL compilers insert exchanges where a keyed operator needs
   co-partitioned input.
 - Small dimensions in INNER and LEFT joins can be broadcast instead of
@@ -337,10 +341,11 @@ were written inline, and the sources stay base-table columns.
 **Parallel.** Both structural parallel paths enforce `LATENESS`. Each replica
 sees only its shard, so a frontier built from its own max would drop different
 rows than the serial path. Instead, each replica's `LatenessOperator` joins a
-step-boundary `GlobalMaxReduction`. After every `ParallelCircuit.Step`, the
-driver takes the max of the replicas' `max_seen` and hands it back to each.
+step-boundary `GlobalMaxReduction`. At the end of every `ParallelCircuit.Step`,
+the max of the replicas' `max_seen` is handed back to each (`StepBoundary`,
+which also sums their counts of dropped rows).
 - The driver does this between the "done" rendezvous and the next "go", so it
-  needs no extra barrier or exchange: about 15 ns per column per step at W=12.
+  needs no extra barrier or exchange: about 40 ns per column per step at W=12.
 - Every replica therefore drops against the global frontier as of the start of
   the tick, which is the serial rule and Feldera's (it filters on the delayed
   waterline).

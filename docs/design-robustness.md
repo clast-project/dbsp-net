@@ -630,7 +630,7 @@ about finding those failures before users do.
     classified, and a wrong answer only by the one verified rule below. Each class names a
     `docs/skipped.md` entry (checked to exist) or a dialect difference:
     - `aggregate-distinct`: `SUM`/`AVG(DISTINCT x)` (skipped.md, Aggregate functions).
-    - `non-equi-correlation`: correlated subqueries correlated by `<` / `>` (skipped.md, Query
+    - `non-equi-correlation`: correlated subqueries correlated by `<` / `>` alone (skipped.md, Query
       constructs); most of select1–3.
     - `join-reordering`: a join that would build more than 100,000 pairs, counted exactly before
       it runs (NULL keys pair with nothing; joins inside and between CTEs included) over the final
@@ -1175,7 +1175,8 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
         another, so the rule reads them twice and requires every one unchanged and still live the
         second time: otherwise an exchange that completed between two reads (worker 0 read in it,
         worker 1 read at "done" after it) would look like a deadlock. The abort releases the waiters,
-        and the step fails.
+        and the step fails. (A wait that another process can end gives no verdict: docs/design-distributed.md, D10. In
+        a single process there is none.)
       - a *stall* (with the timeout set) is a worker, not waiting, whose progress has not moved for the
         timeout. It is abandoned: the hang watch and the worker race to claim its status, so an
         abandoned worker never touches the parallel driver's shared state again (at most it finishes

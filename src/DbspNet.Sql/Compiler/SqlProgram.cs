@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System;
 using System.Collections.Generic;
+using DbspNet.Core.Circuit;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
 using SqlParser = DbspNet.Sql.Parser.Parser;
@@ -83,12 +84,26 @@ public static class SqlProgram
         CompileOptions? options = null,
         bool numericStringCoercion = false,
         NullCollation nullCollation = NullCollation.High,
+        SqlDialect dialect = SqlDialect.Default) =>
+        TryCompileParallel(
+            statements, outputViews, ExecutionShape.SingleProcess(workers), out compiled, snapshotCodecs, options,
+            numericStringCoercion, nullCollation, dialect);
+
+    internal static bool TryCompileParallel(
+        IReadOnlyList<string> statements,
+        ISet<string> outputViews,
+        ExecutionShape shape,
+        out ParallelCompiledProgram? compiled,
+        ISqlSnapshotCodecs? snapshotCodecs = null,
+        CompileOptions? options = null,
+        bool numericStringCoercion = false,
+        NullCollation nullCollation = NullCollation.High,
         SqlDialect dialect = SqlDialect.Default)
     {
         options = PinIngestErrors(options);
         var resolved = Resolve(statements, outputViews, numericStringCoercion, nullCollation, dialect);
         if (!PlanToCircuit.TryCompileProgramParallel(
-                resolved.Tables, resolved.Views, workers, out compiled, snapshotCodecs, options, resolved.ErrorViewOutput))
+                resolved.Tables, resolved.Views, shape, out compiled, snapshotCodecs, options, resolved.ErrorViewOutput))
         {
             return false;
         }
@@ -96,7 +111,7 @@ public static class SqlProgram
         var sql = statements.ToArray();
         var views = OutputNames(resolved);
         compiled!.Rebuild = () =>
-            TryCompileParallel(sql, views, workers, out var again, snapshotCodecs, options, numericStringCoercion, nullCollation, dialect)
+            TryCompileParallel(sql, views, shape, out var again, snapshotCodecs, options, numericStringCoercion, nullCollation, dialect)
                 ? again!
                 : throw new InvalidOperationException("the program no longer compiles in parallel");
         return true;

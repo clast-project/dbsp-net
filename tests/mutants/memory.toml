@@ -1129,3 +1129,66 @@ find    = "                    if (at.TryGetValue(row, out var j))"
 replace = "                    if (at.TryGetValue(row, out var j) && j < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.OutputFromBlocksTests"
 expect  = "killed"
+
+# A partition store sums its queue once it has doubled,
+[[mutant]]
+id      = "partition-store-queues-for-ever"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "if (sum || Rows.Count > _sumAt)"
+replace = "if (sum)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+# and when the partition empties,
+[[mutant]]
+id      = "partition-store-empties-with-a-queue"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "queued.Add(change, perRow, sum: emptied);"
+replace = "queued.Add(change, perRow, sum: false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+# with the rows that are gone from the record too.
+[[mutant]]
+id      = "partition-store-queue-forgets-a-deletion"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "for (var rest = sum; rest != 0;)"
+replace = "for (var rest = sum; rest > 0;)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+# What it counts goes with the queue,
+[[mutant]]
+id      = "partition-store-counts-what-was-summed"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "            _rowBytes = 0;"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+# with a partition that emptied,
+[[mutant]]
+id      = "partition-store-counts-an-empty-partition"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "added -= ((CachedRows)cached).Bytes;"
+replace = "added -= 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+# and with one that leaves for chunks: its rows
+[[mutant]]
+id      = "partition-store-counts-a-large-partition"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "Interlocked.Add(ref _cacheBytes, -cached.Bytes);"
+replace = "Interlocked.Add(ref _cacheBytes, 0);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+# and its queue.
+[[mutant]]
+id      = "partition-store-counts-a-large-partitions-queue"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "Interlocked.Add(ref _cacheBytes, -queued.Bytes);"
+replace = "Interlocked.Add(ref _cacheBytes, 0);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"

@@ -39,7 +39,8 @@ env:
 jobs:
   # A full run (weekly, or a dispatch without `only`) is split into shards: shard I of N runs the
   # mutants whose index % N == I, and every shard runs the canaries and pays for its own clean build
-  # and pristine test run. A PR or an `only` dispatch is one shard (0/1 = every chosen mutant).
+  # and pristine test run. A PR is two shards: sql.toml alone is about two hours. An `only` dispatch is
+  # one (0/1 = every chosen mutant).
   mutants:
     name: mutants (shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
@@ -47,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON((github.event_name == 'pull_request' || github.event.inputs.only != '') && '[0]' || '[0, 1, 2]') }}
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '[0, 1]' || github.event.inputs.only != '' && '[0]' || '[0, 1, 2, 3]') }}
     steps:
       - uses: actions/checkout@v7
         with:

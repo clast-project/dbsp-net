@@ -364,12 +364,22 @@ public sealed record JoinPlan(
     Schema Schema,
     bool AllowNullKeys = false) : LogicalPlan(Schema);
 
-/// <summary>One equi-join key for a <see cref="SemiJoinPlan"/>: an
-/// outer-side expression matched against a fixed inner-side column index.</summary>
-public sealed record SemiJoinEqui(
+/// <summary>One equi-join key for a <see cref="SemiJoinPlan"/> or a <see cref="CorrelatedScalarSubqueryJoinPlan"/>:
+/// an outer-side expression matched against a fixed inner-side column index. A key is SQL's equality, where NULL
+/// matches nothing, unless it is a <see cref="NullSafeSemiJoinEqui"/>.</summary>
+public record SemiJoinEqui(
     ResolvedExpression OuterKey,
     int InnerColumnIndex,
     SqlType Type);
+
+/// <summary>A key that is <c>IS NOT DISTINCT FROM</c>: NULL matches NULL. The decorrelator's keys over the outer
+/// values a subquery reads are, since a subquery is evaluated for a NULL as for any other value.</summary>
+/// <remarks>A record of its own and not a property of the other, so that the <see cref="PlanFingerprint"/> of a plan
+/// without one is what it was.</remarks>
+public sealed record NullSafeSemiJoinEqui(
+    ResolvedExpression OuterKey,
+    int InnerColumnIndex,
+    SqlType Type) : SemiJoinEqui(OuterKey, InnerColumnIndex, Type);
 
 /// <summary>
 /// Semi-join (equi-keyed): keep every row of <see cref="Input"/> whose

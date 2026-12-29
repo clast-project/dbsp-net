@@ -152,9 +152,21 @@ public static partial class PlanToCircuit
                     foreach (var p in paths[j])
                     {
                         var below = cols;
+                        if (ExpressionRewriter.IsBetterApart(p.Projections.Select(i => i.Expression), below))
+                        {
+                            // What is computed between these two joins is better computed once: the run starts above it.
+                            runs = j;
+                            break;
+                        }
+
                         cols = p.Projections
                             .Select(item => new ProjectionItem(ExpressionRewriter.SubstituteViaProjection(item.Expression, below), item.Name, item.Qualifier))
                             .ToList();
+                    }
+
+                    if (runs < k)
+                    {
+                        break;
                     }
                 }
             }
