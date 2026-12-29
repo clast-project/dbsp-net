@@ -204,6 +204,10 @@ public sealed record DbspNetSettings
     /// <summary><c>DBSPNET_STEP_SPILL_STATS</c> (test): file the test assembly writes step-spill counts to.</summary>
     public string? StepSpillStats { get; init; }
 
+    /// <summary><c>DBSPNET_EXCHANGE_CODEC_STATS</c> (test): run every parallel SQL circuit's exchanges through the batch codec,
+    /// and append what went through to this file (docs/design-distributed.md, D14).</summary>
+    public string? ExchangeCodecStats { get; init; }
+
     /// <summary><c>DBSPNET_RANDOM_PROGRAMS</c> (test): random programs per type family in the random-program
     /// oracles; null runs the fixed-seed subset.</summary>
     public int? RandomPrograms { get; init; }
@@ -614,6 +618,8 @@ public sealed record DbspNetSettings
             (s, v) => s with { RunSpanBlockEntries = Int(v, min: 1) }),
         T("STEP_SPILL_STATS", "unset", "File the test assembly writes step-spill counts to at exit (the nightly's proof that the forced suite spilled).",
             (s, v) => s with { StepSpillStats = v }),
+        T("EXCHANGE_CODEC_STATS", "unset", "Run every parallel SQL circuit the test assembly compiles with its exchanges encoding and decoding each batch, and append the counts to this file at exit (the nightly's exchange-codec suite).",
+            (s, v) => s with { ExchangeCodecStats = v }),
         T("RANDOM_PROGRAMS", "unset", "Random programs per type family in the random-program oracles (the nightly runs thousands); unset runs the fixed-seed PR subset.",
             (s, v) => s with { RandomPrograms = Int(v, min: 1) }),
         T("RANDOM_SEED", "unset", "Seed of the first random program (program i has seed + i); a failure prints its seed, and this with DBSPNET_RANDOM_PROGRAMS=1 replays it.",

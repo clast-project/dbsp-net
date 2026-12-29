@@ -17,6 +17,14 @@ internal static class TestAssemblyInit
     {
         RuntimeHelpers.RunModuleConstructor(typeof(DbspNet.Persistence.Blocks.BlockSchema).Module.ModuleHandle);
 
+        // Every parallel SQL circuit's exchanges through the batch codec (docs/design-distributed.md, D14). A process a test
+        // starts does the same. CodecExchangeTests fails if the switch did not reach a compile.
+        if (DbspNet.Core.Configuration.DbspNetSettings.Validate().ExchangeCodecStats is { } codecStats)
+        {
+            DbspNet.Core.Circuit.ExecutionShape.DefaultExchanges = static () => new Circuit.CodecExchanges(Circuit.CodecStats.Suite);
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => Circuit.CodecStats.Suite.Append(codecStats);
+        }
+
         // A forced in-step spill run (DBSPNET_STEP_SPILL_ROWS=0) writes how many deltas it built as
         // blocks, so a green suite is known not to be vacuous (docs/design-bounded-memory.md §5.14).
         // Validating first: a bad DBSPNET_* setting fails the run here, naming every problem.

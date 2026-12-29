@@ -273,7 +273,7 @@ internal static class GlobalRankStandIn
             {
                 var routed = cb.Exchange(input, row => RangeOf(splitters, row));
                 var local = cb.PartitionedRank<int>(routed, static _ => 0, Order, SortKeyOnly, RankFunction.RowNumber);
-                var port = cb.OpenExchange<long>("range-offset")!;
+                var port = cb.OpenExchange<long>("range-offset", payload: null)!;
                 ranked = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
                 cb.AddRawOperator(new RangeOffsetOp(routed, local, ranked, port));
             }

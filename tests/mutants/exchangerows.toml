@@ -1,0 +1,155 @@
+# Mutants over how an exchange gets its codec in a circuit with a transport (scripts/ci/run_mutants.py;
+# docs/design-distributed.md, D3 and §6.5 "Exchange row formats"). Each breaks something the build promises: every exchange has the format
+# of the rows it sends or the build names it and why, and a circuit without a transport has none. Not listed: that the compile
+# entry points read ExecutionShape.DefaultExchanges, which only the nightly exchange-codec suite sets (its
+# TheSwitch_ReachesAnOrdinaryCompile fails without it).
+
+[[mutant]]
+id      = "exchange-rows-formats-without-transport"
+file    = "src/DbspNet.Sql/Compiler/ExchangeFormats.cs"
+find    = '''        if (builder.HasTransport)
+        {
+            stream.RowFormat = Combine(stream.RowFormat, schema);
+        }
+
+        return stream;
+    }
+
+    /// <summary><paramref name="stream"/>, whose values'''
+replace = '''        stream.RowFormat = Combine(stream.RowFormat, schema);
+        return stream;
+    }
+
+    /// <summary><paramref name="stream"/>, whose values'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchange"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "exchange-rows-layout-conflict-ignored"
+file    = "src/DbspNet.Sql/Compiler/ExchangeFormats.cs"
+find    = '''_ when first.Format.SameLayout(rows.Format) => first,'''
+replace = '''_ when rows.Format is not null => first,'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchange"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "exchange-rows-decimal-scale-ignored"
+file    = "src/DbspNet.Persistence/Blocks/ExchangeRowFormat.cs"
+find    = ''' && _scales.AsSpan().SequenceEqual(f._scales);'''
+replace = ''';'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchange"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "exchange-rows-later-refusal-ignored"
+file    = "src/DbspNet.Sql/Compiler/ExchangeFormats.cs"
+find    = '''            _ when rows.Format is null => rows,
+'''
+replace = '''            _ when rows.Format is null => first,
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchange"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "exchange-rows-width-not-checked"
+file    = "src/DbspNet.Persistence/Blocks/ExchangeRowFormat.cs"
+find    = '''if (rows[i].Count != _schema.WeightColumn)'''
+replace = '''if (rows[i].Count < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchange"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "exchange-codec-first-problem-only"
+file    = "src/DbspNet.Core/Circuit/ParallelBuildContext.cs"
+find    = '''                problems.Add(problem);
+'''
+replace = '''                problems.Add(problem);
+                break;
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchange"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "exchange-codec-problems-ignored"
+file    = "src/DbspNet.Core/Circuit/ParallelBuildContext.cs"
+find    = '''if (problems.Count > 0)'''
+replace = '''if (problems.Count < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchange"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "exchange-codec-failed-build-keeps-exchanges"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''            foreach (var exchange in exchanges)
+            {
+                exchange.Dispose();
+            }
+
+            abort.Dispose();
+            throw;'''
+replace = '''            abort.Dispose();
+            throw;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchange"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "exchange-payload-no-key"
+file    = "src/DbspNet.Core/Circuit/ExchangePayload.cs"
+find    = '''formats[0], parts, _keyOf as Func<StructuralRow, StructuralRow>,'''
+replace = '''formats[0], parts, null,'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchange"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "exchange-payload-no-group-format"
+file    = "src/DbspNet.Core/Circuit/ExchangePayload.cs"
+find    = '''_grouped is { } grouped ? () => grouped.DeltaFormat as ITraceBlockFormat : null'''
+replace = '''null'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchange"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "exchange-payload-sides-swapped"
+file    = "src/DbspNet.Core/Circuit/ExchangePayload.cs"
+find    = '''new SectionFormat(formats[0], parts), new SectionFormat(formats[1], parts)'''
+replace = '''new SectionFormat(formats[1], parts), new SectionFormat(formats[0], parts)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchange"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "exchange-payload-parts-not-given"
+file    = "src/DbspNet.Core/Circuit/ParallelBuildContext.cs"
+find    = '''codec.Parts = port.HeldBuckets;'''
+replace = '''codec.Parts = 1;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchange"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "exchange-payload-step-reads-input-format"
+file    = "src/DbspNet.Core/Circuit/CircuitBuilder.cs"
+find    = '''"exchange-index", HasTransport ? ExchangePayload.Bucket(input, keyOf, output) : null'''
+replace = '''"exchange-index", HasTransport ? ExchangePayload.Bucket(input, keyOf) : null'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchange"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "exchange-rows-folded-chain-not-described"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''return builder.Exchange(ExchangeFormats.Attach(builder, CompilePlan(builder, plan, ctx), plan.Schema), partition);'''
+replace = '''return builder.Exchange(CompilePlan(builder, plan, ctx), partition);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.CodecExchange"
+expect  = "killed"
+timeout = 120

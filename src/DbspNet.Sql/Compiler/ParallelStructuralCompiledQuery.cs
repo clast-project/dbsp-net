@@ -263,6 +263,9 @@ public sealed class ParallelProgramOutput
         }
     }
 
+    /// <summary>Each worker's output delta of this tick, not summed.</summary>
+    internal IReadOnlyList<ZSet<StructuralRow, Z64>> ShardDeltas => _delta.ShardCurrents;
+
     /// <summary>This tick's gathered output delta (summed across workers; cached per tick).</summary>
     public ZSet<StructuralRow, Z64> CurrentDelta
     {

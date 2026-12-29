@@ -113,7 +113,8 @@ public static partial class PlanToCircuit
         // Hot: no exchange of the left; the right's hot group on every worker.
         var hotLeft = builder.GroupProject(builder.Filter(left, HotIs(leftKey, hot, true)), leftKey, static row => row);
         var hotRightRows = builder.Filter(builder.Filter(right, StarNoNullKey(rightIndices)), HotIs(rightKey, hotRight, true));
-        var hotRightIndexed = builder.GroupProject(builder.BroadcastExchange(hotRightRows), rightKey, static row => row);
+        var hotRightIndexed = builder.GroupProject(
+            builder.BroadcastExchange(ExchangeFormats.Attach(builder, hotRightRows, plan.Right.Schema)), rightKey, static row => row);
         var hotJoined = EmitLeftJoin(
             builder, ctx, hotLeft, hotRightIndexed, joinCombine, nullPadCombine, leftCodec, rightCodec,
             leftReshard: ReshardPlacement.Anywhere, rightReshard: ReshardPlacement.OnEveryWorker,
@@ -122,11 +123,11 @@ public static partial class PlanToCircuit
 
         // Cold: the hashed join, NULL keys bypassing it padded, as CompileLeftOuterJoin does.
         var coldLeft = builder.Exchange(
-            builder.Filter(left, HotIs(leftKey, hot, false)), HotHash(leftIndices, leftKeySchema));
+            ExchangeFormats.Attach(builder, builder.Filter(left, HotIs(leftKey, hot, false)), plan.Left.Schema), HotHash(leftIndices, leftKeySchema));
         var nullKeyLeft = builder.Filter(coldLeft, HotNullKey(leftIndices, true));
         var coldIndexed = builder.GroupProject(builder.Filter(coldLeft, HotNullKey(leftIndices, false)), leftKey, static row => row);
         var coldRight = builder.Filter(builder.Filter(right, StarNoNullKey(rightIndices)), HotIs(rightKey, hotRight, false));
-        var coldRightIndexed = builder.ExchangeIndex(coldRight, HotHash(rightIndices, rightKeySchema), rightKey);
+        var coldRightIndexed = builder.ExchangeIndex(ExchangeFormats.Attach(builder, coldRight, plan.Right.Schema), HotHash(rightIndices, rightKeySchema), rightKey);
         var coldJoined = EmitLeftJoin(
             builder, ctx, coldIndexed, coldRightIndexed, joinCombine, nullPadCombine, leftCodec, rightCodec,
             leftReshard: ReshardPlacement.WholeRow(leftKeySchema), rightReshard: ReshardPlacement.WholeRow(rightKeySchema),

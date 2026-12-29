@@ -105,7 +105,7 @@ public static partial class PlanToCircuit
         ISqlSnapshotCodecs? snapshotCodecs = null,
         CompileOptions? options = null) =>
         TryCompileParallel(
-            plan, ExecutionShape.SingleProcess(workers), out compiled, snapshotCodecs, options, StructuralRowCodec.Instance);
+            plan, ExecutionShape.OfWorkers(workers), out compiled, snapshotCodecs, options, StructuralRowCodec.Instance);
 
     /// <summary><see cref="TryCompileParallel(LogicalPlan, int, out ParallelStructuralCompiledQuery?, ISqlSnapshotCodecs?, CompileOptions?)"/>
     /// under another row codec (tests: a recording codec sees every row the circuit and its inputs
@@ -848,7 +848,7 @@ public static partial class PlanToCircuit
         ISqlSnapshotCodecs? snapshotCodecs = null,
         CompileOptions? options = null) =>
         TryCompileProgramParallel(
-            tables, views, ExecutionShape.SingleProcess(workers), out compiled, snapshotCodecs, options, errorViewOutput: false);
+            tables, views, ExecutionShape.OfWorkers(workers), out compiled, snapshotCodecs, options, errorViewOutput: false);
 
     /// <param name="errorViewOutput">Materialise the built-in <c>error_view</c> as an output, as
     /// <see cref="CompileProgram(IReadOnlyList{CreateTablePlan}, IReadOnlyList{ProgramView}, ISqlSnapshotCodecs?, CompileOptions?, bool)"/>.</param>
@@ -3350,7 +3350,7 @@ public static partial class PlanToCircuit
         // onto worker 0 and run the serial operator there (identity at W<=1).
         if (ctx.Workers > 1)
         {
-            input = GatherToWorkerZero(builder, input);
+            input = GatherToWorkerZero(builder, input, plan.Input.Schema);
         }
 
         var comparer = BuildStructuralSortComparer(plan.SortKeys);
@@ -3369,8 +3369,9 @@ public static partial class PlanToCircuit
     /// </summary>
     private static Stream<ZSet<StructuralRow, Z64>> GatherToWorkerZero(
         CircuitBuilder builder,
-        Stream<ZSet<StructuralRow, Z64>> input) =>
-        builder.Exchange(input, static _ => 0);
+        Stream<ZSet<StructuralRow, Z64>> input,
+        Schema rows) =>
+        builder.Exchange(ExchangeFormats.Attach(builder, input, rows), static _ => 0);
 
     /// <summary>
     /// Records that the output of a gathered (unpartitioned) operator lives entirely on
@@ -3474,7 +3475,7 @@ public static partial class PlanToCircuit
         }
         else if (ctx.Workers > 1)
         {
-            input = GatherToWorkerZero(builder, input);
+            input = GatherToWorkerZero(builder, input, plan.Input.Schema);
             reshardPlace = ReshardPlacement.OnWorker0;
         }
 
@@ -3571,7 +3572,7 @@ public static partial class PlanToCircuit
             var ranged = Recorded(
                 builder,
                 ctx,
-                () => builder.RangeRank(input, PartitionOf, order, sortKeyOnly, plan.Function, codec, minRows)
+                () => builder.RangeRank(ExchangeFormats.Attach(builder, input, plan.Input.Schema), PartitionOf, order, sortKeyOnly, plan.Function, codec, minRows)
                     ?? throw new InvalidOperationException("a range rank needs a parallel build"),
                 Z("trace.arrows", ReshardPlacement.ToWorker0, codec),
                 codec is null ? null : new DroppedReshardFile(RangeRankOp.MetaFile),
@@ -3586,12 +3587,12 @@ public static partial class PlanToCircuit
         {
             var partitionSchema = SyntheticKeySchema(plan.PartitionKeys);
             input = builder.Exchange(
-                input, row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
+                ExchangeFormats.Attach(builder, input, plan.Input.Schema), row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
             reshardPlace = new ReshardPlacement.Hash(row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
         }
         else if (ctx.Workers > 1)
         {
-            input = GatherToWorkerZero(builder, input);
+            input = GatherToWorkerZero(builder, input, plan.Input.Schema);
             reshardPlace = ReshardPlacement.OnWorker0;
         }
 
@@ -3644,12 +3645,12 @@ public static partial class PlanToCircuit
         {
             var partitionSchema = SyntheticKeySchema(plan.PartitionKeys);
             input = builder.Exchange(
-                input, row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
+                ExchangeFormats.Attach(builder, input, plan.Input.Schema), row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
             reshardPlace = new ReshardPlacement.Hash(row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
         }
         else if (ctx.Workers > 1)
         {
-            input = GatherToWorkerZero(builder, input);
+            input = GatherToWorkerZero(builder, input, plan.Input.Schema);
             reshardPlace = ReshardPlacement.OnWorker0;
         }
 
@@ -3813,12 +3814,12 @@ public static partial class PlanToCircuit
         {
             var partitionSchema = SyntheticKeySchema(plan.PartitionKeys);
             input = builder.Exchange(
-                input, row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
+                ExchangeFormats.Attach(builder, input, plan.Input.Schema), row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
             reshardPlace = new ReshardPlacement.Hash(row => StablePartitionHash.OfWholeRow(PartitionOf(row), partitionSchema));
         }
         else if (ctx.Workers > 1)
         {
-            input = GatherToWorkerZero(builder, input);
+            input = GatherToWorkerZero(builder, input, plan.Input.Schema);
             reshardPlace = ReshardPlacement.OnWorker0;
         }
 
@@ -4151,19 +4152,19 @@ public static partial class PlanToCircuit
     {
         if (!(FusesExchange(ctx) && PlainExchangeFusionMode.Enabled))
         {
-            return builder.Exchange(CompilePlan(builder, plan, ctx), partition);
+            return builder.Exchange(ExchangeFormats.Attach(builder, CompilePlan(builder, plan, ctx), plan.Schema), partition);
         }
 
         var (input, pre, _) = CompileIndexInputCore(builder, plan, ctx, nullKeyIndices: null);
         if (pre is null)
         {
-            return builder.Exchange(input, partition);
+            return builder.Exchange(ExchangeFormats.Attach(builder, input, plan.Schema), partition);
         }
 
         var output = builder.ExchangeStep<StructuralRow, StructuralRow, Z64>(
             input, row => pre(row) is { } mapped ? (true, mapped) : (false, null!), partition);
         AttachDeltaFormat(output, plan.Schema);
-        return output;
+        return ExchangeFormats.Attach(builder, output, plan.Schema);
     }
 
     /// <summary>
@@ -4177,11 +4178,12 @@ public static partial class PlanToCircuit
         Stream<ZSet<StructuralRow, Z64>> input,
         Func<StructuralRow, StructuralRow?>? pre,
         Func<StructuralRow, int> partition,
-        Func<StructuralRow, StructuralRow> keyOf) =>
+        Func<StructuralRow, StructuralRow> keyOf,
+        Schema rows) =>
         pre is null
-            ? builder.ExchangeIndex(input, partition, keyOf)
-            : builder.ExchangeIndexStep<StructuralRow, StructuralRow, StructuralRow, Z64>(
-                input, row => pre(row) is { } mapped ? (true, mapped) : (false, null!), partition, keyOf);
+            ? builder.ExchangeIndex(ExchangeFormats.Attach(builder, input, rows), partition, keyOf)
+            : ExchangeFormats.Attach(builder, builder.ExchangeIndexStep<StructuralRow, StructuralRow, StructuralRow, Z64>(
+                input, row => pre(row) is { } mapped ? (true, mapped) : (false, null!), partition, keyOf), rows);
 
     /// <summary>
     /// Compiles a join or aggregate input that is about to be indexed, letting the
@@ -4551,9 +4553,10 @@ public static partial class PlanToCircuit
             Stream<ZSet<StructuralRow, Z64>> side,
             Func<StructuralRow, StructuralRow?>? pre,
             Func<StructuralRow, int> part,
-            Func<StructuralRow, StructuralRow> keyOf) =>
+            Func<StructuralRow, StructuralRow> keyOf,
+            Schema rows) =>
             pre is null || exchanges
-                ? ExchangeIndexFused(builder, side, pre, part, keyOf)
+                ? ExchangeIndexFused(builder, side, pre, part, keyOf, rows)
                 : builder.MapFilterGroupProject<StructuralRow, StructuralRow, StructuralRow, StructuralRow, Z64>(
                     side, pre, keyOf, static row => row);
 
@@ -4593,7 +4596,7 @@ public static partial class PlanToCircuit
             var shared = GetOrBuildSharedArrangement(
                 builder, ctx, plan, rightIndices, rightKeySchema,
                 new ArrangementKey(shareSource, string.Join(",", rightIndices)));
-            var leftIndexed = IndexSide(leftFiltered, leftPre, LeftPart, leftKeyOf);
+            var leftIndexed = IndexSide(leftFiltered, leftPre, LeftPart, leftKeyOf, plan.Left.Schema);
             joined = EmitSharedRightInnerJoin(
                 builder, ctx, leftIndexed, shared.RightIndexed, shared.Arrangement, Combine, residualFn);
         }
@@ -4641,7 +4644,7 @@ public static partial class PlanToCircuit
                 // BroadcastExchange is identity and both GroupProjects are the serial
                 // emit, so W=1 stays byte-identical.
                 leftIndexed = builder.GroupProject(leftFiltered, leftKeyOf, static row => row);
-                var rightFull = builder.BroadcastExchange(rightFiltered);
+                var rightFull = builder.BroadcastExchange(ExchangeFormats.Attach(builder, rightFiltered, plan.Right.Schema));
                 rightIndexed = builder.GroupProject(rightFull, rightKeyOf, static row => row);
             }
             else if (ctx.Workers > 1 && ctx.Options.CoalesceJoinExchange)
@@ -4653,13 +4656,13 @@ public static partial class PlanToCircuit
                 // wall to (docs/design-structural-parallel.md §15). At W<=1 each
                 // side still degrades to the identical GroupProject.
                 (leftIndexed, rightIndexed) = builder.ExchangeIndexJoin(
-                    leftFiltered, LeftPart, leftKeyOf,
-                    rightFiltered, RightPart, rightKeyOf);
+                    ExchangeFormats.Attach(builder, leftFiltered, plan.Left.Schema), LeftPart, leftKeyOf,
+                    ExchangeFormats.Attach(builder, rightFiltered, plan.Right.Schema), RightPart, rightKeyOf);
             }
             else
             {
-                leftIndexed = IndexSide(leftFiltered, leftPre, LeftPart, leftKeyOf);
-                rightIndexed = IndexSide(rightFiltered, rightPre, RightPart, rightKeyOf);
+                leftIndexed = IndexSide(leftFiltered, leftPre, LeftPart, leftKeyOf, plan.Left.Schema);
+                rightIndexed = IndexSide(rightFiltered, rightPre, RightPart, rightKeyOf, plan.Right.Schema);
             }
 
             var leftCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(leftKeySchema, plan.Left.Schema);
@@ -4925,7 +4928,7 @@ public static partial class PlanToCircuit
         var leftArrival = ctx.Workers > 1 && !leftProjects && broadcastRight ? ctx.Arrival(left) : null;
         if (!broadcastRight && !fuseExchange)
         {
-            left = builder.Exchange(left, row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema));
+            left = builder.Exchange(ExchangeFormats.Attach(builder, left, plan.Left.Schema), row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema));
         }
 
         // NULL-keyed left rows can never find a match (NULL = anything is
@@ -4940,7 +4943,8 @@ public static partial class PlanToCircuit
                 left,
                 leftPre,
                 row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema),
-                KeyOf(codec, leftKeySchema, leftIndices));
+                KeyOf(codec, leftKeySchema, leftIndices),
+                plan.Left.Schema);
         }
         else if (fuseLeft)
         {
@@ -4963,7 +4967,7 @@ public static partial class PlanToCircuit
         var validKeyRight = fuseExchange ? right : builder.Filter(right, row => HasNoNullKey(row, rightIndices));
         var rightIndexed = broadcastRight
             ? builder.GroupProject(
-                builder.BroadcastExchange(validKeyRight),
+                builder.BroadcastExchange(ExchangeFormats.Attach(builder, validKeyRight, plan.Right.Schema)),
                 KeyOf(codec, rightKeySchema, rightIndices),
                 static row => row)
             : ExchangeIndexFused(
@@ -4971,7 +4975,8 @@ public static partial class PlanToCircuit
                 validKeyRight,
                 rightPre,
                 row => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema),
-                KeyOf(codec, rightKeySchema, rightIndices));
+                KeyOf(codec, rightKeySchema, rightIndices),
+                plan.Right.Schema);
 
         var leftCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(leftKeySchema, plan.Left.Schema);
         var rightCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(rightKeySchema, plan.Right.Schema);
@@ -5086,11 +5091,11 @@ public static partial class PlanToCircuit
         // Parallel: shard both sides by the equi-key, as an INNER join does, so each
         // matched pair is produced on the worker its key hashes to. GroupProject at W<=1.
         var leftIndexed = builder.ExchangeIndex(
-            validKeyLeft,
+            ExchangeFormats.Attach(builder, validKeyLeft, plan.Left.Schema),
             row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema),
             KeyOf(codec, leftKeySchema, leftIndices));
         var rightIndexed = builder.ExchangeIndex(
-            validKeyRight,
+            ExchangeFormats.Attach(builder, validKeyRight, plan.Right.Schema),
             row => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema),
             KeyOf(codec, rightKeySchema, rightIndices));
 
@@ -5244,7 +5249,7 @@ public static partial class PlanToCircuit
         // `side`; it is linear, so a row and its cancelling semi row may sit on
         // different workers.
         int WholeRowPart(StructuralRow row) => StablePartitionHash.OfWholeRow(row, sideSchema);
-        projected = builder.Exchange(projected, WholeRowPart);
+        projected = builder.Exchange(ExchangeFormats.Attach(builder, projected, sideSchema), WholeRowPart);
 
         // Collapse the per-match multiplicity: a preserved row that matched k
         // rows must be subtracted exactly once, not k times. Weights here are
@@ -5258,7 +5263,7 @@ public static partial class PlanToCircuit
         // Both sides are keyed by the whole row with an empty value: the row is the key, so each
         // trace holds it once (docs/design-flat-trace-state.md §3.26).
         var sideIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
-            builder.Exchange(side, WholeRowPart), static row => row, static _ => s_noValue);
+            builder.Exchange(ExchangeFormats.Attach(builder, side, sideSchema), WholeRowPart), static row => row, static _ => s_noValue);
         var distinctIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
             distinct, static row => row, static _ => s_noValue);
 
@@ -5308,7 +5313,7 @@ public static partial class PlanToCircuit
         // Parallel: the mirror of LEFT JOIN. Shuffle the whole preserved (right)
         // side by its key hash before the NULL-key split, and the probed (left) side
         // by the same key inside ExchangeIndex. Identity / GroupProject at W<=1.
-        right = builder.Exchange(right, row => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema));
+        right = builder.Exchange(ExchangeFormats.Attach(builder, right, plan.Right.Schema), row => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema));
 
         // NULL-keyed right rows bypass the join and emit as unmatched.
         // NULL-keyed left rows can never match and are dropped.
@@ -5319,7 +5324,7 @@ public static partial class PlanToCircuit
         var joinedSchema = plan.Schema;
         var codec = ctx.Codec;
         var leftIndexed = builder.ExchangeIndex(
-            validKeyLeft,
+            ExchangeFormats.Attach(builder, validKeyLeft, plan.Left.Schema),
             row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema),
             KeyOf(codec, leftKeySchema, leftIndices));
         var rightIndexed = builder.GroupProject(
@@ -5412,11 +5417,11 @@ public static partial class PlanToCircuit
         // has NULL left-key columns yet sits by its right key (and vice versa), so no
         // column set co-locates every row. GroupProject at W<=1.
         var leftIndexed = builder.ExchangeIndex(
-            validKeyLeft,
+            ExchangeFormats.Attach(builder, validKeyLeft, plan.Left.Schema),
             row => StablePartitionHash.OfRow(row, leftIndices, leftKeySchema),
             KeyOf(codec, leftKeySchema, leftIndices));
         var rightIndexed = builder.ExchangeIndex(
-            validKeyRight,
+            ExchangeFormats.Attach(builder, validKeyRight, plan.Right.Schema),
             row => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema),
             KeyOf(codec, rightKeySchema, rightIndices));
 
@@ -5766,7 +5771,7 @@ public static partial class PlanToCircuit
         // see every copy of a tuple); the outer rows shuffle by their probe tuple below.
         // Identity / GroupProject at W<=1.
         int KeyPart(StructuralRow keyRow) => StablePartitionHash.OfWholeRow(keyRow, keySchema);
-        subqueryProjected = builder.Exchange(subqueryProjected, KeyPart);
+        subqueryProjected = builder.Exchange(ExchangeFormats.Attach(builder, subqueryProjected, keySchema), KeyPart);
 
         var keyPlace = ctx.Workers > 1 ? ReshardPlacement.WholeRow(keySchema) : null;
         var subqueryDistinct = EmitDistinct(
@@ -5786,7 +5791,7 @@ public static partial class PlanToCircuit
         var probed = nullsStay ? builder.Filter(outer, row => HasNoNullProbe(probeFns, nullSafe, row)) : outer;
         if (moves)
         {
-            probed = builder.Exchange(probed, row => KeyPart(ProbeKeyOf(row)));
+            probed = builder.Exchange(ExchangeFormats.Attach(builder, probed, plan.Input.Schema), row => KeyPart(ProbeKeyOf(row)));
         }
 
         // Filter NULL probes (NULL = anything is NULL, never TRUE in WHERE)
@@ -5807,7 +5812,8 @@ public static partial class PlanToCircuit
 
         var outerIndexed = moves
             ? builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(outerNonNull, ProbeKeyOf, static row => row)
-            : builder.ExchangeIndex<StructuralRow, StructuralRow, Z64>(outerNonNull, row => KeyPart(ProbeKeyOf(row)), ProbeKeyOf);
+            : builder.ExchangeIndex<StructuralRow, StructuralRow, Z64>(
+                ExchangeFormats.Attach(builder, outerNonNull, plan.Input.Schema), row => KeyPart(ProbeKeyOf(row)), ProbeKeyOf);
         // The subquery's distinct key tuples are the keys; the value would repeat them, so it is
         // empty (docs/design-flat-trace-state.md §3.26).
         var subqIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
@@ -5976,7 +5982,7 @@ public static partial class PlanToCircuit
         var outerArrival = parallel ? ctx.Arrival(outer) : null;
         if (parallel)
         {
-            subq = builder.BroadcastExchange(subq);
+            subq = builder.BroadcastExchange(ExchangeFormats.Attach(builder, subq, subqSchema));
         }
 
         var outerIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
@@ -6090,7 +6096,7 @@ public static partial class PlanToCircuit
         // side is shuffled, before the NULL-key split, so a NULL-key row lands by key too and the output
         // can claim that partition (as CompileLeftOuterJoin does). Identity at W<=1.
         int KeyPart(StructuralRow keyRow) => StablePartitionHash.OfWholeRow(keyRow, keySchema);
-        outer = builder.Exchange(outer, row => KeyPart(OuterKeyOf(row)));
+        outer = builder.Exchange(ExchangeFormats.Attach(builder, outer, outerSchema), row => KeyPart(OuterKeyOf(row)));
 
         // Outer rows with a NULL component in the correlation key tuple
         // can never match (NULL = anything is NULL); route them to the
@@ -6106,7 +6112,7 @@ public static partial class PlanToCircuit
         var outerIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
             validKeyOuter, OuterKeyOf, row => row);
         var innerIndexed = builder.ExchangeIndex<StructuralRow, StructuralRow, Z64>(
-            validInner, row => KeyPart(InnerKeyOf(row)), InnerKeyOf);
+            ExchangeFormats.Attach(builder, validInner, plan.Subquery.Schema), row => KeyPart(InnerKeyOf(row)), InnerKeyOf);
 
         var leftCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(keySchema, outerSchema);
         var rightCodec = ctx.SnapshotCodecs?.CreateIndexedZSetTraceCodec(keySchema, plan.Subquery.Schema);
@@ -6425,7 +6431,8 @@ public static partial class PlanToCircuit
                 input,
                 pre,
                 keyPartition,
-                keyRowOf)
+                keyRowOf,
+                plan.Input.Schema)
             : pre is null
                 ? builder.GroupProject(input, keyRowOf, row => row)
                 : builder.MapFilterGroupProject<StructuralRow, StructuralRow, StructuralRow, StructuralRow, Z64>(
@@ -6539,7 +6546,8 @@ public static partial class PlanToCircuit
         var zero = ctx.Codec.AdoptRow(null, EmptySetRow(plan));
         if (ctx.Workers > 1)
         {
-            output = GatherToWorkerZero(builder, output);
+            output = GatherToWorkerZero(
+                builder, output, new Schema([.. plan.Aggregates.Select((a, i) => new SchemaColumn("$agg" + i, a.ResultType))]));
         }
 
         var first = builder.FirstTick(1L, 0L);

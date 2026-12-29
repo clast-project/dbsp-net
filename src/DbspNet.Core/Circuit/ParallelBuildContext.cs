@@ -24,18 +24,23 @@ internal sealed class ParallelBuildContext
     private readonly List<IStepBoundaryReduction> _reductions;
     private int _nextReduction;
 
+    // What makes this circuit's exchanges, one for all its replicas; null makes local ones.
+    private readonly IExchangeFactory? _factory;
+
     internal ParallelBuildContext(
         ExecutionShape shape,
         int localIndex,
         List<IExchange> exchanges,
         CancellationToken abort,
-        List<IStepBoundaryReduction>? reductions = null)
+        List<IStepBoundaryReduction>? reductions = null,
+        IExchangeFactory? factory = null)
     {
         Shape = shape;
         Identity = shape.Identity(localIndex);
         _exchanges = exchanges;
         Abort = abort;
         _reductions = reductions ?? [];
+        _factory = factory;
     }
 
     /// <summary>
@@ -75,14 +80,60 @@ internal sealed class ParallelBuildContext
     /// reach this position creates the exchange; subsequent replicas reuse it. Not thread-safe — replicas
     /// are built sequentially.
     /// </summary>
-    internal ExchangePort<TBatch> OpenExchange<TBatch>(string label)
+    /// <param name="payload">What it sends, if <see cref="HasTransport"/>; not looked at otherwise.</param>
+    /// <param name="view">The view being compiled, for errors.</param>
+    internal ExchangePort<TBatch> OpenExchange<TBatch>(string label, ExchangePayload? payload, string? view)
     {
         var index = _nextExchange++;
         if (index == _exchanges.Count)
         {
-            _exchanges.Add(new LocalExchange<TBatch>(Shape, label) { Id = index });
+            IExchangeBackend<TBatch> created = _factory is null
+                ? new LocalExchange<TBatch>(Shape, label)
+                : _factory.Create<TBatch>(Shape, index, label);
+            created.Id = index;
+            _exchanges.Add(created);
         }
 
-        return ((IExchangeBackend<TBatch>)_exchanges[index]).OpenPort(Identity, Abort);
+        var exchange = (IExchangeBackend<TBatch>)_exchanges[index];
+        if (_factory is null)
+        {
+            return exchange.OpenPort(Identity, codec: null, Abort);
+        }
+
+        var codec = new CodecSource<TBatch>($"{index} ({label})", label, view, payload);
+        var port = exchange.OpenPort(Identity, codec, Abort);
+        codec.Parts = port.HeldBuckets;
+        (_codecs ??= []).Add(codec);
+        return port;
+    }
+
+    /// <summary>Whether this circuit's exchanges send bytes, so that each must be told its rows' format.</summary>
+    internal bool HasTransport => _factory is not null;
+
+    // This replica's ports' codecs, made once it is built.
+    private List<ICodecSource>? _codecs;
+
+    /// <summary>The replica is built, and every format attached: make its ports' codecs, or throw naming each exchange that
+    /// cannot have one.</summary>
+    internal void ResolveCodecs()
+    {
+        if (_codecs is null)
+        {
+            return;
+        }
+
+        var problems = new List<ExchangeProblem>();
+        foreach (var codec in _codecs)
+        {
+            if (codec.Resolve() is { } problem)
+            {
+                problems.Add(problem);
+            }
+        }
+
+        if (problems.Count > 0)
+        {
+            throw new ExchangeFormatException(problems);
+        }
     }
 }

@@ -145,6 +145,76 @@ jobs:
             spill-stats.txt
           if-no-files-found: warn
 
+  # The default suite with every parallel SQL circuit's exchanges encoding and decoding each batch
+  # (docs/ci.md, "Exchange codec"). A program whose exchange has no codec fails its build, so this also covers what the SQL tests compile.
+  exchange-codec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # Turns it on, and names the file the counts are appended to.
+      DBSPNET_EXCHANGE_CODEC_STATS: ${{ github.workspace }}/codec-stats.txt
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-x64-${{ hashFiles('Directory.Packages.props', '**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-x64-
+
+      - name: Restore
+        run: dotnet restore dbspnet.slnx
+
+      - name: Build (Release)
+        run: dotnet build dbspnet.slnx -c Release --no-restore
+
+      # Fails on a Flaky trait that doesn't name its issue (#NN).
+      - name: Quarantined tests
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/quarantine.py | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Test (exchange-codec)
+        run: |
+          rm -f "$DBSPNET_EXCHANGE_CODEC_STATS"
+          mkdir -p TestResults
+          status=0
+          timeout --kill-after=1m 30m \
+            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Flaky!~#" \
+            --logger "trx;LogFileName=results.trx" \
+            --results-directory TestResults || status=$?
+          echo "$status" > TestResults/test-exit-code.txt
+          if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+            echo "::error::The test run hit its 30-minute limit (exit $status)."
+          fi
+          exit $status
+
+      # CodecExchangeTests writes it too, so it is there even when the test host's exit handler does not run.
+      - name: Check that batches were encoded
+        run: |
+          set -euo pipefail
+          cat "$DBSPNET_EXCHANGE_CODEC_STATS"
+          batches=$(awk '$1 == "codec" { if ($5 > n) n = $5 } END { print n + 0 }' "$DBSPNET_EXCHANGE_CODEC_STATS")
+          echo "### exchange-codec: $batches batches through the codec" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$batches" -le 0 ]; then
+            echo "::error::No exchange batch was encoded: the switch did not apply."
+            exit 1
+          fi
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-exchange-codec
+          path: |
+            TestResults
+            codec-stats.txt
+          if-no-files-found: warn
+
   # The quarantined tests ([Trait("Flaky", "#NN")], docs/ci.md), alone, in the default env on both
   # architectures: the record a test needs to leave quarantine. A failure is red and is recorded on
   # the test's issue by record-flakes. Skipped when nothing is quarantined.
@@ -618,7 +688,7 @@ jobs:
   # never write issues. It only reports: the failed jobs stay red, so the run stays red. The B/ev
   # and TPC-DI gates are deterministic checks, not tests: their failures show as red jobs.
   record-flakes:
-    needs: [bounded-memory, quarantined, random-programs, corruption, crash-loops, sqllogictest]
+    needs: [bounded-memory, exchange-codec, quarantined, random-programs, corruption, crash-loops, sqllogictest]
     if: ${{ failure() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -643,6 +713,6 @@ jobs:
             [ -d "$d" ] || continue
             d=${d%/}
             label=${d#results/}
-            dirs+=("${label#nightly-}=$d")  # forced, forced-critical, random-programs-<arch>-shard<k>, corruption-<arch>, crash-loops-<arch>-shard<k>, sqllogictest-<arch>, quarantined-<arch>
+            dirs+=("${label#nightly-}=$d")  # forced, forced-critical, exchange-codec, random-programs-<arch>-shard<k>, corruption-<arch>, crash-loops-<arch>-shard<k>, sqllogictest-<arch>, quarantined-<arch>
           done
           python3 scripts/ci/report_test_failures.py --file-issues "${dirs[@]}"
