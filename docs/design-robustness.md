@@ -630,7 +630,7 @@ about finding those failures before users do.
     classified, and a wrong answer only by the one verified rule below. Each class names a
     `docs/skipped.md` entry (checked to exist) or a dialect difference:
     - `aggregate-distinct`: `SUM`/`AVG(DISTINCT x)` (skipped.md, Aggregate functions).
-    - `non-equi-correlation`: correlated subqueries correlated by `<` / `>` (skipped.md, Query
+    - `non-equi-correlation`: correlated subqueries correlated by `<` / `>` alone (skipped.md, Query
       constructs); most of select1–3.
     - `join-reordering`: a join that would build more than 100,000 pairs, counted exactly before
       it runs (NULL keys pair with nothing; joins inside and between CTEs included) over the final

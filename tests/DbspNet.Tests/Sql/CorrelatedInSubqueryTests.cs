@@ -88,29 +88,27 @@ public class CorrelatedInSubqueryTests
     [Fact]
     public void Resolver_NonEquiCorrelation_Rejected()
     {
-        // Inequality correlation (outer.col > inner.col) is not supported in v1.
+        // u's rows would be needed for every k of t.
         var ex = Assert.Throws<ResolveException>(() => Plan(
             [
                 "CREATE TABLE t (id INT NOT NULL, k INT NOT NULL)",
                 "CREATE TABLE u (uid INT NOT NULL, k INT NOT NULL)",
             ],
             "SELECT id FROM t WHERE id IN (SELECT uid FROM u WHERE u.k > t.k)"));
-        Assert.Contains("equi-correlation", ex.Message);
+        Assert.Contains("no equality", ex.Message);
     }
 
     [Fact]
     public void Resolver_BareCorrelationWithoutEqui_Rejected()
     {
-        // Correlation reference appearing without an equi-predicate (here, in
-        // an arithmetic expression) is rejected — the decorrelator needs a
-        // clean (outer.col = inner.col) to lift.
+        // An outer column in an expression that is no equality links nothing.
         var ex = Assert.Throws<ResolveException>(() => Plan(
             [
                 "CREATE TABLE t (id INT NOT NULL, k INT NOT NULL)",
                 "CREATE TABLE u (uid INT NOT NULL, n INT NOT NULL)",
             ],
             "SELECT id FROM t WHERE id IN (SELECT uid FROM u WHERE u.n + t.k > 0)"));
-        Assert.Contains("equi-correlation", ex.Message);
+        Assert.Contains("no equality", ex.Message);
     }
 
     // ---------- End-to-end ----------

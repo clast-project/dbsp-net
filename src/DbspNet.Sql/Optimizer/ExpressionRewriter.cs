@@ -274,6 +274,23 @@ internal static class ExpressionRewriter
             _ => expr,
         };
 
+    /// <summary><paramref name="expr"/> with each column replaced by <paramref name="column"/>'s result and each
+    /// correlation reference by <paramref name="correlation"/>'s.</summary>
+    public static ResolvedExpression Rewrite(
+        ResolvedExpression expr,
+        Func<ResolvedColumn, ResolvedExpression> column,
+        Func<ResolvedCorrelationRef, ResolvedExpression> correlation)
+    {
+        return Map(expr);
+
+        ResolvedExpression Map(ResolvedExpression e) => e switch
+        {
+            ResolvedColumn c => column(c),
+            ResolvedCorrelationRef r => correlation(r),
+            _ => MapChildren(e, Map),
+        };
+    }
+
     /// <summary>
     /// Shift every column index in the expression by <paramref name="delta"/>.
     /// Used when pushing a predicate past a join into the right-side input:
