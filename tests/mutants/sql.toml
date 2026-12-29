@@ -194,8 +194,8 @@ expect  = "killed"
 [[mutant]]
 id      = "sql-composite-gate-off-update"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
-find    = "if (Z64.IsZero(afterMultiset.SumWeights()))"
-replace = "if (Z64.IsZero(afterMultiset.SumWeights()) && Environment.ProcessorCount < 0)"
+find    = "if (composite.IsZeroAfter(delta, afterMultiset))"
+replace = "if (composite.IsZeroAfter(delta, afterMultiset) && Environment.ProcessorCount < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
 
@@ -309,9 +309,86 @@ expect  = "killed"
 [[mutant]]
 id      = "typed-composite-gate-off-update"
 file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
-find    = "if (Z64.IsZero(afterMultiset.SumWeights()))"
-replace = "if (Z64.IsZero(afterMultiset.SumWeights()) && Environment.ProcessorCount < 0)"
+find    = "if (composite.IsZeroAfter(delta, afterMultiset))"
+replace = "if (composite.IsZeroAfter(delta, afterMultiset) && Environment.ProcessorCount < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Large groups: a value's weight in one, and the composite's kept weight (CompositeState.cs)
+
+[[mutant]]
+id      = "large-group-value-search-passes-its-find"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedGroupView.cs"
+find    = 'i += next;'
+replace = 'i += next + 1;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "large-group-value-by-hash-alone"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedGroupView.cs"
+find    = 'if (block.ValueEquals(i, key) && block.KeyEquals(i, _key))'
+replace = 'if (block.KeyEquals(i, _key))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "large-group-of-the-last-hash-is-empty"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = 'var to = hash == uint.MaxValue ? hashes.Length :'
+replace = 'var to = hash == uint.MaxValue ? from :'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "composite-weight-without-the-delta"
+file    = "src/DbspNet.Sql/Compiler/CompositeState.cs"
+find    = '_weight != Unknown ? _weight + delta.SumWeightsExact() :'
+replace = '_weight != Unknown ? _weight :'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "composite-weight-not-known-is-the-deltas"
+file    = "src/DbspNet.Sql/Compiler/CompositeState.cs"
+find    = ': ExactWeights.Sum(after);'
+replace = ': delta.SumWeightsExact();'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "composite-weight-known-after-an-overflow"
+file    = "src/DbspNet.Sql/Compiler/CompositeState.cs"
+find    = '''
+        _weight = Unknown;
+'''
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "composite-state-in-two-objects"
+file    = "src/DbspNet.Sql/Compiler/CompositeState.cs"
+find    = '2 => new Of2(),'
+replace = '2 => new OfMany(2),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "composite-weight-added-up-each-step"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = 'if (composite.IsZeroAfter(delta, afterMultiset))'
+replace = 'if (Z64.IsZero(afterMultiset.SumWeights()))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "composite-weight-added-up-each-step-typed"
+file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
+find    = 'if (composite.IsZeroAfter(delta, afterMultiset))'
+replace = 'if (Z64.IsZero(afterMultiset.SumWeights()))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------

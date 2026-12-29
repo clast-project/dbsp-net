@@ -192,6 +192,16 @@ internal sealed class TraceBlock : ITraceBlock
         return (_valueHashes ?? ComputeValueHashes())[i];
     }
 
+    /// <inheritdoc/>
+    public ReadOnlySpan<int> ValueHashes
+    {
+        get
+        {
+            Touch();
+            return _valueHashes ?? ComputeValueHashes();
+        }
+    }
+
     // A block adopted from a file: decode each value once (strings aliased: only hashed) and keep
     // only the hashes. Two threads may both compute; the arrays are equal.
     private int[] ComputeValueHashes()

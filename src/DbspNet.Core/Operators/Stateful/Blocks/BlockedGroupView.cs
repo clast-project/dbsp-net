@@ -125,9 +125,18 @@ internal sealed class BlockedGroupView : IMultiset<StructuralRow, Z64>, ILazyGro
         var hash = key.GetHashCode();
         foreach (var (block, from, to) in _ranges)
         {
+            // Vectorized: a large group is searched whole for each value that changes.
+            var hashes = block.ValueHashes;
             for (var i = from; i < to; i++)
             {
-                if (block.ValueHash(i) == hash && block.ValueEquals(i, key) && block.KeyEquals(i, _key))
+                var next = hashes[i..to].IndexOf(hash);
+                if (next < 0)
+                {
+                    break;
+                }
+
+                i += next;
+                if (block.ValueEquals(i, key) && block.KeyEquals(i, _key))
                 {
                     weight += block.Weight(i);
                 }

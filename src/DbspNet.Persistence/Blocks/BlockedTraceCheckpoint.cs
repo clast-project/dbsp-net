@@ -1022,6 +1022,8 @@ internal sealed class LazyTraceBlock : ITraceBlock
 
     public int ValueHash(int i) => Volatile.Read(ref _valueHashes) is { } hashes ? hashes[i] : Loaded.ValueHash(i);
 
+    public ReadOnlySpan<int> ValueHashes => Volatile.Read(ref _valueHashes) is { } hashes ? hashes : Loaded.ValueHashes;
+
     public bool ValueEquals(int i, StructuralRow value) => Loaded.ValueEquals(i, value);
 
     // A probe on the step thread: synchronous by necessity. Two threads may both read it; the

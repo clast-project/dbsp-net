@@ -1172,12 +1172,7 @@ internal sealed class BlockedIndexedTrace
                     var block = run.Blocks[b].Body;
                     var hashes = block.Hashes;
                     var from = block.LowerBound(hash);
-                    var to = from;
-                    while (to < hashes.Length && hashes[to] == hash)
-                    {
-                        to++;
-                    }
-
+                    var to = hash == uint.MaxValue ? hashes.Length : block.LowerBound(hash + 1);
                     if (to > from)
                     {
                         ranges.Add((block, from, to));

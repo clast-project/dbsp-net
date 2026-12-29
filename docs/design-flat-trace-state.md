@@ -535,7 +535,7 @@ and 1.75 → 5.17 GiB allocated.
 - **Why there is so much merging:** an aggregate gets a small delta every tick, so idle-tick
   freezes cut many small runs, which merge repeatedly.
 - **The remainder** is the view's scans (my estimate: ~1.8 s CPU): a key-equality check per
-  entry for `SumWeights`, and hash scans for `WeightOf`.
+  entry for `SumWeights`, and hash scans for `WeightOf`. For large groups, see §3.35.
 
 **Levers, not yet tried:**
 
@@ -1829,6 +1829,44 @@ lever is residency (§4.2), not references; it is its own arc.
 Left open from this arc: background GC (§3.31: `DOTNET_gcConcurrent=0` made batch 1 ≈0.8 s faster
 and unimodal on main, unmeasured elsewhere); freezes and merges on the step thread (§4.1); value
 hashes folded into a block's offset array (−1 object per block).
+
+### 3.35 A few rows of a large group (2026-12-28)
+
+§3.5 left the group view's scans as the remainder: small where groups are small, as in TPC-DI. For a
+MIN, MAX or COUNT(DISTINCT) over a **large** group they are the whole step: one changed row of a group
+of 300,000 rows cost 6 ms.
+
+Three reads of the group per step, and what became of them:
+
+- **`SumWeights`**, a key comparison per entry, to see whether the group is still there. The
+  composite now keeps the sum in its state (`CompositeState`) and adds the delta's. The sum and the
+  aggregates' states are one object, as large as the array of the states was (up to eight
+  aggregates; more have an array beside it). It is not in a snapshot: a restore folds the group
+  anyway, and the state's format stays.
+- **`WeightOf`**, a hash comparison per entry for each value that changes. It now searches the
+  block's stored value hashes as a span (`IndexOf`, vectorized).
+- **The end of the group's range** in a block, entry by entry. It is now the lower bound of the
+  next hash.
+
+| a step, one worker (median of three runs) | before | now |
+|---|---|---|
+| `MIN`, group of 300,000 rows, one replaced | 6,102 µs | 319 µs |
+| the same, 40 replaced | 54,278 µs | 5,373 µs |
+| `COUNT(DISTINCT)`, 300,000 rows, one replaced | 5,587 µs | 319 µs |
+| the same, 40 replaced | 53,767 µs | 5,115 µs |
+| `MIN`, 30,000 rows, one replaced | 1,254 µs | 66 µs |
+| `MIN`, 3,000 rows, one replaced | 296 µs | 45 µs |
+| `MIN`, 30 rows, one replaced | 48 µs | 42 µs |
+| `MIN` and `COUNT(*)`, 75,000 groups of four rows, 100 replaced | 1,032 µs | 994 µs |
+| `MAX` and `AVG`, the same | 936 µs | 988 µs |
+
+The last two are the same within their spread (858 to 1,100 µs). The first step and the memory held did not change.
+
+SUM, COUNT and AVG alone do not use a trace and are as before. Groups too small to be cached (§3.20)
+are refolded as before.
+
+`WeightOf` still reads four bytes per row of the group. Runs ordered by value hash within a key would
+make that a binary search (lever 3 of §3.5 goes the same way); not done.
 
 ## 4. Open questions for review
 

@@ -1314,7 +1314,7 @@ internal sealed class TypedExactQuantileAggregator<TIn> : TypedSqlAggregator<TIn
 /// aggregate-output row <typeparamref name="TAgg"/>.
 /// </summary>
 /// <remarks>
-/// State is an <c>object?[]</c> of per-aggregator scratch slots —
+/// State is a <see cref="CompositeState"/>: per-aggregator scratch slots and the group's weight —
 /// same shape as <see cref="CompositeAggregator"/>. Results are
 /// fed through <paramref name="packResults"/>, which is a typed
 /// factory built from <see cref="TypedRowEmitter"/>'s typed-fields
@@ -1388,7 +1388,8 @@ internal sealed class TypedCompositeAggregator<TIn, TAgg> : IAggregator<TIn, TAg
         // the linear emission gate would corrupt that bookkeeping
         // for cancelling-weight groups. The gate applies to the
         // output wrapping below.
-        var subStates = state as object?[] ?? new object?[_aggs.Length];
+        var composite = state as CompositeState ?? CompositeState.Create(_aggs.Length);
+        var subStates = composite.Slots;
         var results = new object?[_resultCount];
         for (var i = 0; i < _aggs.Length; i++)
         {
@@ -1397,9 +1398,9 @@ internal sealed class TypedCompositeAggregator<TIn, TAgg> : IAggregator<TIn, TAg
             subStates[i] = slot;
         }
 
-        state = subStates;
+        state = composite;
 
-        if (Z64.IsZero(afterMultiset.SumWeights()))
+        if (composite.IsZeroAfter(delta, afterMultiset))
         {
             return Optional<TAgg>.None;
         }
@@ -1433,12 +1434,12 @@ internal sealed class TypedCompositeAggregator<TIn, TAgg> : IAggregator<TIn, TAg
     public void WriteState(IBufferWriter<byte> writer, object? state)
     {
         ArgumentNullException.ThrowIfNull(writer);
-        var slots = state as object?[];
+        var slots = state is CompositeState composite ? composite.Slots : default;
 
         var scratch = new ArrayBufferWriter<byte>();
         for (var i = 0; i < _aggs.Length; i++)
         {
-            var slot = slots is not null && i < slots.Length ? slots[i] : null;
+            var slot = i < slots.Length ? slots[i] : null;
             if (!_aggs[i].CanPersistState || slot is null)
             {
                 var absent = writer.GetSpan(1);
@@ -1463,7 +1464,8 @@ internal sealed class TypedCompositeAggregator<TIn, TAgg> : IAggregator<TIn, TAg
     {
         // The caller has already folded the restored group into every slot, so an
         // absent entry keeps that folded value.
-        var slots = state as object?[] ?? new object?[_aggs.Length];
+        var composite = state as CompositeState ?? CompositeState.Create(_aggs.Length);
+        var slots = composite.Slots;
         var cursor = 0;
         for (var i = 0; i < _aggs.Length; i++)
         {
@@ -1487,7 +1489,7 @@ internal sealed class TypedCompositeAggregator<TIn, TAgg> : IAggregator<TIn, TAg
             cursor += length;
         }
 
-        state = slots;
+        state = composite;
     }
 }
 
