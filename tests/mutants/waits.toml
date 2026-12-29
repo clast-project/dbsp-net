@@ -132,3 +132,14 @@ replace = '''if (_hang is null && Volatile.Read(ref _aborted) is null && HangWat
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
 expect  = "killed"
 timeout = 60
+
+[[mutant]]
+id      = "wait-relief-forgets-the-phase"
+file    = "src/DbspNet.Core/Circuit/StepProgress.cs"
+find    = '''EnterWait(state, point, phase);
+        return true;'''
+replace = '''EnterWait(state, point);
+        return true;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60

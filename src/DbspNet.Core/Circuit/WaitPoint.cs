@@ -11,6 +11,9 @@ internal abstract class WaitPoint
 {
     /// <summary>Moves when the waiters are released, never back: a worker recorded in an earlier phase is no longer
     /// waiting, even if its thread has not run yet.</summary>
+    /// <remarks><see cref="WorkerProgress.EnterWait(WorkerState, WaitPoint)"/> records the phase on arrival. A barrier cannot
+    /// move on without the worker that arrives; a point that can (its rows may all have come already) must not let that
+    /// worker be recorded in the phase that ended its wait, or the deadlock rule takes it for a waiter.</remarks>
     internal abstract long Phase { get; }
 
     /// <summary>

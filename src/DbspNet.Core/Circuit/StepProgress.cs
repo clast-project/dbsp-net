@@ -145,10 +145,12 @@ internal sealed class WorkerProgress
     }
 
     /// <summary>About to wait at <paramref name="point"/> (before arriving at it).</summary>
-    internal void EnterWait(WorkerState state, WaitPoint point)
+    internal void EnterWait(WorkerState state, WaitPoint point) => EnterWait(state, point, point.Phase);
+
+    private void EnterWait(WorkerState state, WaitPoint point, long phase)
     {
         Interlocked.Increment(ref _version); // odd: changing
-        _phase = point.Phase;
+        _phase = phase;
         _waitPoint = point;
         _state = state;
         _since = Stopwatch.GetTimestamp();
@@ -174,6 +176,7 @@ internal sealed class WorkerProgress
     internal bool Relieve(DbspNet.Core.Operators.Stateful.Blocks.PressureRelief relief, WaitPoint point)
     {
         var state = _state;
+        var phase = _phase;
         var status = Status;
         var finished = state == WorkerState.AtDone && status is not null;
 
@@ -199,7 +202,9 @@ internal sealed class WorkerProgress
             return false;
         }
 
-        EnterWait(state, point);
+        // The same wait, so the phase it began in: one that is no barrier may have ended during the relief, and must
+        // not read as live.
+        EnterWait(state, point, phase);
         return true;
     }
 

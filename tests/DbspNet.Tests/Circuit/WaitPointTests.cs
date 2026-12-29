@@ -129,6 +129,28 @@ public sealed class WaitPointTests : IDisposable
         Assert.Null(HangWatch.Deadlock(workers));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AWaitThatEndsDuringItsRelief_IsNotRecordedAsLiveAgain(bool ends)
+    {
+        var workers = Enumerable.Range(0, 2)
+            .Select(w => new WorkerProgress(RootCircuit.Build(_ => { }), new WorkerIdentity(w, w))).ToArray();
+        var gate = new Gate(outside: false);
+        workers[0].EnterWait(WorkerState.AtExchange, gate);
+        workers[1].EnterWait(WorkerState.AtDone, new Gate(outside: false));
+        StepFaults.Hook = (_, _, at) =>
+        {
+            if (ends && at == StepFaultPoint.InRelief)
+            {
+                gate.Open();
+            }
+        };
+        Assert.True(workers[0].Relieve(new PressureRelief(), gate));
+        Assert.Equal(ends, workers[0].LiveWait() is null);
+        Assert.Equal(ends, HangWatch.Deadlock(workers) is null);
+    }
+
     [Fact]
     public async Task WorkersWaitingAtDifferentPlacesForTheOutside_AreNoDeadlock()
     {
