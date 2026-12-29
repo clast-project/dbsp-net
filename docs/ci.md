@@ -55,15 +55,18 @@ runs the same engine oracle over six boundary-value families (`edge-text`, `edge
 `edge-decimal`, each in both dialects), at the same counts: every program must end in the batch
 oracle's value or one clean data error, and the oracle range-checks each DATE, TIMESTAMP and
 DECIMAL it produces, so a silently wrapped value fails even when every engine agrees.
+`ClusterRandomProgramTests` runs programs of every family in the groups of a simulated cluster
+([design-distributed.md](design-distributed.md), D14); the seed also picks the worker count, the
+placement and the order in which a worker hears its sources.
 The tests carry `[Trait("Category", "RandomPrograms")]`.
 
 - **PR CI** runs a fixed-seed subset in `build-test`, as part of the full suite: 30 programs per
   family and stream mode, and 30 runner programs per family; for checkpoint chaos, 15 engine
   programs per family and stream mode and 15 runner programs per family; and for the DuckDB
-  reference, 30 programs per family and stream mode. It takes a few seconds.
+  reference, 30 programs per family and stream mode; and 15 per family and stream mode through a simulated cluster. It takes a few seconds.
 - **The nightly `random-programs` job** sets `DBSPNET_RANDOM_PROGRAMS=4000` (per family and stream
   mode, as does the DuckDB reference; the runner test takes a quarter of that, engine checkpoint
-  chaos a quarter, runner checkpoint chaos an eighth) and `DBSPNET_RANDOM_SEED` to the run id. The seed
+  chaos a quarter, the simulated cluster a quarter, runner checkpoint chaos an eighth) and `DBSPNET_RANDOM_SEED` to the run id. The seed
   is the same on x64 and arm64, so a failure on one only is an architecture difference. The step
   summary records the seed. A failure is red, and `record-flakes` files it like any failed test.
   Triage relabels a real divergence `bug`.

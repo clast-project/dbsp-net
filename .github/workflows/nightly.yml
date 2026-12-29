@@ -322,7 +322,7 @@ jobs:
         run: |
           case "${{ matrix.shard }}" in
             1) theories="FullyQualifiedName!~.DataErrors_&FullyQualifiedName!~.WeightArithmetic_&FullyQualifiedName!~.IngestErrors_&FullyQualifiedName!~.IngestStreams_"
-               what="the engine, DuckDB, runner and checkpoint-chaos oracles" ;;
+               what="the engine, DuckDB, runner, checkpoint-chaos and simulated-cluster oracles" ;;
             2) theories="FullyQualifiedName~.DataErrors_|FullyQualifiedName~.WeightArithmetic_"
                what="the data-error and weight-order gates" ;;
             3) theories="FullyQualifiedName~.IngestErrors_AreRejectedCleanly_"
@@ -331,7 +331,7 @@ jobs:
                what="ingest errors, quarantined" ;;
             *) echo "::error::no theories for shard ${{ matrix.shard }}"; exit 1 ;;
           esac
-          echo "### random programs (${{ matrix.arch }}, shard ${{ matrix.shard }}/4: $what): seed $DBSPNET_RANDOM_SEED, $DBSPNET_RANDOM_PROGRAMS per family and stream mode (DuckDB reference: the same; checkpoint chaos: a quarter, runners an eighth)" >> "$GITHUB_STEP_SUMMARY"
+          echo "### random programs (${{ matrix.arch }}, shard ${{ matrix.shard }}/4: $what): seed $DBSPNET_RANDOM_SEED, $DBSPNET_RANDOM_PROGRAMS per family and stream mode (DuckDB reference: the same; checkpoint chaos and the simulated cluster: a quarter, runners an eighth)" >> "$GITHUB_STEP_SUMMARY"
           mkdir -p TestResults
           status=0
           timeout --kill-after=1m 40m \

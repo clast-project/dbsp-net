@@ -210,7 +210,9 @@ file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
 find    = '''
                     Return(frame);
                     _fail!(e);'''
-replace = '''                    Return(frame);'''
+replace = '''
+                    Return(frame);
+                    _ = e;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
@@ -651,3 +653,52 @@ OfProgram(tables, prepared, errorViewOutput);
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
+
+[[mutant]]
+# A batch of another group is counted and thrown away. The random programs must see it.
+id      = "group-remote-batch-lost"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''
+                    _received.Rows += rows;
+                    return true;'''
+replace = '''
+                    _received.Rows += rows;
+                    continue;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.ClusterRandomProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+# A disposed circuit stays reachable, and so do the spill files of a failed tick.
+id      = "cluster-circuits-kept"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''
+        _factory = factory;
+'''
+replace = '''
+        _factory = factory;
+        AppDomain.CurrentDomain.SetData(Guid.NewGuid().ToString(), this);
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterSpillTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+# An exchange whose rows no codec can send is built.
+id      = "cluster-unsendable-accepted"
+file    = "src/DbspNet.Core/Circuit/ParallelBuildContext.cs"
+find    = '''        if (problems.Count > 0)'''
+replace = '''        if (problems.Count < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests.WhatNoCodecCanSend"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+# A switch is listed, but what is compared does not follow it.
+id      = "agree-a-switch-is-a-constant"
+file    = "src/DbspNet.Sql/Compiler/CompileSettings.cs"
+find    = '''static () => StarJoinMode.Enabled,'''
+replace = '''static () => true,'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests.EverySwitchThatIsCompared"
+expect  = "killed"
+timeout = 120
