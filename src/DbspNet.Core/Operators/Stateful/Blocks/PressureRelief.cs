@@ -67,16 +67,16 @@ internal sealed class PressureRelief
         Push();
     }
 
-    /// <summary>How often a worker waiting at a barrier looks at the pressure (ms).</summary>
+    /// <summary>How often a waiting worker looks at the pressure (ms).</summary>
     internal const int WaitSliceMs = 100;
 
     /// <summary>
-    /// <see cref="Barrier.SignalAndWait(CancellationToken)"/>, but a worker that waits longer than
+    /// <see cref="Circuit.WaitPoint.Wait(CancellationToken)"/>, but a worker that waits longer than
     /// <see cref="WaitSliceMs"/> runs <paramref name="relief"/>'s boundary check between slices: a worker
     /// parked behind a skewed peer is otherwise the one circuit that never reaches an operator boundary
     /// while the pressure lasts (xt82, §5.28). Its own thread, and none of its operators is running, so it
-    /// may freeze its traces. A timed-out <c>SignalAndWait</c> withdraws its signal, so the retry is the
-    /// same rendezvous.
+    /// may freeze its traces. A slice that ran out is
+    /// retried as the same wait.
     /// </summary>
     /// <remarks>
     /// With a parallel worker's <paramref name="progress"/>, the relief runs as work, not as waiting
@@ -85,29 +85,29 @@ internal sealed class PressureRelief
     /// rather than wait again.
     /// </remarks>
     internal static void WaitRelieving(
-        Barrier barrier, PressureRelief? relief, CancellationToken abort, Circuit.WorkerProgress? progress = null)
+        Circuit.WaitPoint point, PressureRelief? relief, CancellationToken abort, Circuit.WorkerProgress? progress = null)
     {
         if (relief is null || !MemoryPressure.Monitoring && MemoryPressure.Current < PressureLevel.High)
         {
-            barrier.SignalAndWait(abort);
+            point.Wait(abort);
             return;
         }
 
-        while (!barrier.SignalAndWait(WaitSliceMs, abort))
+        while (!point.Wait(WaitSliceMs, abort))
         {
             WaitChecks++;
             if (progress is null)
             {
                 relief.AtBoundary();
             }
-            else if (!progress.Relieve(relief, barrier))
+            else if (!progress.Relieve(relief, point))
             {
                 throw new OperationCanceledException("this worker was abandoned by the hang watch");
             }
         }
     }
 
-    /// <summary>Barrier wait slices that checked the pressure (diagnostics).</summary>
+    /// <summary>Wait slices that checked the pressure (diagnostics).</summary>
     internal static long WaitChecks;
 
     /// <summary>Freeze every listed trace's managed levels, and empty the list.</summary>

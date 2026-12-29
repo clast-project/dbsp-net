@@ -102,6 +102,7 @@ carries its output `Schema`.
 - Join keys from a WHERE: an inner join without a key takes the equalities between its sides
   (`FROM a, b WHERE a.x = b.y`).
 - Projection composition.
+  A projection stays apart where expressions of more than about a thousand nodes would be computed more than once.
 - Aggregate-input narrowing, including non-linear aggregates when the input's
   weights are provably positive.
 - Join column pruning, through inner joins and residual-free outer joins.

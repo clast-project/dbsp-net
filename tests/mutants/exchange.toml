@@ -87,8 +87,8 @@ timeout = 60
 [[mutant]]
 id      = "exchange-wait-ignores-abort"
 file    = "src/DbspNet.Core/Circuit/LocalExchange.cs"
-find    = '''WaitRelieving(barrier, PressureRelief.Current, abort, progress)'''
-replace = '''WaitRelieving(barrier, PressureRelief.Current, Environment.ProcessorCount < 0 ? abort : CancellationToken.None, progress)'''
+find    = '''WaitRelieving(point, PressureRelief.Current, abort, progress)'''
+replace = '''WaitRelieving(point, PressureRelief.Current, Environment.ProcessorCount < 0 ? abort : CancellationToken.None, progress)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ExchangePortTests|FullyQualifiedName~DbspNet.Tests.Connectors.FailStopTests"
 expect  = "killed"
 timeout = 60
