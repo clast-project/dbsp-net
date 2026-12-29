@@ -348,7 +348,7 @@ public sealed record ScalarSubqueryJoinPlan(
     IReadOnlyList<LogicalPlan> Subqueries,
     Schema Schema) : LogicalPlan(Schema);
 
-public sealed record ProjectionItem(ResolvedExpression Expression, string Name, string? Qualifier = null);
+public sealed record ProjectionItem(ResolvedExpression Expression, string Name, ColumnQualifier? Qualifier = null);
 
 public sealed record ProjectPlan(
     LogicalPlan Input,

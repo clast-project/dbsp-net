@@ -17,7 +17,7 @@ namespace DbspNet.Sql.Plan;
 /// through the catalog to <c>ScanPlan.ColumnLateness</c>; not part of the
 /// schema fingerprint.
 /// </param>
-public sealed record SchemaColumn(string Name, SqlType Type, string? Qualifier = null, long? Lateness = null);
+public sealed record SchemaColumn(string Name, SqlType Type, ColumnQualifier? Qualifier = null, long? Lateness = null);
 
 /// <summary>
 /// An ordered positional tuple of <see cref="SchemaColumn"/>s. Two schemas
@@ -102,8 +102,13 @@ public sealed class Schema
                 continue;
             }
 
-            if (qualifier is not null && !string.Equals(c.Qualifier, qualifier, StringComparison.Ordinal))
+            if (qualifier is null ? c.Qualifier is { QualifiedOnly: true } : c.Qualifier?.Finds(qualifier) != true)
             {
+                if (qualifier is not null && c.Qualifier?.Lacks(qualifier) == true)
+                {
+                    throw new UncarriedKeyException(qualifier, name);
+                }
+
                 continue;
             }
 
@@ -118,8 +123,7 @@ public sealed class Schema
         return found;
     }
 
-    private static string Format(string? qualifier, string name) =>
-        qualifier is null ? name : $"{qualifier}.{name}";
+    private static string Format(string? qualifier, string name) => ColumnQualifier.Show(qualifier, name);
 }
 
 /// <summary>

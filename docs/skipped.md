@@ -242,7 +242,7 @@ reflect that shape, not a backlog.
   compose correctly to `F(new) − F(old)` per key. NULL-keyed rows on either side
   bypass the operator to their respective NULL-padded branch. The resolver makes
   both sides nullable; `FULL JOIN ... USING (c)` merges each shared column via
-  `COALESCE(left, right)` (no non-null side). Supported on both compiler paths
+  `COALESCE(left, right)`, NULL only for a row without a key. Supported on both compiler paths
   (typed bails on nullable equi-keys → structural fallback handles the bypass).
   Deferred:
     - **[P1]** `NATURAL JOIN`.
@@ -471,13 +471,14 @@ reflect that shape, not a backlog.
   directly (one `JoinEquality` per shared column, resolved against each
   side) and wraps the `JoinPlan` in a `ProjectPlan` that merges each shared
   column to a single copy (taken from the preserved side for outer joins;
-  `COALESCE(left, right)` for FULL). The merged column carries the **source
-  side's qualifier** (not null), so a qualified star `t1.*` includes the USING
-  key — matching PostgreSQL, and required by the TPC-DI SCD2 models that project
-  `select s1.* … using (symbol)` (a null qualifier was silently dropped by
-  `t1.*`). Bare-name access is unaffected (an unqualified reference ignores the
-  qualifier). Output order is SQL-standard: merged USING columns, then remaining
-  left, then remaining right. Supported for INNER / LEFT / RIGHT / FULL.
+  `COALESCE(left, right)` for FULL). The bare name and `*` have the merged column;
+  `t1.k` and `t1.*` have t1's, as in PostgreSQL and DuckDB (2026-12-28, issue #180). That is the
+  merged column where it is a copy of t1's: the join pads no row of t1's side and does not cast
+  its key. Otherwise it is a column of its own, NULL in the rows the join pads and of the type from
+  before the cast, which the join gives only to a statement that reads it, a correlated subquery of
+  it included, so others have the plans they had (`ColumnQualifier`). The output order of `*` is
+  SQL-standard: merged USING columns, then remaining
+  left, then remaining right; `t1.*` has t1's columns in t1's order. Supported for INNER / LEFT / RIGHT / FULL.
 - **[P2]** `VALUES (...), (...) AS t(a, b)` as a row source.
   `ParsePrimaryTableRef` accepts only `(SELECT ...)` or a base table;
   would need a literal-table constructor.

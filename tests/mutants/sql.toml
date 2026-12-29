@@ -1470,8 +1470,8 @@ expect  = "killed"
 [[mutant]]
 id      = "grouped-star-expands-hidden-counts"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "foreach (var c in schema.Columns)\n            {\n                if (IsHiddenSubqueryColumn(c))"
-replace = "foreach (var c in schema.Columns)\n            {\n                if (IsHiddenSubqueryColumn(c) && c.Name.StartsWith(\"$sub\", StringComparison.Ordinal))"
+find    = "if (!IsHiddenSubqueryColumn(c) && c.Qualifier is not { QualifiedOnly: true })"
+replace = "if (c.Qualifier is not { QualifiedOnly: true })"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
 expect  = "killed"
 
@@ -2937,4 +2937,149 @@ file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = '''if (!aggregate.GroupKeys.All(newGroupKeys.Contains))'''
 replace = '''if (aggregate.GroupKeys.Count > int.MaxValue - 1)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+# The keys of JOIN ... USING by their tables' names (issue #180).
+[[mutant]]
+id      = "using-padded-key-is-the-merged"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (!padded && !(isLeft ? leftCasts : rightCasts).ContainsKey(index))"
+replace = "if (!(isLeft ? leftCasts : rightCasts).ContainsKey(index))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-cast-key-is-the-merged"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (!padded && !(isLeft ? leftCasts : rightCasts).ContainsKey(index))"
+replace = "if (!padded)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-key-from-after-the-cast"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "(before < 0 ? index : (isLeft ? leftColumns : rightColumns) + before)"
+replace = "index"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-chain-forgets-what-it-lacks"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "uncarried.AddRange(key.Qualifier?.Uncarried ?? []);"
+replace = "_ = key;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.JoinUsingDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-uncarried-key-is-unknown"
+file    = "src/DbspNet.Sql/Plan/Schema.cs"
+find    = "if (qualifier is not null && c.Qualifier?.Lacks(qualifier) == true)"
+replace = "if (qualifier is not null && c.Qualifier is null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.JoinUsingDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-star-of-a-table-lacks-its-key"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "FirstOrDefault(c => c.Qualifier?.Lacks(table) == true) is { } key"
+replace = "FirstOrDefault(c => c.Qualifier?.Lacks(table) is null) is { } key"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-star-has-the-key-twice"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "|| (c.Qualifier is { QualifiedOnly: true } && !s.WithOwnKeys))"
+replace = "|| (c.Qualifier is { QualifiedOnly: true } && s.TableQualifier is not null))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-star-has-the-keys-in-front"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "columns.Insert(Math.Min(place, columns.Count), i);"
+replace = "columns.Insert(0, i);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-star-places-keys-as-they-come"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "in keys.Order())"
+replace = "in keys)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-own-key-lost-in-a-window"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "{ new StarSelectItem(null) { WithOwnKeys = true } }"
+replace = "{ new StarSelectItem(null) }"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-bare-name-finds-a-tables-key"
+file    = "src/DbspNet.Sql/Plan/Schema.cs"
+find    = "qualifier is null ? c.Qualifier is { QualifiedOnly: true } :"
+replace = "qualifier is null ? c.Qualifier is { QualifiedOnly: true, Tables.Count: 0 } :"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-grouped-star-has-the-key-twice"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "!IsHiddenSubqueryColumn(c) && c.Qualifier is not { QualifiedOnly: true })"
+replace = "!IsHiddenSubqueryColumn(c) && c.Qualifier is not { QualifiedOnly: true, Tables.Count: 0 })"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.JoinUsingDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-grouped-star-by-bare-name"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "new ColumnReference(c.Qualifier?.Reference, c.Name)"
+replace = "new ColumnReference(null, c.Name)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.JoinUsingDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-merged-keys-share-a-name"
+file    = "src/DbspNet.Sql/Plan/ColumnQualifier.cs"
+find    = "$\"{Unspellable}{left?.Reference}{Unspellable}{right?.Reference}\""
+replace = "$\"{Unspellable}\""
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.JoinUsingDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-alias-of-a-lacked-key-twice"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "q.Tables.Concat(q.Uncarried) : []"
+replace = "q.Tables : []"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-merged-key-shown-with-a-table"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "return ColumnQualifier.Show(column.Qualifier?.Reference, column.Name);"
+replace = "return column.Qualifier?.Reference + \".\" + column.Name;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-carries-every-key"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "else if (tables.Any(t => _ownKeysRead.Contains((t.Table, key.Name))))"
+replace = "else if (tables.Count > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-reads-of-the-statement-before"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "        _ownKeysRead.Clear();\n"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
 expect  = "killed"
