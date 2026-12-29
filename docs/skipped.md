@@ -59,14 +59,15 @@ reflect that shape, not a backlog.
   too — anti-semi-join plus full three-valued NULL handling; see the
   correlated-subquery bullet below, which covers the uncorrelated form via
   the same machinery.
-- Correlated subqueries — **implemented** for the single-level form
-  across all four shapes: `IN (subquery)`, `EXISTS (subquery)`,
-  scalar subquery, and the anti-semi-join forms
-  `NOT IN (subquery)` + correlated `NOT EXISTS`. When the subquery's
-  body equi-references an outer column (`outer.col = inner.col`),
-  the resolver decorrelates by lifting the correlation predicate out
-  of the inner WHERE, projecting the inner correlation column into
-  the subquery schema, and emitting one of:
+- Correlated subqueries — **implemented** across all four shapes: `IN
+  (subquery)`, `EXISTS (subquery)`, scalar subquery, and the
+  anti-semi-join forms `NOT IN (subquery)` + correlated `NOT EXISTS`.
+  When every outer column the subquery reads is equated with one of its
+  own in its WHERE (`outer.col = inner.col`), the resolver decorrelates
+  by lifting the correlation predicate out of the inner WHERE, projecting
+  the inner correlation column into the subquery schema, and emitting one
+  of (any other subquery takes the same joins, but is evaluated for the
+  outer rows' values: next bullet):
     - `SemiJoinPlan(IsAnti=false)` for `IN` / `EXISTS` (multi-key
       with probe + correlation columns for `IN`; correlation-only
       for `EXISTS`).
@@ -95,8 +96,8 @@ reflect that shape, not a backlog.
   `TryMatchEquiCorrelation` / `FindAllCorrelations` helpers. The scope
   holds the columns of every enclosing query, the nearest first, so a
   name is looked up level by level and a nearer one hides one further
-  out; the join is with the rows of the query around the subquery, so a
-  read further out is refused by name (below). `NOT IN`
+  out; the join is with the rows of the query around the subquery, for
+  which a read further out is one of its own. `NOT IN`
   covers the full SQL three-valued logic: over a (per-correlation-group)
   subquery with no rows every outer row stays; otherwise a NULL probe
   drops the row, and a NULL in the subquery drops the outer rows that
@@ -130,34 +131,50 @@ reflect that shape, not a backlog.
   `CASE`: `match>0 → TRUE`, empty
   group → `FALSE`, NULL probe (vs a non-empty group) or a NULL subquery
   value with no match → `NULL`, else `FALSE`; `NOT IN` is the three-valued
-  negation. Deferred:
-    - **[P2]** Correlated scalar subquery without an aggregate — would
-      need a uniqueness guarantee on the inner per correlation key.
-    - **[P2]** `DISTINCT`, `GROUP BY` or an aggregate, `HAVING`, a window
-      function, or a subquery in the select list, above the correlation of
-      an `IN` / `EXISTS` subquery (a scalar one needs its aggregate, and may
-      group). Rejected as "with DISTINCT is not supported" and so on. Likewise
-      a subquery in the argument of a correlated scalar subquery's aggregate, or
-      in its GROUP BY.
-    - **[P2]** `LIMIT` / `OFFSET` over the correlation, in any of the
-      forms above. It would have to bound each outer row's matches
-      separately. Rejected as "not supported"; a bound in a derived table
-      that does not refer to the outer row works.
-    - **[P2]** Nested correlation (subquery inside subquery
-      referencing grand-outer columns). A single level is supported; the
-      message names the column "of a query further out".
-    - **[P2]** Non-equi correlation (`outer.col > inner.col`), two
-      equalities with the same outer column, and correlation anywhere but
-      in the subquery's own WHERE: its select list, the argument of an
-      aggregate, GROUP BY, HAVING, ORDER BY, the ON of a join, a window
-      function, a derived table, a CTE of its WITH, a branch of a set
-      operation, or the left of an IN.
-      Refused where the clause is resolved, by the column and the clause
-      ("reads the outer column 'a.v' in its HAVING; only equi-correlation
-      is supported"). The sqllogictest gate classifies the first as
-      `non-equi-correlation`: it is most of select1–3's skips
-      (`(SELECT count(*) FROM t1 AS x WHERE x.b<t1.b)`). Feldera
-      decorrelates these through Calcite.
+  negation.
+
+- Correlated subqueries that read the outer row anywhere else — **implemented**
+  (2026-12-27, #115 step 3; `Resolver.Decorrelation.cs`): in a comparison or an
+  expression of the WHERE beside an equality, the select list, an aggregate's
+  argument, GROUP BY, HAVING, the ON of a join, a derived table, a branch of a set
+  operation, the left of an IN, and a subquery of its own, which may read
+  any query around it; also a subquery with DISTINCT, GROUP BY or an aggregate
+  above the correlation, and a scalar one without an aggregate. It is evaluated
+  for the values the outer rows have: their distinct combinations, the *domain*,
+  are joined to the subquery's rows where it reads them, and the result is joined
+  back to the outer rows on them, NULL to NULL (Neumann and Kemper, "Unnesting
+  Arbitrary Queries").
+    - The join with the domain needs an equality between an expression of the
+      subquery's rows and one with an outer column. The subquery's state is that of the rows it
+      joins, so a change of the outer rows touches only the rows of the values that come or go.
+      Of tables without an equality between them (`FROM b, c WHERE b.g = a.g AND c.g = a.g`)
+      the domain is joined to one that has an equality with it, and the others to the result.
+    - The outer rows are read twice, for the join and for their values. A plan with
+      state is computed once for both (a CTE named `$outer`); filters and
+      projections over a table are done twice.
+    - The conjuncts of the WHERE without a subquery go first, so the domain
+      holds no value of a row they drop, and the rows are linked to a query
+      further out before a subquery reads it. One that may raise an error stays
+      where it was.
+    - Only values that an outer row has are asked for: a scalar with a GROUP
+      BY of a column that is not equated, or without an aggregate, fails the step when one of
+      them has two rows, not when another has.
+    - An aggregate without GROUP BY has a row over no rows too. As the scalar of
+      an outer row it is added at the join, elsewhere (in an IN, an EXISTS or a derived table)
+      as the domain less the values that have a group, an `EXCEPT` that takes no state of its own.
+  Deferred, and refused by the name of the outer column:
+    - **[P2]** Correlation without an equality (`outer.col > inner.col` alone):
+      every combination of the outer values and the subquery's rows would be
+      needed. The sqllogictest gate classifies it as `non-equi-correlation`: it
+      is most of select1–3's skips (`(SELECT count(*) FROM t1 AS x WHERE
+      x.b<t1.b)`). Feldera decorrelates it through Calcite.
+    - **[P2]** `LIMIT` / `OFFSET` or a window function over the correlation. Both
+      would have to be computed for each value apart. A bound in a derived
+      table that does not refer to the outer row works.
+    - **[P2]** An outer column in a CTE of the subquery's WITH, and on the side of
+      an outer join that is filled up with NULLs or in its ON.
+    - **[P2]** An aggregate whose argument reads outer columns only (`(SELECT
+      MAX(a.v) FROM b …)`). In SQL that is an aggregate of the outer query.
 - ~~**[P2]** DBSP-paper-faithful retraction propagation for recursive CTEs.~~
   **Done.** `WITH RECURSIVE` evaluation is fully incremental on both trace
   families. Insert ticks extend the preserved fixpoint `R` semi-naïvely (per-tick
@@ -1200,7 +1217,8 @@ Feldera. Each is enforced by `DbspNet.Sql.Plan.Resolver` with an explicit
   joins of up to 23 tables are linked only by later predicates). The optimizer is not invoked automatically from
   <c>PlanToCircuit.Compile</c> — callers opt in with
   <c>Compile(Optimize(plan))</c>.
-- **[P1]** Subquery decorrelation.
+- **[P1]** Subquery decorrelation — **done** in the resolver (Query constructs,
+  correlated subqueries), but for a correlation without an equality.
 - **[P2]** Common subexpression elimination — **intra-view done**
   (`Optimizer/PlanCse.cs`, hash-consing to a DAG + per-reference compile
   memo on both compile paths; Calcite's `CommonRelSubExprRegisterRule`).

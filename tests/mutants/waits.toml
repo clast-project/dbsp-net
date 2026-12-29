@@ -1,0 +1,200 @@
+# Mutants over the wait points (scripts/ci/run_mutants.py; docs/design-distributed.md, D5 and D10). A wait that something
+# outside the circuit ends must not read as a deadlock; one worker of a larger circuit is watched, relieved and aborted like
+# any other; and an abort from outside releases every worker, poisons the circuit, never lets the tick be reported done, and
+# is the fault that is reported, unless a worker had one of its own. Waits not recorded, or not heeding the abort, are in
+# hang.toml and exchange.toml.
+
+[[mutant]]
+id      = "wait-outside-counts-as-deadlock"
+file    = "src/DbspNet.Core/Circuit/StepProgress.cs"
+find    = '''is not { } wait || wait.Point.EndsFromOutside)'''
+replace = '''is not { } wait)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "wait-barrier-slice-ignores-abort"
+file    = "src/DbspNet.Core/Circuit/WaitPoint.cs"
+find    = '''barrier.SignalAndWait(milliseconds, abort);'''
+replace = '''barrier.SignalAndWait(milliseconds, Environment.ProcessorCount < 0 ? abort : CancellationToken.None);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "wait-one-worker-of-many-runs-inline"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''if (replicas.Length == 1 && shape.IsWhole)'''
+replace = '''if (replicas.Length == 1)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "abort-does-not-release"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''            Interlocked.CompareExchange(ref _fault, reason, null);
+            _abort.Cancel();'''
+replace = '''            Interlocked.CompareExchange(ref _fault, reason, null);
+            _ = _abort;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "abort-between-ticks-does-not-poison"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''            Interlocked.CompareExchange(ref _fault, reason, null);
+            _abort.Cancel();'''
+replace = '''            _abort.Cancel();'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "abort-last-reason-wins"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''if (_disposed || _aborted is not null)'''
+replace = '''if (_disposed)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "abort-after-dispose"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''if (_disposed || _aborted is not null)'''
+replace = '''if (_aborted is not null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "abort-tick-reported-done"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''        if (Volatile.Read(ref _aborted) is { } reason)
+        {
+            throw new AggregateException('''
+replace = '''        if (Environment.ProcessorCount < 0 && Volatile.Read(ref _aborted) is { } reason)
+        {
+            throw new AggregateException('''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "abort-reported-as-cancellation"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''(cancellations is not null && Volatile.Read(ref _aborted) is { } reason ? [reason] : cancellations)'''
+replace = '''cancellations'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "abort-hides-a-workers-own-fault"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''return roots ?? (cancellations is not null && Volatile.Read(ref _aborted) is { } reason ? [reason] : cancellations);'''
+replace = '''return Volatile.Read(ref _aborted) is { } reason && (roots ?? cancellations) is not null ? [reason] : roots ?? cancellations;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "abort-read-as-deadlock"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = ''' is { } deadlock && Volatile.Read(ref _aborted) is null)'''
+replace = ''' is { } deadlock)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "abort-during-fold-missed"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''            done = Boundary.Fold(go.Tick);'''
+replace = '''            if (Volatile.Read(ref _aborted) is null)
+            {
+                return Boundary.Fold(go.Tick);
+            }
+
+            done = Boundary.Fold(go.Tick);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "abort-during-deadlock-rule-missed"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''if (_hang is null && HangWatch.Deadlock(_progress, _versions) is { } deadlock && Volatile.Read(ref _aborted) is null)'''
+replace = '''if (_hang is null && Volatile.Read(ref _aborted) is null && HangWatch.Deadlock(_progress, _versions) is { } deadlock)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "wait-relief-forgets-the-phase"
+file    = "src/DbspNet.Core/Circuit/StepProgress.cs"
+find    = '''EnterWait(state, point, phase);
+        return true;'''
+replace = '''EnterWait(state, point);
+        return true;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "abort-job-reported-done"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''        ThrowIfAborted("The parallel circuit was aborted from outside during a data-parallel job.");'''
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "abort-inline-job-reported-done"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''                _fault = e;
+                throw;
+            }
+        }
+        else
+        {'''
+replace = '''                _fault = e;
+                throw;
+            }
+
+            return;
+        }
+        else
+        {'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "dispose-claimed-twice"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''        lock (_abortLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+        }'''
+replace = '''        if (_disposed)
+        {
+            return;
+        }
+
+        lock (_abortLock)
+        {
+            _disposed = true;
+        }'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60

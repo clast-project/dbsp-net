@@ -54,6 +54,18 @@ public class ReshardBroadcastJoinTests
             + $"FROM {Sums}) y GROUP BY y.s",
         ["correlated_direct"] = "SELECT y.k, SUM(y.v) AS v, SUM(y.n) AS n FROM (SELECT o.k, o.v, (SELECT COUNT(*) FROM e WHERE e.v = o.k) AS n "
             + "FROM o) y GROUP BY y.k",
+        // one evaluated for the values the outer rows have: their domain, its join with the subquery's rows and the join
+        // back, whose keys match NULL to NULL
+        ["domain"] = "SELECT y.k, SUM(y.v) AS v, SUM(y.n) AS n FROM (SELECT o.k, o.v, (SELECT COUNT(*) FROM e WHERE e.v = o.k AND e.v < o.v) AS n "
+            + "FROM o) y GROUP BY y.k",
+        ["domain_of_groups"] = "SELECT y.k, SUM(y.s) AS s, SUM(y.n) AS n FROM (SELECT x.k, x.s, (SELECT SUM(w) FROM d WHERE d.id = x.s AND d.w > x.k) AS n "
+            + $"FROM {Sums}) y GROUP BY y.k",
+        ["domain_nulls"] = "SELECT y.v, COUNT(*) AS c, SUM(y.n) AS n FROM (SELECT z.v, (SELECT COUNT(*) FROM e WHERE COALESCE(z.v, 3) = e.v AND e.v < COALESCE(z.v, 5)) AS n "
+            + "FROM (SELECT NULLIF(k, 3) AS v FROM o) z) y GROUP BY y.v",
+        ["domain_exists"] = "SELECT z.v, COUNT(*) AS c FROM (SELECT NULLIF(k, 3) AS v FROM o) z "
+            + "WHERE NOT EXISTS (SELECT 1 FROM e WHERE e.v = COALESCE(z.v, 3) AND (z.v IS NULL OR e.v > 20)) GROUP BY z.v",
+        ["domain_gathered"] = "SELECT y.k, SUM(y.v) AS v, SUM(y.n) AS n FROM (SELECT t.k, t.v, (SELECT COUNT(*) FROM e WHERE e.v = t.k AND e.v < t.v) AS n "
+            + "FROM (SELECT k, v FROM o ORDER BY v DESC, k LIMIT 6) t) y GROUP BY y.k",
         ["except"] = "SELECT k, v FROM o EXCEPT SELECT w, w FROM d",
         // the left input claims no partition: its rows go where the table's own split puts them
         ["unclaimed"] = $"SELECT o.k, o.v, g.n FROM o CROSS JOIN {Count}",

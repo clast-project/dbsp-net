@@ -54,6 +54,7 @@ internal sealed class BlockSchema : ITraceBlockFormat
 {
     private BlockSchema(Schema keySchema, Schema valueSchema, CellKind[] keyKinds, CellKind[] valueKinds)
     {
+        Id = CodecInterning.Shape(keySchema, valueSchema);
         KeyKinds = keyKinds;
         ValueKinds = valueKinds;
         Codec = CodecInterning.IndexedCodec(keySchema, valueSchema);
@@ -66,6 +67,9 @@ internal sealed class BlockSchema : ITraceBlockFormat
         SchemaMessage = ms.ToArray();
         SizeEntries();
     }
+
+    /// <summary>What formats are interned by: every column's name and type.</summary>
+    public string Id { get; }
 
     /// <summary>The key columns' kinds, in order.</summary>
     public CellKind[] KeyKinds { get; }

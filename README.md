@@ -123,8 +123,9 @@ behaviour, such as NULL collation and numeric↔string coercion.
 - Joins: `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS` and comma joins, with `ON`
   (equi, computed-key or non-equi) or `USING`.
 - Set operations: `UNION [ALL]`, `INTERSECT`, `EXCEPT`.
-- Subqueries: scalar, `[NOT] IN`, and `[NOT] EXISTS`, both uncorrelated and
-  single-level correlated, with full three-valued `NOT IN`.
+- Subqueries: scalar, `[NOT] IN`, and `[NOT] EXISTS`, uncorrelated or
+  correlated with any query around them where an equality links the two, with
+  full three-valued `NOT IN`.
 - `ORDER BY … LIMIT / OFFSET / FETCH` runs as an incremental TOP-K. `NULLS FIRST`
   and `NULLS LAST` are supported.
 - Window functions:

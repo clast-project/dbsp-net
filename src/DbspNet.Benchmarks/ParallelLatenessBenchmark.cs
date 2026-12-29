@@ -2,7 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 // Prices the parallel LATENESS frontier (docs/design-parallel-frontier.md §2 Q2, §5): the same
 // grouped aggregate at W workers on fine ticks, with and without a LATENESS declaration, plus the
-// step-boundary global-max reduction timed on its own against the real replicas' operators.
+// step-boundary collectives timed on their own against the real replicas' operators.
 //   dotnet run --project src/DbspNet.Benchmarks -c Release -- parlat [workers] [ticks] [rowsPerTick] [runs]
 using System.Diagnostics;
 using DbspNet.Core.Circuit;
@@ -93,7 +93,7 @@ internal static class ParallelLatenessBenchmark
         }
     }
 
-    // The reduction alone: the W replicas' real LatenessOperators, folded as ParallelCircuit.Step does
+    // The collectives alone: the W replicas' real LatenessOperators, folded, combined and applied as ParallelCircuit.Step does
     // after every step. Run on the driver thread while every worker is parked, so its cost adds to
     // the step's critical path one-for-one.
     private static void PriceReduction(int workers)
@@ -108,31 +108,46 @@ internal static class ParallelLatenessBenchmark
         {
             p.Table("e").Insert(1000L, 0, 1);
             p.Step();
-            var reduction = new GlobalMaxReduction(workers);
+            var max = new GlobalMaxReduction(workers);
             for (var w = 0; w < workers; w++)
             {
-                reduction.Join(w, p.Circuit.Replicas[w].Operators.OfType<IGlobalMaxParticipant>().Single());
+                max.Join(w, p.Circuit.Replicas[w].Operators.OfType<IGlobalMaxParticipant>().Single());
             }
 
-            const int N = 5_000_000;
-            for (var i = 0; i < 100_000; i++)
-            {
-                reduction.Reduce();
-            }
+            Price($"global max alone, W={workers}", new StepBoundary(p.Circuit.Shape, [max]));
 
-            var b0 = GC.GetAllocatedBytesForCurrentThread();
-            var sw = Stopwatch.StartNew();
-            for (var i = 0; i < N; i++)
-            {
-                reduction.Reduce();
-            }
-
-            sw.Stop();
-            var bytes = GC.GetAllocatedBytesForCurrentThread() - b0;
-            Console.WriteLine();
-            Console.WriteLine(
-                $"  global-max reduction alone, W={workers}: {sw.Elapsed.TotalNanoseconds / N:F1} ns per step per LATENESS column, " +
-                $"{(double)bytes / N:F2} B allocated per step");
+            // The program's own: the max, and the count of the rows dropped.
+            Price($"global max and drop count, W={workers}", p.Circuit.Boundary);
         }
+    }
+
+    private static void Price(string what, StepBoundary boundary)
+    {
+        var combiner = new BoundaryCombiner(boundary.Kinds, processes: 1);
+        const int N = 5_000_000;
+        for (var i = 0; i < 100_000; i++)
+        {
+            Once(boundary, combiner, i);
+        }
+
+        var b0 = GC.GetAllocatedBytesForCurrentThread();
+        var sw = Stopwatch.StartNew();
+        for (var i = 0; i < N; i++)
+        {
+            Once(boundary, combiner, i);
+        }
+
+        sw.Stop();
+        var bytes = GC.GetAllocatedBytesForCurrentThread() - b0;
+        Console.WriteLine();
+        Console.WriteLine(
+            $"  {what}: {sw.Elapsed.TotalNanoseconds / N:F1} ns per step per LATENESS column, " +
+            $"{(double)bytes / N:F2} B allocated per step");
+    }
+
+    private static void Once(StepBoundary boundary, BoundaryCombiner combiner, long tick)
+    {
+        var done = boundary.Fold(tick);
+        boundary.Apply(combiner.Combine(new ReadOnlySpan<TickDone>(in done)));
     }
 }

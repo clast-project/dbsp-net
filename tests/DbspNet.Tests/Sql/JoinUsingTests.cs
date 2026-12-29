@@ -214,6 +214,18 @@ public class JoinUsingTests
     public void ANameThatIsNotThere_IsRefusedAsBefore(string query, string message) =>
         Assert.Equal(message, Assert.Throws<ResolveException>(() => Resolve(query)).Message);
 
+    /// <summary>The merged column of a FULL JOIN has no name with a table, a table's key has one.</summary>
+    [Theory]
+    [InlineData("g", "g")]
+    [InlineData("b.g", "b.g")]
+    [InlineData("a.v", "a.v")]
+    public void AnOuterKey_IsRefusedByItsName(string key, string name) =>
+        Assert.Equal(
+            $"a correlated subquery reads the outer column '{name}' in a window function, which is not supported",
+            Assert.Throws<ResolveException>(() => Resolve(
+                "SELECT 1 AS x FROM a FULL JOIN b USING (g) WHERE EXISTS "
+                + $"(SELECT SUM(y.w) OVER (PARTITION BY {key}) AS s FROM (SELECT v AS w FROM a) AS y)")).Message);
+
     [Theory]
     [InlineData("a JOIN l", "g BIGINT, ag INTEGER, og BIGINT")]
     [InlineData("a LEFT JOIN l", "g BIGINT, ag INTEGER, og BIGINT")]

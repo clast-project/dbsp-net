@@ -20,7 +20,7 @@
 # afford the default 600 s (or even 180 s) for the ~17 that hang.
 # Not listed: the stall check's `_status == Running` (a finished worker waits at "done", so the live-wait
 # check already excludes it: an equivalent mutant); the sequence lock's odd-version check (a torn read
-# needs a writer preempted mid-record, which no test can arrange); clearing the coordinators' mailboxes
+# needs a writer preempted mid-record, which no test can arrange); clearing the exchanges' mailboxes
 # and the reductions on an abandoned dispose (they hold rows, not replicas, so the replica leak test
 # cannot see them); detaching the input handles on an abandoned dispose (an input handle holds its
 # circuit, whose operators are dropped anyway, and only this tick's pending rows besides, which the leak
@@ -50,7 +50,7 @@ timeout = 60
 id      = "hang-deadlock-rule-ignores-barrier"
 file    = "src/DbspNet.Core/Circuit/StepProgress.cs"
 find    = """
-            else if (!ReferenceEquals(first, wait.Barrier))
+            else if (!ReferenceEquals(first, wait.Point))
 """
 replace = """
             else
@@ -63,10 +63,10 @@ timeout = 60
 id      = "hang-released-wait-counts-as-live"
 file    = "src/DbspNet.Core/Circuit/StepProgress.cs"
 find    = """
-            return barrier.CurrentPhaseNumber == phase ? (barrier, state) : null;
+            return point.Phase == phase ? (point, state) : null;
 """
 replace = """
-            return (barrier, state);
+            return (point, state);
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
@@ -74,15 +74,15 @@ timeout = 60
 
 [[mutant]]
 id      = "hang-exchange-wait-not-recorded"
-file    = "src/DbspNet.Core/Circuit/ExchangeCoordinator.cs"
+file    = "src/DbspNet.Core/Circuit/LocalExchange.cs"
 find    = """
-        progress?.EnterWait(WorkerState.AtExchange, _barrier);
+            progress?.EnterWait(WorkerState.AtExchange, point);
 """
 replace = """
-        if (Environment.ProcessorCount < 0)
-        {
-            progress?.EnterWait(WorkerState.AtExchange, _barrier);
-        }
+            if (Environment.ProcessorCount < 0)
+            {
+                progress?.EnterWait(WorkerState.AtExchange, point);
+            }
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
@@ -92,12 +92,12 @@ timeout = 60
 id      = "hang-phase-sync-wait-not-recorded"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
 find    = """
-        progress?.EnterWait(WorkerState.AtPhaseSync, _barrier);
+        progress?.EnterWait(WorkerState.AtPhaseSync, _point);
 """
 replace = """
         if (Environment.ProcessorCount < 0)
         {
-            progress?.EnterWait(WorkerState.AtPhaseSync, _barrier);
+            progress?.EnterWait(WorkerState.AtPhaseSync, _point);
         }
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
@@ -108,12 +108,12 @@ timeout = 60
 id      = "hang-done-wait-not-recorded"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
 find    = """
-            progress.EnterWait(WorkerState.AtDone, barrier);
+            progress.EnterWait(WorkerState.AtDone, _doneWait!);
 """
 replace = """
             if (Environment.ProcessorCount < 0)
             {
-                progress.EnterWait(WorkerState.AtDone, barrier);
+                progress.EnterWait(WorkerState.AtDone, _doneWait!);
             }
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"

@@ -132,13 +132,26 @@ public class ParallelLatenessOperatorTests
         using var pc = ParallelCircuit.Build(2, b =>
         {
             var (_, s) = b.ZSetInput<Event, Z64>("in");
-            var enforced = b.EnforceLateness(s, e => e.Time, 5, new MutableFrontier());
-            b.Output(b.Filter(enforced, e => b is not null && e.Id >= 0), "out");
+            var (enforced, _, dropped) = b.EnforceLatenessWithLate(s, e => e.Time, 5, new MutableFrontier());
+            b.Output(b.Filter(enforced, e => b is not null && e.Id >= dropped()), "out");
         });
 
         var mine = StreamRelease.ScanReaders(pc.Replicas[0].Operators).ByStream.Keys;
         var theirs = StreamRelease.ScanReaders(pc.Replicas[1].Operators).ByStream.Keys
             .ToHashSet(ReferenceEqualityComparer.Instance);
         Assert.DoesNotContain(mine, s => theirs.Contains(s));
+    }
+
+    // error_view's operator holds the reader of the global drop count, without the builder: the reader itself must reach
+    // no replica.
+    [Fact]
+    public void AGlobalSumsReader_HoldsNoWorker()
+    {
+        Func<long>? reader = null;
+        using var pc = ParallelCircuit.Build(2, b => reader = b.JoinGlobalSum(() => 1));
+        Assert.IsType<GlobalTotal>(reader!.Target);
+        Assert.All(
+            typeof(GlobalTotal).GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic),
+            f => Assert.True(f.FieldType.IsPrimitive));
     }
 }

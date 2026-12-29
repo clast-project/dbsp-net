@@ -914,8 +914,8 @@ expect  = "killed"
 [[mutant]]
 id      = "emit-anti-join-drops-null-key"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "return builder.Difference(outer, matched);"
-replace = "return builder.Difference(outerNonNull, matched);"
+find    = "matched = builder.Difference(probed, matched);"
+replace = "matched = builder.Difference(outerNonNull, matched);"
 tests   = "FullyQualifiedName~RandomProgramFindingsTests.CorrelatedNotExists|FullyQualifiedName~RandomProgramFindingsTests.NullNotInAnEmptySubquery"
 expect  = "killed"
 
@@ -937,6 +937,33 @@ file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
 find    = "residual: row => residualScalar(row) is true,"
 replace = "residual: row => residualScalar(row) is not false,"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.OuterJoinResidualTests"
+expect  = "killed"
+
+# An anti-join on several workers takes a row out on the worker that has it,
+[[mutant]]
+id      = "anti-join-takes-back-elsewhere"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'var moves = plan.IsAnti && ctx.Workers > 1;'
+replace = 'var moves = plan.IsAnti && ctx.Workers > 99;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.AntiJoinOnWorkersTests"
+expect  = "killed"
+
+# keeps the rows that have a NULL key,
+[[mutant]]
+id      = "anti-join-on-workers-loses-null-keys"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'if (nullsStay)'
+replace = 'if (nullsStay && ctx.Workers > 99)'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.AntiJoinOnWorkersTests"
+expect  = "killed"
+
+# also where the key's type says that it has none.
+[[mutant]]
+id      = "anti-join-on-workers-believes-not-null"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = 'var probed = nullsStay ? '
+replace = 'var probed = moves ? '
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.AntiJoinOnWorkersTests"
 expect  = "killed"
 
 [[mutant]]
@@ -994,15 +1021,6 @@ id      = "correlated-count-pads-null"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
 find    = "        if (plan.EmptyValue is null)\n        {\n            return static () => null;\n        }"
 replace = "        if (plan.EmptyValue is null || true)\n        {\n            return static () => null;\n        }"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
-expect  = "killed"
-
-# A subquery grouped by a key of its own has no row over no rows: NULL, not the empty-set row.
-[[mutant]]
-id      = "correlated-grouped-pads-the-empty-row"
-file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "        if (aggregate.GroupKeys.Count > 0)\n        {\n            return null;\n        }\n\n        var values = PlanToCircuit.EmptySetRow(aggregate);"
-replace = "        var values = PlanToCircuit.EmptySetRow(aggregate);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
 expect  = "killed"
 
@@ -1449,7 +1467,7 @@ expect  = "killed"
 [[mutant]]
 id      = "per-row-subquery-in-having-not-laid"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "AddAggregateArguments(stmt.Having, perRow);"
+find    = "AddAggregateArguments(stmt.Having, arguments);"
 replace = "AddAggregateArguments(stmt.Having, []);"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.SubqueriesPerRowDuckDbTests"
 expect  = "killed"
@@ -2202,6 +2220,146 @@ replace = "projects ? null"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
 expect  = "killed"
 
+# Layers of expressions that read each other's columns twice double with each layer, wherever they are put into each other.
+[[mutant]]
+id      = "repeated-layers-composed"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "            && !ExpressionRewriter.IsBetterApart(plan.Projections.Select(p => p.Expression), inner.Projections))"
+replace = "            && (Environment.ProcessorCount > 0 || !ExpressionRewriter.IsBetterApart(plan.Projections.Select(p => p.Expression), inner.Projections)))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-layers-in-a-filter"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "var huge = ExpressionRewriter.BetterReadAsTheyAre(filter.Predicate, columns);"
+replace = "var huge = new HashSet<int>();"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-layers-in-a-hot-key"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.HotKey.cs"
+find    = "else if (plan is ProjectPlan p && !ExpressionRewriter.IsBetterApart([expr], p.Projections))"
+replace = "else if (plan is ProjectPlan p)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-layers-in-a-star"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.StarJoin.cs"
+find    = "if (ExpressionRewriter.IsBetterApart(p.Projections.Select(i => i.Expression), below))"
+replace = "if (Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "star-goes-on-below-the-layers"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.StarJoin.cs"
+find    = '''
+                            runs = j;
+                            break;
+                        }
+
+                        cols'''
+replace = '''
+                            break;
+                        }
+
+                        cols'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-never-too-many"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "Repeated(outer, inner).Values.Sum() > MostRepeated;"
+replace = "Repeated(outer, inner).Count < 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-too-soon"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "private const int MostRepeated = 1_000;"
+replace = "private const int MostRepeated = 100;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-counts-what-is-read-once"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "uses.Where(u => u.Value > 1 && "
+replace = "uses.Where(u => u.Value > 0 && "
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-counts-columns"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "u.Value > 1 && inner[u.Key].Expression is not (ResolvedColumn or ResolvedLiteral))"
+replace = "u.Value > 1)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-counts-literals"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "u.Value > 1 && inner[u.Key].Expression is not (ResolvedColumn or ResolvedLiteral))"
+replace = "u.Value > 1 && inner[u.Key].Expression is not ResolvedColumn)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+# Only the conjuncts that read a huge column stay above the projection that computes it.
+[[mutant]]
+id      = "repeated-all-conjuncts-stay-above"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "(huge.Overlaps(ExpressionRewriter.CollectColumnIndices(conjunct)) ? above : below)"
+replace = "(huge.Count > 0 ? above : below)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-small-ones-stay-above-too"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "static bool IsSmall(long nodes) => nodes <= MostRepeated / 10;"
+replace = "static bool IsSmall(long nodes) => nodes < 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-small-ones-are-larger"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "nodes <= MostRepeated / 10;"
+replace = "nodes <= MostRepeated / 5;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-small-ones-never-add-up"
+file    = "src/DbspNet.Sql/Optimizer/ExpressionRewriter.cs"
+find    = "var small = repeated.Values.Where(IsSmall).Sum() <= MostRepeated;"
+replace = "var small = repeated.Count > 0;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+# A projection that stays apart does not compute what nobody reads.
+[[mutant]]
+id      = "repeated-unread-is-computed"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "ProjectPlan apart => DropUnread(plan, null, apart),"
+replace = "ProjectPlan => plan,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "repeated-unread-is-computed-below-a-filter"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "FilterPlan { Input: ProjectPlan apart } filter => DropUnread(plan, filter, apart),"
+replace = "FilterPlan => plan,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RepeatedExpressionsTests"
+expect  = "killed"
+
 # ---------------------------------------------------------------------------------------------
 # Scalar subqueries at W > 1 (#115)
 
@@ -2249,7 +2407,7 @@ expect  = "killed"
 id      = "parallel-correlated-scalar-null-keys-stay"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
 find    = "outer = builder.Exchange(outer, row => KeyPart(OuterKeyOf(row)));"
-replace = "var arrived = outer; outer = builder.Union(builder.Exchange(builder.Filter(arrived, row => HasNoNullProbe(probeFns, row)), row => KeyPart(OuterKeyOf(row))), builder.Filter(arrived, row => !HasNoNullProbe(probeFns, row)));"
+replace = "var arrived = outer; var safe = NullSafeKeys(plan.CorrelationKeys); outer = builder.Union(builder.Exchange(builder.Filter(arrived, row => HasNoNullProbe(probeFns, safe, row)), row => KeyPart(OuterKeyOf(row))), builder.Filter(arrived, row => !HasNoNullProbe(probeFns, safe, row)));"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelOuterSemiJoinTests.View_"
 expect  = "killed"
 
@@ -2259,7 +2417,7 @@ id      = "exists-in-a-condition-not-lifted"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "if (!liftUncorrelatedExists && ResolveAhead(e.Subquery.Query, cteScope, scope).Count == 0) { continue; }"
 replace = "if (!liftUncorrelatedExists) { continue; }"
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.ExistsInConditionsDuckDbTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
 expect  = "killed"
 
 [[mutant]]
@@ -2267,7 +2425,7 @@ id      = "a-correlated-subquerys-own-where-behind-a-drop"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "ProjectPlan { Input: FilterPlan f } drop when IsPrefix(drop) => f,"
 replace = "ProjectPlan { Input: FilterPlan f } drop when IsPrefix(drop) => null,"
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.ExistsInConditionsDuckDbTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
 expect  = "killed"
 
 # A read of an outer column the equality path cannot take is refused by its name and clause (OuterScope).
@@ -2280,34 +2438,18 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
 expect  = "killed"
 
 [[mutant]]
-id      = "outer-read-in-a-topk-not-refused"
-file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = '''var plan = WithoutOuterReads(ResolveFrom(stmt.From, scope, outer), outer, "in a derived table of its FROM");'''
-replace = "var plan = ResolveFrom(stmt.From, scope, outer);"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
-expect  = "killed"
-
-[[mutant]]
 id      = "outer-read-in-a-cte-not-refused"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = '''WithoutOuterReads(ResolveQuery(body, scope, outer), outer, "in a CTE of its WITH");'''
-replace = "ResolveQuery(body, scope, outer);"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
-expect  = "killed"
-
-[[mutant]]
-id      = "outer-read-in-an-order-by-named-select-list"
-file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = '''item is HiddenSelectItem hidden ? hidden.Clause : "in its select list";'''
-replace = '''item is HiddenSelectItem { Clause: "" } hidden ? hidden.Clause : "in its select list";'''
+find    = '''return FindAllCorrelations(plan) is { Count: > 0 } reads'''
+replace = '''return FindAllCorrelations(plan) is { Count: > int.MaxValue - 1 } reads'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "in-over-groups-reads-an-ungrouped-column-further-out"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "ungrouped is null ? outer : new OuterScope(NoColumns, outer, ungrouped)"
-replace = "ungrouped is null ? outer : new OuterScope(NoColumns, outer)"
+find    = '''new OuterScope(NoColumns, scope.Parent, scope.Ungrouped)'''
+replace = '''new OuterScope(NoColumns, scope.Parent)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
 expect  = "killed"
 
@@ -2315,8 +2457,8 @@ expect  = "killed"
 [[mutant]]
 id      = "nested-subquery-resolved-again"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "return ReferenceEquals(ctes, Ctes)"
-replace = "return !ReferenceEquals(ctes, Ctes)"
+find    = "ReferenceEquals(ctes, Ctes) && ("
+replace = "!ReferenceEquals(ctes, Ctes) && ("
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SubqueryPlanTests"
 expect  = "killed"
 
@@ -2324,17 +2466,9 @@ expect  = "killed"
 [[mutant]]
 id      = "kept-plan-used-under-any-scope"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "(Reads.All(i => i < own) && scope?.Extends(Scope) == true)"
-replace = "(Reads.All(i => i < own) && scope is not null)"
+find    = "scope?.HasColumnsOf(Scope) == true"
+replace = "scope is not null"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.GroupByPositionTests"
-expect  = "killed"
-
-[[mutant]]
-id      = "kept-plan-of-a-read-further-out-used-under-more-columns"
-file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "(Reads.All(i => i < own) && scope?.Extends(Scope) == true)"
-replace = "(Reads.All(i => i < int.MaxValue) && scope?.Extends(Scope) == true)"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
 expect  = "killed"
 
 [[mutant]]
@@ -2346,18 +2480,10 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SubqueryPlanTests"
 expect  = "killed"
 
 [[mutant]]
-id      = "nullable-in-resolves-its-subquery-twice"
-file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "= DecorrelateSubqueryPlan(probeSub, scope);"
-replace = "= DecorrelateSubqueryPlan(ResolveQuery(isq.Subquery.Query, cteScope, scope), scope);"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SubqueryPlanTests"
-expect  = "killed"
-
-[[mutant]]
 id      = "uncorrelated-exists-in-a-condition-lifted"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "plan, scope, outer, whereExists, whereIns, liftUncorrelatedExists: false);"
-replace = "plan, scope, outer, whereExists, whereIns, liftUncorrelatedExists: true);"
+find    = '''plan, scope, whereScope, whereExists, whereIns, liftUncorrelatedExists: false);'''
+replace = '''plan, scope, whereScope, whereExists, whereIns, liftUncorrelatedExists: true);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.SubqueryPlanTests"
 expect  = "killed"
 
@@ -2370,34 +2496,10 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
 expect  = "killed"
 
 [[mutant]]
-id      = "outer-read-two-levels-out-taken-as-a-key"
-file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "if (reads.Max() is var farthest && farthest >= scope.Local.Count)"
-replace = "if (reads.Max() is var farthest && farthest >= int.MaxValue)"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
-expect  = "killed"
-
-[[mutant]]
 id      = "outer-read-in-another-clause-not-refused"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "ExpressionRewriter.CollectCorrelationIndices(e) is { Count: > 0 } reads"
 replace = "ExpressionRewriter.CollectCorrelationIndices(e) is { Count: > int.MaxValue - 1 } reads"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
-expect  = "killed"
-
-[[mutant]]
-id      = "outer-read-in-a-derived-table-not-refused"
-file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "outer is not null && FindAllCorrelations(plan) is { Count: > 0 } reads"
-replace = "outer is not null && FindAllCorrelations(plan) is { Count: > int.MaxValue - 1 } reads"
-tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
-expect  = "killed"
-
-[[mutant]]
-id      = "a-having-taken-for-the-correlated-where"
-file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "filter is not null && ExpressionRewriter.CollectCorrelationIndices(filter.Predicate).Count > 0;"
-replace = "filter is not null;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
 expect  = "killed"
 
@@ -2473,6 +2575,275 @@ file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
 find    = 'var (first, step) = (OptimizeNode(plan.BasePlan, memo), OptimizeNode(plan.RecursivePlan, memo));'
 replace = 'var (first, step) = (plan.BasePlan, OptimizeNode(plan.RecursivePlan, memo));'
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WhereJoinKeyTests"
+expect  = "killed"
+
+# ---- Correlated subqueries evaluated for the values of the outer rows (Resolver.Domain, #115 step 3) ----
+
+[[mutant]]
+id      = "domain-keys-drop-nulls"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''nullSafe[i] = keys[i] is NullSafeSemiJoinEqui;'''
+replace = '''nullSafe[i] = false;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-values-not-distinct"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''_values = new DistinctPlan(new ProjectPlan(outerRows, items, _schema));'''
+replace = '''_values = new ProjectPlan(outerRows, items, _schema);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-outer-rows-computed-twice"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''return IsStateless(plan) || !subqueries.Exists('''
+replace = '''return IsStateless(plan) || subqueries.Count >= 0 || !subqueries.Exists('''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-conjunct-that-may-raise-below-a-semi-join"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''return Above(where, CannotRaiseForAnyOuterRow, below => PushSemiJoin(sj, below));'''
+replace = '''return Above(where, static _ => true, below => PushSemiJoin(sj, below));'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-where-that-may-raise-goes-first"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''if (resolved.Type is not SqlBooleanType || !CannotRaiseForAnyOuterRow(resolved))'''
+replace = '''if (resolved.Type is not SqlBooleanType)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-holds-the-values-of-dropped-rows"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''plan = FilterFirst(plan, scalarConjuncts, temporalBounds, outer);'''
+replace = '''_ = FilterFirst(plan, [.. scalarConjuncts], [.. temporalBounds], outer);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-holds-the-values-of-expired-rows"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''plan = FilterFirst(plan, scalarConjuncts, temporalBounds, outer);'''
+replace = '''plan = FilterFirst(plan, scalarConjuncts, [], outer);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-time-that-may-raise-goes-first"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''temporalBounds.FindAll(b => CannotRaiseForAnyOuterRow(b.TimeKey));'''
+replace = '''temporalBounds.FindAll(_ => true);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-subquery-of-a-simple-case-twice"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''exists.Distinct().ToDictionary(x => x, _ => default(BooleanSubqueryBinding)!),'''
+replace = '''exists.ToDictionary(x => x, _ => default(BooleanSubqueryBinding)!),'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-aggregate-over-no-rows-has-no-row"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''            if (a.GroupKeys.Count > 0)
+            {
+                return groups;'''
+replace = '''            if (a.GroupKeys.Count >= 0)
+            {
+                return groups;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-scalar-over-no-rows-is-null"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''domain.Keys, width, EmptyScalar(groups, project.Projections[0].Expression));'''
+replace = '''domain.Keys, width, null);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-grouped-scalar-has-a-value-over-no-rows"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''{ Input: AggregatePlan { GroupKeys.Count: 0 } aggregate } project
+'''
+replace = '''{ Input: AggregatePlan { GroupKeys.Count: >= 0 } aggregate } project
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-second-row-not-refused"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''SingleRowGuard.AtMostOneRowPerKey(subPlan, []) ? pushed :'''
+replace = '''SingleRowGuard.AtMostOneRowPerKey(subPlan, []) || width > 0 ? pushed :'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-two-sides-do-not-match-a-null"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''                AllowNullKeys: true);'''
+replace = '''                AllowNullKeys: false);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-two-sides-match-nulls-of-their-own"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''            if (!j.AllowNullKeys)
+            {
+                pushedLeft'''
+replace = '''            if (j.AllowNullKeys)
+            {
+                pushedLeft'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-reads-further-out-not-moved"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''reads ? Push(sj.Subquery) : _farther.Of(sj.Subquery),'''
+replace = '''reads ? Push(sj.Subquery) : sj.Subquery,'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-key-of-an-on-reads-an-outer-column"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''left, right, join.Type, onResolved, static c => ExpressionRewriter.CollectCorrelationIndices(c).Count == 0);'''
+replace = '''left, right, join.Type, onResolved, static c => true);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-link-read-further-out-filters-the-table"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''var own = where.Where(c => ExpressionRewriter.CollectCorrelationIndices(c).Count == 0).ToList();'''
+replace = '''var own = where.Where(c => !Reads(c)).ToList();'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-read-further-out-before-the-conditions"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = ''' || ReadsFurtherOut(s, scope, whereScope)))'''
+replace = '''))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-tables-paired-with-each-other"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''&& JoinSideBySide(product, where) is { } joinedBySide)'''
+replace = '''&& JoinSideBySide(product, []) is { } joinedBySide)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-tables-joined-side-by-side-stay-swapped"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''.. Enumerable.Range(w + rightCount, leftCount), .. Enumerable.Range(w, rightCount)]);'''
+replace = '''.. Enumerable.Range(w, rightCount), .. Enumerable.Range(w + rightCount, leftCount)]);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-second-tables-own-conditions-lost"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''var filtered = own.Count == 0 ? other : new FilterPlan(other, ExpressionRewriter.AndAll([.. own.Select(alone)]));'''
+replace = '''var filtered = other;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-condition-that-may-raise-on-the-first-table"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''CannotRaiseForAnyOuterRow(conjunct) && ExpressionRewriter.CollectColumnIndices(conjunct).All(side);'''
+replace = '''ExpressionRewriter.CollectColumnIndices(conjunct).All(side);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-refusal-names-a-column-of-the-whole-subquery"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''_reader = p;'''
+replace = '''_ = p;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-refusal-names-a-column-of-the-branch-before"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = '''_reader = around;'''
+replace = '''_ = around;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "domain-now-without-the-outer-values"
+file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
+find    = ''', Schema = Widen(t.Schema) });'''
+replace = ''' });'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+# An aggregate is that of the nearest query its argument reads: a subquery's result is no read, what the subquery reads is.
+[[mutant]]
+id      = "aggregate-reads-a-subquerys-result"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''.Where(i => i < own)'''
+replace = '''.Where(i => i < own || perRow is not null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "aggregate-does-not-read-what-its-subquery-does"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''.Concat(perRow?.Reads.GetValueOrDefault(e) ?? []).ToList();'''
+replace = '''.ToList();'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "aggregate-does-not-read-the-left-of-an-in"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''reads.UnionWith(ExpressionRewriter.CollectColumnIndices(probe));'''
+replace = '''_ = probe;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "aggregate-does-not-read-the-outer-left-of-an-in"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''reads.UnionWith(ExpressionRewriter.CollectCorrelationIndices(probe).Select(i => scope.Local.Count + i));'''
+replace = '''_ = probe;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelationRefusalTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "correlated-grouped-pads-the-empty-row"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''aggregate.GroupKeys.Count > 0 ? null : EmptyScalar('''
+replace = '''aggregate.GroupKeys.Count > int.MaxValue - 1 ? null : EmptyScalar('''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "correlated-scalar-grouped-by-another-column-joined-on-equalities"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''if (!aggregate.GroupKeys.All(newGroupKeys.Contains))'''
+replace = '''if (aggregate.GroupKeys.Count > int.MaxValue - 1)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
 expect  = "killed"
 
 # The keys of JOIN ... USING by their tables' names (issue #180).
@@ -2593,6 +2964,14 @@ id      = "using-alias-of-a-lacked-key-twice"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "q.Tables.Concat(q.Uncarried) : []"
 replace = "q.Tables : []"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-merged-key-shown-with-a-table"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "return ColumnQualifier.Show(column.Qualifier?.Reference, column.Name);"
+replace = "return column.Qualifier?.Reference + \".\" + column.Name;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
 expect  = "killed"
 
