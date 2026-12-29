@@ -1137,18 +1137,19 @@ public sealed class ParallelCircuit : IDisposable
     }
 
     /// <summary>
-    /// Stop the worker threads and release resources. Idempotent. Do not call
+    /// Stop the worker threads and release resources. Idempotent, from any thread: the first call does the work, and
+    /// another returns without waiting for it. Do not call
     /// <see cref="Step"/> concurrently with <see cref="Dispose"/>.
     /// </summary>
     public void Dispose()
     {
-        if (_disposed)
-        {
-            return;
-        }
-
         lock (_abortLock)
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             _disposed = true;
         }
 

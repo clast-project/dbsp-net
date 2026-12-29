@@ -364,6 +364,42 @@ public sealed class WaitPointTests : IDisposable
     }
 
     [Fact]
+    public void TwoDisposesAtOnce_CleanUpOnce()
+    {
+        CancellationToken abort = default;
+        var pc = ParallelCircuit.Build(ExecutionShape.SingleProcess(2), b => abort = AbortOf(b));
+        var failures = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+        var disposers = Enumerable.Range(0, 2).Select(_ => new Thread(() =>
+        {
+            try
+            {
+                pc.Dispose();
+            }
+            catch (Exception e)
+            {
+                failures.Enqueue(e);
+            }
+        })
+        { IsBackground = true }).ToArray();
+
+        // The abort's callbacks run under the lock that a dispose claims the circuit with, so both disposers are in
+        // Dispose, and neither has claimed it, when the callback returns.
+        using var registration = abort.Register(() =>
+        {
+            foreach (var d in disposers)
+            {
+                d.Start();
+            }
+
+            HangHarness.WaitUntil(
+                () => disposers.All(d => (d.ThreadState & ThreadState.WaitSleepJoin) != 0), "both to wait for the lock");
+        });
+        pc.Abort(new InvalidOperationException("elsewhere"));
+        Assert.All(disposers, d => Assert.True(d.Join(TimeSpan.FromMinutes(2)), "a dispose hung"));
+        Assert.Empty(failures);
+    }
+
+    [Fact]
     public void AnAbortAfterDispose_DoesNothing()
     {
         var pc = Build(ExecutionShape.SingleProcess(2), null, null);

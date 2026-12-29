@@ -173,3 +173,28 @@ replace = '''                _fault = e;
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
 expect  = "killed"
 timeout = 60
+
+[[mutant]]
+id      = "dispose-claimed-twice"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''        lock (_abortLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+        }'''
+replace = '''        if (_disposed)
+        {
+            return;
+        }
+
+        lock (_abortLock)
+        {
+            _disposed = true;
+        }'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
