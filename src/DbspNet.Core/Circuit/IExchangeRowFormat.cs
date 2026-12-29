@@ -18,6 +18,10 @@ internal interface IExchangeRowFormat
     /// <summary>The layout for a set of these rows held as blocks: a spilled bucket is rebuilt in it.</summary>
     ITraceBlockFormat Blocks { get; }
 
+    /// <summary>Whether <paramref name="other"/>'s rows hold the same cells, column by column; names and nullability
+    /// aside.</summary>
+    bool SameLayout(IExchangeRowFormat other);
+
     /// <summary>The fewest bytes a row takes, whatever its cells: a frame that claims more rows than fit is refused
     /// before anything is allocated for them.</summary>
     int MinRowBytes { get; }

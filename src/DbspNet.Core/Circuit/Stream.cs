@@ -7,7 +7,7 @@ namespace DbspNet.Core.Circuit;
 /// Every step of the circuit writes a new current value; consumers read it
 /// in topological order during the same step.
 /// </summary>
-public sealed class Stream<T> : IReleasableStream
+public sealed class Stream<T> : IReleasableStream, IFormattedStream
 {
     internal T Current = default!;
 
@@ -16,6 +16,14 @@ public sealed class Stream<T> : IReleasableStream
     /// (docs/design-bounded-memory.md §5.14): an operator writing this stream builds its delta with
     /// <c>DeltaSpill.Rows(DeltaFormat, …)</c>. Null: the plain builder.</summary>
     internal object? DeltaFormat;
+
+    /// <summary>How this stream's rows (an indexed stream's values) become bytes, set by the compiler where an exchange sends
+    /// them, and only in a circuit whose exchanges have a transport (docs/design-distributed.md, D3).</summary>
+    internal ExchangeRows? RowFormat;
+
+    ExchangeRows? IFormattedStream.RowFormat => RowFormat;
+
+    object? IFormattedStream.DeltaFormat => DeltaFormat;
 
     int IReleasableStream.Producer { get; set; } = -2;
 

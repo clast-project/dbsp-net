@@ -214,7 +214,7 @@ internal sealed class BlockSchema : ITraceBlockFormat
     }
 
     // Whether blocks of other hold their columns as this schema's do (entries copy between them).
-    private bool SameLayout(BlockSchema other) =>
+    internal bool SameLayout(BlockSchema other) =>
         ReferenceEquals(this, other)
         || (other.KeyKinds.AsSpan().SequenceEqual(KeyKinds) && other.ValueKinds.AsSpan().SequenceEqual(ValueKinds));
 

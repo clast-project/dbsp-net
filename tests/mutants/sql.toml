@@ -2444,7 +2444,7 @@ expect  = "killed"
 [[mutant]]
 id      = "parallel-scalar-not-broadcast"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "subq = builder.BroadcastExchange(subq);"
+find    = "subq = builder.BroadcastExchange(ExchangeFormats.Attach(builder, subq, subqSchema));"
 replace = "_ = subq;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelOuterSemiJoinTests.View_"
 expect  = "killed"
@@ -2460,7 +2460,7 @@ expect  = "killed"
 [[mutant]]
 id      = "parallel-correlated-scalar-outer-not-exchanged"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "outer = builder.Exchange(outer, row => KeyPart(OuterKeyOf(row)));"
+find    = "outer = builder.Exchange(ExchangeFormats.Attach(builder, outer, outerSchema), row => KeyPart(OuterKeyOf(row)));"
 replace = "_ = outer;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelOuterSemiJoinTests.View_"
 expect  = "killed"
@@ -2472,7 +2472,7 @@ id      = "parallel-correlated-scalar-inner-not-exchanged"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
 find    = '''
         var innerIndexed = builder.ExchangeIndex<StructuralRow, StructuralRow, Z64>(
-            validInner, row => KeyPart(InnerKeyOf(row)), InnerKeyOf);'''
+            ExchangeFormats.Attach(builder, validInner, plan.Subquery.Schema), row => KeyPart(InnerKeyOf(row)), InnerKeyOf);'''
 replace = '''
         var innerIndexed = builder.GroupProject<StructuralRow, StructuralRow, StructuralRow, Z64>(
             validInner, InnerKeyOf, row => row);'''
@@ -2483,7 +2483,7 @@ expect  = "killed"
 [[mutant]]
 id      = "parallel-correlated-scalar-null-keys-stay"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
-find    = "outer = builder.Exchange(outer, row => KeyPart(OuterKeyOf(row)));"
+find    = "outer = builder.Exchange(ExchangeFormats.Attach(builder, outer, outerSchema), row => KeyPart(OuterKeyOf(row)));"
 replace = "var arrived = outer; var safe = NullSafeKeys(plan.CorrelationKeys); outer = builder.Union(builder.Exchange(builder.Filter(arrived, row => HasNoNullProbe(probeFns, safe, row)), row => KeyPart(OuterKeyOf(row))), builder.Filter(arrived, row => !HasNoNullProbe(probeFns, safe, row)));"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ParallelOuterSemiJoinTests.View_"
 expect  = "killed"

@@ -210,11 +210,26 @@ public sealed class ParallelCircuit : IDisposable
         var exchanges = new List<IExchange>();
         var reductions = new List<IStepBoundaryReduction>();
         var abort = new CancellationTokenSource();
+        var factory = shape.Exchanges?.Invoke();
         var replicas = new RootCircuit[shape.LocalWorkers];
-        for (var i = 0; i < replicas.Length; i++)
+        try
         {
-            var context = new ParallelBuildContext(shape, i, exchanges, abort.Token, reductions);
-            replicas[i] = RootCircuit.Build(configure, context);
+            for (var i = 0; i < replicas.Length; i++)
+            {
+                var context = new ParallelBuildContext(shape, i, exchanges, abort.Token, reductions, factory);
+                replicas[i] = RootCircuit.Build(configure, context);
+                context.ResolveCodecs();
+            }
+        }
+        catch
+        {
+            foreach (var exchange in exchanges)
+            {
+                exchange.Dispose();
+            }
+
+            abort.Dispose();
+            throw;
         }
 
         return new ParallelCircuit(shape, replicas, exchanges, new StepBoundary(shape, reductions), abort);
