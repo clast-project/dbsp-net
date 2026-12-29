@@ -44,9 +44,16 @@ internal static class DeltaSpill
         return new ZSetBuilder<StructuralRow, Z64>(Store((ITraceBlockFormat)format, rows, alwaysBlocked: rows == 0, capacity, parts));
     }
 
-    internal static SpillingRows Store(ITraceBlockFormat format, long rows, bool alwaysBlocked, int capacity, int parts = 1) =>
+    internal static SpillingRows Store(
+        ITraceBlockFormat format, long rows, bool alwaysBlocked, int capacity, int parts = 1, bool partial = false) =>
         new(format, Math.Max(1, (rows == 0 ? SpillSettings.ForcedChunkRows : (int)Math.Min(rows, int.MaxValue)) / Math.Max(1, parts)), alwaysBlocked, capacity,
-            chunkBytes: 0, parts);
+            chunkBytes: 0, parts, partial);
+
+    /// <summary>A builder whose result is always block backed: a spilled bucket rebuilt from another process's frames
+    /// (docs/design-distributed.md, D3), one of <paramref name="parts"/> held side by side. Chunks here need not fall
+    /// where the sender's runs did, so a row's weights may sum further past a long in one than any run's did.</summary>
+    internal static ZSetBuilder<StructuralRow, Z64> Blocked(ITraceBlockFormat format, int parts) =>
+        new(Store(format, SpillSettings.StepSpillRows ?? 0, alwaysBlocked: true, capacity: 0, parts, partial: true));
 
     /// <summary>As <see cref="Rows"/> for a generic operator: plain unless the rows are structural.</summary>
     public static ZSetBuilder<TKey, TWeight> For<TKey, TWeight>(object? format, int capacity)
@@ -149,6 +156,7 @@ internal sealed class SpillingRows : ZSetSpillingStore<StructuralRow, Z64>
     private ChunkBudget _budget;
     private BlockedIndexedTrace? _trace;
     private readonly int _parts;
+    private readonly bool _partial;
     private List<uint[]> _hashes = []; // newest first, as the trace's runs
     private long _frozen;
 
@@ -166,9 +174,11 @@ internal sealed class SpillingRows : ZSetSpillingStore<StructuralRow, Z64>
     /// <param name="chunkBytes">Estimated managed bytes at which a chunk freezes sooner (0: rows only).</param>
     /// <param name="parts">Builders filled side by side, this one of them: its runs spill at that share
     /// of the usual floor (§5.41).</param>
-    public SpillingRows(ITraceBlockFormat format, int chunkRows, bool alwaysBlocked, int capacity, long chunkBytes = 0, int parts = 1)
+    /// <param name="partial">The built set is one part of a sum: see <see cref="ExactWeights.Piece"/>.</param>
+    public SpillingRows(ITraceBlockFormat format, int chunkRows, bool alwaysBlocked, int capacity, long chunkBytes = 0, int parts = 1, bool partial = false)
     {
         _parts = Math.Max(1, parts);
+        _partial = partial;
         ArgumentOutOfRangeException.ThrowIfLessThan(chunkRows, 1);
         _format = format;
         _alwaysBlocked = alwaysBlocked;
@@ -323,7 +333,7 @@ internal sealed class SpillingRows : ZSetSpillingStore<StructuralRow, Z64>
 
         foreach (var (row, rest) in pieces ?? [])
         {
-            var piece = ExactWeights.Piece(rest, _hashes.Count);
+            var piece = ExactWeights.Piece(rest, _hashes.Count, _partial);
             _chunk.AddExact(row, piece);
             _chunk.AddExact(row, rest - piece); // refused beside the piece: carried to the next round
         }
@@ -466,6 +476,30 @@ internal sealed class BlockedRows : ZSetExternalStore<StructuralRow, Z64>
 
     /// <summary>The block format of every run.</summary>
     internal ITraceBlockFormat Format => _format;
+
+    /// <summary>The entries of every run: more than <see cref="Count"/> when runs share a row.</summary>
+    internal long RunEntryCount => _parts.Sum(p => p.Trace.Runs.Sum(r => r.Blocks.Sum(b => (long)b.Count)));
+
+    /// <summary>Every run's entries as they are, oldest run first, not merged: a row several runs hold comes once from
+    /// each, its weights to be summed exactly by whoever reads them (#49). The caller keeps this set alive meanwhile: it
+    /// holds the runs' files.</summary>
+    internal IEnumerable<KeyValuePair<StructuralRow, long>> RunEntries()
+    {
+        foreach (var part in _parts)
+        {
+            for (var r = part.Trace.Runs.Count - 1; r >= 0; r--)
+            {
+                foreach (var block in part.Trace.Runs[r].Blocks)
+                {
+                    var body = block.Body;
+                    for (var i = 0; i < body.Count; i++)
+                    {
+                        yield return new(body.Key(i), body.Weight(i));
+                    }
+                }
+            }
+        }
+    }
 
     /// <summary>The sum of <paramref name="sets"/>, all of <paramref name="format"/>: the union of their
     /// runs, merged only when read (an exchange gathering spilled buckets, §5.35). No row is decoded.</summary>

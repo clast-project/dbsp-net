@@ -1,0 +1,267 @@
+# Mutants over the codec of exchange batches (scripts/ci/run_mutants.py; docs/design-distributed.md, D3 and §6.5 "Seam 2").
+# Each breaks something a decoded batch or a refusal promises: rows, weights, hashes, order and bucket kind as they were
+# sent; a spilled bucket's runs sent unmerged and rebuilt spilled; bounded frames; and each check behind the checksum, which
+# is all that stops a peer that encodes wrongly. Not listed: buffers returned to the pool and rows cleared from the
+# codec's arrays, which change no result; and that a frame after its batch's last is refused, as its index or rows refuse it too.
+
+[[mutant]]
+id      = "codec-checksum-not-checked"
+file    = "src/DbspNet.Core/Circuit/ExchangeFrame.cs"
+find    = '''if (BinaryPrimitives.ReadUInt64LittleEndian(f[^ChecksumBytes..]) != ContentChecksum.Of(f[..^ChecksumBytes]))'''
+replace = '''if (f.Length == 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-empty-metadata-lost"
+file    = "src/DbspNet.Core/Circuit/ExchangeFrame.cs"
+find    = '''        Int128[]? metadata = count < 0 ? null : new Int128[count];'''
+replace = '''        Int128[]? metadata = count <= 0 ? null : new Int128[count];'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-buffer-not-cleared"
+file    = "src/DbspNet.Core/Circuit/ExchangeFrame.cs"
+find    = '''        span.Clear();
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-frame-order-not-checked"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''if (header.Index != _index || header.FirstRow != _received)'''
+replace = '''if (header.Index > _index + 1)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-layout-not-checked"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''if (header.Format != section.Rows.Fingerprint)'''
+replace = '''if (header.Format == 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-last-frame-not-checked"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''if (header.Last != (_left == header.Rows))'''
+replace = '''if (header.Last && _left < header.Rows)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-usable-after-a-refusal"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''            _failed = true;
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-repeated-rows-in-a-set-accepted"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''return _spilled || set.Count == _entries ?'''
+replace = '''return _spilled || set.Count <= _entries ?'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-list-kind-lost"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''=> (BucketKind.Chunked, false, list.Count),'''
+replace = '''=> (BucketKind.List, false, list.Count),'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-grouped-count-is-entries"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''new GroupedBucket<StructuralRow, StructuralRow, Z64>(_groups!.Build(), _count);'''
+replace = '''new GroupedBucket<StructuralRow, StructuralRow, Z64>(_groups!.Build(), (int)_entries);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-spilled-set-rebuilt-managed"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''_set = spilled ? DeltaSpill.Blocked(section.Rows.Blocks, section.Parts) :'''
+replace = '''_set ='''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-spill-share-ignored"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedDeltas.cs"
+find    = '''alwaysBlocked: true, capacity: 0, parts, partial: true));'''
+replace = '''alwaysBlocked: true, capacity: 0, partial: true));'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-spilled-runs-merged"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedDeltas.cs"
+find    = '''                        yield return new(body.Key(i), body.Weight(i));
+'''
+replace = '''                        yield return new(body.Key(i), TryGetWeight(body.Key(i), out var all) ? all.Value : 0);
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-frames-not-cut-by-bytes"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''if (_count == MaxFrameRows || _bytes >= TargetFrameBytes)'''
+replace = '''if (_count == MaxFrameRows)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-frames-not-cut-by-rows"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''if (_count == MaxFrameRows || _bytes >= TargetFrameBytes)'''
+replace = '''if (_bytes >= TargetFrameBytes)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-sides-swapped"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''new(_decoder.Finish(0, out rows), _decoder.Finish(1, out _));'''
+replace = '''new(_decoder.Finish(1, out rows), _decoder.Finish(0, out _));'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-sample-weight-ignored"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''plain.Add(weight.Value == 1 ? row :'''
+replace = '''plain.Add(weight.Value <= long.MaxValue ? row :'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-strings-alias-the-frame"
+file    = "src/DbspNet.Persistence/Blocks/TraceBlock.cs"
+find    = '''            cells[c] = Cell(c, kinds[c], i, aliasStrings: false);
+        }
+
+        return new StructuralRow(cells, BinaryPrimitives'''
+replace = '''            cells[c] = Cell(c, kinds[c], i, aliasStrings: true);
+        }
+
+        return new StructuralRow(cells, BinaryPrimitives'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-block-header-not-compared"
+file    = "src/DbspNet.Persistence/Blocks/ExchangeRowFormat.cs"
+find    = '''if (!span.SequenceEqual(message[..layout.BodyStart]))'''
+replace = '''if (span.IsEmpty)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-block-padding-not-checked"
+file    = "src/DbspNet.Persistence/Blocks/ExchangeRowFormat.cs"
+find    = '''.ContainsAnyExcept((byte)0))'''
+replace = '''.IsEmpty && body.IsEmpty)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-null-count-not-checked"
+file    = "src/DbspNet.Persistence/Blocks/ExchangeRowFormat.cs"
+find    = '''Ones(body.Slice(layout.Validity[c], (n + 7) / 8), n) != n - layout.Nulls[c])'''
+replace = '''Ones(body.Slice(layout.Validity[c], (n + 7) / 8), n) < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-string-offsets-not-checked"
+file    = "src/DbspNet.Persistence/Blocks/ExchangeRowFormat.cs"
+find    = '''if (!ordered || previous != layout.Heap[c])'''
+replace = '''if (previous != layout.Heap[c])'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-repeated-rows-in-groups-accepted"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''return held == _entries ? grouped'''
+replace = '''return held <= _entries ? grouped'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-weight-overflow-escapes"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''catch (OverflowException e)'''
+replace = '''catch (OverflowException e) when (_entries < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-metadata-count-wraps"
+file    = "src/DbspNet.Core/Circuit/ExchangeFrame.cs"
+find    = '''fits != Math.Max(count, 0))'''
+replace = '''fits != (int)Math.Max(count, 0))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-spilled-set-bounded"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedDeltas.cs"
+find    = '''capacity: 0, parts, partial: true));'''
+replace = '''capacity: 0, parts, partial: false));'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-spilled-groups-bounded"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''section.Parts, partial: true);'''
+replace = '''section.Parts, partial: false);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "codec-grouped-count-not-checked"
+file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
+find    = '''kind == BucketKind.Grouped ? entries > count :'''
+replace = '''kind == BucketKind.Grouped ? entries < 0 :'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
+expect  = "killed"
+timeout = 60

@@ -291,6 +291,20 @@ internal sealed class TraceBlock : ITraceBlock
 
     void ITraceBlock.ValueCellsInto(int i, object?[] destination, int at) => ValueCellsInto(i, destination, at);
 
+    /// <summary>Entry <paramref name="i"/>'s key, decoded (strings copied), with the hash the block holds for it instead
+    /// of one computed from its cells: a third of a decode (docs/design-distributed.md §6.3).</summary>
+    internal StructuralRow KeyWithStoredHash(int i)
+    {
+        var kinds = Schema.KeyKinds;
+        var cells = new object?[kinds.Length];
+        for (var c = 0; c < kinds.Length; c++)
+        {
+            cells[c] = Cell(c, kinds[c], i, aliasStrings: false);
+        }
+
+        return new StructuralRow(cells, BinaryPrimitives.ReadInt32LittleEndian(At(Schema.HashColumn, i, 4)));
+    }
+
     /// <summary>Entry <paramref name="i"/>'s key, decoded.</summary>
     public StructuralRow Key(int i, bool aliasStrings = false)
     {

@@ -15,6 +15,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Clast.DatabaseDecimal.Values;
+using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Persistence;
@@ -33,7 +34,7 @@ namespace DbspNet.Benchmarks;
 /// saved (worker 0's, every exchange, every tick).
 /// </summary>
 /// <remarks>
-/// <para>Usage: <c>exchangecodec &lt;captureDir&gt; [runs=5] [outDir=captureDir] [--loopback-only]</c>.
+/// <para>Usage: <c>exchangecodec &lt;captureDir&gt; [runs=5] [outDir=captureDir] [--loopback-only] [--frames-only]</c>.
 /// Writes <c>sizes.csv</c> (bytes per tick, exchange and codec; deterministic), <c>timing.csv</c>
 /// (every run), <c>loopback.csv</c> (every loopback run: wall, process CPU and allocated bytes) and
 /// prints a summary. <c>--loopback-only</c> skips the codec timing and the hash share (sizes and the
@@ -47,6 +48,9 @@ namespace DbspNet.Benchmarks;
 /// a connection sends each exchange's schema once. Bytes a bucket carries beside its rows
 /// (<c>RangeRankOp</c>'s route nets, 16 per worker, to every destination) are in the estimate and are
 /// added uncompressed to every codec's size; a bucket of nets alone has no rows to encode.</para>
+    /// <para><c>--frames-only</c> compares <c>block</c> with <c>frames</c>, the codec an exchange has
+/// (<see cref="BucketCodec"/>): the same blocks cut into checksummed frames in pooled buffers, checked in full when they are
+/// read, and rebuilt as the bucket they were.</para>
 /// <para>The capture directory must hold one capture file: exchange ids restart in each circuit.</para>
 /// <para>Rows are typed from their cells (the capture does not record SQL types): a DECIMAL as
 /// DECIMAL(38,0), which has the same 16-byte layout as any precision.</para>
@@ -96,12 +100,13 @@ internal static class ExchangeCodecBenchmark
     {
         if (args.Length < 2)
         {
-            Console.Error.WriteLine("usage: exchangecodec <captureDir> [runs=5] [outDir=captureDir] [--loopback-only]");
+            Console.Error.WriteLine("usage: exchangecodec <captureDir> [runs=5] [outDir=captureDir] [--loopback-only] [--frames-only]");
             return 2;
         }
 
         var loopbackOnly = args.Contains("--loopback-only");
-        args = [.. args.Where(a => a != "--loopback-only")];
+        var framesOnly = args.Contains("--frames-only");
+        args = [.. args.Where(a => a is not ("--loopback-only" or "--frames-only"))];
 
         var dir = args[1];
         var runs = args.Length > 2 ? int.Parse(args[2], CultureInfo.InvariantCulture) : 5;
@@ -124,6 +129,12 @@ internal static class ExchangeCodecBenchmark
         var rawOnly = buckets.Where(b => b.Rows.Length == 0).ToList();
         Console.WriteLine($"{usable.Count:N0} buckets have a block layout; {rawOnly.Count:N0} carry only raw bytes ({rawOnly.Sum(b => b.Raw):N0}); " +
             $"{skipped.Count} exchange shapes have no block layout: {string.Join(", ", skipped)}");
+
+        if (framesOnly)
+        {
+            Frames(usable, runs);
+            return 0;
+        }
 
         // Sizes (deterministic) and a lossless check, once per variant.
         var sizes = new long[Variants.Length][];
@@ -233,6 +244,127 @@ internal static class ExchangeCodecBenchmark
         // I7.1: loopback against in-memory handover.
         Loopback(usable, runs, outDir);
         return 0;
+    }
+
+    // ---- The exchange's own codec ----------------------------------------------------------
+
+    private static void Frames(List<Bucket> usable, int runs)
+    {
+        var buckets = new List<(Bucket Bucket, ChunkedList<KeyValuePair<StructuralRow, Z64>> List, BucketCodec Codec)>();
+        var codecs = new Dictionary<string, BucketCodec>(StringComparer.Ordinal);
+        foreach (var b in usable)
+        {
+            var list = new ChunkedList<KeyValuePair<StructuralRow, Z64>>();
+            for (var i = 0; i < b.Rows.Length; i++)
+            {
+                list.Add(new(b.Rows[i], new Z64(b.Weights[i])));
+            }
+
+            // One codec per layout, as a port has one for its exchange.
+            if (!codecs.TryGetValue(b.Shape!.Block.Id, out var codec))
+            {
+                codecs[b.Shape.Block.Id] = codec = new BucketCodec(b.Label, new SectionFormat(ExchangeRowFormat.TryCreate(b.Shape.Schema)!));
+            }
+
+            buckets.Add((b, list, codec));
+        }
+
+        var classes = new (string Name, Func<Bucket, bool> In)[]
+        {
+            ("all", _ => true),
+            ("<1K rows", b => b.Rows.Length < 1024),
+            ("1K-64K", b => b.Rows.Length is >= 1024 and < 65536),
+            (">=64K", b => b.Rows.Length >= 65536),
+        };
+        var results = new Dictionary<(string Arm, string Class), List<double[]>>();
+        for (var run = -1; run < runs; run++) // the first warms up and checks
+        {
+            foreach (var arm in new[] { "block", "frames" })
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                var totals = classes.Select(_ => new double[6]).ToArray(); // rows, bytes, encode, decode, allocated by each
+                foreach (var (b, list, codec) in buckets)
+                {
+                    var frames = new List<ExchangeFrame>();
+                    byte[] stored = [];
+                    var raw = 0;
+                    var a0 = GC.GetAllocatedBytesForCurrentThread();
+                    var t0 = Stopwatch.GetTimestamp();
+                    if (arm == "block")
+                    {
+                        (stored, raw) = Encode(Variants[0], b);
+                    }
+                    else
+                    {
+                        codec.Encode(list, list.Count, frames.Add);
+                    }
+
+                    var t1 = Stopwatch.GetTimestamp();
+                    var a1 = GC.GetAllocatedBytesForCurrentThread();
+                    long bytes;
+                    if (arm == "block")
+                    {
+                        bytes = stored.Length;
+                        var (rows, weights) = Decode(Variants[0], b.Shape!, stored, raw);
+                        GC.KeepAlive(rows);
+                    }
+                    else
+                    {
+                        bytes = 0;
+                        var decoder = codec.NewDecoder();
+                        foreach (var frame in frames)
+                        {
+                            bytes += frame.Memory.Length;
+                            decoder.Add(frame.Memory);
+                            frame.Dispose();
+                        }
+
+                        var back = decoder.Finish(out _);
+                        if (run < 0 && !back.SequenceEqual(list))
+                        {
+                            throw new InvalidOperationException($"{b.Label}: a bucket did not come back equal");
+                        }
+                    }
+
+                    var t2 = Stopwatch.GetTimestamp();
+                    var a2 = GC.GetAllocatedBytesForCurrentThread();
+                    for (var c = 0; c < classes.Length; c++)
+                    {
+                        if (classes[c].In(b))
+                        {
+                            var t = totals[c];
+                            t[0] += b.Rows.Length;
+                            t[1] += bytes + b.Raw;
+                            t[2] += (t1 - t0) * 1e9 / Stopwatch.Frequency;
+                            t[3] += (t2 - t1) * 1e9 / Stopwatch.Frequency;
+                            t[4] += a1 - a0;
+                            t[5] += a2 - a1;
+                        }
+                    }
+                }
+
+                for (var c = 0; run >= 0 && c < classes.Length; c++)
+                {
+                    var key = (arm, classes[c].Name);
+                    if (!results.TryGetValue(key, out var list))
+                    {
+                        results[key] = list = [];
+                    }
+
+                    list.Add(totals[c]);
+                }
+            }
+        }
+
+        Console.WriteLine("\narm     class       B/row   encode ns/row        decode ns/row        alloc B/row (encode, decode)");
+        foreach (var ((arm, name), list) in results)
+        {
+            double[] Sorted(int i) => [.. list.Select(t => t[i] / t[0]).Order()];
+            var (e, d) = (Sorted(2), Sorted(3));
+            Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"{arm,-7} {name,-10} {list[0][1] / list[0][0],6:F1}   {e[e.Length / 2],4:F0} [{e[0]:F0}-{e[^1]:F0}]   {d[d.Length / 2],4:F0} [{d[0]:F0}-{d[^1]:F0}]   {Sorted(4)[runs / 2]:F0}, {Sorted(5)[runs / 2]:F0}"));
+        }
     }
 
     // ---- Loading ----------------------------------------------------------------------------

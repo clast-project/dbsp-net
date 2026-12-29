@@ -92,7 +92,8 @@ parallel, run and stream layouts, uncompressed runs, restore and re-shard) and f
 file. Offline verify must flag every flip; the restore and the ticks after it must either fail with a
 `CorruptStateException` naming the flipped file or (a block no later tick read) match the
 uncorrupted run. Any other exception or a different answer fails the test. The same class flips
-every byte of a tick journal, sampled bytes of a WAL, and spill files under forced spilling.
+every byte of a tick journal, sampled bytes of a WAL, and spill files under forced spilling. `BatchCodecTests` flips bits in
+the frames of exchange batches under the same setting.
 
 - **PR CI** runs 150 flips per configuration in `build-test`, as part of the full suite (about
   5 seconds).
