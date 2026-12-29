@@ -196,7 +196,7 @@ public class CodecExchangeProgramTests
         p.Step();
     }
 
-    private static IEnumerable<string> Shard(ZSet<StructuralRow, Z64> rows, int width) =>
+    private static IEnumerable<string> Lines(IEnumerable<KeyValuePair<StructuralRow, Z64>> rows, int width) =>
         rows.Select(kv => string.Join("|", Enumerable.Range(0, width).Select(i =>
             kv.Key[i] switch { null => "<null>", double d => "d" + BitConverter.DoubleToInt64Bits(d), var v => FormattableString.Invariant($"{v}") })) + " x" + kv.Value.Value);
 
@@ -204,13 +204,21 @@ public class CodecExchangeProgramTests
     {
         foreach (var view in Views)
         {
-            var width = expected.Outputs[view].Schema.Count;
-            Assert.True(
-                Shard(expected.Outputs[view].CurrentView, width).SequenceEqual(Shard(actual.Outputs[view].CurrentView, width)),
-                $"{view} differs after tick {tick}");
-            Assert.True(
-                Shard(expected.Outputs[view].CurrentDelta, width).SequenceEqual(Shard(actual.Outputs[view].CurrentDelta, width)),
-                $"{view}'s delta differs in tick {tick}");
+            var (e, a, width) = (expected.Outputs[view], actual.Outputs[view], expected.Outputs[view].Schema.Count);
+            void Same(string what, IEnumerable<KeyValuePair<StructuralRow, Z64>> x, IEnumerable<KeyValuePair<StructuralRow, Z64>> y) =>
+                Assert.True(Lines(x, width).SequenceEqual(Lines(y, width)), $"{view}: {what} differs after tick {tick}");
+
+            // Worker by worker: the sums below are the same when a row is on the wrong worker.
+            Assert.Equal(expected.Workers, e.ShardDeltas.Count);
+            Assert.Equal(expected.Workers, a.ShardDeltas.Count);
+            for (var w = 0; w < expected.Workers; w++)
+            {
+                Same($"worker {w}'s delta", e.ShardDeltas[w], a.ShardDeltas[w]);
+                Same($"worker {w}'s view", e.ShardViews[w], a.ShardViews[w]);
+            }
+
+            Same("the delta", e.CurrentDelta, a.CurrentDelta);
+            Same("the view", e.CurrentView, a.CurrentView);
         }
     }
 
