@@ -25,6 +25,7 @@ internal sealed class LocalExchange<TBatch> : IExchangeBackend<TBatch>
     private readonly long[,] _rows; // sent this tick, by source and destination
     private readonly Int128[]?[] _metadata; // by source
     private readonly Barrier _barrier;
+    private readonly BarrierWait _wait;
 
     internal LocalExchange(ExecutionShape shape, string label = "exchange")
     {
@@ -35,6 +36,7 @@ internal sealed class LocalExchange<TBatch> : IExchangeBackend<TBatch>
         _rows = new long[workers, workers];
         _metadata = new Int128[]?[workers];
         _barrier = new Barrier(shape.LocalWorkers);
+        _wait = new BarrierWait(_barrier);
         Census = ExchangeCensus.Enabled ? new ExchangeCensusMatrix(workers) : null;
     }
 
@@ -235,12 +237,12 @@ internal sealed class LocalExchange<TBatch> : IExchangeBackend<TBatch>
             StepFaults.InExchange();
 
             // The hang watch reads where each worker waits (docs/design-robustness.md, Phase 3).
-            var barrier = exchange._barrier;
+            var point = exchange._wait;
             var progress = WorkerProgress.Current;
-            progress?.EnterWait(WorkerState.AtExchange, barrier);
+            progress?.EnterWait(WorkerState.AtExchange, point);
             try
             {
-                PressureRelief.WaitRelieving(barrier, PressureRelief.Current, abort, progress);
+                PressureRelief.WaitRelieving(point, PressureRelief.Current, abort, progress);
             }
             finally
             {

@@ -12,6 +12,7 @@
 //      completes once (xt82: the parked workers never reached an operator boundary);
 //   7. every output is unchanged at each pinned level.
 using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Persistence;
@@ -403,7 +404,7 @@ public class MemoryPressureTests
         Assert.Equal(1, relief.Listed);
         using var barrier = new Barrier(2);
         using var level = MemoryPressure.Use(high ? PressureLevel.High : PressureLevel.Low);
-        var waiter = new Thread(() => PressureRelief.WaitRelieving(barrier, relief, CancellationToken.None));
+        var waiter = new Thread(() => PressureRelief.WaitRelieving(new BarrierWait(barrier), relief, CancellationToken.None));
         waiter.Start();
         Thread.Sleep(PressureRelief.WaitSliceMs * 3); // the waiter times out a few slices
         barrier.SignalAndWait();
