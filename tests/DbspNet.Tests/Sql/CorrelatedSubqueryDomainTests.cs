@@ -137,6 +137,7 @@ public class CorrelatedSubqueryDomainTests
     [InlineData("b, b AS c WHERE b.v = a.v + 1 AND c.v > a.v", 1, 1)]
     [InlineData("b JOIN b AS c ON b.v < c.v WHERE b.v < a.v", 2, 0)]
     [InlineData("b JOIN b AS c ON b.v < c.v WHERE c.g = a.g AND c.v <> a.v", 1, 1)]
+    [InlineData("b JOIN b AS c ON b.v + a.v = c.v WHERE c.g = a.g", 1, 1)]
     [InlineData("b, b AS c, b AS d WHERE b.v < a.v AND c.v > a.v AND d.v <> a.v", 3, 0)]
     [InlineData("b, b AS c, b AS d WHERE b.v < a.v AND c.v > a.v AND c.g = d.g", 2, 1)]
     [InlineData("b, b AS c, b AS d WHERE b.v < a.v AND c.v > a.v AND b.g = d.g", 2, 1)]
@@ -156,6 +157,7 @@ public class CorrelatedSubqueryDomainTests
     [Theory]
     [InlineData("c.g = b.v AND c.v < a.v")]
     [InlineData("c.v < a.v AND c.g = b.v AND c.v <> b.v")]
+    [InlineData("c.g = b.g AND EXISTS (SELECT 1 FROM b AS d WHERE d.v = a.v)")]
     public void AConditionOnAQueryFurtherOut_AddsNoJoinWithItsValues(string where) =>
         Assert.DoesNotContain(
             Joins($"SELECT g, v FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.g = a.g AND EXISTS (SELECT 1 FROM b AS c WHERE {where}))"),

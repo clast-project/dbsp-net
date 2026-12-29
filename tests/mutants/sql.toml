@@ -3127,7 +3127,7 @@ id      = "domain-key-of-an-on-reads-an-outer-column"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = '''left, right, join.Type, onResolved, static c => ExpressionRewriter.CollectCorrelationIndices(c).Count == 0);'''
 replace = '''left, right, join.Type, onResolved, static c => true);'''
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
 expect  = "killed"
 
 [[mutant]]
@@ -3143,7 +3143,7 @@ id      = "domain-read-further-out-before-the-conditions"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = ''' || ReadsFurtherOut(s, scope, whereScope)))'''
 replace = '''))'''
-tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
 expect  = "killed"
 
 [[mutant]]
