@@ -1389,7 +1389,14 @@ layouts and at W=2, 3 and 4. Every worker's delta and view is the same after eve
 same bytes and restores into either. Recursive programs have no parallel circuit, so no exchange.
 
 `DBSPNET_EXCHANGE_CODEC_STATS` does the same to every parallel circuit the test suite compiles through the public SQL entry points; the nightly
-`exchange-codec` job runs it (docs/ci.md). GATES_PLACEHOLDER
+`exchange-codec` job runs it (docs/ci.md). In one run of it, circuits sent 897,236 batches (334 MB of frames)
+and 3.9 million completions, with no refusal. The suite also passes with the codec and forced spill together.
+
+Gates, against main (`6e9dd139`), on the M4: the default, forced and forced+critical suites pass. `w1profile` B/ev is identical on all ten queries. `r3par`
+at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, has the same digests, and B/ev within 0.2%; q3 at W=4 read 0.4% high once, and in a
+process of its own is 47.2 on both arms (24 runs each). TPC-DI batch 1 (SF=3, W=12, 14 interleaved runs per arm, native macOS) has a
+median drain of 6.74 s and allocates 30.11 GiB on both arms. The new tests add about 10 seconds of test time to the default suite; the nightly gains one
+job, about as long as the default suite. The mutants are in `tests/mutants/exchangerows.toml`.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into
