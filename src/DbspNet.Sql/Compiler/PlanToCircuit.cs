@@ -214,6 +214,10 @@ public static partial class PlanToCircuit
             });
             circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
             circuit.PlanFingerprint = PlanFingerprint.OfQuery(plan);
+            if (shape.Cluster is not null)
+            {
+                circuit.BuildSettings = CompileSettings.InForce(options);
+            }
         }
         finally
         {
@@ -1108,6 +1112,10 @@ public static partial class PlanToCircuit
             });
             circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
             circuit.PlanFingerprint = PlanFingerprint.OfProgram(tables, prepared, errorViewOutput);
+            if (shape.Cluster is not null)
+            {
+                circuit.BuildSettings = CompileSettings.InForce(options);
+            }
         }
         finally
         {

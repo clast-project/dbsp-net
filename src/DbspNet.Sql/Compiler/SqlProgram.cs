@@ -108,6 +108,12 @@ public static class SqlProgram
             return false;
         }
 
+        if (shape.Cluster is not null)
+        {
+            compiled!.Circuit.BuildSettings =
+                [.. CompileSettings.Resolve(numericStringCoercion, nullCollation, dialect), .. compiled.Circuit.BuildSettings];
+        }
+
         var sql = statements.ToArray();
         var views = OutputNames(resolved);
         compiled!.Rebuild = () =>

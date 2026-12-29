@@ -113,6 +113,9 @@ internal sealed class ParallelBuildContext
     // This replica's ports' codecs, made once it is built.
     private List<ICodecSource>? _codecs;
 
+    /// <summary>This replica's exchanges, for D13. Once it is built.</summary>
+    internal IEnumerable<PlanFact> DescribeExchanges() => _codecs?.Select(c => c.Describe()) ?? [];
+
     /// <summary>The replica is built, and every format attached: make its ports' codecs, or throw naming each exchange that
     /// cannot have one.</summary>
     internal void ResolveCodecs()

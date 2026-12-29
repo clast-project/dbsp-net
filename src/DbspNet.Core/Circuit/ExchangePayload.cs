@@ -77,6 +77,18 @@ internal sealed class ExchangePayload
     /// <summary>Lists of rows.</summary>
     public static ExchangePayload Rows(IFormattedStream rows) => new(Batch.Rows, [rows]);
 
+    /// <summary>What two groups must agree on: the kind of batch, and each side's rows. Read once the replica is built.</summary>
+    public string Describe()
+    {
+        var text = _batch.ToString();
+        foreach (var rows in _rows)
+        {
+            text += " of " + (rows.RowFormat?.Format?.Description ?? "unknown rows");
+        }
+
+        return _keyOf is null ? text : $"{text}, grouped spill {(_grouped?.DeltaFormat as ITraceBlockFormat)?.Id ?? "none"}";
+    }
+
     /// <summary>A codec for one port, or null and why there is none.</summary>
     /// <param name="exchange">What errors call the exchange.</param>
     /// <param name="parts"><see cref="ExchangePort{TBatch}.HeldBuckets"/>.</param>
@@ -141,6 +153,9 @@ internal interface ICodecSource
 {
     /// <summary>Make the codec, now that the compiler has attached every format; null, or why there is none.</summary>
     ExchangeProblem? Resolve();
+
+    /// <summary>The exchange, as the groups of a cluster compare it.</summary>
+    PlanFact Describe();
 }
 
 /// <summary>
@@ -159,6 +174,9 @@ internal sealed class CodecSource<TBatch>(string exchange, string label, string?
 
     public BatchCodec<TBatch> Codec =>
         _codec ?? throw new InvalidOperationException($"exchange {exchange}: its codec was asked for before the circuit was built");
+
+    public PlanFact Describe() =>
+        new("exchange", exchange, $"view {view ?? "none"}: {payload?.Describe() ?? "says not what it sends"}");
 
     public ExchangeProblem? Resolve()
     {

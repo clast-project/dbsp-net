@@ -62,6 +62,11 @@ public sealed class ParallelCircuit : IDisposable
     /// <summary>The build's exchanges, by id (tests).</summary>
     internal IReadOnlyList<IExchange> Exchanges => _exchanges;
 
+    // What made them, when they send bytes; null when they hand over objects.
+    private readonly IExchangeFactory? _factory;
+    private readonly IReadOnlyList<PlanFact> _exchangeFacts;
+    private bool _admitted;
+
     // The step boundary's two sides (docs/design-distributed.md, D8(c)): this process's collectives, and the control
     // plane's combine over every process, of which there is one.
     private readonly BoundaryCombiner _combiner;
@@ -111,9 +116,13 @@ public sealed class ParallelCircuit : IDisposable
         RootCircuit[] replicas,
         IReadOnlyList<IExchange> exchanges,
         StepBoundary boundary,
-        CancellationTokenSource abort)
+        CancellationTokenSource abort,
+        IExchangeFactory? factory,
+        IReadOnlyList<PlanFact> exchangeFacts)
     {
         Shape = shape;
+        _factory = factory;
+        _exchangeFacts = exchangeFacts;
         _replicas = replicas;
         _exchanges = exchanges;
         Boundary = boundary;
@@ -210,19 +219,29 @@ public sealed class ParallelCircuit : IDisposable
         var exchanges = new List<IExchange>();
         var reductions = new List<IStepBoundaryReduction>();
         var abort = new CancellationTokenSource();
-        var factory = shape.Exchanges?.Invoke();
         var replicas = new RootCircuit[shape.LocalWorkers];
+        IReadOnlyList<PlanFact> exchangeFacts = [];
+        StepBoundary boundary;
+        IExchangeFactory? factory = null;
         try
         {
+            factory = shape.Exchanges?.Invoke();
             for (var i = 0; i < replicas.Length; i++)
             {
                 var context = new ParallelBuildContext(shape, i, exchanges, abort.Token, reductions, factory);
                 replicas[i] = RootCircuit.Build(configure, context);
                 context.ResolveCodecs();
+                if (i == 0 && shape.Cluster is not null)
+                {
+                    exchangeFacts = [.. context.DescribeExchanges()];
+                }
             }
+
+            boundary = new StepBoundary(shape, reductions);
         }
         catch
         {
+            factory?.Dispose();
             foreach (var exchange in exchanges)
             {
                 exchange.Dispose();
@@ -232,7 +251,74 @@ public sealed class ParallelCircuit : IDisposable
             throw;
         }
 
-        return new ParallelCircuit(shape, replicas, exchanges, new StepBoundary(shape, reductions), abort);
+        return new ParallelCircuit(shape, replicas, exchanges, boundary, abort, factory, exchangeFacts);
+    }
+
+    /// <summary>What else the groups of a cluster must have compiled with: the options and the compile switches in force
+    /// (docs/design-distributed.md, D13). Set by the SQL compiler, in a cluster only.</summary>
+    internal IReadOnlyList<PlanFact> BuildSettings { get; set; } = [];
+
+    /// <summary>What this group of a cluster compiled, for the others to compare theirs with (<see cref="Admit"/>).</summary>
+    internal PlanSignature Signature()
+    {
+        var cluster = Shape.Cluster ?? throw new InvalidOperationException("the circuit is not a group of a cluster");
+        var facts = new List<PlanFact>
+        {
+            new("cluster", "incarnation", $"{_factory!.Incarnation}"),
+            new("cluster", "workers", $"{Shape.Workers}"),
+            new("cluster", "placement", $"{cluster}"),
+            new("cluster", "first tick", $"{TickCount + 1}"),
+            new("plan", "partition function", $"{PartitionFingerprint}"),
+        };
+        facts.AddRange(BuildSettings);
+        facts.Add(new("plan", "fingerprint", PlanFingerprint ?? "none"));
+        for (var i = 0; i < Boundary.Kinds.Length; i++)
+        {
+            facts.Add(new("step-boundary collective", $"{i}", $"{Boundary.Kinds[i]}"));
+        }
+
+        facts.AddRange(_exchangeFacts);
+        var replica = _replicas[0];
+        for (var i = 0; i < replica.Operators.Count; i++)
+        {
+            var op = replica.Operators[i];
+            facts.Add(new("operator", $"{i}",
+                $"{WorkerProgress.OperatorKind(op)}, view {replica.OperatorLabel(i) ?? "none"}, {(op is ISnapshotable s ? s.SchemaFingerprint : null)} {StableTypeName.Of(op.GetType())}"));
+        }
+
+        return new PlanSignature(Shape.Group, facts);
+    }
+
+    /// <summary>
+    /// Let this group of a cluster run ticks, if every group compiled the same circuit; otherwise throw
+    /// <see cref="PlanDisagreementException"/>, which names the first difference. Once, before the first tick, which is
+    /// refused without it. From the driver's thread.
+    /// </summary>
+    /// <param name="groups">Every group's <see cref="Signature"/>, in group order.</param>
+    internal void Admit(IReadOnlyList<PlanSignature> groups)
+    {
+        ArgumentNullException.ThrowIfNull(groups);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ThrowIfPoisoned();
+        var cluster = Shape.Cluster ?? throw new InvalidOperationException("the circuit is not a group of a cluster");
+        if (_admitted)
+        {
+            throw new InvalidOperationException("the group was admitted already");
+        }
+
+        if (PlanSignature.Difference(groups) is { } difference)
+        {
+            throw new PlanDisagreementException(difference);
+        }
+
+        // Every group sees the same placement now, so the count is right for all.
+        if (groups.Count != cluster.Groups)
+        {
+            throw new PlanDisagreementException($"{groups.Count} groups came, where the placement {cluster} has {cluster.Groups}");
+        }
+
+        _factory!.Start(TickCount + 1, Abort);
+        _admitted = true;
     }
 
     /// <summary>The number of workers <c>W</c> the circuit's rows are partitioned over.</summary>
@@ -449,7 +535,7 @@ public sealed class ParallelCircuit : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ThrowIfPoisoned();
-        Shape.RequireWhole("step"); // the combiner below has this process's partial alone
+        Shape.RequireWhole("step"); // the combiner below has this process's partial alone; a cluster's calls RunTick
 
         var done = RunTick(new TickGo(TickCount + 1, LogicalTime, _combiner.Last));
 
@@ -471,12 +557,18 @@ public sealed class ParallelCircuit : IDisposable
     /// This process's part of a tick: from "go" to "done". A tick that faults or is aborted throws, poisons the circuit,
     /// and reports nothing: the collectives keep the last completed tick's result, and nothing reads the operators again.
     /// </summary>
-    /// <remarks>What a control plane over several processes calls instead of <see cref="Step"/>: a partial circuit can run
-    /// it, up to its first exchange, which refuses until it has a transport.</remarks>
+    /// <remarks>What a control plane over several processes calls instead of <see cref="Step"/>, for a group of a cluster once
+    /// it is admitted (<see cref="Admit"/>). A partial circuit without a cluster can run it up to its first exchange, which
+    /// refuses.</remarks>
     internal TickDone RunTick(in TickGo go)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ThrowIfPoisoned();
+        if (Shape.Cluster is not null && !_admitted)
+        {
+            throw new InvalidOperationException("the groups of the cluster have not agreed on the plan yet");
+        }
+
         try
         {
             Begin(go);
@@ -492,6 +584,7 @@ public sealed class ParallelCircuit : IDisposable
         TickDone done;
         try
         {
+            _factory?.EndTick();
             done = Boundary.Fold(go.Tick);
         }
         catch (Exception e)
@@ -1194,6 +1287,7 @@ public sealed class ParallelCircuit : IDisposable
         // Threads are joined (or never started, for W == 1), so no worker but an abandoned one can be
         // inside an exchange; safe to release the exchanges and abort signal (an abandoned worker's
         // next wait throws, and it exits).
+        _factory?.Dispose();
         foreach (var exchange in _exchanges)
         {
             exchange.Dispose();

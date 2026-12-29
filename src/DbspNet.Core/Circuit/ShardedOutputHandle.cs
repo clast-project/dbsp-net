@@ -41,6 +41,9 @@ public sealed class ShardedOutputHandle<TKey, TWeight>
         }
     }
 
+    /// <summary>The output of this process's workers alone, in worker order: a group's share, which its cluster sums.</summary>
+    internal IReadOnlyList<ZSet<TKey, TWeight>> LocalCurrents => [.. _shards.Select(static s => s.Current)];
+
     /// <summary>
     /// The gathered output of the most recent <see cref="ParallelCircuit.Step"/>:
     /// the Z-set sum of every replica's shard.

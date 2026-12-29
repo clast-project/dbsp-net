@@ -178,6 +178,21 @@ public sealed class ParallelCompiledProgram : IDisposable
     public void Step()
     {
         ParallelStepErrors.Step(Circuit);
+        AfterTick();
+    }
+
+    /// <summary>As <see cref="Step"/>, for a group of a cluster (<see cref="ParallelCircuit.RunTick"/>). A failure is raised as
+    /// the circuit raises it. The late rows' counts are the cluster's, and come with the next "go" (D8): this publishes those
+    /// of the ticks before.</summary>
+    internal TickDone RunTick(in TickGo go)
+    {
+        var done = Circuit.RunTick(go);
+        AfterTick();
+        return done;
+    }
+
+    private void AfterTick()
+    {
         ErrorSink.PublishLate();
         foreach (var output in Outputs.Values)
         {
@@ -265,6 +280,13 @@ public sealed class ParallelProgramOutput
 
     /// <summary>Each worker's output delta of this tick, not summed.</summary>
     internal IReadOnlyList<ZSet<StructuralRow, Z64>> ShardDeltas => _delta.ShardCurrents;
+
+    /// <summary>The deltas and views of this process's workers alone, in worker order: a group's share, which its cluster
+    /// sums.</summary>
+    internal IReadOnlyList<ZSet<StructuralRow, Z64>> LocalDeltas => _delta.LocalCurrents;
+
+    internal IReadOnlyList<IEnumerable<KeyValuePair<StructuralRow, Z64>>> LocalViews =>
+        [.. _localShards.Select(static s => s.EnumerateCurrent())];
 
     /// <summary>This tick's gathered output delta (summed across workers; cached per tick).</summary>
     public ZSet<StructuralRow, Z64> CurrentDelta
@@ -468,7 +490,7 @@ public sealed class ShardedTableInput
     public void Push(IEnumerable<(object?[] Values, long Weight)> deltas)
     {
         ArgumentNullException.ThrowIfNull(deltas);
-        _handle.RequireWhole();
+        _handle.RequireReachable();
         var b = deltas.TryGetNonEnumeratedCount(out var n)
             ? new ZSetBuilder<StructuralRow, Z64>(n)
             : new ZSetBuilder<StructuralRow, Z64>();
@@ -549,7 +571,7 @@ public sealed class ShardedTableInput
         int rowCount, long[]? weights, Func<int, int, object?[][]> decode, bool decoded, RowFaults? faults)
     {
         ArgumentNullException.ThrowIfNull(decode);
-        _handle.RequireWhole();
+        _handle.RequireReachable();
         if (weights is not null && Array.IndexOf(weights, 0L, 0, rowCount) >= 0)
         {
             // Zero weights drop rows, so the built rows are not contiguous source rows; decode
@@ -640,7 +662,7 @@ public sealed class ShardedTableInput
     private void PushColumns(object?[][] columns, long[]? weights, int rowCount, bool decoded, RowFaults? faults)
     {
         ArgumentNullException.ThrowIfNull(columns);
-        _handle.RequireWhole();
+        _handle.RequireReachable();
         if (columns.Length != Schema.Count)
         {
             throw new ArgumentException(
@@ -713,7 +735,7 @@ public sealed class ShardedTableInput
 
     private void PushSingle(object?[] values, long weight)
     {
-        _handle.RequireWhole();
+        _handle.RequireReachable();
         ValidateArity(values);
         var faults = Errors.NewFaults();
         if (!_contract.Check(values, weight, row: 0, faults))

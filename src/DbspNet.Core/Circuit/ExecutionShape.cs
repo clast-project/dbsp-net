@@ -9,9 +9,10 @@ namespace DbspNet.Core.Circuit;
 /// <see cref="LocalWorkers"/> counts threads, local barriers and per-thread slots.
 /// </summary>
 /// <remarks>
-/// Every circuit runs with a whole shape today (<see cref="SingleProcess"/>), where the two counts are equal. A partial
-/// shape can be built, so tests can check that one process's replicas are the ones the whole circuit would have; until
-/// exchanges have a transport, <see cref="ParallelCircuit"/> refuses to step it, feed it, read it or checkpoint it.
+/// A whole shape (<see cref="SingleProcess"/>) is the normal case, where the two counts are equal. A partial shape on its own can
+/// be built, so tests can check that its replicas are the ones the whole circuit would have, but
+/// <see cref="ParallelCircuit"/> refuses to step it, feed it, read it or checkpoint it. As a group of a cluster
+/// (<see cref="InCluster"/>) it takes its share of an input and runs ticks (<see cref="ParallelCircuit.RunTick"/>).
 /// </remarks>
 internal sealed class ExecutionShape
 {
@@ -70,8 +71,29 @@ internal sealed class ExecutionShape
     internal ExecutionShape WithExchanges(Func<IExchangeFactory> exchanges)
     {
         ArgumentNullException.ThrowIfNull(exchanges);
-        return new ExecutionShape(Workers, _localIds) { Exchanges = exchanges };
+        return new ExecutionShape(Workers, _localIds) { Exchanges = exchanges, Cluster = Cluster, Group = Group };
     }
+
+    /// <summary>The same workers, as group <paramref name="group"/> of the cluster <paramref name="placement"/>, whose exchanges
+    /// reach the other groups.</summary>
+    internal ExecutionShape InCluster(ClusterPlacement placement, int group, Func<IExchangeFactory> exchanges)
+    {
+        ArgumentNullException.ThrowIfNull(placement);
+        ArgumentNullException.ThrowIfNull(exchanges);
+        if (placement.Workers != Workers || (uint)group >= (uint)placement.Groups || !placement.WorkersOf(group).SequenceEqual(_localIds))
+        {
+            throw new ArgumentException(
+                $"workers [{string.Join(",", _localIds)}] of {Workers} are not group {group} of the placement {placement}", nameof(placement));
+        }
+
+        return new ExecutionShape(Workers, _localIds) { Exchanges = exchanges, Cluster = placement, Group = group };
+    }
+
+    /// <summary>The cluster this process is a group of; null outside one.</summary>
+    internal ClusterPlacement? Cluster { get; private init; }
+
+    /// <summary>Which group of <see cref="Cluster"/> it is.</summary>
+    internal int Group { get; private init; }
 
     /// <summary>A new factory for each circuit built with this shape (a program can be rebuilt with it), when batches leave as
     /// bytes; every exchange then needs a codec. Null: <see cref="LocalExchange{TBatch}"/>, which hands over objects.</summary>
@@ -94,12 +116,28 @@ internal sealed class ExecutionShape
     internal int LocalIndexOf(int worker) => Array.BinarySearch(_localIds, worker);
 
     /// <summary>
-    /// Throw unless this process hosts every worker. Whatever needs the other workers' rows or state asks this first:
-    /// no transport reaches them yet, so it would hang or leave out their part (docs/design-distributed.md §6.5).
+    /// Throw unless this process hosts every worker and is its own control plane. Whatever needs the other workers' rows or
+    /// state asks this first: it would hang or leave out their part (docs/design-distributed.md §6.5). A group of a cluster is
+    /// refused even if it is the only one: between ticks it may not hold the last boundary's result yet (D8).
     /// </summary>
     internal void RequireWhole(string what)
     {
-        if (!IsWhole)
+        if (Cluster is not null)
+        {
+            throw new NotSupportedException(
+                $"cannot {what}: this is group {Group} of a cluster, with {LocalWorkers} of its {Workers} workers");
+        }
+
+        RequireReachable(what);
+    }
+
+    /// <summary>
+    /// Throw unless every worker is in this process or in another group of its cluster: for what each group does with its own
+    /// share. A partial circuit without a cluster is refused, since nobody has the rest.
+    /// </summary>
+    internal void RequireReachable(string what)
+    {
+        if (!IsWhole && Cluster is null)
         {
             throw new NotSupportedException(
                 $"cannot {what}: this process hosts {LocalWorkers} of the circuit's {Workers} workers");

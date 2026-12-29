@@ -20,13 +20,30 @@ internal interface IExchange : IDisposable
 
 /// <summary>
 /// Makes a circuit's exchanges, for a backend other than <see cref="LocalExchange{TBatch}"/> (docs/design-distributed.md,
-/// D14(b)). <see cref="ExecutionShape"/> carries it. One serves one circuit, whose exchange ids count from 0.
+/// D14(b)). <see cref="ExecutionShape"/> carries what makes it. One serves one circuit, whose exchange ids count from 0, and
+/// which disposes it after its workers have stopped and before its exchanges, or when its build fails.
 /// </summary>
-internal interface IExchangeFactory
+internal interface IExchangeFactory : IDisposable
 {
     /// <summary>The exchange at position <paramref name="id"/> of the build. Called once for each, by the first replica this
     /// process builds; the circuit disposes it.</summary>
     IExchangeBackend<TBatch> Create<TBatch>(ExecutionShape shape, int id, string label);
+
+    /// <summary>The incarnation of the cluster it reaches (<see cref="IGroupTransport.Incarnation"/>); 0 without one.</summary>
+    long Incarnation => 0;
+
+    /// <summary>The groups of the cluster agree on the plan: messages may come from now on. Only in a cluster.</summary>
+    /// <param name="tick">The first tick the circuit will run.</param>
+    /// <param name="fail">Fails the circuit from any thread (<see cref="ParallelCircuit.Abort"/>).</param>
+    void Start(long tick, Action<Exception> fail)
+    {
+    }
+
+    /// <summary>Every worker finished the tick, and none runs: called by the driver before it reports "done", so that a peer
+    /// cannot have sent anything of the next tick. A port cannot count ticks for itself: an operator may leave its exchange out of one.</summary>
+    void EndTick()
+    {
+    }
 }
 
 /// <summary>One exchange, as a backend implements it: it opens a port for each worker this process hosts.</summary>
