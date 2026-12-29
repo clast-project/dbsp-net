@@ -2,7 +2,7 @@
 # Each breaks something a decoded batch or a refusal promises: rows, weights, hashes, order and bucket kind as they were
 # sent; a spilled bucket's runs sent unmerged and rebuilt spilled; bounded frames; and each check behind the checksum, which
 # is all that stops a peer that encodes wrongly. Not listed: buffers returned to the pool and rows cleared from the
-# codec's arrays, which change no result.
+# codec's arrays, which change no result; and that a frame after its batch's last is refused, as its index or rows refuse it too.
 
 [[mutant]]
 id      = "codec-checksum-not-checked"
@@ -37,15 +37,6 @@ id      = "codec-frame-order-not-checked"
 file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
 find    = '''if (header.Index != _index || header.FirstRow != _received)'''
 replace = '''if (header.Index > _index + 1)'''
-tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
-expect  = "killed"
-timeout = 60
-
-[[mutant]]
-id      = "codec-frame-after-the-last-accepted"
-file    = "src/DbspNet.Core/Circuit/BatchCodec.cs"
-find    = '''if (header.Type != FrameType.Batch || _done)'''
-replace = '''if (header.Type != FrameType.Batch)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
 expect  = "killed"
 timeout = 60
@@ -128,7 +119,7 @@ id      = "codec-spilled-runs-merged"
 file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedDeltas.cs"
 find    = '''                        yield return new(body.Key(i), body.Weight(i));
 '''
-replace = '''                        yield return new(body.Key(i), WeightOf(body.Key(i)).Value);
+replace = '''                        yield return new(body.Key(i), TryGetWeight(body.Key(i), out var all) ? all.Value : 0);
 '''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
 expect  = "killed"

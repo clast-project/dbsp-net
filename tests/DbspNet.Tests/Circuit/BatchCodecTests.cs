@@ -281,7 +281,11 @@ public class BatchCodecTests
         var setBack = Assert.IsType<ExchangeBuckets.SetBucket<StructuralRow, Z64>>(
             RoundTrip(codec, new ExchangeBuckets.SetBucket<StructuralRow, Z64>(set), set.Count));
         var blocked = Assert.IsType<BlockedRows>(setBack.Set.External);
-        Assert.True(blocked.RunCount >= parts, $"{blocked.RunCount} runs: a share of the step chunk is smaller than the chunk");
+
+        // Buckets held side by side freeze at their share of the step chunk, so into that many more runs.
+        var whole = Assert.IsType<ExchangeBuckets.SetBucket<StructuralRow, Z64>>(
+            RoundTrip(new BucketCodec(Name, Section(Simple)), new ExchangeBuckets.SetBucket<StructuralRow, Z64>(set), set.Count));
+        Assert.Equal(parts * ((BlockedRows)whole.Set.External!).RunCount, blocked.RunCount);
         Assert.True(blocked.Format.SameAs(TraceBlockFormats.Create(Simple, Schema.Empty)!));
         Assert.True(set.Equals(setBack.Set));
 
@@ -389,6 +393,24 @@ public class BatchCodecTests
 
         AssertRefused(() => ExchangeCompletion.Decode(Name, frame));
         AssertRefused(() => codec.NewDecoder().Add(done));
+    }
+
+    /// <summary>One bit flipped anywhere in a batch of any types. Flip i is seeded by i, so a failure names it
+    /// (<c>DBSPNET_CORRUPTION_FLIPS=&lt;i + 1&gt;</c> replays it); the nightly runs thousands.</summary>
+    [Fact]
+    [Trait("Category", "Corruption")]
+    public void A_flipped_bit_in_any_frame_is_refused()
+    {
+        var flips = DbspNet.Core.Configuration.DbspNetSettings.Current.CorruptionFlips ?? ChecksumCorruptionTests.PrFlips;
+        for (var i = 0; i < flips; i++)
+        {
+            var rnd = new Random(i);
+            var (codec, frames) = Sample(rnd);
+            var bit = rnd.Next(frames[0].Length * 8);
+            frames[0][bit / 8] ^= (byte)(1 << (bit % 8));
+            var error = Record.Exception(() => codec.NewDecoder().Add(frames[0]));
+            Assert.True(error is ExchangeFrameException, $"flip {i} (bit {bit}): {error?.ToString() ?? "accepted"}");
+        }
     }
 
     // What the checksum cannot catch: a peer that encodes wrongly. The bytes then either are a batch (a cell's value, a
