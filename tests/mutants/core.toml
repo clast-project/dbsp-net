@@ -436,6 +436,74 @@ replace = '''output.Add(projected, Z64.Multiply(weight, sign));'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
 expect  = "killed"
 
+# A scalar that may raise (#183): it is computed for the keys of outer rows alone,
+[[mutant]]
+id      = "filtered-scalar-join-computes-for-every-key"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''_scalarMayRaise && dlK.IsEmpty && !HasOuterRows(key)'''
+replace = '''_scalarMayRaise && dlK.IsEmpty && dl.IsEmpty && dr.IsEmpty'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# also for those of rows that are stored,
+[[mutant]]
+id      = "filtered-scalar-join-computes-for-new-rows-alone"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''_scalarMayRaise && dlK.IsEmpty && !HasOuterRows(key)'''
+replace = '''_scalarMayRaise && dlK.IsEmpty'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# in a run of blocks,
+[[mutant]]
+id      = "blocked-trace-has-no-entries-in-runs"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = '''                    if (block.KeyEquals(i, key))
+                    {
+                        return true;'''
+replace = '''                    if (block.KeyEquals(i, key) && _runs.Count > 99)
+                    {
+                        return true;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# or not frozen yet,
+[[mutant]]
+id      = "blocked-trace-has-no-entries-in-levels"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = '''if (projected >= level.Floor && !level.Group(key).IsEmpty)'''
+replace = '''if (projected >= level.Floor && !level.Group(key).IsEmpty && _managed.Count > 99)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# its error is held until it is known who is left with it,
+[[mutant]]
+id      = "filtered-scalar-join-scalar-error-not-held"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''            return new ScalarError(e);'''
+replace = '''            throw;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# and a view that shows it loses the row with the old value,
+[[mutant]]
+id      = "filtered-scalar-join-keeps-the-old-value"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''                if (before)'''
+replace = '''                if (before && !after)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# not the new one.
+[[mutant]]
+id      = "filtered-scalar-join-takes-back-the-new-value"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''                    op._row.Scalar = was;
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
 [[mutant]]
 id      = "left-join-residual-error-swallowed"
 file    = "src/DbspNet.Core/Operators/Stateful/IncrementalLeftJoinOp.cs"

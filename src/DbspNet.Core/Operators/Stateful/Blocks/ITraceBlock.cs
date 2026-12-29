@@ -64,6 +64,9 @@ internal interface ITraceBlock
     /// once for a block restored from a file.</summary>
     int ValueHash(int i);
 
+    /// <summary>Every entry's <see cref="ValueHash"/>, to search them for one.</summary>
+    ReadOnlySpan<int> ValueHashes { get; }
+
     /// <summary>Whether entry <paramref name="i"/>'s value equals <paramref name="value"/> cell by
     /// cell (<c>object.Equals</c>), without decoding it. Row equality also needs equal hashes —
     /// compare <see cref="ValueHash"/> first.</summary>

@@ -194,8 +194,8 @@ expect  = "killed"
 [[mutant]]
 id      = "sql-composite-gate-off-update"
 file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
-find    = "if (Z64.IsZero(afterMultiset.SumWeights()))"
-replace = "if (Z64.IsZero(afterMultiset.SumWeights()) && Environment.ProcessorCount < 0)"
+find    = "if (composite.IsZeroAfter(delta, afterMultiset))"
+replace = "if (composite.IsZeroAfter(delta, afterMultiset) && Environment.ProcessorCount < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
 
@@ -309,9 +309,86 @@ expect  = "killed"
 [[mutant]]
 id      = "typed-composite-gate-off-update"
 file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
-find    = "if (Z64.IsZero(afterMultiset.SumWeights()))"
-replace = "if (Z64.IsZero(afterMultiset.SumWeights()) && Environment.ProcessorCount < 0)"
+find    = "if (composite.IsZeroAfter(delta, afterMultiset))"
+replace = "if (composite.IsZeroAfter(delta, afterMultiset) && Environment.ProcessorCount < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# Large groups: a value's weight in one, and the composite's kept weight (CompositeState.cs)
+
+[[mutant]]
+id      = "large-group-value-search-passes-its-find"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedGroupView.cs"
+find    = 'i += next;'
+replace = 'i += next + 1;'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "large-group-value-by-hash-alone"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedGroupView.cs"
+find    = 'if (block.ValueEquals(i, key) && block.KeyEquals(i, _key))'
+replace = 'if (block.KeyEquals(i, _key))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "large-group-of-the-last-hash-is-empty"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = 'var to = hash == uint.MaxValue ? hashes.Length :'
+replace = 'var to = hash == uint.MaxValue ? from :'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "composite-weight-without-the-delta"
+file    = "src/DbspNet.Sql/Compiler/CompositeState.cs"
+find    = '_weight != Unknown ? _weight + delta.SumWeightsExact() :'
+replace = '_weight != Unknown ? _weight :'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "composite-weight-not-known-is-the-deltas"
+file    = "src/DbspNet.Sql/Compiler/CompositeState.cs"
+find    = ': ExactWeights.Sum(after);'
+replace = ': delta.SumWeightsExact();'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "composite-weight-known-after-an-overflow"
+file    = "src/DbspNet.Sql/Compiler/CompositeState.cs"
+find    = '''
+        _weight = Unknown;
+'''
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "composite-state-in-two-objects"
+file    = "src/DbspNet.Sql/Compiler/CompositeState.cs"
+find    = '2 => new Of2(),'
+replace = '2 => new OfMany(2),'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "composite-weight-added-up-each-step"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = 'if (composite.IsZeroAfter(delta, afterMultiset))'
+replace = 'if (Z64.IsZero(afterMultiset.SumWeights()))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "composite-weight-added-up-each-step-typed"
+file    = "src/DbspNet.Sql/Compiler/TypedSqlAggregators.cs"
+find    = 'if (composite.IsZeroAfter(delta, afterMultiset))'
+replace = 'if (Z64.IsZero(afterMultiset.SumWeights()))'
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.LargeGroupsTests"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
@@ -508,6 +585,22 @@ id      = "expr-divide-by-negative-zero"
 file    = "src/DbspNet.Sql/Expressions/ExpressionCompiler.cs"
 find    = "BinOp.Divide => Expression.Divide(lv, CanonicalDivisor(rv)),"
 replace = "BinOp.Divide => Expression.Divide(lv, rv),"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.NegativeZeroDivisor"
+expect  = "killed"
+
+[[mutant]]
+id      = "expr-power-of-negative-zero"
+file    = "src/DbspNet.Sql/Expressions/BuiltinScalarFunctions.cs"
+find    = "nameof(Math.Pow))!, ExpressionCompiler.CanonicalDivisor(xd), yd);"
+replace = "nameof(Math.Pow))!, xd, yd);"
+tests   = "FullyQualifiedName~RandomProgramFindingsTests.NegativeZeroDivisor"
+expect  = "killed"
+
+[[mutant]]
+id      = "typed-expr-power-of-negative-zero"
+file    = "src/DbspNet.Sql/Expressions/TypedBuiltinScalarFunctions.cs"
+find    = "nameof(Math.Pow))!, ExpressionCompiler.CanonicalDivisor(xd), yd);"
+replace = "nameof(Math.Pow))!, xd, yd);"
 tests   = "FullyQualifiedName~RandomProgramFindingsTests.NegativeZeroDivisor"
 expect  = "killed"
 
@@ -1142,6 +1235,49 @@ expect  = "killed"
 # A predicate over scalar subqueries that reads no outer column runs in the subquery
 # (Plan/ScalarPredicatePushdown.cs, #165).
 
+# Where the join computes the scalar, it computes the predicate over it.
+[[mutant]]
+id      = "scalar-predicate-over-a-computed-scalar-lost"
+file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
+find    = "layer with { Value = Substitute(predicate, _ => value), EmptyValue = empty }"
+replace = "layer with { EmptyValue = empty }"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# A scalar that may raise is the join's, also under a predicate that hides its error,
+[[mutant]]
+id      = "scalar-predicate-hides-a-computed-scalars-error"
+file    = "src/DbspNet.Sql/Plan/ScalarPredicatePushdown.cs"
+find    = "(IsCorrelated(column) && _correlated[column - FirstScalar].Value is not null)"
+replace = "(IsCorrelated(column) && column < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarPredicatePushdownTests|FullyQualifiedName~DbspNet.Tests.Sql.ScalarFilterFoldTests"
+expect  = "killed"
+
+# (Plan/Resolver.cs, #183) and one that cannot raise stays a projection: its plan and checkpoints are what they were.
+[[mutant]]
+id      = "correlated-scalar-always-the-joins"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (aggregate.GroupKeys.Count == 0 && !ScalarPredicatePushdown.CannotRaise(scalar))"
+replace = "if (aggregate.GroupKeys.Count == 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "correlated-scalar-of-groups-the-joins"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (aggregate.GroupKeys.Count == 0 && !ScalarPredicatePushdown.CannotRaise(scalar))"
+replace = "if (!ScalarPredicatePushdown.CannotRaise(scalar))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "fingerprint-has-the-property-that-is-not-set"
+file    = "src/DbspNet.Sql/Plan/PlanFingerprint.cs"
+find    = "(value is null or false && property.IsDefined(typeof(FingerprintedWhenSetAttribute)))"
+replace = "(value is null && property.PropertyType == typeof(void))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarSubqueryTests"
+expect  = "killed"
+
 # Never pushed: right results, but every outer row is re-emitted when the scalar moves.
 [[mutant]]
 id      = "scalar-predicate-not-pushed"
@@ -1329,8 +1465,8 @@ expect  = "killed"
 [[mutant]]
 id      = "scalar-join-without-filter-scans"
 file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
-find    = "(_filter is not null || was is EmptyError || now is EmptyError)"
-replace = "(_filter is not null || _scalarColumn >= 0)"
+find    = "(_filter is not null || _projectsScalar || was is ScalarError || now is ScalarError)"
+replace = "(_filter is not null || !Equals(was, now))"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOuterPredicateTests"
 expect  = "killed"
 
@@ -1338,8 +1474,8 @@ expect  = "killed"
 [[mutant]]
 id      = "scalar-join-without-filter-misses-error"
 file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
-find    = "(_filter is not null || was is EmptyError || now is EmptyError)"
-replace = "_filter is not null"
+find    = "(_filter is not null || _projectsScalar || was is ScalarError || now is ScalarError)"
+replace = "(_filter is not null || _projectsScalar)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOuterPredicateTests"
 expect  = "killed"
 
@@ -1377,8 +1513,8 @@ expect  = "killed"
 [[mutant]]
 id      = "grouped-star-expands-hidden-counts"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
-find    = "foreach (var c in schema.Columns)\n            {\n                if (IsHiddenSubqueryColumn(c))"
-replace = "foreach (var c in schema.Columns)\n            {\n                if (IsHiddenSubqueryColumn(c) && c.Name.StartsWith(\"$sub\", StringComparison.Ordinal))"
+find    = "if (!IsHiddenSubqueryColumn(c) && c.Qualifier is not { QualifiedOnly: true })"
+replace = "if (c.Qualifier is not { QualifiedOnly: true })"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.NullableNotInTests"
 expect  = "killed"
 
@@ -2935,8 +3071,8 @@ expect  = "killed"
 [[mutant]]
 id      = "domain-scalar-over-no-rows-is-null"
 file    = "src/DbspNet.Sql/Plan/Resolver.Decorrelation.cs"
-find    = '''domain.Keys, width, EmptyScalar(groups, project.Projections[0].Expression));'''
-replace = '''domain.Keys, width, null);'''
+find    = '''domain.Keys, width, EmptyScalar(groups, project.Projections[0].Expression), null);'''
+replace = '''domain.Keys, width, null, null);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
 expect  = "killed"
 
@@ -3129,4 +3265,149 @@ file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = '''if (!aggregate.GroupKeys.All(newGroupKeys.Contains))'''
 replace = '''if (aggregate.GroupKeys.Count > int.MaxValue - 1)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedSubqueryDomainTests"
+expect  = "killed"
+
+# The keys of JOIN ... USING by their tables' names (issue #180).
+[[mutant]]
+id      = "using-padded-key-is-the-merged"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (!padded && !(isLeft ? leftCasts : rightCasts).ContainsKey(index))"
+replace = "if (!(isLeft ? leftCasts : rightCasts).ContainsKey(index))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-cast-key-is-the-merged"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (!padded && !(isLeft ? leftCasts : rightCasts).ContainsKey(index))"
+replace = "if (!padded)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-key-from-after-the-cast"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "(before < 0 ? index : (isLeft ? leftColumns : rightColumns) + before)"
+replace = "index"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-chain-forgets-what-it-lacks"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "uncarried.AddRange(key.Qualifier?.Uncarried ?? []);"
+replace = "_ = key;"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.JoinUsingDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-uncarried-key-is-unknown"
+file    = "src/DbspNet.Sql/Plan/Schema.cs"
+find    = "if (qualifier is not null && c.Qualifier?.Lacks(qualifier) == true)"
+replace = "if (qualifier is not null && c.Qualifier is null)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.JoinUsingDuckDbTests|FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-star-of-a-table-lacks-its-key"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "FirstOrDefault(c => c.Qualifier?.Lacks(table) == true) is { } key"
+replace = "FirstOrDefault(c => c.Qualifier?.Lacks(table) is null) is { } key"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-star-has-the-key-twice"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "|| (c.Qualifier is { QualifiedOnly: true } && !s.WithOwnKeys))"
+replace = "|| (c.Qualifier is { QualifiedOnly: true } && s.TableQualifier is not null))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-star-has-the-keys-in-front"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "columns.Insert(Math.Min(place, columns.Count), i);"
+replace = "columns.Insert(0, i);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-star-places-keys-as-they-come"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "in keys.Order())"
+replace = "in keys)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-own-key-lost-in-a-window"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "{ new StarSelectItem(null) { WithOwnKeys = true } }"
+replace = "{ new StarSelectItem(null) }"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-bare-name-finds-a-tables-key"
+file    = "src/DbspNet.Sql/Plan/Schema.cs"
+find    = "qualifier is null ? c.Qualifier is { QualifiedOnly: true } :"
+replace = "qualifier is null ? c.Qualifier is { QualifiedOnly: true, Tables.Count: 0 } :"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-grouped-star-has-the-key-twice"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "!IsHiddenSubqueryColumn(c) && c.Qualifier is not { QualifiedOnly: true })"
+replace = "!IsHiddenSubqueryColumn(c) && c.Qualifier is not { QualifiedOnly: true, Tables.Count: 0 })"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.JoinUsingDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-grouped-star-by-bare-name"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "new ColumnReference(c.Qualifier?.Reference, c.Name)"
+replace = "new ColumnReference(null, c.Name)"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.JoinUsingDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-merged-keys-share-a-name"
+file    = "src/DbspNet.Sql/Plan/ColumnQualifier.cs"
+find    = "$\"{Unspellable}{left?.Reference}{Unspellable}{right?.Reference}\""
+replace = "$\"{Unspellable}\""
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.JoinUsingDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-alias-of-a-lacked-key-twice"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "q.Tables.Concat(q.Uncarried) : []"
+replace = "q.Tables : []"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-merged-key-shown-with-a-table"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "return ColumnQualifier.Show(column.Qualifier?.Reference, column.Name);"
+replace = "return column.Qualifier?.Reference + \".\" + column.Name;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-carries-every-key"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "else if (tables.Any(t => _ownKeysRead.Contains((t.Table, key.Name))))"
+replace = "else if (tables.Count > 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "using-reads-of-the-statement-before"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "        _ownKeysRead.Clear();\n"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
 expect  = "killed"

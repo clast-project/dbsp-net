@@ -1,5 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Text.RegularExpressions;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
 using DbspNet.Sql.Compiler;
@@ -257,6 +258,34 @@ public class CorrelatedScalarSubqueryTests
         Assert.Null(Csp(
             "SELECT (SELECT COUNT(*) FROM starts s WHERE s.x = e.src GROUP BY s.x) FROM edges e").EmptyValue);
     }
+
+    /// <summary>A scalar that may raise is the join's (issue #183): the subquery is the aggregate alone. Every other plan
+    /// is what it was, and so is its fingerprint: the property is not in it.</summary>
+    [Theory]
+    [InlineData("SELECT 6 / COUNT(s.x) FROM starts s WHERE s.x = e.src", true, 1)]
+    [InlineData("SELECT SUM(s.x) / COUNT(s.x) + MAX(s.x) FROM starts s WHERE s.x = e.src", true, 3)]
+    [InlineData("SELECT COUNT(*) FROM starts s WHERE s.x = e.src", false, 1)]
+    [InlineData("SELECT COALESCE(MAX(s.x), 7) FROM starts s WHERE s.x = e.src", false, 1)]
+    [InlineData("SELECT 6 / COUNT(s.x) FROM starts s WHERE s.x = e.src GROUP BY s.x", false, 1)]
+    public void Resolver_AScalarThatMayRaise_IsTheJoins(string subquery, bool computed, int aggregates)
+    {
+        var plan = Plan(EdgesAndStarts, $"SELECT ({subquery}) FROM edges e");
+        var join = Assert.IsType<CorrelatedScalarSubqueryJoinPlan>(Assert.IsType<ProjectPlan>(plan).Input);
+        Assert.Equal(computed, join.Value is not null);
+        Assert.Equal(aggregates, (computed ? Assert.IsType<AggregatePlan>(join.Subquery) : AggregateUnder(Assert.IsType<ProjectPlan>(join.Subquery).Input)).Aggregates.Count);
+        var text = PlanFingerprint.Describe(plan);
+        var literals = Regex.Count(text, @"\bResolvedLiteral\{"); // the other record with a property of this name
+        Assert.Equal(computed ? 1 : 0, Regex.Count(text, @"\bValue=") - literals);
+    }
+
+    // Below the check that a grouped subquery has one row, where there is one.
+    private static AggregatePlan AggregateUnder(LogicalPlan plan) => plan switch
+    {
+        FilterPlan filter => AggregateUnder(filter.Input),
+        JoinPlan check => AggregateUnder(check.Left),
+        ProjectPlan project => AggregateUnder(project.Input),
+        _ => Assert.IsType<AggregatePlan>(plan),
+    };
 
     /// <summary>
     /// The scalar of each query below for every edge of <c>edges = {(4,5), (0,4), (3,5), (NULL,6)}</c>

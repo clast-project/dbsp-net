@@ -20,9 +20,9 @@ namespace DbspNet.Tests.Persistence;
 /// </summary>
 public class TraceBlockTests
 {
-    private static readonly CellKind[] AllKinds = Enum.GetValues<CellKind>();
+    internal static readonly CellKind[] AllKinds = Enum.GetValues<CellKind>();
 
-    private static SqlType TypeOf(CellKind kind, bool nullable) => kind switch
+    internal static SqlType TypeOf(CellKind kind, bool nullable) => kind switch
     {
         CellKind.Int32 => new SqlIntegerType(nullable),
         CellKind.Int64 => new SqlBigintType(nullable),
@@ -44,7 +44,7 @@ public class TraceBlockTests
     private static readonly string[] Strings = ["", "a", "ab", "é", "日本語", "\U0001F600", "a\0b", "long-ish string value"];
 
     // A small pool per kind, so random rows collide and probes hit.
-    private static object Cell(CellKind kind, Random rnd) => kind switch
+    internal static object Cell(CellKind kind, Random rnd) => kind switch
     {
         CellKind.Int32 => rnd.Next(4) switch { 0 => int.MinValue, 1 => int.MaxValue, _ => rnd.Next(-3, 4) },
         CellKind.Int64 => rnd.Next(4) switch { 0 => long.MinValue, 1 => long.MaxValue, _ => (long)rnd.Next(-3, 4) },

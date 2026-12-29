@@ -2103,7 +2103,8 @@ public static partial class PlanToCircuit
         Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> right,
         Stream<ZSet<StructuralRow, Z64>>? unkeyed,
         ScalarFold fold,
-        int scalarColumn,
+        Func<StructuralRow, object?> scalar,
+        bool scalarMayRaise,
         Func<object?> empty,
         IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64>? leftCodec,
         IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64>? rightCodec,
@@ -2128,8 +2129,8 @@ public static partial class PlanToCircuit
                 var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
                 AttachDeltaFormat(output, fold.OutSchema);
                 builder.AddRawOperator(new FilteredScalarJoinOp(
-                    left, right, unkeyed, output, fold.Filter, fold.Project, leftShape.Value.Count, scalarColumn, empty,
-                    Trace(blocks?.Left), Trace(blocks?.Right), leftCodec, rightCodec));
+                    left, right, unkeyed, output, fold.Filter, fold.Project, fold.ReadsScalar, leftShape.Value.Count, scalar, scalarMayRaise,
+                    empty, Trace(blocks?.Left), Trace(blocks?.Right), leftCodec, rightCodec));
                 return output;
             },
             IZ("left.arrows", leftReshard, leftCodec),
@@ -4300,7 +4301,8 @@ public static partial class PlanToCircuit
 
     /// <summary>The filter, if any, and projection a scalar subquery's join runs itself.</summary>
     private sealed record ScalarFold(
-        Func<IReadOnlyList<object?>, bool>? Filter, Func<IReadOnlyList<object?>, StructuralRow> Project, Schema OutSchema);
+        Func<IReadOnlyList<object?>, bool>? Filter, Func<IReadOnlyList<object?>, StructuralRow> Project, Schema OutSchema,
+        bool ReadsScalar = false);
 
     /// <summary>
     /// A filter on a scalar subquery's join, then a projection that drops the scalar, run inside the join
@@ -6107,7 +6109,8 @@ public static partial class PlanToCircuit
         {
             // The projection may drop or move the outer partition's columns, so the output claims none.
             return EmitFilteredScalarJoin(
-                builder, ctx, outerIndexed, subqIndexed, unkeyed: null, fold, scalarColumn: 0, static () => null, leftCodec, rightCodec,
+                builder, ctx, outerIndexed, subqIndexed, unkeyed: null, fold, static row => row[0], scalarMayRaise: false, static () => null,
+                leftCodec, rightCodec,
                 parallel ? BroadcastLeftPlacement(outerPartition, outerArrival) : null, parallel ? ReshardPlacement.OnEveryWorker : null,
                 (Schema.Empty, outerSchema), (Schema.Empty, subqSchema));
         }
@@ -6176,7 +6179,7 @@ public static partial class PlanToCircuit
         }
 
         var keySchema = new Schema(keyCols);
-        var scalarColumnIndex = plan.ScalarColumnIndex;
+        var scalarOf = ScalarOf(plan);
         var empty = EmptyScalar(plan);
 
         StructuralRow OuterKeyOf(StructuralRow row)
@@ -6228,11 +6231,24 @@ public static partial class PlanToCircuit
 
         var keyPlace = ctx.Workers > 1 ? ReshardPlacement.WholeRow(keySchema) : null;
 
+        // A scalar the join computes: this operator asks for it only where the key has outer rows, and holds its error
+        // until the step's weights are known. With no filter to run it appends the scalar.
+        if (plan.Value is not null)
+        {
+            fold ??= new ScalarFold(null, row => codec.AdoptRow(joinedSchema, [.. row]), joinedSchema, ReadsScalar: true);
+        }
+
         if (fold is not null)
         {
-            return EmitFilteredScalarJoin(
-                builder, ctx, outerIndexed, innerIndexed, nullKeyOuter, fold, scalarColumnIndex, empty, leftCodec, rightCodec,
-                keyPlace, keyPlace, (keySchema, outerSchema), (keySchema, plan.Subquery.Schema));
+            var folded = EmitFilteredScalarJoin(
+                builder, ctx, outerIndexed, innerIndexed, nullKeyOuter, fold, scalarOf, scalarMayRaise: plan.Value is not null, empty,
+                leftCodec, rightCodec, keyPlace, keyPlace, (keySchema, outerSchema), (keySchema, plan.Subquery.Schema));
+            if (fold.ReadsScalar)
+            {
+                ClaimKeyPartition(ctx, plan, keySchema, folded);
+            }
+
+            return folded;
         }
 
         var matched = EmitLeftJoin(
@@ -6240,7 +6256,7 @@ public static partial class PlanToCircuit
             outerIndexed,
             innerIndexed,
             joinCombine: (_, outerRow, innerRow) =>
-                AppendColumn(codec, joinedSchema, outerRow, innerRow[scalarColumnIndex]),
+                AppendColumn(codec, joinedSchema, outerRow, scalarOf(innerRow)),
             nullPadCombine: (_, outerRow) =>
                 AppendColumn(codec, joinedSchema, outerRow, empty()),
             leftCodec, rightCodec,
@@ -6252,15 +6268,33 @@ public static partial class PlanToCircuit
             nullKeyOuter,
             row => AppendColumn(codec, joinedSchema, row, empty()));
 
-        // Every output row sits on the worker its key tuple hashed to, NULL-key rows included. When every
-        // key is a bare outer column, that is a partition on those columns.
         var result = builder.Union(matched, nullPadded);
+        ClaimKeyPartition(ctx, plan, keySchema, result);
+        return result;
+    }
+
+    // Every output row of the join sits on the worker its key tuple hashed to, NULL-key rows included. When every
+    // key is a bare outer column, that is a partition on those columns.
+    private static void ClaimKeyPartition(
+        CompileContext ctx, CorrelatedScalarSubqueryJoinPlan plan, Schema keySchema, Stream<ZSet<StructuralRow, Z64>> joined)
+    {
         if (ctx.Workers > 1 && BareProbeIndices(plan.CorrelationKeys) is { } keyIndices)
         {
-            ctx.SetPartition(result, new PartitionInfo(ShardDisjoint: false, PartitionKey: keyIndices, KeySchema: keySchema));
+            ctx.SetPartition(joined, new PartitionInfo(ShardDisjoint: false, PartitionKey: keyIndices, KeySchema: keySchema));
+        }
+    }
+
+    /// <summary>The scalar of an outer row, from the subquery's row for its key: a column of it, or
+    /// <see cref="CorrelatedScalarSubqueryJoinPlan.Value"/> over it. Shared with the batch oracle.</summary>
+    internal static Func<StructuralRow, object?> ScalarOf(CorrelatedScalarSubqueryJoinPlan plan)
+    {
+        if (plan.Value is not null)
+        {
+            return ExpressionCompiler.CompileScalar(plan.Value);
         }
 
-        return result;
+        var column = plan.ScalarColumnIndex;
+        return row => row[column];
     }
 
     /// <summary>

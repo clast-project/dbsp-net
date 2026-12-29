@@ -51,10 +51,13 @@ public sealed partial class Resolver
     /// <summary>
     /// The same for a scalar subquery: also the index of its value, and the value of an outer row that has no row in the
     /// plan where that is not NULL (<see cref="EmptyScalar"/>). It has at most one row for each key, or a filter that
-    /// raises (<see cref="SingleRowGuard"/>). Null when it reads no column of the query around it, and so has one value
+    /// raises (<see cref="SingleRowGuard"/>). A value that the join computes
+    /// (<see cref="CorrelatedScalarSubqueryJoinPlan.Value"/>) there is only on equalities: the domain has the values of
+    /// the outer rows and no other. Null when the subquery reads no column of the query around it, and so has one value
     /// for all of its rows.
     /// </summary>
-    private static (LogicalPlan Plan, IReadOnlyList<SemiJoinEqui> CorrelationKeys, int ScalarColumnIndex, ResolvedExpression? EmptyValue)?
+    private static (LogicalPlan Plan, IReadOnlyList<SemiJoinEqui> CorrelationKeys, int ScalarColumnIndex, ResolvedExpression? EmptyValue,
+        ResolvedExpression? Value)?
         DecorrelateScalarSubqueryPlan(LogicalPlan subPlan, LogicalPlan outerRows, OuterScope scope)
     {
         var reads = FindAllCorrelations(subPlan);
@@ -76,7 +79,7 @@ public sealed partial class Resolver
             // The common shape, an aggregate without GROUP BY: grouped by the domain and no more. An outer value without
             // a group gets its value at the join, as on equalities.
             var groups = domain.Group(aggregate);
-            return (domain.PushProjection(project, groups), domain.Keys, width, EmptyScalar(groups, project.Projections[0].Expression));
+            return (domain.PushProjection(project, groups), domain.Keys, width, EmptyScalar(groups, project.Projections[0].Expression), null);
         }
 
         var pushed = domain.Push(subPlan);
@@ -84,6 +87,7 @@ public sealed partial class Resolver
             SingleRowGuard.AtMostOneRowPerKey(subPlan, []) ? pushed : SingleRowGuard.Wrap(pushed, [.. Enumerable.Range(0, width)]),
             domain.Keys,
             width,
+            null,
             null);
     }
 
@@ -634,6 +638,7 @@ public sealed partial class Resolver
                 Subquery = reads ? Push(cs.Subquery) : _farther.Of(cs.Subquery),
                 CorrelationKeys = [.. reads ? OwnKeys() : [], .. Shift(cs.CorrelationKeys, reads ? Width : 0)],
                 ScalarColumnIndex = cs.ScalarColumnIndex + (reads ? Width : 0),
+                Value = cs.Value is null ? null : ExpressionRewriter.ShiftColumnIndices(cs.Value, reads ? Width : 0),
                 Schema = Widen(cs.Schema),
             };
         }

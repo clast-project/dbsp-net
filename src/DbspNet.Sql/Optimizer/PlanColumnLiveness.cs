@@ -397,7 +397,7 @@ public static class PlanColumnLiveness
         return liveIn;
     }
 
-    private static ProjectionItem NullItem(string name, string? qualifier, SqlType type) =>
+    private static ProjectionItem NullItem(string name, ColumnQualifier? qualifier, SqlType type) =>
         new(new ResolvedLiteral(LiteralKind.Null, null, type.WithNullable(true)), name, qualifier);
 
     // Push the set of live output columns of `p` down to its inputs, accumulating

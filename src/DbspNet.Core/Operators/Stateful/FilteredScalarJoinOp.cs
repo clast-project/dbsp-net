@@ -15,6 +15,9 @@ namespace DbspNet.Core.Operators.Stateful;
 /// This operator reads those rows, tests each against the old and the new scalar, and emits only the ones whose
 /// answer differs. A move still reads the key's whole outer side, but builds no row for it; with no filter it need not
 /// read it either.
+/// <para>It also computes a scalar that may raise (<c>6 / COUNT(e.d)</c>, issue #183) from the key's row of the right side:
+/// only for a key with outer rows, so the others cannot fail the step. Such a join may have nothing above it to run, and
+/// then its projection appends the scalar.</para>
 /// </summary>
 /// <remarks>
 /// <para>State and its files are those of <see cref="IncrementalLeftJoinOp{TKey,TLeft,TRight,TOut,TWeight}"/>.</para>
@@ -23,8 +26,8 @@ namespace DbspNet.Core.Operators.Stateful;
 /// <para><b>Errors.</b> A step must fail only for a pair (outer row, scalar) in its new state, but the scan also meets
 /// others: a row deleted in this tick, or an insert and its delete in two unmerged runs. Their weights cancel, so
 /// a data error is held with its weight (<see cref="DeferredResidualErrors{TWeight}"/>) and raised only if they
-/// do not. That holds for the filter, for the projection of a row that passes, and for the scalar of an outer row
-/// with no subquery row, which is computed only for such a row.</para>
+/// do not. That holds for the filter, for the projection of a row that passes, for a scalar that is computed here, and
+/// for the scalar of an outer row with no subquery row, which is computed only for such a row.</para>
 /// </remarks>
 internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospectable
 {
@@ -37,7 +40,9 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
     private readonly Stream<ZSet<StructuralRow, Z64>> _output;
     private readonly Func<IReadOnlyList<object?>, bool>? _filter;
     private readonly Func<IReadOnlyList<object?>, StructuralRow> _project;
-    private readonly int _scalarColumn;
+    private readonly bool _projectsScalar;
+    private readonly Func<StructuralRow, object?> _scalar;
+    private readonly bool _scalarMayRaise;
     private readonly Func<object?> _empty;
     private readonly IGroupTrace<StructuralRow, StructuralRow, Z64> _leftTrace;
     private readonly IGroupTrace<StructuralRow, StructuralRow, Z64> _rightTrace;
@@ -53,9 +58,13 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
     /// <paramref name="empty"/> and they are not kept, but their output adds up with that of the other rows.</param>
     /// <param name="filter">The predicate, over the outer row's columns and then the scalar; null when every row
     /// passes, and a move then reads no outer row unless the scalar was or is now an error.</param>
-    /// <param name="project">The output row, over the same columns; it must not read the scalar.</param>
+    /// <param name="project">The output row, over the same columns.</param>
+    /// <param name="projectsScalar">Whether <paramref name="project"/> reads the scalar; it must not raise then. A move then
+    /// changes every outer row of the key that passes.</param>
     /// <param name="outerColumns">Columns of an outer row.</param>
-    /// <param name="scalarColumn">The scalar's column in a right row.</param>
+    /// <param name="scalar">The scalar of a right row.</param>
+    /// <param name="scalarMayRaise">Whether <paramref name="scalar"/> may raise a data error: it is then asked only for a key
+    /// with outer rows.</param>
     /// <param name="empty">The scalar of an outer row whose key has no right row: always the same, so computed once.</param>
     public FilteredScalarJoinOp(
         Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> leftIn,
@@ -64,8 +73,10 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
         Stream<ZSet<StructuralRow, Z64>> output,
         Func<IReadOnlyList<object?>, bool>? filter,
         Func<IReadOnlyList<object?>, StructuralRow> project,
+        bool projectsScalar,
         int outerColumns,
-        int scalarColumn,
+        Func<StructuralRow, object?> scalar,
+        bool scalarMayRaise,
         Func<object?> empty,
         IGroupTrace<StructuralRow, StructuralRow, Z64> leftTrace,
         IGroupTrace<StructuralRow, StructuralRow, Z64> rightTrace,
@@ -78,7 +89,9 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
         _output = output;
         _filter = filter;
         _project = project;
-        _scalarColumn = scalarColumn;
+        _projectsScalar = projectsScalar;
+        _scalar = scalar;
+        _scalarMayRaise = scalarMayRaise;
         _empty = empty;
         _leftTrace = leftTrace;
         _rightTrace = rightTrace;
@@ -106,13 +119,18 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
         var builder = DeltaSpill.Rows(_output.DeltaFormat, _lastOutputSize);
         foreach (var (key, dlK, drK) in TouchedKeys.Of(dl, dr))
         {
+            if (_scalarMayRaise && dlK.IsEmpty && !HasOuterRows(key))
+            {
+                continue; // no outer row asks for this key's scalar
+            }
+
             var oldR = _rightTrace.GroupFor(key);
             var was = ScalarOf(oldR);
             var now = drK.IsEmpty ? was : ScalarOf(oldR + drK);
 
             // With no filter a row passes with any scalar, so a move changes no answer. One that is an error does: its
             // rows do not pass, and the step must fail for those that are left.
-            if (!Equals(was, now) && (_filter is not null || was is EmptyError || now is EmptyError))
+            if (!Equals(was, now) && (_filter is not null || _projectsScalar || was is ScalarError || now is ScalarError))
             {
                 var scan = new Scan(this, was, now, builder);
                 if (_leftTrace is BlockedGroupTrace blocked)
@@ -156,6 +174,11 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
         _rightTrace.Integrate(dr);
     }
 
+    // Whether outer rows of the key are stored, without reading them. Those that cancel across a blocked trace's levels
+    // count: the scalar is computed for nothing then, and an error of it cancels as they do.
+    private bool HasOuterRows(StructuralRow key) =>
+        _leftTrace is BlockedGroupTrace blocked ? blocked.Trace.HasEntries(key) : !_leftTrace.GroupFor(key).IsEmpty;
+
     private object? ScalarOf(ZSet<StructuralRow, Z64> group)
     {
         if (!group.IsEmpty)
@@ -166,7 +189,7 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
                 {
                     if (w.Value == 1)
                     {
-                        return row[_scalarColumn];
+                        return ScalarOf(row);
                     }
                 }
             }
@@ -175,6 +198,18 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
         }
 
         return EmptyScalar();
+    }
+
+    private object? ScalarOf(StructuralRow row)
+    {
+        try
+        {
+            return _scalar(row);
+        }
+        catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
+        {
+            return new ScalarError(e);
+        }
     }
 
     private object? EmptyScalar()
@@ -187,7 +222,7 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
             }
             catch (Exception e) when (DeferredResidualErrors<Z64>.IsDataError(e))
             {
-                _emptyScalar = new EmptyError(e);
+                _emptyScalar = new ScalarError(e);
             }
 
             _emptyKnown = true;
@@ -196,13 +231,13 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
         return _emptyScalar;
     }
 
-    /// <summary>The scalar over no rows, when computing it raises: an error of each outer row that reads it. It is a
-    /// closed expression, so there is one such error, and all are equal.</summary>
-    private sealed class EmptyError(Exception error)
+    /// <summary>A scalar whose computation raises: an error of each outer row that has it. All are equal: no outer row was
+    /// left with one by an earlier step, so a key that goes from one error to another has no old row to read.</summary>
+    private sealed class ScalarError(Exception error)
     {
         public Exception Error { get; } = error;
 
-        public override bool Equals(object? obj) => obj is EmptyError;
+        public override bool Equals(object? obj) => obj is ScalarError;
 
         public override int GetHashCode() => 1;
     }
@@ -211,9 +246,9 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
     private bool Passes(object? scalar, Z64 weight)
     {
         _row.Scalar = scalar;
-        if (scalar is EmptyError empty)
+        if (scalar is ScalarError raised)
         {
-            _errors.Defer((_row.Outer, scalar), weight, Z64.One, empty.Error);
+            _errors.Defer((_row.Outer, scalar), weight, Z64.One, raised.Error);
             return false;
         }
 
@@ -268,7 +303,21 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
             op.ScannedRows++;
             var before = op.Passes(was, weight);
             var after = op.Passes(now, weight);
-            if (before != after)
+            if (op._projectsScalar)
+            {
+                if (before)
+                {
+                    op._row.Scalar = was;
+                    op.Emit(output, weight, new Z64(-1));
+                }
+
+                if (after)
+                {
+                    op._row.Scalar = now;
+                    op.Emit(output, weight, Z64.One);
+                }
+            }
+            else if (before != after)
             {
                 op.Emit(output, weight, after ? Z64.One : new Z64(-1));
             }

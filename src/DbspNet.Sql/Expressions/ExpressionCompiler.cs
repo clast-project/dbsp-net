@@ -288,7 +288,8 @@ public static class ExpressionCompiler
     /// A DOUBLE/REAL divisor with -0.0 mapped to +0.0 (<see cref="SqlCasts.CanonicalZero(double)"/>),
     /// so <c>1/x</c> is +Infinity for both zeros. Row equality makes the two zeros one value and a
     /// Z-set keeps whichever it saw first, so a quotient that told them apart would depend on
-    /// arrival order (#23). Integer divisors are returned unchanged. Shared by both compilers.
+    /// arrival order (#23). Integer divisors are returned unchanged. Shared by both compilers, and by
+    /// POWER, where a negative odd exponent takes the two zeros to the two infinities.
     /// </summary>
     internal static Expression CanonicalDivisor(Expression divisor) =>
         divisor.Type == typeof(double) || divisor.Type == typeof(float)

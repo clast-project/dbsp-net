@@ -37,7 +37,8 @@ namespace DbspNet.Sql.Plan;
 /// predicate typed NOT NULL (<c>IS NULL</c>, <c>COALESCE(s, 0) &gt; 0</c>) is never NULL itself, so NULL can
 /// only mean an empty subquery and the reader replaces it. A nullable predicate that is not NULL over NULL
 /// (<c>s IS NULL OR s &gt; 5</c>) moves only into a subquery that always has a row. A correlated join has
-/// <see cref="CorrelatedScalarSubqueryJoinPlan.EmptyValue"/> for this, and takes any predicate.</para>
+/// <see cref="CorrelatedScalarSubqueryJoinPlan.EmptyValue"/> for this, and takes any predicate. Where the join computes
+/// the scalar (<see cref="CorrelatedScalarSubqueryJoinPlan.Value"/>), it computes the predicate over it instead.</para>
 ///
 /// <para><b>Several scalars.</b> <c>(SELECT COUNT(*) FROM i) &gt; (SELECT COUNT(*) FROM j)</c> joins the
 /// scalars to each other first, onto one that always has a row.</para>
@@ -292,7 +293,8 @@ internal static class ScalarPredicatePushdown
         /// <summary>Whether a projection the predicate would fuse with may raise. That covers a correlated
         /// scalar's EmptyValue too: it is the subquery's top projection over constants.</summary>
         public bool ScalarMayRaise(int column) =>
-            ProjectionMayRaise(Subquery(column), [IsCorrelated(column) ? _correlated[column - FirstScalar].ScalarColumnIndex : 0]);
+            (IsCorrelated(column) && _correlated[column - FirstScalar].Value is not null)
+            || ProjectionMayRaise(Subquery(column), [IsCorrelated(column) ? _correlated[column - FirstScalar].ScalarColumnIndex : 0]);
 
         // Follows the columns down to what computes them. The optimizer moves a filter below a projection, so
         // the projections on both sides of it fuse. Nothing fuses across another node; a CTE or view
@@ -337,7 +339,10 @@ internal static class ScalarPredicatePushdown
                 var type = layer.Schema[column].Type;
                 if (byScalar.TryGetValue(column, out var predicate))
                 {
-                    layer = layer with { Subquery = Project(layer, predicate), EmptyValue = EmptyValue(layer, predicate) };
+                    var empty = EmptyValue(layer, predicate);
+                    layer = layer.Value is { } value
+                        ? layer with { Value = Substitute(predicate, _ => value), EmptyValue = empty }
+                        : layer with { Subquery = Project(layer, predicate), EmptyValue = empty };
                     type = predicate.Type.WithNullable(true);
                     replacements[predicate] = Reader(predicate, column);
                 }

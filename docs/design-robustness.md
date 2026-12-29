@@ -316,7 +316,8 @@ about finding those failures before users do.
     and on W. A -0.0 divisor now divides as +0.0 (`SqlCasts.CanonicalZero`, both expression
     compilers), giving up IEEE's signed infinities; Feldera's `fp_div` and DuckDB keep them (the
     DuckDB dialect's `double-division-zero` rewrite). The double family now also divides by `x`
-    directly, not only by `NULLIF(y, 0)`, so the nightly reaches it.
+    directly, not only by `NULLIF(y, 0)`, so the nightly reaches it. `POWER` with a negative odd
+    exponent told the two zeros apart as well, and takes -0.0 as 0.0 too.
   - *Not done yet in Phase 1:* the Feldera reference (proposed below). (sqllogictest and
     scheduled mutation testing: done, below.)
 

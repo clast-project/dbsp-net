@@ -33,22 +33,49 @@ internal static class BlockWriter
 
     public static TraceBlock Write(BlockSchema schema, StructuralRow[] keys, StructuralRow[] values, long[] weights, int[] hashes, int n)
     {
-        var keyKinds = schema.KeyKinds;
-        var valueKinds = schema.ValueKinds;
-        var columns = keyKinds.Length + valueKinds.Length + 2;
         var t = Core.Operators.Stateful.Blocks.BlockTraceProfile.Now();
+        var layout = Measure(schema, keys, values, n);
+        if (Core.Operators.Stateful.Blocks.BlockTraceProfile.Enabled)
+        {
+            Core.Operators.Stateful.Blocks.BlockTraceProfile.Section(0, t, n);
+            t = Core.Operators.Stateful.Blocks.BlockTraceProfile.Now();
+        }
+
+        var message = new byte[layout.Length];
+        if (Core.Operators.Stateful.Blocks.BlockTraceProfile.Enabled)
+        {
+            Core.Operators.Stateful.Blocks.BlockTraceProfile.Section(1, t, message.Length);
+            t = Core.Operators.Stateful.Blocks.BlockTraceProfile.Now();
+        }
+
+        WriteTo(message, schema, layout, keys, values, weights, hashes);
+        if (Core.Operators.Stateful.Blocks.BlockTraceProfile.Enabled)
+        {
+            Core.Operators.Stateful.Blocks.BlockTraceProfile.Section(2, t, layout.Columns);
+        }
+
+        layout.Rebase(layout.BodyStart);
+
+        // Value hashes for group lookups (§3.5): free here, each row caches its hash.
+        var valueHashes = new int[n];
+        for (var i = 0; i < n; i++)
+        {
+            valueHashes[i] = values[i].GetHashCode();
+        }
+
+        return new TraceBlock(schema, message, n, layout.Validity, layout.ValueAt, layout.DataAt, valueHashes);
+    }
+
+    /// <summary>The layout of a block of the first <paramref name="n"/> rows: <see cref="WriteTo"/> writes it.</summary>
+    /// <param name="values">Not read when the schema has no value columns.</param>
+    internal static BlockLayout Measure(BlockSchema schema, StructuralRow[] keys, StructuralRow[] values, int n)
+    {
+        var columns = schema.HashColumn + 1;
         var nulls = new int[columns];
         var heap = new long[columns];
-        var bufferCount = 0;
-        for (var c = 0; c < columns; c++)
+        for (var c = 0; c < schema.WeightColumn; c++)
         {
             var kind = KindOf(schema, c);
-            bufferCount += kind == CellKind.Utf8 ? 3 : 2;
-            if (c >= schema.WeightColumn)
-            {
-                continue;
-            }
-
             var (rows, column) = Source(schema, keys, values, c);
             for (var i = 0; i < n; i++)
             {
@@ -64,107 +91,35 @@ internal static class BlockWriter
             }
         }
 
-        // Body layout: each buffer 8-byte aligned.
-        var buffers = new (long Offset, long Length)[bufferCount];
-        var validity = new int[columns];
-        var valueAt = new int[columns];
-        var dataAt = new int[columns];
-        long body = 0;
-        var b = 0;
-        (long, long) Next(long length)
-        {
-            var at = body;
-            body += Pad8(length);
-            return (at, length);
-        }
+        return BlockLayout.Of(schema, n, nulls, heap);
+    }
 
-        for (var c = 0; c < columns; c++)
+    /// <summary>Write the block <see cref="Measure"/> laid out into <paramref name="message"/>: exactly
+    /// <see cref="BlockLayout.Length"/> bytes, all zero (bitmaps are or-ed in; a NULL's slot and the padding are not
+    /// written).</summary>
+    internal static void WriteTo(
+        Span<byte> message, BlockSchema schema, in BlockLayout layout, StructuralRow[] keys, StructuralRow[] values, long[] weights, int[] hashes)
+    {
+        var n = layout.N;
+        layout.WriteHead(message);
+        var body = message[layout.BodyStart..];
+        for (var c = 0; c < layout.Columns && n > 0; c++)
         {
-            var kind = KindOf(schema, c);
-            buffers[b] = Next(nulls[c] > 0 ? (n + 7) / 8 : 0);
-            validity[c] = nulls[c] > 0 ? (int)buffers[b].Offset : -1;
-            b++;
-            buffers[b] = Next(kind switch
-            {
-                CellKind.Bool => (n + 7) / 8,
-                CellKind.Utf8 => (n + 1) * 4L,
-                _ => (long)Width(kind) * n,
-            });
-            valueAt[c] = n == 0 ? -1 : (int)buffers[b].Offset;
-            b++;
-            if (kind == CellKind.Utf8)
-            {
-                buffers[b] = Next(heap[c]);
-                dataAt[c] = heap[c] > 0 ? (int)buffers[b].Offset : -1;
-                b++;
-            }
-            else
-            {
-                dataAt[c] = -1;
-            }
-        }
-
-        var buffersVector = NodesVector + 4 + (16 * columns) + 4; // the buffers vector's uint32 length
-        var metadata = (int)Pad8(buffersVector + 4 + (16 * bufferCount));
-        var bodyStart = Prefix + metadata;
-        if (Core.Operators.Stateful.Blocks.BlockTraceProfile.Enabled)
-        {
-            Core.Operators.Stateful.Blocks.BlockTraceProfile.Section(0, t, n);
-            t = Core.Operators.Stateful.Blocks.BlockTraceProfile.Now();
-        }
-
-        var message = new byte[checked(bodyStart + body)];
-        if (Core.Operators.Stateful.Blocks.BlockTraceProfile.Enabled)
-        {
-            Core.Operators.Stateful.Blocks.BlockTraceProfile.Section(1, t, message.Length);
-            t = Core.Operators.Stateful.Blocks.BlockTraceProfile.Now();
-        }
-
-        var span = message.AsSpan();
-        BinaryPrimitives.WriteUInt32LittleEndian(span, 0xFFFFFFFF);
-        BinaryPrimitives.WriteInt32LittleEndian(span[4..], metadata);
-        WriteHeader(span.Slice(Prefix, metadata), n, nulls, buffers, buffersVector, body);
-
-        var bodySpan = span[bodyStart..];
-        for (var c = 0; c < columns && n > 0; c++)
-        {
-            var kind = KindOf(schema, c);
             if (c == schema.WeightColumn)
             {
-                MemoryMarshal.AsBytes(weights.AsSpan(0, n)).CopyTo(bodySpan[valueAt[c]..]);
+                MemoryMarshal.AsBytes(weights.AsSpan(0, n)).CopyTo(body[layout.ValueAt[c]..]);
                 continue;
             }
 
             if (c == schema.HashColumn)
             {
-                MemoryMarshal.AsBytes(hashes.AsSpan(0, n)).CopyTo(bodySpan[valueAt[c]..]);
+                MemoryMarshal.AsBytes(hashes.AsSpan(0, n)).CopyTo(body[layout.ValueAt[c]..]);
                 continue;
             }
 
             var (rows, column) = Source(schema, keys, values, c);
-            WriteColumn(bodySpan, kind, rows, column, n, validity[c], valueAt[c], dataAt[c]);
+            WriteColumn(body, KindOf(schema, c), rows, column, n, layout.Validity[c], layout.ValueAt[c], layout.DataAt[c]);
         }
-
-        if (Core.Operators.Stateful.Blocks.BlockTraceProfile.Enabled)
-        {
-            Core.Operators.Stateful.Blocks.BlockTraceProfile.Section(2, t, columns);
-        }
-
-        for (var c = 0; c < columns; c++)
-        {
-            validity[c] = validity[c] < 0 ? -1 : validity[c] + bodyStart;
-            valueAt[c] = valueAt[c] < 0 ? -1 : valueAt[c] + bodyStart;
-            dataAt[c] = dataAt[c] < 0 ? -1 : dataAt[c] + bodyStart;
-        }
-
-        // Value hashes for group lookups (§3.5): free here, each row caches its hash.
-        var valueHashes = new int[n];
-        for (var i = 0; i < n; i++)
-        {
-            valueHashes[i] = values[i].GetHashCode();
-        }
-
-        return new TraceBlock(schema, message, n, validity, valueAt, dataAt, valueHashes);
     }
 
     /// <summary>
@@ -176,7 +131,7 @@ internal static class BlockWriter
     /// </summary>
     public static TraceBlock Concat(BlockSchema schema, IReadOnlyList<TraceBlock> parts)
     {
-        var layout = ConcatLayout.Of(schema, parts);
+        var layout = BlockLayout.Of(schema, parts);
         var (columns, n, validity, valueAt, dataAt) = (layout.Columns, layout.N, layout.Validity, layout.ValueAt, layout.DataAt);
         var bodyStart = layout.BodyStart;
         var message = new byte[checked(bodyStart + layout.Body)];
@@ -286,7 +241,7 @@ internal static class BlockWriter
     public static async ValueTask<long> ConcatToAsync(
         BlockSchema schema, IReadOnlyList<TraceBlock> parts, Core.IO.ISequentialFile file, CancellationToken cancellationToken)
     {
-        var layout = ConcatLayout.Of(schema, parts);
+        var layout = BlockLayout.Of(schema, parts);
         var n = layout.N;
         var head = new byte[layout.BodyStart];
         layout.WriteHead(head);
@@ -428,24 +383,41 @@ internal static class BlockWriter
     private static int Offset(TraceBlock part, int column, int i) =>
         BinaryPrimitives.ReadInt32LittleEndian(part.Bytes.AsSpan(part.ValuesAt(column) + (i * 4)));
 
-    /// <summary>Where each buffer of <see cref="Concat"/>'s message goes, from the parts alone.</summary>
-    private sealed class ConcatLayout
+    /// <summary>Where each buffer of a block's message goes. It depends on the schema, the entry count, each column's NULL
+    /// count and each string column's bytes alone, so whoever knows those can say what a block's header must be.</summary>
+    internal struct BlockLayout
     {
         public int Columns, N, Metadata, BuffersVector;
         public long Body;
-        public int[] Nulls = [], Validity = [], ValueAt = [], DataAt = [];
-        public (long Offset, long Length)[] Buffers = [];
+        public int[] Nulls;
+        public long[] Heap; // each string column's bytes
+        public int[] Validity, ValueAt, DataAt; // offsets from the body's start (−1: absent)
+        public (long Offset, long Length)[] Buffers;
 
-        public int BodyStart => Prefix + Metadata;
+        public readonly int BodyStart => Prefix + Metadata;
 
-        public void WriteHead(Span<byte> span)
+        /// <summary>The whole message's length.</summary>
+        public readonly long Length => BodyStart + Body;
+
+        public readonly void WriteHead(Span<byte> span)
         {
             BinaryPrimitives.WriteUInt32LittleEndian(span, 0xFFFFFFFF);
             BinaryPrimitives.WriteInt32LittleEndian(span[4..], Metadata);
             WriteHeader(span.Slice(Prefix, Metadata), N, Nulls, Buffers, BuffersVector, Body);
         }
 
-        public static ConcatLayout Of(BlockSchema schema, IReadOnlyList<TraceBlock> parts)
+        /// <summary>Move the offsets by <paramref name="start"/>, where the body is in the block's array.</summary>
+        public readonly void Rebase(int start)
+        {
+            for (var c = 0; c < Columns; c++)
+            {
+                Validity[c] = Validity[c] < 0 ? -1 : Validity[c] + start;
+                ValueAt[c] = ValueAt[c] < 0 ? -1 : ValueAt[c] + start;
+                DataAt[c] = DataAt[c] < 0 ? -1 : DataAt[c] + start;
+            }
+        }
+
+        public static BlockLayout Of(BlockSchema schema, IReadOnlyList<TraceBlock> parts)
         {
             var columns = schema.HashColumn + 1;
             var n = 0;
@@ -456,11 +428,9 @@ internal static class BlockWriter
 
             var nulls = new int[columns];
             var heap = new long[columns];
-            var bufferCount = 0;
             for (var c = 0; c < columns; c++)
             {
                 var kind = KindOf(schema, c);
-                bufferCount += kind == CellKind.Utf8 ? 3 : 2;
                 foreach (var part in parts)
                 {
                     var v = part.ValidityAt(c);
@@ -479,6 +449,21 @@ internal static class BlockWriter
                 }
             }
 
+            return Of(schema, n, nulls, heap);
+        }
+
+        /// <summary>The layout of <paramref name="n"/> entries with <paramref name="nulls"/> NULLs and
+        /// <paramref name="heap"/> string bytes in each column.</summary>
+        public static BlockLayout Of(BlockSchema schema, int n, int[] nulls, long[] heap)
+        {
+            var columns = nulls.Length;
+            var bufferCount = 2 * columns;
+            for (var c = 0; c < columns; c++)
+            {
+                bufferCount += KindOf(schema, c) == CellKind.Utf8 ? 1 : 0;
+            }
+
+            // Body layout: each buffer 8-byte aligned.
             var buffers = new (long Offset, long Length)[bufferCount];
             var validity = new int[columns];
             var valueAt = new int[columns];
@@ -495,13 +480,13 @@ internal static class BlockWriter
             for (var c = 0; c < columns; c++)
             {
                 var kind = KindOf(schema, c);
-                buffers[b] = Next(nulls[c] > 0 ? (n + 7) / 8 : 0);
+                buffers[b] = Next(nulls[c] > 0 ? (n + 7L) / 8 : 0);
                 validity[c] = nulls[c] > 0 ? (int)buffers[b].Offset : -1;
                 b++;
                 buffers[b] = Next(kind switch
                 {
-                    CellKind.Bool => (n + 7) / 8,
-                    CellKind.Utf8 => (n + 1) * 4L,
+                    CellKind.Bool => (n + 7L) / 8,
+                    CellKind.Utf8 => (n + 1L) * 4,
                     _ => (long)Width(kind) * n,
                 });
                 valueAt[c] = n == 0 ? -1 : (int)buffers[b].Offset;
@@ -518,19 +503,20 @@ internal static class BlockWriter
                 }
             }
 
-            var buffersVector = NodesVector + 4 + (16 * columns) + 4;
-            return new ConcatLayout
+            var buffersVector = BuffersAt(columns);
+            return new BlockLayout
             {
                 Columns = columns,
                 N = n,
                 Nulls = nulls,
+                Heap = heap,
                 Buffers = buffers,
                 Validity = validity,
                 ValueAt = valueAt,
                 DataAt = dataAt,
                 Body = body,
                 BuffersVector = buffersVector,
-                Metadata = (int)Pad8(buffersVector + 4 + (16 * bufferCount)),
+                Metadata = HeadBytes(columns, bufferCount) - Prefix,
             };
         }
     }
@@ -730,11 +716,26 @@ internal static class BlockWriter
         return new TraceBlock(schema, message, n, validity, valueAt, dataAt, valueHashes);
     }
 
-    private static CellKind KindOf(BlockSchema schema, int c) =>
+    internal static CellKind KindOf(BlockSchema schema, int c) =>
         c < schema.KeyKinds.Length ? schema.KeyKinds[c]
         : c < schema.WeightColumn ? schema.ValueKinds[c - schema.KeyKinds.Length]
         : c == schema.WeightColumn ? CellKind.Int64
         : CellKind.Int32;
+
+    // Where the buffers vector's uint32 length is in the metadata.
+    private static int BuffersAt(int columns) => NodesVector + 4 + (16 * columns) + 4;
+
+    /// <summary>The bytes before a block's body, for so many columns and buffers.</summary>
+    internal static int HeadBytes(int columns, int buffers) => Prefix + (int)Pad8(BuffersAt(columns) + 4 + (16 * buffers));
+
+    /// <summary>The NULL count <paramref name="message"/>'s header gives <paramref name="column"/>, if
+    /// <see cref="WriteHeader"/> wrote it.</summary>
+    internal static long NullCount(ReadOnlySpan<byte> message, int column) =>
+        BinaryPrimitives.ReadInt64LittleEndian(message[(Prefix + NodesVector + 12 + (column * 16))..]);
+
+    /// <summary>As <see cref="NullCount"/>, the length of the message's <paramref name="buffer"/>-th buffer.</summary>
+    internal static long BufferLength(ReadOnlySpan<byte> message, int columns, int buffer) =>
+        BinaryPrimitives.ReadInt64LittleEndian(message[(Prefix + BuffersAt(columns) + 12 + (buffer * 16))..]);
 
     private static (StructuralRow[] Rows, int Column) Source(BlockSchema schema, StructuralRow[] keys, StructuralRow[] values, int c) =>
         c < schema.KeyKinds.Length ? (keys, c) : (values, c - schema.KeyKinds.Length);
