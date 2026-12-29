@@ -48,6 +48,11 @@ internal static class DeltaSpill
         new(format, Math.Max(1, (rows == 0 ? SpillSettings.ForcedChunkRows : (int)Math.Min(rows, int.MaxValue)) / Math.Max(1, parts)), alwaysBlocked, capacity,
             chunkBytes: 0, parts);
 
+    /// <summary>A builder whose result is always block backed: a spilled bucket rebuilt from another process's frames
+    /// (docs/design-distributed.md, D3), one of <paramref name="parts"/> held side by side.</summary>
+    internal static ZSetBuilder<StructuralRow, Z64> Blocked(ITraceBlockFormat format, int parts) =>
+        new(Store(format, SpillSettings.StepSpillRows ?? 0, alwaysBlocked: true, capacity: 0, parts));
+
     /// <summary>As <see cref="Rows"/> for a generic operator: plain unless the rows are structural.</summary>
     public static ZSetBuilder<TKey, TWeight> For<TKey, TWeight>(object? format, int capacity)
         where TKey : notnull
@@ -466,6 +471,30 @@ internal sealed class BlockedRows : ZSetExternalStore<StructuralRow, Z64>
 
     /// <summary>The block format of every run.</summary>
     internal ITraceBlockFormat Format => _format;
+
+    /// <summary>The entries of every run: more than <see cref="Count"/> when runs share a row.</summary>
+    internal long RunEntryCount => _parts.Sum(p => p.Trace.Runs.Sum(r => r.Blocks.Sum(b => (long)b.Count)));
+
+    /// <summary>Every run's entries as they are, oldest run first, not merged: a row several runs hold comes once from
+    /// each, its weights to be summed exactly by whoever reads them (#49). The caller keeps this set alive meanwhile: it
+    /// holds the runs' files.</summary>
+    internal IEnumerable<KeyValuePair<StructuralRow, long>> RunEntries()
+    {
+        foreach (var part in _parts)
+        {
+            for (var r = part.Trace.Runs.Count - 1; r >= 0; r--)
+            {
+                foreach (var block in part.Trace.Runs[r].Blocks)
+                {
+                    var body = block.Body;
+                    for (var i = 0; i < body.Count; i++)
+                    {
+                        yield return new(body.Key(i), body.Weight(i));
+                    }
+                }
+            }
+        }
+    }
 
     /// <summary>The sum of <paramref name="sets"/>, all of <paramref name="format"/>: the union of their
     /// runs, merged only when read (an exchange gathering spilled buckets, §5.35). No row is decoded.</summary>

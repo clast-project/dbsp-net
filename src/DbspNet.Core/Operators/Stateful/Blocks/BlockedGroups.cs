@@ -285,6 +285,30 @@ internal sealed class BlockedGroups : IndexedZSetExternalStore<StructuralRow, St
     /// <summary>The block format the runs are in.</summary>
     internal ITraceBlockFormat Format => _format;
 
+    /// <summary>The entries of every run: more than the set has when runs share a row.</summary>
+    internal long RunEntryCount => _parts.Sum(p => p.Trace.Runs.Sum(r => r.Blocks.Sum(b => (long)b.Count)));
+
+    /// <summary>Every run's entries as they are, oldest run first, not merged: a row several runs hold comes once from
+    /// each, its weights to be summed exactly by whoever reads them (#49). The caller keeps this set alive meanwhile: it
+    /// holds the runs' files.</summary>
+    internal IEnumerable<KeyValuePair<StructuralRow, long>> RunEntries()
+    {
+        foreach (var part in _parts)
+        {
+            for (var r = part.Trace.Runs.Count - 1; r >= 0; r--)
+            {
+                foreach (var block in part.Trace.Runs[r].Blocks)
+                {
+                    var body = block.Body;
+                    for (var i = 0; i < body.Count; i++)
+                    {
+                        yield return new(body.Value(i), body.Weight(i));
+                    }
+                }
+            }
+        }
+    }
+
     /// <summary>Entries across the runs (each run consolidated, runs not merged).</summary>
     internal long Entries => _entries;
 
@@ -886,11 +910,13 @@ internal static class DeltaSpillGroups
     }
 
     /// <summary>A builder whose result is always block backed (an exchange-index gather's managed
-    /// remainder, unioned with blocked buckets, §5.41).</summary>
-    internal static IndexedZSetBuilder<StructuralRow, StructuralRow, Z64> Blocked(ITraceBlockFormat format)
+    /// remainder, unioned with blocked buckets, §5.41; a bucket from another process), one of
+    /// <paramref name="parts"/> held side by side.</summary>
+    internal static IndexedZSetBuilder<StructuralRow, StructuralRow, Z64> Blocked(ITraceBlockFormat format, int parts = 1)
     {
+        parts = Math.Max(1, parts);
         var rows = SpillSettings.StepSpillRows ?? 0;
         var chunk = rows == 0 ? SpillSettings.ForcedChunkRows : (int)Math.Min(rows, int.MaxValue);
-        return new IndexedZSetBuilder<StructuralRow, StructuralRow, Z64>(new SpillingGroups(format, chunk, alwaysBlocked: true));
+        return new IndexedZSetBuilder<StructuralRow, StructuralRow, Z64>(new SpillingGroups(format, Math.Max(1, chunk / parts), alwaysBlocked: true, parts: parts));
     }
 }
