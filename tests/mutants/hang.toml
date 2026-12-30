@@ -380,6 +380,48 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
 timeout = 60
 
+# A failed worker that relieves the pressure at "done" is Running for a moment: only the pass after the check sees that.
+[[mutant]]
+id      = "hang-failed-read-after-the-passes"
+file    = "src/DbspNet.Core/Circuit/StepProgress.cs"
+find    = """
+        foreach (var w in workers)
+        {
+            if (w.Status is { } status && Volatile.Read(ref status[w.LocalIndex]) == WorkerProgress.Failed)
+            {
+                return null;
+            }
+        }
+
+        for (var i = 0; i < workers.Length; i++)
+        {
+            if (workers[i].LiveWait() is null || workers[i].Version != versions[i])
+            {
+                return null;
+            }
+        }
+"""
+replace = """
+        for (var i = 0; i < workers.Length; i++)
+        {
+            if (workers[i].LiveWait() is null || workers[i].Version != versions[i])
+            {
+                return null;
+            }
+        }
+
+        foreach (var w in workers)
+        {
+            if (w.Status is { } status && Volatile.Read(ref status[w.LocalIndex]) == WorkerProgress.Failed)
+            {
+                return null;
+            }
+        }
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
+expect  = "killed"
+timeout = 60
+
 [[mutant]]
 id      = "hang-stall-not-watched-after-first-hang"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
