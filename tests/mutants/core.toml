@@ -922,3 +922,61 @@ find    = "_r = await _resultCodec!.LoadAsync(reader, ResultFileName, cancellati
 replace = "_ = await _resultCodec!.LoadAsync(reader, ResultFileName, cancellationToken).ConfigureAwait(false);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.RecursiveCteSnapshotTests"
 expect  = "killed"
+
+# ---- #221: runs a checkpoint names again, and a window store's queue ----
+
+[[mutant]]
+id      = "managed-zset-chain-names-swept-runs"
+file    = "src/DbspNet.Persistence/Runs/RunCheckpoint.cs"
+find    = "session.Holds(prev) && prev.CanExtend(ctx.FileSystem, pending.Count, partitionOrder)"
+replace = "prev.CanExtend(ctx.FileSystem, pending.Count, partitionOrder)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LayoutSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "managed-indexed-chain-names-swept-runs"
+file    = "src/DbspNet.Persistence/Runs/RunCheckpoint.cs"
+find    = "session.Holds(prev) && prev.CanExtend(ctx.FileSystem, Entries(pending))"
+replace = "prev.CanExtend(ctx.FileSystem, Entries(pending))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LayoutSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "blocked-trace-names-swept-runs"
+file    = "src/DbspNet.Persistence/Blocks/BlockedTraceCheckpoint.cs"
+find    = " && session.Holds(p.Path)"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LayoutSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "block-set-names-swept-manifest"
+file    = "src/DbspNet.Persistence/Blocks/BlockedTraceCheckpoint.cs"
+find    = " && session.Holds(last.Item2)"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LayoutSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-queue-never-written-alone"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "_pending.Count - _small.Count > Math.Max(QueuedAlone, 2L * _small.Count)"
+replace = "_pending.Count < 0"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-queue-written-whatever-the-cache"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "Math.Max(QueuedAlone, 2L * _small.Count)"
+replace = "QueuedAlone - (2L * _small.Count)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-queue-written-still-counted"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
+find    = "Interlocked.Add(ref _cacheBytes, -bytes);"
+replace = "Interlocked.Add(ref _cacheBytes, -bytes * 0);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
+expect  = "killed"

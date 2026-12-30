@@ -731,6 +731,14 @@ still carries it (its unsynced runs are never referenced). After each prune, a s
 run no retained snapshot's `runs.txt` names. Re-shard writes self-contained runs (no session), so
 it needed no change.
 
+**What a checkpoint may name again** (#221). What a live state remembers of the last checkpoint is
+not enough to name its runs: a process that switches the layout (`StateLayout.Use`) can write a
+checkpoint in streams in between, which names none, so the sweep after it deletes them. A
+checkpoint in runs therefore lists `runs/` once when it begins, after the last cleanup is done, and
+names only files it finds there; a state whose files are gone writes a new base. This covers
+managed chains, a blocked trace's persisted runs, and a window store's unchanged block set
+(`LayoutSwitchTests`).
+
 **Verification.** `DBSPNET_RUNS_VERIFY=1` reads every chain back as it is written and throws if its
 sum differs from the state — a mutation the tracking misses fails at that checkpoint. The full
 suite passes three ways (runs off, runs on, runs on + verify: 2,893 each), and one SF=3 run with

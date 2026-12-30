@@ -937,10 +937,30 @@ internal sealed class OrderedPartitionStore
         }
     }
 
+    /// <summary>
+    /// So many partitions may be queued without being cached before the queue is written on its own. A
+    /// new partition's rows go straight to the record (§5.52); when it empties, only its deletions are
+    /// queued, and nothing touches it again to cancel them (issue #221).
+    /// </summary>
+    internal const int QueuedAlone = 1024;
+
+    // The queue into the record; the cache stays, and equals the record from here.
+    private void WriteQueue()
+    {
+        var bytes = _pending.Values.Sum(q => q.Bytes);
+        Flush();
+        Interlocked.Add(ref _cacheBytes, -bytes);
+    }
+
     /// <summary>The step's reads are done: past the write-back budget (§5.8), drop the cache into
     /// the record. Partitions touched again reload from it.</summary>
     public void EndTick()
     {
+        if (_cold is not null && _pending.Count - _small.Count > Math.Max(QueuedAlone, 2L * _small.Count))
+        {
+            WriteQueue();
+        }
+
         if (_cold is null || _writeBackBudget == long.MaxValue || Interlocked.Read(ref _cacheBytes) == 0)
         {
             return;

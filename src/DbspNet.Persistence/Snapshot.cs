@@ -124,7 +124,7 @@ public static class Snapshot
         var snapName = SnapDirName(tick, generation);
         var durable = DurableStore(fs);
 
-        var session = Runs.StateLayout.Runs ? new Runs.CheckpointSession() : null;
+        var session = await Runs.CheckpointSession.BeginAsync(fs, cancellationToken).ConfigureAwait(false);
         var (count, manifestChecksum) = await WriteDirAsync(circuit, fs, snapName, metadata, durable, cancellationToken, session).ConfigureAwait(false);
 
         // Commit. After this, the new snapshot is the latest; before, the

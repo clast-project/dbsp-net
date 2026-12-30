@@ -129,7 +129,7 @@ public static class ParallelReshard
         // With runs on, the rewrite writes run chains (base runs + a run index per worker), like a
         // checkpoint, so the restore after it is lazy and the next checkpoint extends the chains
         // (docs/design-durable-state.md §1f, increment 7). Otherwise, files as before.
-        var session = Runs.StateLayout.Runs ? new Runs.CheckpointSession() : null;
+        var session = await Runs.CheckpointSession.BeginAsync(fs, cancellationToken).ConfigureAwait(false);
 
         // Old files are read checked against their worker's manifest; new ones are recorded for the
         // new workers' manifests (docs/design-robustness.md, Phase 2).
