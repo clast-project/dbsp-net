@@ -82,7 +82,8 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
         IEqualityComparer<TKey>? partitionComparer = null,
         IZSetTraceCodec<TRow, Z64>? snapshotCodec = null,
         Blocks.ITraceBlockFormat? chunkFormat = null,
-        Blocks.ITraceBlockFormat? blockFormat = null)
+        Blocks.ITraceBlockFormat? blockFormat = null,
+        bool holdBlocks = true)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(output);
@@ -117,7 +118,7 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
                 partial: null,
                 coldFormat: blockFormat,
                 keyOf: row => S(_partitionOf(As<TRow>(row))));
-            _store = _newStore();
+            _store = holdBlocks ? _newStore() : null;
         }
     }
 
@@ -824,7 +825,11 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
             return; // the store's own files (§3g), adopted lazily
         }
 
-        var loaded = await _snapshotCodec.LoadAsync(reader, "trace.arrows", cancellationToken).ConfigureAwait(false);
+        // A store's files, for an operator that holds rows (blocks were on when it was saved).
+        var rows = _store is null && await ((IStoreSnapshot)this).ReadStoreRowsAsync(reader, cancellationToken).ConfigureAwait(false) is { } saved
+            ? (ZSet<TRow, Z64>)(object)saved
+            : null;
+        var loaded = rows ?? await _snapshotCodec.LoadAsync(reader, "trace.arrows", cancellationToken).ConfigureAwait(false);
         _parts.Clear();
         if (_store is not null)
         {
