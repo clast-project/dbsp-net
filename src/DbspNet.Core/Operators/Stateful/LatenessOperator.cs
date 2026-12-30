@@ -223,6 +223,9 @@ internal sealed class LatenessOperator<TRow> : IOperator, ISnapshotable, IIntros
             // Re-advance the frontier so the late-drop resumes consistently
             // with the GC'd downstream state restored alongside this op.
             _frontier.AdvanceTo(SaturatingSub(_maxSeen, _lateness));
+
+            // Every worker saved the same (global) maximum.
+            _frontier.Agree();
         }
     }
 

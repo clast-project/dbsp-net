@@ -42,9 +42,9 @@ public sealed class MutableFrontier : IFrontier
     public long Value { get; private set; } = long.MinValue;
 
     /// <summary>
-    /// The bound as every worker has it: <see cref="Value"/> as it stood after the last step, without what this worker's
-    /// shard has added in the running one. State of which every worker holds a copy is collected by this one, so that the
-    /// copies stay the same (a re-shard compares them).
+    /// The bound as every worker has it: <see cref="Value"/> as it stood after the last step, or as it was restored, without
+    /// what this worker's shard has added in the running step. State of which every worker holds a copy is collected by this
+    /// one, so that the copies stay the same (a re-shard compares them).
     /// </summary>
     internal IFrontier Agreed => _agreed;
 

@@ -927,7 +927,21 @@ expect  = "killed"
 [[mutant]]
 id      = "lateness-frontier-never-agreed"
 file    = "src/DbspNet.Core/Operators/Stateful/LatenessOperator.cs"
-find    = '''        _frontier.Agree();
+find    = '''
+        _frontier.Agree();
+    }
+'''
+replace = '''
+    }
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+# The first step after a restore then drops nothing, and copies that differed still do after it.
+[[mutant]]
+id      = "lateness-frontier-restored-not-agreed"
+file    = "src/DbspNet.Core/Operators/Stateful/LatenessOperator.cs"
+find    = '''            _frontier.Agree();
 '''
 replace = ''''''
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"

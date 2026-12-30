@@ -249,17 +249,12 @@ public class ReshardBroadcastJoinTests
     [InlineData("LEFT JOIN", 3, 5)]
     public async Task A_join_on_a_lateness_key_can_be_resharded_after_any_step(string join, int from, int to)
     {
-        string[] sql =
-        [
-            "CREATE TABLE l (ts BIGINT NOT NULL LATENESS 2, x INT)",
-            "CREATE TABLE m (ts BIGINT NOT NULL LATENESS 2, y INT)",
-            $"CREATE VIEW v AS SELECT l.ts, l.x, m.y FROM l {join} m ON l.ts = m.ts",
-        ];
+        var sql = LatenessSql(join);
         const int Steps = 12;
         var random = new Random(7);
         var feed = Enumerable.Range(0, Steps + 2).Select(step => Enumerable.Range(0, random.Next(4))
             .Select(_ => (Table: random.Next(2) == 0 ? "l" : "m", Row: new object?[] { (long)((2 * step) + random.Next(4)), random.Next(5) })).ToList()).ToList();
-        using var p = CompileLateness(from);
+        using var p = CompileLateness(join, from);
         var serial = SqlProgram.Compile(sql, Views);
         for (var step = 0; step < Steps; step++)
         {
@@ -271,7 +266,7 @@ public class ReshardBroadcastJoinTests
 
             var fs = new InMemoryTableFileSystem();
             await ParallelSnapshot.WriteAsync(p.Circuit, fs);
-            using var restored = CompileLateness(to);
+            using var restored = CompileLateness(join, to);
             Assert.Equal(from, await ParallelReshard.RewriteAsync(fs, restored));
             await ParallelSnapshot.ReadAsync(restored.Circuit, fs);
             var again = SqlProgram.Compile(sql, Views);
@@ -298,15 +293,107 @@ public class ReshardBroadcastJoinTests
             Assert.Equal(reached, Assert.Single(operators, o => o.MetricName.Contains("Join", StringComparison.Ordinal)).GcFrontier);
         }
 
-        ParallelCompiledProgram CompileLateness(int workers)
+        void Push(Action<string, object?[]> insert, int step) => feed[step].ForEach(e => insert(e.Table, e.Row));
+    }
+
+    /// <summary>
+    /// A checkpoint whose copies differ, as an earlier version could write it: worker 1 still holds the rows that worker 0
+    /// has dropped. A re-shard refuses it. Restored on as many workers, one step drops them on every worker, since the
+    /// restored frontier is one that all have, and the checkpoint after it can be re-sharded.
+    /// </summary>
+    [Theory]
+    [InlineData("JOIN", false)]
+    [InlineData("JOIN", true)]
+    [InlineData("LEFT JOIN", false)]
+    [InlineData("LEFT JOIN", true)]
+    public async Task A_checkpoint_whose_copies_differ_is_put_right_by_one_step(string join, bool newRows)
+    {
+        var serial = SqlProgram.Compile(LatenessSql(join), Views);
+        var states = new InMemoryTableFileSystem();
+        using (var producer = CompileLateness(join, 2))
         {
-            Assert.True(SqlProgram.TryCompileParallel(
-                sql, Views, workers, out var compiled, ArrowSqlSnapshotCodecs.Instance, new CompileOptions { BroadcastSmallDimensionJoins = true }));
-            Assert.Single(compiled!.ReshardSpecs.Values, IsBroadcastJoin);
-            return compiled;
+            Both(producer, 1);
+            Both(producer, 10);
+            await SaveOperators(producer, "before");
+            Both(producer, null);
+            await SaveOperators(producer, "after");
         }
 
-        void Push(Action<string, object?[]> insert, int step) => feed[step].ForEach(e => insert(e.Table, e.Row));
+        var fs = new InMemoryTableFileSystem();
+        using (var differing = CompileLateness(join, 2))
+        {
+            foreach (var (path, op) in States(differing))
+            {
+                var behind = path.StartsWith("1/", StringComparison.Ordinal) && op is IIntrospectable o && o.MetricName.Contains("Join", StringComparison.Ordinal);
+                await op.LoadAsync(new TableFileSystemSnapshotContext(states, (behind ? "before/" : "after/") + path));
+            }
+
+            await ParallelSnapshot.WriteAsync(differing.Circuit, fs);
+        }
+
+        using (var refused = CompileLateness(join, 3))
+        {
+            var ex = await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelReshard.RewriteAsync(fs, refused));
+            Assert.Contains("is stated replicated, but worker 1 holds 2 entries and worker 0 1", ex.Message, StringComparison.Ordinal);
+        }
+
+        using (var same = CompileLateness(join, 2))
+        {
+            await ParallelSnapshot.ReadAsync(same.Circuit, fs);
+            Both(same, newRows ? 11 : null);
+            await ParallelSnapshot.WriteAsync(same.Circuit, fs);
+        }
+
+        using var restored = CompileLateness(join, 3);
+        Assert.Equal(2, await ParallelReshard.RewriteAsync(fs, restored));
+        await ParallelSnapshot.ReadAsync(restored.Circuit, fs);
+        Both(restored, 10);
+        Both(restored, 14);
+        Both(restored, 13);
+
+        // One step of the serial program and of the parallel one, whose view then is the same.
+        void Both(ParallelCompiledProgram p, long? ts)
+        {
+            if (ts is { } at)
+            {
+                foreach (var table in new[] { "l", "m" })
+                {
+                    serial.Table(table).Insert(at, 1);
+                    p.Table(table).Insert(at, 1);
+                }
+            }
+
+            serial.Step();
+            p.Step();
+            Assert.Equal(Dump(serial.Outputs["v"].CurrentView, 3), Dump(p.Outputs["v"].CurrentView, 3));
+        }
+
+        async Task SaveOperators(ParallelCompiledProgram p, string name)
+        {
+            foreach (var (path, op) in States(p))
+            {
+                await op.SaveAsync(new TableFileSystemSnapshotContext(states, $"{name}/{path}"));
+            }
+        }
+
+        // The operators with state, by worker and place.
+        static IEnumerable<(string Path, ISnapshotable Op)> States(ParallelCompiledProgram p) =>
+            p.Circuit.Replicas.SelectMany((replica, worker) => replica.Operators.OfType<ISnapshotable>().Select((op, i) => ($"{worker}/{i}", op)));
+    }
+
+    private static string[] LatenessSql(string join) =>
+    [
+        "CREATE TABLE l (ts BIGINT NOT NULL LATENESS 2, x INT)",
+        "CREATE TABLE m (ts BIGINT NOT NULL LATENESS 2, y INT)",
+        $"CREATE VIEW v AS SELECT l.ts, l.x, m.y FROM l {join} m ON l.ts = m.ts",
+    ];
+
+    private static ParallelCompiledProgram CompileLateness(string join, int workers)
+    {
+        Assert.True(SqlProgram.TryCompileParallel(
+            LatenessSql(join), Views, workers, out var compiled, ArrowSqlSnapshotCodecs.Instance, new CompileOptions { BroadcastSmallDimensionJoins = true }));
+        Assert.Single(compiled!.ReshardSpecs.Values, IsBroadcastJoin);
+        return compiled;
     }
 
     /// <summary>A snapshot re-sharded before the fix, its left rows spread anywhere, is refused at its next
