@@ -43,25 +43,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each suite in two parts whose filters complement each other: ClusterProgramTests, one class of about 25 cases that
-        # each run a 26-view program twice, takes as long under forced spill as a large part of all others together.
+        # Each suite in two parts whose filters complement each other. ClusterProgramTests and CodecExchangeProgramTests run a
+        # 26-view program twice in each case, which takes minutes under forced spill: with them, a suite took 90 minutes.
         # min-seconds: a part under it means the env did not apply.
         include:
           - suite: forced
             pressure: ""
-            tests: "FullyQualifiedName!~.ClusterProgramTests."
+            tests: "FullyQualifiedName!~.ClusterProgramTests.&FullyQualifiedName!~.CodecExchangeProgramTests."
             min-seconds: 540
-          - suite: forced-cluster
+          - suite: forced-programs
             pressure: ""
-            tests: "FullyQualifiedName~.ClusterProgramTests."
+            tests: "(FullyQualifiedName~.ClusterProgramTests.|FullyQualifiedName~.CodecExchangeProgramTests.)"
             min-seconds: 120
           - suite: forced-critical
             pressure: critical
-            tests: "FullyQualifiedName!~.ClusterProgramTests."
+            tests: "FullyQualifiedName!~.ClusterProgramTests.&FullyQualifiedName!~.CodecExchangeProgramTests."
             min-seconds: 540
-          - suite: forced-critical-cluster
+          - suite: forced-critical-programs
             pressure: critical
-            tests: "FullyQualifiedName~.ClusterProgramTests."
+            tests: "(FullyQualifiedName~.ClusterProgramTests.|FullyQualifiedName~.CodecExchangeProgramTests.)"
             min-seconds: 120
     env:
       DBSPNET_RUN_SPAN_BLOCK_BYTES: "8192"
@@ -730,6 +730,6 @@ jobs:
             [ -d "$d" ] || continue
             d=${d%/}
             label=${d#results/}
-            dirs+=("${label#nightly-}=$d")  # forced[-critical][-cluster], exchange-codec, random-programs-<arch>-shard<k>, corruption-<arch>, crash-loops-<arch>-shard<k>, sqllogictest-<arch>, quarantined-<arch>
+            dirs+=("${label#nightly-}=$d")  # forced[-critical][-programs], exchange-codec, random-programs-<arch>-shard<k>, corruption-<arch>, crash-loops-<arch>-shard<k>, sqllogictest-<arch>, quarantined-<arch>
           done
           python3 scripts/ci/report_test_failures.py --file-issues "${dirs[@]}"
