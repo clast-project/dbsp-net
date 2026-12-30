@@ -500,6 +500,30 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
             Count(destination, rows);
         }
 
+        internal override void Multicast(ReadOnlySpan<int> destinations, TBatch batch, long rows)
+        {
+            Begin();
+            var remote = new List<int>();
+            foreach (var j in destinations)
+            {
+                if (_exchange._shape.LocalIndexOf(j) is >= 0 and var local)
+                {
+                    FileLocally(local, new Item(batch), completes: false);
+                }
+                else
+                {
+                    remote.Add(j);
+                }
+
+                Count(j, rows);
+            }
+
+            if (remote.Count > 0)
+            {
+                _codec.Codec.Encode(batch, rows, frame => SendFrame(frame, remote));
+            }
+        }
+
         internal override void Broadcast(TBatch batch, long rows)
         {
             Begin();
@@ -693,7 +717,7 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
             {
                 if (group >= 0)
                 {
-                    SendTo(group);
+                    SendTo(frame, group, destination, completes);
                     return;
                 }
 
@@ -701,7 +725,7 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
                 {
                     if (g != _group.Group)
                     {
-                        SendTo(g);
+                        SendTo(frame, g, destination, completes);
                     }
                 }
             }
@@ -709,13 +733,40 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
             {
                 _group.Return(frame);
             }
+        }
 
-            void SendTo(int g)
+        // To some workers of other groups. A group of which every worker is named gets the frame once, as in a broadcast; any
+        // other gets it once for each worker named. Owns the frame.
+        private void SendFrame(ExchangeFrame frame, List<int> destinations)
+        {
+            _group.Hold();
+            try
             {
-                var message = new GroupMessage(_group.Incarnation, _group.Tick, _exchange.Id, Worker.GlobalId, destination, _positions[g], completes);
-                _positions[g] = checked(_positions[g] + 1);
-                _group.Send(g, message, frame);
+                foreach (var named in destinations.GroupBy(_group.Placement.GroupOf))
+                {
+                    if (named.Count() == _group.Placement.WorkersOf(named.Key).Length)
+                    {
+                        SendTo(frame, named.Key, GroupMessage.WholeGroup);
+                        continue;
+                    }
+
+                    foreach (var j in named)
+                    {
+                        SendTo(frame, named.Key, j);
+                    }
+                }
             }
+            finally
+            {
+                _group.Return(frame);
+            }
+        }
+
+        private void SendTo(ExchangeFrame frame, int group, int destination, bool completes = false)
+        {
+            var message = new GroupMessage(_group.Incarnation, _group.Tick, _exchange.Id, Worker.GlobalId, destination, _positions[group], completes);
+            _positions[group] = checked(_positions[group] + 1);
+            _group.Send(group, message, frame);
         }
 
         private void Begin()

@@ -259,11 +259,17 @@ find    = '''
             finally
             {
                 _group.Return(frame);
-            }'''
+            }
+        }
+
+        // To some workers of other groups.'''
 replace = '''
             finally
             {
-            }'''
+            }
+        }
+
+        // To some workers of other groups.'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
@@ -774,6 +780,58 @@ id      = "message-completes-unchecked"
 file    = "src/DbspNet.Core/Circuit/GroupTransport.cs"
 find    = '''completes is not (0 or 1))'''
 replace = '''completes < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+# A batch for some of a group reaches all of it.
+id      = "group-multicast-to-the-whole-group"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (named.Count() == _group.Placement.WorkersOf(named.Key).Length)'''
+replace = '''if (named.Any())'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+# A group named whole gets the frame once for each of its workers.
+id      = "group-multicast-never-shared"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (named.Count() == _group.Placement.WorkersOf(named.Key).Length)'''
+replace = '''if (named.Count() < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+# Where the pairs of a subquery are placed is not compared.
+id      = "agree-without-gathered-pairs"
+file    = "src/DbspNet.Sql/Compiler/CompileSettings.cs"
+find    = '''(nameof(o.GatherSubqueryPairs), o.GatherSubqueryPairs),'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-frame-kept-after-multicast"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''
+            finally
+            {
+                _group.Return(frame);
+            }
+        }
+
+        private void SendTo('''
+replace = '''
+            finally
+            {
+            }
+        }
+
+        private void SendTo('''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60

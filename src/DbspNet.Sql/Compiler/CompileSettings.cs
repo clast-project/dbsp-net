@@ -99,6 +99,7 @@ internal static class CompileSettings
         (nameof(o.CoalesceJoinExchange), o.CoalesceJoinExchange),
         (nameof(o.BroadcastSmallDimensionJoins), o.BroadcastSmallDimensionJoins),
         (nameof(o.BroadcastMaxRows), o.BroadcastMaxRows),
+        (nameof(o.GatherSubqueryPairs), o.GatherSubqueryPairs),
         (nameof(o.RelationRowCounts), o.RelationRowCounts is { } counts
             ? string.Join(", ", counts.OrderBy(static c => c.Key, StringComparer.Ordinal).Select(static c => $"{c.Key}={Text(c.Value)}"))
             : null),

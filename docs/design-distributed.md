@@ -256,7 +256,8 @@ order, as `LocalExchange` does, so the two can be compared bit for bit; a test o
 
 **Built: the backend between groups** (`GroupExchange`, 2026-12-29; §6.5, "Groups of a cluster"). Workers of one group hand over objects;
 a batch for another group is encoded on the sender's thread and decoded on the receiver's. A broadcast is encoded once in all and sent
-once to each group, whose workers share the frame and each decode a batch of their own. The port and its rules did not change.
+once to each group, whose workers share the frame and each decode a batch of their own. A multicast is encoded once too, and goes once to a
+group of which every worker is named; to another it goes once for each worker named, since a message names one worker or all. The port and its rules did not change.
 
 ### D5. Flow control and memory for exchanges in flight
 
@@ -1445,7 +1446,7 @@ Every group checks every pushed row, so all count the same ingest errors, and ea
 *The harness* (test code: `SimulatedCluster`, `InMemoryNetwork`). A driver thread per group; the network copies header and frame, and nothing else crosses. When a group fails,
 every other is aborted with its reason, also one that had finished the tick. After every tick no frame may be held.
 
-*What is checked.* The 24-view program above, in its seven layouts and seven placements at W = 2, 3 and 4 (one worker per group, uneven, interleaved, one group): each worker's delta and view equals the
+*What is checked.* The 26-view program above, in its seven layouts and seven placements at W = 2, 3 and 4 (one worker per group, uneven, interleaved, one group): each worker's delta and view equals the
 whole circuit's after every tick, in the same order. With sources in a random order the rows are the same as sets. Random programs of every family run in a random placement, half of
 them with random source orders, against the serial program and the batch oracle. Each kind of plan difference alone is refused and named. Each impossible message, a failed
 link, and an operator that fails in any group fail every group, with the reason, and leave no thread, frame or spill file.
@@ -1456,7 +1457,7 @@ has the same digests, and B/ev within 0.2%; q3 and q4 at W=4, in processes of th
 runs per arm, native macOS) has a median drain of 6.74 s on main and 6.68 s with the change (ranges 6.51–6.99 and 6.61–6.97), and allocates 30.13 GiB on both.
 The default, forced, forced+critical and codec suites pass, and the codec with forced spill. The random programs at nightly size found one bug: the receive thread moved a source's
 position on after it had filed the message, by when the tick could be over. The new tests add about 13 seconds of test time to the default suite, and the nightly `random-programs` job gains a fifth shard, for the random programs of a cluster (a minute on the M4; it took shard 1 past 25 minutes on the runners).
-Each `bounded-memory` job gains about 15 minutes of test time, all in one test class: under forced spill the 24-view program takes about a minute a case.
+Each `bounded-memory` job gains about 15 minutes of test time, all in one test class: under forced spill the 26-view program takes about a minute a case.
 The mutants are in `tests/mutants/cluster.toml`.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150

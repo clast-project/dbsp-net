@@ -126,6 +126,7 @@ public class ClusterTests
                 p.Send((me + 1) % W, Rows(me, tick), 2);
                 p.Send((me + 1) % W, Rows(me + 10), 1);
                 p.Broadcast(Rows(me + 20, 1, 2), 3);
+                p.Multicast([.. Enumerable.Range(0, W).Where(j => j != (me + 1) % W)], Rows(me + 30), 1);
                 p.Complete(metadata[me]);
             }
 
@@ -141,10 +142,10 @@ public class ClusterTests
                 var from = (me + W - 1) % W;
                 Assert.Equal(
                     Enumerable.Range(0, W).SelectMany(s => (string[])
-                        [.. s == from ? [$"{s}x{s - 5},{tick}x{tick - 5}", $"{s + 10}x{s + 5}"] : Array.Empty<string>(), $"{s + 20}x{s + 15},1x-4,2x-3"],
+                        [.. s == from ? [$"{s}x{s - 5},{tick}x{tick - 5}", $"{s + 10}x{s + 5}"] : Array.Empty<string>(), $"{s + 20}x{s + 15},1x-4,2x-3", .. s == from ? Array.Empty<string>() : [$"{s + 30}x{s + 25}"]],
                         (s, rows) => (s, rows)),
                     got);
-                Assert.Equal((3 * W) + 3, p.ReceivedRows);
+                Assert.Equal((3 * W) + 3 + (W - 1), p.ReceivedRows);
                 Assert.All(Enumerable.Range(0, W), s => Assert.Equal(metadata[s], p.Metadata(s)));
             }
 
@@ -170,6 +171,31 @@ public class ClusterTests
             return batch;
         }).ToArray();
         Assert.Equal(6, batches.Distinct(ReferenceEqualityComparer.Instance).Count());
+    }
+
+    /// <summary>A batch for some workers goes once to a group whose workers are all among them, once for each to another, and to
+    /// nobody else.</summary>
+    [Fact]
+    public void AMulticast_GoesToTheWorkersItNames()
+    {
+        using var ports = new Ports("0 6|1 2 3|4 5|7 8");
+        ports.All[0].Multicast([0, 1, 3, 4, 5], Rows(7, 8), 2);
+        Assert.Equal((3L, 1L), (ports.Network.Messages, ports.Network.Broadcasts));
+        Array.ForEach(ports.All, p => p.Complete());
+        foreach (var p in ports.All)
+        {
+            var named = p.Worker.GlobalId is 0 or 1 or 3 or 4 or 5;
+            Assert.Equal(named, p.Receive(out var source, out var batch));
+            if (named)
+            {
+                Assert.Equal((0, "7x2,8x3"), (source, Text(batch)));
+                Assert.False(p.Receive(out _, out _));
+            }
+
+            Assert.Equal(named ? 2 : 0, p.ReceivedRows);
+        }
+
+        Assert.Empty(ports.Failures);
     }
 
     [Fact]
