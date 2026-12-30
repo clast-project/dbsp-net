@@ -135,7 +135,7 @@ internal sealed class ClusterProgramEngine(SimulatedCluster cluster, Func<Simula
         {
             cluster.Step();
         }
-        catch (Exception e) when (restart is not null && cluster.Network.Failing && e is DbspHangException or GroupCrashedException)
+        catch (Exception e) when (restart is not null && cluster.Incarnation == 1 && Injected(e))
         {
             if (!cluster.Programs.All(p => p.Circuit.Fault is not null))
             {
@@ -151,6 +151,14 @@ internal sealed class ClusterProgramEngine(SimulatedCluster cluster, Func<Simula
             }
         }
     }
+
+    // The failure that the network's fault must lead to. Any other, or one in the next life, which has none, is a bug.
+    private bool Injected(Exception e) => e switch
+    {
+        GroupCrashedException => Interlocked.Read(ref cluster.Network.Crashes) > 0,
+        DbspHangException => Interlocked.Read(ref cluster.Network.Lost) > 0 && e.Message.Contains(" was lost: ", StringComparison.Ordinal),
+        _ => false,
+    };
 
     public SortedDictionary<string, long> View(string view) => Cells.Canonical(cluster.CurrentView(view));
 
