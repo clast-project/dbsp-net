@@ -107,7 +107,7 @@ thread. Each needs a replacement, or an explicit "stays local" ruling.
 | coupling | what it does today | what distribution needs |
 |---|---|---|
 | `ExchangeCoordinator<T>` | W×W mailbox of object references plus one `Barrier`. `Publish` writes a row, `Wait` rendezvouses, `Read` peeks (used for sizing in `ExchangeOp`, `ExchangeStepOp`, `BroadcastExchangeOp`), `Take` clears the cell so a bucket dies at once (bounded-memory §4: 4.2 GB). | Delivery with explicit per-source completion; sizes carried in the completion message instead of a peek; ownership rules for received batches. |
-| Six exchange operators | `ExchangeOp`, `ExchangeStepOp`, `ExchangeIndexOp`, `ExchangeIndexStepOp`, `ExchangeIndexJoinOp` (sends a pair of buckets), `BroadcastExchangeOp`. | One contract covering all six, including paired payloads and broadcast. |
+| Seven exchange operators | `ExchangeOp`, `ExchangeStepOp`, `ExchangeIndexOp`, `ExchangeIndexStepOp`, `ExchangeIndexJoinOp` (sends a pair of buckets), `BroadcastExchangeOp`, `GridExchangeOp` (one bucket to every worker of a grid line). | One contract covering all seven, including paired payloads, broadcast and a bucket for some of the workers. |
 | Raw `Rendezvous<T>()` | `CircuitBuilder.Rendezvous` hands an operator a bare coordinator. `RangeRankOp` uses three per instance: a sizes all-gather, a samples gather, and a routing exchange (bounded-memory §5.50). Also `GlobalRankStandIn` in benchmarks. | These are collectives with arbitrary payloads (`List<StructuralRow>`, `Int128[]`). They need the same codec and completion rules, or a dedicated collectives API. |
 | Work done while parked in `Wait` | `ExchangeCoordinator.Wait` runs `PressureRelief.WaitRelieving` (spills while blocked), reports to `WorkerProgress` (hang watch), and is a `StepFaults` injection point. | A remote wait must keep all three: relieve memory pressure, report "waiting on process P", and be injectable. |
 | Positional matching | `NextCoordinator`/`NextReduction` match the i-th exchange in every replica by build order. | Same order in every process (same binary, same plan), checked rather than assumed: see D13. |
@@ -232,14 +232,15 @@ it is neutral: B/ev (`w1profile`), TPC-DI batch-1 step at W=12, all gates green.
 **Decided and built: (b)** (2026-12-28), as `ExchangePort<TBatch>`, one worker's end of an exchange. Its rules, for every
 backend:
 
-- **Send.** `Send(destination, batch, rows)` any number of times, or `Broadcast(batch, rows)`, then
-  `Complete(metadata)`. The completion carries the rows sent to each destination, which the port adds up, so sizes cannot
-  disagree with what was sent. Metadata is a short `Int128[]` for every worker, sent a batch or not.
+- **Send.** `Send(destination, batch, rows)` any number of times, or `Broadcast(batch, rows)`, or
+  `Multicast(destinations, batch, rows)` for the workers of a grid line (`GridExchangeOp`), then `Complete(metadata)`.
+  The completion carries the rows sent to each destination, which the port adds up, so sizes cannot disagree with what
+  was sent. Metadata is a short `Int128[]` for every worker, sent a batch or not.
 - **Receive.** `Receive(out source, out batch)` returns batches until every source has completed. Only then are
   `ReceivedRows` (exact, to size a gather) and `Metadata(source)` readable. Batches of one source arrive in order;
   between sources there is no order.
-- **Ownership.** A sent batch belongs to its receiver, and the exchange drops it on delivery. A broadcast batch and
-  metadata are shared, and nobody changes them. A spilled batch's files travel with the object in one process; across
+- **Ownership.** A sent batch belongs to its receiver, and the exchange drops it on delivery. A broadcast or
+  multicast batch and metadata are shared, and nobody changes them. A spilled batch's files travel with the object in one process; across
   processes the backend writes the rows into the receiver's own spill, so a file lease never leaves its process.
 - **Progress (D5).** Workers send before they receive, so a send must not wait for a peer to receive unless the backend
   itself keeps receiving meanwhile.
@@ -1125,7 +1126,7 @@ null). §1.2's "a few more" is 13.
 
 | concern | sites | decision | proposed handling |
 |---|---|---|---|
-| Exchange mailbox: `Publish`, `Wait`, `Read` peek for sizing, `Take` ownership; the six operators; a broadcast publishes one object to all W cells; `ExchangeIndexJoinOp` sends pairs | `ExchangeCoordinator:53/72/80/98/103`, each op's publish/wait/take block, `BroadcastExchangeOp:70/86`, `ExchangeIndexJoinOp:119` | D4 (+D1, D5, D10) | D4(b) as leaned: `Send`/`Complete(sizes)`, local destinations keep the whole-bucket handoff, sizes travel in completion instead of `Read`, a broadcast goes once per process and is shared locally. |
+| Exchange mailbox: `Publish`, `Wait`, `Read` peek for sizing, `Take` ownership; the seven operators; a broadcast publishes one object to all W cells, and a grid exchange one to the cells of a line; `ExchangeIndexJoinOp` sends pairs | `ExchangeCoordinator:53/72/80/98/103`, each op's publish/wait/take block, `BroadcastExchangeOp:70/86`, `ExchangeIndexJoinOp:119` | D4 (+D1, D5, D10) | D4(b) as leaned: `Send`/`Complete(sizes)`, local destinations keep the whole-bucket handoff, sizes travel in completion instead of `Read`, a broadcast goes once per process and is shared locally. |
 | Spilled buckets adopted across workers: a gather unions the **sender's** spilled runs without decoding, recognizes them by `ReferenceEquals` on a format object shared by every replica, and leases the sender's spill files | `ExchangeBuckets:246/338`, `BlockedDeltas:472/583`, `BlockedGroups:277`, `RunFileLease:66` | **none** | Add to D4 as a named case. A remote bucket that has already spilled is sent as block bytes (D3 codec (a)), and the receiver writes them into its **own** spill files (D5(c)), so leases never cross processes. Match formats by id, not by reference: otherwise every remote bucket silently takes the slow decode path. |
 | Positional registries: the i-th exchange or reduction in every replica is one shared object; the build closure's driver-side collections | `ParallelBuildContext:46/76`, `CircuitBuilder:277` (+5), `PlanToCircuit:157/957`, `TypedPlanCompiler:170/185` | D13 | Positional ids become wire ids; D13(a)'s fingerprint covers them. The fingerprint must also cover the compile-mode switches (below). |
 | Raw `Rendezvous` collectives: `RangeRankOp`'s sizes all-gather (one `long[]` to every cell), samples broadcast and route exchange (one `nets` `Int128[]` to every cell) | `CircuitBuilder:347`, `RangeRankOp:158/173/197/234/263/322/379`, `PlanToCircuit:3367` | D8 (mid-tick rides D4) | A typed collectives API on the D4 contract. `nets` becomes per-source completion metadata. Until then, refuse range rank in a multi-process build: the gather fallback (`PlanToCircuit:3391`) is already correct. |
@@ -1252,7 +1253,7 @@ a collection fell inside it in more of the later arm's runs; without the pauses 
 ranges. The forced-spill suite and the mutation scripts were not run locally.
 
 **Seam 2: the exchange contract (2026-12-28).** `LocalExchange<TBatch>` is the one backend: the mailbox grid and barrier
-`ExchangeCoordinator` was. All six exchange operators, `RangeRankOp` and `GlobalRankStandIn` hold ports;
+`ExchangeCoordinator` was. All six exchange operators (seven since `GridExchangeOp`), `RangeRankOp` and `GlobalRankStandIn` hold ports;
 `ExchangeCoordinator` and `CircuitBuilder.Rendezvous` are gone. The `CircuitBuilder.Exchange*` signatures did not change.
 The sites below, as built:
 
@@ -1323,7 +1324,7 @@ it: an exchange hands over objects.
 
 | exchange | batch | frames | codec |
 |---|---|---|---|
-| `exchange`, `exchange-step`, `broadcast`, `exchange-index`, `exchange-index-step` | a list, a set or a grouped set | rows, weights, hashes | `BucketCodec` |
+| `exchange`, `exchange-step`, `broadcast`, `grid`, `exchange-index`, `exchange-index-step` | a list, a set or a grouped set | rows, weights, hashes | `BucketCodec` |
 | `exchange-index-join` | two buckets, either may be missing | a section for each side | `DualBucketCodec` |
 | `range-rank-route` | a list of rows with weights | the same as a bucket | `WeightedRowsCodec` |
 | `range-rank-samples` | a list of rows | the same, each with weight 1 | `RowsCodec` |
@@ -1381,10 +1382,10 @@ a transport, and each of its exchanges needs a codec:
 
 The contract gained one sentence: one Send is one Receive, and a batch arrives as the kind of bucket it was. Nothing in it changed.
 
-The test backend (`CodecExchange`, test code) is a `LocalExchange` of frames. It encodes in Send, once for each destination of a broadcast, and
+The test backend (`CodecExchange`, test code) is a `LocalExchange` of frames. It encodes in Send, once for each destination of a broadcast or multicast, and
 decodes in Receive; a completion crosses as a frame after the batches it counts, and the receiver checks its counts. The
-barrier, wait point and abort are the local exchange's. One program with every kind of exchange (24 views; LATENESS, NOW(), range rank,
-broadcast, fused, star and hot-key joins, semi and anti joins, empty aggregates, deletes, negative weights) runs over it and over `LocalExchange` in seven
+barrier, wait point and abort are the local exchange's. One program with every kind of exchange (26 views; LATENESS, NOW(), range rank,
+broadcast, fused, star and hot-key joins, semi and anti joins, pairs over a grid, empty aggregates, deletes, negative weights) runs over it and over `LocalExchange` in seven
 layouts and at W=2, 3 and 4. Every worker's delta and view is the same after every tick, in the same order, and a checkpoint is the
 same bytes and restores into either. Recursive programs have no parallel circuit, so no exchange.
 

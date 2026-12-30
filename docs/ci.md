@@ -283,10 +283,11 @@ after filing the other shards' findings.
 **Shards.** The full run (weekly, or a dispatch without `only`) is a matrix of four jobs
 (`fail-fast: false`): shard *I* of *N* (`run_mutants.py --shard I/N`) runs the mutants whose index in
 the lists is *I* mod *N*. Every shard also runs the canaries and pays for its own clean build and
-pristine test run, so each further shard saves less than the one before. A PR is two shards, an `only`
+pristine test run, so each further shard saves less than the one before. A PR is three shards, an `only`
 dispatch is one. Each shard has the 130-minute step limit (150 for the job). A mutant takes 26–28 s on the
 runners: with three shards the slowest of the full run took 130 minutes on 2026-12-27, and one shard no
-longer held `sql.toml` (264 of its 269 mutants in 130 minutes, on 2026-12-28).
+longer held `sql.toml` (264 of its 269 mutants in 130 minutes, on 2026-12-28). A day later nor did two
+(161 of 168 in the slower one).
 
 **Accepting a survivor.** Only after checking that the path is reachable (example: `IncrementalAggregateOp`
 keeps no cached state for groups of 8 rows or fewer, so a checkpoint mutant survives every test

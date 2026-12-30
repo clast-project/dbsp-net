@@ -51,6 +51,28 @@ public class CorrelatedSubqueryDomainTests
         return rest;
     }
 
+    private static List<JoinPlan> Joins(string sql)
+    {
+        var resolver = new Resolver(new Catalog());
+        foreach (var table in Tables)
+        {
+            resolver.Resolve(Parser.ParseStatement(table));
+        }
+
+        return [.. Nodes(PlanOptimizer.Optimize(((SelectPlan)resolver.Resolve(Parser.ParseStatement(sql))).Query)).OfType<JoinPlan>()];
+
+        static List<LogicalPlan> Nodes(LogicalPlan plan)
+        {
+            var nodes = new List<LogicalPlan> { plan };
+            RankTopK.MapChildren(plan, child =>
+            {
+                nodes.AddRange(Nodes(child));
+                return child;
+            });
+            return nodes;
+        }
+    }
+
     /// <summary>What the subquery adds is the same over a table and over a plan with operators of its own: none of them
     /// is there a second time for the values.</summary>
     [Theory]
@@ -99,27 +121,47 @@ public class CorrelatedSubqueryDomainTests
     [InlineData("SELECT (SELECT COUNT(*) FROM b, b AS c, b AS d WHERE d.g = a.g AND c.g = a.v AND b.g = a.g) AS n FROM a")]
     public void TablesOnlyTheOuterRowLinks_AreNotPairedWithEachOther(string sql)
     {
-        var resolver = new Resolver(new Catalog());
-        foreach (var table in Tables)
-        {
-            resolver.Resolve(Parser.ParseStatement(table));
-        }
-
-        var joins = Nodes(PlanOptimizer.Optimize(((SelectPlan)resolver.Resolve(Parser.ParseStatement(sql))).Query)).OfType<JoinPlan>().ToList();
+        var joins = Joins(sql);
         Assert.NotEmpty(joins);
         Assert.All(joins, j => Assert.NotEmpty(j.EquiKeys));
-
-        static List<LogicalPlan> Nodes(LogicalPlan plan)
-        {
-            var nodes = new List<LogicalPlan> { plan };
-            RankTopK.MapChildren(plan, child =>
-            {
-                nodes.AddRange(Nodes(child));
-                return child;
-            });
-            return nodes;
-        }
     }
+
+    /// <summary>Nor are tables that no equality links to the outer row, or to each other: a join without a key has the outer
+    /// row's values on one side (<see cref="JoinPlan.Spread"/>), so all pairs of two tables are nobody's state. Those that
+    /// an equality links are joined on it.</summary>
+    [Theory]
+    [InlineData("b, b AS c WHERE b.v < a.v AND c.v > a.v", 2, 0)]
+    [InlineData("b, b AS c WHERE c.v > a.v AND b.v < c.v", 2, 0)]
+    [InlineData("b, b AS c WHERE b.v + c.v < a.v", 2, 0, 1)]
+    [InlineData("b, b AS c WHERE b.v > a.v - 9 AND b.v < c.v", 2, 0)]
+    [InlineData("b, b AS c WHERE b.v = a.v + 1 AND c.v > a.v", 1, 1)]
+    [InlineData("b JOIN b AS c ON b.v < c.v WHERE b.v < a.v", 2, 0)]
+    [InlineData("b JOIN b AS c ON b.v < c.v WHERE c.g = a.g AND c.v <> a.v", 1, 1)]
+    [InlineData("b JOIN b AS c ON b.v + a.v = c.v WHERE c.g = a.g", 1, 1)]
+    [InlineData("b, b AS c, b AS d WHERE b.v < a.v AND c.v > a.v AND d.v <> a.v", 3, 0)]
+    [InlineData("b, b AS c, b AS d WHERE b.v < a.v AND c.v > a.v AND c.g = d.g", 2, 1)]
+    [InlineData("b, b AS c, b AS d WHERE b.v < a.v AND c.v > a.v AND b.g = d.g", 2, 1)]
+    [InlineData("b, b AS c, b AS d WHERE b.v < a.v AND d.g = a.g AND c.g = d.v", 1, 2)]
+    [InlineData("b, b AS c WHERE b.g = c.g AND b.v < a.v", 1, 1)]
+    public void TablesWithoutAnEquality_ArePairedWithTheOuterValuesOnly(string from, int spread, int keyed, int unconditional = 0)
+    {
+        // The last join puts the subquery's results beside the outer rows, on the values.
+        var joins = Joins($"SELECT (SELECT SUM(b.v) FROM {from}) AS n FROM a");
+        Assert.All(joins, j => Assert.Equal(j.EquiKeys.Count == 0, j.Spread));
+        Assert.Equal((spread, keyed), (joins.Count(j => j.Spread), joins.Count(j => j.EquiKeys.Count > 0)));
+        Assert.Equal(unconditional, joins.Count(j => j.Spread && j.Residual is null));
+    }
+
+    /// <summary>A condition on a query further out is evaluated where the rows are joined to the values of the query between, which
+    /// are linked to that query already: no table is paired with that query's values for it.</summary>
+    [Theory]
+    [InlineData("c.g = b.v AND c.v < a.v")]
+    [InlineData("c.v < a.v AND c.g = b.v AND c.v <> b.v")]
+    [InlineData("c.g = b.g AND EXISTS (SELECT 1 FROM b AS d WHERE d.v = a.v)")]
+    public void AConditionOnAQueryFurtherOut_AddsNoJoinWithItsValues(string where) =>
+        Assert.DoesNotContain(
+            Joins($"SELECT g, v FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.g = a.g AND EXISTS (SELECT 1 FROM b AS c WHERE {where}))"),
+            j => j.Spread);
 
     /// <summary>Several subqueries of a clause share the outer rows: each adds what the one before it added.</summary>
     [Fact]
@@ -218,6 +260,8 @@ public class CorrelatedSubqueryDomainTests
     [InlineData("SELECT (SELECT COUNT(*) FROM b, b AS c WHERE b.g = a.g AND c.g = 3 * b.v AND 6 / b.v > a.v) AS n FROM a")]
     [InlineData("SELECT (SELECT COUNT(*) FROM (SELECT b.v FROM b WHERE b.g = a.g AND b.v IN (SELECT c.v FROM b AS c WHERE c.g = 9)) AS u WHERE 6 / u.v > a.v) AS n FROM a")]
     [InlineData("SELECT (SELECT COUNT(*) FROM (SELECT b.v, (SELECT MAX(c.v) FROM b AS c WHERE c.g = b.v) AS m FROM b WHERE b.g = a.g AND b.v <> a.v) AS u WHERE 6 / u.v > 0) AS n FROM a")]
+    [InlineData("SELECT (SELECT COUNT(*) FROM b WHERE b.g = a.g AND b.v > a.v AND 6 / b.v > 0) AS n FROM a")]
+    [InlineData("SELECT (SELECT COUNT(*) FROM b, b AS c WHERE b.g = a.g AND c.g = 9 AND b.v > a.v AND 6 / b.v > 0) AS n FROM a")]
     public void AConjunctThatMayRaise_StaysBehindTheOthers(string sql)
     {
         var q = Compile(sql);
@@ -227,6 +271,47 @@ public class CorrelatedSubqueryDomainTests
         q.Table("b").Insert(9, 3);
         q.Step();
         Assert.Equal(1, WeightOf(q.Outputs["o"].CurrentView, 1L));
+    }
+
+    /// <summary>Nor where the subquery's rows are paired with every value, on one worker or on several.</summary>
+    [Theory]
+    [InlineData("b.v <> 0 AND 6 / b.v > a.v")]
+    [InlineData("b.v > a.v AND 6 / b.v > 0")]
+    [InlineData("b.v > a.v AND 6 / b.v > a.v AND 6 / (b.v - a.v) > 0")]
+    [InlineData("b.v IN (SELECT c.v FROM b AS c WHERE c.g = 9) AND 6 / (b.v - a.v) > 0")]
+    [InlineData("b.v IN (SELECT c.v FROM b AS c WHERE c.g > a.g) AND 6 / (b.v - a.v) > 0")]
+    public void APairOneConjunctKeepsOut_RaisesNothingInTheNext(string where)
+    {
+        string[] sql = [.. Tables, $"CREATE VIEW o AS SELECT (SELECT COUNT(*) FROM b WHERE {where}) AS n FROM a"];
+        var outputs = new HashSet<string>(["o"], StringComparer.Ordinal);
+        for (var workers = 1; workers <= 4; workers++)
+        {
+            Assert.True(SqlProgram.TryCompileParallel(sql, outputs, workers, out var q));
+            using (q)
+            {
+                q!.Table("a").Insert(1, 0);
+                q.Table("b").Insert(1, 0);
+                q.Table("b").Insert(1, 3);
+                q.Table("b").Insert(9, 3);
+                q.Step();
+                Assert.Equal(1, WeightOf(q.Outputs["o"].CurrentView, 2L));
+            }
+        }
+    }
+
+    /// <summary>Without an outer row there is nothing to evaluate a conjunct for, also one that reads the subquery's row
+    /// alone.</summary>
+    [Theory]
+    [InlineData("b WHERE b.v > a.v AND 6 / b.v > 0")]
+    [InlineData("b WHERE 6 / b.v > 0 AND b.v > a.v")]
+    [InlineData("b WHERE b.g = a.g AND b.v > a.v AND 6 / b.v > 0")]
+    [InlineData("b, b AS c WHERE b.v > a.v AND c.v < a.v AND 6 / b.v > c.v")]
+    public void WithoutAnOuterRow_NoConjunctRaises(string from)
+    {
+        var q = Compile($"SELECT (SELECT COUNT(*) FROM {from}) AS n FROM a");
+        q.Table("b").Insert(1, 0);
+        q.Step();
+        Assert.Empty(q.Outputs["o"].CurrentView);
     }
 
     /// <summary>A conjunct of the outer WHERE that may raise is computed for the rows a subquery beside it leaves.</summary>
@@ -286,6 +371,14 @@ public class CorrelatedSubqueryDomainTests
         q.Step();
         Assert.Contains(q.Outputs["o"].CurrentView, r => r.Value.Value == 1 && Convert.ToInt64(r.Key[2], System.Globalization.CultureInfo.InvariantCulture) == value);
     }
+
+    /// <summary>Tables an equality links to each other are joined on it before the outer row's values are compared with
+    /// them.</summary>
+    [Theory]
+    [InlineData("b, b AS c WHERE b.g = c.g AND b.v < a.v")]
+    [InlineData("b, b AS c WHERE b.v < a.v AND b.g = c.g AND c.v > a.v")]
+    public void TablesAnEqualityLinks_AreJoinedOnItFirst(string from) =>
+        Assert.True(Joins($"SELECT (SELECT SUM(b.v) FROM {from}) AS n FROM a")[0].Spread);
 
     /// <summary>Of two tables that only the outer row links, each keeps its own conditions, also the one that is joined second.</summary>
     [Theory]
@@ -434,5 +527,22 @@ public class CorrelatedSubqueryDomainTests
                 TestDirectory.Delete(directory);
             }
         }
+    }
+
+    /// <summary>What joins the outer values, or what was joined to them, to every row there is, has its pairs spread over
+    /// the workers. An outer join has not: a row without a partner would be filled up on every worker that keeps it.</summary>
+    [Theory]
+    [InlineData("(SELECT v FROM b WHERE b.v < a.v) AS x CROSS JOIN b AS c", 2)]
+    [InlineData("b AS c CROSS JOIN (SELECT v FROM b WHERE b.v < a.v) AS x", 2)]
+    [InlineData("(SELECT v FROM b WHERE b.v < a.v) AS x LEFT JOIN b AS c ON c.v > x.v", 1)]
+    [InlineData("b AS c RIGHT JOIN (SELECT v FROM b WHERE b.v < a.v) AS x ON c.v > x.v", 1)]
+    [InlineData("(SELECT v FROM b WHERE b.v < a.v) AS x JOIN b AS c ON c.v = x.v", 1)]
+    [InlineData("(SELECT v FROM b WHERE b.g = a.g) AS x JOIN b AS c ON c.v = x.v", 0)]
+    [InlineData("b WHERE b.g = a.g AND b.v < a.v", 0)]
+    public void JoinsWithoutAKeyBesideTheOuterValues_AreSpread(string from, int spread)
+    {
+        var program = SqlProgram.Resolve(
+            [.. Tables, $"CREATE VIEW o AS SELECT a.g, (SELECT COUNT(*) FROM {from}) AS n FROM a"], new HashSet<string>(["o"], StringComparer.Ordinal));
+        Assert.Equal(spread, PlanFingerprint.Describe(program.Views[0].Query).Split("Spread=true").Length - 1);
     }
 }

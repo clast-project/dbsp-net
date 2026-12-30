@@ -96,6 +96,10 @@ public sealed record DbspNetSettings
     /// <summary><c>DBSPNET_BROADCAST_VIEWS</c>: views to broadcast as small dimensions too.</summary>
     public IReadOnlyList<string> BroadcastViews { get; init; } = [];
 
+    /// <summary><c>DBSPNET_SUBQUERY_PAIRS=gather</c>: compare the rows of a correlated subquery that no equality links to
+    /// the outer query with it on one worker instead of spreading the pairs over all of them (<c>spread</c>, default).</summary>
+    public bool GatherSubqueryPairs { get; init; }
+
     /// <summary><c>DBSPNET_INPUT_ORDER</c>: read inputs smallest first (<c>size</c>, default) or in the
     /// spec's order (<c>spec</c>).</summary>
     public bool InputsBySize { get; init; } = true;
@@ -549,6 +553,8 @@ public sealed record DbspNetSettings
             (s, v) => s with { BroadcastMaxRows = IsWord(v, "off") ? 0 : Long(v, min: 0) }),
         S("BROADCAST_VIEWS", "unset", "Comma-separated views to broadcast as small dimensions too.",
             (s, v) => s with { BroadcastViews = List(v) }),
+        S("SUBQUERY_PAIRS", "spread", "spread compares a correlated subquery without an equality on all workers; gather on one.",
+            (s, v) => s with { GatherSubqueryPairs = Choice(v, ("spread", false), ("gather", true)) }),
         S("INPUT_ORDER", "size", "size reads inputs smallest first; spec keeps the spec's order.",
             (s, v) => s with { InputsBySize = Choice(v, ("size", true), ("spec", false)) }),
         S("CLOCK_RESOLUTION_USECS", "1000000", "Granularity of the clock NOW() reads, in microseconds.",

@@ -1017,6 +1017,9 @@ public static partial class TypedPlanCompiler
         var keyless = plan.EquiKeys.Count == 0;
         if (keyless && plan.JoinType is not AstJoinType.Inner) return null;
 
+        // Its pairs are spread by the structural compiler.
+        if (plan.Spread && ctx.Workers > 1) return null;
+
         // Each side's pointwise work (Filter/Project chain, and a once-scanned table's
         // structural→typed lift) runs inside its indexing pass (§9.13).
         var left = TryCompileIndexInput(plan.Left, ctx);

@@ -278,7 +278,7 @@ public static class ParallelReshard
                 {
                     var buckets = NewBuckets(newW, () => new ZSetBuilder<StructuralRow, Z64>());
                     var present = false;
-                    long? replicatedCount = null;
+                    var copies = new long?[oldW];
                     for (var w = 0; w < oldW; w++)
                     {
                         var reader = new TableFileSystemSnapshotContext(fs, OpDir(current, w, op), files: oldFiles[w]);
@@ -298,7 +298,7 @@ public static class ParallelReshard
 
                         present = true;
                         set ??= await z.Codec.LoadAsync(reader, z.Name, cancellationToken).ConfigureAwait(false);
-                        if (Skip(z, w, set.Count, ref replicatedCount, op))
+                        if (Skip(z, w, set.Count, copies, op))
                         {
                             continue;
                         }
@@ -343,7 +343,7 @@ public static class ParallelReshard
                 {
                     var buckets = NewBuckets(newW, () => new IndexedZSetBuilder<StructuralRow, StructuralRow, Z64>());
                     var present = false;
-                    long? replicatedCount = null;
+                    var copies = new long?[oldW];
                     for (var w = 0; w < oldW; w++)
                     {
                         var reader = new TableFileSystemSnapshotContext(fs, OpDir(current, w, op), files: oldFiles[w]);
@@ -354,7 +354,8 @@ public static class ParallelReshard
 
                         present = true;
                         var trace = await ix.Codec.LoadAsync(reader, ix.Name, cancellationToken).ConfigureAwait(false);
-                        if (Skip(ix, w, trace.GroupCount, ref replicatedCount, op))
+                        var entries = ix.Placement is ReshardPlacement.OnLine ? trace.Sum(static g => (long)g.Value.Count) : trace.GroupCount;
+                        if (Skip(ix, w, entries, copies, op))
                         {
                             continue;
                         }
@@ -362,7 +363,7 @@ public static class ParallelReshard
                         ReshardPlacement? place = ix.Placement switch
                         {
                             ReshardPlacement.HashOfValue h => new ReshardPlacement.Hash(h.Of),
-                            ReshardPlacement.Arrival a => a,
+                            ReshardPlacement.Arrival or ReshardPlacement.OnLine => ix.Placement,
                             _ => null,
                         };
                         foreach (var group in trace)
@@ -451,7 +452,7 @@ public static class ParallelReshard
                 {
                     var buckets = NewBuckets(newW, () => new List<(StructuralRow Key, byte[] Blob)>());
                     var present = false;
-                    long? replicatedCount = null;
+                    var copies = new long?[oldW];
                     for (var w = 0; w < oldW; w++)
                     {
                         var reader = new TableFileSystemSnapshotContext(fs, OpDir(current, w, op), files: oldFiles[w]);
@@ -462,7 +463,7 @@ public static class ParallelReshard
 
                         present = true;
                         var entries = await kb.Codec.LoadKeyedBlobsAsync(reader, kb.Name, cancellationToken).ConfigureAwait(false);
-                        if (Skip(kb, w, entries.Count, ref replicatedCount, op))
+                        if (Skip(kb, w, entries.Count, copies, op))
                         {
                             continue;
                         }
@@ -506,24 +507,42 @@ public static class ParallelReshard
         return b;
     }
 
-    // Replicated state: every worker holds the same copy; check that, and keep worker 0's.
-    private static bool Skip(ReshardFile file, int w, long count, ref long? replicatedCount, int op)
+    // State with copies: every worker, or every worker of a line of the grid, holds the same one. Check that, and keep the
+    // first worker's; copies[w] is the number of entries of such a worker.
+    private static bool Skip(ReshardFile file, int w, long count, long?[] copies, int op)
     {
-        if (file.Placement is not ReshardPlacement.Replicated)
+        int first;
+        switch (file.Placement)
         {
+            case ReshardPlacement.Replicated:
+                first = 0;
+                break;
+
+            case ReshardPlacement.OnLine line:
+                var lines = line.Lines(copies.Length);
+                if (w >= lines.Grid.Size)
+                {
+                    return count == 0 ? true : throw new InvalidDataException(
+                        $"operator {op} '{file.Name}' is stated to live on {lines.Grid.Size} worker(s), but worker {w} holds {count} entries");
+                }
+
+                first = lines.Worker(lines.Through(w), 0);
+                break;
+
+            default:
+                return false;
+        }
+
+        if (w == first || copies[first] is null)
+        {
+            copies[first] = count;
             return false;
         }
 
-        if (replicatedCount is null)
-        {
-            replicatedCount = count;
-            return false;
-        }
-
-        if (replicatedCount != count)
+        if (copies[first] != count)
         {
             throw new InvalidDataException(
-                $"operator {op} '{file.Name}' is stated replicated, but worker {w} holds {count} entries and worker 0 {replicatedCount}");
+                $"operator {op} '{file.Name}' is stated replicated, but worker {w} holds {count} entries and worker {first} {copies[first]}");
         }
 
         return true;
@@ -562,6 +581,23 @@ public static class ParallelReshard
 
             case ReshardPlacement.Replicated:
                 return Enumerable.Range(0, newW);
+
+            case ReshardPlacement.OnLine l:
+                {
+                    var hash = l.Of(entry);
+                    var old = l.Lines(oldW);
+                    if (old.LineOf(hash) != old.Through(w))
+                    {
+                        throw new InvalidDataException(
+                            $"operator {op} '{file}': an entry on worker {w} belongs to line {old.LineOf(hash)} of the " +
+                            $"{old.Grid} grid at W={oldW}, not {old.Through(w)}; " +
+                            "the stated placement does not match where the state actually is");
+                    }
+
+                    var lines = l.Lines(newW);
+                    var to = lines.LineOf(hash);
+                    return Enumerable.Range(0, lines.Length).Select(i => lines.Worker(to, i));
+                }
 
             case ReshardPlacement.Arrival a:
                 return [Bucket(a.Of(entry), newW)];

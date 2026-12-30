@@ -401,6 +401,37 @@ public sealed class CircuitBuilder
     }
 
     /// <summary>
+    /// The exchange of one side of a join without a key: each row goes to every worker of the line of
+    /// <paramref name="lines"/> that <paramref name="hash"/> gives. With one side by the rows and the other by the columns
+    /// of the same <see cref="WorkerGrid"/>, every pair of rows meets on one worker, so the sum of the workers' joins is the
+    /// join.
+    /// </summary>
+    /// <remarks>
+    /// Outside a <see cref="ParallelCircuit"/>, or with a single worker, there is nothing to send, so this returns
+    /// <paramref name="input"/> unchanged and adds no operator.
+    /// </remarks>
+    public Stream<ZSet<TRow, TWeight>> GridExchange<TRow, TWeight>(
+        Stream<ZSet<TRow, TWeight>> input, Func<TRow, int> hash, WorkerLines lines)
+        where TRow : notnull
+        where TWeight : struct, IZRing<TWeight>
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(hash);
+
+        if (_parallel is null || _parallel.Workers <= 1)
+        {
+            return input;
+        }
+
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(lines.Grid.Size, _parallel.Workers);
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(
+            "grid", HasTransport ? ExchangePayload.Bucket(input) : null, BuildLabel);
+        var output = new Stream<ZSet<TRow, TWeight>>(ZSet<TRow, TWeight>.Empty) { DeltaFormat = input.DeltaFormat };
+        _root.AddOperator(new GridExchangeOp<TRow, TWeight>(input, output, hash, lines, port));
+        return output;
+    }
+
+    /// <summary>
     /// Fused <see cref="Exchange{TKey,TWeight}"/> + <c>GroupProject(keyOf,
     /// identity)</c>: re-partition a sharded Z-set by <paramref name="partition"/>
     /// and group the result by <paramref name="keyOf"/> into an indexed Z-set,

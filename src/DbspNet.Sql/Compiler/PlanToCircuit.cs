@@ -2851,7 +2851,7 @@ public static partial class PlanToCircuit
 
         void Tally(JoinPlan j)
         {
-            if (j.JoinType != DbspNet.Sql.Parser.Ast.JoinType.Inner || j.AllowNullKeys)
+            if (j.JoinType != DbspNet.Sql.Parser.Ast.JoinType.Inner || j.AllowNullKeys || j.Spread)
             {
                 return;
             }
@@ -3904,6 +3904,9 @@ public static partial class PlanToCircuit
     {
         /// <summary>The input columns a <see cref="LinearStageKind.Map"/> reads.</summary>
         public HashSet<int>? Reads { get; init; }
+
+        /// <summary>The input column that each output column of a <see cref="LinearStageKind.Map"/> is, or -1.</summary>
+        public int[]? Columns { get; init; }
     }
 
     /// <summary>
@@ -3997,9 +4000,29 @@ public static partial class PlanToCircuit
                     ctx.SetArrival(result, ctx.Arrival(input));
                 }
             }
+            else
+            {
+                ctx.SetPartition(result, PartitionPast(inputPlan, stages, ctx.GetPartition(input)));
+            }
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// The partition of a subquery's pairs (<see cref="JoinPlan.Spread"/>) past a chain that projects: that of the pairs,
+    /// where the chain leaves its columns in their places, as it does the values of the outer rows. None for any other
+    /// input: there the exchange this would save is in the snapshots there are.
+    /// </summary>
+    private static PartitionInfo PartitionPast(LogicalPlan inputPlan, IEnumerable<LinearStage> stages, PartitionInfo input)
+    {
+        if (inputPlan is not JoinPlan { Spread: true } || input.PartitionKey is not { } key)
+        {
+            return default;
+        }
+
+        var kept = stages.All(stage => stage.Columns is not { } columns || key.All(k => k < columns.Length && columns[k] == k));
+        return kept ? input : default;
     }
 
     /// <summary>
@@ -4055,6 +4078,7 @@ public static partial class PlanToCircuit
                 stages.Add(new LinearStage(LinearStageKind.Map, null, delegates, p.Schema)
                 {
                     Reads = [.. p.Projections.SelectMany(i => DbspNet.Sql.Optimizer.ExpressionRewriter.CollectColumnIndices(i.Expression))],
+                    Columns = [.. p.Projections.Select(i => i.Expression is ResolvedColumn c ? c.Index : -1)],
                 });
                 node = p.Input;
             }
@@ -4155,7 +4179,7 @@ public static partial class PlanToCircuit
             return builder.Exchange(ExchangeFormats.Attach(builder, CompilePlan(builder, plan, ctx), plan.Schema), partition);
         }
 
-        var (input, pre, _) = CompileIndexInputCore(builder, plan, ctx, nullKeyIndices: null);
+        var (input, pre, _, _) = CompileIndexInputCore(builder, plan, ctx, nullKeyIndices: null);
         if (pre is null)
         {
             return builder.Exchange(ExchangeFormats.Attach(builder, input, plan.Schema), partition);
@@ -4202,7 +4226,7 @@ public static partial class PlanToCircuit
         CompileIndexInput(CircuitBuilder builder, LogicalPlan plan, CompileContext ctx, int[]? nullKeyIndices)
     {
         System.Diagnostics.Debug.Assert(ctx.Workers <= 1, "index-input fusion is W<=1 only");
-        var (input, pre, _) = CompileIndexInputCore(builder, plan, ctx, nullKeyIndices);
+        var (input, pre, _, _) = CompileIndexInputCore(builder, plan, ctx, nullKeyIndices);
         return (input, pre);
     }
 
@@ -4210,9 +4234,10 @@ public static partial class PlanToCircuit
     /// <see cref="CompileIndexInput"/>, plus whether the fused chain projects (any Map stage). A
     /// caller at W&gt;1 that indexes without an exchange (a broadcast join's preserved side) uses it
     /// for the partition the unfused chain would have recorded: a filters-only chain keeps its
-    /// input's, a projection drops it (as <c>CompileLinearChain</c> does).
+    /// input's, a projection drops it (as <c>CompileLinearChain</c> does) unless
+    /// <see cref="PartitionPast"/> keeps it, which is what <c>PastProjection</c> is.
     /// </summary>
-    private static (Stream<ZSet<StructuralRow, Z64>> Input, Func<StructuralRow, StructuralRow?>? Pre, bool Projects)
+    private static (Stream<ZSet<StructuralRow, Z64>> Input, Func<StructuralRow, StructuralRow?>? Pre, bool Projects, PartitionInfo PastProjection)
         CompileIndexInputCore(CircuitBuilder builder, LogicalPlan plan, CompileContext ctx, int[]? nullKeyIndices)
     {
         // A NULL check on NOT NULL key columns can never drop a row.
@@ -4229,6 +4254,7 @@ public static partial class PlanToCircuit
         Stream<ZSet<StructuralRow, Z64>> input;
         LinearStage[] chain = [];
         var projects = false;
+        PartitionInfo pastProjection = default;
         if (plan is FilterPlan or ProjectPlan && !ctx.PlanCache.ContainsKey(plan))
         {
             var (inputPlan, stages) = CollectLinearStages(plan, ctx);
@@ -4240,6 +4266,7 @@ public static partial class PlanToCircuit
             else
             {
                 input = CompilePlan(builder, inputPlan, ctx);
+                pastProjection = PartitionPast(inputPlan, stages, ctx.GetPartition(input));
             }
 
             chain = stages.ToArray();
@@ -4257,7 +4284,7 @@ public static partial class PlanToCircuit
             (_, null) => row => RunStages(chain, row, codec),
             (_, { } idx) => row => RunStages(chain, row, codec) is { } m && HasNoNullKey(m, idx) ? m : null,
         };
-        return (input, pre, projects);
+        return (input, pre, projects, pastProjection);
     }
 
     /// <summary>Compile the join <paramref name="inputPlan"/> with the first of the <paramref name="stages"/>
@@ -4496,6 +4523,7 @@ public static partial class PlanToCircuit
         CompileContext ctx)
     {
         var (leftIndices, rightIndices) = ExtractEquiKeyIndices(plan);
+        var pairs = PairPlacementOf(plan, ctx);
 
         // At W<=1 each input's pointwise work (its own Filter/Project chain and the
         // NULL-key check) runs inside the indexing pass instead of as separate operators
@@ -4505,6 +4533,7 @@ public static partial class PlanToCircuit
         var fuseIndexing = ctx.Workers <= 1 && IndexFusionMode.Enabled;
         var fuseExchange = FusesExchange(ctx)
             && !ctx.Options.CoalesceJoinExchange
+            && pairs is null
             && !(ShouldBroadcastRight(plan.Right, ctx) || (leftIndices.Length == 0 && IsAtMostOneRow(plan.Right)));
         Stream<ZSet<StructuralRow, Z64>> left;
         Func<StructuralRow, StructuralRow?>? leftPre = null;
@@ -4514,7 +4543,7 @@ public static partial class PlanToCircuit
         }
         else if (fuseExchange)
         {
-            (left, leftPre, _) = CompileIndexInputCore(builder, plan.Left, ctx, plan.AllowNullKeys ? null : leftIndices);
+            (left, leftPre, _, _) = CompileIndexInputCore(builder, plan.Left, ctx, plan.AllowNullKeys ? null : leftIndices);
         }
         else
         {
@@ -4526,7 +4555,7 @@ public static partial class PlanToCircuit
         // joins (INTERSECT/EXCEPT) this is overridden: NULLs are equal to
         // each other for deduplication-style matching. (Fused into the
         // indexing pre-step at W<=1.)
-        var leftFiltered = plan.AllowNullKeys || fuseIndexing || fuseExchange
+        var leftFiltered = plan.AllowNullKeys || fuseIndexing || fuseExchange || pairs is not null
             ? left
             : builder.Filter(left, row => HasNoNullKey(row, leftIndices));
 
@@ -4610,14 +4639,14 @@ public static partial class PlanToCircuit
             }
             else if (fuseExchange)
             {
-                (right, rightPre, _) = CompileIndexInputCore(builder, plan.Right, ctx, plan.AllowNullKeys ? null : rightIndices);
+                (right, rightPre, _, _) = CompileIndexInputCore(builder, plan.Right, ctx, plan.AllowNullKeys ? null : rightIndices);
             }
             else
             {
                 right = CompilePlan(builder, plan.Right, ctx);
             }
 
-            var rightFiltered = plan.AllowNullKeys || fuseIndexing || fuseExchange
+            var rightFiltered = plan.AllowNullKeys || fuseIndexing || fuseExchange || pairs is not null
                 ? right
                 : builder.Filter(right, row => HasNoNullKey(row, rightIndices));
             int RightPart(StructuralRow row) => StablePartitionHash.OfRow(row, rightIndices, rightKeySchema);
@@ -4628,12 +4657,28 @@ public static partial class PlanToCircuit
             // global_stats` shape), broadcast it and leave the left on its balanced
             // partition. Otherwise both sides index under the empty key, whose constant
             // partition hash sends every row of both to one worker: gather-both.
-            var broadcastRight = ShouldBroadcastRight(plan.Right, ctx)
-                || (ctx.Workers > 1 && leftIndices.Length == 0 && IsAtMostOneRow(plan.Right));
+            // Where a correlated subquery has no equality to be sharded on, its pairs are spread over the workers
+            // (PairPlacement).
+            var broadcastRight = pairs is null
+                && (ShouldBroadcastRight(plan.Right, ctx)
+                    || (ctx.Workers > 1 && leftIndices.Length == 0 && IsAtMostOneRow(plan.Right)));
+            var leftLine = pairs is { } ofLeft ? LineOf(ofLeft, plan.Left.Schema, isLeft: true) : null;
+            var rightLine = pairs is { } ofRight ? LineOf(ofRight, plan.Right.Schema, isLeft: false) : null;
 
             Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> leftIndexed;
             Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> rightIndexed;
-            if (broadcastRight)
+            if (leftLine is not null && rightLine is not null)
+            {
+                leftIndexed = builder.GroupProject(
+                    builder.GridExchange(ExchangeFormats.Attach(builder, leftFiltered, plan.Left.Schema), leftLine.Of, leftLine.Lines(ctx.Workers)),
+                    leftKeyOf,
+                    static row => row);
+                rightIndexed = builder.GroupProject(
+                    builder.GridExchange(ExchangeFormats.Attach(builder, rightFiltered, plan.Right.Schema), rightLine.Of, rightLine.Lines(ctx.Workers)),
+                    rightKeyOf,
+                    static row => row);
+            }
+            else if (broadcastRight)
             {
                 // Broadcast join: the low-cardinality right dimension would skew a
                 // hash shuffle (its whole group lands on one worker), so instead
@@ -4688,8 +4733,10 @@ public static partial class PlanToCircuit
                 builder, ctx, leftIndexed, rightIndexed, Combine,
                 leftCodec, rightCodec, gcFrontier, gcMonotoneKey, residualFn,
                 leftReshard: ctx.Workers <= 1 ? null
+                    : leftLine is not null ? leftLine
                     : broadcastRight ? BroadcastLeftPlacement(ctx.GetPartition(left), ctx.Arrival(left)) : ReshardPlacement.WholeRow(leftKeySchema),
                 rightReshard: ctx.Workers <= 1 ? null
+                    : rightLine is not null ? rightLine
                     : broadcastRight ? ReshardPlacement.OnEveryWorker : ReshardPlacement.WholeRow(rightKeySchema),
                 blocked: blocked);
 
@@ -4697,7 +4744,11 @@ public static partial class PlanToCircuit
             // the join key), so the output is partitioned as the left was — inherit
             // that; a hash join re-shards both sides by the key, so the output is
             // partitioned by the left equi-key indices (left columns lead the row).
-            if (ctx.Workers > 1)
+            if (pairs is { } placed)
+            {
+                ctx.SetPartition(joined, PartitionOfPairs(placed, plan));
+            }
+            else if (ctx.Workers > 1)
             {
                 ctx.SetPartition(joined, broadcastRight
                     ? ctx.GetPartition(left) with { ShardDisjoint = false }
@@ -4718,6 +4769,77 @@ public static partial class PlanToCircuit
         }
 
         return joined;
+    }
+
+    /// <summary>
+    /// How the pairs of a join without a key are spread over W workers (<see cref="JoinPlan.Spread"/>). Each is a
+    /// <see cref="WorkerGrid"/>: a left row goes to one of its rows, a right row to one of its columns. The choice does not
+    /// depend on W, so a program has the same operators for every W and its snapshot can be re-sharded.
+    /// </summary>
+    private enum PairPlacement
+    {
+        /// <summary>The grid nearest a square: each worker has about 1/√W of either side.</summary>
+        Grid,
+
+        /// <summary>1 × W: a small left side is on every worker.</summary>
+        LeftOnEveryWorker,
+
+        /// <summary>W × 1: a small right side is on every worker, and the left side, and so the output, partitioned.</summary>
+        RightOnEveryWorker,
+
+        /// <summary>1 × 1: both sides gathered.</summary>
+        OneWorker,
+    }
+
+    /// <summary>Null where the join has keys, or is not one to spread, or there is one worker.</summary>
+    private static PairPlacement? PairPlacementOf(JoinPlan plan, CompileContext ctx)
+    {
+        if (!plan.Spread || plan.EquiKeys.Count > 0 || ctx.Workers <= 1)
+        {
+            return null;
+        }
+
+        if (ctx.Options.GatherSubqueryPairs || !IsHashableRow(plan.Left.Schema) || !IsHashableRow(plan.Right.Schema))
+        {
+            return PairPlacement.OneWorker;
+        }
+
+        // Of two small sides the right one: then what groups by the left side's columns needs no exchange.
+        // The values of the outer rows are at most as many as these.
+        return ShouldBroadcastRight(plan.Right, ctx) || IsAtMostOneRow(plan.Right) ? PairPlacement.RightOnEveryWorker
+            : ShouldBroadcastRight(plan.Left is DistinctPlan values ? values.Input : plan.Left, ctx) ? PairPlacement.LeftOnEveryWorker
+            : PairPlacement.Grid;
+    }
+
+    private static bool IsHashableRow(Schema schema) => schema.Columns.All(static c => IsHashableType(c.Type));
+
+    // Static, so that no recorded placement holds a compile's context.
+    private static ReshardPlacement.OnLine LineOf(PairPlacement placement, Schema side, bool isLeft) => new(
+        placement == PairPlacement.OneWorker ? static _ => 0 : row => StablePartitionHash.OfWholeRow(row, side),
+        workers =>
+        {
+            var grid = placement switch
+            {
+                PairPlacement.OneWorker => WorkerGrid.OneWorker,
+                PairPlacement.LeftOnEveryWorker => new WorkerGrid(1, workers),
+                PairPlacement.RightOnEveryWorker => new WorkerGrid(workers, 1),
+                _ => WorkerGrid.Of(workers),
+            };
+            return isLeft ? grid.ByRow : grid.ByColumn;
+        });
+
+    // The side that is not on every worker is partitioned by its whole row. In a grid neither is.
+    private static PartitionInfo PartitionOfPairs(PairPlacement placement, JoinPlan plan)
+    {
+        var left = plan.Left.Schema;
+        var right = plan.Right.Schema;
+        return placement switch
+        {
+            PairPlacement.OneWorker => new PartitionInfo(ShardDisjoint: false, PartitionKey: [], Gathered: true),
+            PairPlacement.RightOnEveryWorker => new PartitionInfo(false, [.. Enumerable.Range(0, left.Count)], left),
+            PairPlacement.LeftOnEveryWorker => new PartitionInfo(false, [.. Enumerable.Range(left.Count, right.Count)], right),
+            _ => default,
+        };
     }
 
     /// <summary>
@@ -4891,7 +5013,7 @@ public static partial class PlanToCircuit
         var leftProjects = false;
         if (fuseLeft)
         {
-            (left, leftPre, leftProjects) = CompileIndexInputCore(builder, plan.Left, ctx, nullKeyIndices: null);
+            (left, leftPre, leftProjects, _) = CompileIndexInputCore(builder, plan.Left, ctx, nullKeyIndices: null);
         }
         else
         {
@@ -4902,7 +5024,7 @@ public static partial class PlanToCircuit
         Func<StructuralRow, StructuralRow?>? rightPre = null;
         if (fuseExchange)
         {
-            (right, rightPre, _) = CompileIndexInputCore(builder, plan.Right, ctx, rightIndices);
+            (right, rightPre, _, _) = CompileIndexInputCore(builder, plan.Right, ctx, rightIndices);
         }
         else
         {
@@ -6336,22 +6458,22 @@ public static partial class PlanToCircuit
         Stream<ZSet<StructuralRow, Z64>> input;
         Func<StructuralRow, StructuralRow?>? pre = null;
         var preProjects = false;
+        PartitionInfo pastProjection = default;
         if (ctx.Workers <= 1 && IndexFusionMode.Enabled)
         {
             (input, pre) = CompileIndexInput(builder, plan.Input, ctx, nullKeyIndices: null);
         }
         else if (FusesExchange(ctx))
         {
-            (input, pre, preProjects) = CompileIndexInputCore(builder, plan.Input, ctx, nullKeyIndices: null);
+            (input, pre, preProjects, pastProjection) = CompileIndexInputCore(builder, plan.Input, ctx, nullKeyIndices: null);
         }
         else
         {
             input = CompilePlan(builder, plan.Input, ctx);
         }
 
-        // The partition the unfused chain's output would carry: its input's through filters only, none
-        // past a projection (as CompileLinearChain records).
-        var inputPartition = ctx.Workers <= 1 || preProjects ? default : ctx.GetPartition(input);
+        // The partition the unfused chain's output would carry (as CompileLinearChain records it).
+        var inputPartition = ctx.Workers <= 1 ? default : preProjects ? pastProjection : ctx.GetPartition(input);
 
         // Group-key extractors. A key is any scalar expression (bare column,
         // CAST(ts AS DATE), a + b, …), compiled once to a delegate run per row —

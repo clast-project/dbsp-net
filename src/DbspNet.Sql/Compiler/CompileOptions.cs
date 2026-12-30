@@ -130,6 +130,15 @@ public sealed record CompileOptions
     public long BroadcastMaxRows { get; init; }
 
     /// <summary>
+    /// Opt-out of spreading the pairs of a correlated subquery that no equality links to the outer query
+    /// (<c>b.v &lt; a.v</c>) over the workers: both sides are gathered on worker 0 instead. That holds each row once and
+    /// sends it once, and one worker computes all pairs. By default each row goes to one line of a
+    /// <see cref="DbspNet.Core.Circuit.WorkerGrid"/>, or to every worker where <see cref="BroadcastMaxRows"/> says its side
+    /// is small. It decides where the join's state lives, so a snapshot is restored with the value it was written with.
+    /// </summary>
+    public bool GatherSubqueryPairs { get; init; }
+
+    /// <summary>
     /// Base-relation row counts (source table name → row count) the deployment
     /// supplies for the <see cref="BroadcastMaxRows"/> gate — e.g. from Delta table
     /// metadata. The compiler propagates these through each view to estimate the
