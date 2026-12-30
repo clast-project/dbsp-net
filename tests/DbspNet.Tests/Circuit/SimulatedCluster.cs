@@ -469,6 +469,7 @@ internal sealed class SimulatedCluster : IDisposable
                     }
                 }
 
+                _failed = true;
                 throw hung;
             }
 

@@ -360,14 +360,17 @@ public class ClusterTests
         Assert.Contains("does not match its bytes", Assert.Single(ports.Failures).Message, StringComparison.Ordinal);
     }
 
-    /// <summary>A message is refused when the workers have all they need, and the tick ends before the receive thread has
-    /// failed the circuit: the tick must not be reported done.</summary>
-    [Fact]
-    public void ATickThatEndsAfterARefusal_Fails()
+    /// <summary>A message is refused, or the transport fails, when the workers have all they need, and the tick ends before the
+    /// receive thread has failed the circuit: the tick must not be reported done.</summary>
+    [Theory]
+    [InlineData("refused")]
+    [InlineData("damaged header")]
+    [InlineData("closed")]
+    public void ATickThatEndsAfterARefusal_Fails(string how)
     {
-        using var ports = new Ports("0|1");
         using var refused = new ManualResetEventSlim();
         using var ended = new ManualResetEventSlim();
+        using var ports = new Ports("0|1"); // disposed first: its receive threads use the events
         ports.OnFailure = () =>
         {
             refused.Set();
@@ -376,10 +379,28 @@ public class ClusterTests
         ports.All[0].Complete();
         ports.All[1].Complete();
         Assert.False(ports.All[1].Receive(out _, out _));
-        Forge(ports, new ExchangeCompletion(1, 0, null), position: 0);
-        Assert.True(refused.Wait(HangGuard.Timeout));
-        var e = Record.Exception(ports.Groups[1].EndTick);
-        ended.Set();
+        Exception? e;
+        try
+        {
+            if (how == "closed")
+            {
+                ports.Endpoints[1].Dispose();
+            }
+            else
+            {
+                ports.Network.DamageHeader = how == "refused" ? null : header => header[8] ^= 1;
+                Forge(ports, new ExchangeCompletion(1, 0, null), position: 0);
+            }
+
+            Assert.True(refused.Wait(HangGuard.Timeout));
+            e = Record.Exception(ports.Groups[1].EndTick);
+        }
+        finally
+        {
+            ended.Set();
+        }
+
+        Assert.NotNull(e);
         Assert.Same(Assert.Single(ports.Failures), e);
     }
 
@@ -395,11 +416,13 @@ public class ClusterTests
         Assert.False(ports.All[1].Receive(out _, out _));
         Exception? thrown = null;
         var ends = new Thread(() => thrown = Record.Exception(group.EndTick)) { IsBackground = true };
-        bool ended;
+        bool came, ended;
         GroupReceiveCounts whileHeld;
         lock (group.Gate)
         {
+            // The receive thread takes the frame just before it takes the gate. Without the gate it would count it, and let it go.
             Forge(ports, Nothing, position: 0);
+            came = SpinWait.SpinUntil(() => group.HeldFrames == 1 || group.Received.Duplicates == 1, HangGuard.Timeout);
             ends.Start();
             ended = ends.Join(100);
             whileHeld = group.Received;
@@ -407,6 +430,7 @@ public class ClusterTests
 
         Assert.True(ends.Join(HangGuard.Timeout));
         Assert.Null(thrown);
+        Assert.True(came);
         Assert.False(ended);
         Assert.Equal((0, 0), (whileHeld.Duplicates, whileHeld.FinishedTick));
         AwaitReceived(ports, m => m.Duplicates + m.FinishedTick == 1);
@@ -678,6 +702,29 @@ public class ClusterTests
         cluster.Network.Tamper = (_, _) => throw new IOException("the link is down");
         Assert.Equal("the link is down", Assert.Throws<IOException>(cluster.Step).Message);
         Assert.All(cluster.Programs, p => Assert.NotNull(p.Circuit.Fault));
+    }
+
+    /// <summary>A message that never comes, with another held back behind it: the harness gives up, and its accounting of the
+    /// network's faults does not hide why.</summary>
+    [Fact]
+    public void AMessageThatIsLost_EndsInTheHarnesssTimeout()
+    {
+        Assert.Throws<TimeoutException>(() =>
+        {
+            using var cluster = new SimulatedCluster(Placement("0|1"), (shape, _) => Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"),
+                network: new InMemoryNetwork(2, new NetworkFaults(1, Delayed: 0, Copied: 0)));
+            cluster.Patience = TimeSpan.FromMilliseconds(500);
+            cluster.Network.Tamper = (_, m) => m.Position == 0 ? [] : [m];
+            cluster.Push(p => p.Table("t").Push(Enumerable.Range(0, 50).Select(i => (new object?[] { i, i }, 1L))));
+            try
+            {
+                cluster.Step();
+            }
+            finally
+            {
+                Assert.NotEqual(0, cluster.Received.HeldBackNow);
+            }
+        });
     }
 
     /// <summary>Between ticks too: the group learns of it before it is told to run the next.</summary>

@@ -1029,6 +1029,16 @@ expect  = "killed"
 timeout = 60
 
 [[mutant]]
+# The same, when it is the transport that fails.
+id      = "group-transport-failure-unnoticed-at-the-end"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''                _refused ??= e;'''
+replace = '''                _ = e;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
 # A copy whose bytes were damaged counts as a copy.
 id      = "group-damaged-copy-ignored"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"

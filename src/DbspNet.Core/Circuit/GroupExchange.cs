@@ -115,7 +115,8 @@ internal sealed class GroupExchanges : IExchangeFactory
         // message of the next tick.
         lock (_gate)
         {
-            // A message was refused, and the receive thread has yet to say so: the tick must not be reported done.
+            // A message was refused, or the transport failed, and the receive thread has yet to say so: the tick must not be
+            // reported done.
             if (_refused is { } refused)
             {
                 ExceptionDispatchInfo.Throw(refused);
@@ -186,6 +187,11 @@ internal sealed class GroupExchanges : IExchangeFactory
         }
         catch (Exception e)
         {
+            lock (_gate)
+            {
+                _refused ??= e;
+            }
+
             _fail!(e);
         }
     }
