@@ -1482,9 +1482,10 @@ are as before. In this order:
 
 - *Holding back* has no bound of its own. What waits is part of what this tick sends the group, and the inbox would hold it too. PR 5's budget has to cover both. `GroupReceiveCounts` has the number and the
   most at once.
-- *The same content* is the destination, the kind, the length and the frame's checksum, kept for each message until the tick ends. After that a copy is ignored unseen.
+- *The same content* is the destination, the kind, the length and the frame's checksum, kept for each message until the tick ends. A copy whose bytes do not match its checksum
+  fails the circuit, since nobody else looks at it. After the tick a copy is ignored unseen.
 - *The end of a tick.* A copy can come just as the driver ends the tick. Filed while the positions are cleared, it would be the first message of the next one. So the receive thread files, and the
-  driver ends the tick, under one lock of the group.
+  driver ends the tick, under one lock of the group. A refusal is recorded under it too, so a tick cannot be reported done between a refusal and the abort.
 - *Ignoring a finished tick's message hides no bug.* If it is no copy, a worker here ended the tick without an exchange that its sender takes part in, and that sender still waits.
 - *The incarnation* is picked by whoever starts the cluster, the same for every group and higher than any before. Counted by each end for itself, as it was, a build that failed halfway left the groups
   disagreeing for good. Where the number is kept is for step 5.
@@ -1499,7 +1500,7 @@ it, and changes nothing.
 
 Gates, against main (`7b048b97`), on the M4: the default, codec, forced and forced+critical suites pass. The random programs of a cluster pass at `DBSPNET_RANDOM_PROGRAMS=4000` with three seeds. `w1profile` B/ev is identical on
 all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, has the same digests, and B/ev within 0.25%; over three more runs of each, q4's ranges overlap. TPC-DI batch 1 was not run: a circuit that is no group of a cluster runs none of the
-changed code. All mutants of `cluster.toml`, `waits.toml`, `exchange.toml` and `hang.toml` are killed; 18 are new.
+changed code. All mutants of `cluster.toml`, `waits.toml`, `exchange.toml` and `hang.toml` are killed; 20 are new.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into

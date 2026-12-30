@@ -74,6 +74,7 @@ public class ClusterTests
                 g.Start(1, e =>
                 {
                     Failures.Enqueue(e);
+                    OnFailure?.Invoke();
                     Abort.Cancel();
                 });
             }
@@ -82,6 +83,9 @@ public class ClusterTests
         public CancellationTokenSource Abort { get; } = new();
 
         public System.Collections.Concurrent.ConcurrentQueue<Exception> Failures { get; } = new();
+
+        /// <summary>Called on the receive thread that refused a message, before the abort.</summary>
+        public Action? OnFailure { get; set; }
 
         public InMemoryNetwork Network { get; }
 
@@ -293,12 +297,19 @@ public class ClusterTests
         Assert.Equal((1, 1, 1), (ports.Groups[1].Received.HeldBack, ports.Groups[1].Received.HeldBackNow, ports.Groups[1].Received.MostHeldBack));
         ports.All[1].Complete();
         ports.All[2].Complete();
-        var waits = new Thread(ports.All[2].Await) { IsBackground = true };
+        Exception? thrown = null;
+        var waits = new Thread(() => thrown = Record.Exception(ports.All[2].Await)) { IsBackground = true };
         waits.Start();
-        Assert.False(waits.Join(50));
-
+        var early = waits.Join(50);
         Say(0, 1);
-        Assert.True(waits.Join(HangGuard.Timeout));
+        if (!waits.Join(HangGuard.Timeout))
+        {
+            ports.Abort.Cancel();
+            waits.Join();
+        }
+
+        Assert.Null(thrown);
+        Assert.False(early);
         Say(0, 1);
         Say(1, 2);
         AwaitReceived(ports, m => m.Duplicates == 3);
@@ -334,6 +345,42 @@ public class ClusterTests
         Forge(ports, differs == "content" ? new ExchangeCompletion(1, 0, null) : Nothing, position, destination: differs == "content" ? 1 : 2);
         Assert.True(SpinWait.SpinUntil(() => !ports.Failures.IsEmpty, HangGuard.Timeout));
         Assert.Contains("another message came in its place", Assert.Single(ports.Failures).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A copy that was damaged on the way is no copy, and nobody but the receive thread would see it.</summary>
+    [Fact]
+    public void ADamagedCopy_IsRefused()
+    {
+        using var ports = new Ports("0|1 2");
+        Forge(ports, Nothing, position: 0);
+        AwaitReceived(ports, _ => ports.Groups[1].HeldFrames == 1);
+        ports.Network.Damage = (_, frame) => frame[30] ^= 1; // its checksum still says what the first one's did
+        Forge(ports, Nothing, position: 0);
+        Assert.True(SpinWait.SpinUntil(() => !ports.Failures.IsEmpty, HangGuard.Timeout));
+        Assert.Contains("does not match its bytes", Assert.Single(ports.Failures).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A message is refused when the workers have all they need, and the tick ends before the receive thread has
+    /// failed the circuit: the tick must not be reported done.</summary>
+    [Fact]
+    public void ATickThatEndsAfterARefusal_Fails()
+    {
+        using var ports = new Ports("0|1");
+        using var refused = new ManualResetEventSlim();
+        using var ended = new ManualResetEventSlim();
+        ports.OnFailure = () =>
+        {
+            refused.Set();
+            ended.Wait(HangGuard.Timeout);
+        };
+        ports.All[0].Complete();
+        ports.All[1].Complete();
+        Assert.False(ports.All[1].Receive(out _, out _));
+        Forge(ports, new ExchangeCompletion(1, 0, null), position: 0);
+        Assert.True(refused.Wait(HangGuard.Timeout));
+        var e = Record.Exception(ports.Groups[1].EndTick);
+        ended.Set();
+        Assert.Same(Assert.Single(ports.Failures), e);
     }
 
     /// <summary>A message for which the tick has no place cannot wait for ever: the tick fails when it ends.</summary>

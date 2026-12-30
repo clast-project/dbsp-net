@@ -202,8 +202,8 @@ timeout = 60
 [[mutant]]
 id      = "group-receive-error-swallowed"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''                    _fail!(refused);'''
-replace = '''                    _ = refused;'''
+find    = '''                    _fail!(_refused); // not under the gate: it releases the workers'''
+replace = '''                    _ = _refused;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
@@ -228,7 +228,7 @@ id      = "group-frame-kept-after-refusal"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
 find    = '''                if (!taken)
 '''
-replace = '''                if (!taken && refused is null)
+replace = '''                if (!taken && _refused is null)
 '''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
@@ -987,11 +987,11 @@ timeout = 60
 # A copy that comes as the tick ends is filed as the first message of the next.
 id      = "group-tick-ends-while-filing"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''                    lock (_gate)
-                    {
-                        File(message, frame, ref taken);
-                    }'''
-replace = '''                    File(message, frame, ref taken);'''
+find    = '''
+                var taken = false;
+                lock (_gate)'''
+replace = '''
+                var taken = false;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
@@ -1001,6 +1001,26 @@ id      = "group-no-position-filed"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
 find    = '''if (message.Position < 0)'''
 replace = '''if (message.Position < -9)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+# A message is refused as the tick ends, and the tick is reported done.
+id      = "group-refusal-unnoticed-at-the-end"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (_refused is { } refused)'''
+replace = '''if (_refused is { } refused && _tick < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+# A copy whose bytes were damaged counts as a copy.
+id      = "group-damaged-copy-ignored"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (!ExchangeFrames.IsWhole(bytes))'''
+replace = '''if (bytes.Length < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60

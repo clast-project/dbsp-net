@@ -1,5 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using DbspNet.Core.Operators.Stateful.Blocks;
 
@@ -32,6 +33,7 @@ internal sealed class GroupExchanges : IExchangeFactory
     private Action<Exception>? _fail;
     private long _tick; // whose messages may come
     private GroupReceiveCounts _received;
+    private Exception? _refused; // under the gate: what the receive thread is about to fail the circuit with
     private long _held;
     private volatile bool _disposed;
 
@@ -110,6 +112,12 @@ internal sealed class GroupExchanges : IExchangeFactory
         // message of the next tick.
         lock (_gate)
         {
+            // A message was refused, and the receive thread has yet to say so: the tick must not be reported done.
+            if (_refused is { } refused)
+            {
+                ExceptionDispatchInfo.Throw(refused);
+            }
+
             foreach (var exchange in _exchanges)
             {
                 exchange.EndTick();
@@ -144,17 +152,16 @@ internal sealed class GroupExchanges : IExchangeFactory
                 }
 
                 var taken = false;
-                Exception? refused = null;
-                try
+                lock (_gate)
                 {
-                    lock (_gate)
+                    try
                     {
                         File(message, frame, ref taken);
                     }
-                }
-                catch (Exception e)
-                {
-                    refused = e;
+                    catch (Exception e)
+                    {
+                        _refused = e;
+                    }
                 }
 
                 if (!taken)
@@ -162,10 +169,10 @@ internal sealed class GroupExchanges : IExchangeFactory
                     Return(frame);
                 }
 
-                if (refused is not null)
+                if (_refused is not null) // only this thread sets it
                 {
                     failed = true;
-                    _fail!(refused);
+                    _fail!(_refused); // not under the gate: it releases the workers
                 }
             }
 
@@ -349,6 +356,12 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
             if (content != first)
             {
                 throw GroupExchanges.Unexpected(message, "another message came in its place");
+            }
+
+            // Nobody else looks at a copy.
+            if (!ExchangeFrames.IsWhole(bytes))
+            {
+                throw GroupExchanges.Unexpected(message, "it is a copy whose checksum does not match its bytes");
             }
 
             _group.CountDuplicate();
