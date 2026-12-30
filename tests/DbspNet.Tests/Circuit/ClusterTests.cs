@@ -910,8 +910,9 @@ public class ClusterTests
     public void AnOldMarker_IsIgnored_AndOneThatCannotBe_IsRefused()
     {
         using var ports = new Ports("0|1", incarnation: 4);
-        void Say(long incarnation, long tick, params (int, int, int)[] sent) =>
-            ports.Endpoints[0].Send(1, GroupMessage.Marker(incarnation, tick, 0), new GroupMarker(9, sent).Encode());
+        void Say(long incarnation, long tick, params (int, int, int)[] sent) => SayTotal(9, incarnation, tick, sent);
+        void SayTotal(long total, long incarnation, long tick, params (int, int, int)[] sent) =>
+            ports.Endpoints[0].Send(1, GroupMessage.Marker(incarnation, tick, 0), new GroupMarker(total, sent).Encode());
         Say(3, 1);
         AwaitReceived(ports, m => m.OlderIncarnation == 1);
         Say(4, 0);
@@ -919,6 +920,14 @@ public class ClusterTests
         Assert.True(SpinWait.SpinUntil(() => ports.Groups[1].Report(1, []).Marked[0] == 9, HangGuard.Timeout));
         Assert.Equal(new MissingMessage(0, "test", 0, 0), ports.Groups[1].Report(1, []).Missing[0]);
         Assert.Equal((0L, 0L), (ports.Groups[1].Received.FinishedTick, ports.Groups[1].HeldFrames));
+
+        // A copy of an earlier one overtaken by it changes nothing; a later one counts. What an earlier life says shows when both have come.
+        SayTotal(7, 4, 1);
+        Say(3, 1);
+        AwaitReceived(ports, m => m.OlderIncarnation == 2);
+        Assert.Equal((9, true), (ports.Groups[1].Report(1, []).Marked[0], ports.Groups[1].Report(1, []).Missing[0] is not null));
+        SayTotal(10, 4, 1);
+        Assert.True(SpinWait.SpinUntil(() => ports.Groups[1].Report(1, []).Marked[0] == 10, HangGuard.Timeout));
         Assert.Empty(ports.Failures);
 
         foreach (var bad in new[] { (1, 0, 1), (-1, 0, 1), (0, 1, 1), (0, 2, 1), (0, -1, 1) })
@@ -1135,9 +1144,11 @@ public class ClusterTests
         Assert.True(next.Received.OlderIncarnation > 0);
     }
 
-    /// <summary>What was under way when a cluster ended, comes to the next.</summary>
-    [Fact]
-    public void WhatWasUnderWay_ReachesTheNextLife()
+    /// <summary>What was under way when a cluster ended comes to the next, before whatever that sends first.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WhatWasUnderWay_ReachesTheNextLife(bool marker)
     {
         var network = new InMemoryNetwork(2, new NetworkFaults(1, Delayed: 0, Copied: 0));
         using (var from = network.Connect(0, 1))
@@ -1148,7 +1159,7 @@ public class ClusterTests
 
         using var sender = network.Connect(0, 2);
         using var end = network.Connect(1, 2);
-        sender.Send(1, new GroupMessage(2, 1, 0, 0, 1, 0, Completes: false), new byte[8]);
+        sender.Send(1, marker ? GroupMessage.Marker(2, 1, 0) : new GroupMessage(2, 1, 0, 0, 1, 0, Completes: false), new byte[8]);
         for (var life = 1; life <= 2; life++)
         {
             Assert.True(end.Receive(out var m, out var frame));

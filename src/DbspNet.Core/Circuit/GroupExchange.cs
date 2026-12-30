@@ -324,7 +324,14 @@ internal sealed class GroupExchanges : IExchangeFactory
 
         if (m.IsMarker)
         {
-            _marks[_placement.GroupOf(m.Source)] = Checked(m, GroupMarker.Decode(frame.Memory.Span));
+            // A copy of an earlier marker may come after a later one, which is not sent again.
+            var marker = Checked(m, GroupMarker.Decode(frame.Memory.Span));
+            ref var last = ref _marks[_placement.GroupOf(m.Source)];
+            if (last is null || marker.Total > last.Total)
+            {
+                last = marker;
+            }
+
             return;
         }
 

@@ -94,7 +94,7 @@ internal readonly record struct GroupMessage(
 /// One group's end of what joins the groups of a cluster (docs/design-distributed.md, D3 and D10). A message may come late, out of
 /// order or more than once, and so may one of an earlier incarnation. It comes unaltered, or the transport says that it failed. One may also never come: a
 /// marker (<see cref="GroupMessage.IsMarker"/>) then shows it. A marker is not lost, and comes after every message sent to
-/// that group before it that will ever come, though copies may follow.
+/// that group before it that will ever come, though copies may follow, of a marker too.
 /// </summary>
 /// <remarks>Disposing it, from any thread, ends a <see cref="Receive"/> that waits and lets go of whatever has not been
 /// received.</remarks>

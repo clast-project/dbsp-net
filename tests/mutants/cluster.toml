@@ -1375,3 +1375,21 @@ replace = ''''''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
+
+[[mutant]]
+id      = "group-marker-oldest-wins"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (last is null || marker.Total > last.Total)'''
+replace = '''if (last is null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-marker-latest-to-come-wins"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (last is null || marker.Total > last.Total)'''
+replace = '''if (last is null || marker.Total > 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60

@@ -222,6 +222,11 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
                 }
             }
 
+            if (old is { } o)
+            {
+                peer.Enqueue(group, o.Header, Copy(o.Frame), Kind.Old); // ahead of the new one, whose place it may have
+            }
+
             if (message.IsMarker)
             {
                 var bytes = new byte[GroupMessage.Bytes];
@@ -236,11 +241,6 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
             if (message.Destination == GroupMessage.WholeGroup)
             {
                 Interlocked.Increment(ref network.Broadcasts);
-            }
-
-            if (old is { } o)
-            {
-                peer.Enqueue(group, o.Header, Copy(o.Frame), Kind.Old); // ahead of the new one, whose place it may have
             }
 
             foreach (var m in network.Tamper?.Invoke(to, message) ?? [message])
