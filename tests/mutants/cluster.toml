@@ -702,3 +702,15 @@ replace = '''static () => true,'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests.EverySwitchThatIsCompared"
 expect  = "killed"
 timeout = 120
+
+[[mutant]]
+# The position moves on after the message is filed, which can be in the next tick.
+id      = "group-position-advanced-late"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''        next++;'''
+replace = '''
+        var source = message.Source;
+        _ = Task.Delay(1).ContinueWith(_ => _positions[source]++);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60

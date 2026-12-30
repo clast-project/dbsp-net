@@ -250,6 +250,10 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
             throw GroupExchanges.Unexpected(message, $"message {next} of its source was expected");
         }
 
+        // Before the message is filed: with the last one, the worker can end the tick, which clears the positions, before
+        // this thread runs again.
+        next++;
+
         // Only which of the two it is; the worker checks the frame.
         var completes = frame.Memory.Length > 5 && (FrameType)frame.Memory.Span[5] == FrameType.Completion;
         if (message.Destination != GroupMessage.WholeGroup)
@@ -271,8 +275,6 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
                 inbox.File(message.Source, new Item(shared), completes, remote: true);
             }
         }
-
-        next++;
 
         static void Check(Inbox inbox, in GroupMessage message)
         {

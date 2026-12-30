@@ -420,6 +420,21 @@ public class ClusterTests
         Assert.False(end!.Receive(out _, out _));
     }
 
+    /// <summary>A tick can end the moment its last message is filed, so the receive thread may do nothing for it afterwards: what
+    /// it did late would count for the next tick. Many short ticks at once, so that some receive thread loses its core there.</summary>
+    [Fact]
+    public void ATickThatEndsAsItsLastMessageIsFiled_LeavesNothingForTheNext()
+    {
+        Parallel.For(0, 2 * Environment.ProcessorCount, new ParallelOptions { MaxDegreeOfParallelism = 2 * Environment.ProcessorCount }, _ =>
+        {
+            using var cluster = new SimulatedCluster(Placement("0|1"), (shape, _) => Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"));
+            for (var tick = 0; tick < 1500; tick++)
+            {
+                cluster.Step();
+            }
+        });
+    }
+
     // ---- refusals ----
 
     [Fact]
