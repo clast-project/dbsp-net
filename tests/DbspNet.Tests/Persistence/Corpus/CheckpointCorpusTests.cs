@@ -18,6 +18,7 @@
 //      cannot move past the corpus without a new generation, and its fingerprints are this build's, so
 //      neither can the plan of a recipe program without a revision (scripts/regen-checkpoint-corpus.sh);
 //   5. writing the corpus is deterministic: the same recipe writes the same bytes.
+using System.Globalization;
 using DbspNet.Connectors.Abstractions;
 using DbspNet.Core.IO;
 using DbspNet.Persistence;
@@ -371,7 +372,7 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
         Assert.Equal(["block_set", "journal", "parallel_manifest", "snapshot_manifest", "wal_manifest"], probed);
     }
 
-    // bytes with one bit of its version field cleared (the lowest set bit), so it reads as an older version.
+    // bytes with one bit of its version field flipped, so it reads as an older version.
     private static byte[] OlderVersion(string format, byte[] bytes)
     {
         var copy = (byte[])bytes.Clone();
@@ -390,9 +391,32 @@ public class CheckpointCorpusTests(ITestOutputHelper output)
             at++;
         }
 
-        Assert.True(copy[at] is > (byte)'0' and <= (byte)'9' && copy[at + 1] is < (byte)'0' or > (byte)'9', $"a {format}'s version is not one digit");
-        copy[at] = (byte)(copy[at] ^ ((copy[at] - '0') & -(copy[at] - '0'))); // clear the digit's low set bit
-        return copy;
+        var end = at;
+        while (char.IsAsciiDigit((char)copy[end]))
+        {
+            end++;
+        }
+
+        // The first flip that leaves an older version the field could hold: 9 to 8, or 10 to "1 " (a '0' is one
+        // bit from a space). Not 10 to 00, which is no JSON number.
+        var version = int.Parse(copy.AsSpan(at, end - at), CultureInfo.InvariantCulture);
+        for (var i = end - 1; i >= at; i--)
+        {
+            for (var bit = 1; bit < 256; bit <<= 1)
+            {
+                copy[i] ^= (byte)bit;
+                var text = System.Text.Encoding.Latin1.GetString(copy, at, end - at).TrimEnd(' ');
+                if ((text == "0" || (text.Length > 0 && text[0] != '0')) && text.All(char.IsAsciiDigit)
+                    && int.Parse(text, CultureInfo.InvariantCulture) < version)
+                {
+                    return copy;
+                }
+
+                copy[i] ^= (byte)bit;
+            }
+        }
+
+        throw new InvalidOperationException($"no one-bit flip makes a {format}'s version {version} older");
     }
 
     // Whether this build reads a format of this generation.

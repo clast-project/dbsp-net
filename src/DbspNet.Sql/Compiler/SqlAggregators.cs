@@ -81,16 +81,6 @@ internal abstract class SqlAggregator
 
     /// <summary>The slot's value, equal to <see cref="Compute"/> over the same rows.</summary>
     public virtual object? PartialResult(PartialSlot acc) => throw new NotSupportedException(GetType().Name);
-
-    /// <summary>Writes a <c>double</c> then a <c>long</c> — the shape every persisted
-    /// accumulator here starts with.</summary>
-    private protected static void WriteDoubleLong(IBufferWriter<byte> writer, double d, long n)
-    {
-        var span = writer.GetSpan(16);
-        BitConverter.TryWriteBytes(span[..8], d);
-        BitConverter.TryWriteBytes(span.Slice(8, 8), n);
-        writer.Advance(16);
-    }
 }
 
 /// <summary>One aggregate's partial accumulator (§3.15): a count, or the best value so far.</summary>
@@ -282,7 +272,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
 
     private sealed class SumStateDouble
     {
-        public double Sum;
+        public DoubleSum Sum;
         public long DistinctNonNullRows;
     }
 
@@ -329,7 +319,7 @@ internal sealed class SqlSumAggregator : SqlAggregator
 
             case SqlDoubleType:
                 {
-                    double sum = 0;
+                    var sum = default(DoubleSum);
                     var any = false;
                     long n = 0;
                     Int128 nExact = 0; // #49: summed exactly, narrowed once
@@ -341,14 +331,14 @@ internal sealed class SqlSumAggregator : SqlAggregator
                             continue;
                         }
 
-                        sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
+                        sum.Add(Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);
                         any = true;
                         nExact += w.Value;
                     }
 
                     n = checked((long)(n + nExact));
 
-                    return SumPresence.Present(_summedWeight, any, n) ? sum : null;
+                    return SumPresence.Present(_summedWeight, any, n) ? sum.Value : null;
                 }
 
             case SqlDecimalType:
@@ -424,14 +414,14 @@ internal sealed class SqlSumAggregator : SqlAggregator
                             continue;
                         }
 
-                        s.Sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
+                        s.Sum.Add(Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);
                         SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, ref summed, row, w.Value, after);
                     }
 
                     SumPresence.Settle(ref s.DistinctNonNullRows, summed);
 
                     state = s;
-                    return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)s.Sum : null;
+                    return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)s.Sum.Value : null;
                 }
 
             case SqlDecimalType:
@@ -477,15 +467,16 @@ internal sealed class SqlSumAggregator : SqlAggregator
     public override void WriteState(IBufferWriter<byte> writer, object? state)
     {
         var s = state as SumStateDouble ?? new SumStateDouble();
-        WriteDoubleLong(writer, s.Sum, s.DistinctNonNullRows);
+        s.Sum.Write(writer);
+        LinearStateIo.WriteInt64(writer, s.DistinctNonNullRows);
     }
 
     public override void MergePersistedState(ref object? state, ReadOnlySpan<byte> blob)
     {
         state = new SumStateDouble
         {
-            Sum = BitConverter.ToDouble(blob[..8]),
-            DistinctNonNullRows = BitConverter.ToInt64(blob.Slice(8, 8)),
+            Sum = DoubleSum.Read(ref blob),
+            DistinctNonNullRows = LinearStateIo.ReadInt64(ref blob),
         };
     }
 }
@@ -678,7 +669,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
 
     private sealed class AvgStateDouble
     {
-        public double Sum;
+        public DoubleSum Sum;
         public long NonNullCount;
     }
 
@@ -771,7 +762,7 @@ internal sealed class SqlAvgAggregator : SqlAggregator
         }
         else
         {
-            double sum = 0;
+            var sum = default(DoubleSum);
             long count = 0;
             Int128 countExact = 0; // #49: summed exactly, narrowed once
             foreach (var (row, w) in rows)
@@ -782,13 +773,13 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                     continue;
                 }
 
-                sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
+                sum.Add(Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);
                 countExact += w.Value;
             }
 
             count = checked((long)(count + countExact));
 
-            return count == 0 ? null : sum / count;
+            return count == 0 ? null : sum.Value / count;
         }
     }
 
@@ -855,14 +846,14 @@ internal sealed class SqlAvgAggregator : SqlAggregator
                     continue;
                 }
 
-                s.Sum += Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) * w.Value;
+                s.Sum.Add(Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture), w.Value);
                 nonNullCountExact += w.Value;
             }
 
             s.NonNullCount = checked((long)(s.NonNullCount + nonNullCountExact));
 
             state = s;
-            return s.NonNullCount == 0 ? null : (object)(s.Sum / s.NonNullCount);
+            return s.NonNullCount == 0 ? null : (object)(s.Sum.Value / s.NonNullCount);
         }
     }
 
@@ -873,15 +864,16 @@ internal sealed class SqlAvgAggregator : SqlAggregator
     public override void WriteState(IBufferWriter<byte> writer, object? state)
     {
         var s = state as AvgStateDouble ?? new AvgStateDouble();
-        WriteDoubleLong(writer, s.Sum, s.NonNullCount);
+        s.Sum.Write(writer);
+        LinearStateIo.WriteInt64(writer, s.NonNullCount);
     }
 
     public override void MergePersistedState(ref object? state, ReadOnlySpan<byte> blob)
     {
         state = new AvgStateDouble
         {
-            Sum = BitConverter.ToDouble(blob[..8]),
-            NonNullCount = BitConverter.ToInt64(blob.Slice(8, 8)),
+            Sum = DoubleSum.Read(ref blob),
+            NonNullCount = LinearStateIo.ReadInt64(ref blob),
         };
     }
 }
@@ -919,8 +911,8 @@ internal sealed class SqlStddevAggregator : SqlAggregator
 
     private sealed class MomentState
     {
-        public double Sum;
-        public double SumSq;
+        public DoubleSum Sum;
+        public DoubleSum SumSq;
         public long NonNullCount;
     }
 
@@ -945,7 +937,7 @@ internal sealed class SqlStddevAggregator : SqlAggregator
 
     public override object? Compute(IMultiset<StructuralRow, Z64> rows)
     {
-        double sum = 0, sumSq = 0;
+        DoubleSum sum = default, sumSq = default;
         long n = 0;
         Int128 nExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in rows)
@@ -957,14 +949,14 @@ internal sealed class SqlStddevAggregator : SqlAggregator
             }
 
             var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
-            sum += x * w.Value;
-            sumSq += x * x * w.Value;
+            sum.Add(x, w.Value);
+            sumSq.Add(x * x, w.Value);
             nExact += w.Value;
         }
 
         n = checked((long)(n + nExact));
 
-        return Finish(sum, sumSq, n);
+        return Finish(sum.Value, sumSq.Value, n);
     }
 
     public override object? Update(
@@ -984,15 +976,15 @@ internal sealed class SqlStddevAggregator : SqlAggregator
             }
 
             var x = Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture);
-            s.Sum += x * w.Value;
-            s.SumSq += x * x * w.Value;
+            s.Sum.Add(x, w.Value);
+            s.SumSq.Add(x * x, w.Value);
             nonNullCountExact += w.Value;
         }
 
         s.NonNullCount = checked((long)(s.NonNullCount + nonNullCountExact));
 
         state = s;
-        return Finish(s.Sum, s.SumSq, s.NonNullCount);
+        return Finish(s.Sum.Value, s.SumSq.Value, s.NonNullCount);
     }
 
     // Both moments are double accumulators, so this form is always order-sensitive.
@@ -1001,20 +993,18 @@ internal sealed class SqlStddevAggregator : SqlAggregator
     public override void WriteState(IBufferWriter<byte> writer, object? state)
     {
         var s = state as MomentState ?? new MomentState();
-        var span = writer.GetSpan(24);
-        BitConverter.TryWriteBytes(span[..8], s.Sum);
-        BitConverter.TryWriteBytes(span.Slice(8, 8), s.SumSq);
-        BitConverter.TryWriteBytes(span.Slice(16, 8), s.NonNullCount);
-        writer.Advance(24);
+        s.Sum.Write(writer);
+        s.SumSq.Write(writer);
+        LinearStateIo.WriteInt64(writer, s.NonNullCount);
     }
 
     public override void MergePersistedState(ref object? state, ReadOnlySpan<byte> blob)
     {
         state = new MomentState
         {
-            Sum = BitConverter.ToDouble(blob[..8]),
-            SumSq = BitConverter.ToDouble(blob.Slice(8, 8)),
-            NonNullCount = BitConverter.ToInt64(blob.Slice(16, 8)),
+            Sum = DoubleSum.Read(ref blob),
+            SumSq = DoubleSum.Read(ref blob),
+            NonNullCount = LinearStateIo.ReadInt64(ref blob),
         };
     }
 }

@@ -282,7 +282,7 @@ duplicate output into a sink that does not truncate.
 **Format versions.** The six persisted formats are versioned independently: snapshot manifest
 (`manifest.json`), parallel manifest (`parallel.json`), run file, block set, tick journal and WAL
 manifest. A version changes only when the meaning of the bytes does. A **generation** is one
-combination of their versions, named after them: `m9-p4-r6-b3-j2-w3` is snapshot manifest 9, parallel
+combination of their versions, named after them: `m10-p4-r6-b3-j2-w3` is snapshot manifest 10, parallel
 4, run 6, block set 3, journal 2, WAL 3. Files without a version of their own (`runs.txt`, stream-layout
 op files, WAL segments) are covered by the manifest that lists them.
 
@@ -461,7 +461,8 @@ entries, written by recipe 1 (`tests/DbspNet.Tests/Persistence/Corpus/Checkpoint
 
 The mixed program has a block-held join, GROUP BY with exact and DOUBLE aggregates (whose per-group
 state is persisted), DISTINCT and TOP-K; the window program LAG, RANK and a framed SUM. A generation
-is about 360 KiB. Four generations are checked in: `m9-p4-r6-b3-j2-w3`, the current one;
+is about 360 KiB. Five generations are checked in: `m10-p4-r6-b3-j2-w3`, the current one;
+`m9-p4-r6-b3-j2-w3` (from before #209's DOUBLE sums, below),
 `m8-p4-r6-b3-j2-w3` (no stamp and no plan fingerprint, below) and `m7-p4-r6-b3-j2-w3` (from before exact
 AVG over integers, design-data-errors.md), whose snapshot manifests are no longer read, so each of their
 entries is a refusal test; and `m6-p3-r5-b2-j1-w2`, written by the same recipe on `b287f16` (the last build
@@ -474,7 +475,7 @@ a change that moves one for the recipe's programs fails the corpus test.
 
 *A change of plan alone* (an optimizer rewrite, say) moves no format version, and may be right. It then
 gets a **revision**: `scripts/regen-checkpoint-corpus.sh` writes the same formats' next one,
-`m9-p4-r6-b3-j2-w3.2`, and leaves the older as it is. The newest revision at the formats this build writes is
+`m10-p4-r6-b3-j2-w3.2`, and leaves the older as it is. The newest revision at the formats this build writes is
 the current generation, and all of it must restore. An entry of an older one that this build plans or
 compiles to other fingerprints may be refused for that, as any build's state is by another build between
 releases, or restored (`IFingerprintAlias`) and match the oracle; its files must still be read by their
@@ -868,6 +869,11 @@ Schema version 8 (2026-12) refuses version 7: AVG of an integer typed DOUBLE (th
 keeps its sum exactly (docs/design-data-errors.md), and the linear aggregate's cell for it went from
 a double running total (16 bytes) to an Int128 sum (24 bytes), which a version-7 cell would be
 misread as. The trace-backed AVG no longer persists that state at all; it refolds.
+Schema version 10 (2026-12) refuses version 9: a DOUBLE sum (SUM, AVG, VAR, STDDEV) is no longer one
+double, which stayed NaN after the NaN that made it so was deleted (#209). It is a `DoubleSum`: the total
+of the ordinary values, bit for bit as before, and beside it, only while a group holds any, the summed
+weights of NaN and of each infinity and the exact sum of the values of at least 2^800. The state is the
+total's 8 bytes and one flag byte, plus 52 bytes and the exact sum's own when the flag is set.
 `SnapshotCheckpointStore` implements both `ICheckpointStore` and `IParallelCheckpointStore`, and
 the parallel `ProgramRunner.CreateAsync` overload takes the latter. A persistent deploy with
 `DBSPNET_WORKERS > 1` therefore runs parallel instead of falling back to serial.
