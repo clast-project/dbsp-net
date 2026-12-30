@@ -12,7 +12,7 @@ namespace DbspNet.Core.Circuit;
 /// </summary>
 /// <param name="Incarnation">Which life of the cluster it belongs to.</param>
 /// <param name="Tick">The tick it was sent in.</param>
-/// <param name="Exchange">The exchange's position in the build.</param>
+/// <param name="Exchange">The exchange's position in the build, or <see cref="NoExchange"/> for a marker.</param>
 /// <param name="Source">The sending worker's global id.</param>
 /// <param name="Destination">The receiving worker's global id, or <see cref="WholeGroup"/>.</param>
 /// <param name="Position">How many messages the source sent this group before it, in this tick and exchange. A
@@ -24,6 +24,15 @@ internal readonly record struct GroupMessage(
 {
     /// <summary>The destination of a broadcast: every worker of the group it was sent to.</summary>
     public const int WholeGroup = -1;
+
+    /// <summary>The exchange of a marker, which counts messages and is none (<see cref="GroupMarker"/>).</summary>
+    public const int NoExchange = -1;
+
+    public bool IsMarker => Exchange == NoExchange;
+
+    /// <summary>A marker's header. Any worker of the group that sends it will do as its source.</summary>
+    public static GroupMessage Marker(long incarnation, long tick, int source) =>
+        new(incarnation, tick, NoExchange, source, WholeGroup, Position: 0, Completes: false);
 
     /// <summary>The length of <see cref="Write"/>'s bytes.</summary>
     public const int Bytes = 56;
@@ -83,7 +92,9 @@ internal readonly record struct GroupMessage(
 
 /// <summary>
 /// One group's end of what joins the groups of a cluster (docs/design-distributed.md, D3 and D10). A message may come late, out of
-/// order or more than once, and so may one of an earlier incarnation. It comes unaltered, or the transport says that it failed.
+/// order or more than once, and so may one of an earlier incarnation. It comes unaltered, or the transport says that it failed. One may also never come: a
+/// marker (<see cref="GroupMessage.IsMarker"/>) then shows it. A marker is not lost, and comes after every message sent to
+/// that group before it that will ever come, though copies may follow.
 /// </summary>
 /// <remarks>Disposing it, from any thread, ends a <see cref="Receive"/> that waits and lets go of whatever has not been
 /// received.</remarks>
@@ -95,7 +106,7 @@ internal interface IGroupTransport : IDisposable
 
     /// <summary>Send <paramref name="frame"/> to <paramref name="group"/>. Its bytes are only read during the call, so the same
     /// frame can go to several groups. From any worker's thread; it must not wait until the other group's workers
-    /// receive (D5).</summary>
+    /// receive (D5). A marker comes from the thread that drives the group.</summary>
     void Send(int group, in GroupMessage message, ReadOnlyMemory<byte> frame);
 
     /// <summary>The next message for this group, waiting for one; false once this end is disposed. One thread calls it. The

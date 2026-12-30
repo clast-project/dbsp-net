@@ -598,13 +598,14 @@ internal static class ProgramOracle
         whole!.Dispose();
         try
         {
-            var engine = new ClusterProgramEngine(new SimulatedCluster(
+            SimulatedCluster Life() => new(
                 placement,
                 (shape, _) => SqlProgram.TryCompileParallel(statements, viewSet, shape, out var p, dialect: program.Family.Dialect)
                     ? p!
                     : throw new InvalidOperationException("the program compiles in one process and not in a group"),
                 order,
-                network));
+                network);
+            var engine = new ClusterProgramEngine(Life(), network is null ? null : Life);
             engines.Add(engine);
             pairs.Add((engine, serial));
         }

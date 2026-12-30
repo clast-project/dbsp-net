@@ -64,6 +64,9 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
                     coverage.Add("messages held back", (int)met.HeldBack);
                     coverage.Add("copies in their tick", (int)met.Duplicates);
                     coverage.Add("copies after their tick", (int)met.FinishedTick);
+                    coverage.Add("messages lost", (int)network.Lost);
+                    coverage.Add("crashes", (int)network.Crashes);
+                    coverage.Add("clusters that started again", network.NextIncarnation() > 2 ? 1 : 0);
                 }
 
                 if (o.Diverged)
@@ -105,6 +108,8 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
         Assert.Contains(clusters, c => c.Placement.WorkersOf(0) is [1, ..]);
         Assert.InRange(clusters.Count(c => c.Order is not null), 60, 140);
         Assert.InRange(clusters.Count(c => c.Network is not null), 60, 140);
+        Assert.InRange(clusters.Count(c => c.Network?.Invoke().Faults!.Lost > 0), 8, 40);
+        Assert.InRange(clusters.Count(c => c.Network?.Invoke().Faults!.Fatal > 0), 8, 40);
     }
 
     private static (ClusterPlacement Placement, Func<long, int, int, int[]>? Order, Func<InMemoryNetwork>? Network) Cluster(long seed, string family)
@@ -122,6 +127,10 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
             return sources;
         });
         var faulty = rng.Next(2) == 0;
-        return (new ClusterPlacement(groups), order, faulty ? () => new InMemoryNetwork(groups.Length, new NetworkFaults(mixed, Delayed: 30, Copied: 25)) : null);
+
+        // In half of those a message is lost or ends its sender, if one is hit: about one cluster in eight fails, and starts again.
+        var fails = rng.Next(4);
+        var faults = new NetworkFaults(mixed, Delayed: 30, Copied: 25) { Lost = fails == 0 ? 30 : 0, Fatal = fails == 1 ? 30 : 0 };
+        return (new ClusterPlacement(groups), order, faulty ? () => new InMemoryNetwork(groups.Length, faults) : null);
     }
 }

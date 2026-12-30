@@ -536,6 +536,32 @@ public sealed class ParallelCircuit : IDisposable
         }
     }
 
+    /// <summary>Where this group of a cluster is in <paramref name="tick"/>, which it was told to run (<see cref="ClusterWatch"/>). For the
+    /// control side, from any thread, while the circuit is not being disposed.</summary>
+    internal GroupReport Report(long tick)
+    {
+        var report = Group.Report(tick, _progress);
+
+        // The abort releases every wait, though a worker reads as waiting until its thread runs. So read last.
+        return Volatile.Read(ref _aborted) is null ? report : report with { State = GroupState.Running };
+    }
+
+    /// <summary>Have this group say on the link what it has sent <paramref name="group"/>. A link that fails fails the circuit.</summary>
+    internal void Mark(long tick, int group)
+    {
+        try
+        {
+            Group.Mark(tick, _progress, group);
+        }
+        catch (Exception e)
+        {
+            Abort(e);
+        }
+    }
+
+    private GroupExchanges Group =>
+        _factory as GroupExchanges ?? throw new InvalidOperationException("the circuit is no group of a cluster");
+
     /// <summary>
     /// Advance every replica by one logical tick, running their <see cref="RootCircuit.Step"/>
     /// loops concurrently. Returns once all workers have finished the tick. If

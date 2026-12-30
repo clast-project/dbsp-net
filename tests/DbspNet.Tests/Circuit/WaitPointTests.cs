@@ -19,7 +19,7 @@ public sealed class WaitPointTests : IDisposable
     public void Dispose() => _harness.Dispose();
 
     /// <summary>Opened by the test, once.</summary>
-    private sealed class Gate(bool outside, bool ignoresAbort = false) : WaitPoint
+    internal sealed class Gate(bool outside, bool ignoresAbort = false) : WaitPoint
     {
         private readonly TaskCompletionSource _open = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private volatile bool _outside = outside;

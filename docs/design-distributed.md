@@ -432,11 +432,11 @@ duplicated message double-counts weights.
 
 **Built (2026-12-29; §6.5, "Groups of a cluster"):** the wait for another group's completions is a `WaitPoint` that ends from outside until
 every one of them has come. After that a group whose own workers are stuck can tell, and fails. The first
-three rows of the table below are built (2026-12-30; §6.5, "Faults a cluster survives").
+three rows of the table below are built (2026-12-30; §6.5, "Faults a cluster survives"), and so are the others, with the rule (§6.5, "The cluster's rule").
 
-**Decided, not built.** The control side applies the cluster's rule: a deadlock is every worker of every process waiting, the
-sent and received counts of every link equal, and two rounds of reports the same (termination detection by channel
-counting; Mattern 1987). Counts that stay unequal do not show by themselves that a message is lost, since a slow link looks the same
+**The cluster's rule.** The control side applies it: a deadlock is every worker of every process waiting, and the
+sent and received counts of every link equal, in one round of reports (termination detection by channel
+counting; Mattern 1987. First decided with two equal rounds: those are for counts summed over the links, see §6.5). Counts that stay unequal do not show by themselves that a message is lost, since a slow link looks the same
 for as long as it is slow. So, when every group waits and the counts differ, each sender puts a **marker** on the link: "I have sent you
 n messages". The transport delivers it after everything sent before it that will ever arrive, which one TCP connection does by itself. A
 receiver that has the marker and fewer than n messages has lost one. No clock is involved; a link that is dead or half open is for step 3's connection
@@ -537,7 +537,7 @@ share a static by mistake, since they live in one real process.
 In PRs: (1) wait points, **built**; (2) the codec, in two parts: (2a) the codec itself, **built** (§6.5, "Batch codec"), and
 (2b) the row formats from the compiler, the refusals, and real programs run through the codec, **built** (§6.5, "Exchange row formats"); (3) the backend, a reliable transport, the cluster, and D13's comparison, **built** (§6.5, "Groups of a cluster");
 (4) faults and fencing, in two parts: (4a) the faults a cluster survives, **built** (§6.5, "Faults a cluster survives"), and (4b) the cluster's rule, drops, crashes, and a cluster that
-starts again on the same network; (5) the bounded inbox and I5.1.
+starts again on the same network, **built** (§6.5, "The cluster's rule"); (5) the bounded inbox and I5.1.
 
 ### D15. Out of scope at first
 
@@ -571,7 +571,7 @@ stays offline), and availability (D10(b)/(c)).
    collectives on it, **and so are the step-boundary collectives** (D8(c); §6.5, "Step-boundary collectives"). This step is done.
 2. **In-process simulation backend (D14(b)):** encoded transport, completion, flow
    control, fencing and abort, all under a seeded fault injector. Distributed ≡ single
-   process. Designed 2026-12-28 (D14); the wait points, the batch codec, the row formats, and the groups with their cluster are built (§6.5, "Wait points", "Batch codec", "Exchange row formats" and "Groups of a cluster"), and so are the faults a cluster survives (§6.5). The cluster's rule with the faults that fail a tick, and the bounded inbox, are left.
+   process. Designed 2026-12-28 (D14); the wait points, the batch codec, the row formats, and the groups with their cluster are built (§6.5, "Wait points", "Batch codec", "Exchange row formats" and "Groups of a cluster"), and so are the faults a cluster survives, those that fail a tick, and the cluster's rule (§6.5). The bounded inbox is left.
 3. **Multiprocess over TCP**, fixed membership, on one host (I7.2), then two machines. Measure
    against the bars from I0.3 (§0): first the one-host G2 bar (SF10 batch 1, 2 × 6 within 5% of
    1 × 12 on the M4), then ≥1.6× one machine on two machines at 10 GbE, and the G1 bar (SF100
@@ -1489,7 +1489,7 @@ are as before. In this order:
 - *Ignoring a finished tick's message hides no bug.* If it is no copy, a worker here ended the tick without an exchange that its sender takes part in, and that sender still waits.
 - *The incarnation* is picked by whoever starts the cluster, the same for every group and higher than any before. Counted by each end for itself, as it was, a build that failed halfway left the groups
   disagreeing for good. Where the number is kept is for step 5.
-- *A lost message* is not noticed yet: its worker waits, until the harness gives up after a minute (4b).
+- *A lost message* is not noticed by the group: its worker waits. The control side finds out (below).
 
 *The faults* (test code: `NetworkFaults`). A hash of the seed and the message's identity says whether it is delayed, copied, or kept for the cluster's next life. A delay counts later messages of the link, and ends early when the
 link is idle: the receiver has taken everything, and no worker of the sending group runs. Copies do not end theirs, so some come after their tick.
@@ -1501,6 +1501,44 @@ it, and changes nothing.
 Gates, against main (`7b048b97`), on the M4: the default, codec, forced and forced+critical suites pass. The random programs of a cluster pass at `DBSPNET_RANDOM_PROGRAMS=4000` with three seeds. `w1profile` B/ev is identical on
 all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, has the same digests, and B/ev within 0.25%; over three more runs of each, q4's ranges overlap. TPC-DI batch 1 was not run: a circuit that is no group of a cluster runs none of the
 changed code. All mutants of `cluster.toml`, `waits.toml`, `exchange.toml` and `hang.toml` are killed; 20 are new.
+
+**The cluster's rule (2026-12-30).** `ClusterWatch.Decide` (`ClusterWatch.cs`) is a pure function from one report of each group to what the control side does next: nothing; have some groups send a
+marker and ask again; or fail every group with one `DbspHangException`. The control side asks when a tick takes long. In step 3 the same three go over the control connection.
+
+*A report* (`ParallelCircuit.Report`) is of one moment, taken under the lock that files messages: the group's state, and by other group what was sent to it, what came from it (each message once,
+filed or held back), the last marker's total, and the first message that marker shows to be missing.
+
+| state | the group's workers | the rule |
+|---|---|---|
+| running | one runs, or has yet to begin, or the group has failed and is about to say so | no verdict |
+| stuck | all wait, and only for each other | no verdict: the group's own hang watch gives it |
+| quiet | all wait, at least one for another group | judged |
+| done | finished the tick | what it sent counts; what is sent to it does not, since nothing there can go on |
+
+If all groups are quiet or done, and not all done, a link is *settled* when as many messages came as were sent, or when a marker covers all that were sent and some did not come. While a link is not settled, its
+sender is asked for a marker. When all are, no group can ever go on. Something is missing: that message was lost. Nothing is: a deadlock.
+
+- *One round is enough.* The reports are of different moments. But the first group to go on after its own report would need a message sent after its sender's report, so by a group that had gone on
+  before it. Mattern's second round is for counts summed over the links, where a message counted only as sent and another counted only as received cancel out. A second round here could be left out without any test
+  noticing. `ClusterWatchTests` runs 20,000 random protocols against the rule, and shows rounds in which the sums would have misled it.
+- *How often the control side asks changes nothing.* The rule speaks only when nothing can move, and where a tick stops does not depend on who looked when. That is why it waits until every link is settled, names the first loss by exchange, source and
+  receiver, and leaves to a group's own watch what that sees.
+- *The marker* (`GroupMarker`) goes on the link itself, with a header like any message's, and counts what each worker sent in each exchange of the tick. So the receiver can name the first message missing even if nothing of its source came. It says how
+  many messages are on the link, so a message is counted only after `Send` returned, and a group with a running worker sends none. `IGroupTransport` promises that a marker comes, after every message sent before it that ever will. One
+  TCP connection gives that; several for one link would each need their own.
+- *A receiver that is done* without the exchange its peer waits in left it out: a deadlock, though the messages it was sent late were ignored and count as missing.
+
+*The faults* (test code). A message is lost in every copy. A crash is a process that dies instead of sending a message, or before a tick, after it, or between two: its end of the network sends nothing more and hears nothing. The control
+side sees a crash directly; a silent peer is for step 3's heartbeats. What was under way when a cluster ends comes to its next life.
+
+*What is checked.* A lost message in several places, and a link that loses everything, are named exactly, and every group fails with the same exception. A link whose messages come only once a marker is behind them loses nothing. Groups that take
+two exchanges in opposite orders are a deadlock, with one worker in each too. Two losses and a slow link give the same verdict when the groups are asked every millisecond and every 300, and under memory pressure. The 26-view program fails by
+name when a message of its third tick is lost, and its next life, on the same network, has the rows of the whole circuit from the first tick on. Of the random clusters about one in ten loses a message or a process, and a new one
+runs all its ticks again.
+
+Gates, against main (`4a3ce305`), on the M4: the default, codec, forced and forced+critical suites pass. The random programs of a cluster pass at `DBSPNET_RANDOM_PROGRAMS=4000` with three seeds. `w1profile` B/ev is identical on
+all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, has the same digests, and B/ev within 0.2%. TPC-DI batch 1 was not run: the step of a circuit that is no group of a cluster runs none of the
+changed code. All mutants of `cluster.toml`, `batchcodec.toml`, `waits.toml`, `exchange.toml` and `hang.toml` are killed; 35 are new. The new tests add a few seconds to the default suite and a minute to each forced one.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into
