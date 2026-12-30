@@ -383,6 +383,36 @@ public class ClusterTests
         Assert.Same(Assert.Single(ports.Failures), e);
     }
 
+    /// <summary>A copy that comes as the tick ends is filed before the end or after it, never while the positions are cleared:
+    /// both take the group's gate.</summary>
+    [Fact]
+    public void FilingAMessage_AndEndingATick_ExcludeEachOther()
+    {
+        using var ports = new Ports("0|1");
+        var group = ports.Groups[1];
+        Forge(ports, Nothing, position: 0);
+        ports.All[1].Complete();
+        Assert.False(ports.All[1].Receive(out _, out _));
+        Exception? thrown = null;
+        var ends = new Thread(() => thrown = Record.Exception(group.EndTick)) { IsBackground = true };
+        bool ended;
+        GroupReceiveCounts whileHeld;
+        lock (group.Gate)
+        {
+            Forge(ports, Nothing, position: 0);
+            ends.Start();
+            ended = ends.Join(100);
+            whileHeld = group.Received;
+        }
+
+        Assert.True(ends.Join(HangGuard.Timeout));
+        Assert.Null(thrown);
+        Assert.False(ended);
+        Assert.Equal((0, 0), (whileHeld.Duplicates, whileHeld.FinishedTick));
+        AwaitReceived(ports, m => m.Duplicates + m.FinishedTick == 1);
+        Assert.Empty(ports.Failures);
+    }
+
     /// <summary>A message for which the tick has no place cannot wait for ever: the tick fails when it ends.</summary>
     [Fact]
     public void AMessageBeyondACompletion_FailsTheTick()

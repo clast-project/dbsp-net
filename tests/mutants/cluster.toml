@@ -997,6 +997,19 @@ expect  = "killed"
 timeout = 60
 
 [[mutant]]
+# The same, from the other side.
+id      = "group-tick-ends-without-the-gate"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''
+        // message of the next tick.
+        lock (_gate)'''
+replace = '''
+        // message of the next tick.'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
 id      = "group-no-position-filed"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
 find    = '''if (message.Position < 0)'''

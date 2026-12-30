@@ -64,6 +64,9 @@ internal sealed class GroupExchanges : IExchangeFactory
         }
     }
 
+    /// <summary>Held to file a message, and to end a tick (tests hold it to see that both wait).</summary>
+    internal Lock Gate => _gate;
+
     /// <summary>Whether the receive thread runs (tests).</summary>
     internal bool Receiving => _receiver is { IsAlive: true };
 
