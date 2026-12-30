@@ -356,7 +356,7 @@ timeout = 60
 [[mutant]]
 id      = "message-checksum-unchecked"
 file    = "src/DbspNet.Core/Circuit/GroupTransport.cs"
-find    = '''!= ContentChecksum.Of(from[..40]))'''
+find    = '''!= ContentChecksum.Of(from[..48]))'''
 replace = '''== 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
@@ -724,3 +724,47 @@ replace = '''builder.Exchange(input, _ => rows.Count - rows.Count);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.ClusterRandomProgramTests."
 expect  = "killed"
 timeout = 120
+
+[[mutant]]
+# A completion whose frame was damaged is filed as a batch, and its worker waits for ever.
+id      = "group-frame-kind-unchecked"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''
+        var completes = message.Completes;
+        if (frame.Memory.Length <= 5 || completes != ((FrameType)frame.Memory.Span[5] == FrameType.Completion))'''
+replace = '''
+        var completes = (FrameType)frame.Memory.Span[5] == FrameType.Completion;
+        if (frame.Memory.Length <= 5)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+# A group runs a plan that the others did not agree on.
+id      = "agree-own-plan-unchecked"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''if (!groups[Shape.Group].Facts.SequenceEqual(Signature().Facts))'''
+replace = '''if (groups[Shape.Group].Facts.Count == 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+# Circuits built by hand run, though nobody can compare what they compute.
+id      = "agree-without-a-plan-accepted"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''        if (PlanFingerprint is null)'''
+replace = '''        if (PlanFingerprint is "")'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+# A strategy that says nothing of its configuration is let in.
+id      = "agree-own-compaction-accepted"
+file    = "src/DbspNet.Sql/Compiler/CompileSettings.cs"
+find    = '''if (shape.Cluster is not null && options.Compaction is not (null or TieredCompactionStrategy))'''
+replace = '''if (shape.Cluster is not null && options.Compaction is null && options.TraceFamily < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 60

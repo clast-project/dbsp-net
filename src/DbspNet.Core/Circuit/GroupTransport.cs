@@ -17,19 +17,22 @@ namespace DbspNet.Core.Circuit;
 /// <param name="Destination">The receiving worker's global id, or <see cref="WholeGroup"/>.</param>
 /// <param name="Position">How many messages the source sent this group before it, in this tick and exchange. A
 /// completion's is therefore the number of messages it follows.</param>
-internal readonly record struct GroupMessage(long Incarnation, long Tick, int Exchange, int Source, int Destination, int Position)
+/// <param name="Completes">It is the source's completion. The frame says so too, but the header has a checksum that is cheap
+/// to check when the message arrives: taken for a batch, a completion would leave its worker waiting for ever.</param>
+internal readonly record struct GroupMessage(
+    long Incarnation, long Tick, int Exchange, int Source, int Destination, int Position, bool Completes)
 {
     /// <summary>The destination of a broadcast: every worker of the group it was sent to.</summary>
     public const int WholeGroup = -1;
 
     /// <summary>The length of <see cref="Write"/>'s bytes.</summary>
-    public const int Bytes = 48;
+    public const int Bytes = 56;
 
     private const uint Magic = 0x4D584244; // "DBXM"
     private const uint Version = 1;
 
-    /// <summary>Little-endian: magic, version, incarnation, tick, exchange, source, destination, position, and the
-    /// <see cref="ContentChecksum"/> of all that.</summary>
+    /// <summary>Little-endian: magic, version, incarnation, tick, exchange, source, destination, position, completes (int64: 0 or 1), and
+    /// the <see cref="ContentChecksum"/> of all that.</summary>
     public void Write(Span<byte> to)
     {
         BinaryPrimitives.WriteUInt32LittleEndian(to, Magic);
@@ -40,7 +43,8 @@ internal readonly record struct GroupMessage(long Incarnation, long Tick, int Ex
         BinaryPrimitives.WriteInt32LittleEndian(to[28..], Source);
         BinaryPrimitives.WriteInt32LittleEndian(to[32..], Destination);
         BinaryPrimitives.WriteInt32LittleEndian(to[36..], Position);
-        BinaryPrimitives.WriteUInt64LittleEndian(to[40..], ContentChecksum.Of(to[..40]));
+        BinaryPrimitives.WriteInt64LittleEndian(to[40..], Completes ? 1 : 0);
+        BinaryPrimitives.WriteUInt64LittleEndian(to[48..], ContentChecksum.Of(to[..48]));
     }
 
     /// <summary>What <see cref="Write"/> wrote; anything else throws <see cref="InvalidDataException"/>.</summary>
@@ -56,7 +60,7 @@ internal readonly record struct GroupMessage(long Incarnation, long Tick, int Ex
             throw new InvalidDataException($"a message between groups is of version {version}; this engine reads {Version}");
         }
 
-        if (BinaryPrimitives.ReadUInt64LittleEndian(from[40..]) != ContentChecksum.Of(from[..40]))
+        if (BinaryPrimitives.ReadUInt64LittleEndian(from[48..]) != ContentChecksum.Of(from[..48]))
         {
             throw new InvalidDataException("the checksum of a message between groups does not match its header");
         }
@@ -67,7 +71,8 @@ internal readonly record struct GroupMessage(long Incarnation, long Tick, int Ex
             BinaryPrimitives.ReadInt32LittleEndian(from[24..]),
             BinaryPrimitives.ReadInt32LittleEndian(from[28..]),
             BinaryPrimitives.ReadInt32LittleEndian(from[32..]),
-            BinaryPrimitives.ReadInt32LittleEndian(from[36..]));
+            BinaryPrimitives.ReadInt32LittleEndian(from[36..]),
+            BinaryPrimitives.ReadInt64LittleEndian(from[40..]) != 0);
     }
 }
 

@@ -110,6 +110,10 @@ public class PlanAgreementTests
         var all = circuits.Select(c => c.Signature()).ToArray();
         Assert.Contains("1 groups came", Assert.Throws<PlanDisagreementException>(() => circuits[0].Admit(all[..1])).Message, StringComparison.Ordinal);
         Assert.Contains("given as group 0's", Assert.Throws<PlanDisagreementException>(() => circuits[0].Admit([all[1], all[0]])).Message, StringComparison.Ordinal);
+
+        // The groups agree with each other, on what this one did not compile.
+        var other = all.Select(s => s with { Facts = [.. s.Facts.Select(f => f.Item == "fingerprint" ? f with { Value = "another plan" } : f)] }).ToArray();
+        Assert.Contains("is not what it compiled", Assert.Throws<PlanDisagreementException>(() => circuits[0].Admit(other)).Message, StringComparison.Ordinal);
         circuits[0].Admit(all);
         Assert.Throws<InvalidOperationException>(() => circuits[0].Admit(all)); // once
         Array.ForEach(circuits, c => c.Dispose());
@@ -171,6 +175,26 @@ public class PlanAgreementTests
 
     private static string RefusedByHand(Action<CircuitBuilder, int> build) =>
         Refused((shape, g) => ParallelCircuit.Build(shape, b => build(b, g)));
+
+    /// <summary>Nothing else shows that two circuits built by hand compute different things.</summary>
+    [Fact]
+    public void ACircuitWithoutAPlan_IsRefused() =>
+        Assert.Contains("have no plan fingerprint", RefusedByHand((b, g) => b.Output(b.Filter(Input(b, new SqlIntegerType(true)), _ => g == 0), "out")), StringComparison.Ordinal);
+
+    private sealed class NeverCompact : ICompactionStrategy
+    {
+        public CompactionAction? NextAction(SpineState state) => null;
+    }
+
+    [Fact]
+    public void ACompactionStrategyOfTheCallersOwn_IsRefusedInACluster()
+    {
+        var options = new CompileOptions { TraceFamily = TraceFamily.Spine, Compaction = new NeverCompact() };
+        var placement = new ClusterPlacement([0], [1]);
+        var e = Assert.Throws<NotSupportedException>(() => Compile(placement.Shape(0, () => Exchanges(placement, 0, new InMemoryNetwork(2))), options));
+        Assert.Contains("cannot compare a NeverCompact", e.Message, StringComparison.Ordinal);
+        Compile(ExecutionShape.SingleProcess(2), options).Dispose();
+    }
 
     [Fact]
     public void AnotherCollective_IsNamed()

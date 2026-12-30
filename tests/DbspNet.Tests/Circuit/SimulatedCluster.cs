@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Runtime.ExceptionServices;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
@@ -30,6 +31,9 @@ internal sealed class InMemoryNetwork(int groups)
     /// <summary>Tests: sees each message before it is queued, and may change it; null: as it is. More than one, or none, are
     /// what a transport that breaks its contract would deliver.</summary>
     public Func<int, GroupMessage, IEnumerable<GroupMessage>>? Tamper { get; set; }
+
+    /// <summary>Tests: may change the bytes of a frame as it crosses.</summary>
+    public Action<GroupMessage, byte[]>? Damage { get; set; }
 
     /// <summary>A group's end. Its n-th belongs to incarnation n.</summary>
     public IGroupTransport Connect(int group)
@@ -70,6 +74,7 @@ internal sealed class InMemoryNetwork(int groups)
                 m.Write(header);
                 var buffer = ArrayPool<byte>.Shared.Rent(frame.Length);
                 frame.CopyTo(buffer);
+                network.Damage?.Invoke(m, buffer);
                 peer!.Enqueue(header, new ExchangeFrame(buffer, frame.Length));
             }
         }
@@ -137,6 +142,7 @@ internal sealed class InMemoryNetwork(int groups)
 internal sealed class SimulatedCluster : IDisposable
 {
     private readonly Driver[] _drivers;
+    private readonly BlockingCollection<Driver> _finished = [];
     private readonly BoundaryCombiner _combiner;
     private long _tick;
     private long _clock = long.MinValue;
@@ -170,7 +176,7 @@ internal sealed class SimulatedCluster : IDisposable
             }
 
             _combiner = new BoundaryCombiner(programs[0].Circuit.Boundary.Kinds, placement.Groups);
-            _drivers = [.. programs.Select((p, g) => new Driver(p, g, () => BeforeTick?.Invoke(g)))];
+            _drivers = [.. programs.Select((p, g) => new Driver(p, g, () => BeforeTick?.Invoke(g), _finished))];
         }
         catch
         {
@@ -218,23 +224,24 @@ internal sealed class SimulatedCluster : IDisposable
         var deadline = Environment.TickCount64 + (long)HangGuard.Timeout.TotalMilliseconds;
         while (left.Count > 0)
         {
-            var at = WaitHandle.WaitAny([.. left.Select(d => d.Finished)], (int)Math.Max(0, deadline - Environment.TickCount64));
-            if (at == WaitHandle.WaitTimeout)
+            if (!_finished.TryTake(out var done, (int)Math.Max(0, deadline - Environment.TickCount64)))
             {
                 var hung = new TimeoutException(
                     $"tick {_tick}: groups {string.Join(", ", left.Select(d => d.Group))} of {Placement} did not finish. "
                     + string.Join("; ", Programs.SelectMany(p => p.Circuit.Progress)));
                 left.ForEach(d => d.Program.Circuit.Abort(hung));
-                if (!WaitHandle.WaitAll([.. left.Select(d => d.Finished)], HangGuard.Timeout))
+                for (var i = 0; i < left.Count; i++)
                 {
-                    Environment.FailFast(hung.Message); // disposing would hang too, and say nothing
+                    if (!_finished.TryTake(out _, HangGuard.Timeout))
+                    {
+                        Environment.FailFast(hung.Message); // disposing would hang too, and say nothing
+                    }
                 }
 
                 throw hung;
             }
 
-            var done = left[at];
-            left.RemoveAt(at);
+            left.Remove(done);
             if (done.Failure is { } e && first is null)
             {
                 first = e;
@@ -270,12 +277,15 @@ internal sealed class SimulatedCluster : IDisposable
     /// <summary>Each worker's view, by global id.</summary>
     public IEnumerable<KeyValuePair<StructuralRow, Z64>>[] ShardViews(string view) => ByWorker(p => p.Outputs[view].LocalViews);
 
-    public ZSet<StructuralRow, Z64> CurrentDelta(string view) => ShardDeltas(view).Aggregate((a, b) => a + b);
+    public ZSet<StructuralRow, Z64> CurrentDelta(string view) => Sum(ShardDeltas(view));
 
-    public ZSet<StructuralRow, Z64> CurrentView(string view)
+    public ZSet<StructuralRow, Z64> CurrentView(string view) => Sum(ShardViews(view));
+
+    // In one builder: a part of the sum need not fit in a weight (#49).
+    private static ZSet<StructuralRow, Z64> Sum(IEnumerable<IEnumerable<KeyValuePair<StructuralRow, Z64>>> shards)
     {
         var sum = new ZSetBuilder<StructuralRow, Z64>();
-        foreach (var (row, weight) in ShardViews(view).SelectMany(v => v))
+        foreach (var (row, weight) in shards.SelectMany(v => v))
         {
             sum.Add(row, weight);
         }
@@ -337,9 +347,11 @@ internal sealed class SimulatedCluster : IDisposable
 
         private readonly Action _before;
 
-        public Driver(ParallelCompiledProgram program, int group, Action before)
+        private readonly BlockingCollection<Driver> _finished;
+
+        public Driver(ParallelCompiledProgram program, int group, Action before, BlockingCollection<Driver> finished)
         {
-            (Program, Group, _before) = (program, group, before);
+            (Program, Group, _before, _finished) = (program, group, before, finished);
             _thread = new Thread(Run) { IsBackground = true, Name = $"cluster-driver-{group}" };
             _thread.Start();
         }
@@ -347,8 +359,6 @@ internal sealed class SimulatedCluster : IDisposable
         public ParallelCompiledProgram Program { get; }
 
         public int Group { get; }
-
-        public ManualResetEvent Finished { get; } = new(false);
 
         public TickDone Done { get; private set; }
 
@@ -358,7 +368,6 @@ internal sealed class SimulatedCluster : IDisposable
         {
             _next = go;
             Failure = null;
-            Finished.Reset();
             _go.Set();
         }
 
@@ -383,7 +392,7 @@ internal sealed class SimulatedCluster : IDisposable
                     Failure = e;
                 }
 
-                Finished.Set();
+                _finished.Add(this);
             }
         }
 
@@ -393,7 +402,6 @@ internal sealed class SimulatedCluster : IDisposable
             _go.Set();
             _thread.Join();
             _go.Dispose();
-            Finished.Dispose();
         }
     }
 }

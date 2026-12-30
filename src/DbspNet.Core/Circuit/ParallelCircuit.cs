@@ -317,6 +317,17 @@ public sealed class ParallelCircuit : IDisposable
             throw new PlanDisagreementException($"{groups.Count} groups came, where the placement {cluster} has {cluster.Groups}");
         }
 
+        if (!groups[Shape.Group].Facts.SequenceEqual(Signature().Facts))
+        {
+            throw new PlanDisagreementException($"what was given as group {Shape.Group}'s plan is not what it compiled");
+        }
+
+        // The other facts do not say what an operator computes: two filters with different predicates look the same.
+        if (PlanFingerprint is null)
+        {
+            throw new PlanDisagreementException("the circuits have no plan fingerprint, so what they compute cannot be compared");
+        }
+
         _factory!.Start(TickCount + 1, Abort);
         _admitted = true;
     }

@@ -1415,11 +1415,12 @@ job, about as long as the default suite. The mutants are in `tests/mutants/excha
   the plan, so a build that fails leaves none.
 - **`IGroupTransport`**: one group's end. `Send` only reads the bytes during the call; `Receive` gives the receive thread the next message. Ordered per sender and
   reliable.
-- **`GroupMessage`**, what a frame does not say: incarnation, tick, exchange, source, destination (a worker, or the whole group for a broadcast) and position, with a version
-  and a checksum. The position counts what the source sent that group in this tick and exchange, so a completion's own position
+- **`GroupMessage`**, what a frame does not say: incarnation, tick, exchange, source, destination (a worker, or the whole group for a broadcast), position, and whether it completes its source, with a version
+  and a checksum. The receive thread checks that last one against the frame: a completion damaged into a batch would leave its worker waiting for ever. The position counts what the source sent that group in this tick and exchange, so a completion's own position
   is the number of messages before it. That is enough for the next PR to find a duplicate, a gap or an old message.
 - **`ClusterPlacement`** and `ExecutionShape.InCluster`: which group has which workers.
-- **`PlanSignature`** and `ParallelCircuit.Admit` (D13). `RunTick` refuses before it.
+- **`PlanSignature`** and `ParallelCircuit.Admit` (D13). `RunTick` refuses before it. Admit also refuses a signature that is not the group's own, and circuits without a plan fingerprint: nothing else tells
+  two filters apart. A cluster does not compile with a compaction strategy of the caller's own, whose configuration cannot be compared.
 
 *Ticks.* A group reports "done" once its workers have received all that was sent them, and no group is told to run t+1 before all have. So a message is of the tick
 the group runs or, once that is over, of the next: a peer may be told to go first. `IExchangeFactory.EndTick` marks the change. The driver calls it, because a port

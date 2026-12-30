@@ -250,12 +250,17 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
             throw GroupExchanges.Unexpected(message, $"message {next} of its source was expected");
         }
 
+        // The rest of the frame is the worker's to check. This is not: it waits until each source has completed.
+        var completes = message.Completes;
+        if (frame.Memory.Length <= 5 || completes != ((FrameType)frame.Memory.Span[5] == FrameType.Completion))
+        {
+            throw GroupExchanges.Unexpected(message, "its frame is not of the kind it says");
+        }
+
         // Before the message is filed: with the last one, the worker can end the tick, which clears the positions, before
         // this thread runs again.
         next++;
 
-        // Only which of the two it is; the worker checks the frame.
-        var completes = frame.Memory.Length > 5 && (FrameType)frame.Memory.Span[5] == FrameType.Completion;
         if (message.Destination != GroupMessage.WholeGroup)
         {
             var inbox = _inboxes[_shape.LocalIndexOf(message.Destination)];
@@ -527,7 +532,7 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
                 }
                 else
                 {
-                    SendFrame(completion.Encode(), _group.Placement.GroupOf(j), j);
+                    SendFrame(completion.Encode(), _group.Placement.GroupOf(j), j, completes: true);
                 }
             }
 
@@ -681,7 +686,7 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
         }
 
         // To one group, or to every other one. Owns the frame.
-        private void SendFrame(ExchangeFrame frame, int group, int destination)
+        private void SendFrame(ExchangeFrame frame, int group, int destination, bool completes = false)
         {
             _group.Hold();
             try
@@ -707,7 +712,7 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
 
             void SendTo(int g)
             {
-                var message = new GroupMessage(_group.Incarnation, _group.Tick, _exchange.Id, Worker.GlobalId, destination, _positions[g]);
+                var message = new GroupMessage(_group.Incarnation, _group.Tick, _exchange.Id, Worker.GlobalId, destination, _positions[g], completes);
                 _positions[g] = checked(_positions[g] + 1);
                 _group.Send(g, message, frame);
             }

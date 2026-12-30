@@ -59,6 +59,17 @@ internal static class CompileSettings
         new("step spill", static () => (SpillSettings.StepSpillRows, SpillSettings.ForcedChunkRows), "SpillSettings.StepSpillOverride"),
     ];
 
+    /// <summary>Refuse, before a cluster's circuit is built, an option whose value cannot be compared: a compaction strategy of
+    /// the caller's own does not say how it is configured.</summary>
+    internal static void RequireComparable(ExecutionShape shape, CompileOptions options)
+    {
+        if (shape.Cluster is not null && options.Compaction is not (null or TieredCompactionStrategy))
+        {
+            throw new NotSupportedException(
+                $"a group of a cluster compiles only with {nameof(TieredCompactionStrategy)}: the groups cannot compare a {options.Compaction.GetType().Name}");
+        }
+    }
+
     /// <summary>The settings a compile on this thread uses, in an order every group shares.</summary>
     internal static IReadOnlyList<PlanFact> InForce(CompileOptions options) =>
     [
@@ -81,7 +92,7 @@ internal static class CompileSettings
         {
             null => null,
             TieredCompactionStrategy t => $"tiered, {t.BatchesPerLevel} batches per level",
-            var other => other.GetType().FullName,
+            var other => other.GetType().FullName, // refused before the build (RequireComparable)
         }),
         (nameof(o.SpineStagingCapacity), o.SpineStagingCapacity),
         (nameof(o.ShareArrangements), o.ShareArrangements),

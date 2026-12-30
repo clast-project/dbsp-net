@@ -122,6 +122,7 @@ public static partial class PlanToCircuit
         ArgumentNullException.ThrowIfNull(shape);
         compiled = null;
         options ??= CompileOptions.Default;
+        CompileSettings.RequireComparable(shape, options);
 
         var (tables, temporalFrontierSpecs) = CollectScans(plan);
 
@@ -870,6 +871,7 @@ public static partial class PlanToCircuit
         ArgumentNullException.ThrowIfNull(shape);
         compiled = null;
         options ??= CompileOptions.Default;
+        CompileSettings.RequireComparable(shape, options);
         var codec = StructuralRowCodec.Instance;
 
         // Dead-view elimination (identical to CompileProgram): only compile views

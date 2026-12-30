@@ -226,7 +226,7 @@ public class ClusterTests
     private static void Forge(Ports ports, ExchangeCompletion completion, int position)
     {
         using var frame = completion.Encode();
-        ports.Endpoints[0].Send(1, new GroupMessage(1, 1, 0, 0, 1, position), frame.Memory);
+        ports.Endpoints[0].Send(1, new GroupMessage(1, 1, 0, 0, 1, position, Completes: true), frame.Memory);
     }
 
     /// <summary>A worker is woken by the last completion, wherever it comes from, and by nothing before it.</summary>
@@ -263,7 +263,7 @@ public class ClusterTests
     [Fact]
     public void AMessagesHeader_IsReadAsItWasWritten_OrRefused()
     {
-        var message = new GroupMessage(long.MaxValue, 1L << 40, 70_000, 12, GroupMessage.WholeGroup, int.MaxValue);
+        var message = new GroupMessage(long.MaxValue, 1L << 40, 70_000, 12, GroupMessage.WholeGroup, int.MaxValue, Completes: true);
         var bytes = new byte[GroupMessage.Bytes];
         message.Write(bytes);
         Assert.Equal(message, GroupMessage.Read(bytes));
@@ -349,6 +349,71 @@ public class ClusterTests
         Assert.Throws<DbspPoisonedException>(cluster.Step);
     }
 
+    /// <summary>A frame that was damaged fails every group. Above all a completion that no longer looks like one, for which its
+    /// worker would wait for ever.</summary>
+    [Theory]
+    [InlineData(true, 5, "not of the kind it says")]
+    [InlineData(false, 5, "not of the kind it says")]
+    [InlineData(true, 30, "")]
+    [InlineData(false, 60, "")]
+    public void ADamagedFrame_FailsEveryGroup(bool completion, int at, string expected)
+    {
+        using var cluster = new SimulatedCluster(Placement("0 1|2"), (shape, _) => Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"));
+        var armed = 1;
+        cluster.Network.Damage = (m, frame) =>
+        {
+            if (m.Completes == completion && Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                frame[at] ^= 3; // of a type, the other one
+            }
+        };
+        cluster.Push(p => p.Table("t").Push(Enumerable.Range(0, 50).Select(i => (new object?[] { i, i }, 1L))));
+        var e = Assert.ThrowsAny<Exception>(cluster.Step);
+        Assert.Equal(0, armed);
+        Assert.True(e is InvalidDataException or ExchangeFrameException, e.ToString());
+        Assert.Contains(expected, e.Message, StringComparison.Ordinal);
+        Assert.All(cluster.Programs, p => Assert.NotNull(p.Circuit.Fault));
+    }
+
+    /// <summary>More groups than one wait can take handles.</summary>
+    [Fact]
+    public void AClusterOfManyGroups_Runs()
+    {
+        using var cluster = new SimulatedCluster(
+            new ClusterPlacement([.. Enumerable.Range(0, 66).Select(g => new[] { g })]), (shape, _) => Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"));
+        cluster.Push(p => p.Table("t").Push(Enumerable.Range(0, 200).Select(i => (new object?[] { i, i }, 1L))));
+        cluster.Step();
+        Assert.Equal(200, cluster.CurrentView("q0").Count);
+    }
+
+    /// <summary>The groups' shares of a row add up as in one circuit, whatever a part of the sum would be.</summary>
+    [Fact]
+    public void AWeightThatFitsOnlyInTotal_IsRead()
+    {
+        using var whole = Compile(ExecutionShape.SingleProcess(3), "SELECT 1 AS one FROM t");
+        using var cluster = new SimulatedCluster(Placement("0|1|2"), (shape, _) => Compile(shape, "SELECT 1 AS one FROM t"));
+
+        // A key of each worker.
+        var keys = new int?[3];
+        for (var k = 0; keys.Contains(null); k++)
+        {
+            var row = new object?[] { k, 0 };
+            cluster.Push(p => p.Table("t").Push([(row, 1L)]));
+            cluster.Step();
+            keys[Array.FindIndex(cluster.ShardDeltas("q0"), d => !d.IsEmpty)] ??= k;
+            cluster.Push(p => p.Table("t").Push([(row, -1L)]));
+            cluster.Step();
+        }
+
+        var rows = keys.Zip(new[] { long.MaxValue, 1L, -1L }, (k, w) => (new object?[] { k, 0 }, w)).ToArray();
+        cluster.Push(p => p.Table("t").Push(rows));
+        whole.Table("t").Push(rows);
+        cluster.Step();
+        whole.Step();
+        Assert.Equal(long.MaxValue, Assert.Single(cluster.CurrentDelta("q0")).Value.Value);
+        Assert.Equal(whole.Outputs["q0"].CurrentDelta, cluster.CurrentDelta("q0"));
+    }
+
     [Fact]
     public void ABatchAfterItsSourceCompleted_IsRefused()
     {
@@ -431,7 +496,7 @@ public class ClusterTests
         var network = new InMemoryNetwork(2);
         using var from = network.Connect(0);
         network.Connect(1).Dispose();
-        Assert.Throws<IOException>(() => from.Send(1, new GroupMessage(1, 1, 0, 0, 1, 0), new byte[8]));
+        Assert.Throws<IOException>(() => from.Send(1, new GroupMessage(1, 1, 0, 0, 1, 0, Completes: false), new byte[8]));
         Assert.Equal(0, network.Queued);
     }
 
