@@ -1,5 +1,5 @@
 # Mutants over a cluster's groups (scripts/ci/run_mutants.py; docs/design-distributed.md, D4, D5, D10, D13, D14): the exchange
-# between groups, what it refuses, what it lets go of, how its wait reads to the hang watch; a group's share of an input; what a
+# between groups, what it refuses, ignores, holds back and lets go of, how its wait reads to the hang watch; a group's share of an input; what a
 # group may not do alone; and what the groups compare before the first tick.
 
 [[mutant]]
@@ -98,33 +98,28 @@ timeout = 60
 [[mutant]]
 id      = "group-positions-not-cleared-by-receiver"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''
-            }
-        }
-
-        Array.Clear(_positions);
-    }'''
-replace = '''
-            }
-        }
-    }'''
+find    = '''            source.Filed.Clear();
+'''
+replace = ''''''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
 
 [[mutant]]
+# What comes before its turn is filed as it comes.
 id      = "group-position-unchecked"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''if (message.Position != next)'''
+find    = '''if (message.Position > source.Filed.Count)'''
 replace = '''if (message.Position < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
 
 [[mutant]]
+# An earlier life of the cluster is an error, not ignored.
 id      = "group-incarnation-unchecked"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''if (m.Incarnation != Incarnation)'''
+find    = '''if (m.Incarnation < Incarnation)'''
 replace = '''if (m.Incarnation < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
@@ -133,8 +128,8 @@ timeout = 60
 [[mutant]]
 id      = "group-later-tick-filed"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''if (m.Tick != Tick)'''
-replace = '''if (m.Tick < Tick)'''
+find    = '''if (m.Tick > Tick)'''
+replace = '''if (m.Tick < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
@@ -142,8 +137,8 @@ timeout = 60
 [[mutant]]
 id      = "group-earlier-tick-filed"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''if (m.Tick != Tick)'''
-replace = '''if (m.Tick > Tick)'''
+find    = '''if (m.Tick < Tick)'''
+replace = '''if (m.Tick < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
@@ -178,8 +173,8 @@ timeout = 60
 [[mutant]]
 id      = "group-batch-after-completion"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''            if (inbox.HasCompleted(message.Source))'''
-replace = '''            if (inbox.HasCompleted(message.Source) && message.Tick < 0)'''
+find    = '''if (completed.Contains(true))'''
+replace = '''if (message.Tick < 0 && completed.Contains(true))'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
@@ -207,12 +202,8 @@ timeout = 60
 [[mutant]]
 id      = "group-receive-error-swallowed"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''
-                    Return(frame);
-                    _fail!(e);'''
-replace = '''
-                    Return(frame);
-                    _ = e;'''
+find    = '''                    _fail!(_refused); // not under the gate: it releases the workers'''
+replace = '''                    _ = _refused;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
@@ -235,10 +226,10 @@ timeout = 60
 [[mutant]]
 id      = "group-frame-kept-after-refusal"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''
-                    failed = true;
-                    Return(frame);'''
-replace = '''                    failed = true;'''
+find    = '''                if (!taken)
+'''
+replace = '''                if (!taken && _refused is null)
+'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
@@ -713,10 +704,11 @@ timeout = 120
 # The position moves on after the message is filed, which can be in the next tick.
 id      = "group-position-advanced-late"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''        next++;'''
-replace = '''
-        var source = message.Source;
-        _ = Task.Delay(1).ContinueWith(_ => _positions[source]++);'''
+find    = '''        source.Filed.Add(content);
+'''
+replace = '''        var late = content;
+        _ = Task.Delay(1).ContinueWith(_ => source.Filed.Add(late));
+'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
@@ -735,12 +727,8 @@ timeout = 120
 # A completion whose frame was damaged is filed as a batch, and its worker waits for ever.
 id      = "group-frame-kind-unchecked"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''
-        var completes = message.Completes;
-        if (frame.Memory.Length <= 5 || completes != ((FrameType)frame.Memory.Span[5] == FrameType.Completion))'''
-replace = '''
-        var completes = (FrameType)frame.Memory.Span[5] == FrameType.Completion;
-        if (frame.Memory.Length <= 5)'''
+find    = '''            || message.Completes != ((FrameType)bytes[5] == FrameType.Completion))'''
+replace = '''            || message.Completes != message.Completes)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
@@ -832,6 +820,230 @@ replace = '''
         }
 
         private void SendTo('''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+# An earlier life is counted, and taken for this one.
+id      = "group-old-life-filed"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''        if (m.Incarnation < Incarnation)
+        {
+            _received.OlderIncarnation++;
+            return;'''
+replace = '''        if (m.Incarnation < Incarnation)
+        {
+            _received.OlderIncarnation++;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-newer-life-filed"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (m.Incarnation > Incarnation)'''
+replace = '''if (m.Incarnation < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-finished-tick-filed"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''            _received.FinishedTick++;
+            return;'''
+replace = '''            _received.FinishedTick++;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-copy-is-an-error"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (content != first)'''
+replace = '''if (content == first || content != first)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-copy-uncompared"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (content != first)'''
+replace = '''if (content.Length < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-copy-compared-by-length"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (content != first)'''
+replace = '''if (content.Length != first.Length)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-copy-destination-uncompared"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (content != first)'''
+replace = '''if (content.Checksum != first.Checksum)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-copy-uncounted"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''=> _received.Duplicates++;'''
+replace = '''=> _received.Duplicates += 0;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-held-copy-unnoticed"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = ''': HeldBack.TryGetValue(position, out var early) ? early.Content
+'''
+replace = ''': HeldBack.TryGetValue(position, out var early) && position < 0 ? early.Content
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+# Filling a gap files only the first message that waited behind it.
+id      = "group-held-filed-one-at-a-time"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''while (source.HeldBack.TryGetValue('''
+replace = '''if (source.HeldBack.TryGetValue('''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-held-never-filed"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''while (source.HeldBack.TryGetValue(source.Filed.Count, out var next))'''
+replace = '''while (source.HeldBack.TryGetValue(-1, out var next))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-held-kept-after-filing"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''            source.HeldBack.Remove(next.Message.Position);
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+# A disposed group keeps the frames that waited for their turn.
+id      = "group-held-frame-kept"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''                _group.Return(early.Frame);
+'''
+replace = '''                _ = early.Frame;
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-held-unnoticed-at-the-end"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (source.HeldBack.Count > 0)'''
+replace = '''if (source.HeldBack.Count < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-completed-not-cleared"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''            Array.Clear(source.Completed);
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-completed-to-one-is-to-all"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''completed.Fill(true);'''
+replace = '''source.Completed.AsSpan().Fill(true);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+# A copy that comes as the tick ends is filed as the first message of the next.
+id      = "group-tick-ends-while-filing"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''
+                var taken = false;
+                lock (_gate)'''
+replace = '''
+                var taken = false;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+# The same, from the other side.
+id      = "group-tick-ends-without-the-gate"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''
+        // message of the next tick.
+        lock (_gate)'''
+replace = '''
+        // message of the next tick.'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-no-position-filed"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (message.Position < 0)'''
+replace = '''if (message.Position < -9)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+# A message is refused as the tick ends, and the tick is reported done.
+id      = "group-refusal-unnoticed-at-the-end"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (_refused is { } refused)'''
+replace = '''if (_refused is { } refused && _tick < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+# The same, when it is the transport that fails.
+id      = "group-transport-failure-unnoticed-at-the-end"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''                _refused ??= e;'''
+replace = '''                _ = e;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+# A copy whose bytes were damaged counts as a copy.
+id      = "group-damaged-copy-ignored"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (!ExchangeFrames.IsWhole(bytes))'''
+replace = '''if (bytes.Length < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60

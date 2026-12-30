@@ -82,14 +82,15 @@ internal readonly record struct GroupMessage(
 }
 
 /// <summary>
-/// One group's end of what joins the groups of a cluster (docs/design-distributed.md, D3). Messages from one group to
-/// another that one thread sends arrive in the order it sent them, once each, or the transport says that it failed.
+/// One group's end of what joins the groups of a cluster (docs/design-distributed.md, D3 and D10). A message may come late, out of
+/// order or more than once, and so may one of an earlier incarnation. It comes unaltered, or the transport says that it failed.
 /// </summary>
 /// <remarks>Disposing it, from any thread, ends a <see cref="Receive"/> that waits and lets go of whatever has not been
 /// received.</remarks>
 internal interface IGroupTransport : IDisposable
 {
-    /// <summary>Which life of the cluster this end belongs to. A program that is rebuilt gets another.</summary>
+    /// <summary>Which life of the cluster this end belongs to. Whoever starts the cluster picks it, the same for every group and
+    /// higher than any before, also when a program is rebuilt: a group ignores what comes from a lower one.</summary>
     long Incarnation { get; }
 
     /// <summary>Send <paramref name="frame"/> to <paramref name="group"/>. Its bytes are only read during the call, so the same

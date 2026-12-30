@@ -12,18 +12,64 @@ using Xunit;
 namespace DbspNet.Tests.Circuit;
 
 /// <summary>
-/// What joins the groups of a simulated cluster (docs/design-distributed.md, D14): a queue for each group, in this process, that
-/// loses nothing and keeps each sender's order. A message crosses as bytes, its header too, and nothing else does.
+/// The faults of an <see cref="InMemoryNetwork"/> that a cluster must survive (docs/design-distributed.md, D10 and D14). Whether a
+/// message is hit depends on the seed and on which message it is, not on when it is sent.
 /// </summary>
-internal sealed class InMemoryNetwork(int groups)
+/// <param name="Delayed">Of a hundred messages, how many wait until up to <see cref="LongestDelay"/> later ones of the same link
+/// have passed them, or until the link is idle.</param>
+/// <param name="Copied">Of a hundred, how many come a second time, up to <see cref="LongestCopyDelay"/> messages later. A copy does
+/// not end its delay when the link is idle, so it can come in a later tick, or never.</param>
+/// <param name="Kept">Of a hundred, how many come once more in the cluster's next life.</param>
+internal sealed record NetworkFaults(long Seed, int Delayed = 15, int Copied = 10, int Kept = 0)
 {
+    public const int LongestDelay = 8;
+
+    public int LongestCopyDelay { get; init; } = 60;
+
+    /// <summary>What happens to a message to a group: null for a copy that is not made.</summary>
+    public (int Delay, int? CopyAfter, bool Keep) Of(int to, in GroupMessage m)
+    {
+        var h = (ulong)Seed;
+        foreach (var part in (ReadOnlySpan<long>)[to, m.Incarnation, m.Tick, m.Exchange, m.Source, m.Destination, m.Position])
+        {
+            h = Mix(h ^ (ulong)part);
+        }
+
+        int Draw(int below) => (int)((h = Mix(h)) % (ulong)below);
+        var delay = Draw(100) < Delayed ? 1 + Draw(LongestDelay) : 0;
+        int? copy = Draw(100) < Copied ? Draw(LongestCopyDelay + 1) : null;
+        return (delay, copy, Draw(100) < Kept);
+    }
+
+    // SplitMix64, so that a seed means the same in every process.
+    private static ulong Mix(ulong x)
+    {
+        x += 0x9E3779B97F4A7C15;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EB;
+        return x ^ (x >> 31);
+    }
+}
+
+/// <summary>
+/// What joins the groups of a simulated cluster (docs/design-distributed.md, D14): a queue for each group, in this process, that
+/// loses nothing. Without <see cref="Faults"/> it keeps each sender's order and delivers once. A message crosses as bytes, its
+/// header too, and nothing else does.
+/// </summary>
+internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
+{
+    private const int MostKept = 300; // for each group
+
     private readonly Endpoint?[] _current = new Endpoint?[groups];
-    private readonly int[] _connections = new int[groups];
+    private readonly Queue<(long Incarnation, byte[] Header, byte[] Frame)>[] _kept = [.. Enumerable.Range(0, groups).Select(_ => new Queue<(long, byte[], byte[])>())];
+    private long _incarnation;
     private long _outstanding;
 
     public long Messages;
     public long Broadcasts;
     public long Bytes;
+
+    public NetworkFaults? Faults { get; } = faults;
 
     /// <summary>Frames that are neither received nor released yet.</summary>
     public long Queued => Interlocked.Read(ref _outstanding);
@@ -38,30 +84,85 @@ internal sealed class InMemoryNetwork(int groups)
     /// <summary>Tests: may change the bytes of a message's header as it crosses.</summary>
     public Action<byte[]>? DamageHeader { get; set; }
 
-    /// <summary>A group's end. Its n-th belongs to incarnation n.</summary>
-    public IGroupTransport Connect(int group)
+    /// <summary>Whether no worker of a group can send anything until it hears more: what makes its links idle, once all that was
+    /// sent has been received. Null: always.</summary>
+    public Func<int, bool>? Quiet { get; set; }
+
+    /// <summary>What its faults came to in the last cluster that was disposed.</summary>
+    public GroupReceiveCounts Met { get; set; }
+
+    /// <summary>A number for the next life of the cluster, higher than any before.</summary>
+    public long NextIncarnation() => Interlocked.Increment(ref _incarnation);
+
+    /// <summary>A group's end, in one life of the cluster. What is sent to the group from now on comes here, whoever sends it.</summary>
+    public Endpoint Connect(int group, long incarnation = 1)
     {
         lock (_current)
         {
-            return _current[group] = new Endpoint(this, group, ++_connections[group]);
+            return _current[group] = new Endpoint(this, group, incarnation);
         }
     }
 
-    private sealed class Endpoint(InMemoryNetwork network, int group, long incarnation) : IGroupTransport
+    private enum Kind
     {
-        private readonly Queue<(byte[] Header, ExchangeFrame Frame)> _queue = new();
+        Original,
+
+        /// <summary>One more of a message that comes anyway.</summary>
+        Copy,
+
+        /// <summary>Of an earlier life of the cluster.</summary>
+        Old,
+    }
+
+    internal sealed class Endpoint(InMemoryNetwork network, int group, long incarnation) : IGroupTransport
+    {
+        private readonly Queue<(byte[] Header, ExchangeFrame Frame, Kind Kind)> _queue = new();
+        private readonly Link[] _links = [.. Enumerable.Range(0, network._current.Length).Select(_ => new Link())]; // by sending group
+        private readonly HashSet<GroupMessage> _received = []; // while the network has faults
         private bool _closed;
 
+        // What waits on a link, in the order it was sent, and how many messages passed it. Under the queue's lock.
+        private sealed class Link
+        {
+            public long Passed;
+
+            public List<(long Due, byte[] Header, ExchangeFrame Frame, Kind Kind)> Delayed { get; } = [];
+        }
+
         public long Incarnation => incarnation;
+
+        /// <summary>What came and was neither received nor let go of.</summary>
+        public int Left
+        {
+            get
+            {
+                lock (_queue)
+                {
+                    return _queue.Count + _links.Sum(l => l.Delayed.Count);
+                }
+            }
+        }
+
+        /// <summary>Messages that had been received before. Which of the two was sent as the copy does not matter: it may overtake
+        /// a delayed original, which then comes for nothing, or never.</summary>
+        public long Repeated { get; private set; }
+
+        /// <summary>Messages of an earlier life of the cluster that were received.</summary>
+        public long Old { get; private set; }
 
         public void Send(int to, in GroupMessage message, ReadOnlyMemory<byte> frame)
         {
             ObjectDisposedException.ThrowIf(_closed, this);
             Assert.NotEqual(group, to); // a group's own workers hand over objects
-            Endpoint? peer;
+            Endpoint peer;
+            (long Incarnation, byte[] Header, byte[] Frame)? old = null;
             lock (network._current)
             {
-                peer = network._current[to];
+                peer = network._current[to]!;
+                if (network._kept[to].TryPeek(out var next) && next.Incarnation < incarnation)
+                {
+                    old = network._kept[to].Dequeue();
+                }
             }
 
             Interlocked.Increment(ref network.Messages);
@@ -71,19 +172,56 @@ internal sealed class InMemoryNetwork(int groups)
                 Interlocked.Increment(ref network.Broadcasts);
             }
 
+            if (old is { } o)
+            {
+                peer.Enqueue(group, o.Header, Copy(o.Frame), Kind.Old); // ahead of the new one, whose place it may have
+            }
+
             foreach (var m in network.Tamper?.Invoke(to, message) ?? [message])
             {
                 var header = new byte[GroupMessage.Bytes];
                 m.Write(header);
                 network.DamageHeader?.Invoke(header);
-                var buffer = ArrayPool<byte>.Shared.Rent(frame.Length);
-                frame.CopyTo(buffer);
-                network.Damage?.Invoke(m, buffer);
-                peer!.Enqueue(header, new ExchangeFrame(buffer, frame.Length));
+                var crossing = Copy(frame, m);
+                if (peer.Incarnation != incarnation)
+                {
+                    peer.Enqueue(group, header, crossing, Kind.Old); // this end outlived its cluster
+                    continue;
+                }
+
+                var fault = network.Faults?.Of(to, m) ?? default;
+                peer.Enqueue(group, header, crossing, Kind.Original, fault.Delay);
+                if (fault.CopyAfter is { } after)
+                {
+                    peer.Enqueue(group, header, Copy(frame, m), Kind.Copy, after);
+                }
+
+                if (fault.Keep)
+                {
+                    lock (network._current)
+                    {
+                        if (network._kept[to].Count < MostKept)
+                        {
+                            network._kept[to].Enqueue((incarnation, header, frame.ToArray()));
+                        }
+                    }
+                }
             }
         }
 
-        private void Enqueue(byte[] header, ExchangeFrame frame)
+        private ExchangeFrame Copy(ReadOnlyMemory<byte> frame, GroupMessage? damaged = null)
+        {
+            var buffer = ArrayPool<byte>.Shared.Rent(frame.Length);
+            frame.CopyTo(buffer);
+            if (damaged is { } m)
+            {
+                network.Damage?.Invoke(m, buffer);
+            }
+
+            return new ExchangeFrame(buffer, frame.Length);
+        }
+
+        private void Enqueue(int from, byte[] header, ExchangeFrame frame, Kind kind, int delay = 0)
         {
             lock (_queue)
             {
@@ -94,9 +232,49 @@ internal sealed class InMemoryNetwork(int groups)
                 }
 
                 Interlocked.Increment(ref network._outstanding);
-                _queue.Enqueue((header, frame));
+                var link = _links[from];
+                if (kind == Kind.Original)
+                {
+                    link.Passed++;
+                }
+
+                if (delay > 0)
+                {
+                    link.Delayed.Add((link.Passed + delay, header, frame, kind));
+                }
+                else
+                {
+                    _queue.Enqueue((header, frame, kind));
+                }
+
+                Release(link, d => d.Due <= link.Passed);
                 Monitor.Pulse(_queue);
             }
+        }
+
+        private void Release(Link link, Func<(long Due, byte[] Header, ExchangeFrame Frame, Kind Kind), bool> now)
+        {
+            foreach (var d in link.Delayed.Where(now))
+            {
+                _queue.Enqueue((d.Header, d.Frame, d.Kind));
+            }
+
+            link.Delayed.RemoveAll(d => now(d));
+        }
+
+        // Whatever a worker waits for comes at last: when all that was sent has been received, and the sender can send no more
+        // before it hears from somebody.
+        private void ReleaseIdle()
+        {
+            for (var from = 0; from < _links.Length; from++)
+            {
+                if (_links[from].Delayed.Exists(Needed) && network.Quiet?.Invoke(from) != false)
+                {
+                    Release(_links[from], Needed);
+                }
+            }
+
+            static bool Needed((long Due, byte[] Header, ExchangeFrame Frame, Kind Kind) d) => d.Kind == Kind.Original;
         }
 
         public bool Receive(out GroupMessage message, out ExchangeFrame frame)
@@ -105,7 +283,12 @@ internal sealed class InMemoryNetwork(int groups)
             {
                 while (_queue.Count == 0 && !_closed)
                 {
-                    Monitor.Wait(_queue);
+                    ReleaseIdle();
+                    if (_queue.Count == 0)
+                    {
+                        // How often it looks decides how soon a delay ends, and nothing else.
+                        Monitor.Wait(_queue, _links.Any(l => l.Delayed.Exists(d => d.Kind == Kind.Original)) ? 1 : Timeout.Infinite);
+                    }
                 }
 
                 if (_closed)
@@ -114,7 +297,9 @@ internal sealed class InMemoryNetwork(int groups)
                     return false;
                 }
 
-                (var header, frame) = _queue.Dequeue();
+                (var header, frame, var kind) = _queue.Dequeue();
+                Interlocked.Decrement(ref network._outstanding);
+                Old += kind == Kind.Old ? 1 : 0;
                 try
                 {
                     message = GroupMessage.Read(header);
@@ -122,11 +307,10 @@ internal sealed class InMemoryNetwork(int groups)
                 catch
                 {
                     frame.Dispose(); // nobody else will: the caller is given none
-                    Interlocked.Decrement(ref network._outstanding);
                     throw;
                 }
 
-                Interlocked.Decrement(ref network._outstanding);
+                Repeated += kind != Kind.Old && network.Faults is not null && !_received.Add(message) ? 1 : 0;
                 return true;
             }
         }
@@ -136,12 +320,14 @@ internal sealed class InMemoryNetwork(int groups)
             lock (_queue)
             {
                 _closed = true;
-                while (_queue.TryDequeue(out var left))
+                foreach (var left in _queue.Select(q => q.Frame).Concat(_links.SelectMany(l => l.Delayed.Select(d => d.Frame))))
                 {
-                    left.Frame.Dispose();
+                    left.Dispose();
                     Interlocked.Decrement(ref network._outstanding);
                 }
 
+                _queue.Clear();
+                Array.ForEach(_links, l => l.Delayed.Clear());
                 Monitor.PulseAll(_queue);
             }
         }
@@ -158,6 +344,7 @@ internal sealed class SimulatedCluster : IDisposable
     private readonly Driver[] _drivers;
     private readonly BlockingCollection<Driver> _finished = [];
     private readonly BoundaryCombiner _combiner;
+    private readonly InMemoryNetwork.Endpoint[] _ends;
     private long _tick;
     private long _clock = long.MinValue;
     private bool _failed;
@@ -165,6 +352,7 @@ internal sealed class SimulatedCluster : IDisposable
 
     /// <param name="compile">Compiles the program for a shape; the group's number comes with it, so a test can make one differ.</param>
     /// <param name="order">See <see cref="GroupExchanges.SourceOrder"/>.</param>
+    /// <param name="network">One that an earlier cluster used makes this one its next life. Null: a network of its own.</param>
     public SimulatedCluster(
         ClusterPlacement placement, Func<ExecutionShape, int, ParallelCompiledProgram> compile, Func<long, int, int, int[]>? order = null,
         InMemoryNetwork? network = null)
@@ -172,6 +360,9 @@ internal sealed class SimulatedCluster : IDisposable
         Placement = placement;
         Network = network ?? new InMemoryNetwork(placement.Groups);
         Exchanges = new GroupExchanges[placement.Groups];
+        Incarnation = Network.NextIncarnation();
+        _ends = new InMemoryNetwork.Endpoint[placement.Groups];
+        Network.Quiet = null;
         var programs = new List<ParallelCompiledProgram>();
         try
         {
@@ -179,7 +370,7 @@ internal sealed class SimulatedCluster : IDisposable
             {
                 var group = g;
                 programs.Add(compile(
-                    placement.Shape(g, () => Exchanges[group] = new GroupExchanges(placement, group, Network.Connect(group)) { SourceOrder = order }), g));
+                    placement.Shape(g, () => Exchanges[group] = new GroupExchanges(placement, group, _ends[group] = Network.Connect(group, Incarnation)) { SourceOrder = order }), g));
             }
 
             Programs = programs;
@@ -189,6 +380,7 @@ internal sealed class SimulatedCluster : IDisposable
                 p.Circuit.Admit(signatures);
             }
 
+            Network.Quiet = g => programs[g].Circuit.Progress.All(w => w.State != WorkerState.Running);
             _combiner = new BoundaryCombiner(programs[0].Circuit.Boundary.Kinds, placement.Groups);
             _drivers = [.. programs.Select((p, g) => new Driver(p, g, () => BeforeTick?.Invoke(g), _finished))];
         }
@@ -202,6 +394,20 @@ internal sealed class SimulatedCluster : IDisposable
     public ClusterPlacement Placement { get; }
 
     public InMemoryNetwork Network { get; }
+
+    /// <summary>Which life of the cluster this is, on its network.</summary>
+    public long Incarnation { get; }
+
+    /// <summary>What the network's faults came to, over all groups.</summary>
+    public GroupReceiveCounts Received => Exchanges.Select(e => e.Received).Aggregate(default(GroupReceiveCounts), (a, b) => new GroupReceiveCounts
+    {
+        Duplicates = a.Duplicates + b.Duplicates,
+        FinishedTick = a.FinishedTick + b.FinishedTick,
+        OlderIncarnation = a.OlderIncarnation + b.OlderIncarnation,
+        HeldBack = a.HeldBack + b.HeldBack,
+        HeldBackNow = a.HeldBackNow + b.HeldBackNow,
+        MostHeldBack = Math.Max(a.MostHeldBack, b.MostHeldBack),
+    });
 
     /// <summary>Each group's exchanges, of its latest compile.</summary>
     public GroupExchanges[] Exchanges { get; }
@@ -263,6 +469,7 @@ internal sealed class SimulatedCluster : IDisposable
                     }
                 }
 
+                _failed = true;
                 throw hung;
             }
 
@@ -339,7 +546,17 @@ internal sealed class SimulatedCluster : IDisposable
         return all;
     }
 
-    /// <summary>Nothing is left in a buffer: between ticks, and after the cluster is disposed.</summary>
+    // Each message that came for nothing was ignored, and nothing else was. Once the groups receive no more.
+    private void AssertFaultsAccountedFor()
+    {
+        for (var g = 0; g < _ends.Length; g++)
+        {
+            var r = Exchanges[g].Received;
+            Assert.Equal((_ends[g].Repeated, _ends[g].Old, 0L), (r.Duplicates + r.FinishedTick, r.OlderIncarnation, r.HeldBackNow));
+        }
+    }
+
+    /// <summary>Nothing is left in a buffer: between ticks, unless the network has faults, and after the cluster is disposed.</summary>
     public void AssertNoFrameHeld()
     {
         Assert.Equal(0, Network.Queued);
@@ -364,7 +581,14 @@ internal sealed class SimulatedCluster : IDisposable
             p.Dispose();
         }
 
-        AssertNoFrameHeld();
+        Assert.All(_ends, e => Assert.Equal(0, e.Left));
+        Assert.All(Exchanges, e => Assert.Equal(0, e.HeldFrames));
+        if (Network.Faults is not null && !_failed)
+        {
+            AssertFaultsAccountedFor();
+        }
+
+        Network.Met = Received;
     }
 
     // A group's control thread: what its process's main thread will be.

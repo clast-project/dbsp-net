@@ -91,6 +91,12 @@ internal static class ExchangeFrames
         BinaryPrimitives.WriteUInt64LittleEndian(frame[^ChecksumBytes..], ContentChecksum.Of(frame[..^ChecksumBytes]));
     }
 
+    /// <summary>The checksum a frame says it has, whatever its bytes are.</summary>
+    public static ulong ChecksumOf(ReadOnlySpan<byte> frame) => BinaryPrimitives.ReadUInt64LittleEndian(frame[^ChecksumBytes..]);
+
+    /// <summary>Whether that is the checksum of its bytes.</summary>
+    public static bool IsWhole(ReadOnlySpan<byte> frame) => ChecksumOf(frame) == ContentChecksum.Of(frame[..^ChecksumBytes]);
+
     /// <summary>The header of <paramref name="frame"/> and where its payload is, once the frame is known to be whole and
     /// unaltered; otherwise an <see cref="ExchangeFrameException"/>.</summary>
     public static FrameHeader Open(string exchange, ReadOnlyMemory<byte> frame, out ReadOnlyMemory<byte> payload)
@@ -117,7 +123,7 @@ internal static class ExchangeFrames
             throw new ExchangeFrameException(exchange, $"{f.Length} bytes where its header says {length}");
         }
 
-        if (BinaryPrimitives.ReadUInt64LittleEndian(f[^ChecksumBytes..]) != ContentChecksum.Of(f[..^ChecksumBytes]))
+        if (!IsWhole(f))
         {
             throw new ExchangeFrameException(exchange, "its checksum does not match its bytes");
         }
