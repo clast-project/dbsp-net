@@ -387,7 +387,8 @@ flake as an issue (see "Recording" below), so the rerun isn't quiet.
   `Flaky test: <workflow> / <job> (<where>) aborted`. That covers a testhost crash or a hang.
   A `<where>` ending in `-shard<k>` drops that suffix, so all the shards of one job share an
   issue (the crash loops, above). Each test run has its own `timeout` inside its job's limit:
-  20 minutes in `build-test` and `quarantined`, 30 minutes in a crash-loop shard, and 90 minutes
+  35 minutes in `build-test` (the suite takes 7 to 19 minutes there: the runners' speed varies about
+  twofold), 20 minutes in `quarantined`, 30 minutes in a crash-loop shard, and 90 minutes
   in the forced suites. So a hung run is killed with exit 124 while
   there's still time to save its exit code and upload its results.
   The step writes its exit code to `TestResults/test-exit-code.txt` so the reporter can tell
