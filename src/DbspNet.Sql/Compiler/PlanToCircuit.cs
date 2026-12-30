@@ -6713,7 +6713,7 @@ public static partial class PlanToCircuit
         var vs = new object?[plan.Aggregates.Count];
         for (var i = 0; i < vs.Length; i++)
         {
-            vs[i] = BuildSqlAggregator(plan.Aggregates[i]).EmptyValue;
+            vs[i] = SqlAggregator.EmptyValueOf(plan.Aggregates[i].Kind);
         }
 
         return vs;
