@@ -336,13 +336,13 @@ public static class StatefulOperators
     {
         ArgumentNullException.ThrowIfNull(builder);
         if (function == RankFunction.DenseRank
-            || builder.OpenExchange<RangeRankOp.NoBatch>("range-rank-sizes") is not { } sizes)
+            || builder.OpenExchange<RangeRankOp.NoBatch>("range-rank-sizes", ExchangePayload.Nothing) is not { } sizes)
         {
             return null;
         }
 
-        var samples = builder.OpenExchange<List<StructuralRow>>("range-rank-samples")!;
-        var route = builder.OpenExchange<List<KeyValuePair<StructuralRow, Z64>>>("range-rank-route")!;
+        var samples = builder.OpenExchange<List<StructuralRow>>("range-rank-samples", builder.HasTransport ? ExchangePayload.Rows(input) : null)!;
+        var route = builder.OpenExchange<List<KeyValuePair<StructuralRow, Z64>>>("range-rank-route", builder.HasTransport ? ExchangePayload.WeightedRows(input) : null)!;
         var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
         builder.AddRawOperator(new RangeRankOp(
             input, output, partitionOf, order, sortKeyOnly, function, WidenRank, snapshotCodec,

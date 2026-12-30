@@ -86,7 +86,7 @@ public static class SqlProgram
         NullCollation nullCollation = NullCollation.High,
         SqlDialect dialect = SqlDialect.Default) =>
         TryCompileParallel(
-            statements, outputViews, ExecutionShape.SingleProcess(workers), out compiled, snapshotCodecs, options,
+            statements, outputViews, ExecutionShape.OfWorkers(workers), out compiled, snapshotCodecs, options,
             numericStringCoercion, nullCollation, dialect);
 
     internal static bool TryCompileParallel(

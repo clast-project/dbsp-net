@@ -8,6 +8,7 @@ Three GitHub Actions workflows gate the repository (docs/design-robustness.md, P
 | | `ci-scripts` | the tests for `scripts/ci` (the flake reporter, the quarantine list, the mutation runner), including that every checked-in mutant still applies to the source |
 | | `record-flakes` | push to main only: files the failed tests as issues (below) |
 | `nightly.yml` (07:17 UTC, manual, PRs that change it) | `bounded-memory (forced, forced-critical)` | the full suite under forced spilling ([design-bounded-memory.md](design-bounded-memory.md)) |
+| | `exchange-codec` | the full suite with every parallel SQL circuit's exchanges encoding each batch (below) |
 | | `quarantined (x64, arm64)` | the quarantined tests, alone (below) |
 | | `nexmark-bev (x64, arm64)` | the B/ev gate on the newest 10.0.x runtime |
 | | `tpcdi-gold` | TPC-DI SF=3 gold output ([benchmarks-tpcdi-gate.md](benchmarks-tpcdi-gate.md)) |
@@ -22,6 +23,22 @@ Three GitHub Actions workflows gate the repository (docs/design-robustness.md, P
 CI builds and tests in **Release**. A plain local `dotnet test` runs **Debug**, where the JIT keeps
 locals alive to the end of their method. A test about object lifetimes has to pass in both
 configurations: see the GcSurvival case below.
+
+## Exchange codec
+
+In one process an exchange hands over objects, so nothing would show that a batch survives being sent as bytes. With
+`DBSPNET_EXCHANGE_CODEC_STATS` set to a file, the test assembly gives every parallel circuit that the public SQL entry points compile
+a backend that encodes each batch in Send and decodes it in Receive (`tests/DbspNet.Tests/Circuit/CodecExchange.cs`;
+[design-distributed.md](design-distributed.md), D14). Every test's own assertions then judge the result. An
+exchange without a codec fails the build and is named. The nightly `exchange-codec` job runs the default suite this way, and
+fails if no batch was encoded. Before a push that touches the compiler's exchanges or the codec:
+
+```bash
+DBSPNET_EXCHANGE_CODEC_STATS=$PWD/TestResults/codec-stats.txt dotnet test tests/DbspNet.Tests -c Release
+```
+
+The file gets the counts by exchange and kind of bucket. Not covered: typed plans, circuits a test builds by hand, and those it
+compiles with an `ExecutionShape` of its own.
 
 ## Random programs
 
@@ -400,8 +417,8 @@ A test that keeps flaking and can't be fixed yet can be quarantined. The trait n
 public void SomethingTimingDependent() { ... }
 ```
 
-- **Every gating run excludes it** with `--filter "Flaky!~#"`: `build-test` and both
-  `bounded-memory` suites.
+- **Every gating run excludes it** with `--filter "Flaky!~#"`: `build-test`, both
+  `bounded-memory` suites and `exchange-codec`.
 - **Each of those jobs prints the quarantined list** first, in its "Quarantined tests" step and in
   the step summary, with each test's issue, file and line (`scripts/ci/quarantine.py`).
 - **The trait must name an issue.** A `Flaky` value that isn't `#NN` fails that step, so a test

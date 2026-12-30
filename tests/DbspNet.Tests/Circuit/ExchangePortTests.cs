@@ -15,7 +15,7 @@ public class ExchangePortTests
     private const int W = 3;
 
     private static ExchangePort<T>[] Open<T>(LocalExchange<T> exchange, int workers = W, CancellationToken abort = default) =>
-        [.. Enumerable.Range(0, workers).Select(w => exchange.OpenPort(new WorkerIdentity(w, w), abort))];
+        [.. Enumerable.Range(0, workers).Select(w => exchange.OpenPort(new WorkerIdentity(w, w), codec: null, abort))];
 
     // One tick: every worker runs the body on its own thread, and all are joined (the end-of-tick barrier).
     private static void Tick<T>(ExchangePort<T>[] ports, Action<ExchangePort<T>> body)
@@ -209,7 +209,7 @@ public class ExchangePortTests
     public void ADeliveredBatchIsDropped()
     {
         using var exchange = new LocalExchange<object>(ExecutionShape.SingleProcess(1));
-        var port = exchange.OpenPort(new WorkerIdentity(0, 0), default);
+        var port = exchange.OpenPort(new WorkerIdentity(0, 0), codec: null, default);
         SendThree(port);
         var first = ReceiveOne(port);
         Assert.False(Alive(first));
@@ -275,7 +275,7 @@ public class ExchangePortTests
     public void MisuseThrows()
     {
         using var exchange = new LocalExchange<string>(ExecutionShape.SingleProcess(1));
-        var port = exchange.OpenPort(new WorkerIdentity(0, 0), default);
+        var port = exchange.OpenPort(new WorkerIdentity(0, 0), codec: null, default);
         Assert.Throws<InvalidOperationException>(() => port.Receive(out _, out _));
 
         port.Send(0, "a", 1);
@@ -322,7 +322,7 @@ public class ExchangePortTests
     public void APartialExchangeOpensPorts_ButRefusesToComplete()
     {
         using var exchange = new LocalExchange<string>(ExecutionShape.Partial(4, 2));
-        var port = exchange.OpenPort(new WorkerIdentity(2, 0), default);
+        var port = exchange.OpenPort(new WorkerIdentity(2, 0), codec: null, default);
         Assert.Equal(4, port.Workers);
         Assert.Equal(4, port.HeldBuckets);
         port.Send(3, "x", 1);

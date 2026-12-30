@@ -192,7 +192,7 @@ I0.1 (done, §6.3: (a) with zstd, a third of the estimated bytes); **I3.2** loop
 Lean: transport (a), framed TCP, with encoding and decoding on the workers, never on a connection's
 thread; codec (a), block with zstd below 10 GbE (§6.3).
 
-**Decided for the simulation (2026-12-28; the codec is built, what the compiler gives it is not):** the block encoding, with each exchange's row schema given by the
+**Decided for the simulation (2026-12-28; built, below):** the block encoding, with each exchange's row schema given by the
 compiler. The row format hangs on the stream, as `DeltaFormat` does, is set only when the circuit has a transport, and a
 build that lacks one for an exchange fails and names it. Self-describing cells would need nothing from the compiler, but
 they are not what §6.3 measured. Refused at first: INTERVAL and untyped NULL columns, which have no block encoding, and typed
@@ -203,6 +203,10 @@ it was, in the receiver's own spill. Compression waits for a real link (step 3).
 most 8,192 rows and about 1 MiB, in pooled buffers. The sending worker encodes, the receiving one decodes. A frame names neither its exchange nor the
 tick, source or destination: those belong to the transport's envelope. Only a frame's own bytes are checked by its checksum,
 so the reader also checks everything a wrong encoder could get wrong before it allocates for it.
+
+**Built (2026-12-29):** the compiler gives each exchange its rows' schema where it opens it, and the build resolves every codec
+at its end or fails, naming each exchange without one (§6.5, "Exchange row formats"). Typed plans are refused as decided: they get no codec
+and are not compiled another way, so a caller is told.
 
 ### D4. Exchange contract (seam 2)
 
@@ -517,7 +521,7 @@ interleaving, the hang watch's timing and memory pressure are not reproduced. Wh
 share a static by mistake, since they live in one real process.
 
 In PRs: (1) wait points, **built**; (2) the codec, in two parts: (2a) the codec itself, **built** (§6.5, "Batch codec"), and
-(2b) the row formats from the compiler, the refusals, and real programs run through the codec; (3) the backend, a reliable transport, the cluster, and D13's comparison;
+(2b) the row formats from the compiler, the refusals, and real programs run through the codec, **built** (§6.5, "Exchange row formats"); (3) the backend, a reliable transport, the cluster, and D13's comparison;
 (4) faults and fencing; (5) the bounded inbox and I5.1.
 
 ### D15. Out of scope at first
@@ -552,7 +556,7 @@ stays offline), and availability (D10(b)/(c)).
    collectives on it, **and so are the step-boundary collectives** (D8(c); §6.5, "Step-boundary collectives"). This step is done.
 2. **In-process simulation backend (D14(b)):** encoded transport, completion, flow
    control, fencing and abort, all under a seeded fault injector. Distributed ≡ single
-   process. Designed 2026-12-28 (D14); the wait points and the batch codec are built (§6.5, "Wait points" and "Batch codec").
+   process. Designed 2026-12-28 (D14); the wait points, the batch codec and the row formats are built (§6.5, "Wait points", "Batch codec" and "Exchange row formats").
 3. **Multiprocess over TCP**, fixed membership, on one host (I7.2), then two machines. Measure
    against the bars from I0.3 (§0): first the one-host G2 bar (SF10 batch 1, 2 × 6 within 5% of
    1 × 12 on the M4), then ≥1.6× one machine on two machines at 10 GbE, and the G1 bar (SF100
@@ -1315,12 +1319,12 @@ process; in a process of its own it is 1281.82 on both arms (means of 24 runs ea
 runs per arm, native macOS) has a median drain of 6.72 s on main and 6.66 s with the change, and allocates 30.07 GiB on both.
 The mutants are in `tests/mutants/waits.toml`.
 
-**Batch codec (2026-12-28).** Every batch an exchange sends can be encoded and decoded to an equal one. Nothing calls it yet: no circuit
-has a transport, and an exchange still hands over objects.
+**Batch codec (2026-12-28).** Every batch an exchange sends can be encoded and decoded to an equal one. In a normal circuit nothing calls
+it: an exchange hands over objects.
 
 | exchange | batch | frames | codec |
 |---|---|---|---|
-| `exchange`, `exchange-step`, `broadcast`, `exchange-index`, `exchange-index-step` | a list, a set or a grouped set | rows, weights, hashes | `BucketCodec` |
+| `exchange`, `exchange-step`, `broadcast`, `grid`, `exchange-index`, `exchange-index-step` | a list, a set or a grouped set | rows, weights, hashes | `BucketCodec` |
 | `exchange-index-join` | two buckets, either may be missing | a section for each side | `DualBucketCodec` |
 | `range-rank-route` | a list of rows with weights | the same as a bucket | `WeightedRowsCodec` |
 | `range-rank-samples` | a list of rows | the same, each with weight 1 | `RowsCodec` |
@@ -1356,6 +1360,44 @@ at W=4 and 12, on q3, q4, q5, q8, q9, q18 and q20, has the same digests, and B/e
 a process of its own is 47.2 on both arms (24 runs each). TPC-DI batch 1 (SF=3, W=12, 14 interleaved runs per arm, native macOS) has a
 median drain of 6.79 s on main and 6.75 s with the change, and allocates 30.06 GiB on both. The new tests add about a second to the default suite.
 The mutants are in `tests/mutants/batchcodec.toml`; the nightly `corruption` job flips 5,000 bits in frames of random batches.
+
+**Exchange row formats (2026-12-29).** `ExecutionShape` can carry a function that gives each circuit an `IExchangeFactory`, which makes its exchanges. (A program can be rebuilt with its shape, so one factory would serve two circuits.) Such a circuit has
+a transport, and each of its exchanges needs a codec:
+
+- **What is sent.** The code that opens an exchange passes an `ExchangePayload`: the kind of batch (a bucket, a pair, rows, rows with weights,
+  or nothing) and the streams whose rows are in it. The parameter is required, so a new exchange cannot forget it; without one its
+  build is refused.
+- **The rows' format.** `Stream.RowFormat`, beside `DeltaFormat`. The compiler sets it at every exchange, on the stream whose rows are sent (on the
+  exchange's output, when a filter or projection runs in the sender). It is not set for every plan node, because an exchange may read a stream
+  that no node's schema describes: the aggregates of `SELECT COUNT(*)` without GROUP BY, before the row for empty input is added.
+- **One stream, two schemas.** Two exchanges can read one stream under schemas that differ in names, nullability or a decimal's precision.
+  The first stands, and every process builds in the same order. Schemas that hold different cells, or decimals of different scales, fail the build. A row that is not as wide as its schema
+  fails its encoding, where the block writer would lose cells.
+- **When.** Some delta formats are attached after the exchange is opened, so a port gets a `CodecSource` and its codec is made when its replica is
+  built. All exchanges without one are listed in one `ExchangeFormatException`, with the id, label, view, column and type. The compile
+  does not return false for this: a caller would fall back to the serial circuit.
+- **Refusals.** Three reasons: the rows' schema has no format (INTERVAL, an untyped NULL, two layouts), the rows are not structural, or nobody gave a
+  schema. A test pins which exchanges of a program are refused and for which reason.
+- **Without a transport** no stream has a row format, no payload is made, and exchanges are `LocalExchange`.
+
+The contract gained one sentence: one Send is one Receive, and a batch arrives as the kind of bucket it was. Nothing in it changed.
+
+The test backend (`CodecExchange`, test code) is a `LocalExchange` of frames. It encodes in Send, once for each destination of a broadcast or multicast, and
+decodes in Receive; a completion crosses as a frame after the batches it counts, and the receiver checks its counts. The
+barrier, wait point and abort are the local exchange's. One program with every kind of exchange (26 views; LATENESS, NOW(), range rank,
+broadcast, fused, star and hot-key joins, semi and anti joins, pairs over a grid, empty aggregates, deletes, negative weights) runs over it and over `LocalExchange` in seven
+layouts and at W=2, 3 and 4. Every worker's delta and view is the same after every tick, in the same order, and a checkpoint is the
+same bytes and restores into either. Recursive programs have no parallel circuit, so no exchange.
+
+`DBSPNET_EXCHANGE_CODEC_STATS` does the same to every parallel circuit the test suite compiles through the public SQL entry points; the nightly
+`exchange-codec` job runs it (docs/ci.md). In one run of it, circuits sent 897,236 batches (334 MB of frames)
+and 3.9 million completions, with no refusal. The suite also passes with the codec and forced spill together.
+
+Gates, against main (`6e9dd139`), on the M4: the default, forced and forced+critical suites pass. `w1profile` B/ev is identical on all ten queries. `r3par`
+at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, has the same digests, and B/ev within 0.2%; q3 at W=4 read 0.4% high once, and in a
+process of its own is 47.2 on both arms (24 runs each). TPC-DI batch 1 (SF=3, W=12, 14 interleaved runs per arm, native macOS) has a
+median drain of 6.74 s and allocates 30.11 GiB on both arms. The new tests add about 10 seconds of test time to the default suite; the nightly gains one
+job, about as long as the default suite. The mutants are in `tests/mutants/exchangerows.toml`.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into

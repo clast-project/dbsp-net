@@ -300,7 +300,8 @@ public sealed class CircuitBuilder
             return input;
         }
 
-        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TKey, TWeight>>>("exchange");
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TKey, TWeight>>>(
+            "exchange", HasTransport ? ExchangePayload.Bucket(input) : null, BuildLabel);
         // The shuffle keeps the rows' layout, so the output spills in-step as its input does (§5.27).
         var output = new Stream<ZSet<TKey, TWeight>>(ZSet<TKey, TWeight>.Empty) { DeltaFormat = input.DeltaFormat };
         _root.AddOperator(new ExchangeOp<TKey, TWeight>(
@@ -345,8 +346,9 @@ public sealed class CircuitBuilder
             });
         }
 
-        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TKey, TWeight>>>("exchange-step");
         var output = new Stream<ZSet<TKey, TWeight>>(ZSet<TKey, TWeight>.Empty);
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TKey, TWeight>>>(
+            "exchange-step", HasTransport ? ExchangePayload.Bucket(output) : null, BuildLabel);
         _root.AddOperator(new ExchangeStepOp<TIn, TKey, TWeight>(
             input, output, step, partition, port));
         return output;
@@ -358,8 +360,13 @@ public sealed class CircuitBuilder
     /// build or at W ≤ 1. Like <see cref="Exchange{TKey,TWeight}"/>, every replica must ask at the same point
     /// of its build.
     /// </summary>
-    internal ExchangePort<TBatch>? OpenExchange<TBatch>(string label) =>
-        _parallel is null || _parallel.Workers <= 1 ? null : _parallel.OpenExchange<TBatch>(label);
+    /// <param name="payload">What it sends; null is refused in a circuit with a transport.</param>
+    internal ExchangePort<TBatch>? OpenExchange<TBatch>(string label, ExchangePayload? payload) =>
+        _parallel is null || _parallel.Workers <= 1 ? null : _parallel.OpenExchange<TBatch>(label, payload, BuildLabel);
+
+    /// <summary>Whether this circuit has exchanges that send bytes: the compiler then gives the streams they read a
+    /// <see cref="Stream{T}.RowFormat"/>.</summary>
+    internal bool HasTransport => _parallel is { Workers: > 1, HasTransport: true };
 
     /// <summary>
     /// The all-gather (broadcast) exchange: replicate a sharded Z-set stream so
@@ -385,7 +392,8 @@ public sealed class CircuitBuilder
             return input;
         }
 
-        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>("broadcast");
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(
+            "broadcast", HasTransport ? ExchangePayload.Bucket(input) : null, BuildLabel);
         var output = new Stream<ZSet<TRow, TWeight>>(ZSet<TRow, TWeight>.Empty);
         _root.AddOperator(new BroadcastExchangeOp<TRow, TWeight>(
             input, output, port));
@@ -416,7 +424,8 @@ public sealed class CircuitBuilder
         }
 
         ArgumentOutOfRangeException.ThrowIfGreaterThan(lines.Grid.Size, _parallel.Workers);
-        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>("grid");
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(
+            "grid", HasTransport ? ExchangePayload.Bucket(input) : null, BuildLabel);
         var output = new Stream<ZSet<TRow, TWeight>>(ZSet<TRow, TWeight>.Empty) { DeltaFormat = input.DeltaFormat };
         _root.AddOperator(new GridExchangeOp<TRow, TWeight>(input, output, hash, lines, port));
         return output;
@@ -453,9 +462,10 @@ public sealed class CircuitBuilder
             return this.GroupProject(input, keyOf, static row => row);
         }
 
-        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>("exchange-index");
         var output = new Stream<IndexedZSet<TKey, TRow, TWeight>>(
             IndexedZSet<TKey, TRow, TWeight>.Empty);
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(
+            "exchange-index", HasTransport ? ExchangePayload.Bucket(input, keyOf, output) : null, BuildLabel);
         _root.AddOperator(new ExchangeIndexOp<TKey, TRow, TWeight>(
             input, output, partition, keyOf, port));
         return output;
@@ -489,9 +499,10 @@ public sealed class CircuitBuilder
             return this.StepGroupProject(input, step, keyOf);
         }
 
-        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>("exchange-index-step");
         var output = new Stream<IndexedZSet<TKey, TRow, TWeight>>(
             IndexedZSet<TKey, TRow, TWeight>.Empty);
+        var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(
+            "exchange-index-step", HasTransport ? ExchangePayload.Bucket(output, keyOf, output) : null, BuildLabel);
         _root.AddOperator(new ExchangeIndexStepOp<TKey, TIn, TRow, TWeight>(
             input, output, step, partition, keyOf, port));
         return output;
@@ -536,7 +547,8 @@ public sealed class CircuitBuilder
                 this.GroupProject(rightInput, rightKeyOf, static row => row));
         }
 
-        var port = _parallel.OpenExchange<ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight>.DualBucket>("exchange-index-join");
+        var port = _parallel.OpenExchange<ExchangeIndexJoinOp<TKey, TLeftRow, TRightRow, TWeight>.DualBucket>(
+            "exchange-index-join", HasTransport ? ExchangePayload.Pair(leftInput, rightInput) : null, BuildLabel);
         var leftOutput = new Stream<IndexedZSet<TKey, TLeftRow, TWeight>>(
             IndexedZSet<TKey, TLeftRow, TWeight>.Empty);
         var rightOutput = new Stream<IndexedZSet<TKey, TRightRow, TWeight>>(

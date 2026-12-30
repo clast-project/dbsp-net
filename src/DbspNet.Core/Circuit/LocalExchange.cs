@@ -46,7 +46,7 @@ internal sealed class LocalExchange<TBatch> : IExchangeBackend<TBatch>
 
     public ExchangeCensusMatrix? Census { get; }
 
-    public ExchangePort<TBatch> OpenPort(WorkerIdentity worker, CancellationToken abort) => new Port(this, worker, abort);
+    public ExchangePort<TBatch> OpenPort(WorkerIdentity worker, CodecSource<TBatch>? codec, CancellationToken abort) => new Port(this, worker, abort);
 
     public void Dispose()
     {

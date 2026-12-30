@@ -18,11 +18,24 @@ internal interface IExchange : IDisposable
     ExchangeCensusMatrix? Census { get; }
 }
 
+/// <summary>
+/// Makes a circuit's exchanges, for a backend other than <see cref="LocalExchange{TBatch}"/> (docs/design-distributed.md,
+/// D14(b)). <see cref="ExecutionShape"/> carries it. One serves one circuit, whose exchange ids count from 0.
+/// </summary>
+internal interface IExchangeFactory
+{
+    /// <summary>The exchange at position <paramref name="id"/> of the build. Called once for each, by the first replica this
+    /// process builds; the circuit disposes it.</summary>
+    IExchangeBackend<TBatch> Create<TBatch>(ExecutionShape shape, int id, string label);
+}
+
 /// <summary>One exchange, as a backend implements it: it opens a port for each worker this process hosts.</summary>
 internal interface IExchangeBackend<TBatch> : IExchange
 {
     /// <summary>The port of <paramref name="worker"/>. <paramref name="abort"/> releases it when a peer fails.</summary>
-    ExchangePort<TBatch> OpenPort(WorkerIdentity worker, CancellationToken abort);
+    /// <param name="codec">The port's codec, to be asked for once the circuit is built; null in a circuit without a
+    /// transport.</param>
+    ExchangePort<TBatch> OpenPort(WorkerIdentity worker, CodecSource<TBatch>? codec, CancellationToken abort);
 }
 
 /// <summary>What a port says of itself whatever its batches are (the census, the stream-release scan, tests).</summary>
@@ -47,6 +60,8 @@ internal interface IExchangePort
 /// one worker it was sent to, and the exchange drops its own reference when it delivers it. A batch given to
 /// <see cref="Broadcast"/> or <see cref="Multicast"/>, and all metadata, is shared by its receivers, who must not change it. Files a spilled batch
 /// holds travel with the object; a backend that crosses processes writes the rows into the receiver's own spill.</para>
+/// <para><b>Batches stay whole.</b> One <see cref="Send"/> is one <see cref="Receive"/>, and a batch arrives as the kind of
+/// bucket it was: operators keep one batch per source, and read a bucket by its type.</para>
 /// <para><b>Order.</b> Batches from one source arrive in the order they were sent. Between sources there is no order.</para>
 /// <para><b>Progress</b> (D5). Every worker sends before it receives, so <see cref="Send"/>, <see cref="Multicast"/>,
 /// <see cref="Broadcast"/> and <see cref="Complete"/> must not wait for a peer to receive, unless the backend itself keeps receiving meanwhile.</para>

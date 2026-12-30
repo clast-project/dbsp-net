@@ -31,6 +31,16 @@ public sealed class ShardedOutputHandle<TKey, TWeight>
     /// <summary>The replica count <c>W</c> this output is gathered from.</summary>
     public int Workers => _shape.Workers;
 
+    /// <summary>Each replica's output of the most recent step, not summed (tests: a row on the wrong worker does not change the sum).</summary>
+    internal IReadOnlyList<ZSet<TKey, TWeight>> ShardCurrents
+    {
+        get
+        {
+            _shape.RequireWhole("read every worker's output");
+            return [.. _shards.Select(static s => s.Current)];
+        }
+    }
+
     /// <summary>
     /// The gathered output of the most recent <see cref="ParallelCircuit.Step"/>:
     /// the Z-set sum of every replica's shard.

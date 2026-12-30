@@ -59,6 +59,14 @@ public partial class DbspNetSettingsTests
     }
 
     [Fact]
+    public void TheNightlyExchangeCodecEnvironment_Parses()
+    {
+        // .github/workflows/nightly.yml, exchange-codec.
+        Assert.Equal("/tmp/codec-stats.txt", Parse(("DBSPNET_EXCHANGE_CODEC_STATS", "/tmp/codec-stats.txt")).ExchangeCodecStats);
+        Assert.Null(new DbspNetSettings().ExchangeCodecStats); // unset: exchanges hand over objects
+    }
+
+    [Fact]
     public void TheNightlyRandomProgramsEnvironment_Parses()
     {
         // .github/workflows/nightly.yml, random-programs: the seed is the run id (an int64).

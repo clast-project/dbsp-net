@@ -55,6 +55,28 @@ internal sealed class ExecutionShape
         return new ExecutionShape(workers, [.. localIds]);
     }
 
+    /// <summary>What the public compile entry points of the SQL compiler build for a worker count: every worker in this
+    /// process. Tests can give those circuits another exchange backend (<see cref="DefaultExchanges"/>).</summary>
+    internal static ExecutionShape OfWorkers(int workers)
+    {
+        var shape = SingleProcess(workers);
+        return DefaultExchanges is { } exchanges ? shape.WithExchanges(exchanges) : shape;
+    }
+
+    /// <summary>Tests only: <see cref="Exchanges"/> of every shape <see cref="OfWorkers"/> makes. Set once, before any circuit.</summary>
+    internal static Func<IExchangeFactory>? DefaultExchanges { get; set; }
+
+    /// <summary>The same workers, with <see cref="Exchanges"/>.</summary>
+    internal ExecutionShape WithExchanges(Func<IExchangeFactory> exchanges)
+    {
+        ArgumentNullException.ThrowIfNull(exchanges);
+        return new ExecutionShape(Workers, _localIds) { Exchanges = exchanges };
+    }
+
+    /// <summary>A new factory for each circuit built with this shape (a program can be rebuilt with it), when batches leave as
+    /// bytes; every exchange then needs a codec. Null: <see cref="LocalExchange{TBatch}"/>, which hands over objects.</summary>
+    internal Func<IExchangeFactory>? Exchanges { get; private init; }
+
     /// <summary>The global worker count W, over every process.</summary>
     internal int Workers { get; }
 
