@@ -33,6 +33,11 @@ internal abstract class SqlAggregator
     /// never NULL. A window aggregate takes it when its frame's weights sum to zero.</summary>
     public virtual object? EmptyValue => null;
 
+    /// <summary>The <see cref="EmptyValue"/> of the aggregates of a kind. It depends on nothing else, so it can be asked
+    /// for while an argument still reads an outer query's columns and cannot be compiled.</summary>
+    internal static object? EmptyValueOf(AggregateKind kind) =>
+        kind is AggregateKind.CountStar or AggregateKind.Count or AggregateKind.CountDistinct or AggregateKind.ApproxCountDistinct ? 0L : null;
+
     /// <summary>
     /// Produce the new aggregate given the prior value, per-group delta, and
     /// post-delta multiset. The default implementation falls back to
