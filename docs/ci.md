@@ -391,6 +391,11 @@ flake as an issue (see "Recording" below), so the rerun isn't quiet.
   twofold), 20 minutes in `quarantined`, 30 minutes in a crash-loop shard, and 90 minutes
   in the forced suites. So a hung run is killed with exit 124 while
   there's still time to save its exit code and upload its results.
+  A run killed at its limit leaves no TRX. In `build-test` its log tells a hang from a slow run: once no
+  test has started or finished for 2 minutes, xUnit logs `[Long Running Test] '<name>'` for each one
+  still running, and again every 2 minutes. A log that ends with the same names repeating is a hang; one
+  without them was still getting through its tests. A few of these lines in a green run are only a
+  long test running alone, such as the sqllogictest slice.
   The step writes its exit code to `TestResults/test-exit-code.txt` so the reporter can tell
   these apart from failures elsewhere, such as the B/ev gate or the forced suites' wall-time floor.
 - **The B/ev and TPC-DI gates are deterministic checks, not tests.** A failure in one of them

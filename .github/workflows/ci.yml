@@ -68,6 +68,9 @@ jobs:
       # The run's own limit (35 min) sits inside the job's 45, so a hang still leaves time to save the
       # exit code (124), upload the results and run the B/ev gate. Setup and the gate take 2-3 min. The
       # suite takes 7-19 min on these runners: their speed varies about twofold from run to run.
+      # LongRunningTestSeconds: once no test has started or finished for 2 min, xUnit logs the ones still
+      # running, and again every 2 min, so the log of a hung run ends with their names (docs/ci.md). It
+      # needs DiagnosticMessages, and stops nothing.
       # DBSPNET_CGROUP_TESTS: the Linux cgroup memory tests (docs/design-memory-limits.md §6.5) start
       # children in systemd-run scopes with the runners' passwordless sudo; off, they return at once.
       - name: Test
@@ -80,7 +83,8 @@ jobs:
           timeout --kill-after=1m 35m \
             dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Flaky!~#" \
             --logger "trx;LogFileName=results.trx" \
-            --results-directory TestResults || status=$?
+            --results-directory TestResults \
+            -- xUnit.LongRunningTestSeconds=120 xUnit.DiagnosticMessages=true || status=$?
           echo "$status" > TestResults/test-exit-code.txt
           if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
             echo "::error::The test run hit its 35-minute limit (exit $status)."
