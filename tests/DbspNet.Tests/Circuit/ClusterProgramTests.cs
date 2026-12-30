@@ -6,7 +6,8 @@
 //      placement of the workers;
 //   2. when a worker receives its sources in another order, the rows are still the same, as sets;
 //   3. when messages are late, out of order, there twice, or of an earlier cluster, it is all as in 1;
-//   4. ingest errors and late rows are counted the same.
+//   4. when a message is lost, every group fails, and the cluster's next life gives 1;
+//   5. ingest errors and late rows are counted the same.
 using System.Globalization;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
@@ -80,6 +81,35 @@ public class ClusterProgramTests
         Assert.True(met.Duplicates > 0, "no copy came in its tick");
         Assert.True(met.FinishedTick > 0, "no copy came after its tick");
         Assert.Equal(secondLife, met.OlderIncarnation > 0);
+    }
+
+    /// <summary>A message of the third tick is lost among late and repeated ones: the cluster fails and names it, and its next life starts over.</summary>
+    [Fact]
+    public void ALostMessage_FailsTheCluster_AndTheNextOneStartsOver()
+    {
+        var placement = Placement("0 1|2 3");
+        var network = new InMemoryNetwork(placement.Groups, new NetworkFaults(14));
+        using (var first = new SimulatedCluster(placement, (shape, _) => CodecExchangeProgramTests.Compile(Layout.Default, shape), network: network))
+        {
+            network.Tamper = (_, m) => m is { Tick: 3, Exchange: 5, Source: 2, Position: 0 } ? [] : [m];
+            for (var tick = 0; ; tick++)
+            {
+                first.AdvanceClock(CodecExchangeProgramTests.Clock(tick));
+                first.Push(p => CodecExchangeProgramTests.PushTick(p, tick));
+                if (tick == 2)
+                {
+                    break;
+                }
+
+                first.Step();
+            }
+
+            Assert.StartsWith("Tick 3 of the cluster hung: a message from group 1 to group 0 was lost: message 0 of worker 2 in exchange 5 (",
+                ClusterTests.Verdict(first, Record.Exception(first.Step)!), StringComparison.Ordinal);
+        }
+
+        network.Tamper = null;
+        Compare(Layout.Default, "0 1|2 3", network);
     }
 
     private static void Compare(Layout layout, string groups, InMemoryNetwork? network)

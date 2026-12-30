@@ -20,7 +20,8 @@ namespace DbspNet.Core.Circuit;
 /// <para><b>Faults (D10).</b> A message says what it is, so a transport may deliver it late, out of order or twice. One that comes
 /// before its turn is held back until the ones before it have come; a second copy, one of a finished tick, and one of an earlier
 /// life of the cluster are ignored, and counted (<see cref="Received"/>). Held messages have no bound of their own: the inbox would
-/// hold them too. A message that never comes is not noticed here: its worker waits.</para>
+/// hold them too. A message that never comes is not noticed here: its worker waits, and the control side asks each group where it is
+/// (<see cref="Report"/>).</para>
 /// </remarks>
 internal sealed class GroupExchanges : IExchangeFactory
 {
@@ -33,6 +34,10 @@ internal sealed class GroupExchanges : IExchangeFactory
     private Action<Exception>? _fail;
     private long _tick; // whose messages may come
     private GroupReceiveCounts _received;
+    private readonly long[] _sent;          // by group: messages, since the circuit started,
+    private readonly long[] _arrived;       // and those that came, each once. Under the gate
+    private readonly GroupMarker?[] _marks; // by group: the last marker it sent in this tick. Under the gate
+    private readonly long[] _marked;        // by group: the total of the last marker sent to it. Under the gate
     private Exception? _refused; // under the gate: what the receive thread is about to fail the circuit with
     private long _held;
     private volatile bool _disposed;
@@ -43,6 +48,8 @@ internal sealed class GroupExchanges : IExchangeFactory
         ArgumentNullException.ThrowIfNull(placement);
         ArgumentNullException.ThrowIfNull(transport);
         (_placement, _group, _transport) = (placement, group, transport);
+        (_sent, _arrived, _marked) = (new long[placement.Groups], new long[placement.Groups], new long[placement.Groups]);
+        _marks = new GroupMarker?[placement.Groups];
     }
 
     /// <summary>Tests: the order in which a worker receives its sources, given the tick, the exchange and the worker. Null:
@@ -127,11 +134,86 @@ internal sealed class GroupExchanges : IExchangeFactory
                 exchange.EndTick();
             }
 
+            Array.Clear(_marks);
             Volatile.Write(ref _tick, _tick + 1);
         }
     }
 
-    internal void Send(int group, in GroupMessage message, ExchangeFrame frame) => _transport.Send(group, message, frame.Memory);
+    /// <summary>Where this group is in <paramref name="tick"/>, which it was told to run. From any thread.</summary>
+    internal GroupReport Report(long tick, WorkerProgress[] workers)
+    {
+        lock (_gate)
+        {
+            var state = State(tick, workers);
+            var missing = new MissingMessage?[_sent.Length];
+            for (var g = 0; g < missing.Length; g++)
+            {
+                missing[g] = _marks[g] is { } marker ? FirstMissing(marker) : null;
+            }
+
+            return new GroupReport(
+                state,
+                [.. _sent.Select((_, g) => Interlocked.Read(ref _sent[g]))],
+                [.. _arrived],
+                [.. _marks.Select(m => m?.Total ?? 0)],
+                missing,
+                state == GroupState.Running ? [] : [.. workers.Select(w => w.Position())]);
+        }
+    }
+
+    /// <summary>Tell <paramref name="group"/>, on the link, what this one has sent it: once, for as long as that stays the same. Nothing
+    /// while a worker may be sending: the control side asks again.</summary>
+    internal void Mark(long tick, WorkerProgress[] workers, int group)
+    {
+        GroupMarker marker;
+        lock (_gate)
+        {
+            var total = Interlocked.Read(ref _sent[group]);
+            if (State(tick, workers) == GroupState.Running || _marked[group] == total)
+            {
+                return;
+            }
+
+            var sent = new List<(int, int, int)>();
+            foreach (var exchange in _exchanges)
+            {
+                exchange.AddSent(tick, group, sent);
+            }
+
+            marker = new GroupMarker(total, sent);
+            _marked[group] = total;
+        }
+
+        // Not under the gate: a link may be full, and its other end be at the same.
+        _transport.Send(group, GroupMessage.Marker(Incarnation, tick, _placement.WorkersOf(_group)[0]), marker.Encode());
+    }
+
+    // Under the gate, so nothing is filed meanwhile: the workers that wait for it stay where they are.
+    private GroupState State(long tick, WorkerProgress[] workers) =>
+        _refused is not null ? GroupState.Running
+        : _tick == tick + 1 ? GroupState.Done
+        : _tick == tick ? GroupReport.StateOf(workers)
+        : GroupState.Running;
+
+    private MissingMessage? FirstMissing(GroupMarker marker)
+    {
+        foreach (var (e, source, count) in marker.Tick)
+        {
+            if (_exchanges[e].Arrived(source) < count)
+            {
+                return new MissingMessage(e, _exchanges[e].Label, source, _exchanges[e].InTurn(source));
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Send a message, and count it once it is on the link: a marker must not count one that comes after it.</summary>
+    internal void Send(int group, in GroupMessage message, ExchangeFrame frame)
+    {
+        _transport.Send(group, message, frame.Memory);
+        Interlocked.Increment(ref _sent[group]);
+    }
 
     internal void Hold() => Interlocked.Increment(ref _held);
 
@@ -215,7 +297,7 @@ internal sealed class GroupExchanges : IExchangeFactory
         // worker here that did not wait for it.
         if (m.Tick < Tick)
         {
-            _received.FinishedTick++;
+            _received.FinishedTick += m.IsMarker ? 0 : 1;
             return;
         }
 
@@ -224,7 +306,7 @@ internal sealed class GroupExchanges : IExchangeFactory
             throw Unexpected(m, $"a message of tick {Tick} was expected");
         }
 
-        if ((uint)m.Exchange >= (uint)_exchanges.Count)
+        if (!m.IsMarker && (uint)m.Exchange >= (uint)_exchanges.Count)
         {
             throw Unexpected(m, $"there are {_exchanges.Count} exchanges");
         }
@@ -240,8 +322,37 @@ internal sealed class GroupExchanges : IExchangeFactory
             throw Unexpected(m, $"its destination is no worker of group {_group}");
         }
 
+        if (m.IsMarker)
+        {
+            // A copy of an earlier marker may come after a later one, which is not sent again.
+            var marker = Checked(m, GroupMarker.Decode(frame.Memory.Span));
+            ref var last = ref _marks[_placement.GroupOf(m.Source)];
+            if (last is null || marker.Total > last.Total)
+            {
+                last = marker;
+            }
+
+            return;
+        }
+
         _exchanges[m.Exchange].File(m, frame, ref taken);
     }
+
+    private GroupMarker Checked(in GroupMessage m, GroupMarker marker)
+    {
+        var from = _placement.GroupOf(m.Source);
+        foreach (var (exchange, source, _) in marker.Tick)
+        {
+            if ((uint)exchange >= (uint)_exchanges.Count || (uint)source >= (uint)_placement.Workers || _placement.GroupOf(source) != from)
+            {
+                throw Unexpected(m, "its marker counts messages that its group cannot have sent");
+            }
+        }
+
+        return marker;
+    }
+
+    internal void CountArrived(int source) => _arrived[_placement.GroupOf(source)]++;
 
     internal void CountDuplicate() => _received.Duplicates++;
 
@@ -280,6 +391,18 @@ internal sealed class GroupExchanges : IExchangeFactory
         /// <summary>File a frame from another group, hold it back, or ignore it. The frame is the caller's still, unless
         /// <paramref name="taken"/> is set, also when this throws.</summary>
         void File(in GroupMessage message, ExchangeFrame frame, ref bool taken);
+
+        /// <summary>The exchange's name.</summary>
+        string Label { get; }
+
+        /// <summary>How many of <paramref name="source"/>'s messages of this tick came, and</summary>
+        int Arrived(int source);
+
+        /// <summary>how many of them have none missing before them.</summary>
+        int InTurn(int source);
+
+        /// <summary>Add what this group's workers sent <paramref name="group"/> in <paramref name="tick"/>, by source, in order.</summary>
+        void AddSent(long tick, int group, List<(int Exchange, int Source, int Count)> to);
 
         /// <summary>The tick is over: nothing may be left of it.</summary>
         void EndTick();
@@ -325,12 +448,14 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
     private readonly ExecutionShape _shape;
     private readonly Inbox[] _inboxes; // by local index
     private readonly Source?[] _sources; // by global id; null for a worker of this group. Under the group's gate
+    private readonly SentCounts[] _sent; // by local index
 
     internal GroupExchange(GroupExchanges group, ExecutionShape shape, int id, string label)
     {
         (_group, _shape, Id, Label) = (group, shape, id, label);
         _inboxes = [.. Enumerable.Range(0, shape.LocalWorkers).Select(_ => new Inbox(shape.Workers, shape.LocalWorkers))];
         _sources = [.. Enumerable.Range(0, shape.Workers).Select(w => shape.LocalIndexOf(w) < 0 ? new Source(shape.LocalWorkers) : null)];
+        _sent = [.. Enumerable.Range(0, shape.LocalWorkers).Select(_ => new SentCounts(new int[group.Placement.Groups]))];
         Census = ExchangeCensus.Enabled ? new ExchangeCensusMatrix(shape.Workers) : null;
     }
 
@@ -381,11 +506,13 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
         {
             source.HeldBack.Add(message.Position, (message, frame, content));
             taken = true;
+            _group.CountArrived(message.Source);
             _group.CountHeldBack();
             return;
         }
 
         FileInTurn(source, message, frame, content, ref taken);
+        _group.CountArrived(message.Source);
         while (source.HeldBack.TryGetValue(source.Filed.Count, out var next))
         {
             var filed = false;
@@ -417,6 +544,21 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
         foreach (var inbox in to)
         {
             inbox.File(message.Source, new Item(shared), message.Completes, remote: true);
+        }
+    }
+
+    int GroupExchanges.IInboxes.Arrived(int source) => _sources[source]!.Filed.Count + _sources[source]!.HeldBack.Count;
+
+    int GroupExchanges.IInboxes.InTurn(int source) => _sources[source]!.Filed.Count;
+
+    void GroupExchanges.IInboxes.AddSent(long tick, int group, List<(int Exchange, int Source, int Count)> to)
+    {
+        foreach (var (i, sent) in _sent.Index())
+        {
+            if (sent.Tick == tick && sent.ByGroup[group] > 0) // an exchange may be left out of a tick
+            {
+                to.Add((Id, _shape.GlobalId(i), sent.ByGroup[group]));
+            }
         }
     }
 
@@ -491,6 +633,21 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
             position < Filed.Count ? Filed[position]
             : HeldBack.TryGetValue(position, out var early) ? early.Content
             : null;
+    }
+
+    /// <summary>The messages a worker of this group has sent each other group in a tick, which is the last in which it sent. Its port's
+    /// to change; read by others while the worker waits or is done.</summary>
+    private sealed class SentCounts(int[] byGroup)
+    {
+        public long Tick { get; private set; }
+
+        public int[] ByGroup => byGroup;
+
+        public void Begin(long tick)
+        {
+            Tick = tick;
+            Array.Clear(byGroup);
+        }
     }
 
     /// <summary>What a message says beside its place: two with the same place and content are copies.</summary>
@@ -633,7 +790,7 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
         private readonly CancellationToken _abort;
         private readonly Inbox _inbox;
         private readonly (long Batches, long Rows)[] _sent;
-        private readonly int[] _positions; // by group: the messages sent to it this tick
+        private readonly SentCounts _positions;
         private readonly ExchangeCompletion[] _completions; // by source, of the tick received last
         private readonly int[] _ascending;
         private State _state;
@@ -651,7 +808,7 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
             _abort = abort;
             _inbox = exchange._inboxes[worker.LocalIndex];
             _sent = new (long, long)[Workers];
-            _positions = new int[_group.Placement.Groups];
+            _positions = exchange._sent[worker.LocalIndex];
             _completions = new ExchangeCompletion[Workers];
             _order = _ascending = [.. Enumerable.Range(0, Workers)];
         }
@@ -737,7 +894,6 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
             }
 
             Array.Clear(_sent);
-            Array.Clear(_positions);
         }
 
         internal override void Await()
@@ -897,7 +1053,7 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
                     return;
                 }
 
-                for (var g = 0; g < _positions.Length; g++)
+                for (var g = 0; g < _positions.ByGroup.Length; g++)
                 {
                     if (g != _group.Group)
                     {
@@ -940,9 +1096,9 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
 
         private void SendTo(ExchangeFrame frame, int group, int destination, bool completes = false)
         {
-            var message = new GroupMessage(_group.Incarnation, _group.Tick, _exchange.Id, Worker.GlobalId, destination, _positions[group], completes);
-            _positions[group] = checked(_positions[group] + 1);
+            var message = new GroupMessage(_group.Incarnation, _group.Tick, _exchange.Id, Worker.GlobalId, destination, _positions.ByGroup[group], completes);
             _group.Send(group, message, frame);
+            _positions.ByGroup[group] = checked(_positions.ByGroup[group] + 1);
         }
 
         private void Begin()
@@ -950,6 +1106,7 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
             if (_state != State.Sending)
             {
                 Require(State.Drained, "send after completing, or before receiving all of the last tick");
+                _positions.Begin(_group.Tick);
                 _state = State.Sending;
             }
         }

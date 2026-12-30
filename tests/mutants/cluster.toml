@@ -1,6 +1,7 @@
 # Mutants over a cluster's groups (scripts/ci/run_mutants.py; docs/design-distributed.md, D4, D5, D10, D13, D14): the exchange
 # between groups, what it refuses, ignores, holds back and lets go of, how its wait reads to the hang watch; a group's share of an input; what a
-# group may not do alone; and what the groups compare before the first tick.
+# group may not do alone; what the groups compare before the first tick; and
+# the cluster's deadlock rule, with the reports and markers it judges by.
 
 [[mutant]]
 id      = "group-held-buckets"
@@ -88,9 +89,10 @@ timeout = 60
 id      = "group-positions-not-cleared-by-sender"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
 find    = '''
-            Array.Clear(_sent);
-            Array.Clear(_positions);'''
-replace = '''            Array.Clear(_sent);'''
+            Tick = tick;
+            Array.Clear(byGroup);'''
+replace = '''
+            Tick = tick;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
@@ -146,7 +148,7 @@ timeout = 60
 [[mutant]]
 id      = "group-exchange-unchecked"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''if ((uint)m.Exchange >= (uint)_exchanges.Count)'''
+find    = '''if (!m.IsMarker && (uint)m.Exchange >= (uint)_exchanges.Count)'''
 replace = '''if (m.Exchange < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
@@ -851,9 +853,9 @@ timeout = 60
 [[mutant]]
 id      = "group-finished-tick-filed"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''            _received.FinishedTick++;
+find    = '''            _received.FinishedTick += m.IsMarker ? 0 : 1;
             return;'''
-replace = '''            _received.FinishedTick++;'''
+replace = '''            _received.FinishedTick += m.IsMarker ? 0 : 1;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
@@ -1044,6 +1046,350 @@ id      = "group-damaged-copy-ignored"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
 find    = '''if (!ExchangeFrames.IsWhole(bytes))'''
 replace = '''if (bytes.Length < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-watch-running-ignored"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = '''r.State is GroupState.Running or GroupState.Stuck'''
+replace = '''r.State is GroupState.Stuck'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-watch-stuck-taken-for-quiet"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = '''r.State is GroupState.Running or GroupState.Stuck'''
+replace = '''r.State is GroupState.Running'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-watch-all-done-is-a-deadlock"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = ''' || reports.All(r => r.State == GroupState.Done))'''
+replace = ''')'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-watch-done-receiver-counted"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = '''if (reports[to].State == GroupState.Done)'''
+replace = '''if (reports[to].State == GroupState.Done && tick < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-watch-only-fewer-counts-are-unequal"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = '''reports[from].Sent[to] == reports[to].Received[from]'''
+replace = '''reports[from].Sent[to] <= reports[to].Received[from]'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-watch-old-marker-believed"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = '''reports[to].Marked[from] == reports[from].Sent[to] && reports[to]'''
+replace = '''reports[to]'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-watch-first-settled-loss-wins"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = '''if (unsettled.Count > 0)'''
+replace = '''if (unsettled.Count > 0 && lost.Count == 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-watch-loss-by-link"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = '''lost.OrderBy(l => l.First.Exchange).ThenBy(l => l.First.Source).ThenBy(l => l.To).First()'''
+replace = '''lost[0]'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-watch-loss-not-by-source"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = '''.ThenBy(l => l.First.Source).ThenBy(l => l.To)'''
+replace = '''.ThenBy(l => l.To)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-watch-loss-not-by-receiver"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = '''.ThenBy(l => l.First.Source).ThenBy(l => l.To)'''
+replace = '''.ThenBy(l => l.First.Source).ThenByDescending(l => l.To)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-state-read-once"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = '''if (workers[i].LiveWait() is null || workers[i].Version != versions[i])'''
+replace = '''if (versions[i] < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-state-version-unread"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = '''if (workers[i].LiveWait() is null || workers[i].Version != versions[i])'''
+replace = '''if (workers[i].LiveWait() is null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-state-released-is-waiting"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = '''if (workers[i].LiveWait() is null || workers[i].Version != versions[i])'''
+replace = '''if (workers[i].Version != versions[i])'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-state-failed-is-waiting"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = '''Volatile.Read(ref status[w.LocalIndex]) == WorkerProgress.Failed'''
+replace = '''Volatile.Read(ref status[w.LocalIndex]) == int.MinValue'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-state-at-done-is-stuck"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = '''return !exchange ? GroupState.Running : outside'''
+replace = '''return outside'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-state-stuck-is-quiet"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = '''outside ? GroupState.Quiet : GroupState.Stuck'''
+replace = '''outside || exchange ? GroupState.Quiet : GroupState.Stuck'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-marker-checksum-unread"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = '''            || BinaryPrimitives.ReadUInt64LittleEndian(bytes[^ChecksumBytes..]) != ContentChecksum.Of(bytes[..^ChecksumBytes])
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "cluster-marker-length-unchecked"
+file    = "src/DbspNet.Core/Circuit/ClusterWatch.cs"
+find    = '''            || HeaderBytes + ((long)BinaryPrimitives.ReadInt32LittleEndian(bytes[4..]) * EntryBytes) + ChecksumBytes != bytes.Length)'''
+replace = ''')'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterWatchTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-report-refusal-ignored"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''_refused is not null ? GroupState.Running
+        : _tick'''
+replace = '''_tick'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-report-done-unknown"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''        : _tick == tick + 1 ? GroupState.Done
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-report-any-tick"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = ''': _tick == tick ? GroupReport.StateOf(workers)'''
+replace = ''': _tick <= tick ? GroupReport.StateOf(workers)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-report-abort-ignored"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''return Volatile.Read(ref _aborted) is null ? report : report with { State = GroupState.Running };'''
+replace = '''return report;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-marker-again-each-time"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = ''' || _marked[group] == total)'''
+replace = ''')'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-marker-while-running"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (State(tick, workers) == GroupState.Running || _marked'''
+replace = '''if (_marked'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-marker-outlives-its-tick"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''            Array.Clear(_marks);
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-marker-counts-other-ticks"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (sent.Tick == tick && sent.ByGroup[group] > 0)'''
+replace = '''if (sent.ByGroup[group] > 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-marker-entries-unchecked"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if ((uint)exchange >= (uint)_exchanges.Count || (uint)source'''
+replace = '''if (_exchanges.Count < 0 || (uint)source'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-marker-source-group-unchecked"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = ''' || _placement.GroupOf(source) != from)'''
+replace = ''')'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-marker-failure-escapes"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''            Group.Mark(tick, _progress, group);
+        }
+        catch (Exception e)'''
+replace = '''            Group.Mark(tick, _progress, group);
+        }
+        catch (Exception e) when (tick < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-marker-counted-as-finished"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''_received.FinishedTick += m.IsMarker ? 0 : 1;'''
+replace = '''_received.FinishedTick++;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-missing-ignores-held-back"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''_exchanges[e].Arrived(source) < count'''
+replace = '''_exchanges[e].InTurn(source) < count - 1'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-missing-counts-held-back"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''_exchanges[e].Label, source, _exchanges[e].InTurn(source))'''
+replace = '''_exchanges[e].Label, source, _exchanges[e].Arrived(source))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-arrived-without-held-back"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''            _group.CountArrived(message.Source);
+            _group.CountHeldBack();'''
+replace = '''            _group.CountHeldBack();'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-arrived-without-filed"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''        _group.CountArrived(message.Source);
+        while'''
+replace = '''        while'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-sent-uncounted"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''        Interlocked.Increment(ref _sent[group]);
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-marker-oldest-wins"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (last is null || marker.Total > last.Total)'''
+replace = '''if (last is null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "group-marker-latest-to-come-wins"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (last is null || marker.Total > last.Total)'''
+replace = '''if (last is null || marker.Total > 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60

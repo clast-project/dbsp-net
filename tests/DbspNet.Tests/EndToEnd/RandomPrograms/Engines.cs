@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using DbspNet.Arrow;
 using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Optimizer;
@@ -82,11 +83,14 @@ internal sealed class ParallelProgramEngine(ParallelCompiledProgram program) : I
 
 /// <summary>The data-parallel program compile in the groups of a simulated cluster (docs/design-distributed.md, D14). A push
 /// goes to every group, which must all take it, or all reject it alike.</summary>
-internal sealed class ClusterProgramEngine(SimulatedCluster cluster) : IProgramEngine
+/// <param name="restart">Makes the cluster's next life, on the same network. A tick that a fault of the network fails is then run by that,
+/// after all the ticks before it; null: no fault is to fail one.</param>
+internal sealed class ClusterProgramEngine(SimulatedCluster cluster, Func<SimulatedCluster>? restart = null) : IProgramEngine
 {
-    public string Label => $"cluster program {cluster.Placement}";
+    private readonly List<Action<ParallelCompiledProgram>> _pushed = []; // for the tick to come
+    private readonly List<List<Action<ParallelCompiledProgram>>> _ticks = [];
 
-    public SimulatedCluster Cluster => cluster;
+    public string Label => $"cluster program {cluster.Placement}";
 
     public bool HasTable(string table) => cluster.Programs[0].Inputs.ContainsKey(table);
 
@@ -119,9 +123,42 @@ internal sealed class ClusterProgramEngine(SimulatedCluster cluster) : IProgramE
         {
             throw rejected;
         }
+
+        _pushed.Add(push);
     }
 
-    public void Step() => cluster.Step();
+    public void Step()
+    {
+        _ticks.Add([.. _pushed]);
+        _pushed.Clear();
+        try
+        {
+            cluster.Step();
+        }
+        catch (Exception e) when (restart is not null && cluster.Incarnation == 1 && Injected(e))
+        {
+            if (!cluster.Programs.All(p => p.Circuit.Fault is not null))
+            {
+                throw new InvalidOperationException("a group outlived the cluster", e);
+            }
+
+            cluster.Dispose();
+            cluster = restart!();
+            foreach (var tick in _ticks)
+            {
+                tick.ForEach(cluster.Push);
+                cluster.Step();
+            }
+        }
+    }
+
+    // The failure that the network's fault must lead to. Any other, or one in the next life, which has none, is a bug.
+    private bool Injected(Exception e) => e switch
+    {
+        GroupCrashedException => Interlocked.Read(ref cluster.Network.Crashes) > 0,
+        DbspHangException => Interlocked.Read(ref cluster.Network.Lost) > 0 && e.Message.Contains(" was lost: ", StringComparison.Ordinal),
+        _ => false,
+    };
 
     public SortedDictionary<string, long> View(string view) => Cells.Canonical(cluster.CurrentView(view));
 
