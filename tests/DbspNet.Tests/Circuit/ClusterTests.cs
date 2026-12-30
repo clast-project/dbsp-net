@@ -310,6 +310,18 @@ public class ClusterTests
         Assert.Contains("0 or 1", Assert.Throws<InvalidDataException>(() => GroupMessage.Read(bytes)).Message, StringComparison.Ordinal);
     }
 
+    /// <summary>A header that cannot be read fails every group, and its frame is let go (disposing the cluster checks that).</summary>
+    [Fact]
+    public void ADamagedHeader_FailsEveryGroup()
+    {
+        using var cluster = new SimulatedCluster(Placement("0 1|2"), (shape, _) => Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"));
+        var armed = 1;
+        cluster.Network.DamageHeader = header => header[8] ^= (byte)Interlocked.Exchange(ref armed, 0);
+        cluster.Push(p => p.Table("t").Push(Enumerable.Range(0, 50).Select(i => (new object?[] { i, i }, 1L))));
+        Assert.IsType<InvalidDataException>(Assert.ThrowsAny<Exception>(cluster.Step));
+        Assert.All(cluster.Programs, p => Assert.NotNull(p.Circuit.Fault));
+    }
+
     public static TheoryData<string, string> Tampered => new()
     {
         { "incarnation", "incarnation" },

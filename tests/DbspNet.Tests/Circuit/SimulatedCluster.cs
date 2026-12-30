@@ -25,7 +25,7 @@ internal sealed class InMemoryNetwork(int groups)
     public long Broadcasts;
     public long Bytes;
 
-    /// <summary>Frames that are queued now.</summary>
+    /// <summary>Frames that are neither received nor released yet.</summary>
     public long Queued => Interlocked.Read(ref _outstanding);
 
     /// <summary>Tests: sees each message before it is queued, and may change it; null: as it is. More than one, or none, are
@@ -34,6 +34,9 @@ internal sealed class InMemoryNetwork(int groups)
 
     /// <summary>Tests: may change the bytes of a frame as it crosses.</summary>
     public Action<GroupMessage, byte[]>? Damage { get; set; }
+
+    /// <summary>Tests: may change the bytes of a message's header as it crosses.</summary>
+    public Action<byte[]>? DamageHeader { get; set; }
 
     /// <summary>A group's end. Its n-th belongs to incarnation n.</summary>
     public IGroupTransport Connect(int group)
@@ -72,6 +75,7 @@ internal sealed class InMemoryNetwork(int groups)
             {
                 var header = new byte[GroupMessage.Bytes];
                 m.Write(header);
+                network.DamageHeader?.Invoke(header);
                 var buffer = ArrayPool<byte>.Shared.Rent(frame.Length);
                 frame.CopyTo(buffer);
                 network.Damage?.Invoke(m, buffer);
@@ -111,8 +115,18 @@ internal sealed class InMemoryNetwork(int groups)
                 }
 
                 (var header, frame) = _queue.Dequeue();
+                try
+                {
+                    message = GroupMessage.Read(header);
+                }
+                catch
+                {
+                    frame.Dispose(); // nobody else will: the caller is given none
+                    Interlocked.Decrement(ref network._outstanding);
+                    throw;
+                }
+
                 Interlocked.Decrement(ref network._outstanding);
-                message = GroupMessage.Read(header);
                 return true;
             }
         }
