@@ -65,6 +65,11 @@ internal readonly record struct GroupMessage(
             throw new InvalidDataException("the checksum of a message between groups does not match its header");
         }
 
+        if (BinaryPrimitives.ReadInt64LittleEndian(from[40..]) is var completes && completes is not (0 or 1))
+        {
+            throw new InvalidDataException($"a message between groups says {completes} where 0 or 1 is whether it completes its source");
+        }
+
         return new GroupMessage(
             BinaryPrimitives.ReadInt64LittleEndian(from[8..]),
             BinaryPrimitives.ReadInt64LittleEndian(from[16..]),
@@ -72,7 +77,7 @@ internal readonly record struct GroupMessage(
             BinaryPrimitives.ReadInt32LittleEndian(from[28..]),
             BinaryPrimitives.ReadInt32LittleEndian(from[32..]),
             BinaryPrimitives.ReadInt32LittleEndian(from[36..]),
-            BinaryPrimitives.ReadInt64LittleEndian(from[40..]) != 0);
+            completes == 1);
     }
 }
 

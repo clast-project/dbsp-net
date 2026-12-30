@@ -768,3 +768,12 @@ replace = '''if (shape.Workers < 0 && options.Compaction is not (null or TieredC
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
 expect  = "killed"
 timeout = 60
+
+[[mutant]]
+id      = "message-completes-unchecked"
+file    = "src/DbspNet.Core/Circuit/GroupTransport.cs"
+find    = '''completes is not (0 or 1))'''
+replace = '''completes < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 60

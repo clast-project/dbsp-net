@@ -6,6 +6,8 @@
 //   3. an operator that fails in one group fails the tick in every group, with the reason, and leaves nothing behind;
 //   4. what needs every worker is refused in a group, what does not is allowed, and a partial circuit that is no group is
 //      still refused both.
+using System.Buffers.Binary;
+using DbspNet.Core.IO;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
@@ -275,6 +277,11 @@ public class ClusterTests
         }
 
         Assert.Throws<InvalidDataException>(() => GroupMessage.Read(bytes.AsSpan(0, GroupMessage.Bytes - 1)));
+
+        // A right checksum does not make every value one.
+        bytes[40] = 2;
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(48), ContentChecksum.Of(bytes.AsSpan(0, 48)));
+        Assert.Contains("0 or 1", Assert.Throws<InvalidDataException>(() => GroupMessage.Read(bytes)).Message, StringComparison.Ordinal);
     }
 
     public static TheoryData<string, string> Tampered => new()
