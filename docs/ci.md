@@ -70,14 +70,15 @@ The tests carry `[Trait("Category", "RandomPrograms")]`.
   is the same on x64 and arm64, so a failure on one only is an architecture difference. The step
   summary records the seed. A failure is red, and `record-flakes` files it like any failed test.
   Triage relabels a real divergence `bug`.
-- **Shards.** The job runs as four shards per arch, `random-programs (<arch>, k/4)`, split by theory
+- **Shards.** The job runs as five shards per arch, `random-programs (<arch>, k/5)`, split by theory
   with a test filter: 1, every theory the others don't name (the engine, DuckDB, runner and
   checkpoint-chaos oracles, about 20 minutes on the runners); 2, `DataErrors_*` and
   `WeightArithmetic_*` (about 17); 3, `IngestErrors_AreRejectedCleanly_*` (about 13); 4,
-  `IngestErrors_AreQuarantined_*` and the ingest facts (about 13). One job of 40 minutes held all
+  `IngestErrors_AreQuarantined_*` and the ingest facts (about 13); 5, `ClusterRandomProgramTests`, which
+  took shard 1 past 25 minutes. One job of 40 minutes held all
   of it until the data-error gates (#48, #50, #52) and the weight-order gate (#57) took it to about
   63 (issues #53, #54). A new theory runs in shard 1 unless a shard names it; if that takes shard 1
-  past about 25 minutes, give it a shard of its own (the matrix, the `/4` and the filter) rather
+  past about 25 minutes, give it a shard of its own (the matrix, the `/5` and the filter) rather
   than minutes. Each shard uploads `nightly-random-programs-<arch>-shard<k>`, and an aborted shard
   files under `Nightly / nightly (random-programs-<arch>) aborted`, one issue per arch.
 - **A failure message** starts with the failing program's seed, family and stream mode, then a

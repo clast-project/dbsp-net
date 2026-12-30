@@ -290,14 +290,14 @@ jobs:
   # (#48, #50, #52) and the weight-order gate (#57) took it to ~63 and past its limit (#53, #54).
   # Shard 1 runs every theory the others don't name, so a new one always runs somewhere.
   random-programs:
-    name: random-programs (${{ matrix.arch }}, ${{ matrix.shard }}/4)
+    name: random-programs (${{ matrix.arch }}, ${{ matrix.shard }}/5)
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         arch: [x64, arm64]
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
     env:
       DBSPNET_RANDOM_PROGRAMS: "4000"
       DBSPNET_RANDOM_SEED: ${{ github.run_id }}
@@ -321,17 +321,19 @@ jobs:
       - name: Test (random programs)
         run: |
           case "${{ matrix.shard }}" in
-            1) theories="FullyQualifiedName!~.DataErrors_&FullyQualifiedName!~.WeightArithmetic_&FullyQualifiedName!~.IngestErrors_&FullyQualifiedName!~.IngestStreams_"
-               what="the engine, DuckDB, runner, checkpoint-chaos and simulated-cluster oracles" ;;
+            1) theories="FullyQualifiedName!~.DataErrors_&FullyQualifiedName!~.WeightArithmetic_&FullyQualifiedName!~.IngestErrors_&FullyQualifiedName!~.IngestStreams_&FullyQualifiedName!~.ClusterRandomProgramTests."
+               what="the engine, DuckDB, runner and checkpoint-chaos oracles" ;;
             2) theories="FullyQualifiedName~.DataErrors_|FullyQualifiedName~.WeightArithmetic_"
                what="the data-error and weight-order gates" ;;
             3) theories="FullyQualifiedName~.IngestErrors_AreRejectedCleanly_"
                what="ingest errors, rejected" ;;
             4) theories="FullyQualifiedName~.IngestErrors_AreQuarantined_|FullyQualifiedName~.IngestErrors_ThePrSeed|FullyQualifiedName~.IngestStreams_"
                what="ingest errors, quarantined" ;;
+            5) theories="FullyQualifiedName~.ClusterRandomProgramTests."
+               what="the simulated cluster" ;;
             *) echo "::error::no theories for shard ${{ matrix.shard }}"; exit 1 ;;
           esac
-          echo "### random programs (${{ matrix.arch }}, shard ${{ matrix.shard }}/4: $what): seed $DBSPNET_RANDOM_SEED, $DBSPNET_RANDOM_PROGRAMS per family and stream mode (DuckDB reference: the same; checkpoint chaos and the simulated cluster: a quarter, runners an eighth)" >> "$GITHUB_STEP_SUMMARY"
+          echo "### random programs (${{ matrix.arch }}, shard ${{ matrix.shard }}/5: $what): seed $DBSPNET_RANDOM_SEED, $DBSPNET_RANDOM_PROGRAMS per family and stream mode (DuckDB reference: the same; checkpoint chaos and the simulated cluster: a quarter, runners an eighth)" >> "$GITHUB_STEP_SUMMARY"
           mkdir -p TestResults
           status=0
           timeout --kill-after=1m 40m \

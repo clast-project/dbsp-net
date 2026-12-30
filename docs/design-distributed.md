@@ -1453,7 +1453,7 @@ Gates, against main (`99c9b404`), on the M4: `w1profile` B/ev is identical on al
 has the same digests, and B/ev within 0.2%; q3 and q4 at W=4, in processes of their own (24 runs each), are 47.2 and 1251.0 on both arms. TPC-DI batch 1 (SF=3, W=12, 8 interleaved
 runs per arm, native macOS) has a median drain of 6.74 s on main and 6.68 s with the change (ranges 6.51–6.99 and 6.61–6.97), and allocates 30.13 GiB on both.
 The default, forced, forced+critical and codec suites pass, and the codec with forced spill. The random programs at nightly size found one bug: the receive thread moved a source's
-position on after it had filed the message, by when the tick could be over. The new tests add about 13 seconds of test time to the default suite, and about a minute to shard 1 of the nightly `random-programs` job (on the M4).
+position on after it had filed the message, by when the tick could be over. The new tests add about 13 seconds of test time to the default suite, and the nightly `random-programs` job gains a fifth shard, for the random programs of a cluster (a minute on the M4; it took shard 1 past 25 minutes on the runners).
 Each `bounded-memory` job gains about 15 minutes of test time, all in one test class: under forced spill the 24-view program takes about a minute a case.
 The mutants are in `tests/mutants/cluster.toml`.
 
