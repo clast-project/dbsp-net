@@ -57,7 +57,7 @@ oracle's value or one clean data error, and the oracle range-checks each DATE, T
 DECIMAL it produces, so a silently wrapped value fails even when every engine agrees.
 `ClusterRandomProgramTests` runs programs of every family in the groups of a simulated cluster
 ([design-distributed.md](design-distributed.md), D14); the seed also picks the worker count, the
-placement and the order in which a worker hears its sources.
+placement, the order in which a worker hears its sources, and which messages its network delays or repeats.
 The tests carry `[Trait("Category", "RandomPrograms")]`.
 
 - **PR CI** runs a fixed-seed subset in `build-test`, as part of the full suite: 30 programs per

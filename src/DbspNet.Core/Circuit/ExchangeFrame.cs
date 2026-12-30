@@ -91,6 +91,9 @@ internal static class ExchangeFrames
         BinaryPrimitives.WriteUInt64LittleEndian(frame[^ChecksumBytes..], ContentChecksum.Of(frame[..^ChecksumBytes]));
     }
 
+    /// <summary>The checksum a frame says it has, which only <see cref="Open"/> compares with its bytes.</summary>
+    public static ulong ChecksumOf(ReadOnlySpan<byte> frame) => BinaryPrimitives.ReadUInt64LittleEndian(frame[^ChecksumBytes..]);
+
     /// <summary>The header of <paramref name="frame"/> and where its payload is, once the frame is known to be whole and
     /// unaltered; otherwise an <see cref="ExchangeFrameException"/>.</summary>
     public static FrameHeader Open(string exchange, ReadOnlyMemory<byte> frame, out ReadOnlyMemory<byte> payload)

@@ -87,10 +87,11 @@ internal static class ProgramOracle
     /// holds and the batch oracle never forms is agreed, and a parallel program may raise a view row's
     /// overflow when the view is read rather than at the step (docs/design-data-errors.md).</param>
     /// <param name="cluster">Instead of the other engines, the parallel program in the groups of this placement, whose
-    /// workers receive their sources in this order (null: ascending), compared with the serial program after every tick.</param>
+    /// workers receive their sources in this order (null: ascending), compared with the serial program after every tick. Its
+    /// network is made for each run, so that the same faults come again (null: a perfect one).</param>
     public static Outcome Run(
         RandomProgram program, int workers, ChaosPlan? chaos = null, bool heldWeights = false,
-        (ClusterPlacement Placement, Func<long, int, int, int[]>? Order)? cluster = null)
+        (ClusterPlacement Placement, Func<long, int, int, int[]>? Order, Func<InMemoryNetwork>? Network)? cluster = null)
     {
         var engines = new List<IProgramEngine>();
         var retired = new List<IProgramEngine>(); // #49: engines that overflowed on a weight they hold
@@ -117,7 +118,7 @@ internal static class ProgramOracle
             List<(IProgramEngine Engine, IProgramEngine? Reference)> pairs = [(serial, null)];
             if (cluster is { } c)
             {
-                AddCluster(program, c.Placement, c.Order, statements, viewSet, serial, engines, pairs, refused);
+                AddCluster(program, c.Placement, c.Order, c.Network?.Invoke(), statements, viewSet, serial, engines, pairs, refused);
             }
             else if (chaos is null)
             {
@@ -580,6 +581,7 @@ internal static class ProgramOracle
         RandomProgram program,
         ClusterPlacement placement,
         Func<long, int, int, int[]>? order,
+        InMemoryNetwork? network,
         List<string> statements,
         HashSet<string> viewSet,
         IProgramEngine serial,
@@ -601,7 +603,8 @@ internal static class ProgramOracle
                 (shape, _) => SqlProgram.TryCompileParallel(statements, viewSet, shape, out var p, dialect: program.Family.Dialect)
                     ? p!
                     : throw new InvalidOperationException("the program compiles in one process and not in a group"),
-                order));
+                order,
+                network));
             engines.Add(engine);
             pairs.Add((engine, serial));
         }
