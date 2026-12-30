@@ -946,3 +946,12 @@ find    = '''            _frontier.Agree();
 replace = ''''''
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
 expect  = "killed"
+
+# The frontier is agreed, but the join drops nothing below it.
+[[mutant]]
+id      = "blocked-join-collects-nothing"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedJoinOp.cs"
+find    = "if (frontier == long.MinValue || frontier <= _lastGcFrontier)"
+replace = "if (frontier <= _lastGcFrontier || frontier != long.MinValue)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests.A_join_on_a_lateness_key"
+expect  = "killed"

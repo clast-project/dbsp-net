@@ -256,11 +256,13 @@ public class ReshardBroadcastJoinTests
             .Select(_ => (Table: random.Next(2) == 0 ? "l" : "m", Row: new object?[] { (long)((2 * step) + random.Next(4)), random.Next(5) })).ToList()).ToList();
         using var p = CompileLateness(join, from);
         var serial = SqlProgram.Compile(sql, Views);
+        var collectedBelow = new long[from];
         for (var step = 0; step < Steps; step++)
         {
             Push((table, row) => serial.Table(table).Insert(row), step);
             serial.Step();
             Push((table, row) => p.Table(table).Insert(row), step);
+            collectedBelow = [.. p.Circuit.Replicas.Select(worker => Reached(worker) ?? long.MinValue)];
             p.Step();
             Assert.Equal(Dump(serial.Outputs["v"].CurrentView, 3), Dump(p.Outputs["v"].CurrentView, 3));
 
@@ -284,14 +286,26 @@ public class ReshardBroadcastJoinTests
             Assert.Equal(Dump(again.Outputs["v"].CurrentView, 3), Dump(restored.Outputs["v"].CurrentView, 3));
         }
 
-        // It is collected all the same, on every worker by the frontier that both tables have reached together.
-        foreach (var worker in p.Circuit.Replicas)
+        // It is collected all the same, on every worker by the frontier that both tables have reached together: of the keys
+        // below the one that the last step began with, none is left. A worker that dropped nothing would hold every key of m.
+        for (var worker = 0; worker < from; worker++)
         {
-            var operators = worker.Operators.OfType<IIntrospectable>().ToList();
-            var reached = operators.Where(o => o.MetricName == "Lateness").Min(o => o.GcFrontier!.Value);
-            Assert.InRange(reached, Steps, 2 * Steps);
-            Assert.Equal(reached, Assert.Single(operators, o => o.MetricName.Contains("Join", StringComparison.Ordinal)).GcFrontier);
+            var reached = Reached(p.Circuit.Replicas[worker]);
+            Assert.InRange(reached!.Value, Steps, 2 * Steps);
+            var held = Assert.Single(Operators(p.Circuit.Replicas[worker]), o => o.MetricName.Contains("Join", StringComparison.Ordinal));
+            Assert.Equal(reached, held.GcFrontier);
+
+            var most = Keys("l", collectedBelow[worker]) + Keys("m", collectedBelow[worker]);
+            Assert.True(most < Keys("m", long.MinValue));
+            Assert.InRange(held.RetainedRows, 1, most);
         }
+
+        static List<IIntrospectable> Operators(RootCircuit worker) => [.. worker.Operators.OfType<IIntrospectable>()];
+
+        static long? Reached(RootCircuit worker) => Operators(worker).Where(o => o.MetricName == "Lateness").Min(o => o.GcFrontier);
+
+        int Keys(string table, long atLeast) => feed.Take(Steps).SelectMany(rows => rows)
+            .Where(e => e.Table == table && (long)e.Row[0]! >= atLeast).Select(e => e.Row[0]).Distinct().Count();
 
         void Push(Action<string, object?[]> insert, int step) => feed[step].ForEach(e => insert(e.Table, e.Row));
     }
