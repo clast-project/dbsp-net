@@ -827,15 +827,18 @@ public sealed class ParallelCircuit : IDisposable
         // Running only while it relieves, and claims Finished back before it waits again.
         for (var w = 0; w < _replicas.Length; w++)
         {
+            // A worker that waits is not stalled, and its timeout runs only from the end of the wait: one released a moment
+            // ago looks as if it made no progress until its thread runs, however long it waited. One that left its wait
+            // (released, or to relieve the pressure) after its version was read here has moved: hence the second read.
             var version = _progress[w].Version;
-            if (version != _seen[w])
+            if (version != _seen[w] || _progress[w].LiveWait() is not null)
             {
                 _seen[w] = version;
                 _since[w] = now;
             }
             else if (Volatile.Read(ref _status[w]) == Running
-                     && _progress[w].LiveWait() is null
-                     && now - _since[w] >= limitTicks)
+                     && now - _since[w] >= limitTicks
+                     && _progress[w].Version == version)
             {
                 Interlocked.CompareExchange(ref _status[w], Abandoned, Running);
             }

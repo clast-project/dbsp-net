@@ -1182,7 +1182,10 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
         and the step fails. (A wait that another process can end gives no verdict: docs/design-distributed.md, D10. In
         a single process there is none.)
       - a *stall* (with the timeout set) is a worker, not waiting, whose progress has not moved for the
-        timeout. It is abandoned: the hang watch and the worker race to claim its status, so an
+        timeout. The timeout runs from its last progress, or from the last look that saw it waiting if that
+        is later: a worker just released from a long wait has not run yet. The version is read
+        again last, since a worker can leave its wait between the two reads (the first hang's abort releases
+        them all, just as the watch looks again). It is abandoned: the hang watch and the worker race to claim its status, so an
         abandoned worker never touches the parallel driver's shared state again (at most it finishes
         what it was in on its own replica, until its next rendezvous throws), and it leaves the "done"
         barrier. The abort releases its peers, and the step fails without it. The watch goes on looking
@@ -1214,7 +1217,8 @@ hosting boundary, so it's needed whether we end up standalone or embedded.
       once with the dump and recovers to the oracle at W=2 and 3 under each checkpoint policy; a stall
       (blocked before an operator, or inside an exchange) is abandoned and recovered, released before or
       after the dispose; without a timeout a stalled worker is waited for; a second stall after the first
-      hang is abandoned too; a spill that blocks in pressure relief, inside an exchange or at "done", is
+      hang is abandoned too; a worker that leaves its wait as the watch looks, or was just released from a
+      wait longer than the timeout, is not a stall (`WaitPointTests`); a spill that blocks in pressure relief, inside an exchange or at "done", is
       a stall; the deadlock rule's second pass (a wait that changed between passes is no deadlock); an
       abandoned worker keeps only its own replica alive (the others are collected while it runs), from
       a step or from a data-parallel job whose closure holds every replica's input handles or views; a phase-sync

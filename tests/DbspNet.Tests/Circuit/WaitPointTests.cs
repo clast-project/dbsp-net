@@ -23,14 +23,29 @@ public sealed class WaitPointTests : IDisposable
     {
         private readonly TaskCompletionSource _open = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private volatile bool _outside = outside;
+        private volatile bool _over;
+        private Action? _nextRead;
 
         internal int Arrivals;
 
-        internal override long Phase => _open.Task.IsCompleted ? 1 : 0;
+        internal override long Phase
+        {
+            get
+            {
+                Interlocked.Exchange(ref _nextRead, null)?.Invoke();
+                return _over || _open.Task.IsCompleted ? 1 : 0;
+            }
+        }
+
+        /// <summary>Run <paramref name="action"/> inside the next read of the phase, on the reader's thread.</summary>
+        internal void OnNextRead(Action action) => Volatile.Write(ref _nextRead, action);
+
+        /// <summary>The wait is over, but the waiter's thread does not run until <see cref="Open"/>.</summary>
+        internal void End() => _over = true;
 
         internal override bool EndsFromOutside => _outside;
 
-        internal void Open() => _open.SetResult();
+        internal void Open() => _open.TrySetResult();
 
         internal void NothingOutside() => _outside = false;
 
@@ -44,7 +59,7 @@ public sealed class WaitPointTests : IDisposable
     }
 
     /// <summary>Waits at its worker's gate, as an exchange port does; a worker without one does not.</summary>
-    private sealed class GateOp(Gate? gate, CancellationToken abort) : IOperator
+    private sealed class GateOp(Gate? gate, CancellationToken abort, bool relieves = true) : IOperator
     {
         public void Step()
         {
@@ -57,7 +72,7 @@ public sealed class WaitPointTests : IDisposable
             progress?.EnterWait(WorkerState.AtExchange, gate);
             try
             {
-                PressureRelief.WaitRelieving(gate, PressureRelief.Current, abort, progress);
+                PressureRelief.WaitRelieving(gate, relieves ? PressureRelief.Current : null, abort, progress);
             }
             finally
             {
@@ -70,10 +85,16 @@ public sealed class WaitPointTests : IDisposable
     private static CancellationToken AbortOf(CircuitBuilder b) =>
         ((ParallelBuildContext)typeof(CircuitBuilder).GetField("_parallel", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(b)!).Abort;
 
-    private static ParallelCircuit Build(ExecutionShape shape, params Gate?[] gates)
+    private static ParallelCircuit Build(ExecutionShape shape, params Gate?[] gates) => Build(shape, relieves: true, gates);
+
+    private static ParallelCircuit Build(ExecutionShape shape, bool relieves, params Gate?[] gates)
     {
         var next = 0;
-        return ParallelCircuit.Build(shape, b => b.AddRawOperator(new GateOp(gates[next++], AbortOf(b))));
+        return ParallelCircuit.Build(shape, b =>
+        {
+            b.AddRawOperator(new GateOp(gates[next++], AbortOf(b), relieves));
+            b.AddRawOperator(new GateOp(null, default)); // somewhere to be after the gate
+        });
     }
 
     private static Task<TickDone> Tick(ParallelCircuit pc) =>
@@ -83,6 +104,14 @@ public sealed class WaitPointTests : IDisposable
     {
         var from = Interlocked.Read(ref HangWatch.Looks);
         HangHarness.WaitUntil(() => Interlocked.Read(ref HangWatch.Looks) >= from + 5, "the hang watch to look");
+    }
+
+    // As above, for a tick that must still be waited for: it fails at once if the watch gave it up.
+    private static void WaitForLooks(Task tick)
+    {
+        var from = Interlocked.Read(ref HangWatch.Looks);
+        HangHarness.WaitUntil(() => tick.IsCompleted || Interlocked.Read(ref HangWatch.Looks) >= from + 5, "the hang watch to look");
+        Assert.False(tick.IsCompleted, "the tick ended: " + tick.Exception);
     }
 
     private static bool Waits(ParallelCircuit pc, int local) => pc.Replicas[local].Progress.LiveWait() is { State: WorkerState.AtExchange };
@@ -339,6 +368,124 @@ public sealed class WaitPointTests : IDisposable
         slow.Open();
         var e = await Assert.ThrowsAsync<AggregateException>(() => HangHarness.Bounded(tick));
         Assert.Same(reason, Assert.Single(e.InnerExceptions));
+    }
+
+    /// <summary>
+    /// The watch reads a worker's version, then whether it waits. Worker 1 has waited for a stuck worker 0 for the whole
+    /// stall timeout, and leaves its wait between the two reads: it moved, so only worker 0 is stalled. It leaves as
+    /// worker 0 is found stalled, or at the next look, when the first hang's abort has released it (nightly forced, 12-30:
+    /// expected [2], got [2, 1]).
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AWorkerThatLeavesItsWaitAsTheWatchLooks_IsNotStalled(bool afterTheHang)
+    {
+        var abandonedBefore = ParallelCircuit.AbandonedWorkers;
+        using var block = new HangHarness.Block();
+        block.Arm(tick: 0, op: 0, worker: 0, StepFaultPoint.BeforeOperator);
+        using var after = new HangHarness.Block();
+        after.Arm(tick: 0, op: 1, worker: 1, StepFaultPoint.BeforeOperator); // not finished before the look is over
+        var gate = new Gate(outside: false, ignoresAbort: true); // it leaves when the test says so
+        using var pc = Build(ExecutionShape.SingleProcess(2), relieves: false, null, gate);
+        HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(30);
+        var timeout = 30 * System.Diagnostics.Stopwatch.Frequency;
+        var leaves = afterTheHang ? 2 : 1; // the look, from the one that finds the stall, during which it does
+        var stalled = false;
+        var looks = 0;
+        var left = false;
+        HangWatch.Now = () =>
+        {
+            // On the watch's thread, as a look begins (worker 0 is stuck, so no deadlock check reads the gate).
+            if (!Volatile.Read(ref stalled))
+            {
+                return 0;
+            }
+
+            looks++;
+            if (looks == leaves + 1)
+            {
+                after.Release();
+            }
+            else if (looks == leaves)
+            {
+                var waiter = pc.Replicas[1].Progress;
+                var version = waiter.Version;
+                gate.OnNextRead(() =>
+                {
+                    gate.Open();
+                    HangHarness.WaitUntil(() => waiter.Version != version, "worker 1 to leave its wait");
+                    left = true;
+                });
+            }
+
+            return timeout;
+        };
+        try
+        {
+            var tick = Tick(pc);
+            block.WaitEntered();
+            HangHarness.WaitUntil(() => Waits(pc, 1), "worker 1 to wait");
+            WaitForLooks(); // so that the watch has seen the version it waits in
+            Volatile.Write(ref stalled, true);
+
+            var e = await Assert.ThrowsAsync<AggregateException>(() => HangHarness.Bounded(tick));
+            Assert.True(left, "worker 1 did not leave its wait during a look");
+            Assert.Equal([0], Assert.IsType<DbspHangException>(e.InnerExceptions[0]).Abandoned);
+        }
+        finally
+        {
+            gate.OnNextRead(() => { });
+            gate.Open();
+            after.Release();
+            block.Release();
+        }
+
+        HangHarness.WaitUntil(() => ParallelCircuit.AbandonedWorkers == abandonedBefore, "the abandoned worker to exit");
+    }
+
+    /// <summary>
+    /// A wait is not a stall however long it lasts, and the stall timeout runs only from its end: a worker that waited for
+    /// longer than that, and was released a moment ago, has not run yet. One that still does not run for the whole timeout
+    /// is stalled.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AWorkerReleasedFromALongWait_IsStalledOnlyATimeoutLater(bool neverRuns)
+    {
+        var abandonedBefore = ParallelCircuit.AbandonedWorkers;
+        var gate = new Gate(outside: true, ignoresAbort: true);
+        using var pc = Build(ExecutionShape.Partial(4, 2), relieves: false, gate);
+        HangWatch.StallTimeoutOverride = TimeSpan.FromSeconds(30);
+        var time = 0L;
+        HangWatch.Now = () => Volatile.Read(ref time);
+        var tick = Tick(pc);
+        try
+        {
+            HangHarness.WaitUntil(() => Waits(pc, 0), "the worker to wait");
+            WaitForLooks(tick);
+            Volatile.Write(ref time, 40 * System.Diagnostics.Stopwatch.Frequency);
+            WaitForLooks(tick);
+            gate.End();
+            WaitForLooks(tick);
+            if (neverRuns)
+            {
+                Volatile.Write(ref time, 80 * System.Diagnostics.Stopwatch.Frequency);
+                var e = await Assert.ThrowsAsync<AggregateException>(() => HangHarness.Bounded(tick));
+                Assert.Equal([0], Assert.IsType<DbspHangException>(e.InnerExceptions[0]).Abandoned);
+                return;
+            }
+
+            gate.Open();
+            Assert.Equal(1, (await HangHarness.Bounded(tick)).Tick);
+            Assert.Null(pc.Fault);
+        }
+        finally
+        {
+            gate.Open();
+            HangHarness.WaitUntil(() => ParallelCircuit.AbandonedWorkers == abandonedBefore, "the abandoned worker to exit");
+        }
     }
 
     [Fact]

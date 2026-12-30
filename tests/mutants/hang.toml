@@ -6,7 +6,8 @@
 #     that is no snapshot: a worker whose wait changed while its peers were read);
 #   - a stall that is not seen (also after a first hang in the same dispatch, and in pressure relief
 #     inside a wait, at an exchange or at "done"), one seen before its timeout, or a waiting peer taken
-#     for a stalled one;
+#     for a stalled one, or one that leaves its wait as the watch looks, or was just released from a long
+#     wait (WaitPointTests);
 #   - a detected hang that is not routed (peers left waiting, the stuck worker still waited for, the
 #     cancellations reported instead of the hang);
 #   - an abandoned worker that is joined, touches the circuit when it returns (or waits again after a
@@ -140,10 +141,10 @@ timeout = 60
 id      = "hang-stall-ignores-timeout"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
 find    = """
-                     && now - _since[w] >= limitTicks)
+                     && now - _since[w] >= limitTicks
 """
 replace = """
-                     && (now - _since[w] >= limitTicks || Environment.ProcessorCount > 0))
+                     && (now - _since[w] >= limitTicks || Environment.ProcessorCount > 0)
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
 expect  = "killed"
@@ -153,12 +154,45 @@ timeout = 60
 id      = "hang-stall-counts-waiting-peers"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
 find    = """
-                     && _progress[w].LiveWait() is null
+            if (version != _seen[w] || _progress[w].LiveWait() is not null)
 """
 replace = """
-                     && (_progress[w].LiveWait() is null || Environment.ProcessorCount > 0)
+            if (version != _seen[w])
 """
 tests   = "FullyQualifiedName~DbspNet.Tests.Connectors.HangDetectionTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "hang-stall-version-read-once"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = """
+                     && _progress[w].Version == version)
+"""
+replace = """
+                     && (_progress[w].Version == version || Environment.ProcessorCount > 0))
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "hang-stall-timeout-runs-during-a-wait"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = """
+            if (version != _seen[w] || _progress[w].LiveWait() is not null)
+            {
+"""
+replace = """
+            if (version == _seen[w] && _progress[w].LiveWait() is not null)
+            {
+                continue;
+            }
+
+            if (version != _seen[w])
+            {
+"""
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
 expect  = "killed"
 timeout = 60
 
