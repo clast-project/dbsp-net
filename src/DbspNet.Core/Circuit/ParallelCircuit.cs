@@ -546,7 +546,8 @@ public sealed class ParallelCircuit : IDisposable
         return Volatile.Read(ref _aborted) is null ? report : report with { State = GroupState.Running };
     }
 
-    /// <summary>Have this group say on the link what it has sent <paramref name="group"/>. A link that fails fails the circuit.</summary>
+    /// <summary>Have this group say on the link what it has sent <paramref name="group"/>. A link that fails fails the circuit
+    /// (<see cref="Fault"/>). The control side must look, since the group may have reported its tick done.</summary>
     internal void Mark(long tick, int group)
     {
         try

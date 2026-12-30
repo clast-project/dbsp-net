@@ -105,6 +105,9 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
     /// what a transport that breaks its contract would deliver.</summary>
     public Func<int, GroupMessage, IEnumerable<GroupMessage>>? Tamper { get; set; }
 
+    /// <summary>Tests: what sending a marker throws; null: nothing.</summary>
+    public Exception? MarkersFail { get; set; }
+
     /// <summary>Tests: may change the bytes of a frame as it crosses.</summary>
     public Action<GroupMessage, byte[]>? Damage { get; set; }
 
@@ -229,6 +232,11 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
 
             if (message.IsMarker)
             {
+                if (network.MarkersFail is { } failure)
+                {
+                    throw failure;
+                }
+
                 var bytes = new byte[GroupMessage.Bytes];
                 message.Write(bytes);
                 Interlocked.Increment(ref network.Markers);
@@ -562,7 +570,7 @@ internal sealed class SimulatedCluster : IDisposable
         {
             if (!_finished.TryTake(out var done, first is null ? Poll : Patience))
             {
-                if (first is null && Watch() is { } verdict)
+                if (first is null && ((Exception?)Watch() ?? FaultAfterDone(left)) is { } verdict)
                 {
                     // The same for every group, also one that had finished: the tick did not happen.
                     first = verdict;
@@ -621,6 +629,11 @@ internal sealed class SimulatedCluster : IDisposable
 
         _combiner.Combine([.. _drivers.Select(d => d.Done)]);
     }
+
+    // What failed a group once it was done with the tick, a message it refused or a marker it could not send: its driver has
+    // finished, and will not say so.
+    private Exception? FaultAfterDone(List<Driver> left) =>
+        _drivers.Except(left).Select(d => d.Program.Circuit.Fault).FirstOrDefault(f => f is not null);
 
     // One round of reports, and what the rule makes of it.
     private DbspHangException? Watch()

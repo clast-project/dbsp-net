@@ -1526,6 +1526,8 @@ sender is asked for a marker. When all are, no group can ever go on. Something i
 - *The marker* (`GroupMarker`) goes on the link itself, with a header like any message's, and counts what each worker sent in each exchange of the tick. So the receiver can name the first message missing even if nothing of its source came. It says how
   many messages are on the link, so a message is counted only after `Send` returned, and a group with a running worker sends none. `IGroupTransport` promises that a marker comes, after every message sent before it that ever will. One
   TCP connection gives that; several for one link would each need their own.
+- *A group that is done can still fail*: its link fails under a marker, or it refuses a message. Nobody waits for its driver any more, so the control side looks at the faults of the groups that are
+  done each time it asks.
 - *A receiver that is done* without the exchange its peer waits in left it out: a deadlock, though the messages it was sent late were ignored and count as missing.
 
 *The faults* (test code). A message is lost in every copy. A crash is a process that dies instead of sending a message, or before a tick, after it, or between two: its end of the network sends nothing more and hears nothing. The control
@@ -1538,7 +1540,7 @@ runs all its ticks again.
 
 Gates, against main (`4a3ce305`), on the M4: the default, codec, forced and forced+critical suites pass. The random programs of a cluster pass at `DBSPNET_RANDOM_PROGRAMS=4000` with three seeds. `w1profile` B/ev is identical on
 all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, has the same digests, and B/ev within 0.2%. TPC-DI batch 1 was not run: the step of a circuit that is no group of a cluster runs none of the
-changed code. All mutants of `cluster.toml`, `batchcodec.toml`, `waits.toml`, `exchange.toml` and `hang.toml` are killed; 35 are new. The new tests add a few seconds to the default suite and a minute to each forced one.
+changed code. All mutants of `cluster.toml`, `batchcodec.toml`, `waits.toml`, `exchange.toml` and `hang.toml` are killed; 37 are new. The new tests add a few seconds to the default suite and a minute to each forced one.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into

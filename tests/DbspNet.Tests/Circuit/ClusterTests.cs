@@ -966,6 +966,32 @@ public class ClusterTests
         Assert.Equal(GroupState.Running, cluster.Programs[0].Circuit.Report(1).State);
     }
 
+    /// <summary>A group that is done with the tick fails while its peer still waits: it cannot send the marker it is asked for, or refuses a
+    /// message. Its driver has finished, and the peer waits for a message that was lost; the tick fails with the group's reason.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AGroupThatFailsOnceItIsDone_FailsTheTick(bool marker)
+    {
+        using var cluster = new SimulatedCluster(Placement("0|1"), (shape, _) => Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"));
+        cluster.Network.Tamper = (to, m) => to == 1 ? [] : [m];
+        cluster.Network.MarkersFail = marker ? new IOException("the link is down") : null;
+        cluster.Asked = (reports, _) =>
+        {
+            if (!marker && reports[0].State == GroupState.Done)
+            {
+                cluster.Asked = null;
+                using var frame = Nothing.Encode();
+                cluster.Exchanges[1].Send(0, new GroupMessage(1, 3, 0, 1, 0, 0, Completes: true), frame);
+                Assert.True(SpinWait.SpinUntil(() => cluster.Programs[0].Circuit.Fault is not null, HangGuard.Timeout));
+            }
+        };
+        var e = Record.Exception(cluster.Step);
+        Assert.Contains(marker ? "the link is down" : "a message of tick 2 was expected", e!.Message, StringComparison.Ordinal);
+        Assert.Null(cluster.Failure(0));
+        Assert.All(cluster.Programs, p => Assert.Same(e, SimulatedCluster.Root(p.Circuit.Fault!)));
+    }
+
     /// <summary>A link that fails under a marker fails the circuit, not the control side.</summary>
     [Fact]
     public void AMarkerThatCannotBeSent_FailsItsGroup()
