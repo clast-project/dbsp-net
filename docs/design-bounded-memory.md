@@ -1261,6 +1261,11 @@ every run.
   (and has more than 64 entries). So it holds at most about twice what is left, at a constant cost for each change. Sums are
   exact (#55): one past a `long` stays in parts. What is taken out of the queue, and a partition that leaves the cache, leave
   the estimate too (`OrderedPartitionStoreTests`).
+- **The queue is written on its own when most of it is not cached** (2026-12-30, #221). A new partition's rows go straight to the
+  record (§5.52), so when it empties, only its deletions are queued, and nothing touches it again: a TOP-K whose partitions come
+  and go grew by ~430 bytes for each until a checkpoint or the budget. Once the queue has over 1,024 more partitions than the cache
+  holds, and over twice as many more, a step's end writes the partitions not cached to the record, where the two cancel.
+  A cached partition keeps its queue, which may be large.
 
 **Tests.** `WindowWriteBackBudgetTests` covers LAG, RANK and a framed SUM OVER, with small and
 large partitions:

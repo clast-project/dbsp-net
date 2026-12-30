@@ -708,6 +708,12 @@ internal sealed class OrderedPartitionStore
         }
 
         Release(_pending);
+        Write(entries);
+    }
+
+    // Queued changes into the record, as one run.
+    private void Write(List<(StructuralRow Key, StructuralRow Row, long Weight)> entries)
+    {
         Flushes++;
         FlushedEntries += entries.Count;
         _cold!.IntegrateEntries(entries.Count, i => entries[i].Key, i => entries[i].Row, i => entries[i].Weight);
@@ -937,10 +943,53 @@ internal sealed class OrderedPartitionStore
         }
     }
 
+    /// <summary>
+    /// So many partitions may be queued without being cached before the queue is written on its own. A
+    /// new partition's rows go straight to the record (§5.52); when it empties, only its deletions are
+    /// queued, and nothing touches it again to cancel them (issue #221).
+    /// </summary>
+    internal const int QueuedAlone = 1024;
+
+    // The queued changes of the partitions not cached into the record. A cached partition keeps its queue: it may
+    // be large, and the next change to it may cancel some of it.
+    private void WriteUncachedQueue()
+    {
+        var entries = new List<(StructuralRow Key, StructuralRow Row, long Weight)>();
+        long bytes = 0;
+        foreach (var (key, queued) in _pending)
+        {
+            if (_small.ContainsKey(key))
+            {
+                continue;
+            }
+
+            foreach (var (row, weight) in queued.Rows)
+            {
+                entries.Add((key, row, weight));
+            }
+
+            bytes += queued.Bytes;
+            _pending.Remove(key); // allowed while enumerating
+        }
+
+        if (_pending.Count == 0)
+        {
+            Release(_pending);
+        }
+
+        Write(entries);
+        Interlocked.Add(ref _cacheBytes, -bytes);
+    }
+
     /// <summary>The step's reads are done: past the write-back budget (§5.8), drop the cache into
     /// the record. Partitions touched again reload from it.</summary>
     public void EndTick()
     {
+        if (_cold is not null && _pending.Count - _small.Count > Math.Max(QueuedAlone, 2L * _small.Count))
+        {
+            WriteUncachedQueue();
+        }
+
         if (_cold is null || _writeBackBudget == long.MaxValue || Interlocked.Read(ref _cacheBytes) == 0)
         {
             return;

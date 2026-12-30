@@ -14,6 +14,38 @@ namespace DbspNet.Persistence.Runs;
 internal sealed class CheckpointSession
 {
     private readonly object _gate = new();
+    private readonly HashSet<string> _held;
+
+    private CheckpointSession(HashSet<string> held) => _held = held;
+
+    /// <summary>
+    /// The session of a checkpoint into <paramref name="fs"/>, or null when the layout is streams. Call
+    /// after <see cref="CheckpointCleanup.WaitAsync"/>: the run files listed here are then the ones the
+    /// last sweep kept, and only those may be named again. What a live state remembers of an earlier
+    /// checkpoint is not enough: a checkpoint in streams names no runs, so the sweep after it deletes
+    /// them (issue #221).
+    /// </summary>
+    internal static async ValueTask<CheckpointSession?> BeginAsync(ITableFileSystem fs, CancellationToken cancellationToken)
+    {
+        if (!StateLayout.Runs)
+        {
+            return null;
+        }
+
+        var held = new HashSet<string>(StringComparer.Ordinal);
+        await foreach (var entry in fs.ListAsync(RunSweep.RunsPrefix, cancellationToken).ConfigureAwait(false))
+        {
+            held.Add(entry.Path);
+        }
+
+        return new CheckpointSession(held);
+    }
+
+    /// <summary>Whether the run file <paramref name="path"/>, written by an earlier checkpoint, is still there to be named.</summary>
+    internal bool Holds(string path) => _held.Contains(path);
+
+    /// <summary>Whether every file of <paramref name="chain"/> is still there to be named.</summary>
+    internal bool Holds(RunChain chain) => chain.Paths.All(_held.Contains);
     private readonly List<(string Path, RunChain Chain)> _chains = new();
     private readonly List<Action> _onCommit = new();
 
