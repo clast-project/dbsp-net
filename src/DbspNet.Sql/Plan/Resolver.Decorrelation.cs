@@ -207,9 +207,10 @@ public sealed partial class Resolver
     /// </summary>
     /// <remarks>
     /// Where the values are read, the subquery's rows are joined to the domain on the equalities there are between the
-    /// two; without one, every combination would be needed with every row, and the subquery is refused by the name of the
-    /// column. So its state is that of the rows that have a partner in the domain, and a change of the outer rows touches
-    /// only the subquery's rows of the values that come or go.
+    /// two. So its state is that of the rows that have a partner in the domain, and a change of the outer rows touches
+    /// only the subquery's rows of the values that come or go. Without an equality every combination is compared with every
+    /// row (<c>b.v &lt; a.v</c>), the pairs spread over the workers (<see cref="JoinPlan.Spread"/>): then a change of
+    /// either side is compared with all of the other.
     /// <para>Only the columns of the query around are in the domain. What the subquery reads of a query further out is,
     /// for the query around, a read of its own, and is decorrelated with it.</para>
     /// </remarks>
@@ -224,16 +225,12 @@ public sealed partial class Resolver
         private readonly Dictionary<CteRef, CteRef> _pushedCtes = new(ReferenceEqualityComparer.Instance);
         private readonly OuterReads _farther;
 
-        // The innermost node being pushed that reads the domain, for the message of a refusal.
-        private LogicalPlan _reader;
-
         /// <param name="subPlan">The subquery, resolved in <paramref name="scope"/>.</param>
         /// <param name="outerRows">The rows of the query around it.</param>
         /// <param name="scope">What the subquery sees outside itself.</param>
         public Domain(LogicalPlan subPlan, LogicalPlan outerRows, OuterScope scope)
         {
             _scope = scope;
-            _reader = subPlan;
             _farther = new OuterReads(scope);
             _reads = new ReadsMemo(_column.ContainsKey);
             int[] outer = [.. FindAllCorrelations(subPlan).Where(i => i < scope.Local.Count).Order()];
@@ -288,18 +285,9 @@ public sealed partial class Resolver
         {
             if (!Reads(p))
             {
-                return Join(_farther.Of(p), where) ?? throw Unlinked(where);
+                return Join(p, where);
             }
 
-            var around = _reader;
-            _reader = p;
-            var pushed = PushReader(p, where);
-            _reader = around;
-            return pushed;
-        }
-
-        private LogicalPlan PushReader(LogicalPlan p, IReadOnlyList<ResolvedExpression> where)
-        {
             switch (p)
             {
                 case FilterPlan f:
@@ -356,80 +344,142 @@ public sealed partial class Resolver
             && ExpressionRewriter.CollectColumnIndices(conjunct).All(i => i < input.Schema.Count);
 
         /// <summary>
-        /// The rows of <paramref name="rows"/>, which read no column of the domain, that pass <paramref name="where"/>, for
-        /// every combination: the conjuncts of their own filter them, the others join them to the domain. One that reads a
-        /// query further out is evaluated on the joined rows: they are linked to that query where the domain's are. Null
-        /// where no equality links the rows to the domain.
+        /// The rows of <paramref name="p"/>, which reads no column of the domain, that pass <paramref name="where"/>, for every
+        /// combination. Tables without a key between them (<c>FROM b, c</c>) are joined to the domain one after the other, not
+        /// to each other: first those that equalities link to it, then the others, each with the tables that equalities link to
+        /// that one. So no join has all pairs of two tables as its state, only pairs with the domain that pass.
         /// </summary>
-        private LogicalPlan? Join(LogicalPlan rows, IReadOnlyList<ResolvedExpression> where)
-        {
-            // A comma is ON TRUE.
-            if (rows is JoinPlan { JoinType: JoinType.Inner, EquiKeys.Count: 0, Residual: null or ResolvedLiteral { Value: true } } product
-                && JoinSideBySide(product, where) is { } joinedBySide)
-            {
-                return joinedBySide;
-            }
-
-            var own = where.Where(c => ExpressionRewriter.CollectCorrelationIndices(c).Count == 0).ToList();
-            var filtered = own.Count == 0 ? rows : new FilterPlan(rows, ExpressionRewriter.AndAll(own));
-            var linking = where.Except(own, ReferenceEqualityComparer.Instance).Cast<ResolvedExpression>().ToList();
-            return linking.Count > 0 ? JoinOfWhere(_values, filtered, [.. linking.Select(Shift)]) : null;
-        }
-
-        /// <summary>
-        /// Tables without a key between them, of which an equality links one to the domain: that one is joined to the domain
-        /// first, and the other to the result, where what links it to either is its key (<c>FROM b, c WHERE b.g = a.g AND
-        /// c.g = a.g</c>). So the rows of the two are not paired with each other for every value there is. Null where
-        /// neither is linked by itself.
-        /// </summary>
-        private LogicalPlan? JoinSideBySide(JoinPlan product, IReadOnlyList<ResolvedExpression> where)
+        /// <remarks>
+        /// A conjunct is evaluated as soon as what it reads is joined. One that may raise an error waits for the domain and for
+        /// the conjuncts in front of it: it is evaluated for the rows of a combination that those leave, and for none where
+        /// there is no combination.
+        /// </remarks>
+        private LogicalPlan Join(LogicalPlan p, IReadOnlyList<ResolvedExpression> where)
         {
             var w = Width;
-            var leftCount = product.Left.Schema.Count;
-            var rightCount = product.Right.Schema.Count;
-            var ofLeft = where.Where(c => IsOf(c, i => i < leftCount)).ToList();
-            var ofRight = where.Where(c => IsOf(c, i => i >= leftCount)).ToList();
-            if (Join(product.Left, ofLeft) is { } left)
+            var all = w + p.Schema.Count;
+            var conjuncts = new List<ResolvedExpression>(); // over the domain's columns, then p's
+            var tables = new List<Part>();
+            Add(p, w);
+            conjuncts.AddRange(where.Select(Shift));
+            tables = tables.ConvertAll(t => Evaluable(t.Columns) is { Count: > 0 } own
+                ? t with { Plan = new FilterPlan(t.Plan, ExpressionRewriter.AndAll([.. own.Select(c => Over(c, t.Columns))])) }
+                : t);
+
+            var joined = WithLinked(new Part(_values, [.. Enumerable.Range(0, w)]), tables);
+            var others = new List<Part>();
+            while (tables.Count > 0)
             {
-                return With(left, ofLeft, product.Right, ofRight, OfRightAlone, Shift);
+                others.Add(WithLinked(Take(tables, 0), tables));
             }
 
-            if (Join(product.Right, [.. ofRight.Select(OfRightAlone)]) is not { } right)
+            while (others.Count > 0)
             {
-                return null;
+                var next = Take(others, Math.Max(0, others.FindIndex(o => Between(joined, o).Count > 0)));
+                joined = ByKey(joined, next) ?? EveryPair(joined, next);
             }
 
-            // [domain, right, left]
-            var joined = With(
-                right, ofRight, product.Left, ofLeft, static e => e,
-                e => Moved(e, i => i < leftCount ? w + rightCount + i : w + i - leftCount, r => Value(r, 0)));
-            return ProjectColumns(
-                joined, [.. Enumerable.Range(0, w), .. Enumerable.Range(w + rightCount, leftCount), .. Enumerable.Range(w, rightCount)]);
+            return joined.Columns.SequenceEqual(Enumerable.Range(0, all))
+                ? joined.Plan
+                : ProjectColumns(joined.Plan, [.. Enumerable.Range(0, all).Select(i => Array.IndexOf(joined.Columns, i))]);
 
-            static bool IsOf(ResolvedExpression conjunct, Func<int, bool> side) =>
-                CannotRaiseForAnyOuterRow(conjunct) && ExpressionRewriter.CollectColumnIndices(conjunct).All(side);
-
-            static ResolvedExpression Moved(ResolvedExpression e, Func<int, int> column, Func<ResolvedCorrelationRef, ResolvedExpression> outer) =>
-                ExpressionRewriter.Rewrite(e, c => new ResolvedColumn(column(c.Index), c.Type), outer);
-
-            ResolvedExpression OfRightAlone(ResolvedExpression e) => Moved(e, i => i - leftCount, static r => r);
-
-            // What the first join has not applied joins the other side to it, one that may raise as its residual: it is
-            // evaluated for the rows the keys leave.
-            LogicalPlan With(
-                LogicalPlan first, List<ResolvedExpression> ofFirst, LogicalPlan other, List<ResolvedExpression> ofOther,
-                Func<ResolvedExpression, ResolvedExpression> alone, Func<ResolvedExpression, ResolvedExpression> over)
+            void Add(LogicalPlan rows, int at)
             {
-                var own = ofOther.Except(ofFirst, ReferenceEqualityComparer.Instance).Cast<ResolvedExpression>()
-                    .Where(c => ExpressionRewriter.CollectCorrelationIndices(c).Count == 0).ToList();
-                var filtered = own.Count == 0 ? other : new FilterPlan(other, ExpressionRewriter.AndAll([.. own.Select(alone)]));
-                var rest = where.Except([.. ofFirst, .. own], ReferenceEqualityComparer.Instance).Cast<ResolvedExpression>().Select(over).ToList();
-                return rest.Count == 0
-                    ? new JoinPlan(first, filtered, JoinType.Inner, [], null, first.Schema.Concat(filtered.Schema))
-                    : JoinOfWhere(first, filtered, rest)
-                        ?? new JoinPlan(first, filtered, JoinType.Inner, [], ExpressionRewriter.AndAll(rest), first.Schema.Concat(filtered.Schema));
+                if (rows is not JoinPlan { JoinType: JoinType.Inner, EquiKeys.Count: 0 } pairs)
+                {
+                    tables.Add(new Part(_farther.Of(rows), [.. Enumerable.Range(at, rows.Schema.Count)]));
+                    return;
+                }
+
+                Add(pairs.Left, at);
+                Add(pairs.Right, at + pairs.Left.Schema.Count);
+                if (pairs.Residual is { } on)
+                {
+                    // A comma is ON TRUE.
+                    conjuncts.AddRange(ExpressionRewriter.SplitAnd(on).Where(static c => c is not ResolvedLiteral { Value: true })
+                        .Select(c => ExpressionRewriter.Rewrite(c, i => new ResolvedColumn(i.Index + at, i.Type), r => Value(r, 0))));
+                }
+            }
+
+            // The part and every other one that equalities link to it, directly or through another.
+            Part WithLinked(Part part, List<Part> rest)
+            {
+                for (var i = 0; i < rest.Count; i++)
+                {
+                    if (ByKey(part, rest[i]) is { } both)
+                    {
+                        part = both;
+                        rest.RemoveAt(i);
+                        i = -1;
+                    }
+                }
+
+                return part;
+            }
+
+            Part? ByKey(Part left, Part right) =>
+                Between(left, right) is { Count: > 0 } on && JoinOfWhere(left.Plan, right.Plan, on) is { } plan
+                    ? new Part(plan, [.. left.Columns, .. right.Columns])
+                    : null;
+
+            Part EveryPair(Part left, Part right) => new(
+                new JoinPlan(
+                    left.Plan, right.Plan, JoinType.Inner, [],
+                    Between(left, right) is { Count: > 0 } on ? ExpressionRewriter.AndAll(on) : null,
+                    left.Plan.Schema.Concat(right.Plan.Schema), Spread: true),
+                [.. left.Columns, .. right.Columns]);
+
+            // The conjuncts the two can evaluate together and neither could by itself.
+            List<ResolvedExpression> Between(Part left, Part right)
+            {
+                int[] columns = [.. left.Columns, .. right.Columns];
+                var on = Evaluable(columns)
+                    .Except([.. Evaluable(left.Columns), .. Evaluable(right.Columns)], ReferenceEqualityComparer.Instance)
+                    .Select(c => Over((ResolvedExpression)c!, columns)).ToList();
+
+                // An AND evaluates both its sides (docs/design-data-errors.md), a CASE only the branch it takes. What may raise
+                // with nothing in front of it needs no guard, and may be a key.
+                var guarded = on.Where((c, i) => i > 0 && !CannotRaiseForAnyOuterRow(c)).ToList();
+                var guards = on.Except(guarded, ReferenceEqualityComparer.Instance).Cast<ResolvedExpression>().ToList();
+                return guarded.Count == 0 ? on : [.. guards, guarded.Prepend(ExpressionRewriter.AndAll(guards)).Reverse().Aggregate(
+                    static (after, first) => new ResolvedCaseWhen(
+                        [new ResolvedCaseClause(first, after)],
+                        new ResolvedLiteral(LiteralKind.Boolean, false, new SqlBooleanType(false)),
+                        new SqlBooleanType(true)))];
+            }
+
+            // The conjuncts that rows of these columns can evaluate. What reads a query further out is evaluated on rows joined
+            // to the domain: they are linked to that query where the domain's are.
+            List<ResolvedExpression> Evaluable(int[] columns)
+            {
+                var ofCombinations = columns.Contains(0) && columns.Length > w;
+                var allInFront = ofCombinations;
+                return conjuncts.FindAll(c =>
+                {
+                    var reads = ExpressionRewriter.CollectColumnIndices(c);
+                    var can = reads.All(columns.Contains)
+                        && (ofCombinations || (reads.All(i => i >= w) && ExpressionRewriter.CollectCorrelationIndices(c).Count == 0))
+                        && (allInFront || CannotRaiseForAnyOuterRow(c));
+                    allInFront &= can;
+                    return can;
+                });
+            }
+
+            static ResolvedExpression Over(ResolvedExpression conjunct, int[] columns) =>
+                ExpressionRewriter.Rewrite(conjunct, c => new ResolvedColumn(Array.IndexOf(columns, c.Index), c.Type), static r => r);
+
+            static Part Take(List<Part> parts, int index)
+            {
+                var part = parts[index];
+                parts.RemoveAt(index);
+                return part;
             }
         }
+
+        /// <summary>Some of the tables of <see cref="Join"/>, joined.</summary>
+        /// <param name="Plan">Their rows.</param>
+        /// <param name="Columns">Which column of the domain and all the tables, in this order, each column of the rows is.</param>
+        private sealed record Part(LogicalPlan Plan, int[] Columns);
 
         private LogicalPlan PushJoin(JoinPlan j, IReadOnlyList<ResolvedExpression> where)
         {
@@ -463,7 +513,8 @@ public sealed partial class Resolver
                     [.. j.EquiKeys.Select(e => e with { LeftIndex = e.LeftIndex + w })],
                     j.Residual is null ? null : Shift(j.Residual),
                     Widen(j.Schema),
-                    j.AllowNullKeys);
+                    j.AllowNullKeys,
+                    Spread: j.JoinType == JoinType.Inner && j.EquiKeys.Count == 0);
             }
 
             // The right side does: [left, domain, right], and the domain is moved to the front.
@@ -480,7 +531,8 @@ public sealed partial class Resolver
                     [.. j.EquiKeys.Select(e => e with { RightIndex = e.RightIndex + w })],
                     residual,
                     new Schema([.. j.Schema.Columns.Take(leftCount), .. _schema.Columns, .. j.Schema.Columns.Skip(leftCount)]),
-                    j.AllowNullKeys);
+                    j.AllowNullKeys,
+                    Spread: j.JoinType == JoinType.Inner && j.EquiKeys.Count == 0);
                 return ProjectColumns(
                     joined,
                     [
@@ -643,16 +695,6 @@ public sealed partial class Resolver
         private ResolveException Refused(LogicalPlan reader, string where) =>
             OuterReadRefused(_scope, FindAllCorrelations(reader).Where(_column.ContainsKey).Min(), where);
 
-        // Named by what reads the domain at the rows, or beside them.
-        private ResolveException Unlinked(IReadOnlyList<ResolvedExpression> where)
-        {
-            var read = where.SelectMany(ExpressionRewriter.CollectCorrelationIndices).Where(_column.ContainsKey).ToList();
-            var name = NameOf(_scope, (read.Count > 0 ? read : FindAllCorrelations(_reader).Where(_column.ContainsKey)).Min());
-            return new ResolveException(
-                $"a correlated subquery reads the outer column '{name}', "
-                + "but no equality (own column = outer column) links the rows it reads there to the outer query: "
-                + "it would need every combination of the two, which is not supported");
-        }
     }
 
     /// <summary>

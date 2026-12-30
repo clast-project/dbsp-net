@@ -62,6 +62,10 @@ public class CodecExchangeProgramTests
         "CREATE VIEW scalar AS SELECT id, amt FROM f WHERE amt > (SELECT AVG(hk) FROM d4)",
         "CREATE VIEW perrow AS SELECT a, SUM((SELECT COUNT(*) FROM d1 WHERE d1.a = f.a)) AS n FROM f GROUP BY a",
 
+        // Subqueries without an equality: pairs over a grid of the workers.
+        "CREATE VIEW below AS SELECT id, amt FROM f WHERE EXISTS (SELECT 1 FROM d4 WHERE d4.hk < f.a)",
+        "CREATE VIEW near AS SELECT id, (SELECT COUNT(*) FROM d4 WHERE d4.h > f.id) AS n FROM f",
+
         // One rank over all rows, LATENESS and NOW().
         "CREATE VIEW ranked AS SELECT id, amt, RANK() OVER (ORDER BY amt, id) AS rk FROM f",
         "CREATE VIEW late AS SELECT t, COUNT(*) AS n, SUM(v) AS s FROM e GROUP BY t",
@@ -287,6 +291,8 @@ public class CodecExchangeProgramTests
             ("exchange-index-step", "Chunked"), ("exchange-index-step", "Grouped"), ("exchange-index-step", "Grouped-spilled"),
             ("exchange-index-join", "Chunked+Chunked"), ("exchange-index-join", "Chunked+None"), ("exchange-index-join", "None+Chunked"),
             ("broadcast", "Chunked"),
+            // No "Set": a line of the 2 x 2 grid gets half of a delta, and a bucket stays in memory below a quarter of what spills.
+            ("grid", "Chunked"), ("grid", "Set-spilled"),
             ("range-rank-samples", "List"), ("range-rank-route", "List"),
         ];
         Assert.Equal([], expected.Except(seen).ToArray());

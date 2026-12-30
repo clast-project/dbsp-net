@@ -100,10 +100,11 @@ internal static class MigrateCommand
         spec.Program, DbspNetEngine.ComputedViews(spec), OptionsFor,
         DbspNetEngine.NumericStringCoercion, DbspNetEngine.Nulls, DbspNetEngine.Dialect);
 
-    // The choices the checkpoint recorded: its broadcast joins and its ingest-error policy.
-    private static CompileOptions OptionsFor(IReadOnlyDictionary<string, string> metadata)
+    // The choices the checkpoint recorded: its broadcast joins, where it compares the pairs of a subquery, and its
+    // ingest-error policy.
+    internal static CompileOptions OptionsFor(IReadOnlyDictionary<string, string> metadata)
     {
-        var options = new CompileOptions();
+        var options = new CompileOptions { GatherSubqueryPairs = SubqueryPairs.Gathered(metadata) };
         if (metadata.TryGetValue(BroadcastJoins.MetadataKey, out var json))
         {
             var broadcast = BroadcastJoins.Parse(json);

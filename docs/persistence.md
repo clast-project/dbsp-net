@@ -885,6 +885,13 @@ restore would refuse the snapshot (operator fingerprint mismatch). A snapshot wi
 without broadcast. Re-sharding copies the metadata forward, and broadcast state is placed
 `OnEveryWorker`.
 
+Where the **pairs of a correlated subquery without an equality** are kept (`b.v < a.v`;
+docs/design-structural-parallel.md §9.7) is pinned the same way: `compile.subquery_pairs` is `gather` in a snapshot
+written with `DBSPNET_SUBQUERY_PAIRS=gather`, and absent where they were spread. A small side of such a join
+is found by the recorded row counts of `compile.broadcast`. The state is placed `OnLine`: a row is on every
+worker of one line of a grid. Re-sharding reads each side from one line across the old workers' grid, which has every row once, and
+sends the rows to the lines of the new one.
+
 The **input order** is deliberately not pinned (docs/design-tpcdi-batch1.md §4c). The server reads
 inputs smallest first by the same deploy-time counts (`DBSPNET_INPUT_ORDER=size`, the default;
 `spec` keeps the spec's order). Order changes neither results nor state layout, and the tick

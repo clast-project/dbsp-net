@@ -63,6 +63,19 @@ public class PlanCseTests
             AND AuctionBids.endtime = MaxBids.endtime
             AND AuctionBids.num >= MaxBids.maxn";
 
+    /// <summary>Two joins of the same rows are one plan, but not where only one of them spreads its pairs over the
+    /// workers: their state is in other places.</summary>
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void Cse_SharesAJoin_OnlyWhereItsPairsArePlacedAlike(bool otherSpreads, bool shared)
+    {
+        var t = new ScanPlan("t", new Schema([new SchemaColumn("k", new DbspNet.Sql.TypeSystem.SqlBigintType(false))]));
+        var join = new JoinPlan(t, t, DbspNet.Sql.Parser.Ast.JoinType.Inner, [], null, t.Schema.Concat(t.Schema));
+        var union = Assert.IsType<UnionAllPlan>(PlanCse.Eliminate(new UnionAllPlan([join, join with { Spread = otherSpreads }], join.Schema)));
+        Assert.Equal(shared, ReferenceEquals(union.Branches[0], union.Branches[1]));
+    }
+
     [Fact]
     public void Cse_SharesDuplicatedAggregateSubquery()
     {

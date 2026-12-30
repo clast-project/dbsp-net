@@ -153,6 +153,33 @@ public class ExchangePortTests
     }
 
     [Fact]
+    public void AMulticast_IsOneObjectForTheWorkersItNames_AndNothingForTheOthers()
+    {
+        using var exchange = new LocalExchange<int[]>(ExecutionShape.SingleProcess(W));
+        var batch = new[] { 1, 2 };
+        var got = new int[]?[W][];
+        var rows = new long[W];
+        Tick(Open(exchange), p =>
+        {
+            var me = p.Worker.GlobalId;
+            if (me == 1)
+            {
+                p.Multicast([0, W - 1], batch, 2);
+            }
+
+            p.Complete();
+            got[me] = p.ReceiveAll();
+            rows[me] = p.ReceivedRows;
+        });
+
+        for (var w = 0; w < W; w++)
+        {
+            Assert.Equal(w is 0 or W - 1 ? [batch] : Array.Empty<int[]>(), got[w].Where(b => b is not null));
+            Assert.Equal(w is 0 or W - 1 ? 2 : 0, rows[w]);
+        }
+    }
+
+    [Fact]
     public void ReceivedRows_StartOverEachTick()
     {
         using var exchange = new LocalExchange<string>(ExecutionShape.SingleProcess(W));

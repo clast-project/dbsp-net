@@ -519,6 +519,44 @@ public sealed class HangDetectionTests : IDisposable
         Assert.Null(released.LiveWait());
     }
 
+    /// <summary>A failed worker is Running for a moment when it relieves the pressure at "done". If that begins as the rule's second
+    /// pass has just read it, its peers, released by the abort, are no deadlock either.</summary>
+    [Fact]
+    public void AFailedWorkerThatRelievesAsTheRuleLooks_IsNoDeadlock()
+    {
+        var workers = Enumerable.Range(0, 2).Select(w => new WorkerProgress(RootCircuit.Build(_ => { }), new WorkerIdentity(w, w))).ToArray();
+        var status = new[] { WorkerProgress.Failed, WorkerProgress.Running };
+        workers[0].Status = workers[1].Status = status;
+        using var done = new Barrier(3);
+        Action read = () => { };
+        workers[0].EnterWait(WorkerState.AtDone, new BarrierWait(done));
+        workers[1].EnterWait(WorkerState.AtExchange, new Observed(() => read()));
+        HangWatch.BetweenPasses = () => read = () =>
+        {
+            workers[0].ExitWait();
+            status[0] = WorkerProgress.Running;
+        };
+        Assert.Null(HangWatch.Deadlock(workers));
+        HangWatch.BetweenPasses = null;
+    }
+
+    // A place to wait at that says when somebody looks whether it has moved on.
+    private sealed class Observed(Action read) : WaitPoint
+    {
+        internal override long Phase
+        {
+            get
+            {
+                read();
+                return 0;
+            }
+        }
+
+        internal override void Wait(CancellationToken abort) => throw new NotSupportedException();
+
+        internal override bool Wait(int milliseconds, CancellationToken abort) => throw new NotSupportedException();
+    }
+
     /// <summary>
     /// An abandoned worker keeps only its own replica alive: once the run has recovered, the other
     /// replicas of the old program are collectible while the stuck thread still runs, and its own is once

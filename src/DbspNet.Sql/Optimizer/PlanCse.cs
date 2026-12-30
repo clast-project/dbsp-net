@@ -216,7 +216,7 @@ public static class PlanCse
                     && SchemaTypesEqual(x.Schema, y.Schema),
                 (JoinPlan x, JoinPlan y) =>
                     ReferenceEquals(x.Left, y.Left) && ReferenceEquals(x.Right, y.Right)
-                    && x.JoinType == y.JoinType && x.AllowNullKeys == y.AllowNullKeys
+                    && x.JoinType == y.JoinType && x.AllowNullKeys == y.AllowNullKeys && x.Spread == y.Spread
                     && EquiKeysEqual(x.EquiKeys, y.EquiKeys)
                     && ExprEqual(x.Residual, y.Residual),
                 (UnionAllPlan x, UnionAllPlan y) =>

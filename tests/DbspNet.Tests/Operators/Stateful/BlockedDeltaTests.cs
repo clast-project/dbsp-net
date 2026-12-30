@@ -1529,6 +1529,9 @@ public class BlockedDeltaTests
             Sent.Add(batch);
         }
 
+        internal override void Multicast(ReadOnlySpan<int> destinations, IReadOnlyList<KeyValuePair<StructuralRow, Z64>> batch, long rows) =>
+            throw new NotSupportedException();
+
         internal override void Broadcast(IReadOnlyList<KeyValuePair<StructuralRow, Z64>> batch, long rows) => throw new NotSupportedException();
 
         internal override void Complete(Int128[]? metadata = null)

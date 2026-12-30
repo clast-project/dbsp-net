@@ -101,6 +101,14 @@ internal sealed class LocalExchange<TBatch> : IExchangeBackend<TBatch>
             exchange._rows[me, destination] += rows;
         }
 
+        internal override void Multicast(ReadOnlySpan<int> destinations, TBatch batch, long rows)
+        {
+            foreach (var j in destinations)
+            {
+                Send(j, batch, rows);
+            }
+        }
+
         internal override void Broadcast(TBatch batch, long rows)
         {
             for (var j = 0; j < Workers; j++)

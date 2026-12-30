@@ -10,6 +10,7 @@
 //   ... scalarpar proto [programs] [Ws] [reps]     the plain join against the prototypes of #165; gt_* only, W = 0 is serial
 //   ... scalarpar check [seeds]                    the prototypes' views against answers from the raw rows
 //   ... scalarpar skip [programs] [Ws] [reps]      base and skip interleaved; corr, corr_wide and except only
+//   ... scalarpar pairs [programs] [Ws] [reps]     the placements of a subquery's pairs without an equality (§9.7); lt_* only
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
@@ -74,6 +75,30 @@ internal static class ScalarSubqueryParallelBenchmark
         new("except", "SELECT o.k, o.g FROM o EXCEPT SELECT i.k, i.g FROM i", outer, inner, inner / 2, Fine),
     ];
 
+    // Correlated without an equality (#115 step 4): about 3M pairs of an outer value and an inner row each, half of
+    // which match, but for lt_near, where 1 in 200 does. o.amt has 999 values; with the outer id there are as many as rows.
+    private static readonly Shape[] PairShapes =
+    [
+        new("lt_few", "SELECT o.id, (SELECT SUM(i.id) FROM i WHERE i.qty < o.amt) AS n FROM o", 30_000, 3_000, 600, [(4, 50), (40, 10)]),
+        new("lt_near", "SELECT o.id, (SELECT SUM(i.id) FROM i WHERE i.qty < o.amt AND i.qty > o.amt - 6) AS n FROM o", 30_000, 3_000, 600, [(4, 50), (40, 10)]),
+        new("lt_even", "SELECT o.id, (SELECT SUM(i.id) FROM i WHERE i.qty < o.amt AND i.id <> o.id) AS n FROM o", 1_800, 1_800, 360, [(4, 50), (40, 10)]),
+        new("lt_many", "SELECT o.id, (SELECT SUM(i.id) FROM i WHERE i.qty < o.amt AND i.id <> o.id) AS n FROM o", 10_000, 300, 60, [(4, 50), (40, 10)]),
+    ];
+
+    // What `pairs` runs beside the grid, which has no name: both sides on one worker, or one of them on every worker.
+    private static readonly string[] PairArms = ["gather", "outer", "inner"];
+
+    private static CompileOptions? PairOptions(string how) => how switch
+    {
+        "gather" => new CompileOptions { GatherSubqueryPairs = true },
+        "outer" or "inner" => new CompileOptions
+        {
+            BroadcastMaxRows = 1,
+            RelationRowCounts = new Dictionary<string, long>(StringComparer.Ordinal) { ["o"] = how == "outer" ? 1 : 2, ["i"] = how == "inner" ? 1 : 2 },
+        },
+        _ => null,
+    };
+
     private static string[] Program(Shape s) =>
     [
         "CREATE TABLE o (id BIGINT NOT NULL, k BIGINT, g BIGINT, amt BIGINT NOT NULL)",
@@ -100,7 +125,7 @@ internal static class ScalarSubqueryParallelBenchmark
         var names = At(2, "all");
         var ws = At(3, "1,2,4,8,10,12").Split(',').Select(x => int.Parse(x, CultureInfo.InvariantCulture)).ToArray();
         var reps = IntAt(4, 5);
-        var shapes = Shapes(IntAt(5, 1_000_000), IntAt(6, 1_000_000))
+        var shapes = (OfPairs(mode, names) ? PairShapes : Shapes(IntAt(5, 1_000_000), IntAt(6, 1_000_000)))
             .Where(s => names == "all" ? (mode != "skip" || Skippable(s)) && (mode != "proto" || Comparison(s)) : names.Split(',').Contains(s.Name)).ToArray();
         if (Problem(mode, names, shapes) is { } problem)
         {
@@ -131,6 +156,8 @@ internal static class ScalarSubqueryParallelBenchmark
                 ? ws.Where(w => w > 1).SelectMany(w => new[] { (W: w, How: ""), (W: w, How: "skip") }).ToArray()
                 : mode == "proto"
                 ? ws.SelectMany(w => ScalarCompareJoinPrototypes.Kinds.Prepend("").Select(k => (W: w, How: k))).ToArray()
+                : mode == "pairs"
+                ? [(0, ""), .. ws.Where(w => w > 1).SelectMany(w => PairArms.Prepend("").Select(k => (w, k)))]
                 : [(0, ""), .. ws.Select(w => (w, ""))];
             var results = arms.ToDictionary(a => a, _ => new List<Result>());
             for (var r = -1; r < reps; r++)
@@ -160,7 +187,7 @@ internal static class ScalarSubqueryParallelBenchmark
             }
 
             Console.WriteLine($"   final view {all[0].RowCount:N0} rows; every arm's view identical: yes");
-            Report(s, arms, results, mode != "scale");
+            Report(s, arms, results, sameW: mode is not ("scale" or "pairs"));
         }
 
         return 0;
@@ -170,18 +197,20 @@ internal static class ScalarSubqueryParallelBenchmark
     // EXCEPT's matching join.
     private static bool Skippable(Shape s) => s.Name is "corr" or "corr_wide" or "except";
 
+    private static bool OfPairs(string mode, string names) => mode == "pairs" || names.StartsWith("lt_", StringComparison.Ordinal);
+
     private static bool Comparison(Shape s) => s.Name.StartsWith("gt_", StringComparison.Ordinal);
 
     private static string? Problem(string mode, string names, Shape[] shapes)
     {
-        if (mode is not ("scale" or "prof" or "skip" or "proto"))
+        if (mode is not ("scale" or "prof" or "skip" or "proto" or "pairs"))
         {
-            return $"unknown mode '{mode}': scale, prof, skip, proto or check";
+            return $"unknown mode '{mode}': scale, prof, skip, proto, pairs or check";
         }
 
         if (shapes.Length == 0 || (names != "all" && shapes.Length != names.Split(',').Length))
         {
-            return $"unknown program in '{names}': {string.Join(", ", Shapes(100, 100).Select(s => s.Name))}";
+            return $"unknown program in '{names}': {string.Join(", ", (OfPairs(mode, names) ? PairShapes : Shapes(100, 100)).Select(s => s.Name))}";
         }
 
         if (mode == "skip" && shapes.FirstOrDefault(s => !Skippable(s)) is { } none)
@@ -222,7 +251,7 @@ internal static class ScalarSubqueryParallelBenchmark
             foreach (var arm in arms)
             {
                 var xs = results[arm].Select(f).ToArray();
-                // scale: against serial. skip, proto: against the same W's base, paired by round.
+                // scale, pairs: against serial. skip, proto: against the same W's base, paired by round.
                 var b = results[sameW ? (arm.W, "") : (0, "")].Select(f).ToArray();
                 var name = (arm.W == 0 ? "serial" : "W=" + arm.W) + (arm.How == "" ? "" : " " + arm.How);
                 var ratio = Med(b) / Med(xs);
@@ -301,8 +330,8 @@ internal static class ScalarSubqueryParallelBenchmark
         return new Data(new Rows(o, i), ticks);
     }
 
-    private static ParallelCompiledProgram Compile(Shape s, int w) =>
-        SqlProgram.TryCompileParallel(Program(s), new HashSet<string>(["v"], StringComparer.Ordinal), w, out var p, ArrowSqlSnapshotCodecs.Instance)
+    private static ParallelCompiledProgram Compile(Shape s, int w, CompileOptions? options = null) =>
+        SqlProgram.TryCompileParallel(Program(s), new HashSet<string>(["v"], StringComparer.Ordinal), w, out var p, ArrowSqlSnapshotCodecs.Instance, options)
             ? p!
             : throw new InvalidOperationException("parallel compile refused: " + s.Name);
 
@@ -315,12 +344,13 @@ internal static class ScalarSubqueryParallelBenchmark
             return Drive(s, data, r => { p.Table("o").Push(r.O); p.Table("i").Push(r.I); }, p.Step, () => p.Outputs["v"].CurrentView);
         }
 
-        using var q = Compile(s, w);
+        var placement = PairOptions(how);
+        using var q = Compile(s, w, placement);
         if (how == "skip")
         {
             SkipExchanges(q, all: s.Name == "except");
         }
-        else
+        else if (placement is null)
         {
             for (var r = 0; r < q.Workers; r++)
             {

@@ -124,8 +124,8 @@ behaviour, such as NULL collation and numeric↔string coercion.
   (equi, computed-key or non-equi) or `USING`.
 - Set operations: `UNION [ALL]`, `INTERSECT`, `EXCEPT`.
 - Subqueries: scalar, `[NOT] IN`, and `[NOT] EXISTS`, uncorrelated or
-  correlated with any query around them where an equality links the two, with
-  full three-valued `NOT IN`.
+  correlated with any query around them by any condition (`b.v = a.v`,
+  `b.v < a.v`), with full three-valued `NOT IN`.
 - `ORDER BY … LIMIT / OFFSET / FETCH` runs as an incremental TOP-K. `NULLS FIRST`
   and `NULLS LAST` are supported.
 - Window functions:
@@ -266,6 +266,7 @@ Configuration is all environment variables. The main ones:
 | `DBSPNET_OUTPUT_MODE` | incremental | `truncate` rewrites each view every batch |
 | `DBSPNET_BROADCAST_MAX_ROWS` | 1000 | broadcast dimensions this small in parallel joins; `off` disables |
 | `DBSPNET_BROADCAST_VIEWS` | none | views to broadcast as small dimensions too |
+| `DBSPNET_SUBQUERY_PAIRS` | spread | `gather` compares a correlated subquery without an equality on one worker |
 | `DBSPNET_INPUT_ORDER` | size | `spec` reads inputs in the spec's order instead of smallest first |
 | `DBSPNET_CLOCK_RESOLUTION_USECS` | 1000000 | granularity of the clock `NOW()` reads |
 | `DBSPNET_MEMORY_LIMIT_MIB` | GC limit | memory budget behind the pressure levels |

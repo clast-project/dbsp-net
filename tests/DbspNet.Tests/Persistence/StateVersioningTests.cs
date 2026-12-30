@@ -375,6 +375,28 @@ public sealed class StateVersioningTests : IDisposable
             Fingerprint(Q, tables: ["CREATE TABLE a (g INT NOT NULL, v INT NOT NULL LATENESS 6)"]));
     }
 
+    /// <summary>A join whose pairs are spread over the workers keeps other state; every other join is written as it was
+    /// before there was such a property.</summary>
+    [Fact]
+    public void AJoinsSpreadPairs_CountOnlyWhereTheyAreSpread()
+    {
+        static JoinPlan Join(string query) => Joins(Plan(query)).Single();
+        static IEnumerable<JoinPlan> Joins(LogicalPlan plan) => plan switch
+        {
+            JoinPlan j => Joins(j.Left).Concat(Joins(j.Right)).Prepend(j),
+            ProjectPlan p => Joins(p.Input),
+            FilterPlan f => Joins(f.Input),
+            _ => [],
+        };
+
+        var cross = Join("SELECT x.g FROM a x CROSS JOIN a y");
+        Assert.False(cross.Spread);
+        Assert.DoesNotContain("Spread", PlanFingerprint.Describe(cross), StringComparison.Ordinal);
+        Assert.NotEqual(PlanFingerprint.OfQuery(cross), PlanFingerprint.OfQuery(cross with { Spread = true }));
+        Assert.Contains("Spread=true", Fingerprinted("SELECT g FROM a x WHERE EXISTS (SELECT 1 FROM a y WHERE y.v < x.v)"), StringComparison.Ordinal);
+        static string Fingerprinted(string query) => PlanFingerprint.Describe(Plan(query));
+    }
+
     [Fact]
     public void ConstantsThatPrintAlike_AreDifferent()
     {

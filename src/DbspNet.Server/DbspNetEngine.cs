@@ -53,6 +53,7 @@ public sealed class DbspNetEngine
     private readonly CheckpointPolicy? _checkpointPolicy;
     private readonly long _broadcastMaxRows;
     private readonly IReadOnlyList<string> _broadcastViews;
+    private readonly bool _gatherSubqueryPairs;
     private readonly bool _inputsBySize;
 
     /// <summary>The parallel program of the last deploy, if it runs parallel (tests inspect its circuit).</summary>
@@ -90,10 +91,11 @@ public sealed class DbspNetEngine
     /// are read smallest first unless <paramref name="inputsBySize"/> is false, or, when it is null,
     /// <c>DBSPNET_INPUT_ORDER</c> is <c>spec</c> (<see cref="InputOrder"/>). <paramref name="broadcastViews"/>
     /// (or <c>DBSPNET_BROADCAST_VIEWS</c> when null) names views to broadcast as small dimensions too.
+    /// <paramref name="gatherSubqueryPairs"/> (or <c>DBSPNET_SUBQUERY_PAIRS=gather</c> when null) is <see cref="SubqueryPairs"/>.
     /// <paramref name="clock"/> is where <c>NOW()</c> comes from: by default the wall clock at
     /// <c>DBSPNET_CLOCK_RESOLUTION_USECS</c> (1 s when unset).</summary>
     public DbspNetEngine(int workers, CheckpointPolicy? checkpointPolicy = null, long? broadcastMaxRows = null, bool? inputsBySize = null,
-        IReadOnlyList<string>? broadcastViews = null, ProgramClock? clock = null)
+        IReadOnlyList<string>? broadcastViews = null, ProgramClock? clock = null, bool? gatherSubqueryPairs = null)
     {
         var settings = DbspNetSettings.Validate();
         _clock = clock ?? new ProgramClock(TimeProvider.System, settings.ClockResolutionMicros);
@@ -103,6 +105,7 @@ public sealed class DbspNetEngine
         _checkpointPolicy = checkpointPolicy;
         _broadcastMaxRows = broadcastMaxRows ?? settings.BroadcastMaxRows;
         _broadcastViews = broadcastViews ?? settings.BroadcastViews;
+        _gatherSubqueryPairs = gatherSubqueryPairs ?? settings.GatherSubqueryPairs;
         _inputsBySize = inputsBySize ?? settings.InputsBySize;
     }
 
@@ -234,9 +237,16 @@ public sealed class DbspNetEngine
                 (broadcast.Small().Any() ? string.Join(", ", broadcast.Small().Select(kv => $"{kv.Key}={kv.Value}")) : "(none)"));
         }
 
+        var gatherPairs = workers > 1
+            && await SubqueryPairs.ChooseAsync(_gatherSubqueryPairs, checkpoint, cancellationToken).ConfigureAwait(false);
         var compileOptions = broadcast is null
-            ? null
-            : new CompileOptions { BroadcastMaxRows = broadcast.MaxRows, RelationRowCounts = broadcast.RowCounts };
+            ? new CompileOptions { GatherSubqueryPairs = gatherPairs }
+            : new CompileOptions
+            {
+                BroadcastMaxRows = broadcast.MaxRows,
+                RelationRowCounts = broadcast.RowCounts,
+                GatherSubqueryPairs = gatherPairs,
+            };
         ParallelCompiledProgram? parallel = null;
         string? fallback = null;
         if (workers > 1
@@ -255,8 +265,9 @@ public sealed class DbspNetEngine
 
         if (parallel is null)
         {
-            // Serial: no broadcast, so nothing for a restore to repeat.
+            // Serial: nothing is broadcast or gathered, so nothing for a restore to repeat.
             checkpoint?.ProgramMetadata.Remove(BroadcastJoins.MetadataKey);
+            checkpoint?.ProgramMetadata.Remove(SubqueryPairs.MetadataKey);
         }
 
         if (fallback is not null)

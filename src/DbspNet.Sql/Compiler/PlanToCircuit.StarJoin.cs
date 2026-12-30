@@ -189,7 +189,7 @@ public static partial class PlanToCircuit
         var projects = false;
         if (IndexFusionMode.Enabled)
         {
-            (factIn, pre, projects) = CompileIndexInputCore(builder, input, ctx, nullKeyIndices: null);
+            (factIn, pre, projects, _) = CompileIndexInputCore(builder, input, ctx, nullKeyIndices: null);
         }
         else
         {

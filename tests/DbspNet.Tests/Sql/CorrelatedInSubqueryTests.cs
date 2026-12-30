@@ -86,29 +86,32 @@ public class CorrelatedInSubqueryTests
     }
 
     [Fact]
-    public void Resolver_NonEquiCorrelation_Rejected()
+    public void Resolver_NonEquiCorrelation_ComparesTheOuterValuesWithEveryRow()
     {
-        // u's rows would be needed for every k of t.
-        var ex = Assert.Throws<ResolveException>(() => Plan(
+        var plan = Plan(
             [
                 "CREATE TABLE t (id INT NOT NULL, k INT NOT NULL)",
                 "CREATE TABLE u (uid INT NOT NULL, k INT NOT NULL)",
             ],
-            "SELECT id FROM t WHERE id IN (SELECT uid FROM u WHERE u.k > t.k)"));
-        Assert.Contains("no equality", ex.Message);
+            "SELECT id FROM t WHERE id IN (SELECT uid FROM u WHERE u.k > t.k)");
+
+        // The value and t.k.
+        var semi = Assert.IsType<SemiJoinPlan>(Assert.IsType<ProjectPlan>(plan).Input);
+        Assert.Equal(2, semi.EquiKeys.Count);
+        Assert.Contains("Spread=true", PlanFingerprint.Describe(semi.Subquery), StringComparison.Ordinal);
     }
 
     [Fact]
-    public void Resolver_BareCorrelationWithoutEqui_Rejected()
+    public void Resolver_BareCorrelationWithoutEqui_ComparesTheOuterValuesWithEveryRow()
     {
         // An outer column in an expression that is no equality links nothing.
-        var ex = Assert.Throws<ResolveException>(() => Plan(
+        var plan = Plan(
             [
                 "CREATE TABLE t (id INT NOT NULL, k INT NOT NULL)",
                 "CREATE TABLE u (uid INT NOT NULL, n INT NOT NULL)",
             ],
-            "SELECT id FROM t WHERE id IN (SELECT uid FROM u WHERE u.n + t.k > 0)"));
-        Assert.Contains("no equality", ex.Message);
+            "SELECT id FROM t WHERE id IN (SELECT uid FROM u WHERE u.n + t.k > 0)");
+        Assert.Contains("Spread=true", PlanFingerprint.Describe(plan), StringComparison.Ordinal);
     }
 
     // ---------- End-to-end ----------
