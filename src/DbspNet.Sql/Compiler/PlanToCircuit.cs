@@ -3373,6 +3373,12 @@ public static partial class PlanToCircuit
         Schema rows) =>
         builder.Exchange(ExchangeFormats.Attach(builder, input, rows), static _ => 0);
 
+    // Whether a window operator holds its partitions as blocks. One that holds rows gets the block formats
+    // all the same: a snapshot of one that held blocks is in them. Asked outside the lambda that builds the
+    // operator: a context captured there is held by the operator's own lambdas, and through it every stream.
+    private static bool HoldsWindowBlocks(CompileContext ctx) =>
+        TraceBlocksMode.Window && ctx.Options.TraceFamily != TraceFamily.Spine;
+
     /// <summary>
     /// Records that the output of a gathered (unpartitioned) operator lives entirely on
     /// worker 0: equal rows are trivially co-located (shard-disjoint), and it is
@@ -3498,13 +3504,14 @@ public static partial class PlanToCircuit
         // The compact operator's state as blocks (docs/design-bounded-memory.md §5.12), on the same
         // terms as the rank operator's: a window kind, the flat family, and a PARTITION BY (a global
         // TOP-K's one partition is touched every tick on worker 0).
-        var chunkFormat = TraceBlocksMode.Window && ctx.Options.TraceFamily != TraceFamily.Spine && plan.PartitionKeys.Count > 0
+        var chunkFormat = plan.PartitionKeys.Count > 0
             ? TraceBlockFormats.Create(Schema.Empty, plan.Input.Schema)
             : null;
         var blockFormat = chunkFormat is null ? null : TraceBlockFormats.Create(SyntheticKeySchema(plan.PartitionKeys), plan.Input.Schema);
+        var holdBlocks = HoldsWindowBlocks(ctx);
         return MarkGathered(ctx, plan.PartitionKeys, Recorded(builder, ctx, () => builder.PartitionedTopK<StructuralRow, StructuralRow>(
             input, PartitionOf, order, sortKeyOnly, plan.Function, plan.Limit, null, codec,
-            orderKey, orderDescending, orderNullsFirst, chunkFormat, blockFormat), Z("trace.arrows", reshardPlace, codec)));
+            orderKey, orderDescending, orderNullsFirst, chunkFormat, blockFormat, holdBlocks), Z("trace.arrows", reshardPlace, codec)));
     }
 
     // ---- Rank-in-output (ROW_NUMBER / RANK / DENSE_RANK as an output column) ----
@@ -3596,15 +3603,16 @@ public static partial class PlanToCircuit
             reshardPlace = ReshardPlacement.OnWorker0;
         }
 
-        // DBSPNET_TRACE_BLOCKS=window: the partitions as blocks (docs/design-flat-trace-state.md §3.29).
+        // The partitions as blocks (docs/design-flat-trace-state.md §3.29).
         // Not a global rank: its one partition is touched every tick on worker 0, where reading it
         // out of the store costs more than the few references it would save.
-        var chunkFormat = TraceBlocksMode.Window && ctx.Options.TraceFamily != TraceFamily.Spine && plan.PartitionKeys.Count > 0
+        var chunkFormat = plan.PartitionKeys.Count > 0
             ? TraceBlockFormats.Create(Schema.Empty, plan.Input.Schema)
             : null;
         var blockFormat = chunkFormat is null ? null : TraceBlockFormats.Create(SyntheticKeySchema(plan.PartitionKeys), plan.Input.Schema);
+        var holdBlocks = HoldsWindowBlocks(ctx);
         return MarkGathered(ctx, plan.PartitionKeys, Recorded(builder, ctx, () => builder.PartitionedRank<StructuralRow>(
-            input, PartitionOf, order, sortKeyOnly, plan.Function, null, codec, chunkFormat, blockFormat), Z("trace.arrows", reshardPlace, codec)));
+            input, PartitionOf, order, sortKeyOnly, plan.Function, null, codec, chunkFormat, blockFormat, holdBlocks), Z("trace.arrows", reshardPlace, codec)));
     }
 
     // ---- Window aggregates (agg(x) OVER (PARTITION BY p [ORDER BY o RANGE …])) ----
@@ -3707,9 +3715,8 @@ public static partial class PlanToCircuit
         // Frontier GC drops rows inside partitions, which the chunked store does not do.
         var gc = frontier is not null && orderValueOf is not null && plan.Frame?.Preceding is not null && !descending;
         // A large partition's ordered chunks (§3.15, §3.18): no key, the row; small partitions stay managed.
-        var chunkFormat = TraceBlocksMode.Window && ctx.Options.TraceFamily != TraceFamily.Spine && !gc
-            ? TraceBlockFormats.Create(Schema.Empty, plan.Input.Schema)
-            : null;
+        var chunkFormat = gc ? null : TraceBlockFormats.Create(Schema.Empty, plan.Input.Schema);
+        var holdBlocks = HoldsWindowBlocks(ctx);
 
         return MarkGathered(ctx, plan.PartitionKeys, Recorded(builder, ctx, () => builder.PartitionedWindowAggregate<StructuralRow>(
             input,
@@ -3725,7 +3732,8 @@ public static partial class PlanToCircuit
             frontier: frontier,
             blockFormat: chunkFormat is null ? null : TraceBlockFormats.Create(SyntheticKeySchema(plan.PartitionKeys), plan.Input.Schema),
             chunkFormat: chunkFormat,
-            orderIsNull: orderIsNull), Z("trace.arrows", reshardPlace, codec)));
+            orderIsNull: orderIsNull,
+            holdBlocks: holdBlocks), Z("trace.arrows", reshardPlace, codec)));
     }
 
     /// <summary>
@@ -3854,7 +3862,7 @@ public static partial class PlanToCircuit
         // with the total order: the key's monotone value (bit-flipped for DESC), NULLs at the end
         // NULLS FIRST/LAST puts them. Only for integer and temporal first keys.
         Func<StructuralRow, long>? prefix = null;
-        if (TraceBlocksMode.Window && ctx.Options.TraceFamily != TraceFamily.Spine && plan.OrderKeys.Count > 0
+        if (plan.OrderKeys.Count > 0
             && plan.OrderKeys[0].Expression.Type is SqlIntegerType or SqlBigintType or SqlDateType or SqlTimeType or SqlTimestampType)
         {
             var first = ExpressionCompiler.CompileScalar(plan.OrderKeys[0].Expression);
@@ -3866,6 +3874,7 @@ public static partial class PlanToCircuit
         }
 
         var chunkFormat = prefix is null ? null : TraceBlockFormats.Create(Schema.Empty, plan.Input.Schema);
+        var holdBlocks = HoldsWindowBlocks(ctx);
         return MarkGathered(ctx, plan.PartitionKeys,
             Recorded(
                 builder,
@@ -3879,7 +3888,8 @@ public static partial class PlanToCircuit
                     codec,
                     chunkFormat,
                     chunkFormat is null ? null : prefix,
-                    chunkFormat is null ? null : TraceBlockFormats.Create(SyntheticKeySchema(plan.PartitionKeys), plan.Input.Schema)),
+                    chunkFormat is null ? null : TraceBlockFormats.Create(SyntheticKeySchema(plan.PartitionKeys), plan.Input.Schema),
+                    holdBlocks),
                 Z("trace.arrows", reshardPlace, codec)));
     }
 

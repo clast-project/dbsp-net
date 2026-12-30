@@ -719,6 +719,54 @@ replace = "if (_orderValueOf(row) > threshold)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WindowAggregateTests|FullyQualifiedName~DbspNet.Tests.Sql.LatenessSqlTests|FullyQualifiedName~DbspNet.Tests.Persistence.WindowAggregateSnapshotTests"
 expect  = "killed"
 
+[[mutant]]
+id      = "window-restore-ignores-the-store"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedWindowAggregateOp.cs"
+find    = "var rows = _store is null && await"
+replace = "var rows = _store is not null && await"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WindowStoreSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rank-restore-ignores-the-store"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedRankOp.cs"
+find    = "var rows = _store is null && await"
+replace = "var rows = _store is not null && await"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WindowStoreSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "offset-restore-ignores-the-store"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedOffsetOp.cs"
+find    = "var rows = _store is null && await"
+replace = "var rows = _store is not null && await"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WindowStoreSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ptopk-restore-ignores-the-store"
+file    = "src/DbspNet.Core/Operators/Stateful/PartitionedTopKCompactOp.cs"
+find    = "var rows = _store is null && await"
+replace = "var rows = _store is not null && await"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WindowStoreSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-holds-blocks-when-off"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "TraceBlocksMode.Window && ctx.Options.TraceFamily != TraceFamily.Spine;"
+replace = "ctx.Options.TraceFamily != TraceFamily.Spine;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WindowStoreSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "window-holds-blocks-in-the-spine-family"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "TraceBlocksMode.Window && ctx.Options.TraceFamily != TraceFamily.Spine;"
+replace = "TraceBlocksMode.Window;"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WindowStoreSwitchTests"
+expect  = "killed"
+
 
 # ---------------------------------------------------------------------------------------------
 # LATENESS, frontiers, temporal filters

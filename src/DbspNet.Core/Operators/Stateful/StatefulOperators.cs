@@ -205,7 +205,8 @@ public static class StatefulOperators
         bool orderDescending,
         bool orderNullsFirst,
         Blocks.ITraceBlockFormat? chunkFormat,
-        Blocks.ITraceBlockFormat? blockFormat)
+        Blocks.ITraceBlockFormat? blockFormat,
+        bool holdBlocks = true)
         where TRow : notnull
         where TKey : notnull
     {
@@ -228,7 +229,7 @@ public static class StatefulOperators
                 ? typeof(PartitionedTopKNarrowOp<TRow, StructuralRow>)
                 : typeof(PartitionedTopKOp<TRow, StructuralRow>);
             builder.AddRawOperator(new PartitionedTopKCompactOp<TRow, TKey>(
-                input, output, partitionOf, order, sortKeyOnly, function, limit, partitionComparer, snapshotCodec, chunkFormat, blockFormat)
+                input, output, partitionOf, order, sortKeyOnly, function, limit, partitionComparer, snapshotCodec, chunkFormat, blockFormat, holdBlocks)
             {
                 FingerprintAliasType = legacy,
             });
@@ -289,7 +290,8 @@ public static class StatefulOperators
         IEqualityComparer<TKey>? partitionComparer,
         IZSetTraceCodec<StructuralRow, Z64>? snapshotCodec,
         Blocks.ITraceBlockFormat? chunkFormat,
-        Blocks.ITraceBlockFormat? blockFormat)
+        Blocks.ITraceBlockFormat? blockFormat,
+        bool holdBlocks = true)
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(builder);
@@ -314,7 +316,7 @@ public static class StatefulOperators
 
         var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
         builder.AddRawOperator(new PartitionedRankOp<StructuralRow, StructuralRow, TKey>(
-            input, output, partitionOf, order, sortKeyOnly, function, Widen, partitionComparer, snapshotCodec, chunkFormat, blockFormat));
+            input, output, partitionOf, order, sortKeyOnly, function, Widen, partitionComparer, snapshotCodec, chunkFormat, blockFormat, holdBlocks));
         return output;
     }
 
@@ -407,7 +409,8 @@ public static class StatefulOperators
         IFrontier? frontier,
         Blocks.ITraceBlockFormat? blockFormat,
         Blocks.ITraceBlockFormat? chunkFormat = null,
-        Func<StructuralRow, bool>? orderIsNull = null)
+        Func<StructuralRow, bool>? orderIsNull = null,
+        bool holdBlocks = true)
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(builder);
@@ -443,7 +446,7 @@ public static class StatefulOperators
 
         return builder.AddPartitionedWindowAggregate<StructuralRow, StructuralRow, StructuralRow, TKey>(
             input, partitionOf, order, orderValueOf, preceding, descending,
-            aggregator, Widen, partitionComparer, snapshotCodec, frontier, blockFormat, chunkFormat, orderIsNull);
+            aggregator, Widen, partitionComparer, snapshotCodec, frontier, blockFormat, chunkFormat, orderIsNull, holdBlocks);
     }
 
     /// <summary>
@@ -492,7 +495,8 @@ public static class StatefulOperators
         IFrontier? frontier,
         Blocks.ITraceBlockFormat? blockFormat,
         Blocks.ITraceBlockFormat? chunkFormat,
-        Func<TInRow, bool>? orderIsNull = null)
+        Func<TInRow, bool>? orderIsNull = null,
+        bool holdBlocks = true)
         where TInRow : notnull
         where TAgg : notnull
         where TOutRow : notnull
@@ -508,7 +512,7 @@ public static class StatefulOperators
         var output = new Stream<ZSet<TOutRow, Z64>>(ZSet<TOutRow, Z64>.Empty);
         builder.AddRawOperator(new PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>(
             input, output, partitionOf, order, orderValueOf, preceding, descending,
-            aggregator, widen, partitionComparer, snapshotCodec, frontier, blockFormat, chunkFormat, orderIsNull));
+            aggregator, widen, partitionComparer, snapshotCodec, frontier, blockFormat, chunkFormat, orderIsNull, holdBlocks));
         return output;
     }
 
@@ -542,7 +546,8 @@ public static class StatefulOperators
         IZSetTraceCodec<StructuralRow, Z64>? snapshotCodec,
         Blocks.ITraceBlockFormat? chunkFormat,
         Func<StructuralRow, long>? orderPrefix,
-        Blocks.ITraceBlockFormat? coldFormat = null)
+        Blocks.ITraceBlockFormat? coldFormat = null,
+        bool holdBlocks = true)
         where TKey : notnull
     {
         ArgumentNullException.ThrowIfNull(builder);
@@ -574,7 +579,7 @@ public static class StatefulOperators
         ArgumentNullException.ThrowIfNull(input);
         var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
         builder.AddRawOperator(new PartitionedOffsetOp<StructuralRow, StructuralRow, TKey>(
-            input, output, partitionOf, order, specs, Widen, partitionComparer, snapshotCodec, chunkFormat, orderPrefix, coldFormat));
+            input, output, partitionOf, order, specs, Widen, partitionComparer, snapshotCodec, chunkFormat, orderPrefix, coldFormat, holdBlocks));
         return output;
     }
 

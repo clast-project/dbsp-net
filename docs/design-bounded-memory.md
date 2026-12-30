@@ -741,6 +741,10 @@ every row into a Z-set, which `RunFile.WriteZSetAsync` sorted by partition hash 
 - **Re-shard** (`IStoreSnapshot`) reads a worker's store files into a scratch store, takes its rows,
   and writes them in the old `trace.arrows` form at the new W. Restore reads either form, so
   snapshots from before this change still restore.
+- **Restore into an operator without a store** (blocks off, or the spine family, when they were on at
+  the checkpoint) reads the files the same way, through a scratch store, and keeps the rows. Until
+  2026-12-30 it looked only for `trace.arrows`, found none, and went on as if the operator had seen
+  no row (`WindowStoreSwitchTests`).
 - **Fallback:** without the runs layout, or without block formats, the operator writes its rows as
   before.
 

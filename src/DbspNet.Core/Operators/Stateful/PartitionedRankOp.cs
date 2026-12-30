@@ -122,7 +122,8 @@ internal sealed class PartitionedRankOp<TInRow, TOutRow, TKey> : IOperator, ISna
         IEqualityComparer<TKey>? partitionComparer = null,
         IZSetTraceCodec<TInRow, Z64>? snapshotCodec = null,
         Blocks.ITraceBlockFormat? chunkFormat = null,
-        Blocks.ITraceBlockFormat? blockFormat = null)
+        Blocks.ITraceBlockFormat? blockFormat = null,
+        bool holdBlocks = true)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(output);
@@ -156,7 +157,7 @@ internal sealed class PartitionedRankOp<TInRow, TOutRow, TKey> : IOperator, ISna
                 partial: null,
                 coldFormat: blockFormat,
                 keyOf: row => S(_partitionOf(As<TInRow>(row))));
-            _store = _newStore();
+            _store = holdBlocks ? _newStore() : null;
         }
 
         _storedOutputRows = _store is null ? Blocks.TraceBlocksMode.PromoteRows : int.MaxValue;
@@ -884,7 +885,8 @@ internal sealed class PartitionedRankOp<TInRow, TOutRow, TKey> : IOperator, ISna
         _lazy = null;
     }
 
-    // A store as this operator builds one (a scratch one, for a re-shard to read files into).
+    // A store as this operator builds one: its own, or a scratch one to read another's files into (a
+    // re-shard, or a restore without a store of its own).
     private readonly Func<Blocks.OrderedPartitionStore>? _newStore;
 
     async ValueTask<ZSet<StructuralRow, Z64>?> IStoreSnapshot.ReadStoreRowsAsync(ISnapshotReader reader, CancellationToken cancellationToken)
@@ -971,7 +973,12 @@ internal sealed class PartitionedRankOp<TInRow, TOutRow, TKey> : IOperator, ISna
             return;
         }
 
-        if (_snapshotCodec is IColdRowLoader<TInRow> coldLoader
+        // A store's files, for an operator that holds rows (blocks were on when it was saved).
+        var rows = _store is null && await ((IStoreSnapshot)this).ReadStoreRowsAsync(reader, cancellationToken).ConfigureAwait(false) is { } saved
+            ? (ZSet<TInRow, Z64>)(object)saved
+            : null;
+        if (rows is null
+            && _snapshotCodec is IColdRowLoader<TInRow> coldLoader
             && LazyPartitions<TKey, TInRow>.PartitionOrder(_partitionOf) is not null
             && await coldLoader.LoadColdAsync(reader, "trace.arrows", cancellationToken).ConfigureAwait(false) is { } cold)
         {
@@ -985,7 +992,7 @@ internal sealed class PartitionedRankOp<TInRow, TOutRow, TKey> : IOperator, ISna
         }
 
         _lazy = null;
-        var loaded = await _snapshotCodec.LoadAsync(reader, "trace.arrows", cancellationToken).ConfigureAwait(false);
+        var loaded = rows ?? await _snapshotCodec.LoadAsync(reader, "trace.arrows", cancellationToken).ConfigureAwait(false);
         _changes.Restored(loaded);
         _accum.Clear();
         _window.Clear();

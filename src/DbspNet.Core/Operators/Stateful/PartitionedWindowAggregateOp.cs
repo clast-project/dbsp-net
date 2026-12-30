@@ -126,7 +126,8 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
         IFrontier? frontier = null,
         Blocks.ITraceBlockFormat? blockFormat = null,
         Blocks.ITraceBlockFormat? chunkFormat = null,
-        Func<TInRow, bool>? orderIsNull = null)
+        Func<TInRow, bool>? orderIsNull = null,
+        bool holdBlocks = true)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(output);
@@ -173,7 +174,7 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
                 chunkRows: Blocks.TraceBlocksMode.ChunkRows,
                 coldFormat: blockFormat,
                 keyOf: row => S(_partitionOf(As<TInRow>(row))));
-            _store = _newStore(); // small partitions' record as blocks, when keys encode (§3.22)
+            _store = holdBlocks ? _newStore() : null; // small partitions' record as blocks, when keys encode (§3.22)
         }
     }
 
@@ -1032,7 +1033,8 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
         _lazy = null;
     }
 
-    // A store as this operator builds one (a scratch one, for a re-shard to read files into).
+    // A store as this operator builds one: its own, or a scratch one to read another's files into (a
+    // re-shard, or a restore without a store of its own).
     private readonly Func<Blocks.OrderedPartitionStore>? _newStore;
 
     async ValueTask<ZSet<StructuralRow, Z64>?> IStoreSnapshot.ReadStoreRowsAsync(ISnapshotReader reader, CancellationToken cancellationToken)
@@ -1117,7 +1119,12 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
         }
 
         var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        if (_snapshotCodec is IColdRowLoader<TInRow> coldLoader
+        // A store's files, for an operator that holds rows (blocks were on when it was saved).
+        var rows = _store is null && await ((IStoreSnapshot)this).ReadStoreRowsAsync(reader, cancellationToken).ConfigureAwait(false) is { } saved
+            ? (ZSet<TInRow, Z64>)(object)saved
+            : null;
+        if (rows is null
+            && _snapshotCodec is IColdRowLoader<TInRow> coldLoader
             && LazyPartitions<TKey, TInRow>.PartitionOrder(_partitionOf) is not null
             && await coldLoader.LoadColdAsync(reader, "trace.arrows", cancellationToken).ConfigureAwait(false) is { } cold)
         {
@@ -1130,7 +1137,7 @@ internal sealed class PartitionedWindowAggregateOp<TInRow, TAgg, TOutRow, TKey>
         }
 
         _lazy = null;
-        var loaded = await _snapshotCodec.LoadAsync(reader, "trace.arrows", cancellationToken).ConfigureAwait(false);
+        var loaded = rows ?? await _snapshotCodec.LoadAsync(reader, "trace.arrows", cancellationToken).ConfigureAwait(false);
         _changes.Restored(loaded);
         var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
         _accum.Clear();
