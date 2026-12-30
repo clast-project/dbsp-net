@@ -15,6 +15,10 @@ internal interface IExchangeRowFormat
     /// <summary>A hash of the layout's id (<see cref="ITraceBlockFormat.Id"/>). Every frame carries it.</summary>
     ulong Fingerprint { get; }
 
+    /// <summary>Everything two ends must have the same to read each other's rows, as text (docs/design-distributed.md, D13). A
+    /// decimal's scale is in it, which the fingerprint and the frames leave out.</summary>
+    string Description { get; }
+
     /// <summary>The layout for a set of these rows held as blocks: a spilled bucket is rebuilt in it.</summary>
     ITraceBlockFormat Blocks { get; }
 

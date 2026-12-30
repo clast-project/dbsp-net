@@ -122,6 +122,7 @@ public static partial class PlanToCircuit
         ArgumentNullException.ThrowIfNull(shape);
         compiled = null;
         options ??= CompileOptions.Default;
+        CompileSettings.RequireComparable(shape, options);
 
         var (tables, temporalFrontierSpecs) = CollectScans(plan);
 
@@ -214,6 +215,10 @@ public static partial class PlanToCircuit
             });
             circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
             circuit.PlanFingerprint = PlanFingerprint.OfQuery(plan);
+            if (shape.Cluster is not null)
+            {
+                circuit.BuildSettings = CompileSettings.InForce(options);
+            }
         }
         finally
         {
@@ -866,6 +871,7 @@ public static partial class PlanToCircuit
         ArgumentNullException.ThrowIfNull(shape);
         compiled = null;
         options ??= CompileOptions.Default;
+        CompileSettings.RequireComparable(shape, options);
         var codec = StructuralRowCodec.Instance;
 
         // Dead-view elimination (identical to CompileProgram): only compile views
@@ -1108,6 +1114,10 @@ public static partial class PlanToCircuit
             });
             circuit.PartitionFingerprint = StablePartitionHash.Fingerprint;
             circuit.PlanFingerprint = PlanFingerprint.OfProgram(tables, prepared, errorViewOutput);
+            if (shape.Cluster is not null)
+            {
+                circuit.BuildSettings = CompileSettings.InForce(options);
+            }
         }
         finally
         {

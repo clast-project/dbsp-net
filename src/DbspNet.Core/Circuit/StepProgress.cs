@@ -147,7 +147,9 @@ internal sealed class WorkerProgress
     /// <summary>About to wait at <paramref name="point"/> (before arriving at it).</summary>
     internal void EnterWait(WorkerState state, WaitPoint point) => EnterWait(state, point, point.Phase);
 
-    private void EnterWait(WorkerState state, WaitPoint point, long phase)
+    /// <summary>As <see cref="EnterWait(WorkerState, WaitPoint)"/>, for a wait that may be over already: with the phase it
+    /// is live in, it is then never read as live.</summary>
+    internal void EnterWait(WorkerState state, WaitPoint point, long phase)
     {
         Interlocked.Increment(ref _version); // odd: changing
         _phase = phase;

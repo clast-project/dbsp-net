@@ -1,0 +1,103 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Buffers.Binary;
+using DbspNet.Core.IO;
+
+namespace DbspNet.Core.Circuit;
+
+/// <summary>
+/// What a message between two groups of workers is, whatever it carries (docs/design-distributed.md, D3 and D14). A frame
+/// (<see cref="ExchangeFrames"/>) names none of this. It is enough to put messages back in order, and to tell a duplicate, a
+/// missing one, and one of an earlier tick or an earlier life of the cluster.
+/// </summary>
+/// <param name="Incarnation">Which life of the cluster it belongs to.</param>
+/// <param name="Tick">The tick it was sent in.</param>
+/// <param name="Exchange">The exchange's position in the build.</param>
+/// <param name="Source">The sending worker's global id.</param>
+/// <param name="Destination">The receiving worker's global id, or <see cref="WholeGroup"/>.</param>
+/// <param name="Position">How many messages the source sent this group before it, in this tick and exchange. A
+/// completion's is therefore the number of messages it follows.</param>
+/// <param name="Completes">It is the source's completion. The frame says so too, but the header has a checksum that is cheap
+/// to check when the message arrives: taken for a batch, a completion would leave its worker waiting for ever.</param>
+internal readonly record struct GroupMessage(
+    long Incarnation, long Tick, int Exchange, int Source, int Destination, int Position, bool Completes)
+{
+    /// <summary>The destination of a broadcast: every worker of the group it was sent to.</summary>
+    public const int WholeGroup = -1;
+
+    /// <summary>The length of <see cref="Write"/>'s bytes.</summary>
+    public const int Bytes = 56;
+
+    private const uint Magic = 0x4D584244; // "DBXM"
+    private const uint Version = 1;
+
+    /// <summary>Little-endian: magic, version, incarnation, tick, exchange, source, destination, position, completes (int64: 0 or 1), and
+    /// the <see cref="ContentChecksum"/> of all that.</summary>
+    public void Write(Span<byte> to)
+    {
+        BinaryPrimitives.WriteUInt32LittleEndian(to, Magic);
+        BinaryPrimitives.WriteUInt32LittleEndian(to[4..], Version);
+        BinaryPrimitives.WriteInt64LittleEndian(to[8..], Incarnation);
+        BinaryPrimitives.WriteInt64LittleEndian(to[16..], Tick);
+        BinaryPrimitives.WriteInt32LittleEndian(to[24..], Exchange);
+        BinaryPrimitives.WriteInt32LittleEndian(to[28..], Source);
+        BinaryPrimitives.WriteInt32LittleEndian(to[32..], Destination);
+        BinaryPrimitives.WriteInt32LittleEndian(to[36..], Position);
+        BinaryPrimitives.WriteInt64LittleEndian(to[40..], Completes ? 1 : 0);
+        BinaryPrimitives.WriteUInt64LittleEndian(to[48..], ContentChecksum.Of(to[..48]));
+    }
+
+    /// <summary>What <see cref="Write"/> wrote; anything else throws <see cref="InvalidDataException"/>.</summary>
+    public static GroupMessage Read(ReadOnlySpan<byte> from)
+    {
+        if (from.Length < Bytes || BinaryPrimitives.ReadUInt32LittleEndian(from) != Magic)
+        {
+            throw new InvalidDataException("a message between groups does not start as one");
+        }
+
+        if (BinaryPrimitives.ReadUInt32LittleEndian(from[4..]) is var version && version != Version)
+        {
+            throw new InvalidDataException($"a message between groups is of version {version}; this engine reads {Version}");
+        }
+
+        if (BinaryPrimitives.ReadUInt64LittleEndian(from[48..]) != ContentChecksum.Of(from[..48]))
+        {
+            throw new InvalidDataException("the checksum of a message between groups does not match its header");
+        }
+
+        if (BinaryPrimitives.ReadInt64LittleEndian(from[40..]) is var completes && completes is not (0 or 1))
+        {
+            throw new InvalidDataException($"a message between groups says {completes} where 0 or 1 is whether it completes its source");
+        }
+
+        return new GroupMessage(
+            BinaryPrimitives.ReadInt64LittleEndian(from[8..]),
+            BinaryPrimitives.ReadInt64LittleEndian(from[16..]),
+            BinaryPrimitives.ReadInt32LittleEndian(from[24..]),
+            BinaryPrimitives.ReadInt32LittleEndian(from[28..]),
+            BinaryPrimitives.ReadInt32LittleEndian(from[32..]),
+            BinaryPrimitives.ReadInt32LittleEndian(from[36..]),
+            completes == 1);
+    }
+}
+
+/// <summary>
+/// One group's end of what joins the groups of a cluster (docs/design-distributed.md, D3). Messages from one group to
+/// another that one thread sends arrive in the order it sent them, once each, or the transport says that it failed.
+/// </summary>
+/// <remarks>Disposing it, from any thread, ends a <see cref="Receive"/> that waits and lets go of whatever has not been
+/// received.</remarks>
+internal interface IGroupTransport : IDisposable
+{
+    /// <summary>Which life of the cluster this end belongs to. A program that is rebuilt gets another.</summary>
+    long Incarnation { get; }
+
+    /// <summary>Send <paramref name="frame"/> to <paramref name="group"/>. Its bytes are only read during the call, so the same
+    /// frame can go to several groups. From any worker's thread; it must not wait until the other group's workers
+    /// receive (D5).</summary>
+    void Send(int group, in GroupMessage message, ReadOnlyMemory<byte> frame);
+
+    /// <summary>The next message for this group, waiting for one; false once this end is disposed. One thread calls it. The
+    /// frame belongs to the caller.</summary>
+    bool Receive(out GroupMessage message, out ExchangeFrame frame);
+}

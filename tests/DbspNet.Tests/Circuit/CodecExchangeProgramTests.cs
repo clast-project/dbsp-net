@@ -21,7 +21,7 @@ public class CodecExchangeProgramTests
 {
     private const long Sec = 1_000_000;
 
-    private static readonly string[] Sql =
+    internal static readonly string[] Sql =
     [
         "CREATE TABLE f (id INT NOT NULL, a INT, s VARCHAR, amt BIGINT NOT NULL, r DOUBLE)",
         "CREATE TABLE lk (a INT NOT NULL, cp VARCHAR)",
@@ -72,7 +72,7 @@ public class CodecExchangeProgramTests
         "CREATE VIEW recent AS SELECT v, COUNT(*) AS n FROM n WHERE ts > NOW() - INTERVAL '6' SECOND GROUP BY v",
     ];
 
-    private static readonly string[] Views =
+    internal static readonly string[] Views =
         [.. Sql.Where(s => s.StartsWith("CREATE VIEW", StringComparison.Ordinal)).Select(s => s.Split(' ')[2])];
 
     /// <summary>How a program is compiled; between them they build every exchange.</summary>
@@ -104,7 +104,7 @@ public class CodecExchangeProgramTests
         }
     }
 
-    private static IDisposable? Spill(Layout layout) => layout switch
+    internal static IDisposable? Spill(Layout layout) => layout switch
     {
         Layout.Spilled => SpillSettings.UseStepSpill(0, 2),
         Layout.SomeSpilled => SpillSettings.UseStepSpill(8, 4096),
@@ -115,6 +115,11 @@ public class CodecExchangeProgramTests
     private static ParallelCompiledProgram Compile(Layout layout, int workers, IExchangeFactory? exchanges)
     {
         var shape = ExecutionShape.SingleProcess(workers);
+        return Compile(layout, exchanges is null ? shape : shape.WithExchanges(() => exchanges));
+    }
+
+    internal static ParallelCompiledProgram Compile(Layout layout, ExecutionShape shape)
+    {
         var options = layout switch
         {
             Layout.FusedJoins => new CompileOptions { CoalesceJoinExchange = true },
@@ -131,7 +136,7 @@ public class CodecExchangeProgramTests
             RangeRankMode.MinRows = 20;
             ExchangeFusionMode.Enabled = PlainExchangeFusionMode.Enabled = layout is not (Layout.Unfused or Layout.SomeSpilledUnfused);
             Assert.True(SqlProgram.TryCompileParallel(
-                Sql, new HashSet<string>(Views, StringComparer.Ordinal), exchanges is null ? shape : shape.WithExchanges(() => exchanges),
+                Sql, new HashSet<string>(Views, StringComparer.Ordinal), shape,
                 out var program, ArrowSqlSnapshotCodecs.Instance, options));
             return program!;
         }
@@ -170,6 +175,15 @@ public class CodecExchangeProgramTests
     // leaves negative weights until tick 7 inserts them. LATENESS takes no deletes.
     private static void Step(ParallelCompiledProgram p, int tick)
     {
+        p.AdvanceClock(Clock(tick));
+        PushTick(p, tick);
+        p.Step();
+    }
+
+    internal static long Clock(int tick) => 2 * tick * Sec;
+
+    internal static void PushTick(ParallelCompiledProgram p, int tick)
+    {
         void Push(IEnumerable<(string Table, object?[] Row)> rows, bool insert)
         {
             foreach (var (table, row) in rows)
@@ -185,7 +199,6 @@ public class CodecExchangeProgramTests
             }
         }
 
-        p.AdvanceClock(2 * tick * Sec);
         Push(Rows(tick), insert: true);
         if (tick >= 2)
         {
@@ -196,11 +209,9 @@ public class CodecExchangeProgramTests
         {
             Push(Rows(100).Where(r => r.Table != "e").Take(10), insert: tick == 7);
         }
-
-        p.Step();
     }
 
-    private static IEnumerable<string> Lines(IEnumerable<KeyValuePair<StructuralRow, Z64>> rows, int width) =>
+    internal static IEnumerable<string> Lines(IEnumerable<KeyValuePair<StructuralRow, Z64>> rows, int width) =>
         rows.Select(kv => string.Join("|", Enumerable.Range(0, width).Select(i =>
             kv.Key[i] switch { null => "<null>", double d => "d" + BitConverter.DoubleToInt64Bits(d), var v => FormattableString.Invariant($"{v}") })) + " x" + kv.Value.Value);
 

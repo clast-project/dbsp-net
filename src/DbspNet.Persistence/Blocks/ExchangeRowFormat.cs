@@ -67,6 +67,9 @@ internal sealed class ExchangeRowFormat : IExchangeRowFormat
 
     public ulong Fingerprint { get; }
 
+    public string Description =>
+        _scales.Any(static s => s != 0) ? $"{_schema.Id}, decimal scales {string.Join(",", _scales)}" : _schema.Id;
+
     // A decimal cell holds a mantissa and not its scale, so two scales are two values. Two precisions are not.
     public bool SameLayout(IExchangeRowFormat other) =>
         other is ExchangeRowFormat f && _schema.SameLayout(f._schema) && _scales.AsSpan().SequenceEqual(f._scales);

@@ -40,9 +40,10 @@ public sealed class ShardedInputHandle<TKey, TWeight>
     /// <summary>The workers in this process: how many threads to split a large input over.</summary>
     internal int LocalWorkers => _shape.LocalWorkers;
 
-    /// <summary>Throw unless this process hosts every worker. An input that checks its rows first asks before it does:
-    /// a row the check rejects never reaches <see cref="Push"/>.</summary>
-    internal void RequireWhole() => _shape.RequireWhole("push an input");
+    /// <summary>Throw unless every worker gets its rows: here, or in another group of the cluster, which is given the same push
+    /// and queues its own share. An input that checks its rows first asks before it does: a row the check rejects
+    /// never reaches <see cref="Push"/>.</summary>
+    internal void RequireReachable() => _shape.RequireReachable("push an input");
 
     /// <summary>Drop every value queued on any replica since the last step
     /// (<see cref="InputHandle{T}.Discard"/>).</summary>
@@ -61,7 +62,7 @@ public sealed class ShardedInputHandle<TKey, TWeight>
     public void Push(ZSet<TKey, TWeight> delta)
     {
         ArgumentNullException.ThrowIfNull(delta);
-        RequireWhole();
+        RequireReachable();
         var workers = _shape.Workers;
         if (workers == 1)
         {
@@ -74,25 +75,25 @@ public sealed class ShardedInputHandle<TKey, TWeight>
         // resize on the heavy bucket, which is what growing from empty already
         // paid on every bucket.
         var perBucket = (delta.Count / workers) + 1;
-        var buckets = new ZSetBuilder<TKey, TWeight>[workers];
-        for (var j = 0; j < workers; j++)
+        var buckets = new ZSetBuilder<TKey, TWeight>?[workers]; // null: another group queues that worker's rows
+        for (var i = 0; i < _shards.Length; i++)
         {
-            buckets[j] = new ZSetBuilder<TKey, TWeight>(perBucket);
+            buckets[_shape.GlobalId(i)] = new ZSetBuilder<TKey, TWeight>(perBucket);
         }
 
         foreach (var (key, weight) in delta)
         {
             // Non-negative modulo: partition() may return a negative hash.
             var j = ((_partition(key) % workers) + workers) % workers;
-            buckets[j].Add(key, weight);
+            buckets[j]?.Add(key, weight);
         }
 
-        for (var j = 0; j < workers; j++)
+        for (var i = 0; i < _shards.Length; i++)
         {
-            var shard = buckets[j].Build();
+            var shard = buckets[_shape.GlobalId(i)]!.Build();
             if (!shard.IsEmpty)
             {
-                _shards[j].Push(shard);
+                _shards[i].Push(shard);
             }
         }
     }
@@ -118,7 +119,7 @@ public sealed class ShardedInputHandle<TKey, TWeight>
             throw new ArgumentOutOfRangeException(nameof(count));
         }
 
-        RequireWhole();
+        RequireReachable();
         var workers = _shape.Workers;
         if (workers == 1 || count < ParallelSplitThreshold)
         {
@@ -146,8 +147,9 @@ public sealed class ShardedInputHandle<TKey, TWeight>
             });
 
         var perBucket = (count / workers) + 1;
-        Parallel.For(0, workers, options, j =>
+        Parallel.For(0, _shards.Length, options, local =>
         {
+            var j = _shape.GlobalId(local);
             var b = new ZSetBuilder<TKey, TWeight>(perBucket);
             for (var i = 0; i < count; i++)
             {
@@ -160,7 +162,7 @@ public sealed class ShardedInputHandle<TKey, TWeight>
             var shard = b.Build();
             if (!shard.IsEmpty)
             {
-                _shards[j].Push(shard);
+                _shards[local].Push(shard);
             }
         });
     }

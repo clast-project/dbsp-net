@@ -43,11 +43,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Each suite in two parts whose filters complement each other. ClusterProgramTests and CodecExchangeProgramTests run a
+        # 26-view program twice in each case, which takes minutes under forced spill: with them, a suite took 90 minutes.
+        # min-seconds: a part under it means the env did not apply.
         include:
           - suite: forced
             pressure: ""
+            tests: "FullyQualifiedName!~.ClusterProgramTests.&FullyQualifiedName!~.CodecExchangeProgramTests."
+            min-seconds: 540
+          - suite: forced-programs
+            pressure: ""
+            tests: "(FullyQualifiedName~.ClusterProgramTests.|FullyQualifiedName~.CodecExchangeProgramTests.)"
+            min-seconds: 120
           - suite: forced-critical
             pressure: critical
+            tests: "FullyQualifiedName!~.ClusterProgramTests.&FullyQualifiedName!~.CodecExchangeProgramTests."
+            min-seconds: 540
+          - suite: forced-critical-programs
+            pressure: critical
+            tests: "(FullyQualifiedName~.ClusterProgramTests.|FullyQualifiedName~.CodecExchangeProgramTests.)"
+            min-seconds: 120
     env:
       DBSPNET_RUN_SPAN_BLOCK_BYTES: "8192"
       DBSPNET_RUN_SPAN_BLOCK_ENTRIES: "16"
@@ -65,7 +80,7 @@ jobs:
       # takes ~1,200 s on some runners and ~715 s on faster ones (PR #16, 2026-12-02; it was
       # ~21–24 min on the first runs, 2026-11-30). A forced run under this floor means the env
       # did not apply.
-      MIN_FORCED_SECONDS: "540"
+      MIN_FORCED_SECONDS: ${{ matrix.min-seconds }}
     steps:
       - uses: actions/checkout@v7
 
@@ -104,7 +119,7 @@ jobs:
           start=$(date +%s)
           status=0
           timeout --kill-after=1m 90m \
-            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Flaky!~#" \
+            dotnet test tests/DbspNet.Tests -c Release --no-build --filter "Flaky!~#&${{ matrix.tests }}" \
             --logger "trx;LogFileName=results.trx" \
             --results-directory TestResults || status=$?
           echo "$status" > TestResults/test-exit-code.txt
@@ -290,14 +305,14 @@ jobs:
   # (#48, #50, #52) and the weight-order gate (#57) took it to ~63 and past its limit (#53, #54).
   # Shard 1 runs every theory the others don't name, so a new one always runs somewhere.
   random-programs:
-    name: random-programs (${{ matrix.arch }}, ${{ matrix.shard }}/4)
+    name: random-programs (${{ matrix.arch }}, ${{ matrix.shard }}/5)
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         arch: [x64, arm64]
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
     env:
       DBSPNET_RANDOM_PROGRAMS: "4000"
       DBSPNET_RANDOM_SEED: ${{ github.run_id }}
@@ -321,7 +336,7 @@ jobs:
       - name: Test (random programs)
         run: |
           case "${{ matrix.shard }}" in
-            1) theories="FullyQualifiedName!~.DataErrors_&FullyQualifiedName!~.WeightArithmetic_&FullyQualifiedName!~.IngestErrors_&FullyQualifiedName!~.IngestStreams_"
+            1) theories="FullyQualifiedName!~.DataErrors_&FullyQualifiedName!~.WeightArithmetic_&FullyQualifiedName!~.IngestErrors_&FullyQualifiedName!~.IngestStreams_&FullyQualifiedName!~.ClusterRandomProgramTests."
                what="the engine, DuckDB, runner and checkpoint-chaos oracles" ;;
             2) theories="FullyQualifiedName~.DataErrors_|FullyQualifiedName~.WeightArithmetic_"
                what="the data-error and weight-order gates" ;;
@@ -329,9 +344,11 @@ jobs:
                what="ingest errors, rejected" ;;
             4) theories="FullyQualifiedName~.IngestErrors_AreQuarantined_|FullyQualifiedName~.IngestErrors_ThePrSeed|FullyQualifiedName~.IngestStreams_"
                what="ingest errors, quarantined" ;;
+            5) theories="FullyQualifiedName~.ClusterRandomProgramTests."
+               what="the simulated cluster" ;;
             *) echo "::error::no theories for shard ${{ matrix.shard }}"; exit 1 ;;
           esac
-          echo "### random programs (${{ matrix.arch }}, shard ${{ matrix.shard }}/4: $what): seed $DBSPNET_RANDOM_SEED, $DBSPNET_RANDOM_PROGRAMS per family and stream mode (DuckDB reference: the same; checkpoint chaos: a quarter, runners an eighth)" >> "$GITHUB_STEP_SUMMARY"
+          echo "### random programs (${{ matrix.arch }}, shard ${{ matrix.shard }}/5: $what): seed $DBSPNET_RANDOM_SEED, $DBSPNET_RANDOM_PROGRAMS per family and stream mode (DuckDB reference: the same; checkpoint chaos and the simulated cluster: a quarter, runners an eighth)" >> "$GITHUB_STEP_SUMMARY"
           mkdir -p TestResults
           status=0
           timeout --kill-after=1m 40m \
@@ -713,6 +730,6 @@ jobs:
             [ -d "$d" ] || continue
             d=${d%/}
             label=${d#results/}
-            dirs+=("${label#nightly-}=$d")  # forced, forced-critical, exchange-codec, random-programs-<arch>-shard<k>, corruption-<arch>, crash-loops-<arch>-shard<k>, sqllogictest-<arch>, quarantined-<arch>
+            dirs+=("${label#nightly-}=$d")  # forced[-critical][-programs], exchange-codec, random-programs-<arch>-shard<k>, corruption-<arch>, crash-loops-<arch>-shard<k>, sqllogictest-<arch>, quarantined-<arch>
           done
           python3 scripts/ci/report_test_failures.py --file-issues "${dirs[@]}"

@@ -1,0 +1,115 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using DbspNet.Core.Circuit;
+using DbspNet.Core.Configuration;
+using Xunit.Abstractions;
+
+namespace DbspNet.Tests.EndToEnd.RandomPrograms;
+
+/// <summary>
+/// The random programs in the groups of a simulated cluster (docs/design-distributed.md, D14): each must equal the serial program,
+/// which must equal the batch oracle, after every tick (<see cref="ProgramOracle"/>). The seed picks the worker count, which
+/// workers share a group, and for half of the programs an order of its own in which each worker hears its sources. The
+/// nightly runs a quarter as many programs as of the plain oracle.
+/// </summary>
+[Trait("Category", "RandomPrograms")]
+public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
+{
+    private const int PrPrograms = 15;
+
+    public static TheoryData<string, bool> Families()
+    {
+        var data = new TheoryData<string, bool>();
+        foreach (var f in TypeFamily.All.Concat(TypeFamily.Edge).Concat(TypeFamily.Ingest).Select(f => f.Name).Distinct())
+        {
+            data.Add(f, false);
+            data.Add(f, true);
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(Families))]
+    public void AClusterEqualsTheSerialProgram(string family, bool signedStream)
+    {
+        var f = TypeFamily.ByName(family);
+        var ingest = TypeFamily.Ingest.Contains(f);
+        var settings = DbspNetSettings.Current;
+        var count = settings.RandomPrograms is { } n ? Math.Max(1, n / 4) : PrPrograms;
+        var baseSeed = settings.RandomSeed ?? RandomProgramTests.PrSeed;
+        var coverage = new Coverage();
+        var failures = new ConcurrentBag<(long Seed, string Message)>();
+        var sw = Stopwatch.StartNew();
+        var quarantine = ingest && DbspNet.Sql.Compiler.IngestErrorPolicyMode.Current == DbspNet.Sql.Compiler.IngestErrorPolicy.Quarantine;
+        RandomProgram Program(long seed) => RandomProgram.Generate(f, seed, signedStream, ingest, quarantine);
+
+        // Each cluster has a dozen threads, which mostly wait for each other.
+        Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) }, i =>
+        {
+            var seed = baseSeed + i;
+            var cluster = Cluster(seed, family);
+            try
+            {
+                var o = ProgramOracle.Run(Program(seed), cluster.Placement.Workers, cluster: cluster);
+                coverage.Record(o);
+                coverage.Add($"groups: {cluster.Placement.Groups}");
+                if (o.Diverged)
+                {
+                    failures.Add((seed, o.Divergence!));
+                }
+            }
+            catch (Exception ex)
+            {
+                failures.Add((seed, $"the program did not run: {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}"));
+            }
+        });
+
+        output.WriteLine($"{family} (signed: {signedStream}, cluster): {count} programs from seed {baseSeed} in {sw.Elapsed.TotalSeconds:F1} s");
+        output.WriteLine(coverage.ToString());
+        if (failures.IsEmpty)
+        {
+            return;
+        }
+
+        var (first, message) = failures.OrderBy(x => x.Seed).First();
+        var failing = Cluster(first, family);
+        var shrunk = ProgramOracle.Shrink(Program(first), p => ProgramOracle.Run(p, failing.Placement.Workers, cluster: failing).Diverged);
+        Assert.Fail(
+            $"random program seed {first} ({family}, signed: {signedStream}, groups {failing.Placement}) diverged; "
+            + $"{failures.Count} of {count} programs failed (seeds {string.Join(", ", failures.Select(x => x.Seed).Order().Take(10))}).\n"
+            + $"Replay: DBSPNET_RANDOM_SEED={first} DBSPNET_RANDOM_PROGRAMS=1 dotnet test tests/DbspNet.Tests "
+            + $"--filter \"FullyQualifiedName~{nameof(ClusterRandomProgramTests)}\"\n"
+            + message + "\nShrunk program:\n" + shrunk.Describe());
+    }
+
+    /// <summary>The seeds reach what they should: every number of groups, uneven ones, and both orders.</summary>
+    [Fact]
+    public void TheSeeds_ReachEveryKindOfPlacement()
+    {
+        var clusters = Enumerable.Range(0, 200).Select(i => Cluster(RandomProgramTests.PrSeed + i, "int")).ToList();
+        Assert.Equal([1, 2, 3, 4], clusters.Select(c => c.Placement.Groups).Distinct().Order());
+        Assert.Contains(clusters, c => c.Placement is { Groups: 2, Workers: 4 } p && p.WorkersOf(0).Length != 2);
+        Assert.Contains(clusters, c => c.Placement.WorkersOf(0) is [1, ..]);
+        Assert.InRange(clusters.Count(c => c.Order is not null), 60, 140);
+    }
+
+    private static (ClusterPlacement Placement, Func<long, int, int, int[]>? Order) Cluster(long seed, string family)
+    {
+        var workers = RandomProgramTests.Workers(seed);
+        var mixed = unchecked((int)(family.Aggregate(seed * 31, static (h, c) => (h * 31) + c) >> 3)); // the same in every process
+        var rng = new Random(mixed);
+        var of = Enumerable.Range(0, workers).Select(_ => rng.Next(workers)).ToArray();
+        var groups = Enumerable.Range(0, workers).GroupBy(w => of[w]).Select(g => g.ToArray()).ToArray();
+        rng.Shuffle(groups);
+        var order = rng.Next(2) == 0 ? null : new Func<long, int, int, int[]>((tick, exchange, worker) =>
+        {
+            var sources = Enumerable.Range(0, workers).ToArray();
+            new Random(unchecked(mixed + ((int)tick * 7919) + (exchange * 104_729) + worker)).Shuffle(sources);
+            return sources;
+        });
+        return (new ClusterPlacement(groups), order);
+    }
+}

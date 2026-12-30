@@ -8,6 +8,7 @@ using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
+using DbspNet.Tests.Circuit;
 using RecordBatch = Apache.Arrow.RecordBatch;
 using Schema = DbspNet.Sql.Plan.Schema;
 
@@ -77,6 +78,56 @@ internal sealed class ParallelProgramEngine(ParallelCompiledProgram program) : I
     public SortedDictionary<string, long> Errors() => Cells.Canonical(program.Outputs[ErrorView.Name].CurrentView);
 
     public void Dispose() => program.Dispose();
+}
+
+/// <summary>The data-parallel program compile in the groups of a simulated cluster (docs/design-distributed.md, D14). A push
+/// goes to every group, which must all take it, or all reject it alike.</summary>
+internal sealed class ClusterProgramEngine(SimulatedCluster cluster) : IProgramEngine
+{
+    public string Label => $"cluster program {cluster.Placement}";
+
+    public SimulatedCluster Cluster => cluster;
+
+    public bool HasTable(string table) => cluster.Programs[0].Inputs.ContainsKey(table);
+
+    public void Push(string table, IReadOnlyList<(object?[] Row, long Weight)> changes) => ToAll(p => p.Table(table).Push(changes));
+
+    public void PushArrow(string table, RecordBatch batch, long[] weights) => ToAll(p => p.Table(table).PushArrow(batch, weights));
+
+    private void ToAll(Action<ParallelCompiledProgram> push)
+    {
+        var said = new List<Exception?>();
+        foreach (var p in cluster.Programs)
+        {
+            try
+            {
+                push(p);
+                said.Add(null);
+            }
+            catch (InputContractException e)
+            {
+                said.Add(e);
+            }
+        }
+
+        if (said.Select(e => e?.Message).Distinct().Count() > 1)
+        {
+            throw new InvalidOperationException($"the groups took a push differently: {string.Join("; ", said.Select(e => e?.Message ?? "taken"))}");
+        }
+
+        if (said[0] is { } rejected)
+        {
+            throw rejected;
+        }
+    }
+
+    public void Step() => cluster.Step();
+
+    public SortedDictionary<string, long> View(string view) => Cells.Canonical(cluster.CurrentView(view));
+
+    public SortedDictionary<string, long> Errors() => View(ErrorView.Name);
+
+    public void Dispose() => cluster.Dispose();
 }
 
 /// <summary>

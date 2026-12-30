@@ -4,7 +4,8 @@ namespace DbspNet.Core.Circuit;
 
 /// <summary>
 /// Something a worker waits at: what the hang watch, the pressure relief and the fault injection need to know of a wait,
-/// whatever ends it (docs/design-distributed.md, D5 and D10). <see cref="BarrierWait"/> is the only one in a single process.
+/// whatever ends it (docs/design-distributed.md, D5 and D10). <see cref="BarrierWait"/> is the only one in a single process; a
+/// group of a cluster waits for the completions of an exchange (<see cref="GroupExchange{TBatch}"/>).
 /// </summary>
 /// <remarks>One object per place: the deadlock rule compares them by reference.</remarks>
 internal abstract class WaitPoint
@@ -13,7 +14,8 @@ internal abstract class WaitPoint
     /// waiting, even if its thread has not run yet.</summary>
     /// <remarks><see cref="WorkerProgress.EnterWait(WorkerState, WaitPoint)"/> records the phase on arrival. A barrier cannot
     /// move on without the worker that arrives; a point that can (its rows may all have come already) must not let that
-    /// worker be recorded in the phase that ended its wait, or the deadlock rule takes it for a waiter.</remarks>
+    /// worker be recorded in the phase that ended its wait, or the deadlock rule takes it for a waiter: its worker names the phase
+    /// it waits in (<see cref="WorkerProgress.EnterWait(WorkerState, WaitPoint, long)"/>).</remarks>
     internal abstract long Phase { get; }
 
     /// <summary>
