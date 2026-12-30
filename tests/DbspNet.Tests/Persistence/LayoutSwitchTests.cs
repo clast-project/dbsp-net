@@ -148,6 +148,38 @@ public class LayoutSwitchTests
         Assert.Equal(twin.Outputs[view].CurrentView, restored.Outputs[view].CurrentView);
     }
 
+    /// <summary>Another circuit's checkpoint at the same tick, once the first one's runs are swept, does not write files of the
+    /// same names: the first would name them as its own, and restore the other's rows.</summary>
+    [Theory]
+    [Cases]
+    public async Task ACheckpointInRuns_NeverNamesAnotherCircuitsRuns(bool blocked, string view, int change)
+    {
+        var fs = new InMemoryTableFileSystem();
+        async Task Write(CompiledProgram p, bool runs)
+        {
+            using var layout = StateLayout.Use(runs);
+            await Snapshot.WriteAsync(p.Circuit, fs);
+            await CheckpointCleanup.WaitAsync(fs);
+        }
+
+        var p = Compile(blocked, view);
+        var other = Compile(blocked, view);
+        Tick(p, 0, 600);
+        Tick(other, 5_000, 600);
+        await Write(p, runs: true);
+        Tick(p, 600, change);
+        await Write(p, runs: false);
+        await Write(other, runs: true);
+        Tick(p, 600 + change, change);
+        await Write(p, runs: true);
+
+        var restored = Compile(blocked, view);
+        await Snapshot.ReadAsync(restored.Circuit, fs);
+        Tick(p, 700, 7);
+        Tick(restored, 700, 7);
+        Assert.Equal(p.Outputs[view].CurrentView, restored.Outputs[view].CurrentView);
+    }
+
     /// <summary>The parallel checkpoint and a re-shard after it, as in the issue.</summary>
     [Theory]
     [InlineData(false)]

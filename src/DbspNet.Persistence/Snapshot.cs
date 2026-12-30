@@ -148,7 +148,8 @@ public static class Snapshot
 
     /// <summary>
     /// A snapshot directory nothing names yet for <paramref name="tick"/>: <c>snap-{tick}</c>, or the
-    /// next generation after any directory (committed or orphaned) already at that tick.
+    /// next generation after any directory (committed or orphaned) already at that tick. Nor is it a name
+    /// this process has used in the store before (<see cref="SnapshotNames"/>).
     /// </summary>
     internal static async ValueTask<(long Tick, int Gen)> NextSnapDirAsync(
         ITableFileSystem fs, long tick, CancellationToken cancellationToken)
@@ -162,7 +163,7 @@ public static class Snapshot
             }
         }
 
-        return (tick, generation);
+        return (tick, SnapshotNames.Take(fs, tick, generation));
     }
 
     /// <summary>

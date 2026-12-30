@@ -942,6 +942,14 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LayoutSwitchTests"
 expect  = "killed"
 
 [[mutant]]
+id      = "run-names-come-again"
+file    = "src/DbspNet.Persistence/Snapshot.cs"
+find    = "return (tick, SnapshotNames.Take(fs, tick, generation));"
+replace = "return (tick, generation);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LayoutSwitchTests"
+expect  = "killed"
+
+[[mutant]]
 id      = "blocked-trace-names-swept-runs"
 file    = "src/DbspNet.Persistence/Blocks/BlockedTraceCheckpoint.cs"
 find    = " && session.Holds(p.Path)"
@@ -982,9 +990,9 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionS
 expect  = "killed"
 
 [[mutant]]
-id      = "window-queue-written-cache-not-recounted"
+id      = "window-queue-written-with-cached-partitions"
 file    = "src/DbspNet.Core/Operators/Stateful/Blocks/OrderedPartitionStore.cs"
-find    = "if (_small.TryGetValue(key, out var rows) && rows is CachedRows cached)"
-replace = "if (_pending.Count < 0 && _small.TryGetValue(key, out var rows) && rows is CachedRows cached)"
+find    = "            if (_small.ContainsKey(key))"
+replace = "            if (_pending.Count < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
 expect  = "killed"

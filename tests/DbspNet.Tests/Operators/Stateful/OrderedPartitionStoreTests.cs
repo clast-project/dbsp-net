@@ -383,10 +383,10 @@ public class OrderedPartitionStoreTests
         Assert.Empty(store.Read(new StructuralRow(200), long.MinValue, long.MaxValue, false, out _));
     }
 
-    /// <summary>What a cached partition gained is counted in the queue until the queue is written, and then in the cache: the rows
-    /// are still held.</summary>
+    /// <summary>A cached partition's queue is not written with the others: what it gained stays counted, and only the others'
+    /// changes are written, however many it has.</summary>
     [Fact]
-    public void RowsACachedPartitionGained_AreCountedAfterTheQueueIsWritten()
+    public void ACachedPartitionsQueue_StaysWhenTheOthersAreWritten()
     {
         using var pressure = MemoryPressure.Use(PressureLevel.Low);
         using var blocks = TraceBlocksMode.Use(join: true);
@@ -394,8 +394,10 @@ public class OrderedPartitionStoreTests
         var next = 100;
         void WriteQueue()
         {
-            for (var flushes = store.Flushes; store.Flushes == flushes; next++)
+            var flushes = store.Flushes;
+            for (var end = next + 2_000; store.Flushes == flushes; next++)
             {
+                Assert.True(next < end, "the queue was not written");
                 Append(store, next);
                 Tick(store, next, 1, -1);
             }
@@ -409,20 +411,24 @@ public class OrderedPartitionStoreTests
         var grown = store.CacheBytes;
         Assert.True(grown > narrow + 100_000);
 
-        // Written twice: what is counted neither goes nor adds up.
-        WriteQueue();
-        Assert.InRange(store.CacheBytes, grown - 2_000, grown + 2_000);
-        WriteQueue();
-        Assert.InRange(store.CacheBytes, grown - 2_000, grown + 2_000);
+        // Each write takes one deletion for each partition that went, and none of the cached partition's four rows.
+        for (var writes = 1; writes <= 2; writes++)
+        {
+            var first = next;
+            WriteQueue();
+            Assert.Equal(grown, store.CacheBytes);
+            Assert.Equal(next - 100, store.FlushedEntries);
+            Assert.True(next > first);
+        }
 
-        // The rows go, and what they were counted for goes with the next write.
+        // All its rows go, and what they were counted for with them.
         store.Integrate([.. wide.Select(row => (new StructuralRow(0), row, -1L))]);
         store.EndTick();
-        WriteQueue();
-        Assert.InRange(store.CacheBytes, 1, narrow + 2_000);
         Tick(store, 0, 1, -1);
         WriteQueue();
         Assert.Equal(0, store.CacheBytes);
+        store.DropCache();
+        Assert.Equal(0, store.Entries);
     }
 
     /// <summary>A queue that is not large next to the cache waits.</summary>

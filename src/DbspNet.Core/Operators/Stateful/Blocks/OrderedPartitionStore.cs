@@ -708,6 +708,12 @@ internal sealed class OrderedPartitionStore
         }
 
         Release(_pending);
+        Write(entries);
+    }
+
+    // Queued changes into the record, as one run.
+    private void Write(List<(StructuralRow Key, StructuralRow Row, long Weight)> entries)
+    {
         Flushes++;
         FlushedEntries += entries.Count;
         _cold!.IntegrateEntries(entries.Count, i => entries[i].Key, i => entries[i].Row, i => entries[i].Weight);
@@ -944,23 +950,34 @@ internal sealed class OrderedPartitionStore
     /// </summary>
     internal const int QueuedAlone = 1024;
 
-    // The queue into the record; the cache stays, and equals the record from here. What a cached partition
-    // gained was counted in the queue, so it is counted again, by the rows it holds now.
-    private void WriteQueue()
+    // The queued changes of the partitions not cached into the record. A cached partition keeps its queue: it may
+    // be large, and the next change to it may cancel some of it.
+    private void WriteUncachedQueue()
     {
+        var entries = new List<(StructuralRow Key, StructuralRow Row, long Weight)>();
         long bytes = 0;
         foreach (var (key, queued) in _pending)
         {
-            bytes += queued.Bytes;
-            if (_small.TryGetValue(key, out var rows) && rows is CachedRows cached)
+            if (_small.ContainsKey(key))
             {
-                bytes += cached.Bytes;
-                cached.Bytes = CachedPartitionOverhead + ManagedSize.Row(key) + cached.Keys.Sum(row => ManagedSize.Row(row) + CachedRowOverhead);
-                bytes -= cached.Bytes;
+                continue;
             }
+
+            foreach (var (row, weight) in queued.Rows)
+            {
+                entries.Add((key, row, weight));
+            }
+
+            bytes += queued.Bytes;
+            _pending.Remove(key); // allowed while enumerating
         }
 
-        Flush();
+        if (_pending.Count == 0)
+        {
+            Release(_pending);
+        }
+
+        Write(entries);
         Interlocked.Add(ref _cacheBytes, -bytes);
     }
 
@@ -970,7 +987,7 @@ internal sealed class OrderedPartitionStore
     {
         if (_cold is not null && _pending.Count - _small.Count > Math.Max(QueuedAlone, 2L * _small.Count))
         {
-            WriteQueue();
+            WriteUncachedQueue();
         }
 
         if (_cold is null || _writeBackBudget == long.MaxValue || Interlocked.Read(ref _cacheBytes) == 0)

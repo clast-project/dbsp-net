@@ -736,8 +736,12 @@ not enough to name its runs: a process that switches the layout (`StateLayout.Us
 checkpoint in streams in between, which names none, so the sweep after it deletes them. A
 checkpoint in runs therefore lists `runs/` once when it begins, after the last cleanup is done, and
 names only files it finds there; a state whose files are gone writes a new base. This covers
-managed chains, a blocked trace's persisted runs, and a window store's unchanged block set
-(`LayoutSwitchTests`).
+managed chains, a blocked trace's persisted runs, and a window store's unchanged block set. For a
+name to stand for one file only, a process never uses a snapshot directory's name twice in a store
+(`SnapshotNames`): another circuit at an earlier tick, once that tick's directory is pruned, takes
+the next generation instead of writing the swept runs' names again. Names stay a function of the
+checkpoints taken, so equal programs still write equal checkpoints. Two processes writing one store
+at once are not covered (`LayoutSwitchTests`).
 
 **Verification.** `DBSPNET_RUNS_VERIFY=1` reads every chain back as it is written and throws if its
 sum differs from the state — a mutation the tracking misses fails at that checkpoint. The full
