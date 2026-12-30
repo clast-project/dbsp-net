@@ -1444,7 +1444,7 @@ boundary's result between ticks (D8).
 Every group checks every pushed row, so all count the same ingest errors, and each logs its workers' share of the error rows.
 
 *The harness* (test code: `SimulatedCluster`, `InMemoryNetwork`). A driver thread per group; the network copies header and frame, and nothing else crosses. When a group fails,
-every other is aborted with its reason, also one that had finished the tick. After every tick no frame may be held.
+every other is aborted with its reason, also one that had finished the tick. After every tick no frame may be held. A tick hangs when no worker reaches another operator for a minute, however long the tick is.
 
 *What is checked.* The 26-view program above, in its seven layouts and seven placements at W = 2, 3 and 4 (one worker per group, uneven, interleaved, one group): each worker's delta and view equals the
 whole circuit's after every tick, in the same order. With sources in a random order the rows are the same as sets. Random programs of every family run in a random placement, half of
@@ -1457,7 +1457,8 @@ has the same digests, and B/ev within 0.2%; q3 and q4 at W=4, in processes of th
 runs per arm, native macOS) has a median drain of 6.74 s on main and 6.68 s with the change (ranges 6.51–6.99 and 6.61–6.97), and allocates 30.13 GiB on both.
 The default, forced, forced+critical and codec suites pass, and the codec with forced spill. The random programs at nightly size found one bug: the receive thread moved a source's
 position on after it had filed the message, by when the tick could be over. The new tests add about 13 seconds of test time to the default suite, and the nightly `random-programs` job gains a fifth shard, for the random programs of a cluster (a minute on the M4; it took shard 1 past 25 minutes on the runners).
-Each `bounded-memory` job gains about 15 minutes of test time, all in one test class: under forced spill the 26-view program takes about a minute a case.
+Under forced spill the 26-view program takes up to a minute a case on the M4 and four on a loaded runner, which took the forced+critical suite past its 90 minutes, so `ClusterProgramTests` has
+`bounded-memory` jobs of its own.
 The mutants are in `tests/mutants/cluster.toml`.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150

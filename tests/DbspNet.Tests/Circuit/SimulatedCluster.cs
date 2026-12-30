@@ -198,6 +198,10 @@ internal sealed class SimulatedCluster : IDisposable
     /// <summary>Tests: called on a group's own thread before it runs a tick.</summary>
     public Action<int>? BeforeTick { get; set; }
 
+    /// <summary>A tick hangs when no worker of any group reaches another operator for this long. A tick that moves may take
+    /// longer: under forced spill, on a loaded machine, one takes over a minute.</summary>
+    public TimeSpan Patience { get; set; } = HangGuard.Timeout;
+
     public void Push(Action<ParallelCompiledProgram> push)
     {
         foreach (var p in Programs)
@@ -221,11 +225,18 @@ internal sealed class SimulatedCluster : IDisposable
         // In the order the groups finish, so a failure reaches a peer that waits for the failed group.
         Exception? first = null;
         var left = _drivers.ToList();
-        var deadline = Environment.TickCount64 + (long)HangGuard.Timeout.TotalMilliseconds;
+        var places = Places();
         while (left.Count > 0)
         {
-            if (!_finished.TryTake(out var done, (int)Math.Max(0, deadline - Environment.TickCount64)))
+            if (!_finished.TryTake(out var done, Patience))
             {
+                var now = Places();
+                if (!now.SequenceEqual(places))
+                {
+                    places = now;
+                    continue;
+                }
+
                 var hung = new TimeoutException(
                     $"tick {_tick}: groups {string.Join(", ", left.Select(d => d.Group))} of {Placement} did not finish. "
                     + string.Join("; ", Programs.SelectMany(p => p.Circuit.Progress)));
@@ -263,6 +274,10 @@ internal sealed class SimulatedCluster : IDisposable
 
         _combiner.Combine([.. _drivers.Select(d => d.Done)]);
     }
+
+    // Where every worker is. Not for how long: a wait that relieves memory pressure starts that anew, also in a hang.
+    private (long Tick, int Operator)[] Places() =>
+        [.. Programs.SelectMany(p => p.Circuit.Progress).Select(w => (w.Tick, w.Operator))];
 
     /// <summary>What a group's last tick threw, if it failed.</summary>
     public Exception? Failure(int group) => _drivers[group].Failure;

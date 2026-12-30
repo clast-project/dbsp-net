@@ -7,7 +7,7 @@ Three GitHub Actions workflows gate the repository (docs/design-robustness.md, P
 | `ci.yml` (every push to main, every PR) | `build-test (x64, arm64)` | Release build with analyzers as errors, the full test suite (with the sqllogictest PR slice and the cgroup memory tests, below), the Nexmark B/ev gate ([benchmarks-bev-gate.md](benchmarks-bev-gate.md)) |
 | | `ci-scripts` | the tests for `scripts/ci` (the flake reporter, the quarantine list, the mutation runner), including that every checked-in mutant still applies to the source |
 | | `record-flakes` | push to main only: files the failed tests as issues (below) |
-| `nightly.yml` (07:17 UTC, manual, PRs that change it) | `bounded-memory (forced, forced-critical)` | the full suite under forced spilling ([design-bounded-memory.md](design-bounded-memory.md)) |
+| `nightly.yml` (07:17 UTC, manual, PRs that change it) | `bounded-memory (forced, forced-critical, each also -cluster)` | the full suite under forced spilling, `ClusterProgramTests` in jobs of its own ([design-bounded-memory.md](design-bounded-memory.md)) |
 | | `exchange-codec` | the full suite with every parallel SQL circuit's exchanges encoding each batch (below) |
 | | `quarantined (x64, arm64)` | the quarantined tests, alone (below) |
 | | `nexmark-bev (x64, arm64)` | the B/ev gate on the newest 10.0.x runtime |
@@ -421,8 +421,8 @@ A test that keeps flaking and can't be fixed yet can be quarantined. The trait n
 public void SomethingTimingDependent() { ... }
 ```
 
-- **Every gating run excludes it** with `--filter "Flaky!~#"`: `build-test`, both
-  `bounded-memory` suites and `exchange-codec`.
+- **Every gating run excludes it** with `--filter "Flaky!~#"`: `build-test`, the
+  `bounded-memory` jobs and `exchange-codec`.
 - **Each of those jobs prints the quarantined list** first, in its "Quarantined tests" step and in
   the step summary, with each test's issue, file and line (`scripts/ci/quarantine.py`).
 - **The trait must name an issue.** A `Flaky` value that isn't `#NN` fails that step, so a test

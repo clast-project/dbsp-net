@@ -707,6 +707,48 @@ public sealed class ClusterHangTests : IDisposable
         Assert.True(held);
     }
 
+    /// <summary>The harness waits for a tick that moves, however long it takes, and fails one that does not, also while its
+    /// waits relieve memory pressure.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ASlowTickIsWaitedFor_AndOneThatStandsStillIsNot(bool moves)
+    {
+        using var level = MemoryPressure.Use(PressureLevel.High);
+        using var cluster = new SimulatedCluster(
+            ClusterProgramTests.Placement("0|1"), (shape, _) => ClusterTests.Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"));
+        cluster.Step();
+        var circuit = cluster.Programs[1].Circuit;
+        var slow = circuit.Replicas[0];
+        cluster.Patience = TimeSpan.FromSeconds(1);
+        var pause = 2000 / slow.Operators.Count;
+        Assert.InRange(pause, 1, 500);
+        StepFaults.Hook = (c, op, at) =>
+        {
+            if (at == StepFaultPoint.BeforeOperator && ReferenceEquals(c, slow))
+            {
+                if (moves)
+                {
+                    Thread.Sleep(pause);
+                }
+                else
+                {
+                    HangHarness.WaitUntil(() => circuit.Fault is not null, "the harness to give up");
+                }
+            }
+        };
+        if (moves)
+        {
+            var from = System.Diagnostics.Stopwatch.GetTimestamp();
+            cluster.Step();
+            Assert.True(System.Diagnostics.Stopwatch.GetElapsedTime(from) > cluster.Patience);
+        }
+        else
+        {
+            Assert.Contains("did not finish", Assert.Throws<TimeoutException>(cluster.Step).Message, StringComparison.Ordinal);
+        }
+    }
+
     /// <summary>A wait for another group relieves memory pressure between its slices, as any other.</summary>
     [Fact]
     public void AGroupThatWaits_RelievesPressure()
