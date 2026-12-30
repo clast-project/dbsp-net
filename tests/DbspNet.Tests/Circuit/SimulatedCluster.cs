@@ -140,6 +140,7 @@ internal sealed class SimulatedCluster : IDisposable
     private readonly BoundaryCombiner _combiner;
     private long _tick;
     private long _clock = long.MinValue;
+    private bool _failed;
     private bool _disposed;
 
     /// <param name="compile">Compiles the program for a shape; the group's number comes with it, so a test can make one differ.</param>
@@ -169,7 +170,7 @@ internal sealed class SimulatedCluster : IDisposable
             }
 
             _combiner = new BoundaryCombiner(programs[0].Circuit.Boundary.Kinds, placement.Groups);
-            _drivers = [.. programs.Select((p, g) => new Driver(p, g))];
+            _drivers = [.. programs.Select((p, g) => new Driver(p, g, () => BeforeTick?.Invoke(g)))];
         }
         catch
         {
@@ -187,6 +188,9 @@ internal sealed class SimulatedCluster : IDisposable
 
     /// <summary>Each group's program.</summary>
     public IReadOnlyList<ParallelCompiledProgram> Programs { get; }
+
+    /// <summary>Tests: called on a group's own thread before it runs a tick.</summary>
+    public Action<int>? BeforeTick { get; set; }
 
     public void Push(Action<ParallelCompiledProgram> push)
     {
@@ -243,7 +247,11 @@ internal sealed class SimulatedCluster : IDisposable
 
         if (first is not null)
         {
-            ExceptionDispatchInfo.Throw(Root(first));
+            // A message can fail a group between two ticks, or before the group begins this one, which then finds its circuit
+            // poisoned. The first failed tick has the reason; a later one says poisoned.
+            var reason = first is DbspPoisonedException { InnerException: { } why } && !_failed ? why : first;
+            _failed = true;
+            ExceptionDispatchInfo.Throw(Root(reason));
         }
 
         _combiner.Combine([.. _drivers.Select(d => d.Done)]);
@@ -327,9 +335,11 @@ internal sealed class SimulatedCluster : IDisposable
         private readonly Thread _thread;
         private TickGo? _next;
 
-        public Driver(ParallelCompiledProgram program, int group)
+        private readonly Action _before;
+
+        public Driver(ParallelCompiledProgram program, int group, Action before)
         {
-            (Program, Group) = (program, group);
+            (Program, Group, _before) = (program, group, before);
             _thread = new Thread(Run) { IsBackground = true, Name = $"cluster-driver-{group}" };
             _thread.Start();
         }
@@ -365,6 +375,7 @@ internal sealed class SimulatedCluster : IDisposable
                 _next = null;
                 try
                 {
+                    _before();
                     Done = Program.RunTick(go);
                 }
                 catch (Exception e)

@@ -330,6 +330,25 @@ public class ClusterTests
         Assert.All(cluster.Programs, p => Assert.NotNull(p.Circuit.Fault));
     }
 
+    /// <summary>A peer that runs ahead can fail a group which has yet to begin the tick. It is that tick's failure, with its reason;
+    /// only the next one finds a poisoned circuit.</summary>
+    [Fact]
+    public void AMessageThatFailsAGroupBeforeItBegins_IsTheTicksFailure()
+    {
+        using var cluster = new SimulatedCluster(Placement("0|1"), (shape, _) => Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"));
+        cluster.Network.Tamper = (to, m) => to == 0 ? [m with { Exchange = 99 }] : [m];
+        cluster.BeforeTick = group =>
+        {
+            if (group == 0)
+            {
+                SpinWait.SpinUntil(() => cluster.Programs[0].Circuit.Fault is not null, HangGuard.Timeout);
+            }
+        };
+        Assert.Contains("exchanges", Assert.Throws<InvalidDataException>(cluster.Step).Message, StringComparison.Ordinal);
+        cluster.BeforeTick = null;
+        Assert.Throws<DbspPoisonedException>(cluster.Step);
+    }
+
     [Fact]
     public void ABatchAfterItsSourceCompleted_IsRefused()
     {
