@@ -605,12 +605,17 @@ internal static class ProgramOracle
             engines.Add(engine);
             pairs.Add((engine, serial));
         }
-        catch (ExchangeFormatException e)
+        catch (ExchangeFormatException e) when (e.Problems.All(NoCodecSendsIt))
         {
-            // An INTERVAL or an untyped NULL crosses an exchange: no codec sends one (D3).
             refused.Add("cluster program: " + string.Join(", ", e.Problems.Select(p => p.Reason).Distinct()));
         }
     }
+
+    // An INTERVAL or an untyped NULL crosses the exchange (docs/design-distributed.md, D3). Any other refusal is a bug.
+    private static bool NoCodecSendsIt(ExchangeProblem p) =>
+        p.Reason == ExchangeRefusal.Rows
+        && p.Why.EndsWith(", which has no block encoding", StringComparison.Ordinal)
+        && (p.Why.Contains("\" is INTERVAL", StringComparison.Ordinal) || p.Why.Contains("\" is an untyped NULL", StringComparison.Ordinal));
 
     /// <summary>
     /// A value no SQL type can hold, checked independently of the engine's own checks

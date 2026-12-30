@@ -405,6 +405,17 @@ public class ClusterTests
         Assert.Throws<DbspPoisonedException>(() => p.RunTick(new TickGo(1, long.MinValue, default)));
     }
 
+    /// <summary>The harness keeps the transport's contract: what it cannot deliver, it does not take.</summary>
+    [Fact]
+    public void ASendToAClosedEnd_Fails()
+    {
+        var network = new InMemoryNetwork(2);
+        using var from = network.Connect(0);
+        network.Connect(1).Dispose();
+        Assert.Throws<IOException>(() => from.Send(1, new GroupMessage(1, 1, 0, 0, 1, 0), new byte[8]));
+        Assert.Equal(0, network.Queued);
+    }
+
     /// <summary>A build that fails lets go of the transport: no thread was started, and the exchanges are disposed.</summary>
     [Fact]
     public void AFailedBuild_ClosesTheTransport()

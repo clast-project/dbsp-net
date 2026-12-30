@@ -714,3 +714,13 @@ replace = '''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
+
+[[mutant]]
+# A gather is given no row format. The random programs must fail, not leave the cluster out.
+id      = "cluster-gather-without-a-row-format"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''builder.Exchange(ExchangeFormats.Attach(builder, input, rows), static _ => 0);'''
+replace = '''builder.Exchange(input, static _ => rows.Count - rows.Count);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.ClusterRandomProgramTests."
+expect  = "killed"
+timeout = 120

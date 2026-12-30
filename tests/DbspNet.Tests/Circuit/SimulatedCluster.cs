@@ -81,7 +81,7 @@ internal sealed class InMemoryNetwork(int groups)
                 if (_closed)
                 {
                     frame.Dispose();
-                    return;
+                    throw new IOException($"group {group} closed its end of the link");
                 }
 
                 Interlocked.Increment(ref network._outstanding);

@@ -686,19 +686,30 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
             _group.Hold();
             try
             {
+                if (group >= 0)
+                {
+                    SendTo(group);
+                    return;
+                }
+
                 for (var g = 0; g < _positions.Length; g++)
                 {
-                    if (g != _group.Group && (group < 0 || g == group))
+                    if (g != _group.Group)
                     {
-                        var message = new GroupMessage(_group.Incarnation, _group.Tick, _exchange.Id, Worker.GlobalId, destination, _positions[g]);
-                        _positions[g] = checked(_positions[g] + 1);
-                        _group.Send(g, message, frame);
+                        SendTo(g);
                     }
                 }
             }
             finally
             {
                 _group.Return(frame);
+            }
+
+            void SendTo(int g)
+            {
+                var message = new GroupMessage(_group.Incarnation, _group.Tick, _exchange.Id, Worker.GlobalId, destination, _positions[g]);
+                _positions[g] = checked(_positions[g] + 1);
+                _group.Send(g, message, frame);
             }
         }
 
