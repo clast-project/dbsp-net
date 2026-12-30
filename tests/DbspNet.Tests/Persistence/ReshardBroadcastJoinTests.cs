@@ -6,6 +6,7 @@
 // says: on any other worker, a later change of the right side joins them there and the consumer has no
 // such group. Required: every shape below equals the serial program after a change of the worker count.
 using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful;
 using DbspNet.Persistence;
@@ -234,6 +235,78 @@ public class ReshardBroadcastJoinTests
             Assert.NotEmpty(expected);
             Assert.Equal(expected, Dump(restored.Outputs["v"].CurrentView, width));
         }
+    }
+
+    /// <summary>
+    /// A join on event times is collected by the frontier, which within a step is each worker's own: only the worker that
+    /// got the latest row knows of it. The copies of the right side are the same after every step all the same, so a
+    /// checkpoint taken after any of them can be re-sharded, and the run goes on as the serial one.
+    /// </summary>
+    [Theory]
+    [InlineData("JOIN", 2, 3)]
+    [InlineData("JOIN", 4, 2)]
+    [InlineData("LEFT JOIN", 2, 3)]
+    [InlineData("LEFT JOIN", 3, 5)]
+    public async Task A_join_on_a_lateness_key_can_be_resharded_after_any_step(string join, int from, int to)
+    {
+        string[] sql =
+        [
+            "CREATE TABLE l (ts BIGINT NOT NULL LATENESS 2, x INT)",
+            "CREATE TABLE m (ts BIGINT NOT NULL LATENESS 2, y INT)",
+            $"CREATE VIEW v AS SELECT l.ts, l.x, m.y FROM l {join} m ON l.ts = m.ts",
+        ];
+        const int Steps = 12;
+        var random = new Random(7);
+        var feed = Enumerable.Range(0, Steps + 2).Select(step => Enumerable.Range(0, random.Next(4))
+            .Select(_ => (Table: random.Next(2) == 0 ? "l" : "m", Row: new object?[] { (long)((2 * step) + random.Next(4)), random.Next(5) })).ToList()).ToList();
+        using var p = CompileLateness(from);
+        var serial = SqlProgram.Compile(sql, Views);
+        for (var step = 0; step < Steps; step++)
+        {
+            Push((table, row) => serial.Table(table).Insert(row), step);
+            serial.Step();
+            Push((table, row) => p.Table(table).Insert(row), step);
+            p.Step();
+            Assert.Equal(Dump(serial.Outputs["v"].CurrentView, 3), Dump(p.Outputs["v"].CurrentView, 3));
+
+            var fs = new InMemoryTableFileSystem();
+            await ParallelSnapshot.WriteAsync(p.Circuit, fs);
+            using var restored = CompileLateness(to);
+            Assert.Equal(from, await ParallelReshard.RewriteAsync(fs, restored));
+            await ParallelSnapshot.ReadAsync(restored.Circuit, fs);
+            var again = SqlProgram.Compile(sql, Views);
+            for (var i = 0; i <= step + 2; i++)
+            {
+                Push((table, row) => again.Table(table).Insert(row), i);
+                again.Step();
+                if (i > step)
+                {
+                    Push((table, row) => restored.Table(table).Insert(row), i);
+                    restored.Step();
+                }
+            }
+
+            Assert.Equal(Dump(again.Outputs["v"].CurrentView, 3), Dump(restored.Outputs["v"].CurrentView, 3));
+        }
+
+        // It is collected all the same, on every worker by the frontier that both tables have reached together.
+        foreach (var worker in p.Circuit.Replicas)
+        {
+            var operators = worker.Operators.OfType<IIntrospectable>().ToList();
+            var reached = operators.Where(o => o.MetricName == "Lateness").Min(o => o.GcFrontier!.Value);
+            Assert.InRange(reached, Steps, 2 * Steps);
+            Assert.Equal(reached, Assert.Single(operators, o => o.MetricName.Contains("Join", StringComparison.Ordinal)).GcFrontier);
+        }
+
+        ParallelCompiledProgram CompileLateness(int workers)
+        {
+            Assert.True(SqlProgram.TryCompileParallel(
+                sql, Views, workers, out var compiled, ArrowSqlSnapshotCodecs.Instance, new CompileOptions { BroadcastSmallDimensionJoins = true }));
+            Assert.Single(compiled!.ReshardSpecs.Values, IsBroadcastJoin);
+            return compiled;
+        }
+
+        void Push(Action<string, object?[]> insert, int step) => feed[step].ForEach(e => insert(e.Table, e.Row));
     }
 
     /// <summary>A snapshot re-sharded before the fix, its left rows spread anywhere, is refused at its next

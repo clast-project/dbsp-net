@@ -922,3 +922,13 @@ find    = "_r = await _resultCodec!.LoadAsync(reader, ResultFileName, cancellati
 replace = "_ = await _resultCodec!.LoadAsync(reader, ResultFileName, cancellationToken).ConfigureAwait(false);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.RecursiveCteSnapshotTests"
 expect  = "killed"
+
+# The copies of a broadcast join's right side are then never collected.
+[[mutant]]
+id      = "lateness-frontier-never-agreed"
+file    = "src/DbspNet.Core/Operators/Stateful/LatenessOperator.cs"
+find    = '''        _frontier.Agree();
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
