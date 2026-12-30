@@ -91,6 +91,24 @@ public sealed class DoubleSumTests
         Assert.Equal(Math.BitIncrement(one), Sum(one, Math.ScaleB(1.0, 947), Math.ScaleB(1.0, 850)));
     }
 
+    // The huge and the ordinary part are added before anything is rounded: rounded first, the huge part's low bit
+    // is gone when the ordinary part cancels the rest, and it can't break the huge part's tie.
+    [Fact]
+    public void HugeAndOrdinarySums_AreRoundedTogether()
+    {
+        var huge = Math.ScaleB(1.0, 800);
+        var half = Math.ScaleB(1.0, 799);
+        Assert.Equal(Math.ScaleB(1.0, 748), Sum(-half, -half, -half, -half, huge, Math.BitIncrement(huge)));
+        Assert.Equal(-Math.ScaleB(1.0, 748), Sum(half, half, half, half, -huge, -Math.BitIncrement(huge)));
+
+        var one = Math.ScaleB(1.0, 1000);
+        var tie = Math.ScaleB(1.0, 947); // half a unit in the last place of one
+        Assert.Equal(one, Sum(one, tie));
+        Assert.Equal(Math.BitIncrement(one), Sum(one, tie, 1));
+        Assert.Equal(Math.BitIncrement(one), Sum(one, tie, double.Epsilon));
+        Assert.Equal(one, Sum(one, tie, -double.Epsilon));
+    }
+
     // A sum that passes the DOUBLE range on the way is not infinite, whatever the order.
     [Fact]
     public void HugeSum_DoesNotDependOnOrder()

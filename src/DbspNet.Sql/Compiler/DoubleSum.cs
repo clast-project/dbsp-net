@@ -26,8 +26,8 @@ internal struct DoubleSum
     private const int HugeExponent = 800;
     private const int HugeUnit = HugeExponent - 52;
 
-    // The huge sum and the ordinary one are added at this scale, where neither can overflow.
-    private const int AddScale = 200;
+    // Every finite double is a multiple of the smallest one, 2^-1074.
+    private const int SmallestExponent = -1074;
 
     private static readonly double Huge = Math.ScaleB(1.0, HugeExponent);
 
@@ -107,11 +107,23 @@ internal struct DoubleSum
             return up ? double.PositiveInfinity : double.NegativeInfinity;
         }
 
-        return Math.ScaleB(ScaledHuge(rare.Huge) + Math.ScaleB(_ordinary, -AddScale), AddScale);
+        // Added exactly and rounded once: the ordinary part may cancel all of the huge one but its lowest bits.
+        return Round((rare.Huge << (HugeUnit - SmallestExponent)) + InSmallestUnits(_ordinary));
     }
 
-    /// <summary>The huge sum × 2^-<see cref="AddScale"/>, rounded to nearest.</summary>
-    private static double ScaledHuge(BigInteger sum)
+    /// <summary>A finite <paramref name="value"/> in units of 2^<see cref="SmallestExponent"/>, exactly.</summary>
+    private static BigInteger InSmallestUnits(double value)
+    {
+        var bits = BitConverter.DoubleToInt64Bits(value);
+        var exponent = (int)((bits >> 52) & 0x7FF);
+        var fraction = bits & ((1L << 52) - 1);
+        var magnitude = exponent == 0 ? fraction : (BigInteger)(fraction | (1L << 52)) << (exponent - 1);
+        return bits < 0 ? -magnitude : magnitude;
+    }
+
+    /// <summary><paramref name="sum"/> × 2^<see cref="SmallestExponent"/>, rounded to nearest; an infinity past
+    /// the DOUBLE range.</summary>
+    private static double Round(BigInteger sum)
     {
         var magnitude = BigInteger.Abs(sum);
         var shift = (int)Math.Max(0, magnitude.GetBitLength() - 64);
@@ -121,8 +133,8 @@ internal struct DoubleSum
             top |= 1; // sticky: bits below the top 64 break a tie
         }
 
-        var scaled = Math.ScaleB((double)top, shift + HugeUnit - AddScale);
-        return sum.Sign < 0 ? -scaled : scaled;
+        var rounded = Math.ScaleB((double)top, shift + SmallestExponent);
+        return sum.Sign < 0 ? -rounded : rounded;
     }
 
     /// <summary>
