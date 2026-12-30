@@ -26,3 +26,13 @@ internal interface IFingerprintIdentity
     /// <summary>The operator type this operator's snapshots are indistinguishable from.</summary>
     Type FingerprintType { get; }
 }
+
+/// <summary>
+/// An operator that sends rows to workers in one of several ways, which its type does not tell. The state behind it lives
+/// where they arrived, so a snapshot is only restored to a circuit that sends them in the same way.
+/// </summary>
+internal interface IFingerprintPlacement
+{
+    /// <summary>The name of the way, the same for every number of workers: a re-shard compares it too.</summary>
+    string FingerprintPlacement { get; }
+}

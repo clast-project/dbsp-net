@@ -90,7 +90,7 @@ public class WorkerGridTests
             using var pc = ParallelCircuit.Build(workers, b =>
             {
                 var (_, s) = b.Input<ZSet<int, Z64>>(ZSet.Empty<int, Z64>(), (x, y) => x.Plus(y), name: "in");
-                b.Output(b.GridExchange(s, static k => -k, lines), name: "out");
+                b.Output(b.GridExchange(s, static k => -k, lines, "grid"), name: "out");
             });
 
             for (var step = 1; step <= 2; step++)
@@ -118,7 +118,7 @@ public class WorkerGridTests
         Assert.Throws<ArgumentOutOfRangeException>(() => ParallelCircuit.Build(3, b =>
         {
             var (_, s) = b.Input<ZSet<int, Z64>>(ZSet.Empty<int, Z64>(), (x, y) => x.Plus(y), name: "in");
-            b.GridExchange(s, static k => k, WorkerGrid.Of(4).ByRow);
+            b.GridExchange(s, static k => k, WorkerGrid.Of(4).ByRow, "grid");
         }));
 
     private static IEnumerable<int> WorkersOf(WorkerLines lines, int line) =>

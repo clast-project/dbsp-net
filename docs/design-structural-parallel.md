@@ -351,7 +351,8 @@ are. A grid claims no partition. The choice depends on the sizes and not on W, s
 operators for every W ≥ 2.
 
 **State.** Both sides are kept, one copy per worker of the line. A checkpoint records the setting
-(`compile.subquery_pairs`) beside the row counts, and a restore compiles with what was recorded. The re-shard
+(`compile.subquery_pairs`) beside the row counts, and a restore compiles with what was recorded. The placement's name is in
+the operator fingerprint, so a host that compiles with other options or fresh row counts is refused. The re-shard
 placement is `ReshardPlacement.OnLine`: the hash and, as a function of W, the grid. A re-shard takes each line's rows from its first
 worker (the others must have as many), checks that they belong to the line at the old W, and writes them to the workers of
 their line at the new one. A re-shard cannot turn one placement into another.

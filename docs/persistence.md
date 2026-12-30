@@ -319,6 +319,8 @@ every platform and at every worker count, serial included; re-sharding relies on
 The **operator fingerprint** (operator types in order; before manifest 9 this alone was the "plan
 fingerprint") stays beside it, for a different question. One plan can compile to other operators by a
 setting or compile option, and state is found by an operator's position, so the layout must match too.
+An operator that can place rows on the workers in several ways adds which one it uses, since its type does
+not tell (`IFingerprintPlacement`: the exchanges before the pairs of a subquery without an equality).
 `IFingerprintIdentity` (two operators with the same files) and `IFingerprintAlias` (an operator that reads
 its predecessor's files) apply to this check, as before: they are what lets one build restore its own state
 under another setting. The names it hashes no longer hold assembly versions, which would have made every
@@ -889,7 +891,8 @@ Where the **pairs of a correlated subquery without an equality** are kept (`b.v 
 docs/design-structural-parallel.md §9.7) is pinned the same way: `compile.subquery_pairs` is `gather` in a snapshot
 written with `DBSPNET_SUBQUERY_PAIRS=gather`, and absent where they were spread. A small side of such a join
 is found by the recorded row counts of `compile.broadcast`. The state is placed `OnLine`: a row is on every
-worker of one line of a grid. Re-sharding reads each side from one line across the old workers' grid, which has every row once, and
+worker of one line of a grid. A program compiled to another placement refuses the snapshot (operator fingerprint mismatch).
+Re-sharding reads each side from one line across the old workers' grid, which has every row once, and
 sends the rows to the lines of the new one.
 
 The **input order** is deliberately not pinned (docs/design-tpcdi-batch1.md §4c). The server reads

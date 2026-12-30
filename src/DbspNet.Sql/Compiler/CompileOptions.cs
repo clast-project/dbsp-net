@@ -126,6 +126,8 @@ public sealed record CompileOptions
     /// A relation whose size cannot be estimated is treated as large and is not
     /// broadcast, so an incomplete <see cref="RelationRowCounts"/> only ever costs a
     /// missed broadcast (the correct hash join), never a wrong one.
+    /// <para>What is broadcast decides where state lives, so a snapshot is refused where the choice is another one: restore with
+    /// the threshold and the <see cref="RelationRowCounts"/> it was written with, not with fresh counts.</para>
     /// </summary>
     public long BroadcastMaxRows { get; init; }
 
@@ -134,7 +136,7 @@ public sealed record CompileOptions
     /// (<c>b.v &lt; a.v</c>) over the workers: both sides are gathered on worker 0 instead. That holds each row once and
     /// sends it once, and one worker computes all pairs. By default each row goes to one line of a
     /// <see cref="DbspNet.Core.Circuit.WorkerGrid"/>, or to every worker where <see cref="BroadcastMaxRows"/> says its side
-    /// is small. It decides where the join's state lives, so a snapshot is restored with the value it was written with.
+    /// is small. It decides where the join's state lives, so a snapshot is refused where the choice is another one.
     /// </summary>
     public bool GatherSubqueryPairs { get; init; }
 

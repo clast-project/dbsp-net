@@ -616,8 +616,8 @@ public static class Snapshot
         {
             throw new InvalidDataException(
                 $"snapshot operator fingerprint mismatch: the query is the same but compiled to other operators than when " +
-                $"snapshot '{dir}' was written, so its state is laid out differently. A setting or compile option that " +
-                "selects operators is the usual cause. " +
+                $"snapshot '{dir}' was written, or to operators that keep rows on other workers, so its state is laid out " +
+                "differently. A setting or compile option that selects them, or other row counts, is the usual cause. " +
                 $"Recorded: {manifest.OperatorFingerprint}; current: {actual}. Restore the settings it was written with, " +
                 "or start the program from empty state.");
         }

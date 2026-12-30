@@ -406,17 +406,23 @@ public sealed class CircuitBuilder
     /// of the same <see cref="WorkerGrid"/>, every pair of rows meets on one worker, so the sum of the workers' joins is the
     /// join.
     /// </summary>
+    /// <param name="input">The rows of this side.</param>
+    /// <param name="hash">A row's hash, the same in every process.</param>
+    /// <param name="lines">The lines the rows go to.</param>
+    /// <param name="placement">How the grid is chosen for any number of workers. It is part of a snapshot's fingerprint: one
+    /// is only restored where the rows are placed in the same way.</param>
     /// <remarks>
     /// Outside a <see cref="ParallelCircuit"/>, or with a single worker, there is nothing to send, so this returns
     /// <paramref name="input"/> unchanged and adds no operator.
     /// </remarks>
     public Stream<ZSet<TRow, TWeight>> GridExchange<TRow, TWeight>(
-        Stream<ZSet<TRow, TWeight>> input, Func<TRow, int> hash, WorkerLines lines)
+        Stream<ZSet<TRow, TWeight>> input, Func<TRow, int> hash, WorkerLines lines, string placement)
         where TRow : notnull
         where TWeight : struct, IZRing<TWeight>
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(hash);
+        ArgumentException.ThrowIfNullOrEmpty(placement);
 
         if (_parallel is null || _parallel.Workers <= 1)
         {
@@ -427,7 +433,7 @@ public sealed class CircuitBuilder
         var port = _parallel.OpenExchange<IReadOnlyList<KeyValuePair<TRow, TWeight>>>(
             "grid", HasTransport ? ExchangePayload.Bucket(input) : null, BuildLabel);
         var output = new Stream<ZSet<TRow, TWeight>>(ZSet<TRow, TWeight>.Empty) { DeltaFormat = input.DeltaFormat };
-        _root.AddOperator(new GridExchangeOp<TRow, TWeight>(input, output, hash, lines, port));
+        _root.AddOperator(new GridExchangeOp<TRow, TWeight>(input, output, hash, lines, placement, port));
         return output;
     }
 

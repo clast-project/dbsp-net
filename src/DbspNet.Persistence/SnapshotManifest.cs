@@ -223,7 +223,8 @@ public sealed record SnapshotManifest(
     /// <c>(int, decimal, decimal)</c> hashes differently from one over
     /// <c>(long, decimal, decimal)</c>. With <paramref name="useAliases"/>, operators
     /// implementing <see cref="IFingerprintAlias"/> hash as the type they replaced — the
-    /// fingerprint a snapshot written before that replacement carries.
+    /// fingerprint a snapshot written before that replacement carries. An operator that places rows in one of
+    /// several ways adds which (<see cref="IFingerprintPlacement"/>).
     /// </summary>
     internal static string ComputeCircuitFingerprint(RootCircuit circuit, bool useAliases = false)
     {
@@ -234,7 +235,13 @@ public sealed record SnapshotManifest(
             var type = op is IFingerprintIdentity identity ? identity.FingerprintType
                 : useAliases && op is IFingerprintAlias alias ? alias.FingerprintAliasType
                 : op.GetType();
-            sb.Append(i).Append(':').Append(StableTypeName.Of(type)).Append(';');
+            sb.Append(i).Append(':').Append(StableTypeName.Of(type));
+            if (op is IFingerprintPlacement placed)
+            {
+                sb.Append('@').Append(placed.FingerprintPlacement);
+            }
+
+            sb.Append(';');
         }
 
         var bytes = Encoding.UTF8.GetBytes(sb.ToString());
