@@ -944,10 +944,22 @@ internal sealed class OrderedPartitionStore
     /// </summary>
     internal const int QueuedAlone = 1024;
 
-    // The queue into the record; the cache stays, and equals the record from here.
+    // The queue into the record; the cache stays, and equals the record from here. What a cached partition
+    // gained was counted in the queue, so it is counted again, by the rows it holds now.
     private void WriteQueue()
     {
-        var bytes = _pending.Values.Sum(q => q.Bytes);
+        long bytes = 0;
+        foreach (var (key, queued) in _pending)
+        {
+            bytes += queued.Bytes;
+            if (_small.TryGetValue(key, out var rows) && rows is CachedRows cached)
+            {
+                bytes += cached.Bytes;
+                cached.Bytes = CachedPartitionOverhead + ManagedSize.Row(key) + cached.Keys.Sum(row => ManagedSize.Row(row) + CachedRowOverhead);
+                bytes -= cached.Bytes;
+            }
+        }
+
         Flush();
         Interlocked.Add(ref _cacheBytes, -bytes);
     }

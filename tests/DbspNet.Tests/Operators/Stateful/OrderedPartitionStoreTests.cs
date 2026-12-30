@@ -383,6 +383,48 @@ public class OrderedPartitionStoreTests
         Assert.Empty(store.Read(new StructuralRow(200), long.MinValue, long.MaxValue, false, out _));
     }
 
+    /// <summary>What a cached partition gained is counted in the queue until the queue is written, and then in the cache: the rows
+    /// are still held.</summary>
+    [Fact]
+    public void RowsACachedPartitionGained_AreCountedAfterTheQueueIsWritten()
+    {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low);
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        var next = 100;
+        void WriteQueue()
+        {
+            for (var flushes = store.Flushes; store.Flushes == flushes; next++)
+            {
+                Append(store, next);
+                Tick(store, next, 1, -1);
+            }
+        }
+
+        Tick(store, 0, 1, 1);
+        var narrow = store.CacheBytes;
+        var wide = Enumerable.Range(1, 3).Select(v => new StructuralRow((long)v, Utf8String.Of(new string('x', 50_000)), 0)).ToList();
+        store.Integrate([.. wide.Select(row => (new StructuralRow(0), row, 1L))]);
+        store.EndTick();
+        var grown = store.CacheBytes;
+        Assert.True(grown > narrow + 100_000);
+
+        // Written twice: what is counted neither goes nor adds up.
+        WriteQueue();
+        Assert.InRange(store.CacheBytes, grown - 2_000, grown + 2_000);
+        WriteQueue();
+        Assert.InRange(store.CacheBytes, grown - 2_000, grown + 2_000);
+
+        // The rows go, and what they were counted for goes with the next write.
+        store.Integrate([.. wide.Select(row => (new StructuralRow(0), row, -1L))]);
+        store.EndTick();
+        WriteQueue();
+        Assert.InRange(store.CacheBytes, 1, narrow + 2_000);
+        Tick(store, 0, 1, -1);
+        WriteQueue();
+        Assert.Equal(0, store.CacheBytes);
+    }
+
     /// <summary>A queue that is not large next to the cache waits.</summary>
     [Fact]
     public void AQueueSmallNextToTheCache_IsNotWritten()
