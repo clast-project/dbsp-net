@@ -44,5 +44,5 @@ internal static class RunPins
     private static bool SameStore(ITableFileSystem a, ITableFileSystem b) =>
         ReferenceEquals(a, b)
         || (a is IO.Local.LocalTableFileSystem la && b is IO.Local.LocalTableFileSystem lb
-            && string.Equals(la.RootPath, lb.RootPath, StringComparison.Ordinal));
+            && string.Equals(la.Identity, lb.Identity, StringComparison.Ordinal));
 }

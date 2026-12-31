@@ -22,7 +22,7 @@ public static class CheckpointCleanup
     // object over the same directory still waits.
     private static readonly Dictionary<object, Task> Pending = new();
 
-    private static object Key(ITableFileSystem fs) => fs is IO.Local.LocalTableFileSystem local ? "local:" + local.RootPath : fs;
+    private static object Key(ITableFileSystem fs) => fs is IO.Local.LocalTableFileSystem local ? "local:" + local.Identity : fs;
 
     /// <summary>Whether cleanup runs after the checkpoint returns.</summary>
     public static bool Deferred => Override.Value ?? true;

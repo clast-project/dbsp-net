@@ -1038,6 +1038,40 @@ replace = "return (tick, generation);"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LayoutSwitchTests"
 expect  = "killed"
 
+# ...nor, after a restart, a name that only its run files still have...
+[[mutant]]
+id      = "run-names-of-runs-only-are-free"
+file    = "src/DbspNet.Persistence/Snapshot.cs"
+find    = "foreach (var under in new[] { string.Empty, Runs.RunSweep.RunsPrefix })"
+replace = "foreach (var under in new[] { string.Empty })"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LayoutSwitchTests"
+expect  = "killed"
+
+# ...and a store is the same under every spelling of its path.
+[[mutant]]
+id      = "store-identity-keeps-the-separator"
+file    = "src/DbspNet.Persistence/IO/Local/LocalTableFileSystem.cs"
+find    = "Identity = Path.TrimEndingDirectorySeparator(_rootPath).ToUpperInvariant();"
+replace = "Identity = _rootPath.ToUpperInvariant();"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LayoutSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "pins-of-another-spelling-ignored"
+file    = "src/DbspNet.Persistence/Runs/RunPins.cs"
+find    = "string.Equals(la.Identity, lb.Identity, StringComparison.Ordinal)"
+replace = "string.Equals(la.RootPath, lb.RootPath, StringComparison.Ordinal)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LayoutSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "snapshot-names-of-another-spelling"
+file    = "src/DbspNet.Persistence/SnapshotNames.cs"
+find    = "Local.GetOrAdd(local.Identity,"
+replace = "Local.GetOrAdd(local.RootPath,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LayoutSwitchTests"
+expect  = "killed"
+
 [[mutant]]
 id      = "blocked-trace-names-swept-runs"
 file    = "src/DbspNet.Persistence/Blocks/BlockedTraceCheckpoint.cs"
