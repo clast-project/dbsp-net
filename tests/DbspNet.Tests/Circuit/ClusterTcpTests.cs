@@ -542,7 +542,7 @@ public class ClusterTcpTests
         return socket;
     }
 
-    private static byte[] Hello(uint magic = 0x48584244, uint version = 1, int from = 1, int to = 0, long incarnation = 7)
+    internal static byte[] Hello(uint magic = 0x48584244, uint version = 1, int from = 1, int to = 0, long incarnation = 7)
     {
         var hello = new byte[56];
         BinaryPrimitives.WriteUInt32LittleEndian(hello, magic);

@@ -189,7 +189,8 @@ id      = "control-ticks-again-after-a-failure"
 file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
 find    = '''            _told = true;
 '''
-replace = ''''''
+replace = '''            _told = _tick < 0;
+'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
 timeout = 90
@@ -409,7 +410,7 @@ timeout = 90
 id      = "tcp-control-silent-end-is-not-told"
 file    = "src/DbspNet.Core/Circuit/TcpControl.cs"
 find    = '''if (over is not TimeoutException)'''
-replace = '''if (over is not null)'''
+replace = '''if (over.Message.Length > 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
 timeout = 90

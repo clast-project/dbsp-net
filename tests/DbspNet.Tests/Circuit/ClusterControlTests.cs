@@ -189,6 +189,45 @@ public class ClusterControlTests
         Assert.Equal((0, (int?)1), Thrown<GroupFailedException>(control) is var e ? (e.Group, e.Peer) : default);
     }
 
+    /// <summary>All are done, but whose fault a broken link was is not known yet: the tick is not over before that, and nobody is asked where it is.</summary>
+    [Fact]
+    public void ATickThatAllAreDoneWith_WaitsForTheWordOnABrokenLink()
+    {
+        var (control, groups) = Loop(2);
+        control.Poll = TimeSpan.Zero;
+        groups[0].OnGo = go =>
+        {
+            control.Done(0, new TickDone(go.Tick, []));
+            control.Faulted(0, Link(1));
+        };
+        groups[1].OnGo = go => control.Done(1, new TickDone(go.Tick, []));
+        Assert.All(groups, g => g.OnAsk = _ => Assert.Fail("a tick that has failed is asked about"));
+        var looks = 0;
+        control.Polled = () =>
+        {
+            if (++looks == 3)
+            {
+                control.Faulted(1, new IOException("no memory"));
+            }
+
+            return null;
+        };
+        Assert.Equal("group 1 of the cluster failed: no memory", Thrown<GroupFailedException>(control).Message);
+        Assert.Equal(3, looks);
+    }
+
+    /// <summary>A group whose word that it failed was lost still says so with its next heartbeat.</summary>
+    [Fact]
+    public void AFaultThatOnlyAHeartbeatTells_FailsTheCluster()
+    {
+        var (control, groups) = Loop(2);
+        control.Beat(1, default);
+        Assert.Null(control.Failure);
+        control.Beat(1, new GroupHealth(new IOException("no memory"), null));
+        Assert.Equal("group 1 of the cluster failed: no memory", control.Failure!.Message);
+        Assert.All(groups, g => Assert.Same(control.Failure, g.Aborted));
+    }
+
     /// <summary>A group that does not stop is not waited for without end, and the others were told long before.</summary>
     [Fact]
     public void AFailedTick_WaitsForTheGroupsToStop_ButNotForEver()
@@ -237,6 +276,7 @@ public class ClusterControlTests
             }
 
             control.Report(1, round, Quiet(round) with { State = GroupState.Running }, default);
+            control.Report(1, round - 1, Quiet(-1), default); // nor does it replace the right one
         };
         Assert.Contains("enough", Thrown<GroupFailedException>(control).Message, StringComparison.Ordinal);
         Assert.Equal([1, 1], rounds[0]);
@@ -324,6 +364,10 @@ public class ClusterControlTests
         Assert.Equal(workers, r.Workers);
         Assert.Equal(("IOException", "why"), back.Health.Fault is RemoteFailureException f ? (f.Type, f.Message) : default);
         Assert.Throws<InvalidDataException>(() => back.ReportOf(3));
+        foreach (var wrong in (GroupReport[])[report with { Sent = [0] }, report with { Received = [0] }, report with { Marked = [0] }, report with { Missing = [null] }])
+        {
+            Assert.Throws<InvalidDataException>(() => Cross(ControlMessage.Reported(12, wrong, default)).ReportOf(2));
+        }
 
         Exception Failure(Exception e) => Cross(new ControlMessage(ControlKind.Failed, Failure: FailureWords.Of(e))).Failure!.ToException();
         var hang = Assert.IsType<DbspHangException>(Failure(new AggregateException(new DbspHangException("it hung", workers, [], 0), new IOException("then"))));
@@ -644,6 +688,15 @@ public class ClusterControlTests
         using (var data = new ClusterDoor(DoorKind.Data, 0, [], 7, TcpNetwork.Secret, listens: false))
         {
             Assert.Throws<GroupLinkException>(() => data.Connect([(ClusterDoor.ControlSide, server.Address)], HangGuard.Timeout));
+        }
+
+        // It is turned away at its first words: only what opens like a control connection gets an answer.
+        foreach (var (magic, answered) in ((uint, bool)[])[(DoorKind.Data.Magic, false), (DoorKind.Control.Magic, true)])
+        {
+            using var raw = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { ReceiveTimeout = (int)HangGuard.Timeout.TotalMilliseconds };
+            raw.Connect(server.Address);
+            ClusterDoor.SendAll(raw, ClusterTcpTests.Hello(magic, from: 0, to: ClusterDoor.ControlSide));
+            Assert.Equal(answered, raw.Receive(new byte[1]) == 1);
         }
 
         Assert.True(accepts.IsAlive);
