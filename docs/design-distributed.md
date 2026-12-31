@@ -279,10 +279,10 @@ budget error (D12) rather than hanging.
 Investigation: **I5.1** a skew test where one destination receives most of a tick, under
 a memory limit, in-process first (D14(b)).
 
-**Decided for the simulation (2026-12-28; the receive thread and the unbounded inbox are built, §6.5, "Groups of a cluster"):** links are bounded, and a
-receive thread per process only files what arrives and never waits for a worker, so full links drain while every worker is sending. The inbox it files into has no bound at first.
-It then gets a byte budget, past which it appends encoded frames to a file: (c), measured by I5.1. Left for later: credits (b),
-and charging received bytes to `MemoryBudget`.
+**Decided for the simulation (2026-12-28) and built (2026-12-30; §6.5, "Bounded links and the inbox budget"):** links are bounded, and a
+receive thread per process only files what arrives and never waits for a worker, so full links drain while every worker is sending. The inbox it files into has
+a byte budget, past which it appends encoded frames to a file: (c), measured by I5.1. Left for later: credits (b), and lowering the budget under memory pressure
+(§6.5; `MemoryBudget`, named here at first, is the report of an out-of-memory error, not an account that could be charged).
 
 A waiting worker still relieves memory pressure, whatever it waits for: `PressureRelief.WaitRelieving` takes a `WaitPoint`
 (built 2026-12-28; §6.5, "Wait points").
@@ -537,7 +537,7 @@ share a static by mistake, since they live in one real process.
 In PRs: (1) wait points, **built**; (2) the codec, in two parts: (2a) the codec itself, **built** (§6.5, "Batch codec"), and
 (2b) the row formats from the compiler, the refusals, and real programs run through the codec, **built** (§6.5, "Exchange row formats"); (3) the backend, a reliable transport, the cluster, and D13's comparison, **built** (§6.5, "Groups of a cluster");
 (4) faults and fencing, in two parts: (4a) the faults a cluster survives, **built** (§6.5, "Faults a cluster survives"), and (4b) the cluster's rule, drops, crashes, and a cluster that
-starts again on the same network, **built** (§6.5, "The cluster's rule"); (5) the bounded inbox and I5.1.
+starts again on the same network, **built** (§6.5, "The cluster's rule"); (5) bounded links, the bounded inbox and I5.1, **built** (§6.5, "Bounded links and the inbox budget").
 
 ### D15. Out of scope at first
 
@@ -571,7 +571,8 @@ stays offline), and availability (D10(b)/(c)).
    collectives on it, **and so are the step-boundary collectives** (D8(c); §6.5, "Step-boundary collectives"). This step is done.
 2. **In-process simulation backend (D14(b)):** encoded transport, completion, flow
    control, fencing and abort, all under a seeded fault injector. Distributed ≡ single
-   process. Designed 2026-12-28 (D14); the wait points, the batch codec, the row formats, and the groups with their cluster are built (§6.5, "Wait points", "Batch codec", "Exchange row formats" and "Groups of a cluster"), and so are the faults a cluster survives, those that fail a tick, and the cluster's rule (§6.5). The bounded inbox is left.
+   process. Designed 2026-12-28 (D14); the wait points, the batch codec, the row formats, and the groups with their cluster are built (§6.5, "Wait points", "Batch codec", "Exchange row formats" and "Groups of a cluster"), and so are the faults a cluster survives, those that fail a tick, the cluster's rule, and bounded links with a bounded inbox (§6.5). **This step is done**; what it leaves for step 3 is at the end of
+   §6.5, "Bounded links and the inbox budget".
 3. **Multiprocess over TCP**, fixed membership, on one host (I7.2), then two machines. Measure
    against the bars from I0.3 (§0): first the one-host G2 bar (SF10 batch 1, 2 × 6 within 5% of
    1 × 12 on the M4), then ≥1.6× one machine on two machines at 10 GbE, and the G1 bar (SF100
@@ -1480,7 +1481,7 @@ are as before. In this order:
 | before its turn | held back until the messages before it have come |
 | after its source has completed | the circuit fails |
 
-- *Holding back* has no bound of its own. What waits is part of what this tick sends the group, and the inbox would hold it too. PR 5's budget has to cover both. `GroupReceiveCounts` has the number and the
+- *Holding back* has no bound of its own: what waits is part of what this tick sends the group, and counts towards the inbox's budget (below). `GroupReceiveCounts` has the number and the
   most at once.
 - *The same content* is the destination, the kind, the length and the frame's checksum, kept for each message until the tick ends. A copy whose bytes do not match its checksum
   fails the circuit, since nobody else looks at it. After the tick a copy is ignored unseen.
@@ -1541,6 +1542,62 @@ runs all its ticks again.
 Gates, against main (`4a3ce305`), on the M4: the default, codec, forced and forced+critical suites pass. The random programs of a cluster pass at `DBSPNET_RANDOM_PROGRAMS=4000` with three seeds. `w1profile` B/ev is identical on
 all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, has the same digests, and B/ev within 0.2%. TPC-DI batch 1 was not run: the step of a circuit that is no group of a cluster runs none of the
 changed code. All mutants of `cluster.toml`, `batchcodec.toml`, `waits.toml`, `exchange.toml` and `hang.toml` are killed; 37 are new. The new tests add a few seconds to the default suite and a minute to each forced one.
+
+**Bounded links and the inbox budget (2026-12-30).** D5's requirement is that receiving always makes progress. It rests on what each thread may wait for:
+
+| waits for | a worker | a link | the disk |
+|---|---|---|---|
+| a worker, in `Send` | no | yes: the peer's receive thread | no |
+| a worker, in `Receive` | its sources | no | yes, to read |
+| the receive thread | no | no, except for its next message | yes, to write |
+| the control side | no | no | no |
+
+- *Full links make no cycle.* A blocked `Send` waits only for the receive thread at the other end, and that one waits for no worker and no link. So as long as that thread runs, every `Send` returns, and
+  the worker counts as running, which it is: it is in no wait point, its group is not quiet, and the rule says nothing. If the thread does not run, its group has failed or its process is gone. The control side learns that
+  from the group, not from the rule, and aborts the others.
+- *The abort has to end a `Send`*, so `IGroupTransport.Send` takes the circuit's token. Without it the abort would not reach a worker that sends to a group that is gone, and disposing the transport would not help: the
+  circuit joins its workers first. After a failure the receive thread goes on taking messages and lets go of them, so its peers' links drain until it is disposed.
+- *A marker never waits.* It comes from the control side's thread, and has a method of its own, `SendMarker`. If the link is full, the transport keeps the marker until there is room, behind all that was sent before it.
+- *The budget* (`DBSPNET_EXCHANGE_INBOX_MIB`, 256 by default) is one for the group: over all its workers and exchanges, for frames in their turn and held back. A part for each would run out where the skew is while the others' stand empty. It counts the pooled
+  buffers, which can be nearly twice as long as their frames. What was filed is never more than the budget. Beside it are the frame in the receive thread's hand, one for each worker that decodes, what the links hold, and a small record of each
+  message. The default is above what TPC-DI at SF=3 needs: its largest load on one destination in one exchange-tick is 36 MiB (§6.1), so about 110 MiB for six workers from another six.
+- *What goes to the file* is the frame that finds no room. Those that came before it are mostly read before it. The receive thread writes the frame before it takes the group's lock, so neither a report nor the end of a tick waits for the disk; a copy
+  that turns out not to be needed lets go of its room. The worker reads it back on its own thread, where it also decodes.
+- *The file* (`FrameFile`) is one for the group, appended to, and deleted with the last frame in it. So there is none between ticks, nor after a failure once the circuit is disposed. It is in the spiller's directory, under the same setting, and the next process deletes what
+  a dead one left (`SpillDirectory`, now in `DbspNet.Core`). The block spiller itself does not fit: it writes the runs of traces, needs a block cache to be of use, and frees a file whose readers it cannot count only after a garbage collection. A frame's readers
+  are known when it is filed. The two are counted apart (`GroupInboxCounts`). The first file of a process deletes what dead ones left before it is
+  written, as the first block spill did already. Here the receive thread does that: it took 0.6 s for one directory of 51 MB, and close to 5 s after several crashes. The tick waits for it, once.
+- *Checks.* A frame's own checksum is checked when it is decoded, as before. When it is read back, that checksum must also be the one it came with, or a frame from another place in the file would pass.
+- *A disk that fails* fails the circuit with an error that says which group, file and message, how many bytes, and why. The receive thread does not keep the frame in memory instead: that would take the bound away
+  when it matters. A read that fails is the worker's fault, like a frame it refuses. *A disk that neither answers nor fails* gives no verdict: the message counts as under way.
+
+*I5.1* (`ClusterInboxTests`; M4, four workers in two groups, links of four messages). 98% of 4 million rows have one key, and are joined and summed by one worker, whose group gets 39 MB from the other. Median of six runs:
+
+| budget | most held | through the file | tick |
+|---|---|---|---|
+| none | 62.7 MB of buffers | 0 | 2.85 s |
+| 4 MiB | 4.2 MB | 36.6 MB in 231 frames | 2.84 s |
+| 0 | 0 | 39.3 MB in 265 frames | 2.81 s |
+
+The ranges overlap (2.63 to 3.01 s), so the file costs nothing that shows; it was in the page cache, not on the disk. **The budget bounds the inbox and not the step.** The heap grew by about 920 MiB in all three: the worker makes one delta of all it received,
+and decoded rows take far more than their frames. On a skewed bulk load the step's own spill (`DBSPNET_STEP_SPILL_ROWS`) is what bounds memory; the inbox budget sees to it that the network adds only a fixed amount.
+
+*What is checked.* The 26-view program with late, repeated and old messages, with a lost one, and in a second life, over links of two to five messages and with budgets from nothing to 8,000 bytes. Of the random clusters half have links of one to six messages, and
+three in four have a budget of 0, 256 or 4,096 bytes; about one in ten of all loses a message or a process and starts again. After each tick no file is left, nor after a cluster that failed, crashed or was disposed, and no group ever held more than its budget. A sender to a group that crashed,
+or that no longer receives, is freed by the abort, and is no waiter in any report before it. A full disk, one that breaks, and frames that come back altered, short or in the place of another each fail the tick by name.
+
+Gates, against main (`6acf6e06`), on the M4: the default, codec, forced and forced+critical suites pass. The random programs of a cluster pass at `DBSPNET_RANDOM_PROGRAMS=4000` with three seeds. `w1profile` B/ev is identical on
+all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, gives the same digests, and B/ev within 0.2%. All 270 mutants of the lists `cluster`, `batchcodec`, `waits`, `exchange` and `hang` are killed, 26 of them new.
+The new tests add about a second to the default suite, and 4 to 10 s to the 475 s that the cluster's tests take where every operator spills. TPC-DI was not run: a circuit without groups runs none of the changed code.
+
+*What step 2 leaves for step 3:*
+- The transport over TCP has to give what `IGroupTransport` asks. `Send` must end with the abort, also halfway through a frame, after which the connection is of no use. A marker must be kept if the socket is full, and go out later without a worker's help.
+  It must come after all that was sent before it, which one connection for each pair of processes gives. Its receive side must not wait for one peer while another has something to say.
+- A process that is gone or silent is noticed by the control plane (heartbeats), as is a disk that does not answer. Faults of a group that is done with the tick have to be looked for, as the harness does.
+- A lower budget under memory pressure, and the inbox in the out-of-memory report. `MemoryPressure` sees these buffers already, since they are managed.
+- Whether 256 MiB is right when two processes share a machine, and what the file costs on a disk that has to write it: measured with SF10. Compression, below 10 GbE, makes frames in the inbox and the file smaller too.
+- Room in the file is used again only when all of it is free. Credits (D5(b)) would keep it from growing; nothing measured so far asks for them.
+- The incarnation needs a durable source (step 5).
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into
