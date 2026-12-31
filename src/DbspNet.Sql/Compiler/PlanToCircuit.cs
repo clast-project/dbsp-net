@@ -2386,9 +2386,11 @@ public static partial class PlanToCircuit
     /// extractor for the monotone value from the join-key row (which stores the
     /// equi-key columns in EquiKeys order). The analyzer's output marking asks
     /// the same of a key, and for outer joins flags only the preserved side's.
+    /// <para>With a <paramref name="replicated"/> right side the frontier is the one all workers agreed on
+    /// (<see cref="MutableFrontier.Agreed"/>), a step behind: collected by each worker's own, the copies would differ.</para>
     /// </summary>
     private static (IFrontier? Frontier, Func<StructuralRow, long>? MonotoneKey) ResolveJoinKeyFrontier(
-        JoinPlan plan, CompileContext ctx)
+        JoinPlan plan, CompileContext ctx, bool replicated = false)
     {
         for (var i = 0; i < plan.EquiKeys.Count; i++)
         {
@@ -2415,7 +2417,7 @@ public static partial class PlanToCircuit
             {
                 if (ctx.Frontiers.TryGetValue(source, out var f))
                 {
-                    frontiers.Add(f);
+                    frontiers.Add(replicated && f is MutableFrontier own ? own.Agreed : f);
                 }
             }
 
@@ -4609,7 +4611,7 @@ public static partial class PlanToCircuit
                 : builder.MapFilterGroupProject<StructuralRow, StructuralRow, StructuralRow, StructuralRow, Z64>(
                     side, pre, keyOf, static row => row);
 
-        var (gcFrontier, gcMonotoneKey) = ResolveJoinKeyFrontier(plan, ctx);
+        var (gcFrontier, gcMonotoneKey) = ResolveJoinKeyFrontier(plan, ctx, replicated: ShouldBroadcastRight(plan.Right, ctx));
 
         // Push a residual (non-equi ON conjunct spanning both sides — e.g. a
         // temporal-SCD `ts BETWEEN lo AND hi`) INTO the join combine rather than
@@ -5008,7 +5010,7 @@ public static partial class PlanToCircuit
         // GC license requires the equi-key be monotone on BOTH sides (not just
         // the preserved left side): a future row on the non-monotone right side
         // could still flip a left key from unmatched to matched below the frontier.
-        var (gcFrontier, gcMonotoneKey) = ResolveJoinKeyFrontier(plan, ctx);
+        var (gcFrontier, gcMonotoneKey) = ResolveJoinKeyFrontier(plan, ctx, replicated: broadcastRight);
 
         // Where the preserved side is not exchanged (W<=1, or a broadcast right), its own
         // Filter/Project chain runs inside the pass that indexes it, and NULL-keyed rows are

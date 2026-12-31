@@ -996,3 +996,36 @@ find    = "            if (_small.ContainsKey(key))"
 replace = "            if (_pending.Count < 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.OrderedPartitionStoreTests"
 expect  = "killed"
+
+# The copies of a broadcast join's right side are then never collected.
+[[mutant]]
+id      = "lateness-frontier-never-agreed"
+file    = "src/DbspNet.Core/Operators/Stateful/LatenessOperator.cs"
+find    = '''
+        _frontier.Agree();
+    }
+'''
+replace = '''
+    }
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+# The first step after a restore then drops nothing, and copies that differed still do after it.
+[[mutant]]
+id      = "lateness-frontier-restored-not-agreed"
+file    = "src/DbspNet.Core/Operators/Stateful/LatenessOperator.cs"
+find    = '''            _frontier.Agree();
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+# The frontier is agreed, but the join drops nothing below it.
+[[mutant]]
+id      = "blocked-join-collects-nothing"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedJoinOp.cs"
+find    = "if (frontier == long.MinValue || frontier <= _lastGcFrontier)"
+replace = "if (frontier <= _lastGcFrontier || frontier != long.MinValue)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests.A_join_on_a_lateness_key"
+expect  = "killed"

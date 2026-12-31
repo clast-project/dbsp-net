@@ -57,6 +57,12 @@ GC only reclaims state; no operator's output reads a frontier (checked: every `I
 uses it only in `CollectGarbage` or in metrics). So a per-worker GC frontier that lags slightly cannot
 change results. It only bounds state a little later than serial does, by at most one tick.
 
+**State with copies is collected by the agreed frontier.** A broadcast join holds its right side on every worker, and a
+re-shard compares the copies (design-durable-state.md §1d). Collected by each worker's own `max(G(t−1), local_w(t))`,
+they differ after a step whose latest row only some workers saw, and the re-shard refused such a snapshot. So a join
+with a broadcast side reads `MutableFrontier.Agreed`, `G(t−1) − lateness`: the same on every worker, one tick behind
+serial.
+
 ### Q2 Mechanism: a driver-side reduction between "done" and the next "go", with no new barrier
 
 `ParallelCircuit.Step` is already two rendezvous on `_barrier`:

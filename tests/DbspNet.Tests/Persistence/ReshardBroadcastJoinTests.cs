@@ -6,6 +6,7 @@
 // says: on any other worker, a later change of the right side joins them there and the consumer has no
 // such group. Required: every shape below equals the serial program after a change of the worker count.
 using DbspNet.Core.Algebra;
+using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful;
 using DbspNet.Persistence;
@@ -234,6 +235,179 @@ public class ReshardBroadcastJoinTests
             Assert.NotEmpty(expected);
             Assert.Equal(expected, Dump(restored.Outputs["v"].CurrentView, width));
         }
+    }
+
+    /// <summary>
+    /// A join on event times is collected by the frontier, which within a step is each worker's own: only the worker that
+    /// got the latest row knows of it. The copies of the right side are the same after every step all the same, so a
+    /// checkpoint taken after any of them can be re-sharded, and the run goes on as the serial one.
+    /// </summary>
+    [Theory]
+    [InlineData("JOIN", 2, 3)]
+    [InlineData("JOIN", 4, 2)]
+    [InlineData("LEFT JOIN", 2, 3)]
+    [InlineData("LEFT JOIN", 3, 5)]
+    public async Task A_join_on_a_lateness_key_can_be_resharded_after_any_step(string join, int from, int to)
+    {
+        var sql = LatenessSql(join);
+        const int Steps = 12;
+        var random = new Random(7);
+        var feed = Enumerable.Range(0, Steps + 2).Select(step => Enumerable.Range(0, random.Next(4))
+            .Select(_ => (Table: random.Next(2) == 0 ? "l" : "m", Row: new object?[] { (long)((2 * step) + random.Next(4)), random.Next(5) })).ToList()).ToList();
+        using var p = CompileLateness(join, from);
+        var serial = SqlProgram.Compile(sql, Views);
+        var collectedBelow = new long[from];
+        for (var step = 0; step < Steps; step++)
+        {
+            Push((table, row) => serial.Table(table).Insert(row), step);
+            serial.Step();
+            Push((table, row) => p.Table(table).Insert(row), step);
+            collectedBelow = [.. p.Circuit.Replicas.Select(worker => Reached(worker) ?? long.MinValue)];
+            p.Step();
+            Assert.Equal(Dump(serial.Outputs["v"].CurrentView, 3), Dump(p.Outputs["v"].CurrentView, 3));
+
+            var fs = new InMemoryTableFileSystem();
+            await ParallelSnapshot.WriteAsync(p.Circuit, fs);
+            using var restored = CompileLateness(join, to);
+            Assert.Equal(from, await ParallelReshard.RewriteAsync(fs, restored));
+            await ParallelSnapshot.ReadAsync(restored.Circuit, fs);
+            var again = SqlProgram.Compile(sql, Views);
+            for (var i = 0; i <= step + 2; i++)
+            {
+                Push((table, row) => again.Table(table).Insert(row), i);
+                again.Step();
+                if (i > step)
+                {
+                    Push((table, row) => restored.Table(table).Insert(row), i);
+                    restored.Step();
+                }
+            }
+
+            Assert.Equal(Dump(again.Outputs["v"].CurrentView, 3), Dump(restored.Outputs["v"].CurrentView, 3));
+        }
+
+        // It is collected all the same, on every worker by the frontier that both tables have reached together: of the keys
+        // below the one that the last step began with, none is left. A worker that dropped nothing would hold every key of m.
+        for (var worker = 0; worker < from; worker++)
+        {
+            var reached = Reached(p.Circuit.Replicas[worker]);
+            Assert.InRange(reached!.Value, Steps, 2 * Steps);
+            var held = Assert.Single(Operators(p.Circuit.Replicas[worker]), o => o.MetricName.Contains("Join", StringComparison.Ordinal));
+            Assert.Equal(reached, held.GcFrontier);
+
+            var most = Keys("l", collectedBelow[worker]) + Keys("m", collectedBelow[worker]);
+            Assert.True(most < Keys("m", long.MinValue));
+            Assert.InRange(held.RetainedRows, 1, most);
+        }
+
+        static List<IIntrospectable> Operators(RootCircuit worker) => [.. worker.Operators.OfType<IIntrospectable>()];
+
+        static long? Reached(RootCircuit worker) => Operators(worker).Where(o => o.MetricName == "Lateness").Min(o => o.GcFrontier);
+
+        int Keys(string table, long atLeast) => feed.Take(Steps).SelectMany(rows => rows)
+            .Where(e => e.Table == table && (long)e.Row[0]! >= atLeast).Select(e => e.Row[0]).Distinct().Count();
+
+        void Push(Action<string, object?[]> insert, int step) => feed[step].ForEach(e => insert(e.Table, e.Row));
+    }
+
+    /// <summary>
+    /// A checkpoint whose copies differ, as an earlier version could write it: worker 1 still holds the rows that worker 0
+    /// has dropped. A re-shard refuses it. Restored on as many workers, one step drops them on every worker, since the
+    /// restored frontier is one that all have, and the checkpoint after it can be re-sharded.
+    /// </summary>
+    [Theory]
+    [InlineData("JOIN", false)]
+    [InlineData("JOIN", true)]
+    [InlineData("LEFT JOIN", false)]
+    [InlineData("LEFT JOIN", true)]
+    public async Task A_checkpoint_whose_copies_differ_is_put_right_by_one_step(string join, bool newRows)
+    {
+        var serial = SqlProgram.Compile(LatenessSql(join), Views);
+        var states = new InMemoryTableFileSystem();
+        using (var producer = CompileLateness(join, 2))
+        {
+            Both(producer, 1);
+            Both(producer, 10);
+            await SaveOperators(producer, "before");
+            Both(producer, null);
+            await SaveOperators(producer, "after");
+        }
+
+        var fs = new InMemoryTableFileSystem();
+        using (var differing = CompileLateness(join, 2))
+        {
+            foreach (var (path, op) in States(differing))
+            {
+                var behind = path.StartsWith("1/", StringComparison.Ordinal) && op is IIntrospectable o && o.MetricName.Contains("Join", StringComparison.Ordinal);
+                await op.LoadAsync(new TableFileSystemSnapshotContext(states, (behind ? "before/" : "after/") + path));
+            }
+
+            await ParallelSnapshot.WriteAsync(differing.Circuit, fs);
+        }
+
+        using (var refused = CompileLateness(join, 3))
+        {
+            var ex = await Assert.ThrowsAsync<InvalidDataException>(async () => await ParallelReshard.RewriteAsync(fs, refused));
+            Assert.Contains("is stated replicated, but worker 1 holds 2 entries and worker 0 1", ex.Message, StringComparison.Ordinal);
+        }
+
+        using (var same = CompileLateness(join, 2))
+        {
+            await ParallelSnapshot.ReadAsync(same.Circuit, fs);
+            Both(same, newRows ? 11 : null);
+            await ParallelSnapshot.WriteAsync(same.Circuit, fs);
+        }
+
+        using var restored = CompileLateness(join, 3);
+        Assert.Equal(2, await ParallelReshard.RewriteAsync(fs, restored));
+        await ParallelSnapshot.ReadAsync(restored.Circuit, fs);
+        Both(restored, 10);
+        Both(restored, 14);
+        Both(restored, 13);
+
+        // One step of the serial program and of the parallel one, whose view then is the same.
+        void Both(ParallelCompiledProgram p, long? ts)
+        {
+            if (ts is { } at)
+            {
+                foreach (var table in new[] { "l", "m" })
+                {
+                    serial.Table(table).Insert(at, 1);
+                    p.Table(table).Insert(at, 1);
+                }
+            }
+
+            serial.Step();
+            p.Step();
+            Assert.Equal(Dump(serial.Outputs["v"].CurrentView, 3), Dump(p.Outputs["v"].CurrentView, 3));
+        }
+
+        async Task SaveOperators(ParallelCompiledProgram p, string name)
+        {
+            foreach (var (path, op) in States(p))
+            {
+                await op.SaveAsync(new TableFileSystemSnapshotContext(states, $"{name}/{path}"));
+            }
+        }
+
+        // The operators with state, by worker and place.
+        static IEnumerable<(string Path, ISnapshotable Op)> States(ParallelCompiledProgram p) =>
+            p.Circuit.Replicas.SelectMany((replica, worker) => replica.Operators.OfType<ISnapshotable>().Select((op, i) => ($"{worker}/{i}", op)));
+    }
+
+    private static string[] LatenessSql(string join) =>
+    [
+        "CREATE TABLE l (ts BIGINT NOT NULL LATENESS 2, x INT)",
+        "CREATE TABLE m (ts BIGINT NOT NULL LATENESS 2, y INT)",
+        $"CREATE VIEW v AS SELECT l.ts, l.x, m.y FROM l {join} m ON l.ts = m.ts",
+    ];
+
+    private static ParallelCompiledProgram CompileLateness(string join, int workers)
+    {
+        Assert.True(SqlProgram.TryCompileParallel(
+            LatenessSql(join), Views, workers, out var compiled, ArrowSqlSnapshotCodecs.Instance, new CompileOptions { BroadcastSmallDimensionJoins = true }));
+        Assert.Single(compiled!.ReshardSpecs.Values, IsBroadcastJoin);
+        return compiled;
     }
 
     /// <summary>A snapshot re-sharded before the fix, its left rows spread anywhere, is refused at its next

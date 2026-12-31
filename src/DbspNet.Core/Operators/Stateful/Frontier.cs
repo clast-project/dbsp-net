@@ -37,7 +37,19 @@ public interface IFrontier
 /// </summary>
 public sealed class MutableFrontier : IFrontier
 {
+    private readonly AgreedFrontier _agreed = new();
+
     public long Value { get; private set; } = long.MinValue;
+
+    /// <summary>
+    /// The bound as every worker has it: <see cref="Value"/> as it stood after the last step, or as it was restored, without
+    /// what this worker's shard has added in the running step. State of which every worker holds a copy is collected by this
+    /// one, so that the copies stay the same (a re-shard compares them).
+    /// </summary>
+    internal IFrontier Agreed => _agreed;
+
+    /// <summary>Every worker's <see cref="Value"/> is this one now.</summary>
+    internal void Agree() => _agreed.Value = Value;
 
     /// <summary>
     /// Advance the bound to <paramref name="value"/>. Never moves the frontier
@@ -49,6 +61,11 @@ public sealed class MutableFrontier : IFrontier
         {
             Value = value;
         }
+    }
+
+    private sealed class AgreedFrontier : IFrontier
+    {
+        public long Value { get; set; } = long.MinValue;
     }
 }
 

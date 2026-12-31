@@ -39,7 +39,8 @@ namespace DbspNet.Core.Operators.Stateful;
 /// parallel step the max over the workers' <c>maxSeen</c>, in every process, is handed back to
 /// each (<see cref="AdoptGlobalMax"/>), so every replica starts the next tick from the same
 /// frontier as the serial path would. Within a tick a replica's frontier advances by its own shard's
-/// max, which is never above the serial in-tick value, so GC stays sound. A snapshot is taken
+/// max, which is never above the serial in-tick value, so GC stays sound. State that every worker holds a copy of
+/// is collected by the frontier they agreed on (<see cref="MutableFrontier.Agreed"/>). A snapshot is taken
 /// between steps, so every replica persists the same (global) value
 /// (docs/design-parallel-frontier.md).
 /// </para>
@@ -222,6 +223,9 @@ internal sealed class LatenessOperator<TRow> : IOperator, ISnapshotable, IIntros
             // Re-advance the frontier so the late-drop resumes consistently
             // with the GC'd downstream state restored alongside this op.
             _frontier.AdvanceTo(SaturatingSub(_maxSeen, _lateness));
+
+            // Every worker saved the same (global) maximum.
+            _frontier.Agree();
         }
     }
 
@@ -240,6 +244,7 @@ internal sealed class LatenessOperator<TRow> : IOperator, ISnapshotable, IIntros
         }
 
         _frontier.AdvanceTo(SaturatingSub(_maxSeen, _lateness));
+        _frontier.Agree();
     }
 
     private static long SaturatingSub(long a, long b) =>

@@ -2356,6 +2356,31 @@ replace = "projects ? null"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
 expect  = "killed"
 
+# Within a step a worker's frontier is its own: copies collected by it differ, and a re-shard refuses them.
+[[mutant]]
+id      = "broadcast-copies-collected-by-own-frontier"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''replicated && f is MutableFrontier own ? own.Agreed : f'''
+replace = '''f'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "broadcast-inner-join-collected-by-own-frontier"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = ''', replicated: ShouldBroadcastRight(plan.Right, ctx))'''
+replace = ''')'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "broadcast-left-join-collected-by-own-frontier"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = ''', replicated: broadcastRight)'''
+replace = ''')'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests"
+expect  = "killed"
+
 # Layers of expressions that read each other's columns twice double with each layer, wherever they are put into each other.
 [[mutant]]
 id      = "repeated-layers-composed"
