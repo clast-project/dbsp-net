@@ -1625,7 +1625,8 @@ id      = "frame-file-overwrites"
 file    = "src/DbspNet.Core/Circuit/FrameFile.cs"
 find    = '''            _length += bytes;
 '''
-replace = ''''''
+replace = '''            _length += bytes / 2;
+'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
 expect  = "killed"
 timeout = 100

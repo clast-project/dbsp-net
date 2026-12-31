@@ -379,14 +379,18 @@ public class ClusterInboxTests(ITestOutputHelper output)
     [Fact]
     public void OneWorkerThatReceivesMost_StaysWithinTheBudget()
     {
-        const long Budget = 128 << 10;
-        var unbounded = Skewed(60_000, long.MaxValue);
-        var bounded = Skewed(60_000, Budget);
+        // Where every operator spills, in chunks of two rows, the join of 60,000 rows of one key takes more than the harness's minute.
+        // So there are fewer rows there, and no frame of them fits the budget.
+        var forced = DbspNetSettings.Current.StepSpillRows == 0;
+        var rows = forced ? 4_000 : 60_000;
+        long budget = forced ? 8 << 10 : 128 << 10;
+        var unbounded = Skewed(rows, long.MaxValue);
+        var bounded = Skewed(rows, budget);
         Assert.Equal(unbounded.Rows, bounded.Rows);
         Assert.Equal(0, unbounded.Inbox.SpilledFrames);
-        Assert.InRange(unbounded.Inbox.MostBytes, 5 * Budget, long.MaxValue);
-        Assert.InRange(bounded.Inbox.MostBytes, Budget / 4, Budget);
-        Assert.InRange(bounded.Inbox.SpilledBytes, 3 * Budget, long.MaxValue);
+        Assert.InRange(unbounded.Inbox.MostBytes, 5 * budget, long.MaxValue);
+        Assert.InRange(bounded.Inbox.MostBytes, forced ? 0 : budget / 4, budget);
+        Assert.InRange(bounded.Inbox.SpilledBytes, 3 * budget, long.MaxValue);
     }
 
     // The rows of one key, of which half come from the other group, joined with few. Beside the first, small tick.
