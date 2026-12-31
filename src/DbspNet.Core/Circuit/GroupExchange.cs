@@ -47,6 +47,7 @@ internal sealed class GroupExchanges : IExchangeFactory
     private GroupInboxCounts _inbox; // the receive thread's; read by others
     private volatile FrameFile? _file; // the last one; the receive thread's
     private volatile bool _disposed;
+    private volatile bool _inTick; // a worker has sent something since the last tick ended
     private bool _left; // under the gate: disposed without the receive thread, which was at the disk
 
     /// <param name="transport">This group's end; disposed with this.</param>
@@ -176,6 +177,7 @@ internal sealed class GroupExchanges : IExchangeFactory
             }
 
             Array.Clear(_marks);
+            _inTick = false;
             Volatile.Write(ref _tick, _tick + 1);
         }
     }
@@ -253,6 +255,11 @@ internal sealed class GroupExchanges : IExchangeFactory
     /// cycle. A worker in here is therefore not waiting as the cluster's rule means it: its group is running.</remarks>
     internal void Send(int group, in GroupMessage message, ExchangeFrame frame, CancellationToken abort)
     {
+        if (!_inTick)
+        {
+            _inTick = true; // first: a transport that lets this go has yet to report that the group left
+        }
+
         _transport.Send(group, message, frame.Memory, abort);
         Interlocked.Increment(ref _sent[group]);
     }
@@ -270,7 +277,7 @@ internal sealed class GroupExchanges : IExchangeFactory
         var failed = false;
         try
         {
-            while (_transport.Receive(out var message, out var frame))
+            while (Next(out var message, out var frame))
             {
                 Hold();
                 if (failed)
@@ -343,6 +350,22 @@ internal sealed class GroupExchanges : IExchangeFactory
             }
 
             _fail!(e);
+        }
+    }
+
+    // A group may leave once every group is done with the tick, so when this one is between two. Its workers may still have sent nothing in the tick that
+    // they run: then the first of them to try is refused by the transport.
+    private bool Next(out GroupMessage message, out ExchangeFrame frame)
+    {
+        while (true)
+        {
+            try
+            {
+                return _transport.Receive(out message, out frame);
+            }
+            catch (GroupLeftException) when (_refused is not null || !_inTick) // only this thread sets the first
+            {
+            }
         }
     }
 

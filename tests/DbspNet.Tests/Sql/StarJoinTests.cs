@@ -19,6 +19,11 @@ using Xunit;
 
 namespace DbspNet.Tests.Sql;
 
+/// <summary>Beside nothing else: these tests set <see cref="StarJoinMode"/> for the whole process, and a program that another test compiles meanwhile gets other
+/// operators, so its rows come in another order (<c>CodecExchangeProgramTests</c> and <c>ClusterProgramTests</c> compare that).</summary>
+[CollectionDefinition("StarJoin", DisableParallelization = true)]
+public sealed class StarJoinCollection;
+
 [Collection("StarJoin")]
 public class StarJoinTests
 {

@@ -8,7 +8,8 @@ between them.
 Status: **goal decided (Q1, 2026-12-17: G1 capacity and G2 throughput on bulk loads); bars and
 deployment target decided (I0.3, Q3, Q4, 2026-12-18); no other design decision taken;
 step 1 (seams 1 and 2, step-boundary collectives) built (2026-12-27 and 12-28), behaviour unchanged but for two
-diagnostics (§6.5).**
+diagnostics; step 2 (the simulated cluster) built (2026-12-28 to 12-31); step 3 (processes over TCP on one host) designed and
+approved 2026-12-31, its first part, the transport, built (§6.5, "Groups over TCP").**
 Survey taken 2026-12-17 on `main` @ `e61ea47`. I0.1 and I0.2 measured 2026-12-17 (§6): on bulk
 loads the network cost is bandwidth, not latency, and D1(b) needs no asynchronous dataflow (D1(c)).
 I3.1 and I7.1 measured 2026-12-18 (§6.3): the block encoding with zstd sends 0.31× the estimated
@@ -188,6 +189,8 @@ Codec:
 
 Investigation: **I3.1** encode/decode throughput of (a) and (b) on payloads captured by
 I0.1 (done, §6.3: (a) with zstd, a third of the estimated bytes); **I3.2** loopback throughput of (a) and (b) transports on the M4 and on CI runners (done, §6.4: (a); one HTTP/2 stream is 1.6–5× slower and costs 4–17× the transport CPU); **I3.3** the same over a real link, Azure VMs then AKS pods (planned, §4 step 3).
+
+**Transport (a) is built (2026-12-31)**, for one host: `TcpGroupTransport` (§6.5, "Groups over TCP").
 
 Lean: transport (a), framed TCP, with encoding and decoding on the workers, never on a connection's
 thread; codec (a), block with zstd below 10 GbE (§6.3).
@@ -573,7 +576,9 @@ stays offline), and availability (D10(b)/(c)).
    control, fencing and abort, all under a seeded fault injector. Distributed ≡ single
    process. Designed 2026-12-28 (D14); the wait points, the batch codec, the row formats, and the groups with their cluster are built (§6.5, "Wait points", "Batch codec", "Exchange row formats" and "Groups of a cluster"), and so are the faults a cluster survives, those that fail a tick, the cluster's rule, and bounded links with a bounded inbox (§6.5). **This step is done**; what it leaves for step 3 is at the end of
    §6.5, "Bounded links and the inbox budget".
-3. **Multiprocess over TCP**, fixed membership, on one host (I7.2), then two machines. Measure
+3. **Multiprocess over TCP**, fixed membership, on one host (I7.2), then two machines. The first host's part is approved in four pieces
+   (2026-12-31): the transport (**built**, §6.5, "Groups over TCP"); the control side's loop in the engine with its own connections, heartbeats and verdicts; real processes
+   with a launcher; and I7.2. Measure
    against the bars from I0.3 (§0): first the one-host G2 bar (SF10 batch 1, 2 × 6 within 5% of
    1 × 12 on the M4), then ≥1.6× one machine on two machines at 10 GbE, and the G1 bar (SF100
    batch 1 on machines each smaller than the working set). Before the two-machine part, **I3.3
@@ -1599,6 +1604,43 @@ The new tests add about a second to the default suite, and 4 to 10 s to the 475 
 - Whether 256 MiB is right when two processes share a machine, and what the file costs on a disk that has to write it: measured with SF10. Compression, below 10 GbE, makes frames in the inbox and the file smaller too.
 - Room in the file is used again only when all of it is free. Credits (D5(b)) would keep it from growing; nothing measured so far asks for them.
 - The incarnation needs a durable source (step 5).
+
+**Groups over TCP (2026-12-31).** The first part of step 3: `TcpGroupTransport` gives what `IGroupTransport` asks, over one connection for each pair of groups. The groups still share a process, and the
+control side still calls them directly. Nothing in the engine makes one yet, only tests.
+
+What each thread may wait for, instead of the table above:
+
+| thread | waits for |
+|---|---|
+| a worker, in `Send` | room in the link's queue, or the abort |
+| a link's writer, one for each peer | its queue; its connection |
+| a link's reader, one for each peer | its connection; then the receive thread, if more than `WaitingBytes` of its messages wait for that |
+| the receive thread | the next message from any peer; the disk, to write |
+| the control side, in `SendMarker` | nothing |
+
+- *The full links still make no cycle.* A worker waits for the writer, that for the reader at the other end, that for the receive thread, and that for no worker and no link.
+- *A queue for each link*, bounded in bytes (4 MiB). `Send` copies the message into it, so the abort ends a wait and never breaks off a message: the connection stays of use. A worker takes its room first and copies then, so one that waits holds no buffer. A message longer than the bound goes into an empty queue. A marker goes in
+  whatever is there. The writer puts small messages together, up to 64 KiB, since the connection does not (Nagle's algorithm is off).
+- *Whole messages only* reach the receive thread, and a reader reads up to 2 MiB ahead of it. A peer that stops in the middle of a message holds up nobody else's. So for each peer a group holds, outside its inbox budget, up to 4 MiB to send and 2 MiB received, or one longer message
+  in their place, and the message being read.
+- *What is around a message*: the length of its frame, the same with every bit turned, and its header, which has a checksum. All are checked before a buffer is rented, and that the frame is at most 256 MiB. A sender refuses a longer one. Frames end after about 1 MiB, so that takes a row of such a length: one circuit can move it between workers, a cluster fails by name. The frame's own checksum is checked where it is decoded, as before.
+- *A connection that breaks*, closes or carries something else is a `GroupLinkException` with the other group's number, for the receive thread, after all that came before it, and for every worker that sends to it. A write that fails tells only those: the receive thread hears it from the reader, or a goodbye that had already come would pass for a broken link. It does not say which of the two is at fault. The next part's
+  control side asks both.
+- *Leaving.* A group that is disposed sends what is queued, for at most a second over all its links, and says goodbye. Its peers' receive threads get a `GroupLeftException`. Between two ticks that changes nothing. In a tick it fails the group, also one that has sent all it has to
+  and only waits: a group may leave only when all are done. A group is in a tick from the first message it sends in it. If the goodbye comes before that, the first `Send` fails.
+- *Who may join.* Any user of the machine can connect to a loopback port. So each end shows, with an HMAC-SHA256 over both ends' random numbers, that it knows the cluster's secret, and never sends it. The first words also say the version, both groups and the incarnation. A connection that fails any of
+  this is closed and told nothing, and keeps nobody out: each is heard on a thread of its own, for at most 10 s. No more than 64 beside the cluster's own are heard at once; one more ends the oldest that has yet to prove itself. Once all have joined, the port is closed. The secret keeps strangers out of the cluster; it does not hide or protect what is sent, which
+  only root can read on the loopback interface.
+- *One host.* It neither listens at nor connects to an address outside the loopback interface, and there is no setting for it: TLS comes with two machines.
+
+*What is checked* (`ClusterTcpTests`). Messages from a byte to 5 MiB from two groups at once; links that are held, cut, reset, cut in the middle of a header and of a frame, and altered; a group that leaves between ticks, in one, and before the next; disposal with full queues; strangers of a dozen
+kinds. The 26-view program over it equals the whole circuit after every tick, with the sizes as shipped, and with queues that hold one message, no inbox and connections with 4 KiB buffers. So do the random clusters' programs, a third as many.
+A link that stands still for as long as the control side asks 20 times is not taken for a loss.
+A mistake the repeated runs found: an end that was disposed just after its last message had gone out took it for unsent, and left without a goodbye.
+
+Gates, against main (`3cb3145f`), on the M4: the default, codec, forced and forced+critical suites pass. The random programs of a cluster pass at `DBSPNET_RANDOM_PROGRAMS=4000` with three seeds, of which over TCP 100 for each family: more would use up the machine's ports, which closed connections
+keep for up to a minute. `w1profile` B/ev is identical on all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, gives the same digests, and B/ev within 0.3%. TPC-DI was not run: a circuit without groups runs none of the changed code. The mutants of `cluster.toml` and
+`tcp.toml` are killed; 43 are new. The new tests take about 5 s in the default suite, and four minutes in each forced one, on one thread.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into
