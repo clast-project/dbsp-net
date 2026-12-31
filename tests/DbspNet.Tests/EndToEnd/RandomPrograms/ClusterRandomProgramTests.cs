@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Configuration;
+using DbspNet.Tests.Circuit;
 using Xunit.Abstractions;
 
 namespace DbspNet.Tests.EndToEnd.RandomPrograms;
@@ -11,8 +12,8 @@ namespace DbspNet.Tests.EndToEnd.RandomPrograms;
 /// <summary>
 /// The random programs in the groups of a simulated cluster (docs/design-distributed.md, D14): each must equal the serial program,
 /// which must equal the batch oracle, after every tick (<see cref="ProgramOracle"/>). The seed picks the worker count, which
-/// workers share a group, and for half of the programs an order of its own in which each worker hears its sources. The
-/// nightly runs a quarter as many programs as of the plain oracle.
+/// workers share a group, for half of the programs an order of its own in which each worker hears its sources, and for half a
+/// network that delays messages and delivers some twice. The nightly runs a quarter as many programs as of the plain oracle.
 /// </summary>
 [Trait("Category", "RandomPrograms")]
 public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
@@ -51,11 +52,23 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
         {
             var seed = baseSeed + i;
             var cluster = Cluster(seed, family);
+            InMemoryNetwork? network = null;
+            var run = cluster with { Item3 = cluster.Network is { } make ? () => network = make() : null };
             try
             {
-                var o = ProgramOracle.Run(Program(seed), cluster.Placement.Workers, cluster: cluster);
+                var o = ProgramOracle.Run(Program(seed), cluster.Placement.Workers, cluster: run);
                 coverage.Record(o);
                 coverage.Add($"groups: {cluster.Placement.Groups}");
+                if (network?.Met is { } met)
+                {
+                    coverage.Add("messages held back", (int)met.HeldBack);
+                    coverage.Add("copies in their tick", (int)met.Duplicates);
+                    coverage.Add("copies after their tick", (int)met.FinishedTick);
+                    coverage.Add("messages lost", (int)network.Lost);
+                    coverage.Add("crashes", (int)network.Crashes);
+                    coverage.Add("clusters that started again", network.NextIncarnation() > 2 ? 1 : 0);
+                }
+
                 if (o.Diverged)
                 {
                     failures.Add((seed, o.Divergence!));
@@ -85,7 +98,7 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
             + message + "\nShrunk program:\n" + shrunk.Describe());
     }
 
-    /// <summary>The seeds reach what they should: every number of groups, uneven ones, and both orders.</summary>
+    /// <summary>The seeds reach what they should: every number of groups, uneven ones, both orders, and both networks.</summary>
     [Fact]
     public void TheSeeds_ReachEveryKindOfPlacement()
     {
@@ -94,9 +107,12 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
         Assert.Contains(clusters, c => c.Placement is { Groups: 2, Workers: 4 } p && p.WorkersOf(0).Length != 2);
         Assert.Contains(clusters, c => c.Placement.WorkersOf(0) is [1, ..]);
         Assert.InRange(clusters.Count(c => c.Order is not null), 60, 140);
+        Assert.InRange(clusters.Count(c => c.Network is not null), 60, 140);
+        Assert.InRange(clusters.Count(c => c.Network?.Invoke().Faults!.Lost > 0), 8, 40);
+        Assert.InRange(clusters.Count(c => c.Network?.Invoke().Faults!.Fatal > 0), 8, 40);
     }
 
-    private static (ClusterPlacement Placement, Func<long, int, int, int[]>? Order) Cluster(long seed, string family)
+    private static (ClusterPlacement Placement, Func<long, int, int, int[]>? Order, Func<InMemoryNetwork>? Network) Cluster(long seed, string family)
     {
         var workers = RandomProgramTests.Workers(seed);
         var mixed = unchecked((int)(family.Aggregate(seed * 31, static (h, c) => (h * 31) + c) >> 3)); // the same in every process
@@ -110,6 +126,11 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
             new Random(unchecked(mixed + ((int)tick * 7919) + (exchange * 104_729) + worker)).Shuffle(sources);
             return sources;
         });
-        return (new ClusterPlacement(groups), order);
+        var faulty = rng.Next(2) == 0;
+
+        // In half of those a message is lost or ends its sender, if one is hit: about one cluster in eight fails, and starts again.
+        var fails = rng.Next(4);
+        var faults = new NetworkFaults(mixed, Delayed: 30, Copied: 25) { Lost = fails == 0 ? 30 : 0, Fatal = fails == 1 ? 30 : 0 };
+        return (new ClusterPlacement(groups), order, faulty ? () => new InMemoryNetwork(groups.Length, faults) : null);
     }
 }

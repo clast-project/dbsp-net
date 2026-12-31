@@ -23,20 +23,21 @@ public class PlanAgreementTests
 {
     private const string Count = "SELECT k, COUNT(*) AS n FROM t GROUP BY k";
 
-    private static GroupExchanges Exchanges(ClusterPlacement placement, int group, InMemoryNetwork network) =>
-        new(placement, group, network.Connect(group));
+    private static GroupExchanges Exchanges(ClusterPlacement placement, int group, InMemoryNetwork network, long incarnation = 1) =>
+        new(placement, group, network.Connect(group, incarnation));
 
     // Two groups, "0|1" unless said otherwise. What Admit says, in every group; and no group runs a tick after it.
     private static string Refused(Func<ExecutionShape, int, ParallelCircuit> build, params ClusterPlacement[] placements)
     {
         var network = new InMemoryNetwork(4);
         var circuits = new List<ParallelCircuit>();
+        var lives = new long[2]; // a group that is rebuilt without the others is in a life of its own
         try
         {
             for (var g = 0; g < 2; g++)
             {
                 var (group, p) = (g, placements.Length == 0 ? new ClusterPlacement([0], [1]) : placements[g]);
-                circuits.Add(build(p.Shape(g, () => Exchanges(p, group, network)), g));
+                circuits.Add(build(p.Shape(g, () => Exchanges(p, group, network, ++lives[group])), g));
             }
 
             var signatures = circuits.Select(c => c.Signature()).ToArray();

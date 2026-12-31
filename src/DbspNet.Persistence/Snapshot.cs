@@ -124,7 +124,7 @@ public static class Snapshot
         var snapName = SnapDirName(tick, generation);
         var durable = DurableStore(fs);
 
-        var session = Runs.StateLayout.Runs ? new Runs.CheckpointSession() : null;
+        var session = await Runs.CheckpointSession.BeginAsync(fs, cancellationToken).ConfigureAwait(false);
         var (count, manifestChecksum) = await WriteDirAsync(circuit, fs, snapName, metadata, durable, cancellationToken, session).ConfigureAwait(false);
 
         // Commit. After this, the new snapshot is the latest; before, the
@@ -148,7 +148,8 @@ public static class Snapshot
 
     /// <summary>
     /// A snapshot directory nothing names yet for <paramref name="tick"/>: <c>snap-{tick}</c>, or the
-    /// next generation after any directory (committed or orphaned) already at that tick.
+    /// next generation after any directory (committed or orphaned) already at that tick. Nor is it a name
+    /// this process has used in the store before (<see cref="SnapshotNames"/>).
     /// </summary>
     internal static async ValueTask<(long Tick, int Gen)> NextSnapDirAsync(
         ITableFileSystem fs, long tick, CancellationToken cancellationToken)
@@ -162,7 +163,7 @@ public static class Snapshot
             }
         }
 
-        return (tick, generation);
+        return (tick, SnapshotNames.Take(fs, tick, generation));
     }
 
     /// <summary>

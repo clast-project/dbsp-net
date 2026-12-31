@@ -2,7 +2,8 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 // The parts of a cluster's group (docs/design-distributed.md, D4, D5, D10, D13). Required:
 //   1. a group's exchange keeps the contract of ExchangePort, across groups and inside one;
-//   2. a message that cannot be of this tick, or in this order, or for this group, fails the circuit;
+//   2. a message that is late, out of order, or there twice, or of an earlier life of the cluster, changes nothing; one that
+//      cannot be for this group, or is not what it says, fails the circuit;
 //   3. an operator that fails in one group fails the tick in every group, with the reason, and leaves nothing behind;
 //   4. what needs every worker is refused in a group, what does not is allowed, and a partial circuit that is no group is
 //      still refused both.
@@ -48,11 +49,11 @@ public class ClusterTests
     /// <summary>One exchange, joined by hand: a port for each worker.</summary>
     private sealed class Ports : IDisposable
     {
-        public Ports(string placement, Func<long, int, int, int[]>? order = null)
+        public Ports(string placement, Func<long, int, int, int[]>? order = null, NetworkFaults? faults = null, long incarnation = 1)
         {
             var p = Placement(placement);
-            Network = new InMemoryNetwork(p.Groups);
-            Endpoints = [.. Enumerable.Range(0, p.Groups).Select(Network.Connect)];
+            Network = new InMemoryNetwork(p.Groups, faults);
+            Endpoints = [.. Enumerable.Range(0, p.Groups).Select(g => Network.Connect(g, incarnation))];
             Groups = [.. Endpoints.Select((e, g) => new GroupExchanges(p, g, e) { SourceOrder = order })];
             Exchanges = [.. Groups.Select((g, i) => (GroupExchange<Bucket>)g.Create<Bucket>(p.Shape(i, () => g), 0, "test"))];
             var rows = new Stream<ZSet<StructuralRow, Z64>> { RowFormat = ExchangeRowFormat.Of(new Schema([new SchemaColumn("k", new SqlIntegerType(true))])) };
@@ -73,6 +74,7 @@ public class ClusterTests
                 g.Start(1, e =>
                 {
                     Failures.Enqueue(e);
+                    OnFailure?.Invoke();
                     Abort.Cancel();
                 });
             }
@@ -81,6 +83,9 @@ public class ClusterTests
         public CancellationTokenSource Abort { get; } = new();
 
         public System.Collections.Concurrent.ConcurrentQueue<Exception> Failures { get; } = new();
+
+        /// <summary>Called on the receive thread that refused a message, before the abort.</summary>
+        public Action? OnFailure { get; set; }
 
         public InMemoryNetwork Network { get; }
 
@@ -108,17 +113,23 @@ public class ClusterTests
     private static string Text(Bucket batch) => string.Join(",", batch.Select(kv => $"{kv.Key[0]}x{kv.Value.Value}"));
 
     [Theory]
-    [InlineData("0|1|2")]
-    [InlineData("0 2|1")]
-    [InlineData("0 1 2")]
-    public void Ports_KeepTheExchangeContract(string placement)
+    [InlineData("0|1|2", 0)]
+    [InlineData("0 2|1", 0)]
+    [InlineData("0 1 2", 0)]
+    [InlineData("0|1|2", 1)]
+    [InlineData("0 2|1", 2)]
+    [InlineData("0 2|1", 3)]
+    public void Ports_KeepTheExchangeContract(string placement, int faults)
     {
         const int W = 3;
-        using var ports = new Ports(placement);
+        using var ports = new Ports(placement, faults: faults == 0 ? null : new NetworkFaults(faults, Delayed: 60, Copied: 50) { LongestCopyDelay = 10 });
+        var sending = false;
+        ports.Network.Quiet = _ => !Volatile.Read(ref sending);
         Int128[]?[] metadata = [null, [], [Int128.MaxValue, -1]];
         for (var tick = 0; tick < 3; tick++)
         {
             // One thread will do: a send never waits, and every completion is sent before the first wait.
+            Volatile.Write(ref sending, true);
             foreach (var p in ports.All)
             {
                 var me = p.Worker.GlobalId;
@@ -130,6 +141,7 @@ public class ClusterTests
                 p.Complete(metadata[me]);
             }
 
+            Volatile.Write(ref sending, false);
             foreach (var p in ports.All)
             {
                 var me = p.Worker.GlobalId;
@@ -153,6 +165,10 @@ public class ClusterTests
         }
 
         Assert.Empty(ports.Failures);
+        var met = ports.Groups.Select(g => g.Received).ToArray();
+        Assert.Equal(faults > 0, met.Any(m => m.HeldBack > 0));
+        Assert.Equal(faults > 0, met.Any(m => m.Duplicates + m.FinishedTick > 0));
+        Assert.All(met, m => Assert.Equal(0, m.HeldBackNow));
     }
 
     /// <summary>However many workers a group has, it is sent a broadcast once, and each of them gets a batch of its own.</summary>
@@ -251,10 +267,187 @@ public class ClusterTests
         Assert.Contains("completed with", Assert.Throws<ExchangeFrameException>(() => ports.All[1].Receive(out _, out _)).Message, StringComparison.Ordinal);
     }
 
-    private static void Forge(Ports ports, ExchangeCompletion completion, int position)
+    private static void Forge(Ports ports, ExchangeCompletion completion, int position, int destination = 1, long tick = 1, long incarnation = 1)
     {
         using var frame = completion.Encode();
-        ports.Endpoints[0].Send(1, new GroupMessage(1, 1, 0, 0, 1, position, Completes: true), frame.Memory);
+        ports.Endpoints[0].Send(1, new GroupMessage(incarnation, tick, 0, 0, destination, position, Completes: true), frame.Memory);
+    }
+
+    private static readonly ExchangeCompletion Nothing = new(0, 0, null);
+
+    // Until group 1's receive thread has met this.
+    private static void AwaitReceived(Ports ports, Func<GroupReceiveCounts, bool> met) =>
+        Assert.True(SpinWait.SpinUntil(() => met(ports.Groups[1].Received) || !ports.Failures.IsEmpty, HangGuard.Timeout));
+
+    /// <summary>A message waits for the ones before it. A copy is ignored, whether its original waits, was filed, or is of a
+    /// finished tick; so is whatever an earlier life of the cluster says.</summary>
+    [Fact]
+    public void WhatComesEarlyWaits_AndWhatComesAgainIsIgnored()
+    {
+        using var ports = new Ports("0|1 2", incarnation: 7);
+        void Say(int position, int destination, long tick = 1, long incarnation = 7) =>
+            Forge(ports, Nothing, position, destination, tick, incarnation);
+        Say(0, 1, incarnation: 6);
+        Forge(ports, new ExchangeCompletion(99, 99, null), position: 700, destination: 55, tick: 8, incarnation: 2);
+        AwaitReceived(ports, m => m.OlderIncarnation == 2);
+
+        Say(1, 2);
+        Say(1, 2);
+        AwaitReceived(ports, m => m.Duplicates == 1);
+        Assert.Equal((1, 1, 1), (ports.Groups[1].Received.HeldBack, ports.Groups[1].Received.HeldBackNow, ports.Groups[1].Received.MostHeldBack));
+        ports.All[1].Complete();
+        ports.All[2].Complete();
+        Exception? thrown = null;
+        var waits = new Thread(() => thrown = Record.Exception(ports.All[2].Await)) { IsBackground = true };
+        waits.Start();
+        var early = waits.Join(50);
+        Say(0, 1);
+        if (!waits.Join(HangGuard.Timeout))
+        {
+            ports.Abort.Cancel();
+            waits.Join();
+        }
+
+        Assert.Null(thrown);
+        Assert.False(early);
+        Say(0, 1);
+        Say(1, 2);
+        AwaitReceived(ports, m => m.Duplicates == 3);
+        Assert.Equal((1, 0, 1), (ports.Groups[1].Received.HeldBack, ports.Groups[1].Received.HeldBackNow, ports.Groups[1].Received.MostHeldBack));
+
+        Assert.False(ports.All[1].Receive(out _, out _));
+        Assert.False(ports.All[2].Receive(out _, out _));
+        ports.Groups[1].EndTick();
+        Say(0, 1);
+        Say(1, 2);
+        AwaitReceived(ports, m => m.FinishedTick == 2);
+
+        // It moved nothing on: the next tick's messages are no copies, and are in turn.
+        Say(0, 1, tick: 2);
+        Say(1, 2, tick: 2);
+        Say(1, 2, tick: 2);
+        AwaitReceived(ports, m => m.Duplicates == 4);
+        Assert.Empty(ports.Failures);
+        Assert.Equal((4, 2, 2), (ports.Groups[1].Received.Duplicates, ports.Groups[1].Received.FinishedTick, ports.Groups[1].Received.OlderIncarnation));
+        Assert.Equal(1, ports.Groups[1].Received.HeldBack);
+    }
+
+    /// <summary>Two messages in one place are copies only if they say the same, whether the first was filed or waits.</summary>
+    [Theory]
+    [InlineData(0, "content")]
+    [InlineData(1, "content")]
+    [InlineData(0, "destination")]
+    [InlineData(1, "destination")]
+    public void AnotherMessageInTheSamePlace_IsRefused(int position, string differs)
+    {
+        using var ports = new Ports("0|1 2");
+        Forge(ports, Nothing, position);
+        Forge(ports, differs == "content" ? new ExchangeCompletion(1, 0, null) : Nothing, position, destination: differs == "content" ? 1 : 2);
+        Assert.True(SpinWait.SpinUntil(() => !ports.Failures.IsEmpty, HangGuard.Timeout));
+        Assert.Contains("another message came in its place", Assert.Single(ports.Failures).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A copy that was damaged on the way is no copy, and nobody but the receive thread would see it.</summary>
+    [Fact]
+    public void ADamagedCopy_IsRefused()
+    {
+        using var ports = new Ports("0|1 2");
+        Forge(ports, Nothing, position: 0);
+        AwaitReceived(ports, _ => ports.Groups[1].HeldFrames == 1);
+        ports.Network.Damage = (_, frame) => frame[30] ^= 1; // its checksum still says what the first one's did
+        Forge(ports, Nothing, position: 0);
+        Assert.True(SpinWait.SpinUntil(() => !ports.Failures.IsEmpty, HangGuard.Timeout));
+        Assert.Contains("does not match its bytes", Assert.Single(ports.Failures).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A message is refused, or the transport fails, when the workers have all they need, and the tick ends before the
+    /// receive thread has failed the circuit: the tick must not be reported done.</summary>
+    [Theory]
+    [InlineData("refused")]
+    [InlineData("damaged header")]
+    [InlineData("closed")]
+    public void ATickThatEndsAfterARefusal_Fails(string how)
+    {
+        using var refused = new ManualResetEventSlim();
+        using var ended = new ManualResetEventSlim();
+        using var ports = new Ports("0|1"); // disposed first: its receive threads use the events
+        ports.OnFailure = () =>
+        {
+            refused.Set();
+            ended.Wait(HangGuard.Timeout);
+        };
+        ports.All[0].Complete();
+        ports.All[1].Complete();
+        Assert.False(ports.All[1].Receive(out _, out _));
+        Exception? e;
+        try
+        {
+            if (how == "closed")
+            {
+                ports.Endpoints[1].Dispose();
+            }
+            else
+            {
+                ports.Network.DamageHeader = how == "refused" ? null : header => header[8] ^= 1;
+                Forge(ports, new ExchangeCompletion(1, 0, null), position: 0);
+            }
+
+            Assert.True(refused.Wait(HangGuard.Timeout));
+            e = Record.Exception(ports.Groups[1].EndTick);
+        }
+        finally
+        {
+            ended.Set();
+        }
+
+        Assert.NotNull(e);
+        Assert.Same(Assert.Single(ports.Failures), e);
+    }
+
+    /// <summary>A copy that comes as the tick ends is filed before the end or after it, never while the positions are cleared:
+    /// both take the group's gate.</summary>
+    [Fact]
+    public void FilingAMessage_AndEndingATick_ExcludeEachOther()
+    {
+        using var ports = new Ports("0|1");
+        var group = ports.Groups[1];
+        Forge(ports, Nothing, position: 0);
+        ports.All[1].Complete();
+        Assert.False(ports.All[1].Receive(out _, out _));
+        Exception? thrown = null;
+        var ends = new Thread(() => thrown = Record.Exception(group.EndTick)) { IsBackground = true };
+        bool came, ended;
+        GroupReceiveCounts whileHeld;
+        lock (group.Gate)
+        {
+            // The receive thread takes the frame just before it takes the gate. Without the gate it would count it, and let it go.
+            Forge(ports, Nothing, position: 0);
+            came = SpinWait.SpinUntil(() => group.HeldFrames == 1 || group.Received.Duplicates == 1, HangGuard.Timeout);
+            ends.Start();
+            ended = ends.Join(100);
+            whileHeld = group.Received;
+        }
+
+        Assert.True(ends.Join(HangGuard.Timeout));
+        Assert.Null(thrown);
+        Assert.True(came);
+        Assert.False(ended);
+        Assert.Equal((0, 0), (whileHeld.Duplicates, whileHeld.FinishedTick));
+        AwaitReceived(ports, m => m.Duplicates + m.FinishedTick == 1);
+        Assert.Empty(ports.Failures);
+    }
+
+    /// <summary>A message for which the tick has no place cannot wait for ever: the tick fails when it ends.</summary>
+    [Fact]
+    public void AMessageBeyondACompletion_FailsTheTick()
+    {
+        using var ports = new Ports("0|1");
+        Forge(ports, Nothing, position: 5);
+        AwaitReceived(ports, m => m.HeldBackNow == 1);
+        ports.All[0].Complete();
+        ports.All[1].Complete();
+        Assert.False(ports.All[1].Receive(out _, out _));
+        Assert.Contains("its source had completed", Assert.Throws<InvalidDataException>(ports.Groups[1].EndTick).Message, StringComparison.Ordinal);
     }
 
     /// <summary>A worker is woken by the last completion, wherever it comes from, and by nothing before it.</summary>
@@ -324,18 +517,17 @@ public class ClusterTests
 
     public static TheoryData<string, string> Tampered => new()
     {
-        { "incarnation", "incarnation" },
-        { "earlier tick", "a message of tick 2 was expected" },
+        { "newer incarnation", "which another has replaced" },
         { "later tick", "a message of tick 2 was expected" },
         { "exchange", "exchanges" },
         { "own source", "its source is no worker of another group" },
         { "no source", "its source is no worker of another group" },
         { "destination", "its destination is no worker of group" },
-        { "gap", "of its source was expected" },
-        { "repeated", "of its source was expected|a message of tick 3 was expected" },
+        { "no position", "it has no position" },
+        { "another in its place", "another message came in its place" },
     };
 
-    /// <summary>The transport is reliable (D3), so each of these is a bug, and fails the tick in every group.</summary>
+    /// <summary>No fault of a transport does this (D10), so each is a bug, and fails the tick in every group.</summary>
     [Theory]
     [MemberData(nameof(Tampered))]
     public void AMessageThatCannotCome_FailsEveryGroup(string what, string expected)
@@ -352,26 +544,19 @@ public class ClusterTests
         cluster.Network.Tamper = (to, m) => to == 0 && Interlocked.Exchange(ref armed, 0) == 1
             ? what switch
             {
-                "incarnation" => [m with { Incarnation = m.Incarnation + 1 }],
-                "earlier tick" => [m with { Tick = m.Tick - 1 }],
+                "newer incarnation" => [m with { Incarnation = m.Incarnation + 1 }],
                 "later tick" => [m with { Tick = m.Tick + 1 }],
                 "exchange" => [m with { Exchange = 99 }],
                 "own source" => [m with { Source = 1 }],
                 "no source" => [m with { Source = 3 }],
                 "destination" => [m with { Destination = 2 }],
-                "gap" => [m with { Position = m.Position + 1 }],
-                "repeated" => [m, m],
+                "no position" => [m with { Position = -1 }],
+                "another in its place" => [m with { Destination = 1 - m.Destination }, m],
                 _ => throw new ArgumentException(what),
             }
             : [m];
 
-        // The second of two equal messages may come when the tick is over: then the next one fails.
-        var e = Assert.Throws<InvalidDataException>(() =>
-        {
-            Tick();
-            Tick();
-        });
-        Assert.Contains(expected.Split('|'), x => e.Message.Contains(x, StringComparison.Ordinal));
+        Assert.Contains(expected, Assert.Throws<InvalidDataException>(Tick).Message, StringComparison.Ordinal);
         Assert.All(cluster.Programs, p => Assert.NotNull(p.Circuit.Fault));
     }
 
@@ -519,13 +704,314 @@ public class ClusterTests
         Assert.All(cluster.Programs, p => Assert.NotNull(p.Circuit.Fault));
     }
 
+    // ---- the cluster's rule (ClusterWatch) ----
+
+    private static readonly string[] TwoViews = ["SELECT k, COUNT(*) AS n FROM t GROUP BY k", "SELECT w, COUNT(*) AS n FROM u GROUP BY w"];
+
+    private static void PushBoth(SimulatedCluster cluster) => cluster.Push(p =>
+    {
+        foreach (var table in new[] { "t", "u" })
+        {
+            p.Table(table).Push(Enumerable.Range(0, 50).Select(i => (new object?[] { i, i }, 1L)));
+        }
+    });
+
+    // The verdict, without where each worker was.
+    internal static string Verdict(SimulatedCluster cluster, Exception e)
+    {
+        var hang = Assert.IsType<DbspHangException>(e);
+        Assert.All(cluster.Programs, p => Assert.Same(hang, p.Circuit.Fault is AggregateException many ? Assert.Single(many.InnerExceptions) : p.Circuit.Fault));
+        Assert.Equal(cluster.Placement.Workers, hang.Workers.Count);
+        return hang.Message.Split('\n')[0];
+    }
+
+    /// <summary>A message that never comes fails every group with the same exception, which says which one it was: the first or the
+    /// last of its source, whether or not others are held back behind it.</summary>
+    [Theory]
+    [InlineData("0|1", 0, 1, 0)]
+    [InlineData("0|1", 1, 0, 1)]
+    [InlineData("0 1|2", 1, 0, 2)]
+    [InlineData("0 1|2", 0, 1, 1)]
+    [InlineData("2|3|0 1", 0, 2, 2)]
+    public void AMessageThatIsLost_FailsEveryGroup_ByName(string placement, int from, int to, int position)
+    {
+        using var cluster = new SimulatedCluster(Placement(placement), (shape, _) => Compile(shape, TwoViews));
+        PushBoth(cluster);
+        cluster.Step();
+        var source = cluster.Placement.WorkersOf(from)[^1];
+        var sent = 0;
+        cluster.Network.Tamper = (g, m) =>
+        {
+            if ((g, m.Exchange, m.Source) != (to, 1, source))
+            {
+                return [m];
+            }
+
+            Interlocked.Increment(ref sent);
+            return m.Position == position ? [] : [m];
+        };
+        PushBoth(cluster);
+        var e = Record.Exception(cluster.Step);
+        Assert.True(sent > position, $"only {sent} were sent");
+        Assert.StartsWith(
+            $"Tick 2 of the cluster hung: a message from group {from} to group {to} was lost: message {position} of worker {source} in exchange 1 (",
+            Verdict(cluster, e!), StringComparison.Ordinal);
+        Assert.True(cluster.Network.Markers > 0);
+    }
+
+    /// <summary>Whole links that carry nothing: nothing of a source came, so only the marker says that there was something.</summary>
+    [Fact]
+    public void ALinkThatLosesEverything_FailsEveryGroup()
+    {
+        using var cluster = new SimulatedCluster(Placement("0|1"), (shape, _) => Compile(shape, TwoViews));
+        cluster.Network.Tamper = (_, _) => [];
+        Assert.StartsWith("Tick 1 of the cluster hung: a message from group 0 to group 1 was lost: message 0 of worker 0 in exchange 0 (",
+            Verdict(cluster, Record.Exception(cluster.Step)!), StringComparison.Ordinal);
+    }
+
+    /// <summary>A link that is slow, for however long, has lost nothing. Its messages here come only once a marker is behind them, and
+    /// each marker is sent once.</summary>
+    [Fact]
+    public void ASlowLink_IsNotTakenForALoss()
+    {
+        using var whole = Compile(ExecutionShape.SingleProcess(3), TwoViews);
+        using var cluster = new SimulatedCluster(Placement("0 1|2"), (shape, _) => Compile(shape, TwoViews),
+            network: new InMemoryNetwork(2, new NetworkFaults(5, Delayed: 100, Copied: 20)));
+        cluster.Network.Quiet = _ => false;
+        cluster.Poll = TimeSpan.FromMilliseconds(1);
+        var asked = new HashSet<(int, int, long)>();
+        cluster.Asked = (reports, found) =>
+        {
+            foreach (var (from, to) in found.Unsettled)
+            {
+                asked.Add((from, to, reports[from].Sent[to]));
+            }
+        };
+        for (var tick = 0; tick < 3; tick++)
+        {
+            foreach (var table in new[] { "t", "u" })
+            {
+                whole.Table(table).Push(Enumerable.Range(0, 50).Select(i => (new object?[] { i, i }, 1L)));
+            }
+
+            PushBoth(cluster);
+            whole.Step();
+            cluster.Step();
+            Assert.Equal(whole.Outputs["q0"].CurrentView, cluster.CurrentView("q0"));
+            Assert.Equal(whole.Outputs["q1"].CurrentView, cluster.CurrentView("q1"));
+        }
+
+        Assert.NotEmpty(asked);
+        Assert.InRange(cluster.Network.Markers, 1, asked.Count);
+    }
+
+    /// <summary>The groups take two exchanges in opposite orders. Neither can tell: each waits for the other.</summary>
+    [Theory]
+    [InlineData("0|1")]
+    [InlineData("0 1|2 3")]
+    public void GroupsThatWaitForEachOther_AreADeadlock(string placement)
+    {
+        using var cluster = new SimulatedCluster(Placement(placement), (shape, _) => Compile(shape, TwoViews));
+        foreach (var circuit in cluster.Programs[1].Circuit.Replicas)
+        {
+            var ops = (List<IOperator>)circuit.Operators;
+            var order = ops.Select((op, i) => (op, at: circuit.OperatorLabel(i) switch { "q0" => 2, "q1" => 1, _ => 0 })).OrderBy(x => x.at).Select(x => x.op).ToList();
+            Assert.False(order.SequenceEqual(ops));
+            ops.Clear();
+            ops.AddRange(order);
+        }
+
+        PushBoth(cluster);
+        Assert.Equal("Tick 1 of the cluster hung: every group waits for another, and nothing is on its way (a deadlock).",
+            Verdict(cluster, Record.Exception(cluster.Step)!));
+    }
+
+    // ---- a group's report ----
+
+    /// <summary>What a report counts: each message once, whether filed or held back; and what a marker adds.</summary>
+    [Fact]
+    public void AReport_SaysWhatWasSentWhatCameAndWhatIsMissing()
+    {
+        using var ports = new Ports("0|1 2");
+        var none = Array.Empty<WorkerProgress>();
+        GroupReport Of(int g) => ports.Groups[g].Report(1, none);
+        ports.Network.Tamper = (_, m) => m is { Destination: 1, Position: 1 } ? [] : [m, m];
+        ports.All[0].Send(1, Rows(1), 1);
+        ports.All[0].Send(1, Rows(2), 1);
+        ports.All[0].Send(2, Rows(3), 1);
+        ports.All[0].Complete();
+        Assert.Equal(5, Of(0).Sent[1]);
+        AwaitReceived(ports, m => m.Duplicates == 4);
+        Assert.Equal((4, 0, null), (Of(1).Received[0], Of(1).Marked[0], Of(1).Missing[0]));
+
+        // A group that runs says nothing; this one does so again once its worker waits.
+        ports.Groups[0].Mark(1, [Worker(0)], 1);
+        Assert.Equal(0, ports.Network.Markers);
+        var waits = Worker(0);
+        waits.EnterWait(WorkerState.AtExchange, new WaitPointTests.Gate(outside: true));
+        for (var i = 0; i < 3; i++)
+        {
+            ports.Groups[0].Mark(1, [waits], 1);
+        }
+
+        Assert.Equal(1, ports.Network.Markers);
+        Assert.True(SpinWait.SpinUntil(() => Of(1).Marked[0] == 5, HangGuard.Timeout));
+        Assert.Equal(new MissingMessage(0, "test", 0, 1), Of(1).Missing[0]);
+        Assert.Equal((4L, 0L), (Of(1).Received[0], ports.Groups[0].HeldFrames));
+    }
+
+    /// <summary>A group that is done still says what it sent in the tick, and its next tick is counted anew.</summary>
+    [Fact]
+    public void AGroupThatIsDone_StillMarksWhatItSent()
+    {
+        using var ports = new Ports("0|1");
+        void Tick()
+        {
+            Array.ForEach(ports.All, p => p.Complete());
+            foreach (var p in ports.All)
+            {
+                while (p.Receive(out _, out _))
+                {
+                }
+            }
+        }
+
+        Tick();
+        Array.ForEach(ports.Groups, g => g.EndTick());
+        ports.All[0].Send(1, Rows(1), 1);
+        Tick();
+        ports.Groups[0].EndTick();
+        Assert.Equal((GroupState.Done, GroupState.Running), (ports.Groups[0].Report(2, []).State, ports.Groups[0].Report(1, []).State));
+        ports.Groups[0].Mark(2, [], 1);
+        Assert.True(SpinWait.SpinUntil(() => ports.Groups[1].Report(2, []).Marked[0] == 3, HangGuard.Timeout));
+        Assert.Null(ports.Groups[1].Report(2, []).Missing[0]);
+        ports.Groups[1].EndTick();
+        Assert.Equal(0, ports.Groups[1].Report(3, []).Marked[0]);
+        Assert.Empty(ports.Failures);
+    }
+
+    /// <summary>An exchange may be left out of a tick: a marker does not count what was sent in it before.</summary>
+    [Fact]
+    public void AMarker_CountsThisTickAlone()
+    {
+        using var ports = new Ports("0|1");
+        Array.ForEach(ports.All, p => p.Complete());
+        Assert.All(ports.All, p => Assert.False(p.Receive(out _, out _)));
+        Array.ForEach(ports.Groups, g => g.EndTick());
+        var waits = Worker(0);
+        waits.EnterWait(WorkerState.AtExchange, new WaitPointTests.Gate(outside: true));
+        ports.Groups[0].Mark(2, [waits], 1);
+        Assert.True(SpinWait.SpinUntil(() => ports.Groups[1].Report(2, []).Marked[0] == 1, HangGuard.Timeout));
+        Assert.Null(ports.Groups[1].Report(2, []).Missing[0]);
+    }
+
+    /// <summary>A marker of another tick or life says nothing here, and is no fault that was counted.</summary>
+    [Fact]
+    public void AnOldMarker_IsIgnored_AndOneThatCannotBe_IsRefused()
+    {
+        using var ports = new Ports("0|1", incarnation: 4);
+        void Say(long incarnation, long tick, params (int, int, int)[] sent) => SayTotal(9, incarnation, tick, sent);
+        void SayTotal(long total, long incarnation, long tick, params (int, int, int)[] sent) =>
+            ports.Endpoints[0].Send(1, GroupMessage.Marker(incarnation, tick, 0), new GroupMarker(total, sent).Encode());
+        Say(3, 1);
+        AwaitReceived(ports, m => m.OlderIncarnation == 1);
+        Say(4, 0);
+        Say(4, 1, (0, 0, 9));
+        Assert.True(SpinWait.SpinUntil(() => ports.Groups[1].Report(1, []).Marked[0] == 9, HangGuard.Timeout));
+        Assert.Equal(new MissingMessage(0, "test", 0, 0), ports.Groups[1].Report(1, []).Missing[0]);
+        Assert.Equal((0L, 0L), (ports.Groups[1].Received.FinishedTick, ports.Groups[1].HeldFrames));
+
+        // A copy of an earlier one overtaken by it changes nothing; a later one counts. What an earlier life says shows when both have come.
+        SayTotal(7, 4, 1);
+        Say(3, 1);
+        AwaitReceived(ports, m => m.OlderIncarnation == 2);
+        Assert.Equal((9, true), (ports.Groups[1].Report(1, []).Marked[0], ports.Groups[1].Report(1, []).Missing[0] is not null));
+        SayTotal(10, 4, 1);
+        Assert.True(SpinWait.SpinUntil(() => ports.Groups[1].Report(1, []).Marked[0] == 10, HangGuard.Timeout));
+        Assert.Empty(ports.Failures);
+
+        foreach (var bad in new[] { (1, 0, 1), (-1, 0, 1), (0, 1, 1), (0, 2, 1), (0, -1, 1) })
+        {
+            using var others = new Ports("0|1");
+            others.Endpoints[0].Send(1, GroupMessage.Marker(1, 1, 0), new GroupMarker(1, [bad]).Encode());
+            Assert.True(SpinWait.SpinUntil(() => !others.Failures.IsEmpty, HangGuard.Timeout));
+            Assert.Contains("cannot have sent", Assert.Single(others.Failures).Message, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>A group that has refused a message is about to fail, whatever its workers do.</summary>
+    [Fact]
+    public void AGroupThatRefusedAMessage_IsNotQuiet()
+    {
+        using var ports = new Ports("0|1");
+        var waits = Worker(1);
+        waits.EnterWait(WorkerState.AtExchange, new WaitPointTests.Gate(outside: true));
+        Assert.Equal(GroupState.Quiet, ports.Groups[1].Report(1, [waits]).State);
+        Assert.Equal(GroupState.Running, ports.Groups[1].Report(2, [waits]).State); // it has yet to begin that one
+        Forge(ports, Nothing, position: -1);
+        Assert.True(SpinWait.SpinUntil(() => !ports.Failures.IsEmpty, HangGuard.Timeout));
+        Assert.Equal(GroupState.Running, ports.Groups[1].Report(1, [waits]).State);
+    }
+
+    internal static WorkerProgress Worker(int id) => new(RootCircuit.Build(_ => { }), new WorkerIdentity(id, 0));
+
+    /// <summary>An abort releases the workers, who read as waiting until their threads run.</summary>
+    [Fact]
+    public void AGroupThatWasAborted_IsNotQuiet()
+    {
+        using var cluster = new SimulatedCluster(Placement("0|1"), (shape, _) => Compile(shape, TwoViews));
+        cluster.Step();
+        Assert.All(cluster.Programs, p => Assert.Equal((GroupState.Done, GroupState.Running), (p.Circuit.Report(1).State, p.Circuit.Report(2).State)));
+        cluster.Programs[0].Circuit.Abort(new InvalidOperationException("elsewhere"));
+        Assert.Equal(GroupState.Running, cluster.Programs[0].Circuit.Report(1).State);
+    }
+
+    /// <summary>A group that is done with the tick fails while its peer still waits: it cannot send the marker it is asked for, or refuses a
+    /// message. Its driver has finished, and the peer waits for a message that was lost; the tick fails with the group's reason.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AGroupThatFailsOnceItIsDone_FailsTheTick(bool marker)
+    {
+        using var cluster = new SimulatedCluster(Placement("0|1"), (shape, _) => Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"));
+        cluster.Network.Tamper = (to, m) => to == 1 ? [] : [m];
+        cluster.Network.MarkersFail = marker ? new IOException("the link is down") : null;
+        cluster.Asked = (reports, _) =>
+        {
+            if (!marker && reports[0].State == GroupState.Done)
+            {
+                cluster.Asked = null;
+                using var frame = Nothing.Encode();
+                cluster.Exchanges[1].Send(0, new GroupMessage(1, 3, 0, 1, 0, 0, Completes: true), frame);
+                Assert.True(SpinWait.SpinUntil(() => cluster.Programs[0].Circuit.Fault is not null, HangGuard.Timeout));
+            }
+        };
+        var e = Record.Exception(cluster.Step);
+        Assert.Contains(marker ? "the link is down" : "a message of tick 2 was expected", e!.Message, StringComparison.Ordinal);
+        Assert.Null(cluster.Failure(0));
+        Assert.All(cluster.Programs, p => Assert.Same(e, SimulatedCluster.Root(p.Circuit.Fault!)));
+    }
+
+    /// <summary>A link that fails under a marker fails the circuit, not the control side.</summary>
+    [Fact]
+    public void AMarkerThatCannotBeSent_FailsItsGroup()
+    {
+        using var cluster = new SimulatedCluster(Placement("0|1"), (shape, _) => Compile(shape, TwoViews));
+        cluster.Step();
+        var dead = cluster.Crash(0);
+        cluster.Programs[0].Circuit.Mark(1, 1);
+        Assert.Same(dead, cluster.Programs[0].Circuit.Fault);
+        using var whole = Compile(ExecutionShape.SingleProcess(2), TwoViews);
+        Assert.Throws<InvalidOperationException>(() => whole.Circuit.Report(1));
+    }
+
     /// <summary>Between ticks too: the group learns of it before it is told to run the next.</summary>
     [Fact]
     public void ATransportThatCloses_FailsItsGroup()
     {
         InMemoryNetwork network = new(2);
         var placement = Placement("0|1");
-        IGroupTransport? end = null;
+        InMemoryNetwork.Endpoint? end = null;
         using var p = Compile(placement.Shape(0, () => new GroupExchanges(placement, 0, end = network.Connect(0))), "SELECT DISTINCT v FROM t");
         using var q = Compile(placement.Shape(1, () => new GroupExchanges(placement, 1, network.Connect(1))), "SELECT DISTINCT v FROM t");
         p.Circuit.Admit([p.Circuit.Signature(), q.Circuit.Signature()]);
@@ -551,7 +1037,7 @@ public class ClusterTests
     {
         var network = new InMemoryNetwork(2);
         var placement = Placement("0|1");
-        IGroupTransport? end = null;
+        InMemoryNetwork.Endpoint? end = null;
         GroupExchanges? made = null;
         var e = Assert.Throws<ExchangeFormatException>(() => Compile(
             placement.Shape(0, () => made = new GroupExchanges(placement, 0, end = network.Connect(0))), "SELECT k, NULL AS nothing FROM t ORDER BY k LIMIT 3"));
@@ -562,17 +1048,152 @@ public class ClusterTests
 
     /// <summary>A tick can end the moment its last message is filed, so the receive thread may do nothing for it afterwards: what
     /// it did late would count for the next tick. Many short ticks at once, so that some receive thread loses its core there.</summary>
-    [Fact]
-    public void ATickThatEndsAsItsLastMessageIsFiled_LeavesNothingForTheNext()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // each message twice: the last one's copy comes as the tick ends
+    public void ATickThatEndsAsItsLastMessageIsFiled_LeavesNothingForTheNext(bool copies)
     {
         Parallel.For(0, 2 * Environment.ProcessorCount, new ParallelOptions { MaxDegreeOfParallelism = 2 * Environment.ProcessorCount }, _ =>
         {
-            using var cluster = new SimulatedCluster(Placement("0|1"), (shape, _) => Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"));
+            using var cluster = new SimulatedCluster(Placement("0|1"), (shape, _) => Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"),
+                network: copies ? new InMemoryNetwork(2, new NetworkFaults(1, Delayed: 0, Copied: 100) { LongestCopyDelay = 0 }) : null);
             for (var tick = 0; tick < 1500; tick++)
             {
                 cluster.Step();
             }
         });
+    }
+
+    // ---- another life of the cluster ----
+
+    private const string PerKey = "SELECT k, SUM(v) AS s FROM t GROUP BY k";
+
+    // Rows that no other call gives, for the same keys.
+    private static void PushLife(ParallelCompiledProgram p, int life) =>
+        p.Table("t").Push(Enumerable.Range(0, 40).Select(i => (new object?[] { i, (100 * life) + i }, 1L)));
+
+    /// <summary>What was still under way when a cluster ended reaches the next one, whose ticks and exchanges have the same numbers,
+    /// and changes nothing there.</summary>
+    [Fact]
+    public void MessagesOfAnEarlierLife_AreIgnored()
+    {
+        var network = new InMemoryNetwork(2, new NetworkFaults(3, Delayed: 0, Copied: 0, Kept: 100));
+        for (var life = 1; life <= 3; life++)
+        {
+            using var whole = Compile(ExecutionShape.SingleProcess(3), PerKey);
+            using var cluster = new SimulatedCluster(Placement("0 1|2"), (shape, _) => Compile(shape, PerKey), network: network);
+            Assert.Equal(life, cluster.Incarnation);
+            for (var tick = 0; tick < 3; tick++)
+            {
+                PushLife(whole, (10 * life) + tick);
+                cluster.Push(p => PushLife(p, (10 * life) + tick));
+                whole.Step();
+                cluster.Step();
+                Assert.Equal(whole.Outputs["q0"].CurrentView, cluster.CurrentView("q0"));
+            }
+
+            Assert.Equal(life > 1, cluster.Received.OlderIncarnation > 0);
+        }
+    }
+
+    /// <summary>A cluster that was replaced and does not know it still sends, to whoever has its place now.</summary>
+    [Fact]
+    public void AClusterThatOutlivesItsReplacement_IsIgnored()
+    {
+        var network = new InMemoryNetwork(2);
+        using var old = new SimulatedCluster(Placement("0 1|2"), (shape, _) => Compile(shape, PerKey), network: network);
+        using var cluster = new SimulatedCluster(Placement("0 1|2"), (shape, _) => Compile(shape, PerKey), network: network);
+        using var whole = Compile(ExecutionShape.SingleProcess(3), PerKey);
+        old.Push(p => PushLife(p, 1));
+        Exception? failure = null;
+        var step = new Thread(() => failure = Record.Exception(old.Step)) { IsBackground = true };
+        step.Start();
+        Assert.True(SpinWait.SpinUntil(() => cluster.Exchanges.All(e => e.Received.OlderIncarnation > 0), HangGuard.Timeout));
+        PushLife(whole, 2);
+        cluster.Push(p => PushLife(p, 2));
+        whole.Step();
+        cluster.Step();
+        Assert.Equal(whole.Outputs["q0"].CurrentView, cluster.CurrentView("q0"));
+        old.Programs[0].Circuit.Abort(new InvalidOperationException("told at last"));
+        Assert.True(step.Join(HangGuard.Timeout));
+        Assert.Contains("told at last", failure!.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A group's process ends: before it runs a tick, as it sends a message, after it has run it, or between two. Every group fails, and a
+    /// new cluster on the same network runs all the ticks again, whatever still comes of the first.</summary>
+    [Theory]
+    [InlineData("before", "0 1|2")]
+    [InlineData("during", "0 1|2")]
+    [InlineData("during", "0|1|2")]
+    [InlineData("after", "0 1|2")]
+    [InlineData("between", "0|1|2")]
+    public void ACrash_FailsEveryGroup_AndTheNextClusterStartsOver(string when, string placement)
+    {
+        const int Dies = 1;
+        var network = new InMemoryNetwork(Placement(placement).Groups, new NetworkFaults(9, Kept: 10));
+        using (var first = new SimulatedCluster(Placement(placement), (shape, _) => Compile(shape, PerKey), network: network))
+        {
+            void Run(int tick)
+            {
+                first.Push(p => PushLife(p, 50 + tick)); // other rows than the next one's
+                first.Step();
+            }
+
+            Run(1);
+            Assert.False(network.Failing);
+            first.BeforeTick = g => _ = when == "before" && g == Dies ? throw first.Crash(g) : 0;
+            first.AfterTick = g => _ = when == "after" && g == Dies ? throw first.Crash(g) : 0;
+            network.Tamper = (_, m) => when == "during" && first.Placement.GroupOf(m.Source) == Dies && m.Position == 1 ? throw first.Crash(Dies) : [m];
+            if (when == "between")
+            {
+                first.Crash(Dies);
+            }
+
+            var e = Assert.IsType<GroupCrashedException>(Record.Exception(() => Run(2)));
+            Assert.Equal((Dies, 1L), (e.Group, network.Crashes));
+            Assert.All(first.Programs.Where((_, g) => g != Dies || when is "during" or "between"), p => Assert.NotNull(p.Circuit.Fault));
+            Assert.ThrowsAny<Exception>(first.Step);
+        }
+
+        network.Tamper = null;
+        using var whole = Compile(ExecutionShape.SingleProcess(3), PerKey);
+        using var next = new SimulatedCluster(Placement(placement), (shape, _) => Compile(shape, PerKey), network: network);
+        for (var tick = 1; tick <= 3; tick++)
+        {
+            PushLife(whole, tick);
+            next.Push(p => PushLife(p, tick));
+            whole.Step();
+            next.Step();
+            Assert.Equal(whole.Outputs["q0"].CurrentView, next.CurrentView("q0"));
+        }
+
+        Assert.True(next.Received.OlderIncarnation > 0);
+    }
+
+    /// <summary>What was under way when a cluster ended comes to the next, before whatever that sends first.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WhatWasUnderWay_ReachesTheNextLife(bool marker)
+    {
+        var network = new InMemoryNetwork(2, new NetworkFaults(1, Delayed: 0, Copied: 0));
+        using (var from = network.Connect(0, 1))
+        using (network.Connect(1, 1))
+        {
+            from.Send(1, new GroupMessage(1, 1, 0, 0, 1, 0, Completes: false), new byte[8]);
+        }
+
+        using var sender = network.Connect(0, 2);
+        using var end = network.Connect(1, 2);
+        sender.Send(1, marker ? GroupMessage.Marker(2, 1, 0) : new GroupMessage(2, 1, 0, 0, 1, 0, Completes: false), new byte[8]);
+        for (var life = 1; life <= 2; life++)
+        {
+            Assert.True(end.Receive(out var m, out var frame));
+            frame.Dispose();
+            Assert.Equal(life, m.Incarnation);
+        }
+
+        Assert.Equal((1, 0L), (end.Old, end.Repeated));
     }
 
     // ---- refusals ----
@@ -691,8 +1312,65 @@ public sealed class ClusterHangTests : IDisposable
             }
         };
         var e = Assert.ThrowsAny<Exception>(cluster.Step);
-        Assert.IsType<DbspHangException>(e is AggregateException many ? many.InnerExceptions[0] : e);
+        var hang = Assert.IsType<DbspHangException>(e is AggregateException many ? many.InnerExceptions[0] : e);
+        Assert.StartsWith("The parallel step hung (W=2)", hang.Message, StringComparison.Ordinal); // not the cluster's rule
         Assert.All(cluster.Programs, p => Assert.NotNull(p.Circuit.Fault));
+    }
+
+    /// <summary>A worker alone in its group leaves its step early, and the group is done. What its peer sends it afterwards is of a finished tick:
+    /// not lost, and yet the peer waits for ever.</summary>
+    [Fact]
+    public void AGroupThatIsDoneWithoutAnExchange_LeavesItsPeersInADeadlock()
+    {
+        using var cluster = new SimulatedCluster(
+            ClusterProgramTests.Placement("0|1"), (shape, _) => ClusterTests.Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"));
+        cluster.Step();
+        var circuits = cluster.Programs.Select(p => p.Circuit.Replicas[0]).ToArray();
+        using var done = new ManualResetEventSlim();
+        cluster.AfterTick = g =>
+        {
+            if (g == 1)
+            {
+                done.Set();
+            }
+        };
+        StepFaults.Hook = (c, op, at) =>
+        {
+            if (at == StepFaultPoint.BeforeOperator && op == 0)
+            {
+                if (ReferenceEquals(c, circuits[1]))
+                {
+                    throw new StepFaults.SkipRest();
+                }
+
+                done.Wait(HangGuard.Timeout);
+            }
+        };
+        Assert.Contains("(a deadlock)", ClusterTests.Verdict(cluster, Record.Exception(cluster.Step)!), StringComparison.Ordinal);
+        Assert.Null(cluster.Failure(1));
+    }
+
+    /// <summary>However often the groups are asked, and whatever their waits do meanwhile, the verdict is the same. Two links lose a message here,
+    /// and a third is slow: which one is named may not depend on which was seen first.</summary>
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(7, false)]
+    [InlineData(300, false)]
+    [InlineData(1, true)]
+    public void HowOftenTheGroupsAreAsked_DoesNotChangeTheVerdict(int poll, bool pressure)
+    {
+        using var level = pressure ? MemoryPressure.Use(PressureLevel.High) : null;
+        for (var i = 0; i < (poll == 1 ? 10 : 2); i++)
+        {
+            using var cluster = new SimulatedCluster(
+                ClusterProgramTests.Placement("0|1|2"),
+                (shape, _) => ClusterTests.Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k", "SELECT w, COUNT(*) AS n FROM u GROUP BY w"),
+                network: new InMemoryNetwork(3, new NetworkFaults(i, Delayed: 50, Copied: 10)));
+            cluster.Poll = TimeSpan.FromMilliseconds(poll);
+            cluster.Network.Tamper = (to, m) => (to, m.Source, m.Position) is (0, 2, 0) or (1, 2, 0) or (2, 1, 0) ? [] : [m];
+            Assert.StartsWith("Tick 1 of the cluster hung: a message from group 1 to group 2 was lost: message 0 of worker 1 in exchange 0 (",
+                ClusterTests.Verdict(cluster, Record.Exception(cluster.Step)!), StringComparison.Ordinal);
+        }
     }
 
     /// <summary>A slow peer is no deadlock: its group's workers wait at an exchange that the peer will end.</summary>

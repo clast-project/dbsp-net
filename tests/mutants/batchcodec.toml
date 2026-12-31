@@ -7,7 +7,7 @@
 [[mutant]]
 id      = "codec-checksum-not-checked"
 file    = "src/DbspNet.Core/Circuit/ExchangeFrame.cs"
-find    = '''if (BinaryPrimitives.ReadUInt64LittleEndian(f[^ChecksumBytes..]) != ContentChecksum.Of(f[..^ChecksumBytes]))'''
+find    = '''if (!IsWhole(f))'''
 replace = '''if (f.Length == 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.BatchCodecTests"
 expect  = "killed"

@@ -48,7 +48,7 @@ internal static class RunCheckpoint
         }
 
         RunChain chain;
-        if (trace?.Tracking is { Chain: RunChain prev, Pending: { } pending } && prev.CanExtend(ctx.FileSystem, pending.Count, partitionOrder))
+        if (trace?.Tracking is { Chain: RunChain prev, Pending: { } pending } && session.Holds(prev) && prev.CanExtend(ctx.FileSystem, pending.Count, partitionOrder))
         {
             chain = pending.IsEmpty ? prev : prev.Extend(await WriteAsync(pending), pending.Count);
         }
@@ -108,7 +108,7 @@ internal static class RunCheckpoint
 
         var trace = CheckpointTracking.TraceOf(state) as IIndexedCheckpointTracked<StructuralRow, StructuralRow, Z64>;
         RunChain chain;
-        if (trace?.Tracking is { Chain: RunChain prev, Pending: { } pending } && prev.CanExtend(ctx.FileSystem, Entries(pending)))
+        if (trace?.Tracking is { Chain: RunChain prev, Pending: { } pending } && session.Holds(prev) && prev.CanExtend(ctx.FileSystem, Entries(pending)))
         {
             chain = pending.IsEmpty ? prev : prev.Extend(await WriteAsync(pending), Entries(pending));
         }

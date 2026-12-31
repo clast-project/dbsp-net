@@ -114,7 +114,7 @@ public static class ParallelSnapshot
         // parallel.json, so one sync over the whole directory before it is enough, and costs one
         // device flush instead of two per worker. Each worker goes on the pool so the writes run
         // concurrently whether or not the file system's calls yield (see ReadAsync: they often don't).
-        var session = Runs.StateLayout.Runs ? new Runs.CheckpointSession() : null;
+        var session = await Runs.CheckpointSession.BeginAsync(fs, cancellationToken).ConfigureAwait(false);
         var tasks = new Task<(int Count, ulong ManifestChecksum)>[replicas.Count];
         for (var w = 0; w < replicas.Count; w++)
         {

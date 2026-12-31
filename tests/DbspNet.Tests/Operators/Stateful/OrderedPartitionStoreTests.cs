@@ -340,6 +340,118 @@ public class OrderedPartitionStoreTests
         Assert.Equal(8, store.Read(new StructuralRow(0), long.MinValue, long.MaxValue, false, out _).Count);
     }
 
+    // New partition p with one row, straight to the record, as a bulk step writes it (§5.52).
+    private static void Append(OrderedPartitionStore store, int p)
+    {
+        store.AppendNew([(new StructuralRow(p), Row(0, p), 1)], [new StructuralRow(p)]);
+        store.EndStep();
+    }
+
+    /// <summary>#221: a new partition's row is in the record, so its deletion waits in the queue when it empties. The queue is
+    /// written once most of its partitions are not cached, and the ones that are stay cached.</summary>
+    [Fact]
+    public void PartitionsThatComeAndGo_DoNotPileUpInTheQueue()
+    {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low); // the cache these assert stays
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        for (var p = 0; p < 10; p++)
+        {
+            Tick(store, p, 2, 1);
+        }
+
+        long most = 0, bytes = 0;
+        for (var p = 100; p < 5_100; p++)
+        {
+            Append(store, p);
+            Tick(store, p, 1, -1);
+            most = Math.Max(most, store.Entries);
+            bytes = Math.Max(bytes, store.CacheBytes);
+        }
+
+        Assert.InRange(store.Flushes, 1, 5);
+        Assert.InRange(most, 1_000, 2_500);
+        Assert.InRange(bytes, 1, 600_000);
+        Assert.Equal(10, store.SmallManaged.Partitions);
+        Assert.True(store.CacheBytes > 0);
+
+        // The cached partitions change on, and the record has all of it.
+        Tick(store, 3, 1, -1);
+        store.DropCache();
+        Assert.Equal((19, 0), (store.Entries, store.CacheBytes));
+        Assert.Equal([(Row(1, 3), 1L, 1L)], store.Read(new StructuralRow(3), long.MinValue, long.MaxValue, false, out _));
+        Assert.Empty(store.Read(new StructuralRow(200), long.MinValue, long.MaxValue, false, out _));
+    }
+
+    /// <summary>A cached partition's queue is not written with the others: what it gained stays counted, and only the others'
+    /// changes are written, however many it has.</summary>
+    [Fact]
+    public void ACachedPartitionsQueue_StaysWhenTheOthersAreWritten()
+    {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low);
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        var next = 100;
+        void WriteQueue()
+        {
+            var flushes = store.Flushes;
+            for (var end = next + 2_000; store.Flushes == flushes; next++)
+            {
+                Assert.True(next < end, "the queue was not written");
+                Append(store, next);
+                Tick(store, next, 1, -1);
+            }
+        }
+
+        Tick(store, 0, 1, 1);
+        var narrow = store.CacheBytes;
+        var wide = Enumerable.Range(1, 3).Select(v => new StructuralRow((long)v, Utf8String.Of(new string('x', 50_000)), 0)).ToList();
+        store.Integrate([.. wide.Select(row => (new StructuralRow(0), row, 1L))]);
+        store.EndTick();
+        var grown = store.CacheBytes;
+        Assert.True(grown > narrow + 100_000);
+
+        // Each write takes one deletion for each partition that went, and none of the cached partition's four rows.
+        for (var writes = 1; writes <= 2; writes++)
+        {
+            var first = next;
+            WriteQueue();
+            Assert.Equal(grown, store.CacheBytes);
+            Assert.Equal(next - 100, store.FlushedEntries);
+            Assert.True(next > first);
+        }
+
+        // All its rows go, and what they were counted for with them.
+        store.Integrate([.. wide.Select(row => (new StructuralRow(0), row, -1L))]);
+        store.EndTick();
+        Tick(store, 0, 1, -1);
+        WriteQueue();
+        Assert.Equal(0, store.CacheBytes);
+        store.DropCache();
+        Assert.Equal(0, store.Entries);
+    }
+
+    /// <summary>A queue that is not large next to the cache waits.</summary>
+    [Fact]
+    public void AQueueSmallNextToTheCache_IsNotWritten()
+    {
+        using var pressure = MemoryPressure.Use(PressureLevel.Low);
+        using var blocks = TraceBlocksMode.Use(join: true);
+        var store = Cold();
+        for (var p = 0; p < 1_000; p++)
+        {
+            Tick(store, p, 1, 1);
+        }
+
+        for (var p = 2_000; p < 3_900; p++)
+        {
+            Append(store, p);
+            Tick(store, p, 1, -1);
+        }
+
+        Assert.Equal(0, store.Flushes);
+    }
+
     /// <summary>A partition that grows into chunks is counted in the cache no more.</summary>
     [Fact]
     public void APartitionThatLeavesForChunks_IsCountedNoMore()

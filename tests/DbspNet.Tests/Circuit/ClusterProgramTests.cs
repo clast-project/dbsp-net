@@ -5,7 +5,9 @@
 //   1. every worker's output delta and view is the same after every tick, row for row and in the same order, for every
 //      placement of the workers;
 //   2. when a worker receives its sources in another order, the rows are still the same, as sets;
-//   3. ingest errors and late rows are counted the same.
+//   3. when messages are late, out of order, there twice, or of an earlier cluster, it is all as in 1;
+//   4. when a message is lost, every group fails, and the cluster's next life gives 1;
+//   5. ingest errors and late rows are counted the same.
 using System.Globalization;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
@@ -50,12 +52,72 @@ public class ClusterProgramTests
 
     [Theory]
     [MemberData(nameof(Cases))]
-    public void EveryTick_IsWhatOneCircuitGives(Layout layout, string groups)
+    public void EveryTick_IsWhatOneCircuitGives(Layout layout, string groups) => Compare(layout, groups, network: null);
+
+    /// <summary>The workers cannot tell a transport with faults from a perfect one. The first case is a cluster's second life: rows
+    /// of the first, which had others, still come.</summary>
+    [Theory]
+    [InlineData(Layout.Default, "0 1|2 3", 11, true)]
+    [InlineData(Layout.Default, "0|1|2|3", 12, false)]
+    [InlineData(Layout.Spilled, "0|1", 13, false)]
+    public void LateRepeatedAndOldMessages_ChangeNothing(Layout layout, string groups, long seed, bool secondLife)
+    {
+        var placement = Placement(groups);
+        var network = new InMemoryNetwork(placement.Groups, new NetworkFaults(seed, Kept: secondLife ? 5 : 0));
+        if (secondLife)
+        {
+            using var first = new SimulatedCluster(placement, (shape, _) => CodecExchangeProgramTests.Compile(layout, shape), network: network);
+            for (var tick = 0; tick < 2; tick++)
+            {
+                first.AdvanceClock(CodecExchangeProgramTests.Clock(tick + 3));
+                first.Push(p => CodecExchangeProgramTests.PushTick(p, tick + 3));
+                first.Step();
+            }
+        }
+
+        Compare(layout, groups, network);
+        var met = network.Met;
+        Assert.True(met.HeldBack > 0, "no message was overtaken");
+        Assert.True(met.Duplicates > 0, "no copy came in its tick");
+        Assert.True(met.FinishedTick > 0, "no copy came after its tick");
+        Assert.Equal(secondLife, met.OlderIncarnation > 0);
+    }
+
+    /// <summary>A message of the third tick is lost among late and repeated ones: the cluster fails and names it, and its next life starts over.</summary>
+    [Fact]
+    public void ALostMessage_FailsTheCluster_AndTheNextOneStartsOver()
+    {
+        var placement = Placement("0 1|2 3");
+        var network = new InMemoryNetwork(placement.Groups, new NetworkFaults(14));
+        using (var first = new SimulatedCluster(placement, (shape, _) => CodecExchangeProgramTests.Compile(Layout.Default, shape), network: network))
+        {
+            network.Tamper = (_, m) => m is { Tick: 3, Exchange: 5, Source: 2, Position: 0 } ? [] : [m];
+            for (var tick = 0; ; tick++)
+            {
+                first.AdvanceClock(CodecExchangeProgramTests.Clock(tick));
+                first.Push(p => CodecExchangeProgramTests.PushTick(p, tick));
+                if (tick == 2)
+                {
+                    break;
+                }
+
+                first.Step();
+            }
+
+            Assert.StartsWith("Tick 3 of the cluster hung: a message from group 1 to group 0 was lost: message 0 of worker 2 in exchange 5 (",
+                ClusterTests.Verdict(first, Record.Exception(first.Step)!), StringComparison.Ordinal);
+        }
+
+        network.Tamper = null;
+        Compare(Layout.Default, "0 1|2 3", network);
+    }
+
+    private static void Compare(Layout layout, string groups, InMemoryNetwork? network)
     {
         using var spill = CodecExchangeProgramTests.Spill(layout);
         var placement = Placement(groups);
         using var whole = CodecExchangeProgramTests.Compile(layout, ExecutionShape.SingleProcess(placement.Workers));
-        using var cluster = new SimulatedCluster(placement, (shape, _) => CodecExchangeProgramTests.Compile(layout, shape));
+        using var cluster = new SimulatedCluster(placement, (shape, _) => CodecExchangeProgramTests.Compile(layout, shape), network: network);
         for (var tick = 0; tick < Ticks; tick++)
         {
             Step(whole, cluster, tick);
@@ -73,7 +135,10 @@ public class ClusterProgramTests
                 Assert.True(one.CurrentView.Equals(cluster.CurrentView(view)), $"{view}: the view differs after tick {tick}");
             }
 
-            cluster.AssertNoFrameHeld();
+            if (network is null)
+            {
+                cluster.AssertNoFrameHeld();
+            }
         }
 
         Assert.All(Views, v => Assert.False(cluster.CurrentView(v).IsEmpty, $"{v} is empty: the test exercises nothing"));

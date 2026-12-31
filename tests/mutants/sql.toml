@@ -3436,3 +3436,28 @@ find    = "        _ownKeysRead.Clear();\n"
 replace = ""
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.JoinUsingTests"
 expect  = "killed"
+
+# The value over no rows is asked for while an argument still reads an outer query's columns.
+[[mutant]]
+id      = "empty-set-row-compiles-the-arguments"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = '''SqlAggregator.EmptyValueOf(plan.Aggregates[i].Kind)'''
+replace = '''BuildSqlAggregator(plan.Aggregates[i]).EmptyValue'''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "empty-count-distinct-null"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = ''' or AggregateKind.CountDistinct or '''
+replace = ''' or '''
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.CorrelatedSubqueriesDuckDbTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "empty-approx-count-distinct-null"
+file    = "src/DbspNet.Sql/Compiler/SqlAggregators.cs"
+find    = ''' or AggregateKind.ApproxCountDistinct ? 0L'''
+replace = ''' ? 0L'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
+expect  = "killed"
