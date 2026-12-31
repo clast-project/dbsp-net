@@ -105,9 +105,15 @@ internal interface IGroupTransport : IDisposable
     long Incarnation { get; }
 
     /// <summary>Send <paramref name="frame"/> to <paramref name="group"/>. Its bytes are only read during the call, so the same
-    /// frame can go to several groups. From any worker's thread; it must not wait until the other group's workers
-    /// receive (D5). A marker comes from the thread that drives the group.</summary>
-    void Send(int group, in GroupMessage message, ReadOnlyMemory<byte> frame);
+    /// frame can go to several groups. From any worker's thread. While the link is full it waits for the other group's receive thread, never
+    /// for its workers (D5).</summary>
+    /// <param name="abort">The circuit's. It ends the wait, with an <see cref="OperationCanceledException"/>: if the other group is gone, nothing else
+    /// does, and the workers stop before the transport is disposed.</param>
+    void Send(int group, in GroupMessage message, ReadOnlyMemory<byte> frame, CancellationToken abort);
+
+    /// <summary>Send a marker, behind every message sent to <paramref name="group"/> before it. From the control side's thread, so it never waits: if the
+    /// link is full, the transport keeps the marker until there is room. Its bytes are only read during the call.</summary>
+    void SendMarker(int group, in GroupMessage marker, ReadOnlyMemory<byte> bytes);
 
     /// <summary>The next message for this group, waiting for one; false once this end is disposed. One thread calls it. The
     /// frame belongs to the caller.</summary>

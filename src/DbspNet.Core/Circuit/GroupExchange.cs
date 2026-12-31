@@ -184,8 +184,7 @@ internal sealed class GroupExchanges : IExchangeFactory
             _marked[group] = total;
         }
 
-        // Not under the gate: a link may be full, and its other end be at the same.
-        _transport.Send(group, GroupMessage.Marker(Incarnation, tick, _placement.WorkersOf(_group)[0]), marker.Encode());
+        _transport.SendMarker(group, GroupMessage.Marker(Incarnation, tick, _placement.WorkersOf(_group)[0]), marker.Encode());
     }
 
     // Under the gate, so nothing is filed meanwhile: the workers that wait for it stay where they are.
@@ -209,9 +208,11 @@ internal sealed class GroupExchanges : IExchangeFactory
     }
 
     /// <summary>Send a message, and count it once it is on the link: a marker must not count one that comes after it.</summary>
-    internal void Send(int group, in GroupMessage message, ExchangeFrame frame)
+    /// <remarks>It may wait for the link, so for the other group's receive thread, which waits for no worker and no link: full links make no
+    /// cycle. A worker in here is therefore not waiting as the cluster's rule means it: its group is running.</remarks>
+    internal void Send(int group, in GroupMessage message, ExchangeFrame frame, CancellationToken abort)
     {
-        _transport.Send(group, message, frame.Memory);
+        _transport.Send(group, message, frame.Memory, abort);
         Interlocked.Increment(ref _sent[group]);
     }
 
@@ -1097,7 +1098,7 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
         private void SendTo(ExchangeFrame frame, int group, int destination, bool completes = false)
         {
             var message = new GroupMessage(_group.Incarnation, _group.Tick, _exchange.Id, Worker.GlobalId, destination, _positions.ByGroup[group], completes);
-            _group.Send(group, message, frame);
+            _group.Send(group, message, frame, _abort);
             _positions.ByGroup[group] = checked(_positions.ByGroup[group] + 1);
         }
 

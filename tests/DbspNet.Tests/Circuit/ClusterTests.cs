@@ -270,7 +270,7 @@ public class ClusterTests
     private static void Forge(Ports ports, ExchangeCompletion completion, int position, int destination = 1, long tick = 1, long incarnation = 1)
     {
         using var frame = completion.Encode();
-        ports.Endpoints[0].Send(1, new GroupMessage(incarnation, tick, 0, 0, destination, position, Completes: true), frame.Memory);
+        ports.Endpoints[0].Send(1, new GroupMessage(incarnation, tick, 0, 0, destination, position, Completes: true), frame.Memory, default);
     }
 
     private static readonly ExchangeCompletion Nothing = new(0, 0, null);
@@ -912,7 +912,7 @@ public class ClusterTests
         using var ports = new Ports("0|1", incarnation: 4);
         void Say(long incarnation, long tick, params (int, int, int)[] sent) => SayTotal(9, incarnation, tick, sent);
         void SayTotal(long total, long incarnation, long tick, params (int, int, int)[] sent) =>
-            ports.Endpoints[0].Send(1, GroupMessage.Marker(incarnation, tick, 0), new GroupMarker(total, sent).Encode());
+            ports.Endpoints[0].SendMarker(1, GroupMessage.Marker(incarnation, tick, 0), new GroupMarker(total, sent).Encode());
         Say(3, 1);
         AwaitReceived(ports, m => m.OlderIncarnation == 1);
         Say(4, 0);
@@ -933,7 +933,7 @@ public class ClusterTests
         foreach (var bad in new[] { (1, 0, 1), (-1, 0, 1), (0, 1, 1), (0, 2, 1), (0, -1, 1) })
         {
             using var others = new Ports("0|1");
-            others.Endpoints[0].Send(1, GroupMessage.Marker(1, 1, 0), new GroupMarker(1, [bad]).Encode());
+            others.Endpoints[0].SendMarker(1, GroupMessage.Marker(1, 1, 0), new GroupMarker(1, [bad]).Encode());
             Assert.True(SpinWait.SpinUntil(() => !others.Failures.IsEmpty, HangGuard.Timeout));
             Assert.Contains("cannot have sent", Assert.Single(others.Failures).Message, StringComparison.Ordinal);
         }
@@ -982,7 +982,7 @@ public class ClusterTests
             {
                 cluster.Asked = null;
                 using var frame = Nothing.Encode();
-                cluster.Exchanges[1].Send(0, new GroupMessage(1, 3, 0, 1, 0, 0, Completes: true), frame);
+                cluster.Exchanges[1].Send(0, new GroupMessage(1, 3, 0, 1, 0, 0, Completes: true), frame, default);
                 Assert.True(SpinWait.SpinUntil(() => cluster.Programs[0].Circuit.Fault is not null, HangGuard.Timeout));
             }
         };
@@ -1027,8 +1027,138 @@ public class ClusterTests
         var network = new InMemoryNetwork(2);
         using var from = network.Connect(0);
         network.Connect(1).Dispose();
-        Assert.Throws<IOException>(() => from.Send(1, new GroupMessage(1, 1, 0, 0, 1, 0, Completes: false), new byte[8]));
+        Assert.Throws<IOException>(() => from.Send(1, new GroupMessage(1, 1, 0, 0, 1, 0, Completes: false), new byte[8], default));
         Assert.Equal(0, network.Queued);
+    }
+
+    // ---- bounded links (D5) ----
+
+    /// <summary>A sender waits while its link is full, and for that link alone. What ends the wait: the receiver takes a message, it closes its end, or
+    /// the circuit is aborted.</summary>
+    [Theory]
+    [InlineData("taken")]
+    [InlineData("closed")]
+    [InlineData("aborted")]
+    public void AFullLink_HoldsItsSender(string end)
+    {
+        var network = new InMemoryNetwork(3) { Capacity = 2 };
+        using var from = network.Connect(0);
+        using var other = network.Connect(1);
+        using var to = network.Connect(2);
+        using var abort = new CancellationTokenSource();
+        static GroupMessage Message(int source, int position) => new(1, 1, 0, source, 2, position, Completes: false);
+        from.Send(2, Message(0, 0), new byte[8], abort.Token);
+        from.Send(2, Message(0, 1), new byte[8], abort.Token);
+        Exception? thrown = null;
+        var sends = new Thread(() => thrown = Record.Exception(() => from.Send(2, Message(0, 2), new byte[8], abort.Token))) { IsBackground = true };
+        sends.Start();
+        Assert.True(SpinWait.SpinUntil(() => Interlocked.Read(ref network.Blocked) == 1, HangGuard.Timeout));
+        Assert.False(sends.Join(50));
+        other.Send(2, Message(1, 0), new byte[8], abort.Token);
+        from.SendMarker(2, GroupMessage.Marker(1, 1, 0), new byte[8]); // never waits
+        Assert.False(sends.Join(50));
+        GroupMessage Next()
+        {
+            Assert.True(to.Receive(out var m, out var frame));
+            frame.Dispose();
+            return m;
+        }
+
+        switch (end)
+        {
+            case "taken":
+                Assert.Equal(Message(0, 0), Next());
+                Assert.True(sends.Join(HangGuard.Timeout));
+                Assert.Null(thrown);
+                Assert.Equal([Message(0, 1), Message(1, 0), GroupMessage.Marker(1, 1, 0), Message(0, 2)], new[] { Next(), Next(), Next(), Next() });
+                break;
+            case "closed":
+                to.Dispose();
+                Assert.True(sends.Join(HangGuard.Timeout));
+                Assert.IsType<IOException>(thrown);
+                break;
+            default:
+                abort.Cancel();
+                Assert.True(sends.Join(HangGuard.Timeout));
+                Assert.IsType<OperationCanceledException>(thrown);
+                break;
+        }
+
+        to.Dispose();
+        Assert.Equal(0, network.Queued);
+    }
+
+    /// <summary>Every group sends to every other over links that hold one message: nobody waits for a worker, so they all get through.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LinksThatAreAllFull_Drain(bool faults)
+    {
+        using var whole = Compile(ExecutionShape.SingleProcess(4), TwoViews);
+        var network = new InMemoryNetwork(4, faults ? new NetworkFaults(21, Delayed: 50, Copied: 30) : null) { Capacity = 1 };
+        using var cluster = new SimulatedCluster(Placement("0|1|2|3"), (shape, _) => Compile(shape, TwoViews), network: network);
+        for (var tick = 0; tick < 20; tick++)
+        {
+            foreach (var table in new[] { "t", "u" })
+            {
+                whole.Table(table).Push(Enumerable.Range(0, 50).Select(i => (new object?[] { i, i }, 1L)));
+            }
+
+            PushBoth(cluster);
+            whole.Step();
+            cluster.Step();
+            Assert.Equal(whole.Outputs["q0"].CurrentView, cluster.CurrentView("q0"));
+            Assert.Equal(whole.Outputs["q1"].CurrentView, cluster.CurrentView("q1"));
+        }
+
+        Assert.True(network.Blocked > 0);
+    }
+
+    /// <summary>A link that will never drain, since the group at its other end is gone or no longer receives: its sender is no waiter that the
+    /// rule sees, and the abort is what frees it.</summary>
+    [Theory]
+    [InlineData("crashed")]
+    [InlineData("deaf")]
+    public void ASenderToAGroupThatIsGone_IsFreedByTheAbort(string how)
+    {
+        using var cluster = new SimulatedCluster(Placement("0 1|2"), (shape, _) => Compile(shape, TwoViews), network: new InMemoryNetwork(2) { Capacity = 1 });
+        cluster.Step();
+        var asked = new List<(GroupState, bool)>();
+        cluster.Asked = (reports, found) => asked.Add((reports[0].State, found.Verdict is not null || found.Unsettled.Count > 0));
+        cluster.Network.DamageHeader = how == "deaf" ? header => header[8] ^= 1 : null; // the receive threads stop at the first message
+        Interlocked.Exchange(ref cluster.Network.Blocked, 0);
+        using var gone = new ManualResetEventSlim();
+        cluster.BeforeTick = g =>
+        {
+            if (g == 0)
+            {
+                gone.Wait(HangGuard.Timeout);
+                return;
+            }
+
+            var dead = how == "crashed" ? cluster.Crash(1) : null;
+            gone.Set();
+            Assert.True(SpinWait.SpinUntil(() => Interlocked.Read(ref cluster.Network.Blocked) > 0, HangGuard.Timeout));
+            Thread.Sleep(100); // the groups are asked a few times
+            if (dead is not null)
+            {
+                throw dead;
+            }
+        };
+        PushBoth(cluster);
+        var e = Record.Exception(cluster.Step);
+        if (how == "crashed")
+        {
+            Assert.IsType<GroupCrashedException>(e);
+        }
+        else
+        {
+            Assert.Contains("checksum", Assert.IsType<InvalidDataException>(e).Message, StringComparison.Ordinal);
+        }
+
+        Assert.NotEmpty(asked);
+        Assert.All(asked, a => Assert.Equal((GroupState.Running, false), a));
+        Assert.NotNull(cluster.Programs[0].Circuit.Fault);
     }
 
     /// <summary>A build that fails lets go of the transport: no thread was started, and the exchanges are disposed.</summary>
@@ -1180,12 +1310,19 @@ public class ClusterTests
         using (var from = network.Connect(0, 1))
         using (network.Connect(1, 1))
         {
-            from.Send(1, new GroupMessage(1, 1, 0, 0, 1, 0, Completes: false), new byte[8]);
+            from.Send(1, new GroupMessage(1, 1, 0, 0, 1, 0, Completes: false), new byte[8], default);
         }
 
         using var sender = network.Connect(0, 2);
         using var end = network.Connect(1, 2);
-        sender.Send(1, marker ? GroupMessage.Marker(2, 1, 0) : new GroupMessage(2, 1, 0, 0, 1, 0, Completes: false), new byte[8]);
+        if (marker)
+        {
+            sender.SendMarker(1, GroupMessage.Marker(2, 1, 0), new byte[8]);
+        }
+        else
+        {
+            sender.Send(1, new GroupMessage(2, 1, 0, 0, 1, 0, Completes: false), new byte[8], default);
+        }
         for (var life = 1; life <= 2; life++)
         {
             Assert.True(end.Receive(out var m, out var frame));
