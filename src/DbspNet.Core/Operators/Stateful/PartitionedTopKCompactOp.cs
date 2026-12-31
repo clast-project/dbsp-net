@@ -17,7 +17,7 @@ namespace DbspNet.Core.Operators.Stateful;
 /// <item>one flat <see cref="Dictionary{TKey,TValue}"/> whose value is a
 /// <see langword="struct"/>: a partition holding a single row stores it <b>inline</b>
 /// (no per-partition heap object at all); 2..<see cref="SmallMax"/> rows live in one
-/// sorted <c>Entry[]</c>; only larger partitions fall back to a
+/// sorted <c>(Row, Weight)[]</c>; only larger partitions fall back to a
 /// <see cref="SortedDictionary{TKey,TValue}"/> (keeping inserts O(log n));</item>
 /// <item><b>no materialised last-emitted window.</b> The window is a pure function of
 /// the accumulated state, so the old window of a partition is recomputed from its
@@ -30,6 +30,9 @@ namespace DbspNet.Core.Operators.Stateful;
 /// <c>Compare(x, y) == 0 ⟺ x equals y</c> (as for the legacy operator's
 /// <c>SortedDictionary</c>); both windows are sorted by it, which makes the merge diff
 /// exact. Snapshot format is byte-compatible with the legacy operator.
+/// <para>With a <c>widenRank</c> the operator emits each kept row widened by its rank (issue #159),
+/// in place of a <see cref="PartitionedRankOp{TInRow,TOutRow,TKey}"/> over its output. A row whose rank
+/// alone changes is then retracted and emitted again. The state is the same either way.</para>
 /// </summary>
 internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapshotable, IIntrospectable, IFingerprintAlias, IStoreSnapshot
     where TRow : notnull
@@ -49,14 +52,17 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
     private readonly long _limit;
     private readonly IZSetTraceCodec<TRow, Z64>? _snapshotCodec;
 
+    // Appends the rank to a kept row; null when the query reads only which rows are kept.
+    private readonly Func<TRow, long, TRow>? _widenRank;
+
     // The whole state: partition key -> its integrated multiset (inline / array / tree).
     private readonly Dictionary<TKey, Partition> _parts;
 
     // Per-tick scratch, reused: touched partition -> its pre-delta window's range in
     // _oldWindows; and the post-delta window of the partition being diffed.
     private Dictionary<TKey, (int Start, int Length)> _touched;
-    private List<Entry> _oldWindows = new();
-    private List<Entry> _newWindow = new();
+    private List<(TRow Row, long Weight)> _oldWindows = new();
+    private List<(TRow Row, long Weight)> _newWindow = new();
 
     private int _lastOutputSize;
 
@@ -83,7 +89,8 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
         IZSetTraceCodec<TRow, Z64>? snapshotCodec = null,
         Blocks.ITraceBlockFormat? chunkFormat = null,
         Blocks.ITraceBlockFormat? blockFormat = null,
-        bool holdBlocks = true)
+        bool holdBlocks = true,
+        Func<TRow, long, TRow>? widenRank = null)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(output);
@@ -99,6 +106,7 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
         _function = function;
         _limit = limit;
         _snapshotCodec = snapshotCodec;
+        _widenRank = widenRank;
         _bulk = PartitionedBulkMode.Enabled;
         _stepRun = StepRunMode.Enabled;
         _parts = new Dictionary<TKey, Partition>(partitionComparer);
@@ -136,6 +144,9 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
 
     /// <summary>Whether the state is held as blocks (tests).</summary>
     internal bool IsBlocked => _store is not null;
+
+    /// <summary>Whether the rank is in the output (tests).</summary>
+    internal bool EmitsRank => _widenRank is not null;
 
     /// <summary>Whether the bulk-load fast path is on for this operator (§5.52; tests).</summary>
     internal bool BulkEnabled => _bulk && _store is not null;
@@ -430,7 +441,7 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
                 }
             }
 
-            EmitDiff(builder, ReadOnlySpan<Entry>.Empty, CollectionsMarshal.AsSpan(_newWindow));
+            EmitDiff(builder, ReadOnlySpan<(TRow Row, long Weight)>.Empty, CollectionsMarshal.AsSpan(_newWindow));
         }
 
         Phase[8] += keys.Count;
@@ -440,7 +451,7 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
     }
 
     // A partition's window from the store: its rows in order, cut by the rank function.
-    private void StoreWindow(TKey key, List<Entry> dst)
+    private void StoreWindow(TKey key, List<(TRow Row, long Weight)> dst)
     {
         if (_limit <= 0)
         {
@@ -474,7 +485,7 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
 
         if (_oldWindows.Count > ScratchKeep)
         {
-            _oldWindows = new List<Entry>();
+            _oldWindows = new List<(TRow Row, long Weight)>();
         }
         else
         {
@@ -484,13 +495,19 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
         _newWindow.Clear();
         if (_newWindow.Capacity > ScratchKeep)
         {
-            _newWindow = new List<Entry>();
+            _newWindow = new List<(TRow Row, long Weight)>();
         }
     }
 
     /// <summary>Sorted-merge diff of two windows (both ascending by <see cref="_order"/>).</summary>
-    private void EmitDiff(ZSetBuilder<TRow, Z64> builder, ReadOnlySpan<Entry> oldWin, ReadOnlySpan<Entry> newWin)
+    private void EmitDiff(ZSetBuilder<TRow, Z64> builder, ReadOnlySpan<(TRow Row, long Weight)> oldWin, ReadOnlySpan<(TRow Row, long Weight)> newWin)
     {
+        if (_widenRank is not null)
+        {
+            RankDiff.Emit(builder, oldWin, newWin, _function, _order, _sortKeyOnly, _widenRank);
+            return;
+        }
+
         int i = 0, j = 0;
         while (i < oldWin.Length && j < newWin.Length)
         {
@@ -566,16 +583,16 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
                 }
 
                 // Inline -> sorted array of two.
-                var arr = new Entry[2];
+                var arr = new (TRow Row, long Weight)[2];
                 if (c < 0)
                 {
-                    arr[0] = new Entry(row, dw);
-                    arr[1] = new Entry(p.Row0, p.Weight0);
+                    arr[0] = (row, dw);
+                    arr[1] = (p.Row0, p.Weight0);
                 }
                 else
                 {
-                    arr[0] = new Entry(p.Row0, p.Weight0);
-                    arr[1] = new Entry(row, dw);
+                    arr[0] = (p.Row0, p.Weight0);
+                    arr[1] = (row, dw);
                 }
 
                 p.Row0 = default!;
@@ -585,7 +602,7 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
                 return false;
             }
 
-            case Entry[] arr:
+            case (TRow Row, long Weight)[] arr:
             {
                 var idx = Search(arr, p.Count, row);
                 if (idx >= 0)
@@ -629,14 +646,14 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
 
                 if (p.Count == arr.Length)
                 {
-                    var grown = new Entry[Math.Min(arr.Length * 2, SmallMax)];
+                    var grown = new (TRow Row, long Weight)[Math.Min(arr.Length * 2, SmallMax)];
                     Array.Copy(arr, grown, p.Count);
                     arr = grown;
                     p.Store = grown;
                 }
 
                 Array.Copy(arr, at, arr, at + 1, p.Count - at);
-                arr[at] = new Entry(row, dw);
+                arr[at] = (row, dw);
                 p.Count++;
                 return false;
             }
@@ -667,7 +684,7 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
         }
     }
 
-    private int Search(Entry[] arr, int count, TRow row)
+    private int Search((TRow Row, long Weight)[] arr, int count, TRow row)
     {
         int lo = 0, hi = count - 1;
         while (lo <= hi)
@@ -697,7 +714,7 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
     /// with their in-window weight, ascending by <see cref="_order"/> — to
     /// <paramref name="dst"/>. Identical rank arithmetic to the legacy operator.
     /// </summary>
-    private void ComputeWindow(ref Partition p, List<Entry> dst)
+    private void ComputeWindow(ref Partition p, List<(TRow Row, long Weight)> dst)
     {
         if (p.Count == 0 || _limit <= 0)
         {
@@ -711,7 +728,7 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
                 acc.Offer(p.Row0, p.Weight0);
                 break;
 
-            case Entry[] arr:
+            case (TRow Row, long Weight)[] arr:
                 for (var i = 0; i < p.Count; i++)
                 {
                     if (!acc.Offer(arr[i].Row, arr[i].Weight))
@@ -744,7 +761,7 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
                 case null:
                     yield return (p.Row0, p.Weight0);
                     break;
-                case Entry[] arr:
+                case (TRow Row, long Weight)[] arr:
                     for (var i = 0; i < p.Count; i++)
                     {
                         yield return (arr[i].Row, arr[i].Weight);
@@ -865,21 +882,9 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
     /// </summary>
     public Type FingerprintAliasType { get; init; } = typeof(PartitionedTopKOp<TRow, StructuralRow>);
 
-    private struct Entry
-    {
-        public TRow Row;
-        public long Weight;
-
-        public Entry(TRow row, long weight)
-        {
-            Row = row;
-            Weight = weight;
-        }
-    }
-
     /// <summary>
     /// One partition's integrated multiset. <see cref="Store"/> is <see langword="null"/>
-    /// for 0..1 rows (the row inline in <see cref="Row0"/>), an <c>Entry[]</c> sorted by
+    /// for 0..1 rows (the row inline in <see cref="Row0"/>), an <c>(Row, Weight)[]</c> sorted by
     /// the order for 2..<see cref="SmallMax"/> rows (first <see cref="Count"/> slots
     /// live), or a <see cref="SortedDictionary{TKey,TValue}"/> beyond that.
     /// </summary>
@@ -897,13 +902,13 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
         private readonly RankFunction _function;
         private readonly long _limit;
         private readonly IComparer<TRow> _sortKeyOnly;
-        private readonly List<Entry> _dst;
+        private readonly List<(TRow Row, long Weight)> _dst;
         private long _rowsBefore;
         private long _denseRank;
         private TRow? _groupKey;
         private bool _inGroup;
 
-        public WindowCut(RankFunction function, long limit, IComparer<TRow> sortKeyOnly, List<Entry> dst)
+        public WindowCut(RankFunction function, long limit, IComparer<TRow> sortKeyOnly, List<(TRow Row, long Weight)> dst)
         {
             _function = function;
             _limit = limit;
@@ -925,7 +930,7 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
                 var take = Math.Min(weight, _limit - _rowsBefore);
                 if (take > 0)
                 {
-                    _dst.Add(new Entry(row, take));
+                    _dst.Add((row, take));
                 }
 
                 _rowsBefore = ExactWeights.Advance(_rowsBefore, weight); // #55: held at MAX, exact against the limit
@@ -946,7 +951,7 @@ internal sealed class PartitionedTopKCompactOp<TRow, TKey> : IOperator, ISnapsho
                 _inGroup = true;
             }
 
-            _dst.Add(new Entry(row, weight));
+            _dst.Add((row, weight));
             _rowsBefore = ExactWeights.Advance(_rowsBefore, weight);
             return true;
         }

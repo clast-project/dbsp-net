@@ -49,6 +49,7 @@ internal static class CompileSettings
         new("delta pool", static () => DeltaPoolMode.Enabled, "DeltaPoolMode.Enabled"),
         new("partitioned top-k narrowing", static () => PartitionedTopKNarrowingMode.Override, "PartitionedTopKNarrowingMode.Override"),
         new("partitioned top-k state", static () => PartitionedTopKStateMode.Current, "PartitionedTopKStateMode.Override"),
+        new("rank in top-k", static () => RankInTopKMode.Enabled, "RankInTopKMode._enabled"),
         new("partitioned bulk", static () => PartitionedBulkMode.Enabled, "PartitionedBulkMode._enabled"),
         new("step runs", static () => StepRunMode.Enabled, "StepRunMode._enabled"),
         new("key probe", static () => StructuralKeyColumns.ProbeEnabled, "StructuralKeyColumns.ProbeOverride"),

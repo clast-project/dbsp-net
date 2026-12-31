@@ -371,9 +371,9 @@ reflect that shape, not a backlog.
         **implemented** as the general rank-in-output form; see the windowed-column
         form under Window functions below. Beside a `rn <= k` filter too (#106): an
         outer query that reads `rn`, by name or through `*`, gets the constant 1 for
-        `k = 1`, and for a larger `k` a rank over the TOP-K's rows (which has no
-        typed path). `ROW_NUMBER` breaks ties by the subquery's own columns, as the
-        TOP-K picks its rows; over a CTE it breaks them by the whole source row, so
+        `k = 1`, and for a larger `k` the rank from the TOP-K itself (#159; on
+        the structural path, a rank having no typed one). `ROW_NUMBER` breaks
+        ties by the subquery's own columns, as the TOP-K picks its rows; over a CTE it breaks them by the whole source row, so
         tied rows may be numbered differently there. Still refused: a subquery rank
         with no `<= k` filter, and a correlated reference to the rank from inside a
         subquery, unless the query also reads the rank outside it.

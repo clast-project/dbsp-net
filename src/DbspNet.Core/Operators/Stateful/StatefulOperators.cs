@@ -190,7 +190,8 @@ public static class StatefulOperators
 
     /// <summary>As the public overload, with the compact operator's state held as blocks when
     /// <paramref name="chunkFormat"/> (no key, the row) and <paramref name="blockFormat"/> (partition
-    /// key, the row) are set (docs/design-bounded-memory.md §5.12).</summary>
+    /// key, the row) are set (docs/design-bounded-memory.md §5.12), and with each kept row widened by its
+    /// rank when <paramref name="widenRank"/> is set (<see cref="RankInTopKMode"/>; compact state only).</summary>
     internal static Stream<ZSet<TRow, Z64>> PartitionedTopK<TRow, TKey>(
         this CircuitBuilder builder,
         Stream<ZSet<TRow, Z64>> input,
@@ -206,7 +207,8 @@ public static class StatefulOperators
         bool orderNullsFirst,
         Blocks.ITraceBlockFormat? chunkFormat,
         Blocks.ITraceBlockFormat? blockFormat,
-        bool holdBlocks = true)
+        bool holdBlocks = true,
+        Func<TRow, long, TRow>? widenRank = null)
         where TRow : notnull
         where TKey : notnull
     {
@@ -229,11 +231,16 @@ public static class StatefulOperators
                 ? typeof(PartitionedTopKNarrowOp<TRow, StructuralRow>)
                 : typeof(PartitionedTopKOp<TRow, StructuralRow>);
             builder.AddRawOperator(new PartitionedTopKCompactOp<TRow, TKey>(
-                input, output, partitionOf, order, sortKeyOnly, function, limit, partitionComparer, snapshotCodec, chunkFormat, blockFormat, holdBlocks)
+                input, output, partitionOf, order, sortKeyOnly, function, limit, partitionComparer, snapshotCodec, chunkFormat, blockFormat, holdBlocks, widenRank)
             {
                 FingerprintAliasType = legacy,
             });
             return output;
+        }
+
+        if (widenRank is not null)
+        {
+            throw new NotSupportedException("only the compact TOP-K emits the rank");
         }
 
         // §22.7 narrow-key path: a per-operator decision. Take it only when a
@@ -300,23 +307,9 @@ public static class StatefulOperators
         ArgumentNullException.ThrowIfNull(order);
         ArgumentNullException.ThrowIfNull(sortKeyOnly);
 
-        // The structural widener: append the rank as a trailing BIGINT column.
-        static StructuralRow Widen(StructuralRow row, long rank)
-        {
-            var n = row.Count;
-            var vs = new object?[n + 1];
-            for (var i = 0; i < n; i++)
-            {
-                vs[i] = row[i];
-            }
-
-            vs[n] = rank;
-            return new StructuralRow(vs);
-        }
-
         var output = new Stream<ZSet<StructuralRow, Z64>>(ZSet<StructuralRow, Z64>.Empty);
         builder.AddRawOperator(new PartitionedRankOp<StructuralRow, StructuralRow, TKey>(
-            input, output, partitionOf, order, sortKeyOnly, function, Widen, partitionComparer, snapshotCodec, chunkFormat, blockFormat, holdBlocks));
+            input, output, partitionOf, order, sortKeyOnly, function, WidenRank, partitionComparer, snapshotCodec, chunkFormat, blockFormat, holdBlocks));
         return output;
     }
 
@@ -353,7 +346,7 @@ public static class StatefulOperators
     }
 
     // Append the rank as a trailing BIGINT column.
-    private static StructuralRow WidenRank(StructuralRow row, long rank)
+    internal static StructuralRow WidenRank(StructuralRow row, long rank)
     {
         var n = row.Count;
         var vs = new object?[n + 1];

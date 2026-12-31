@@ -241,7 +241,7 @@ incrementalises against it. All of them implement `ISnapshotable`.
 | `StarLeftJoinOp` | a run of LEFT joins against small dimensions as one operator |
 | `IncrementalJoinSharedRightOp`, `Arrangement` | joins sharing one indexed arrangement |
 | `TopKOp` | `ORDER BY … LIMIT/OFFSET` (recompute-and-diff of the window) |
-| `PartitionedTopKOp` (+ `…CompactOp`, `…NarrowOp`) | `ROW_NUMBER/RANK/DENSE_RANK … <= k` per partition |
+| `PartitionedTopKOp` (+ `…CompactOp`, `…NarrowOp`) | `ROW_NUMBER/RANK/DENSE_RANK … <= k` per partition; `…CompactOp` also emits the rank when the query reads it beside the cut |
 | `PartitionedRankOp` | a rank emitted as a column on every row |
 | `RangeRankOp` | a global rank split across workers by key range |
 | `PartitionedWindowAggregateOp` | `agg OVER (PARTITION BY … ORDER BY … RANGE …)` |

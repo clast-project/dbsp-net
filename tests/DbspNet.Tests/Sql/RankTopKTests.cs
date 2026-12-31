@@ -6,6 +6,7 @@
 // parallel equals serial, and the rewrite forms exactly where the filter reaches the rank.
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Operators.Stateful;
 using DbspNet.Persistence;
 using DbspNet.Core.Circuit;
 using DbspNet.Sql.Compiler;
@@ -54,20 +55,20 @@ public class RankTopKTests
             "WITH r AS (SELECT id, p, o, RANK() OVER (PARTITION BY p ORDER BY o) AS rn FROM t) " +
             "SELECT id, p, rn, rn + 10 AS r10 FROM r WHERE rn = 1", 0, 1, true),
 
-        // rn <= 2 with rn read, and a residual on the input: rule (2), a rank over the TOP-K.
+        // rn <= 2 with rn read, and a residual on the input: rule (2), a rank over the TOP-K, which emits it.
         ("le2",
             "WITH r AS (SELECT id, p, o, v, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o DESC) AS rn FROM t) " +
-            "SELECT id, p, v, rn FROM r WHERE rn <= 2 AND v > 0", 1, 1, true),
+            "SELECT id, p, v, rn FROM r WHERE rn <= 2 AND v > 0", 0, 1, true),
 
         // DENSE_RANK, reversed bound (2 >= rn), rn read.
         ("dense",
             "WITH r AS (SELECT id, p, o, DENSE_RANK() OVER (PARTITION BY p ORDER BY o NULLS LAST) AS rn FROM t) " +
-            "SELECT id, o, rn FROM r WHERE 2 >= rn", 1, 1, true),
+            "SELECT id, o, rn FROM r WHERE 2 >= rn", 0, 1, true),
 
         // A global rank (no PARTITION BY), rn < 3 → limit 2.
         ("global",
             "WITH r AS (SELECT id, o, ROW_NUMBER() OVER (ORDER BY o DESC NULLS LAST) AS rn FROM t) " +
-            "SELECT id, o, rn FROM r WHERE rn < 3", 1, 1, true),
+            "SELECT id, o, rn FROM r WHERE rn < 3", 0, 1, true),
 
         // A global rank, rn = 1.
         ("global1",
@@ -97,25 +98,25 @@ public class RankTopKTests
             "FROM t) AS q WHERE r <= 1", 0, 0, true),
         ("outer_qstar2",
             "SELECT q.* FROM (SELECT p, v, RANK() OVER (PARTITION BY p ORDER BY o) AS r " +
-            "FROM t) AS q WHERE r <= 2", 1, 1, true),
+            "FROM t) AS q WHERE r <= 2", 0, 1, true),
         ("outer_innerstar",
             "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o DESC, id, v) AS r " +
-            "FROM t) AS q WHERE r <= 2 AND v > 0", 1, 1, true),
+            "FROM t) AS q WHERE r <= 2 AND v > 0", 0, 1, true),
         ("outer_named",
             "SELECT p, v, r FROM (SELECT p, v, DENSE_RANK() OVER (PARTITION BY p ORDER BY o) AS r " +
-            "FROM t) AS q WHERE r < 3", 1, 1, true),
+            "FROM t) AS q WHERE r < 3", 0, 1, true),
         ("outer_expr",
             "SELECT p, r * 10 + 1 AS e FROM (SELECT p, v, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o DESC, id, v) AS r " +
-            "FROM t) AS q WHERE 3 >= r AND r <> 2", 1, 1, true),
+            "FROM t) AS q WHERE 3 >= r AND r <> 2", 0, 1, true),
         ("outer_grouped",
             "SELECT r, COUNT(*) AS n FROM (SELECT p, v, DENSE_RANK() OVER (PARTITION BY p ORDER BY o) AS r " +
-            "FROM t) AS q WHERE r <= 2 GROUP BY r", 1, 1, true),
+            "FROM t) AS q WHERE r <= 2 GROUP BY r", 0, 1, true),
         ("outer_windowed",
             "SELECT p, v, SUM(r) OVER (PARTITION BY v) AS s FROM (SELECT p, v, DENSE_RANK() OVER (PARTITION BY p ORDER BY o) AS r " +
-            "FROM t) AS q WHERE r <= 2", 1, 1, true),
+            "FROM t) AS q WHERE r <= 2", 0, 1, true),
         ("outer_semijoin",
             "SELECT * FROM (SELECT p, r1.v, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o DESC, id, v) AS r, id " +
-            "FROM t AS r1) AS q WHERE r <= 2 AND id IN (SELECT k FROM d)", 1, 1, true),
+            "FROM t AS r1) AS q WHERE r <= 2 AND id IN (SELECT k FROM d)", 0, 1, true),
     ];
 
     private static string[] Program(IEnumerable<string>? names = null)
@@ -126,8 +127,10 @@ public class RankTopKTests
 
     private static T With<T>(bool on, Func<T> compile)
     {
+        // Off, a rank the resolver puts over its own TOP-K keeps its operator too (issue #159).
         var prev = RankTopKMode.Enabled;
         RankTopKMode.Enabled = on;
+        RankInTopKMode.Enabled = on;
         try
         {
             return compile();
@@ -135,6 +138,7 @@ public class RankTopKTests
         finally
         {
             RankTopKMode.Enabled = prev;
+            RankInTopKMode.Reset();
         }
     }
 
@@ -341,7 +345,7 @@ public class RankTopKTests
         }
     }
 
-    // Where the filter reaches the rank, the rank is gone (or ranks only the TOP-K's rows).
+    // Where the filter reaches the rank, the rank is gone (or the TOP-K emits it).
     [Fact]
     public void The_rewrite_forms_where_the_filter_reaches_the_rank()
     {
@@ -353,7 +357,7 @@ public class RankTopKTests
                 (v.RanksOn, v.RanksOff) == (Count(on.Circuit, v.Name, "PartitionedRankOp"), Count(off.Circuit, v.Name, "PartitionedRankOp")),
                 $"{v.Name}: ranks on/off = {Count(on.Circuit, v.Name, "PartitionedRankOp")}/{Count(off.Circuit, v.Name, "PartitionedRankOp")}, " +
                 $"expected {v.RanksOn}/{v.RanksOff}");
-            var rewritten = v.RanksOn < v.RanksOff || v.Name is "le2" or "dense" or "global";
+            var rewritten = v.RanksOn < v.RanksOff && !v.Name.StartsWith("outer_", StringComparison.Ordinal);
             var topKsOff = Count(off.Circuit, v.Name, "PartitionedTopK");
             Assert.Equal(topKsOff + (rewritten ? 1 : 0), Count(on.Circuit, v.Name, "PartitionedTopK"));
             if (v.Name.StartsWith("outer_", StringComparison.Ordinal))

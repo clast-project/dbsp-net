@@ -685,19 +685,19 @@ expect  = "killed"
 
 [[mutant]]
 id      = "rank-duplicate-counts-once"
-file    = "src/DbspNet.Core/Operators/Stateful/PartitionedRankOp.cs"
+file    = "src/DbspNet.Core/Operators/Stateful/RankDiff.cs"
 find    = '''
-            _rowsBefore = ExactWeights.Advance(_rowsBefore, weight);
-            return _groupRank;'''
+        _rowsBefore = ExactWeights.Advance(_rowsBefore, weight);
+        return _groupRank;'''
 replace = '''
-            _rowsBefore = ExactWeights.Advance(_rowsBefore, 1);
-            return _groupRank;'''
+        _rowsBefore = ExactWeights.Advance(_rowsBefore, 1);
+        return _groupRank;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PartitionedRankTests|FullyQualifiedName~DbspNet.Tests.Sql.RankOldSideTests"
 expect  = "killed"
 
 [[mutant]]
 id      = "rank-change-ignored-when-weight-same"
-file    = "src/DbspNet.Core/Operators/Stateful/PartitionedRankOp.cs"
+file    = "src/DbspNet.Core/Operators/Stateful/RankDiff.cs"
 find    = "if (was == isNow && oldRank == newRank)"
 replace = "if (was == isNow)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PartitionedRankTests|FullyQualifiedName~DbspNet.Tests.Sql.RankOldSideTests"
@@ -749,6 +749,22 @@ file    = "src/DbspNet.Core/Operators/Stateful/PartitionedTopKCompactOp.cs"
 find    = "var rows = _store is null && await"
 replace = "var rows = _store is not null && await"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.WindowStoreSwitchTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ptopk-rank-despite-another-consumer"
+file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"
+find    = "&& !shared.Contains(cut) && !ctx.PlanCache.ContainsKey(cut)"
+replace = "&& shared is not null"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RankInTopKTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "ptopk-rank-of-another-function"
+file    = "src/DbspNet.Sql/Optimizer/PlanCse.cs"
+find    = "cut.Function == rank.Function"
+replace = "true"
+tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RankInTopKTests"
 expect  = "killed"
 
 [[mutant]]

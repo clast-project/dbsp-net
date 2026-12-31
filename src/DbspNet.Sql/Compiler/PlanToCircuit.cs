@@ -3175,7 +3175,9 @@ public static partial class PlanToCircuit
                 return CompilePartitionedTopK(builder, pt, ctx);
 
             case PartitionedRankPlan pr:
-                return CompilePartitionedRank(builder, pr, ctx);
+                return RankedCut(pr, ctx) is { } cut
+                    ? CompilePartitionedTopK(builder, cut, ctx, emitRank: true)
+                    : CompilePartitionedRank(builder, pr, ctx);
 
             case WindowAggregatePlan wa:
                 return CompileWindowAggregate(builder, wa, ctx);
@@ -3434,7 +3436,8 @@ public static partial class PlanToCircuit
     private static Stream<ZSet<StructuralRow, Z64>> CompilePartitionedTopK(
         CircuitBuilder builder,
         PartitionedTopKPlan plan,
-        CompileContext ctx)
+        CompileContext ctx,
+        bool emitRank = false)
     {
         // Exchanged below (W>1, a PARTITION BY): its Filter/Project chain then runs in the sender (§5.56).
         var exchanges = ctx.Workers > 1 && plan.PartitionKeys.Count > 0;
@@ -3523,10 +3526,27 @@ public static partial class PlanToCircuit
         var holdBlocks = HoldsWindowBlocks(ctx);
         return MarkGathered(ctx, plan.PartitionKeys, Recorded(builder, ctx, () => builder.PartitionedTopK<StructuralRow, StructuralRow>(
             input, PartitionOf, order, sortKeyOnly, plan.Function, plan.Limit, null, codec,
-            orderKey, orderDescending, orderNullsFirst, chunkFormat, blockFormat, holdBlocks), Z("trace.arrows", reshardPlace, codec)));
+            orderKey, orderDescending, orderNullsFirst, chunkFormat, blockFormat, holdBlocks,
+            emitRank ? StatefulOperators.WidenRank : null), Z("trace.arrows", reshardPlace, codec)));
     }
 
     // ---- Rank-in-output (ROW_NUMBER / RANK / DENSE_RANK as an output column) ----
+
+    /// <summary>
+    /// The TOP-K under <paramref name="rank"/> when that operator can emit the rank itself (issue #159):
+    /// both rank by the same function over the same keys, so a kept row's rank is the position the cut
+    /// counted. Null when the TOP-K has another consumer, which reads its rows without the rank and would
+    /// need a second copy of its state, or when its state is not the compact one.
+    /// </summary>
+    private static PartitionedTopKPlan? RankedCut(PartitionedRankPlan rank, CompileContext ctx) =>
+        RankInTopKMode.Enabled
+        && PartitionedTopKStateMode.Current != PartitionedTopKState.Legacy
+        && rank.Input is PartitionedTopKPlan cut
+        && Optimizer.PlanCse.SameRanking(cut, rank)
+        && ctx.SharedPlans is { } shared
+        && !shared.Contains(cut) && !ctx.PlanCache.ContainsKey(cut)
+            ? cut
+            : null;
 
     private static Stream<ZSet<StructuralRow, Z64>> CompilePartitionedRank(
         CircuitBuilder builder,

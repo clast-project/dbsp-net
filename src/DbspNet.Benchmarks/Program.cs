@@ -39,6 +39,12 @@ if (args.Length > 0 && args[0] == "r3par")
     return DbspNet.Benchmarks.ParallelStateBenchmark.Run(args);
 }
 
+// Reading the rank beside its cut (issue #159): `dotnet run -c Release -- rankbeside [events] [batch] [W,W,..] [runs] [k]`
+if (args.Length > 0 && args[0] == "rankbeside")
+{
+    return DbspNet.Benchmarks.RankBesideCutBenchmark.Run(args);
+}
+
 // §5.50 stage 1: range-partitioned global rank stand-in: `dotnet run -c Release -- globalrank [rows] [runs] [arms] [workers]`
 if (args.Length > 0 && args[0] == "globalrank")
 {

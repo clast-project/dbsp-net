@@ -1061,8 +1061,8 @@ expect  = "killed"
 [[mutant]]
 id      = "weights-rank-cut-position-wraps"
 file    = "src/DbspNet.Core/Operators/Stateful/PartitionedTopKCompactOp.cs"
-find    = "            _dst.Add(new Entry(row, weight));\n            _rowsBefore = ExactWeights.Advance(_rowsBefore, weight);"
-replace = "            _dst.Add(new Entry(row, weight));\n            _rowsBefore += weight;"
+find    = "            _dst.Add((row, weight));\n            _rowsBefore = ExactWeights.Advance(_rowsBefore, weight);"
+replace = "            _dst.Add((row, weight));\n            _rowsBefore += weight;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
 expect  = "killed"
 
@@ -1076,7 +1076,7 @@ expect  = "killed"
 
 [[mutant]]
 id      = "weights-output-rank-unchecked"
-file    = "src/DbspNet.Core/Operators/Stateful/PartitionedRankOp.cs"
+file    = "src/DbspNet.Core/Operators/Stateful/RankDiff.cs"
 find    = "checked(_rowsBefore + 1)"
 replace = "unchecked(_rowsBefore + 1)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
@@ -1084,9 +1084,9 @@ expect  = "killed"
 
 [[mutant]]
 id      = "weights-rank-count-raises-after-last-group"
-file    = "src/DbspNet.Core/Operators/Stateful/PartitionedRankOp.cs"
-find    = "            _rowsBefore = ExactWeights.Advance(_rowsBefore, weight);\n            return _groupRank;"
-replace = "            _rowsBefore = checked(_rowsBefore + weight);\n            return _groupRank;"
+file    = "src/DbspNet.Core/Operators/Stateful/RankDiff.cs"
+find    = "        _rowsBefore = ExactWeights.Advance(_rowsBefore, weight);\n        return _groupRank;"
+replace = "        _rowsBefore = checked(_rowsBefore + weight);\n        return _groupRank;"
 tests   = "FullyQualifiedName~DbspNet.Tests.Collections.WeightPositionTests|FullyQualifiedName~RandomProgramTests.WeightArithmetic_DoesNotDependOnRowOrder"
 expect  = "killed"
 

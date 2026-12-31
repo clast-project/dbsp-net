@@ -388,6 +388,12 @@ public static class PlanCse
         return true;
     }
 
+    /// <summary>Whether a rank over <paramref name="cut"/>'s rows ranks them as the cut did.</summary>
+    internal static bool SameRanking(PartitionedTopKPlan cut, PartitionedRankPlan rank) =>
+        cut.Function == rank.Function
+        && ExprListEqual(cut.PartitionKeys, rank.PartitionKeys)
+        && SortKeysEqual(cut.SortKeys, rank.SortKeys);
+
     private static bool SortKeysEqual(IReadOnlyList<SortKey> a, IReadOnlyList<SortKey> b)
     {
         if (a.Count != b.Count)
