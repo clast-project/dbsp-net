@@ -150,6 +150,10 @@ public sealed record DbspNetSettings
     /// <summary><c>DBSPNET_BLOCK_SPILL_DIR</c>: scratch directory for spill files; null is the temp dir.</summary>
     public string? BlockSpillDir { get; init; }
 
+    /// <summary><c>DBSPNET_EXCHANGE_INBOX_MIB</c>: what one group of a cluster holds in memory of the frames it received and has yet to decode;
+    /// null is unbounded (default 256).</summary>
+    public long? ExchangeInboxMib { get; init; } = 256;
+
     /// <summary><c>DBSPNET_STEP_SPILL_ROWS</c>: freeze in-step deltas to blocks every this many rows;
     /// null is off, and 0 (test) freezes in tiny forced chunks.</summary>
     public long? StepSpillRows { get; init; }
@@ -453,6 +457,7 @@ public sealed record DbspNetSettings
         MibRange("MEMORY_LIMIT_MIB", MemoryLimitMib, 0); // 0: the GC's available memory
         MibRange("SPILL_MIN_MIB", SpillMinMib, 0);
         MibRange("BLOCK_CACHE_MIB", BlockCacheMib, 0);
+        MibRange("EXCHANGE_INBOX_MIB", ExchangeInboxMib, 0);
         AtLeast("STEP_SPILL_ROWS", StepSpillRows, 0);
         MibRange("WINDOW_WRITEBACK_MIB", WindowWriteBackMib, 0);
 
@@ -583,8 +588,10 @@ public sealed record DbspNetSettings
             (s, v) => s with { SpillMinMib = Mib(v, min: 0) }),
         S("BLOCK_CACHE_MIB", "0", "Budget of the evicting block cache in MiB; 0 is no cache (blocks stay resident).",
             (s, v) => s with { BlockCacheMib = Mib(v, min: 0) }),
-        S("BLOCK_SPILL_DIR", "temp dir", "Scratch directory for spilled runs and output-index runs.",
+        S("BLOCK_SPILL_DIR", "temp dir", "Scratch directory for spilled runs, output-index runs and spilled exchange frames.",
             (s, v) => s with { BlockSpillDir = v }),
+        S("EXCHANGE_INBOX_MIB", "256", "What one process of a cluster holds in memory of the frames it received and has yet to decode, in MiB; the rest goes to a file. off is unbounded, 0 writes them all. No effect outside a cluster.",
+            (s, v) => s with { ExchangeInboxMib = IsWord(v, "off") ? null : Mib(v, min: 0) }),
         S("STEP_SPILL_ROWS", "off", "Freeze in-step deltas to blocks every this many rows (262144 on TPC-DI); off by default. 0 is the test suites' forced mode.",
             (s, v) => s with { StepSpillRows = IsWord(v, "off") ? null : Long(v, min: 0) }),
         S("WINDOW_WRITEBACK_MIB", "1024", "Budget of window stores' write-back caches in MiB; off is unbounded, 0 drops them every step.",

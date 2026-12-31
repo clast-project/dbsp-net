@@ -125,6 +125,9 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
     /// sent has been received. Null: always.</summary>
     public Func<int, bool>? Quiet { get; set; }
 
+    /// <summary>Frames that its clusters wrote to a file for want of room, once those are disposed.</summary>
+    public long Spilled { get; set; }
+
     /// <summary>What its faults came to in the last cluster that was disposed.</summary>
     public GroupReceiveCounts Met { get; set; }
 
@@ -532,9 +535,10 @@ internal sealed class SimulatedCluster : IDisposable
     /// <param name="compile">Compiles the program for a shape; the group's number comes with it, so a test can make one differ.</param>
     /// <param name="order">See <see cref="GroupExchanges.SourceOrder"/>.</param>
     /// <param name="network">One that an earlier cluster used makes this one its next life. Null: a network of its own.</param>
+    /// <param name="inbox">See <see cref="GroupExchanges.InboxBudget"/>. Null: the setting's.</param>
     public SimulatedCluster(
         ClusterPlacement placement, Func<ExecutionShape, int, ParallelCompiledProgram> compile, Func<long, int, int, int[]>? order = null,
-        InMemoryNetwork? network = null)
+        InMemoryNetwork? network = null, long? inbox = null)
     {
         Placement = placement;
         Network = network ?? new InMemoryNetwork(placement.Groups);
@@ -549,7 +553,14 @@ internal sealed class SimulatedCluster : IDisposable
             {
                 var group = g;
                 programs.Add(compile(
-                    placement.Shape(g, () => Exchanges[group] = new GroupExchanges(placement, group, _ends[group] = Network.Connect(group, Incarnation)) { SourceOrder = order }), g));
+                    placement.Shape(g, () => Exchanges[group] = new GroupExchanges(placement, group, _ends[group] = Network.Connect(group, Incarnation))
+                    {
+                        SourceOrder = order,
+                        InboxBudget = inbox ?? GroupExchanges.DefaultInboxBudget,
+                        FileDirectory = FileDirectory,
+                        OnDisk = write => OnDisk?.Invoke(group, write),
+                    }),
+                    g));
             }
 
             Programs = programs;
@@ -576,6 +587,15 @@ internal sealed class SimulatedCluster : IDisposable
 
     /// <summary>Which life of the cluster this is, on its network.</summary>
     public long Incarnation { get; }
+
+    /// <summary>Where the groups write what they have no room for: nobody else writes there.</summary>
+    public string FileDirectory { get; } = Path.Combine(Path.GetTempPath(), "dbspnet-cluster-" + Guid.NewGuid().ToString("N"));
+
+    /// <summary>Tests: see <see cref="GroupExchanges.OnDisk"/>; the group's number comes first.</summary>
+    public Action<int, bool>? OnDisk { get; set; }
+
+    /// <summary>What the groups write to now.</summary>
+    public string[] Files => Directory.Exists(FileDirectory) ? Directory.GetFiles(FileDirectory) : [];
 
     /// <summary>What the network's faults came to, over all groups.</summary>
     public GroupReceiveCounts Received => Exchanges.Select(e => e.Received).Aggregate(default(GroupReceiveCounts), (a, b) => new GroupReceiveCounts
@@ -788,11 +808,15 @@ internal sealed class SimulatedCluster : IDisposable
         }
     }
 
+    /// <summary>Nothing is left in a file between ticks. A copy may be on its way through one.</summary>
+    public void AssertNoFile() => Assert.True(SpinWait.SpinUntil(() => Files.Length == 0, HangGuard.Timeout), "a file was left");
+
     /// <summary>Nothing is left in a buffer: between ticks, unless the network has faults, and after the cluster is disposed.</summary>
     public void AssertNoFrameHeld()
     {
         Assert.Equal(0, Network.Queued);
-        Assert.All(Exchanges, e => Assert.Equal(0, e.HeldFrames));
+        Assert.All(Exchanges, e => Assert.Equal((0, 0, 0), (e.HeldFrames, e.Inbox.Bytes, e.Inbox.FileBytes)));
+        Assert.Empty(Files);
     }
 
     public void Dispose()
@@ -814,7 +838,15 @@ internal sealed class SimulatedCluster : IDisposable
         }
 
         Assert.All(_ends, e => Assert.Equal(0, e.Left));
-        Assert.All(Exchanges, e => Assert.Equal(0, e.HeldFrames));
+        Assert.All(Exchanges, e => Assert.Equal((0, 0, 0), (e.HeldFrames, e.Inbox.Bytes, e.Inbox.FileBytes)));
+        Assert.All(Exchanges, e => Assert.InRange(e.Inbox.MostBytes, 0, e.InboxBudget));
+        Assert.Empty(Files);
+        if (Directory.Exists(FileDirectory))
+        {
+            Directory.Delete(FileDirectory);
+        }
+
+        Network.Spilled += Exchanges.Sum(e => e.Inbox.SpilledFrames);
         if (Network.Faults is not null && !_failed)
         {
             AssertFaultsAccountedFor();

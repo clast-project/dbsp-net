@@ -47,14 +47,22 @@ public class ClusterTests
     // ---- the port ----
 
     /// <summary>One exchange, joined by hand: a port for each worker.</summary>
-    private sealed class Ports : IDisposable
+    internal sealed class Ports : IDisposable
     {
-        public Ports(string placement, Func<long, int, int, int[]>? order = null, NetworkFaults? faults = null, long incarnation = 1)
+        public Ports(string placement, Func<long, int, int, int[]>? order = null, NetworkFaults? faults = null, long incarnation = 1,
+            long? inbox = null, int? capacity = null, Action<bool>? onDisk = null, string? directory = null)
         {
             var p = Placement(placement);
-            Network = new InMemoryNetwork(p.Groups, faults);
+            Network = new InMemoryNetwork(p.Groups, faults) { Capacity = capacity };
+            FileDirectory = directory ?? FileDirectory;
             Endpoints = [.. Enumerable.Range(0, p.Groups).Select(g => Network.Connect(g, incarnation))];
-            Groups = [.. Endpoints.Select((e, g) => new GroupExchanges(p, g, e) { SourceOrder = order })];
+            Groups = [.. Endpoints.Select((e, g) => new GroupExchanges(p, g, e)
+            {
+                SourceOrder = order,
+                InboxBudget = inbox ?? GroupExchanges.DefaultInboxBudget,
+                FileDirectory = FileDirectory,
+                OnDisk = onDisk,
+            })];
             Exchanges = [.. Groups.Select((g, i) => (GroupExchange<Bucket>)g.Create<Bucket>(p.Shape(i, () => g), 0, "test"))];
             var rows = new Stream<ZSet<StructuralRow, Z64>> { RowFormat = ExchangeRowFormat.Of(new Schema([new SchemaColumn("k", new SqlIntegerType(true))])) };
             All = new ExchangePort<Bucket>[p.Workers];
@@ -80,6 +88,11 @@ public class ClusterTests
             }
         }
 
+        /// <summary>Where the groups write what they have no room for.</summary>
+        public string FileDirectory { get; } = Path.Combine(Path.GetTempPath(), "dbspnet-ports-" + Guid.NewGuid().ToString("N"));
+
+        public string[] Files => Directory.Exists(FileDirectory) ? Directory.GetFiles(FileDirectory) : [];
+
         public CancellationTokenSource Abort { get; } = new();
 
         public System.Collections.Concurrent.ConcurrentQueue<Exception> Failures { get; } = new();
@@ -103,14 +116,19 @@ public class ClusterTests
             Array.ForEach(Exchanges, e => e.Dispose());
             Abort.Dispose();
             Assert.Equal(0, Network.Queued);
-            Assert.All(Groups, g => Assert.Equal((0L, false), (g.HeldFrames, g.Receiving)));
+            Assert.All(Groups, g => Assert.Equal((0L, false, 0L, 0L), (g.HeldFrames, g.Receiving, g.Inbox.Bytes, g.Inbox.FileBytes)));
+            Assert.Empty(Files);
+            if (Directory.Exists(FileDirectory))
+            {
+                Directory.Delete(FileDirectory);
+            }
         }
     }
 
-    private static List<KeyValuePair<StructuralRow, Z64>> Rows(params int[] keys) =>
+    internal static List<KeyValuePair<StructuralRow, Z64>> Rows(params int[] keys) =>
         [.. keys.Select(k => new KeyValuePair<StructuralRow, Z64>(new StructuralRow([k]), new Z64(k - 5)))];
 
-    private static string Text(Bucket batch) => string.Join(",", batch.Select(kv => $"{kv.Key[0]}x{kv.Value.Value}"));
+    internal static string Text(Bucket batch) => string.Join(",", batch.Select(kv => $"{kv.Key[0]}x{kv.Value.Value}"));
 
     [Theory]
     [InlineData("0|1|2", 0)]
@@ -267,16 +285,16 @@ public class ClusterTests
         Assert.Contains("completed with", Assert.Throws<ExchangeFrameException>(() => ports.All[1].Receive(out _, out _)).Message, StringComparison.Ordinal);
     }
 
-    private static void Forge(Ports ports, ExchangeCompletion completion, int position, int destination = 1, long tick = 1, long incarnation = 1)
+    internal static void Forge(Ports ports, ExchangeCompletion completion, int position, int destination = 1, long tick = 1, long incarnation = 1)
     {
         using var frame = completion.Encode();
         ports.Endpoints[0].Send(1, new GroupMessage(incarnation, tick, 0, 0, destination, position, Completes: true), frame.Memory, default);
     }
 
-    private static readonly ExchangeCompletion Nothing = new(0, 0, null);
+    internal static readonly ExchangeCompletion Nothing = new(0, 0, null);
 
     // Until group 1's receive thread has met this.
-    private static void AwaitReceived(Ports ports, Func<GroupReceiveCounts, bool> met) =>
+    internal static void AwaitReceived(Ports ports, Func<GroupReceiveCounts, bool> met) =>
         Assert.True(SpinWait.SpinUntil(() => met(ports.Groups[1].Received) || !ports.Failures.IsEmpty, HangGuard.Timeout));
 
     /// <summary>A message waits for the ones before it. A copy is ignored, whether its original waits, was filed, or is of a
@@ -706,9 +724,9 @@ public class ClusterTests
 
     // ---- the cluster's rule (ClusterWatch) ----
 
-    private static readonly string[] TwoViews = ["SELECT k, COUNT(*) AS n FROM t GROUP BY k", "SELECT w, COUNT(*) AS n FROM u GROUP BY w"];
+    internal static readonly string[] TwoViews = ["SELECT k, COUNT(*) AS n FROM t GROUP BY k", "SELECT w, COUNT(*) AS n FROM u GROUP BY w"];
 
-    private static void PushBoth(SimulatedCluster cluster) => cluster.Push(p =>
+    internal static void PushBoth(SimulatedCluster cluster) => cluster.Push(p =>
     {
         foreach (var table in new[] { "t", "u" })
         {
@@ -1097,7 +1115,7 @@ public class ClusterTests
         using var whole = Compile(ExecutionShape.SingleProcess(4), TwoViews);
         var network = new InMemoryNetwork(4, faults ? new NetworkFaults(21, Delayed: 50, Copied: 30) : null) { Capacity = 1 };
         using var cluster = new SimulatedCluster(Placement("0|1|2|3"), (shape, _) => Compile(shape, TwoViews), network: network);
-        for (var tick = 0; tick < 20; tick++)
+        for (var tick = 0; tick < 20 || (network.Blocked == 0 && tick < 5000); tick++) // a quick receiver may keep a link from filling
         {
             foreach (var table in new[] { "t", "u" })
             {
@@ -1261,7 +1279,7 @@ public class ClusterTests
     {
         const int Dies = 1;
         var network = new InMemoryNetwork(Placement(placement).Groups, new NetworkFaults(9, Kept: 10));
-        using (var first = new SimulatedCluster(Placement(placement), (shape, _) => Compile(shape, PerKey), network: network))
+        using (var first = new SimulatedCluster(Placement(placement), (shape, _) => Compile(shape, PerKey), network: network, inbox: 0))
         {
             void Run(int tick)
             {
@@ -1323,6 +1341,7 @@ public class ClusterTests
         {
             sender.Send(1, new GroupMessage(2, 1, 0, 0, 1, 0, Completes: false), new byte[8], default);
         }
+
         for (var life = 1; life <= 2; life++)
         {
             Assert.True(end.Receive(out var m, out var frame));

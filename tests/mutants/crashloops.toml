@@ -56,7 +56,7 @@ expect  = "killed"
 
 [[mutant]]
 id      = "crash-dead-spill-dirs-never-swept"
-file    = "src/DbspNet.Persistence/Blocks/BlockSpill.cs"
+file    = "src/DbspNet.Core/IO/SpillDirectory.cs"
 find    = "|| pid == Environment.ProcessId || Running(pid))"
 replace = "|| pid == Environment.ProcessId || Running(pid) || Environment.ProcessorCount > 0)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.CrashLoops"
