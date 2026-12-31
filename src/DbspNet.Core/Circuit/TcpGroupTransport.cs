@@ -119,6 +119,10 @@ internal sealed class TcpGroupTransport : IGroupTransport
     /// inbox's budget. A longer message waits alone.</summary>
     internal int WaitingBytes { get; init; } = 2 << 20;
 
+    /// <summary>The longest frame, the same at both ends. A batch's frames end after about 1 MiB (<see cref="BatchCodec{TBatch}.TargetFrameBytes"/>), so only
+    /// one with a row that long comes near. A sender refuses a longer one, and a reader does before it rents a buffer.</summary>
+    internal int MostFrameBytes { get; init; } = 256 << 20;
+
     /// <summary>Tests: the size of a connection's own buffers; null: the system's.</summary>
     internal int? SocketBuffer { get; init; }
 
@@ -683,6 +687,11 @@ internal sealed class TcpGroupTransport : IGroupTransport
                 throw new ArgumentException("a message has a frame", nameof(frame)); // without one it would be the goodbye
             }
 
+            if (frame.Length > _owner.MostFrameBytes)
+            {
+                throw new InvalidDataException($"group {_owner._group} cannot send group {_peer} a frame of {frame.Length} bytes: {_owner.MostFrameBytes} is the most ({message})");
+            }
+
             var length = checked(EnvelopeBytes + frame.Length);
             lock (_queue)
             {
@@ -863,6 +872,11 @@ internal sealed class TcpGroupTransport : IGroupTransport
                     if (length < 0 || BinaryPrimitives.ReadInt32LittleEndian(envelope[4..]) != ~length)
                     {
                         throw new InvalidDataException("no message between groups starts so");
+                    }
+
+                    if (length > _owner.MostFrameBytes)
+                    {
+                        throw new InvalidDataException($"a frame of {length} bytes, where {_owner.MostFrameBytes} is the most");
                     }
 
                     at += EnvelopeBytes;

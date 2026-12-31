@@ -159,6 +159,27 @@ public class ClusterTcpTests
         network.AssertNothingHeld();
     }
 
+    /// <summary>A frame may be as long as the limit. A longer one is refused by its sender, which leaves the link whole, and by a reader, before it has a buffer.</summary>
+    [Fact]
+    public void AFrameThatIsTooLong_IsRefusedAtBothEnds()
+    {
+        using var a = new TcpGroupTransport(0, 2, 1, TcpNetwork.Secret) { MostFrameBytes = 1000 };
+        using var b = new TcpGroupTransport(1, 2, 1, TcpNetwork.Secret) { MostFrameBytes = 1001 };
+        IPEndPoint[] addresses = [a.Address, b.Address];
+        var accepts = new Thread(() => a.Connect(addresses, HangGuard.Timeout)) { IsBackground = true };
+        accepts.Start();
+        b.Connect(addresses, HangGuard.Timeout);
+        Assert.True(accepts.Join(HangGuard.Timeout));
+
+        Assert.Contains("a frame of 1002 bytes: 1001 is the most", Assert.Throws<InvalidDataException>(() => Send(b, 0, 0, Frame(0, 1002))).Message, StringComparison.Ordinal);
+        Send(b, 0, 0, Frame(0, 1000));
+        Assert.Equal(Frame(0, 1000), Receive(a)!.Value.Frame);
+        Send(b, 0, 1, Frame(1, 1001));
+        var e = Assert.Throws<GroupLinkException>(() => Receive(a));
+        Assert.Equal((1, true), (e.Peer, e.Message.Contains("a frame of 1001 bytes, where 1000 is the most", StringComparison.Ordinal)));
+        Assert.Equal(0, a.Held);
+    }
+
     /// <summary>The other group reads nothing: a send waits for the abort and leaves nothing behind, a marker waits for nothing, and once the group reads, all
     /// that was sent comes, and the marker last.</summary>
     [Fact]

@@ -1623,7 +1623,7 @@ What each thread may wait for, instead of the table above:
   whatever is there. The writer puts small messages together, up to 64 KiB, since the connection does not (Nagle's algorithm is off).
 - *Whole messages only* reach the receive thread, and a reader reads up to 2 MiB ahead of it. A peer that stops in the middle of a message holds up nobody else's. So for each peer a group holds, outside its inbox budget, up to 4 MiB to send and 2 MiB received, or one longer message
   in their place, and the message being read.
-- *What is around a message*: the length of its frame, the same with every bit turned, and its header, which has a checksum. All are checked before a buffer is rented. The frame's own checksum is checked where it is decoded, as before.
+- *What is around a message*: the length of its frame, the same with every bit turned, and its header, which has a checksum. All are checked before a buffer is rented, and that the frame is at most 256 MiB. A sender refuses a longer one. Frames end after about 1 MiB, so that takes a row of such a length: one circuit can move it between workers, a cluster fails by name. The frame's own checksum is checked where it is decoded, as before.
 - *A connection that breaks*, closes or carries something else is a `GroupLinkException` with the other group's number, for the receive thread, after all that came before it, and for every worker that sends to it. A write that fails tells only those: the receive thread hears it from the reader, or a goodbye that had already come would pass for a broken link. It does not say which of the two is at fault. The next part's
   control side asks both.
 - *Leaving.* A group that is disposed sends what is queued, for at most a second over all its links, and says goodbye. Its peers' receive threads get a `GroupLeftException`. Between two ticks that changes nothing. In a tick it fails the group, also one that has sent all it has to
@@ -1640,7 +1640,7 @@ A mistake the repeated runs found: an end that was disposed just after its last 
 
 Gates, against main (`3cb3145f`), on the M4: the default, codec, forced and forced+critical suites pass. The random programs of a cluster pass at `DBSPNET_RANDOM_PROGRAMS=4000` with three seeds, of which over TCP 100 for each family: more would use up the machine's ports, which closed connections
 keep for up to a minute. `w1profile` B/ev is identical on all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, gives the same digests, and B/ev within 0.3%. TPC-DI was not run: a circuit without groups runs none of the changed code. The mutants of `cluster.toml` and
-`tcp.toml` are killed, but for one that is equivalent; 41 are new. The new tests take about 5 s in the default suite, and four minutes in each forced one, on one thread.
+`tcp.toml` are killed, but for one that is equivalent; 43 are new. The new tests take about 5 s in the default suite, and four minutes in each forced one, on one thread.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into

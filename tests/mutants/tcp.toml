@@ -408,3 +408,21 @@ replace = '''Fail(Broken("failed while it was written to", failure));'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
 timeout = 90
+
+[[mutant]]
+id      = "tcp-long-frame-sent"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''if (frame.Length > _owner.MostFrameBytes)'''
+replace = '''if (frame.Length < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-long-frame-read"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''if (length > _owner.MostFrameBytes)'''
+replace = '''if (length < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
