@@ -197,10 +197,9 @@ public class ClusterTcpTests
     public void AStalledLink_HoldsUpNoOther()
     {
         using var network = Connected(3, tight: true, (0, 1));
-        var passed = 0;
-        network.Between(0, 1).Alter = (toLow, bytes) =>
+        network.Between(0, 1).Alter = (toLow, passed, bytes) =>
         {
-            if (toLow && (passed += bytes.Length) > 100)
+            if (toLow && passed + bytes.Length > 100)
             {
                 network.Between(0, 1).Hold(toLow: true); // some of the frame went, the rest does not
             }
@@ -249,17 +248,13 @@ public class ClusterTcpTests
                 relay.Cut(reset: how == "reset");
                 break;
             case "in a header":
-                relay.Alter = (_, _) => 20;
+                relay.Alter = TcpNetwork.Relay.CutAfter(20);
                 break;
             case "in a frame":
-                relay.Alter = (_, _) => 200;
+                relay.Alter = TcpNetwork.Relay.CutAfter(200);
                 break;
             default:
-                relay.Alter = (_, bytes) =>
-                {
-                    bytes.Span[how == "length" ? 2 : 20] ^= 0x40;
-                    return bytes.Length;
-                };
+                relay.Alter = TcpNetwork.Relay.Damage(how == "length" ? 2 : 20, 0x40);
                 break;
         }
 
@@ -272,6 +267,23 @@ public class ClusterTcpTests
 
         // Whoever sends learns of it too.
         Assert.Equal(0, Assert.Throws<GroupLinkException>(() => Send(network.Ends[1], 0, 0, Frame(0, 10))).Peer);
+    }
+
+    /// <summary>A write that fails says nothing about what had come before: whole messages are given out first, also one that the reader still has in hand.</summary>
+    [Fact]
+    public void AWriteThatFails_DoesNotOvertakeWhatCame()
+    {
+        using var network = Connected(2, tight: true, (0, 1));
+        network.Ends[1].Send(0, Message(1, 0), Frame(0, 1000), default);
+        network.Ends[1].Send(0, Message(1, 1), Frame(1, 1000), default);
+        Assert.True(SpinWait.SpinUntil(() => network.Ends[0].Held == 2, HangGuard.Timeout)); // the reader waits, so it sees nothing of the link
+        network.Between(0, 1).Cut(reset: true);
+        Exception? failed = null;
+        Assert.True(SpinWait.SpinUntil(() => (failed = Record.Exception(() => Send(network.Ends[0], 1, 0, Frame(0, 10)))) is not null, HangGuard.Timeout));
+        Assert.Contains("written to", Assert.IsType<GroupLinkException>(failed).Message, StringComparison.Ordinal);
+        Assert.Equal(Message(1, 0), Receive(network.Ends[0])!.Value.Message);
+        Assert.Equal(Message(1, 1), Receive(network.Ends[0])!.Value.Message);
+        Assert.Equal(1, Assert.Throws<GroupLinkException>(() => Receive(network.Ends[0])).Peer);
     }
 
     /// <summary>A worker that waits for room is told that the link is gone.</summary>
@@ -370,7 +382,7 @@ public class ClusterTcpTests
         }
         else
         {
-            tcp.Between(0, 2).Alter = (_, _) => 0;
+            tcp.Between(0, 2).Alter = TcpNetwork.Relay.CutAfter(0);
         }
 
         ClusterTests.PushBoth(cluster);

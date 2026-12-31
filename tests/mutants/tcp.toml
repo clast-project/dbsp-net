@@ -84,7 +84,7 @@ timeout = 90
 [[mutant]]
 id      = "tcp-close-is-a-goodbye"
 file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
-find    = '''Broken(end > 0 ? "closed in the middle of a message" : "closed without a goodbye", null);'''
+find    = '''Fail(Broken(end > 0 ? "closed in the middle of a message" : "closed without a goodbye", null));'''
 replace = '''Fail(new GroupLeftException(_peer, "left"));'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
@@ -396,6 +396,15 @@ replace = '''            var early = _owner.Rent(length);
             lock (_queue)
             {
                 if (mayWait)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-write-failure-overtakes"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''TellSenders(Broken("failed while it was written to", failure));'''
+replace = '''Fail(Broken("failed while it was written to", failure));'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
 timeout = 90

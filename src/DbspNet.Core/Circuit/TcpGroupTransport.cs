@@ -822,7 +822,8 @@ internal sealed class TcpGroupTransport : IGroupTransport
 
                 if (failure is not null)
                 {
-                    Broken("failed while it was written to", failure);
+                    // The receive thread hears of it from the reader, whose connection is as dead: after what still came over it, which may end with a goodbye.
+                    TellSenders(Broken("failed while it was written to", failure));
                     return;
                 }
 
@@ -850,7 +851,7 @@ internal sealed class TcpGroupTransport : IGroupTransport
                         var n = Socket.Receive(buffer.AsSpan(end));
                         if (n == 0)
                         {
-                            Broken(end > 0 ? "closed in the middle of a message" : "closed without a goodbye", null);
+                            Fail(Broken(end > 0 ? "closed in the middle of a message" : "closed without a goodbye", null));
                             return;
                         }
 
@@ -884,7 +885,7 @@ internal sealed class TcpGroupTransport : IGroupTransport
                             var n = Socket.Receive(frame.AsSpan(have, length - have));
                             if (n == 0)
                             {
-                                Broken("closed in the middle of a message", null);
+                                Fail(Broken("closed in the middle of a message", null));
                                 return;
                             }
 
@@ -908,11 +909,11 @@ internal sealed class TcpGroupTransport : IGroupTransport
             }
             catch (Exception e) when (e is SocketException or ObjectDisposedException)
             {
-                Broken("failed while it was read from", e);
+                Fail(Broken("failed while it was read from", e));
             }
             catch (InvalidDataException e)
             {
-                Broken("carried something else than was sent", e);
+                Fail(Broken("carried something else than was sent", e));
             }
             catch (Exception e)
             {
@@ -920,24 +921,24 @@ internal sealed class TcpGroupTransport : IGroupTransport
             }
         }
 
-        private void Broken(string how, Exception? inner) => Fail(new GroupLinkException(
-            _peer, $"the connection between groups {_owner._group} and {_peer} {how}{(inner is null ? "" : ": " + inner.Message)}", inner));
+        private GroupLinkException Broken(string how, Exception? inner) => new(
+            _peer, $"the connection between groups {_owner._group} and {_peer} {how}{(inner is null ? "" : ": " + inner.Message)}", inner);
 
-        // Senders and the receive thread learn of it; the first reason stands.
+        // From the reader, as the last thing it does.
         private void Fail(Exception failure)
+        {
+            TellSenders(failure);
+            _owner.Fail(this, failure);
+        }
+
+        // The first reason stands.
+        private void TellSenders(Exception failure)
         {
             lock (_queue)
             {
-                if (_closing || _failure is not null)
-                {
-                    return;
-                }
-
-                _failure = failure;
+                _failure ??= failure;
                 Monitor.PulseAll(_queue);
             }
-
-            _owner.Fail(this, failure);
         }
 
         /// <summary>End what the threads and the senders wait for. Says goodbye if all that was queued is sent in time.</summary>

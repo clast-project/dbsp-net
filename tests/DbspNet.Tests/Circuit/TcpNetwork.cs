@@ -94,6 +94,7 @@ internal sealed class TcpNetwork(int groups) : IDisposable
         private readonly Thread _accepts;
         private readonly List<Thread> _pumps = [];
         private Socket? _high;
+        private volatile Alteration? _alter;
 
         public Relay(IPEndPoint target)
         {
@@ -124,9 +125,43 @@ internal sealed class TcpNetwork(int groups) : IDisposable
 
         public IPEndPoint Address { get; }
 
-        /// <summary>May change what passes, given whether it goes to the lower group; returns how much of it to pass on. Less than all: the connection then
-        /// closes.</summary>
-        public Func<bool, Memory<byte>, int>? Alter { get; set; }
+        /// <summary>May change what passes, given whether it goes to the lower group, how many bytes went that way since this was set, and the next ones, of
+        /// which there may be only one. Returns how many of those to pass on. Less than all: the connection then closes.</summary>
+        public Func<bool, long, Memory<byte>, int>? Alter
+        {
+            get => _alter?.What;
+            set => _alter = value is null ? null : new Alteration(value);
+        }
+
+        private sealed class Alteration(Func<bool, long, Memory<byte>, int> what)
+        {
+            private readonly long[] _passed = new long[2];
+
+            public Func<bool, long, Memory<byte>, int> What => what;
+
+            public int Of(bool toLow, Memory<byte> bytes)
+            {
+                ref var passed = ref _passed[toLow ? 0 : 1]; // each direction has a thread of its own
+                var pass = Math.Clamp(what(toLow, passed, bytes), 0, bytes.Length);
+                passed += bytes.Length;
+                return pass;
+            }
+        }
+
+        /// <summary>For <see cref="Alter"/>: closes after so many bytes.</summary>
+        public static Func<bool, long, Memory<byte>, int> CutAfter(long most) =>
+            (_, passed, bytes) => (int)Math.Clamp(most - passed, 0, bytes.Length);
+
+        /// <summary>For <see cref="Alter"/>: changes one byte.</summary>
+        public static Func<bool, long, Memory<byte>, int> Damage(long at, byte with) => (_, passed, bytes) =>
+        {
+            if (at >= passed && at < passed + bytes.Length)
+            {
+                bytes.Span[(int)(at - passed)] ^= with;
+            }
+
+            return bytes.Length;
+        };
 
         /// <summary>From now on nothing more is read in that direction, so that the sender's connection fills.</summary>
         public void Hold(bool toLow) => _open[toLow ? 0 : 1].Reset();
@@ -179,7 +214,7 @@ internal sealed class TcpNetwork(int groups) : IDisposable
                     _open[toLow ? 0 : 1].Wait();
                     var n = from.Receive(buffer);
                     _open[toLow ? 0 : 1].Wait(); // held while it waited: that is held too
-                    var pass = n == 0 ? 0 : Alter?.Invoke(toLow, buffer.AsMemory(0, n)) ?? n;
+                    var pass = n == 0 ? 0 : _alter?.Of(toLow, buffer.AsMemory(0, n)) ?? n;
                     for (var sent = 0; sent < pass;)
                     {
                         sent += to.Send(buffer.AsSpan(sent, pass - sent));
