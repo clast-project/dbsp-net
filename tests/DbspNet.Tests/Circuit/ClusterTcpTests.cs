@@ -172,6 +172,7 @@ public class ClusterTcpTests
 
         using var abort = new CancellationTokenSource();
         var (sender, thrown, more) = SendThatWaits(network, abort.Token);
+        Assert.Equal(0, network.Ends[0].Held); // whoever waits for room has no buffer yet, and the writer has put its message elsewhere
         Within(() =>
         {
             network.Ends[0].SendMarker(1, GroupMessage.Marker(1, 1, 0), new byte[] { 7 });
@@ -539,6 +540,60 @@ public class ClusterTcpTests
 
         // Nobody can connect any more.
         Assert.Throws<SocketException>(() => Dial(a.Address));
+    }
+
+    /// <summary>However many connect and say nothing, only so many are heard. The oldest goes, so whoever comes next is heard.</summary>
+    [Fact]
+    public void ACrowdOfStrangers_IsBounded_AndKeepsNoGroupOut()
+    {
+        using var a = new TcpGroupTransport(0, 2, 7, TcpNetwork.Secret) { HandshakePatience = TimeSpan.FromHours(1), MostHeard = 2 };
+        using var b = new TcpGroupTransport(1, 2, 7, TcpNetwork.Secret);
+        IPEndPoint[] addresses = [a.Address, b.Address];
+        var accepts = new Thread(() => a.Connect(addresses, HangGuard.Timeout)) { IsBackground = true };
+        accepts.Start();
+        var strangers = Enumerable.Range(0, 5).Select(_ => Dial(a.Address)).ToList();
+        try
+        {
+            strangers.Take(3).ToList().ForEach(s => Assert.Equal(0, ReadToEnd(s)));
+            Assert.All(strangers.Skip(3), s => Assert.False(s.Poll(TimeSpan.Zero, SelectMode.SelectRead), "it was closed too"));
+            b.Connect(addresses, HangGuard.Timeout);
+            Assert.True(accepts.Join(HangGuard.Timeout));
+            Send(b, 0, 3, Frame(3, 100));
+            Assert.Equal(Frame(3, 100), Receive(a)!.Value.Frame);
+        }
+        finally
+        {
+            strangers.ForEach(s => s.Dispose());
+        }
+    }
+
+    /// <summary>A connection that is neither made nor refused, as with a listener whose backlog is full, ends with the patience, and with disposal.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AConnectionThatIsNeverMade_HoldsNobodyUp(bool dispose)
+    {
+        using var asked = new ManualResetEventSlim();
+        using var group = new TcpGroupTransport(1, 2, 1, TcpNetwork.Secret)
+        {
+            Reaching = end =>
+            {
+                asked.Set();
+                return Task.Delay(Timeout.Infinite, end);
+            },
+        };
+        Exception? thrown = null;
+        var connects = new Thread(() => thrown = Record.Exception(
+            () => group.Connect([group.Address, group.Address], dispose ? TimeSpan.FromHours(1) : TimeSpan.FromMilliseconds(50)))) { IsBackground = true };
+        connects.Start();
+        Assert.True(asked.Wait(HangGuard.Timeout));
+        if (dispose)
+        {
+            group.Dispose();
+        }
+
+        Assert.True(connects.Join(HangGuard.Timeout));
+        Assert.True(dispose ? thrown is ObjectDisposedException : thrown is GroupLinkException { Peer: 0 }, thrown?.ToString());
     }
 
     /// <summary>A group does not talk to whoever happens to listen where it was told that another one does.</summary>

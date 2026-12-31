@@ -1619,7 +1619,7 @@ What each thread may wait for, instead of the table above:
 | the control side, in `SendMarker` | nothing |
 
 - *The full links still make no cycle.* A worker waits for the writer, that for the reader at the other end, that for the receive thread, and that for no worker and no link.
-- *A queue for each link*, bounded in bytes (4 MiB). `Send` copies the message into it, so the abort ends a wait and never breaks off a message: the connection stays of use. A message longer than the bound goes into an empty queue. A marker goes in
+- *A queue for each link*, bounded in bytes (4 MiB). `Send` copies the message into it, so the abort ends a wait and never breaks off a message: the connection stays of use. A worker takes its room first and copies then, so one that waits holds no buffer. A message longer than the bound goes into an empty queue. A marker goes in
   whatever is there. The writer puts small messages together, up to 64 KiB, since the connection does not (Nagle's algorithm is off).
 - *Whole messages only* reach the receive thread, and a reader reads up to 2 MiB ahead of it. A peer that stops in the middle of a message holds up nobody else's. So for each peer a group holds, outside its inbox budget, up to 4 MiB to send and 2 MiB received, or one longer message
   in their place, and the message being read.
@@ -1629,7 +1629,7 @@ What each thread may wait for, instead of the table above:
 - *Leaving.* A group that is disposed sends what is queued, for at most a second over all its links, and says goodbye. Its peers' receive threads get a `GroupLeftException`. Between two ticks that changes nothing. In a tick it fails the group, also one that has sent all it has to
   and only waits: a group may leave only when all are done. A group is in a tick from the first message it sends in it. If the goodbye comes before that, the first `Send` fails.
 - *Who may join.* Any user of the machine can connect to a loopback port. So each end shows, with an HMAC-SHA256 over both ends' random numbers, that it knows the cluster's secret, and never sends it. The first words also say the version, both groups and the incarnation. A connection that fails any of
-  this is closed and told nothing, and keeps nobody out: each is heard on a thread of its own, for at most 10 s. Once all have joined, the port is closed. The secret keeps strangers out of the cluster; it does not hide or protect what is sent, which
+  this is closed and told nothing, and keeps nobody out: each is heard on a thread of its own, for at most 10 s. No more than 64 beside the cluster's own are heard at once; one more ends the oldest that has yet to prove itself. Once all have joined, the port is closed. The secret keeps strangers out of the cluster; it does not hide or protect what is sent, which
   only root can read on the loopback interface.
 - *One host.* It neither listens at nor connects to an address outside the loopback interface, and there is no setting for it: TLS comes with two machines.
 
@@ -1640,7 +1640,7 @@ A mistake the repeated runs found: an end that was disposed just after its last 
 
 Gates, against main (`3cb3145f`), on the M4: the default, codec, forced and forced+critical suites pass. The random programs of a cluster pass at `DBSPNET_RANDOM_PROGRAMS=4000` with three seeds, of which over TCP 100 for each family: more would use up the machine's ports, which closed connections
 keep for up to a minute. `w1profile` B/ev is identical on all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, gives the same digests, and B/ev within 0.3%. TPC-DI was not run: a circuit without groups runs none of the changed code. The mutants of `cluster.toml` and
-`tcp.toml` are killed, but for one that is equivalent; 35 are new. The new tests take about 5 s in the default suite, and four minutes in each forced one, on one thread.
+`tcp.toml` are killed, but for one that is equivalent; 40 are new. The new tests take about 5 s in the default suite, and four minutes in each forced one, on one thread.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into

@@ -68,6 +68,7 @@ internal sealed class TcpGroupTransport : IGroupTransport
     private Socket? _dialing; // under the lock of the links
     private bool _connected;
     private volatile bool _closed;
+    private readonly CancellationTokenSource _ending = new(); // no timer and no handle, so nobody has to dispose it
     private int _disposed;
     private long _held;
     private long _messages;
@@ -90,6 +91,7 @@ internal sealed class TcpGroupTransport : IGroupTransport
         address ??= IPAddress.Loopback;
         RequireLoopback(address, "listen at");
         (_group, Incarnation, _secret, _links) = (group, incarnation, secret.ToArray(), new Link?[groups]);
+        MostHeard = groups + 64;
         _listener = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
         try
         {
@@ -120,8 +122,15 @@ internal sealed class TcpGroupTransport : IGroupTransport
     /// <summary>Tests: the size of a connection's own buffers; null: the system's.</summary>
     internal int? SocketBuffer { get; init; }
 
+    /// <summary>Tests: instead of connecting, as a listener with a full backlog cannot be had on every system.</summary>
+    internal Func<CancellationToken, Task>? Reaching { get; init; }
+
     /// <summary>How long a new connection has to say who it is.</summary>
     internal TimeSpan HandshakePatience { get; init; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>How many new connections are heard at once. One more ends the oldest that has yet to prove itself: whoever belongs here does that at
+    /// once. All of this cluster's groups fit, so they never end each other's.</summary>
+    internal int MostHeard { get; init; }
 
     /// <summary>How long <see cref="Dispose"/> lets its links, all together, send what is queued. Between ticks that is nothing, or a write whose
     /// end the writer has yet to note; only a peer that reads nothing makes it wait so long.</summary>
@@ -227,7 +236,7 @@ internal sealed class TcpGroupTransport : IGroupTransport
                 _dialing = socket;
             }
 
-            socket.Connect(address); // to the loopback interface: it is there, or refused at once
+            Reach(socket, address, limit);
             Span<byte> hello = stackalloc byte[HelloBytes];
             BinaryPrimitives.WriteUInt32LittleEndian(hello, HelloMagic);
             BinaryPrimitives.WriteUInt32LittleEndian(hello[4..], Version);
@@ -260,10 +269,26 @@ internal sealed class TcpGroupTransport : IGroupTransport
         }
     }
 
+    // Refused at once if nobody listens. But if whoever listens has a full backlog, the system tries for minutes.
+    private void Reach(Socket socket, IPEndPoint address, Deadline limit)
+    {
+        using var end = CancellationTokenSource.CreateLinkedTokenSource(_ending.Token);
+        end.CancelAfter(limit.Left);
+        try
+        {
+            (Reaching?.Invoke(end.Token) ?? socket.ConnectAsync(address, end.Token).AsTask()).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException)
+        {
+            ObjectDisposedException.ThrowIf(_closed, this);
+            throw new IOException("nobody took the connection in time");
+        }
+    }
+
     // Until every higher group has connected. Each connection is heard on a thread of its own, so one that says nothing keeps nobody out.
     private void Accept(Deadline limit)
     {
-        var hearing = new List<(Thread Thread, Socket Socket)>();
+        var hearing = new List<Newcomer>(); // the oldest first
         try
         {
             while (Missing() is { Count: > 0 } missing)
@@ -290,22 +315,26 @@ internal sealed class TcpGroupTransport : IGroupTransport
                     continue; // it was gone before it was accepted, or this end is disposed
                 }
 
-                hearing.RemoveAll(h => !h.Thread.IsAlive);
-                var thread = new Thread(() => Hear(socket)) { IsBackground = true, Name = $"DbspGroup-{_group}-hears" };
-                hearing.Add((thread, socket));
-                thread.Start();
+                hearing.RemoveAll(h => !h.Thread!.IsAlive);
+                while (hearing.Count >= MostHeard)
+                {
+                    TurnAway(hearing[0]);
+                    hearing[0].Thread!.Join();
+                    hearing.RemoveAt(0);
+                }
+
+                var newcomer = new Newcomer(socket);
+                newcomer.Thread = new Thread(() => Hear(newcomer)) { IsBackground = true, Name = $"DbspGroup-{_group}-hears" };
+                hearing.Add(newcomer);
+                newcomer.Thread.Start();
             }
         }
         finally
         {
-            foreach (var (thread, socket) in hearing)
+            foreach (var newcomer in hearing)
             {
-                if (!Joined(socket))
-                {
-                    Close(socket); // nobody of this cluster: all of those are here
-                }
-
-                thread.Join();
+                TurnAway(newcomer); // nobody of this cluster: all of those are here
+                newcomer.Thread!.Join();
             }
         }
     }
@@ -318,17 +347,35 @@ internal sealed class TcpGroupTransport : IGroupTransport
         }
     }
 
-    private bool Joined(Socket socket)
+    // A connection that has yet to say who it is. What becomes of it is decided under the lock of the links.
+    private sealed class Newcomer(Socket socket)
+    {
+        public Socket Socket => socket;
+
+        public Thread? Thread { get; set; }
+
+        public bool Joined { get; set; }
+
+        public bool TurnedAway { get; set; }
+    }
+
+    // Unless it has joined.
+    private void TurnAway(Newcomer newcomer)
     {
         lock (_links)
         {
-            return _links.Any(l => l?.Socket == socket);
+            if (!newcomer.Joined)
+            {
+                newcomer.TurnedAway = true;
+                Close(newcomer.Socket); // ends its thread
+            }
         }
     }
 
     // A new connection's first words. Whatever is wrong with them, it is not this cluster's: whoever should have come is still missing.
-    private void Hear(Socket socket)
+    private void Hear(Newcomer newcomer)
     {
+        var socket = newcomer.Socket;
         try
         {
             var limit = new Deadline(HandshakePatience);
@@ -349,7 +396,7 @@ internal sealed class TcpGroupTransport : IGroupTransport
                 SendAll(socket, answer);
                 Span<byte> proof = stackalloc byte[MacBytes];
                 ReadAll(socket, proof, limit);
-                if (CryptographicOperations.FixedTimeEquals(proof, Proof(DialerProof, hello, nonce)) && Join(from, socket))
+                if (CryptographicOperations.FixedTimeEquals(proof, Proof(DialerProof, hello, nonce)) && Join(from, socket, newcomer))
                 {
                     return;
                 }
@@ -363,13 +410,18 @@ internal sealed class TcpGroupTransport : IGroupTransport
     }
 
     // False if there is a link to that group, or no use for one any more.
-    private bool Join(int group, Socket socket)
+    private bool Join(int group, Socket socket, Newcomer? newcomer = null)
     {
         lock (_links)
         {
-            if (_closed || _links[group] is not null)
+            if (_closed || _links[group] is not null || newcomer is { TurnedAway: true })
             {
                 return false;
+            }
+
+            if (newcomer is not null)
+            {
+                newcomer.Joined = true;
             }
 
             _dialing = null;
@@ -552,6 +604,7 @@ internal sealed class TcpGroupTransport : IGroupTransport
             dialing = _dialing;
         }
 
+        _ending.Cancel(); // a connection that is still being made
         if (dialing is not null)
         {
             Close(dialing); // ends its handshake
@@ -597,7 +650,7 @@ internal sealed class TcpGroupTransport : IGroupTransport
         private readonly Queue<(byte[] Buffer, int Length)> _queue = new(); // its own lock, for what follows too
         private readonly Thread _writer;
         private readonly Thread _reader;
-        private long _queued; // bytes, those being written too
+        private long _queued; // bytes, those being written and those being copied too
         private bool _leaving; // nothing more is queued
         private bool _closing; // nor written
         private Exception? _failure;
@@ -631,39 +684,60 @@ internal sealed class TcpGroupTransport : IGroupTransport
             }
 
             var length = checked(EnvelopeBytes + frame.Length);
-            var buffer = _owner.Rent(length);
+            lock (_queue)
+            {
+                if (mayWait)
+                {
+                    AwaitRoom(length, abort);
+                }
+
+                ThrowIfOver();
+                abort.ThrowIfCancellationRequested();
+                _queued += length; // its room; whoever waits for that holds no buffer
+            }
+
+            byte[]? buffer = null;
             try
             {
+                buffer = _owner.Rent(length); // not under the lock, so several workers copy at once
                 BinaryPrimitives.WriteInt32LittleEndian(buffer, frame.Length);
                 BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(4), ~frame.Length);
                 message.Write(buffer.AsSpan(PrefixBytes));
                 frame.CopyTo(buffer.AsSpan(EnvelopeBytes));
                 lock (_queue)
                 {
-                    if (mayWait)
-                    {
-                        AwaitRoom(length, abort);
-                    }
-
-                    ObjectDisposedException.ThrowIf(_leaving, _owner);
-                    if (_failure is { } failure)
-                    {
-                        throw new GroupLinkException(_peer, failure.Message, failure);
-                    }
-
-                    abort.ThrowIfCancellationRequested();
+                    ThrowIfOver(); // nobody would take it out again
                     _queue.Enqueue((buffer, length));
-                    _queued += length;
                     Monitor.PulseAll(_queue);
                 }
             }
             catch
             {
-                _owner.Return(buffer);
+                if (buffer is not null)
+                {
+                    _owner.Return(buffer);
+                }
+
+                lock (_queue)
+                {
+                    _queued -= length;
+                    Monitor.PulseAll(_queue);
+                }
+
                 throw;
             }
 
             return length;
+        }
+
+        // Under the queue's lock.
+        private void ThrowIfOver()
+        {
+            ObjectDisposedException.ThrowIf(_leaving, _owner);
+            if (_failure is { } failure)
+            {
+                throw new GroupLinkException(_peer, failure.Message, failure);
+            }
         }
 
         // Under the queue's lock. Returns on the abort too: the caller looks.

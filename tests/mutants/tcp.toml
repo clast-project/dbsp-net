@@ -60,8 +60,14 @@ timeout = 90
 [[mutant]]
 id      = "tcp-written-bytes-still-count"
 file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
-find    = '''_queued -= length;'''
-replace = '''_queued -= 0;'''
+find    = '''_queued -= length;
+                    Monitor.PulseAll(_queue);
+                }
+            }'''
+replace = '''_queued -= 0;
+                    Monitor.PulseAll(_queue);
+                }
+            }'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
 timeout = 90
@@ -115,12 +121,8 @@ timeout = 90
 [[mutant]]
 id      = "tcp-failure-kept-from-senders"
 file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
-find    = '''if (_failure is { } failure)
-                    {
-                        throw'''
-replace = '''if (_failure is { } failure && _queued < 0)
-                    {
-                        throw'''
+find    = '''            if (_failure is { } failure)'''
+replace = '''            if (_failure is { } failure && _queued < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
 timeout = 90
@@ -227,8 +229,8 @@ timeout = 90
 [[mutant]]
 id      = "tcp-dialer-unproven"
 file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
-find    = '''CryptographicOperations.FixedTimeEquals(proof, Proof(DialerProof, hello, nonce)) && Join(from, socket)'''
-replace = '''proof.Length == MacBytes && Join(from, socket)'''
+find    = '''CryptographicOperations.FixedTimeEquals(proof, Proof(DialerProof, hello, nonce)) && Join(from, socket, newcomer)'''
+replace = '''proof.Length == MacBytes && Join(from, socket, newcomer)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
 timeout = 90
@@ -254,12 +256,12 @@ timeout = 90
 [[mutant]]
 id      = "tcp-one-stranger-at-a-time"
 file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
-find    = '''                thread.Start();
+find    = '''                newcomer.Thread.Start();
             }
         }
         finally'''
-replace = '''                thread.Start();
-                thread.Join();
+replace = '''                newcomer.Thread.Start();
+                newcomer.Thread.Join();
             }
         }
         finally'''
@@ -339,6 +341,61 @@ id      = "tcp-short-secret"
 file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
 find    = '''if (secret.Length < SecretBytes)'''
 replace = '''if (secret.Length < SecretBytes - 1)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-strangers-unbounded"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''while (hearing.Count >= MostHeard)'''
+replace = '''while (hearing.Count < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-newest-stranger-goes"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''TurnAway(hearing[0]);
+                    hearing[0].Thread!.Join();
+                    hearing.RemoveAt(0);'''
+replace = '''TurnAway(hearing[^1]);
+                    hearing[^1].Thread!.Join();
+                    hearing.RemoveAt(hearing.Count - 1);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-connect-without-limit"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''end.CancelAfter(limit.Left);'''
+replace = '''_ = limit;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-dispose-leaves-a-connect"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''_ending.Cancel(); // a connection that is still being made'''
+replace = '''_ = _ending;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-buffer-before-room"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''            lock (_queue)
+            {
+                if (mayWait)'''
+replace = '''            var early = _owner.Rent(length);
+            using var back = abort.UnsafeRegister(_ => _owner.Return(early), null);
+            lock (_queue)
+            {
+                if (mayWait)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
 timeout = 90
