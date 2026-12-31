@@ -44,7 +44,7 @@ internal sealed class GridExchangeOp<TRow, TWeight> : IOperator, IFingerprintPla
             line => Enumerable.Range(0, lines.Length).Select(i => lines.Worker(line, i)).ToArray())];
         _port = port;
         _slot = port.Worker.LocalIndex;
-        FingerprintPlacement = placement;
+        FingerprintPlacement = lines.IsRow ? $"{placement}, by row" : $"{placement}, by column";
     }
 
     public string FingerprintPlacement { get; }
