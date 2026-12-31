@@ -69,7 +69,8 @@ precedence over these settings.
 | `DBSPNET_SPILL` | off | Spill large unpersisted runs to files mid-batch. Needs DBSPNET_BLOCK_CACHE_MIB. |
 | `DBSPNET_SPILL_MIN_MIB` | 10 | The smallest run that spills, in MiB (Feldera's min_spill_size); 0 spills every run. |
 | `DBSPNET_BLOCK_CACHE_MIB` | 0 | Budget of the evicting block cache in MiB; 0 is no cache (blocks stay resident). |
-| `DBSPNET_BLOCK_SPILL_DIR` | temp dir | Scratch directory for spilled runs and output-index runs. |
+| `DBSPNET_BLOCK_SPILL_DIR` | temp dir | Scratch directory for spilled runs, output-index runs and spilled exchange frames. |
+| `DBSPNET_EXCHANGE_INBOX_MIB` | 256 | What one process of a cluster holds in memory of the frames it received and has yet to decode, in MiB; the rest goes to a file. off is unbounded, 0 writes them all. No effect outside a cluster. |
 | `DBSPNET_STEP_SPILL_ROWS` | off | Freeze in-step deltas to blocks every this many rows (262144 on TPC-DI); off by default. 0 is the test suites' forced mode. |
 | `DBSPNET_WINDOW_WRITEBACK_MIB` | 1024 | Budget of window stores' write-back caches in MiB; off is unbounded, 0 drops them every step. |
 | `DBSPNET_STREAM_RELEASE` | on | Release stream values after their last reader. off is a kill switch (costs memory). |

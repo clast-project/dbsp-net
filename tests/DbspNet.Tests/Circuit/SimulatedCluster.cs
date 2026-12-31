@@ -114,9 +114,19 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
     /// <summary>Tests: may change the bytes of a message's header as it crosses.</summary>
     public Action<byte[]>? DamageHeader { get; set; }
 
+    /// <summary>How many messages a link holds, from one group to another, before a sender has to wait. A copy, an old message and a marker take no
+    /// place. Null: any number.</summary>
+    public int? Capacity { get; init; }
+
+    /// <summary>Sends that found their link full.</summary>
+    public long Blocked;
+
     /// <summary>Whether no worker of a group can send anything until it hears more: what makes its links idle, once all that was
     /// sent has been received. Null: always.</summary>
     public Func<int, bool>? Quiet { get; set; }
+
+    /// <summary>Frames that its clusters wrote to a file for want of room, once those are disposed.</summary>
+    public long Spilled { get; set; }
 
     /// <summary>What its faults came to in the last cluster that was disposed.</summary>
     public GroupReceiveCounts Met { get; set; }
@@ -149,7 +159,7 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
 
     internal sealed class Endpoint(InMemoryNetwork network, int group, long incarnation) : IGroupTransport
     {
-        private readonly Queue<(byte[] Header, ExchangeFrame Frame, Kind Kind)> _queue = new();
+        private readonly Queue<(byte[] Header, ExchangeFrame Frame, Kind Kind, Link Link)> _queue = new();
         private readonly Link[] _links = [.. Enumerable.Range(0, network._current.Length).Select(_ => new Link())]; // by sending group
         private readonly HashSet<GroupMessage> _received = []; // while the network has faults
         private bool _closed;
@@ -159,6 +169,9 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
         private sealed class Link
         {
             public long Passed;
+
+            /// <summary>The originals sent and not yet received, delayed ones too.</summary>
+            public int Holds;
 
             public List<(long Due, byte[] Header, ExchangeFrame Frame, Kind Kind)> Delayed { get; } = [];
         }
@@ -201,7 +214,19 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
             }
         }
 
-        public void Send(int to, in GroupMessage message, ReadOnlyMemory<byte> frame)
+        public void SendMarker(int to, in GroupMessage marker, ReadOnlyMemory<byte> bytes)
+        {
+            Assert.True(marker.IsMarker);
+            Deliver(to, marker, bytes, default);
+        }
+
+        public void Send(int to, in GroupMessage message, ReadOnlyMemory<byte> frame, CancellationToken abort)
+        {
+            Assert.False(message.IsMarker);
+            Deliver(to, message, frame, abort);
+        }
+
+        private void Deliver(int to, in GroupMessage message, ReadOnlyMemory<byte> frame, CancellationToken abort)
         {
             ObjectDisposedException.ThrowIf(_closed, this);
             if (_crashed is { } dead)
@@ -227,7 +252,7 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
 
             if (old is { } o)
             {
-                peer.Enqueue(group, o.Header, Copy(o.Frame), Kind.Old); // ahead of the new one, whose place it may have
+                peer.Enqueue(group, o.Header, Copy(o.Frame), Kind.Old, abort: abort); // ahead of the new one, whose place it may have
             }
 
             if (message.IsMarker)
@@ -240,7 +265,7 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
                 var bytes = new byte[GroupMessage.Bytes];
                 message.Write(bytes);
                 Interlocked.Increment(ref network.Markers);
-                peer.Enqueue(group, bytes, Copy(frame), peer.Incarnation == incarnation ? Kind.Marker : Kind.Old);
+                peer.Enqueue(group, bytes, Copy(frame), peer.Incarnation == incarnation ? Kind.Marker : Kind.Old, abort: abort);
                 return;
             }
 
@@ -271,14 +296,14 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
                 var crossing = Copy(frame, m);
                 if (peer.Incarnation != incarnation)
                 {
-                    peer.Enqueue(group, header, crossing, Kind.Old); // this end outlived its cluster
+                    peer.Enqueue(group, header, crossing, Kind.Old, abort: abort); // this end outlived its cluster
                     continue;
                 }
 
-                peer.Enqueue(group, header, crossing, Kind.Original, fault.Delay);
+                peer.Enqueue(group, header, crossing, Kind.Original, fault.Delay, abort);
                 if (fault.CopyAfter is { } after)
                 {
-                    peer.Enqueue(group, header, Copy(frame, m), Kind.Copy, after);
+                    peer.Enqueue(group, header, Copy(frame, m), Kind.Copy, after, abort);
                 }
 
                 if (fault.Keep)
@@ -300,21 +325,34 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
             return new ExchangeFrame(buffer, frame.Length);
         }
 
-        private void Enqueue(int from, byte[] header, ExchangeFrame frame, Kind kind, int delay = 0)
+        private void Enqueue(int from, byte[] header, ExchangeFrame frame, Kind kind, int delay = 0, CancellationToken abort = default)
         {
             lock (_queue)
             {
-                if (_closed)
+                var link = _links[from];
+                try
+                {
+                    if (kind == Kind.Original)
+                    {
+                        AwaitRoom(link, abort);
+                    }
+
+                    if (_closed)
+                    {
+                        throw new IOException($"group {group} closed its end of the link");
+                    }
+                }
+                catch
                 {
                     frame.Dispose();
-                    throw new IOException($"group {group} closed its end of the link");
+                    throw;
                 }
 
                 Interlocked.Increment(ref network._outstanding);
-                var link = _links[from];
                 if (kind == Kind.Original)
                 {
                     link.Passed++;
+                    link.Holds++;
                 }
 
                 if (kind == Kind.Marker)
@@ -328,11 +366,51 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
                 }
                 else
                 {
-                    _queue.Enqueue((header, frame, kind));
+                    _queue.Enqueue((header, frame, kind, link));
                 }
 
                 Release(link, d => d.Due <= link.Passed);
-                Monitor.Pulse(_queue);
+                Monitor.PulseAll(_queue); // senders wait on it too
+            }
+        }
+
+        // Under the queue's lock. A crashed end receives nothing, so there only the abort ends this.
+        private void AwaitRoom(Link link, CancellationToken abort)
+        {
+            if (link.Holds < (network.Capacity ?? int.MaxValue))
+            {
+                return;
+            }
+
+            Interlocked.Increment(ref network.Blocked);
+            var wake = abort.UnsafeRegister(
+                static q =>
+                {
+                    lock (q!)
+                    {
+                        Monitor.PulseAll(q);
+                    }
+                },
+                _queue);
+            try
+            {
+                while (link.Holds >= network.Capacity && !_closed)
+                {
+                    abort.ThrowIfCancellationRequested();
+                    if (link.Delayed.Exists(Needed))
+                    {
+                        Release(link, Needed); // it takes up the room, and nothing can pass it any more
+                        Monitor.PulseAll(_queue);
+                    }
+
+                    Monitor.Wait(_queue);
+                }
+
+                abort.ThrowIfCancellationRequested(); // room may have come with the abort
+            }
+            finally
+            {
+                wake.Unregister(); // does not wait for a callback, which needs the lock
             }
         }
 
@@ -340,7 +418,7 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
         {
             foreach (var d in link.Delayed.Where(now))
             {
-                _queue.Enqueue((d.Header, d.Frame, d.Kind));
+                _queue.Enqueue((d.Header, d.Frame, d.Kind, link));
             }
 
             link.Delayed.RemoveAll(d => now(d));
@@ -381,7 +459,13 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
                     return false;
                 }
 
-                (var header, frame, var kind) = _queue.Dequeue();
+                (var header, frame, var kind, var link) = _queue.Dequeue();
+                if (kind == Kind.Original)
+                {
+                    link.Holds--;
+                    Monitor.PulseAll(_queue);
+                }
+
                 Interlocked.Decrement(ref network._outstanding);
                 Old += kind == Kind.Old ? 1 : 0;
                 try
@@ -453,9 +537,10 @@ internal sealed class SimulatedCluster : IDisposable
     /// <param name="compile">Compiles the program for a shape; the group's number comes with it, so a test can make one differ.</param>
     /// <param name="order">See <see cref="GroupExchanges.SourceOrder"/>.</param>
     /// <param name="network">One that an earlier cluster used makes this one its next life. Null: a network of its own.</param>
+    /// <param name="inbox">See <see cref="GroupExchanges.InboxBudget"/>. Null: the setting's.</param>
     public SimulatedCluster(
         ClusterPlacement placement, Func<ExecutionShape, int, ParallelCompiledProgram> compile, Func<long, int, int, int[]>? order = null,
-        InMemoryNetwork? network = null)
+        InMemoryNetwork? network = null, long? inbox = null)
     {
         Placement = placement;
         Network = network ?? new InMemoryNetwork(placement.Groups);
@@ -470,7 +555,14 @@ internal sealed class SimulatedCluster : IDisposable
             {
                 var group = g;
                 programs.Add(compile(
-                    placement.Shape(g, () => Exchanges[group] = new GroupExchanges(placement, group, _ends[group] = Network.Connect(group, Incarnation)) { SourceOrder = order }), g));
+                    placement.Shape(g, () => Exchanges[group] = new GroupExchanges(placement, group, _ends[group] = Network.Connect(group, Incarnation))
+                    {
+                        SourceOrder = order,
+                        InboxBudget = inbox ?? GroupExchanges.DefaultInboxBudget,
+                        FileDirectory = FileDirectory,
+                        OnDisk = write => OnDisk?.Invoke(group, write),
+                    }),
+                    g));
             }
 
             Programs = programs;
@@ -497,6 +589,15 @@ internal sealed class SimulatedCluster : IDisposable
 
     /// <summary>Which life of the cluster this is, on its network.</summary>
     public long Incarnation { get; }
+
+    /// <summary>Where the groups write what they have no room for: nobody else writes there.</summary>
+    public string FileDirectory { get; } = Path.Combine(Path.GetTempPath(), "dbspnet-cluster-" + Guid.NewGuid().ToString("N"));
+
+    /// <summary>Tests: see <see cref="GroupExchanges.OnDisk"/>; the group's number comes first.</summary>
+    public Action<int, bool>? OnDisk { get; set; }
+
+    /// <summary>What the groups write to now.</summary>
+    public string[] Files => Directory.Exists(FileDirectory) ? Directory.GetFiles(FileDirectory) : [];
 
     /// <summary>What the network's faults came to, over all groups.</summary>
     public GroupReceiveCounts Received => Exchanges.Select(e => e.Received).Aggregate(default(GroupReceiveCounts), (a, b) => new GroupReceiveCounts
@@ -709,11 +810,15 @@ internal sealed class SimulatedCluster : IDisposable
         }
     }
 
+    /// <summary>Nothing is left in a file between ticks. A copy may be on its way through one.</summary>
+    public void AssertNoFile() => Assert.True(SpinWait.SpinUntil(() => Files.Length == 0, HangGuard.Timeout), "a file was left");
+
     /// <summary>Nothing is left in a buffer: between ticks, unless the network has faults, and after the cluster is disposed.</summary>
     public void AssertNoFrameHeld()
     {
         Assert.Equal(0, Network.Queued);
-        Assert.All(Exchanges, e => Assert.Equal(0, e.HeldFrames));
+        Assert.All(Exchanges, e => Assert.Equal((0, 0, 0), (e.HeldFrames, e.Inbox.Bytes, e.Inbox.FileBytes)));
+        Assert.Empty(Files);
     }
 
     public void Dispose()
@@ -735,7 +840,15 @@ internal sealed class SimulatedCluster : IDisposable
         }
 
         Assert.All(_ends, e => Assert.Equal(0, e.Left));
-        Assert.All(Exchanges, e => Assert.Equal(0, e.HeldFrames));
+        Assert.All(Exchanges, e => Assert.Equal((0, 0, 0), (e.HeldFrames, e.Inbox.Bytes, e.Inbox.FileBytes)));
+        Assert.All(Exchanges, e => Assert.InRange(e.Inbox.MostBytes, 0, e.InboxBudget));
+        Assert.Empty(Files);
+        if (Directory.Exists(FileDirectory))
+        {
+            Directory.Delete(FileDirectory);
+        }
+
+        Network.Spilled += Exchanges.Sum(e => e.Inbox.SpilledFrames);
         if (Network.Faults is not null && !_failed)
         {
             AssertFaultsAccountedFor();

@@ -26,6 +26,9 @@ internal sealed class ExchangeFrame(byte[] buffer, int length) : IDisposable
     public ReadOnlyMemory<byte> Memory =>
         new(_buffer ?? throw new ObjectDisposedException(nameof(ExchangeFrame)), 0, length);
 
+    /// <summary>What it takes in memory: a pooled buffer may be longer than the frame.</summary>
+    public int BufferBytes { get; } = buffer.Length;
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _buffer, null) is { } buffer)

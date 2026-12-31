@@ -1,5 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using DbspNet.Core.Operators.Stateful.Blocks;
@@ -19,9 +20,11 @@ namespace DbspNet.Core.Circuit;
 /// which a peer may have been told to run first. One of a later tick is an error.</para>
 /// <para><b>Faults (D10).</b> A message says what it is, so a transport may deliver it late, out of order or twice. One that comes
 /// before its turn is held back until the ones before it have come; a second copy, one of a finished tick, and one of an earlier
-/// life of the cluster are ignored, and counted (<see cref="Received"/>). Held messages have no bound of their own: the inbox would
-/// hold them too. A message that never comes is not noticed here: its worker waits, and the control side asks each group where it is
-/// (<see cref="Report"/>).</para>
+/// life of the cluster are ignored, and counted (<see cref="Received"/>). A message that never comes is not noticed here: its worker
+/// waits, and the control side asks each group where it is (<see cref="Report"/>).</para>
+/// <para><b>Memory (D5).</b> What waits for a worker, in its turn or held back, has one budget for the group (<see cref="InboxBudget"/>). A frame that
+/// would exceed it goes to a file (<see cref="FrameFile"/>). The receive thread writes it, before it takes the gate, so neither a report nor the end of a
+/// tick waits for the disk. The worker reads it. That a file cannot be written fails the circuit: the frame is not kept in memory instead.</para>
 /// </remarks>
 internal sealed class GroupExchanges : IExchangeFactory
 {
@@ -40,7 +43,11 @@ internal sealed class GroupExchanges : IExchangeFactory
     private readonly long[] _marked;        // by group: the total of the last marker sent to it. Under the gate
     private Exception? _refused; // under the gate: what the receive thread is about to fail the circuit with
     private long _held;
+    private long _inMemory; // bytes: only the receive thread adds, so what it finds free stays so
+    private GroupInboxCounts _inbox; // the receive thread's; read by others
+    private volatile FrameFile? _file; // the last one; the receive thread's
     private volatile bool _disposed;
+    private bool _left; // under the gate: disposed without the receive thread, which was at the disk
 
     /// <param name="transport">This group's end; disposed with this.</param>
     internal GroupExchanges(ClusterPlacement placement, int group, IGroupTransport transport)
@@ -55,6 +62,40 @@ internal sealed class GroupExchanges : IExchangeFactory
     /// <summary>Tests: the order in which a worker receives its sources, given the tick, the exchange and the worker. Null:
     /// ascending, as <see cref="LocalExchange{TBatch}"/> delivers.</summary>
     internal Func<long, int, int, int[]>? SourceOrder { get; init; }
+
+    /// <summary>The most bytes that frames which were received and not decoded may take in memory. Beside it are the frame the receive
+    /// thread has in hand, and one for each worker that decodes.</summary>
+    internal long InboxBudget { get; init; } = DefaultInboxBudget;
+
+    /// <summary><c>DBSPNET_EXCHANGE_INBOX_MIB</c>, in bytes.</summary>
+    internal static long DefaultInboxBudget => Configuration.DbspNetSettings.Current.ExchangeInboxMib is { } mib ? mib << 20 : long.MaxValue;
+
+    /// <summary>Where the rest goes.</summary>
+    internal string FileDirectory { get; init; } = Path.Combine(IO.SpillDirectory.Root, "exchange");
+
+    /// <summary>Tests: called before each write (true) and read (false) of the file, on the thread that does it.</summary>
+    internal Action<bool>? OnDisk { get; init; }
+
+    /// <summary>Tests: called before a file is made, on the receive thread.</summary>
+    internal Action? OnCreate { get; init; }
+
+    /// <summary>Tests: called before <see cref="Dispose"/> closes a file, on the thread that does it.</summary>
+    internal Action? OnClose { get; init; }
+
+    /// <summary>How long <see cref="Dispose"/> waits in all, for the receive thread and to close the file. Only a disk that does not answer
+    /// makes it wait.</summary>
+    internal TimeSpan DisposePatience { get; init; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>What was received and not decoded, now and since the circuit started.</summary>
+    internal GroupInboxCounts Inbox => new()
+    {
+        Bytes = Interlocked.Read(ref _inMemory),
+        MostBytes = Interlocked.Read(ref _inbox.MostBytes),
+        FileBytes = _file?.Length ?? 0,
+        MostFileBytes = Interlocked.Read(ref _inbox.MostFileBytes),
+        SpilledFrames = Interlocked.Read(ref _inbox.SpilledFrames),
+        SpilledBytes = Interlocked.Read(ref _inbox.SpilledBytes),
+    };
 
     /// <summary>Frames in pooled buffers that this group holds now: encoded and not yet sent, or received and not yet decoded.</summary>
     internal long HeldFrames => Interlocked.Read(ref _held);
@@ -184,8 +225,7 @@ internal sealed class GroupExchanges : IExchangeFactory
             _marked[group] = total;
         }
 
-        // Not under the gate: a link may be full, and its other end be at the same.
-        _transport.Send(group, GroupMessage.Marker(Incarnation, tick, _placement.WorkersOf(_group)[0]), marker.Encode());
+        _transport.SendMarker(group, GroupMessage.Marker(Incarnation, tick, _placement.WorkersOf(_group)[0]), marker.Encode());
     }
 
     // Under the gate, so nothing is filed meanwhile: the workers that wait for it stay where they are.
@@ -209,9 +249,11 @@ internal sealed class GroupExchanges : IExchangeFactory
     }
 
     /// <summary>Send a message, and count it once it is on the link: a marker must not count one that comes after it.</summary>
-    internal void Send(int group, in GroupMessage message, ExchangeFrame frame)
+    /// <remarks>It may wait for the link, so for the other group's receive thread, which waits for no worker and no link: full links make no
+    /// cycle. A worker in here is therefore not waiting as the cluster's rule means it: its group is running.</remarks>
+    internal void Send(int group, in GroupMessage message, ExchangeFrame frame, CancellationToken abort)
     {
-        _transport.Send(group, message, frame.Memory);
+        _transport.Send(group, message, frame.Memory, abort);
         Interlocked.Increment(ref _sent[group]);
     }
 
@@ -237,22 +279,48 @@ internal sealed class GroupExchanges : IExchangeFactory
                     continue;
                 }
 
+                ReceivedFrame? stored = null;
                 var taken = false;
+                Exception? failure = null;
+                try
+                {
+                    stored = Store(message, frame);
+                }
+                catch (Exception e)
+                {
+                    failure = e;
+                }
+
                 lock (_gate)
                 {
+                    // Nobody is left to tell, or the tick ended during the write: then it was of a copy, which File only counts.
+                    if (_left || message.Tick < Tick)
+                    {
+                        failure = null;
+                    }
+
                     try
                     {
-                        File(message, frame, ref taken);
+                        if (failure is null && !_left)
+                        {
+                            File(message, frame.Memory.Span, stored, ref taken);
+                        }
                     }
                     catch (Exception e)
                     {
-                        _refused = e;
+                        failure = e;
+                    }
+
+                    _refused = failure;
+                    if (stored is null or { InFile: true })
+                    {
+                        Return(frame); // here: the message may have been the tick's last, and the tick ends under the gate
                     }
                 }
 
                 if (!taken)
                 {
-                    Return(frame);
+                    stored?.Drop();
                 }
 
                 if (_refused is not null) // only this thread sets it
@@ -278,8 +346,104 @@ internal sealed class GroupExchanges : IExchangeFactory
         }
     }
 
-    // Under the gate. The frame is the caller's still, unless taken says otherwise.
-    private void File(in GroupMessage m, ExchangeFrame frame, ref bool taken)
+    // Not under the gate. In memory if there is room, else in the file. Null for what is no message of a tick to come, which nobody
+    // will read. What turns out to be a copy is let go of again.
+    private ReceivedFrame? Store(in GroupMessage m, ExchangeFrame frame)
+    {
+        if (m.IsMarker || m.Incarnation != Incarnation || m.Tick != Tick || frame.Memory.Length < ExchangeFrames.HeaderBytes + ExchangeFrames.ChecksumBytes)
+        {
+            return null;
+        }
+
+        if (frame.BufferBytes <= InboxBudget - Interlocked.Read(ref _inMemory))
+        {
+            Most(ref _inbox.MostBytes, Interlocked.Add(ref _inMemory, frame.BufferBytes));
+            return new ReceivedFrame(this, frame);
+        }
+
+        var bytes = frame.Memory.Span;
+        FrameFile? file = null;
+        try
+        {
+            file = _file;
+            long at = 0;
+            while (file?.TryReserve(bytes.Length, out at) != true)
+            {
+                IO.SpillDirectory.RegisterCleanup();
+                OnCreate?.Invoke();
+                file = new FrameFile(FileDirectory, _group);
+                bool left;
+                lock (_gate)
+                {
+                    left = _left;
+                    _file = left ? _file : file;
+                }
+
+                if (left)
+                {
+                    file.Dispose(); // the disk took too long: nobody would delete it
+                    throw new ObjectDisposedException(nameof(GroupExchanges));
+                }
+            }
+
+            try
+            {
+                OnDisk?.Invoke(true);
+                file.Write(at, bytes);
+            }
+            catch
+            {
+                file.Release();
+                throw;
+            }
+
+            Most(ref _inbox.MostFileBytes, at + bytes.Length);
+            Interlocked.Increment(ref _inbox.SpilledFrames);
+            Interlocked.Add(ref _inbox.SpilledBytes, bytes.Length);
+            return new ReceivedFrame(this, file, at, bytes.Length, ExchangeFrames.ChecksumOf(bytes));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw new IOException(
+                $"group {_group} could not write {bytes.Length} bytes it received to {file?.Path ?? "a file in " + FileDirectory} ({m}; "
+                + $"it holds {Interlocked.Read(ref _inMemory)} bytes in memory, of at most {InboxBudget}): {e.Message}", e);
+        }
+    }
+
+    // Only the receive thread writes it.
+    private static void Most(ref long most, long now)
+    {
+        if (now > most)
+        {
+            Interlocked.Exchange(ref most, now);
+        }
+    }
+
+    internal void LeftMemory(int bytes) => Interlocked.Add(ref _inMemory, -bytes);
+
+    /// <summary>Fill <paramref name="frame"/> with what was written at <paramref name="at"/>. Whether the bytes are whole is checked when they are
+    /// decoded; here, that they are those of this message, by the checksum it came with.</summary>
+    internal void ReadBack(FrameFile file, long at, ExchangeFrame frame, ulong checksum)
+    {
+        var bytes = MemoryMarshal.AsMemory(frame.Memory).Span;
+        try
+        {
+            OnDisk?.Invoke(false);
+            file.Read(at, bytes);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw new IOException($"group {_group} could not read back {bytes.Length} bytes at {at} of {file.Path}: {e.Message}", e);
+        }
+
+        if (ExchangeFrames.ChecksumOf(bytes) != checksum)
+        {
+            throw new InvalidDataException($"group {_group} read back other bytes than it wrote: {bytes.Length} at {at} of {file.Path}");
+        }
+    }
+
+    // Under the gate. What was stored is the caller's still, unless taken says otherwise. It is null only for what is not filed.
+    private void File(in GroupMessage m, ReadOnlySpan<byte> bytes, ReceivedFrame? stored, ref bool taken)
     {
         // First: nothing else that an earlier life says means anything here.
         if (m.Incarnation < Incarnation)
@@ -325,7 +489,7 @@ internal sealed class GroupExchanges : IExchangeFactory
         if (m.IsMarker)
         {
             // A copy of an earlier marker may come after a later one, which is not sent again.
-            var marker = Checked(m, GroupMarker.Decode(frame.Memory.Span));
+            var marker = Checked(m, GroupMarker.Decode(bytes));
             ref var last = ref _marks[_placement.GroupOf(m.Source)];
             if (last is null || marker.Total > last.Total)
             {
@@ -335,7 +499,7 @@ internal sealed class GroupExchanges : IExchangeFactory
             return;
         }
 
-        _exchanges[m.Exchange].File(m, frame, ref taken);
+        _exchanges[m.Exchange].File(m, bytes, stored, ref taken);
     }
 
     private GroupMarker Checked(in GroupMessage m, GroupMarker marker)
@@ -375,22 +539,48 @@ internal sealed class GroupExchanges : IExchangeFactory
 
         _disposed = true;
         _transport.Dispose();
-        _receiver?.Join();
-
-        // Nothing files any more, and the workers have stopped. One the hang watch abandoned may still decode a frame: it took
-        // that one out of its inbox, and returns it itself.
-        foreach (var exchange in _exchanges)
+        var since = Stopwatch.GetTimestamp();
+        var stopped = _receiver?.Join(DisposePatience) != false;
+        FrameFile? open;
+        lock (_gate)
         {
-            exchange.Drop();
+            open = _file is { } file && file.Retire() ? file : null; // so nothing below closes it, under the gate
+            _left = !stopped; // if it comes back, it lets go of what it has in hand, and ends
+
+            // Nothing files any more, and the workers have stopped. One the hang watch abandoned may still decode a frame: it took
+            // that one out of its inbox, and returns it itself.
+            foreach (var exchange in _exchanges)
+            {
+                exchange.Drop();
+            }
+        }
+
+        if (open is not null) // an abandoned worker may still have a frame in it
+        {
+            var closer = new Thread(() =>
+            {
+                try
+                {
+                    OnClose?.Invoke();
+                    open.Close();
+                }
+                catch (IOException)
+                {
+                    // The process deletes its directory when it exits.
+                }
+            }) { IsBackground = true, Name = $"DbspGroup-{_group}-close" };
+            closer.Start();
+            var left = DisposePatience - Stopwatch.GetElapsedTime(since);
+            closer.Join(left > TimeSpan.Zero ? left : TimeSpan.Zero);
         }
     }
 
     /// <summary>An exchange, whatever its batches are.</summary>
     internal interface IInboxes
     {
-        /// <summary>File a frame from another group, hold it back, or ignore it. The frame is the caller's still, unless
-        /// <paramref name="taken"/> is set, also when this throws.</summary>
-        void File(in GroupMessage message, ExchangeFrame frame, ref bool taken);
+        /// <summary>File a frame from another group, hold it back, or ignore it. What was stored is the caller's still, unless
+        /// <paramref name="taken"/> is set, also when this throws. It is null if <paramref name="frame"/> is too short to be one.</summary>
+        void File(in GroupMessage message, ReadOnlySpan<byte> frame, ReceivedFrame? stored, ref bool taken);
 
         /// <summary>The exchange's name.</summary>
         string Label { get; }
@@ -435,6 +625,28 @@ internal struct GroupReceiveCounts
     public long MostHeldBack;
 }
 
+/// <summary>What a group received and its workers have yet to decode (docs/design-distributed.md, D5).</summary>
+internal struct GroupInboxCounts
+{
+    /// <summary>In memory, as buffers, which may be longer than their frames,</summary>
+    public long Bytes;
+
+    /// <summary>and the most that ever was.</summary>
+    public long MostBytes;
+
+    /// <summary>The length of the file; 0 without one,</summary>
+    public long FileBytes;
+
+    /// <summary>and the most that ever was.</summary>
+    public long MostFileBytes;
+
+    /// <summary>Frames that went to a file since the circuit started, copies included,</summary>
+    public long SpilledFrames;
+
+    /// <summary>and their bytes.</summary>
+    public long SpilledBytes;
+}
+
 /// <summary>
 /// One exchange of a group of a cluster: an inbox for each worker the group hosts. A worker's sends go into the inboxes of its
 /// own group as objects, and to the other groups as frames, encoded on its thread and decoded on the receiver's.
@@ -468,11 +680,10 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
     public ExchangePort<TBatch> OpenPort(WorkerIdentity worker, CodecSource<TBatch>? codec, CancellationToken abort) =>
         new Port(this, worker, codec ?? throw new ArgumentNullException(nameof(codec)), abort);
 
-    void GroupExchanges.IInboxes.File(in GroupMessage message, ExchangeFrame frame, ref bool taken)
+    void GroupExchanges.IInboxes.File(in GroupMessage message, ReadOnlySpan<byte> bytes, ReceivedFrame? stored, ref bool taken)
     {
         // The rest of the frame is the worker's to check. This is not: it waits until each source has completed.
-        var bytes = frame.Memory.Span;
-        if (bytes.Length < ExchangeFrames.HeaderBytes + ExchangeFrames.ChecksumBytes
+        if (stored is null || bytes.Length < ExchangeFrames.HeaderBytes + ExchangeFrames.ChecksumBytes
             || message.Completes != ((FrameType)bytes[5] == FrameType.Completion))
         {
             throw GroupExchanges.Unexpected(message, "its frame is not of the kind it says");
@@ -504,14 +715,14 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
 
         if (message.Position > source.Filed.Count)
         {
-            source.HeldBack.Add(message.Position, (message, frame, content));
+            source.HeldBack.Add(message.Position, (message, stored, content));
             taken = true;
             _group.CountArrived(message.Source);
             _group.CountHeldBack();
             return;
         }
 
-        FileInTurn(source, message, frame, content, ref taken);
+        FileInTurn(source, message, stored, content, ref taken);
         _group.CountArrived(message.Source);
         while (source.HeldBack.TryGetValue(source.Filed.Count, out var next))
         {
@@ -522,7 +733,7 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
         }
     }
 
-    private void FileInTurn(Source source, in GroupMessage message, ExchangeFrame frame, in Content content, ref bool taken)
+    private void FileInTurn(Source source, in GroupMessage message, ReceivedFrame frame, in Content content, ref bool taken)
     {
         var whole = message.Destination == GroupMessage.WholeGroup;
         var only = whole ? 0 : _shape.LocalIndexOf(message.Destination);
@@ -540,10 +751,10 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
             completed.Fill(true);
         }
 
-        var shared = new SharedFrame(frame, to.Length);
+        frame.SetReaders(to.Length);
         foreach (var inbox in to)
         {
-            inbox.File(message.Source, new Item(shared), message.Completes, remote: true);
+            inbox.File(message.Source, new Item(frame, message.Completes), message.Completes, remote: true);
         }
     }
 
@@ -596,7 +807,7 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
         {
             foreach (var early in source.HeldBack.Values)
             {
-                _group.Return(early.Frame);
+                early.Frame.Drop();
             }
 
             source.HeldBack.Clear();
@@ -604,7 +815,7 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
 
         foreach (var inbox in _inboxes)
         {
-            inbox.Drop(_group);
+            inbox.Drop();
         }
     }
 
@@ -623,7 +834,7 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
         public List<Content> Filed { get; } = [];
 
         /// <summary>By position: what came before its turn.</summary>
-        public Dictionary<int, (GroupMessage Message, ExchangeFrame Frame, Content Content)> HeldBack { get; } = [];
+        public Dictionary<int, (GroupMessage Message, ReceivedFrame Frame, Content Content)> HeldBack { get; } = [];
 
         /// <summary>By local index: the workers it has completed to.</summary>
         public bool[] Completed { get; } = new bool[localWorkers];
@@ -653,32 +864,19 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
     /// <summary>What a message says beside its place: two with the same place and content are copies.</summary>
     private readonly record struct Content(int Destination, int Length, bool Completes, ulong Checksum);
 
-    // A frame that several workers read. The last one returns its buffer.
-    private sealed class SharedFrame(ExchangeFrame frame, int readers)
-    {
-        private int _readers = readers;
-
-        public ReadOnlyMemory<byte> Memory => frame.Memory;
-
-        public void Release(GroupExchanges group)
-        {
-            if (Interlocked.Decrement(ref _readers) == 0)
-            {
-                group.Return(frame);
-            }
-        }
-    }
-
     // A batch or a completion of this group, or a frame of another, which may be either.
     private readonly struct Item
     {
-        public Item(SharedFrame frame) => Frame = frame;
+        public Item(ReceivedFrame frame, bool completes) => (Frame, Completes) = (frame, completes);
 
         public Item(TBatch batch) => Batch = batch;
 
         public Item(ExchangeCompletion completion) => Completion = completion;
 
-        public SharedFrame? Frame { get; }
+        public ReceivedFrame? Frame { get; }
+
+        /// <summary>The frame is a completion.</summary>
+        public bool Completes { get; }
 
         public TBatch? Batch { get; }
 
@@ -755,7 +953,7 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
             Interlocked.Increment(ref _phase);
         }
 
-        public void Drop(GroupExchanges group)
+        public void Drop()
         {
             foreach (var items in _items)
             {
@@ -763,7 +961,7 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
                 {
                     foreach (ref var item in CollectionsMarshal.AsSpan(items))
                     {
-                        item.Frame?.Release(group);
+                        item.Frame?.Release();
                         item = default;
                     }
                 }
@@ -929,15 +1127,17 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
                     batch = item.Batch!;
                     return true;
                 }
-                else if ((FrameType)frame.Memory.Span[5] == FrameType.Completion)
+                else if (item.Completes)
                 {
+                    ExchangeFrame? opened = null;
                     try
                     {
-                        completion = ExchangeCompletion.Decode(_codec.Exchange, frame.Memory);
+                        opened = frame.Open();
+                        completion = ExchangeCompletion.Decode(_codec.Exchange, opened.Memory);
                     }
                     finally
                     {
-                        frame.Release(_group);
+                        frame.Release(opened);
                     }
 
                     if ((completion.Batches, completion.Rows) != _received)
@@ -999,19 +1199,21 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
             }
         }
 
-        private TBatch Decode(List<Item> items, SharedFrame frame, out long rows)
+        private TBatch Decode(List<Item> items, ReceivedFrame frame, out long rows)
         {
             var decoder = _codec.Codec.NewDecoder();
             while (true)
             {
                 bool whole;
+                ExchangeFrame? opened = null;
                 try
                 {
-                    whole = decoder.Add(frame.Memory); // refuses a completion, if the batch is not whole
+                    opened = frame.Open();
+                    whole = decoder.Add(opened.Memory); // refuses a completion, if the batch is not whole
                 }
                 finally
                 {
-                    frame.Release(_group);
+                    frame.Release(opened);
                 }
 
                 if (whole)
@@ -1097,7 +1299,7 @@ internal sealed class GroupExchange<TBatch> : IExchangeBackend<TBatch>, GroupExc
         private void SendTo(ExchangeFrame frame, int group, int destination, bool completes = false)
         {
             var message = new GroupMessage(_group.Incarnation, _group.Tick, _exchange.Id, Worker.GlobalId, destination, _positions.ByGroup[group], completes);
-            _group.Send(group, message, frame);
+            _group.Send(group, message, frame, _abort);
             _positions.ByGroup[group] = checked(_positions.ByGroup[group] + 1);
         }
 

@@ -158,10 +158,13 @@ public partial class DbspNetSettingsTests
             ("DBSPNET_RUN_COMPRESSION", "lz4"),
             ("DBSPNET_OUTPUT_NATIVE", "on"),
             ("DBSPNET_WINDOW_WRITEBACK_MIB", "off"),
+            ("DBSPNET_EXCHANGE_INBOX_MIB", "off"),
             ("DBSPNET_STEP_SPILL_ROWS", "262144"),
             ("DBSPNET_TRACE_BLOCKS", "off"),
             ("DBSPNET_STREAM_RELEASE", "off"),
             ("DBSPNET_MEMORY_LIMIT_MIB", "49152"));
+        Assert.Null(s.ExchangeInboxMib);
+        Assert.Equal(0, Parse(("DBSPNET_EXCHANGE_INBOX_MIB", "0")).ExchangeInboxMib);
         Assert.False(s.StateLayoutRuns);
         Assert.False(s.SnapshotFsync);
         Assert.False(s.CheckpointGc);
@@ -310,6 +313,7 @@ public partial class DbspNetSettingsTests
     [InlineData("DBSPNET_MEMORY_LIMIT_MIB")]
     [InlineData("DBSPNET_SPILL_MIN_MIB")]
     [InlineData("DBSPNET_WINDOW_WRITEBACK_MIB")]
+    [InlineData("DBSPNET_EXCHANGE_INBOX_MIB")]
     public void AMibValue_WhoseByteCountOverflows_IsRejected(string name)
     {
         Assert.Contains(

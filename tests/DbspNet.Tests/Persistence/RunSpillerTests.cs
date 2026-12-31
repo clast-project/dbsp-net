@@ -832,13 +832,13 @@ public class RunSpillerTests
                 File.WriteAllText(Path.Combine(d, "runs", "x.run"), "x");
             }
 
-            Assert.Equal(1, BlockSpill.SweepStale(parent));
+            Assert.Equal(1, Core.IO.SpillDirectory.SweepStale(parent));
             Assert.False(Directory.Exists(dead));
             Assert.True(Directory.Exists(self));
             Assert.True(Directory.Exists(running));
             Assert.True(Directory.Exists(foreign));
             Assert.True(Directory.Exists(other));
-            Assert.Equal(0, BlockSpill.SweepStale(Path.Combine(parent, "missing")));
+            Assert.Equal(0, Core.IO.SpillDirectory.SweepStale(Path.Combine(parent, "missing")));
         }
         finally
         {

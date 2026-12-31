@@ -32,8 +32,8 @@ timeout = 60
 [[mutant]]
 id      = "group-broadcast-shares-one-batch"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''whole = decoder.Add(frame.Memory); // refuses a completion, if the batch is not whole'''
-replace = '''whole = decoder.Add(frame.Memory) || Environment.ProcessorCount > 0;'''
+find    = '''whole = decoder.Add(opened.Memory); // refuses a completion, if the batch is not whole'''
+replace = '''whole = decoder.Add(opened.Memory) || Environment.ProcessorCount > 0;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProgramTests."
 expect  = "killed"
 timeout = 120
@@ -271,14 +271,14 @@ timeout = 60
 id      = "group-frame-kept-after-decode"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
 find    = '''
-                    whole = decoder.Add(frame.Memory); // refuses a completion, if the batch is not whole
+                    whole = decoder.Add(opened.Memory); // refuses a completion, if the batch is not whole
                 }
                 finally
                 {
-                    frame.Release(_group);
+                    frame.Release(opened);
                 }'''
 replace = '''
-                    whole = decoder.Add(frame.Memory); // refuses a completion, if the batch is not whole
+                    whole = decoder.Add(opened.Memory); // refuses a completion, if the batch is not whole
                 }
                 finally
                 {
@@ -289,7 +289,7 @@ timeout = 60
 
 [[mutant]]
 id      = "group-frame-returned-by-first-reader"
-file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+file    = "src/DbspNet.Core/Circuit/FrameFile.cs"
 find    = '''if (Interlocked.Decrement(ref _readers) == 0)'''
 replace = '''if (Interlocked.Decrement(ref _readers) >= 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
@@ -949,7 +949,7 @@ timeout = 60
 # A disposed group keeps the frames that waited for their turn.
 id      = "group-held-frame-kept"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''                _group.Return(early.Frame);
+find    = '''                early.Frame.Drop();
 '''
 replace = '''                _ = early.Frame;
 '''
@@ -989,11 +989,11 @@ timeout = 60
 # A copy that comes as the tick ends is filed as the first message of the next.
 id      = "group-tick-ends-while-filing"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''
-                var taken = false;
-                lock (_gate)'''
-replace = '''
-                var taken = false;'''
+find    = '''                lock (_gate)
+                {
+                    // Nobody is left'''
+replace = '''                {
+                    // Nobody is left'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
@@ -1393,3 +1393,336 @@ replace = '''if (last is null || marker.Total > 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
+
+# ---- the budget of what a group received, its file, and links that are full (D5) ----
+
+[[mutant]]
+id      = "link-send-ignores-the-abort"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''_group.Send(group, message, frame, _abort);'''
+replace = '''_group.Send(group, message, frame, default);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "link-marker-waits-for-room"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''_transport.SendMarker(group, GroupMessage.Marker(Incarnation, tick, _placement.WorkersOf(_group)[0]), marker.Encode());'''
+replace = '''_transport.Send(group, GroupMessage.Marker(Incarnation, tick, _placement.WorkersOf(_group)[0]), marker.Encode(), default);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-budget-per-frame"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''frame.BufferBytes <= InboxBudget - Interlocked.Read(ref _inMemory)'''
+replace = '''frame.BufferBytes <= InboxBudget'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-budget-exclusive"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''frame.BufferBytes <= InboxBudget - '''
+replace = '''frame.BufferBytes < InboxBudget - '''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-counts-the-frame-not-its-buffer"
+file    = "src/DbspNet.Core/Circuit/FrameFile.cs"
+find    = '''(group, frame, frame.BufferBytes);'''
+replace = '''(group, frame, frame.Memory.Length);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-frames-never-leave-the-count"
+file    = "src/DbspNet.Core/Circuit/FrameFile.cs"
+find    = '''            _group.LeftMemory(_length);
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-most-bytes-not-kept"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''Most(ref _inbox.MostBytes, Interlocked.Add(ref _inMemory, frame.BufferBytes));'''
+replace = '''Interlocked.Add(ref _inMemory, frame.BufferBytes);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-most-file-bytes-not-kept"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''            Most(ref _inbox.MostFileBytes, at + bytes.Length);
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-writes-under-the-gate"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''                    stored = Store(message, frame);'''
+replace = '''                    lock (_gate)
+                    {
+                        stored = Store(message, frame);
+                    }'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-failed-write-not-said"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''                catch (Exception e)
+                {
+                    failure = e;
+                }'''
+replace = '''                catch (IOException)
+                {
+                }'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-failed-write-keeps-its-room"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''            catch
+            {
+                file.Release();
+                throw;'''
+replace = '''            catch
+            {
+                throw;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-copy-keeps-its-room"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''                    stored?.Drop();'''
+replace = '''                    _ = stored;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-frame-kept-beside-the-file"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (stored is null or { InFile: true })'''
+replace = '''if (stored is null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-other-bytes-read-back"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''if (ExchangeFrames.ChecksumOf(bytes) != checksum)'''
+replace = '''if (bytes.Length < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-short-file-not-seen"
+file    = "src/DbspNet.Core/Circuit/FrameFile.cs"
+find    = '''throw new EndOfStreamException("the file is shorter than what was written to it");'''
+replace = '''return;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-file-taken-from-an-abandoned-worker-never"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''                    open.Close();
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-broadcast-dropped-by-first-reader"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''        frame.SetReaders(to.Length);
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-read-buffer-kept"
+file    = "src/DbspNet.Core/Circuit/FrameFile.cs"
+find    = '''            _group.Return(opened); // the reader's own'''
+replace = '''            _ = opened;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-failed-read-keeps-its-buffer"
+file    = "src/DbspNet.Core/Circuit/FrameFile.cs"
+find    = '''            _group.Return(buffer);
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-default-in-kib"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''is { } mib ? mib << 20'''
+replace = '''is { } mib ? mib << 10'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-file-outside-the-spill-directory"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''Path.Combine(IO.SpillDirectory.Root, "exchange")'''
+replace = '''Path.Combine(Path.GetTempPath(), "exchange")'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "frame-file-reopens"
+file    = "src/DbspNet.Core/Circuit/FrameFile.cs"
+find    = '''            if (_closed)
+            {
+                return false;
+            }
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "frame-file-overwrites"
+file    = "src/DbspNet.Core/Circuit/FrameFile.cs"
+find    = '''            _length += bytes;
+'''
+replace = '''            _length += bytes / 2;
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "frame-file-closed-before-its-last-frame"
+file    = "src/DbspNet.Core/Circuit/FrameFile.cs"
+find    = '''--_frames > 0 || _closed'''
+replace = '''--_frames > 1 || _closed'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "frame-file-stays"
+file    = "src/DbspNet.Core/Circuit/FrameFile.cs"
+find    = '''            _closed = true;
+        }
+
+        Close();
+    }
+
+    /// <summary>Whatever is in it'''
+replace = '''            _closed = true;
+        }
+    }
+
+    /// <summary>Whatever is in it'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "frame-file-not-deleted-on-close"
+file    = "src/DbspNet.Core/Circuit/FrameFile.cs"
+find    = '''FileOptions.DeleteOnClose'''
+replace = '''FileOptions.None'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-write-of-an-ended-tick-fails-the-next"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''                    if (_left || message.Tick < Tick)'''
+replace = '''                    if (_left)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "group-left-behind-tells-the-circuit"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''                    if (_left || message.Tick < Tick)'''
+replace = '''                    if (message.Tick < Tick)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "group-dispose-waits-for-the-disk"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''_receiver?.Join(DisposePatience) != false;'''
+replace = '''_receiver?.Join(Timeout.Infinite) != false;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "group-late-file-is-used"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''                    left = _left;'''
+replace = '''                    left = false;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "group-closes-the-file-on-the-disposing-thread"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''            closer.Join(left > TimeSpan.Zero ? left : TimeSpan.Zero);'''
+replace = '''            closer.Join();'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "group-closes-the-file-under-the-gate"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''_file is { } file && file.Retire() ? file : null;'''
+replace = '''_file;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "frame-file-for-everybody"
+file    = "src/DbspNet.Core/Circuit/FrameFile.cs"
+find    = '''UnixFileMode.UserRead | UnixFileMode.UserWrite;'''
+replace = '''UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherRead;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
