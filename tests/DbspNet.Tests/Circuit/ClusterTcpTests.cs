@@ -360,6 +360,46 @@ public class ClusterTcpTests
         Assert.IsType<GroupLinkException>(e);
     }
 
+    /// <summary>The same when the connection has room, and it is the writer that did not get to run in time: a goodbye would say that all was sent.</summary>
+    [Fact]
+    public void AnEndDisposedBeforeItsWriterWrote_SaysNoGoodbye()
+    {
+        using var writing = new ManualResetEventSlim();
+        using var go = new ManualResetEventSlim();
+        using var a = new TcpGroupTransport(0, 2, 1, TcpNetwork.Secret);
+        using var b = new TcpGroupTransport(1, 2, 1, TcpNetwork.Secret)
+        {
+            GoodbyePatience = TimeSpan.FromMilliseconds(50),
+            Writing = () =>
+            {
+                writing.Set();
+                go.Wait(HangGuard.Timeout);
+            },
+        };
+        IPEndPoint[] addresses = [a.Address, b.Address];
+        var accepts = new Thread(() => a.Connect(addresses, HangGuard.Timeout)) { IsBackground = true };
+        accepts.Start();
+        b.Connect(addresses, HangGuard.Timeout);
+        Assert.True(accepts.Join(HangGuard.Timeout));
+        Send(b, 0, 0, Frame(0, 100));
+        Assert.True(writing.Wait(HangGuard.Timeout));
+        var disposes = new Thread(b.Dispose) { IsBackground = true }; // it waits for the writer's thread in the end
+        disposes.Start();
+        Exception? e;
+        try
+        {
+            e = Record.Exception(() => Receive(a));
+        }
+        finally
+        {
+            go.Set();
+        }
+
+        Assert.True(disposes.Join(HangGuard.Timeout));
+        Assert.Contains("closed without a goodbye", Assert.IsType<GroupLinkException>(e).Message, StringComparison.Ordinal);
+        Assert.Equal(0, b.Held);
+    }
+
     [Fact]
     public void DisposingAnEnd_EndsWhateverWaitsInIt()
     {

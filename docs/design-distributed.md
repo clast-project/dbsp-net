@@ -1640,7 +1640,7 @@ A mistake the repeated runs found: an end that was disposed just after its last 
 
 Gates, against main (`3cb3145f`), on the M4: the default, codec, forced and forced+critical suites pass. The random programs of a cluster pass at `DBSPNET_RANDOM_PROGRAMS=4000` with three seeds, of which over TCP 100 for each family: more would use up the machine's ports, which closed connections
 keep for up to a minute. `w1profile` B/ev is identical on all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, gives the same digests, and B/ev within 0.3%. TPC-DI was not run: a circuit without groups runs none of the changed code. The mutants of `cluster.toml` and
-`tcp.toml` are killed, but for one that is equivalent; 43 are new. The new tests take about 5 s in the default suite, and four minutes in each forced one, on one thread.
+`tcp.toml` are killed; 43 are new. The new tests take about 5 s in the default suite, and four minutes in each forced one, on one thread.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into

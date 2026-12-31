@@ -105,8 +105,7 @@ file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
 find    = '''if (_queued == 0 && _failure is null)'''
 replace = '''if (_failure is null)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
-expect  = "equivalent"
-reason  = "a link with something left has a writer that is blocked, so the poll finds no room for a goodbye either; the check is for the moment in which that changes"
+expect  = "killed"
 timeout = 90
 
 [[mutant]]

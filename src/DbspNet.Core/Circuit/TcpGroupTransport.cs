@@ -129,6 +129,9 @@ internal sealed class TcpGroupTransport : IGroupTransport
     /// <summary>Tests: instead of connecting, as a listener with a full backlog cannot be had on every system.</summary>
     internal Func<CancellationToken, Task>? Reaching { get; init; }
 
+    /// <summary>Tests: called on a link's writer before each write, with a message or more in its hand.</summary>
+    internal Action? Writing { get; init; }
+
     /// <summary>How long a new connection has to say who it is.</summary>
     internal TimeSpan HandshakePatience { get; init; } = TimeSpan.FromSeconds(10);
 
@@ -817,6 +820,7 @@ internal sealed class TcpGroupTransport : IGroupTransport
                 Exception? failure = null;
                 try
                 {
+                    _owner.Writing?.Invoke();
                     SendAll(Socket, (alone ?? together).AsSpan(0, length));
                 }
                 catch (Exception e) when (e is SocketException or ObjectDisposedException)
