@@ -145,7 +145,7 @@ internal sealed class LinearLongCell
 
 internal sealed class LinearDoubleCell
 {
-    public double Sum;
+    public DoubleSum Sum;
     public long N;
 }
 
@@ -261,7 +261,7 @@ internal sealed class LinearSumLongAggregator<TIn> : TypedLinearAggregator<TIn>
 /// <summary>
 /// <c>SUM</c> (<paramref name="avg"/> = false) or <c>AVG</c> over a DOUBLE accumulator.
 /// The float sum is not exact, so emptiness is judged by the integer weight only;
-/// the sum is persisted bit-exactly.
+/// the sum (<see cref="DoubleSum"/>) is persisted bit-exactly.
 /// </summary>
 internal sealed class LinearDoubleAggregator<TIn> : TypedLinearAggregator<TIn>
     where TIn : notnull
@@ -285,7 +285,7 @@ internal sealed class LinearDoubleAggregator<TIn> : TypedLinearAggregator<TIn>
         {
             var v = _arg(row);
             if (!v.HasValue) continue;
-            s.Sum += v.GetValueOrDefault() * w.Value;
+            s.Sum.Add(v.GetValueOrDefault(), w.Value);
             nExact += w.Value;
         }
 
@@ -295,7 +295,7 @@ internal sealed class LinearDoubleAggregator<TIn> : TypedLinearAggregator<TIn>
     public override void ResultInto(object state, object?[] results, int[] slots)
     {
         var s = (LinearDoubleCell)state;
-        results[slots[0]] = s.N == 0 ? null : _avg ? s.Sum / s.N : s.Sum;
+        results[slots[0]] = s.N == 0 ? null : _avg ? s.Sum.Value / s.N : s.Sum.Value;
     }
 
     public override bool IsZero(object state) => ((LinearDoubleCell)state).N == 0;
@@ -303,12 +303,12 @@ internal sealed class LinearDoubleAggregator<TIn> : TypedLinearAggregator<TIn>
     public override void Write(IBufferWriter<byte> writer, object state)
     {
         var s = (LinearDoubleCell)state;
-        LinearStateIo.WriteDouble(writer, s.Sum);
+        s.Sum.Write(writer);
         LinearStateIo.WriteInt64(writer, s.N);
     }
 
     public override object Read(ref ReadOnlySpan<byte> reader)
-        => new LinearDoubleCell { Sum = LinearStateIo.ReadDouble(ref reader), N = LinearStateIo.ReadInt64(ref reader) };
+        => new LinearDoubleCell { Sum = DoubleSum.Read(ref reader), N = LinearStateIo.ReadInt64(ref reader) };
 }
 
 internal sealed class LinearExactCell

@@ -96,8 +96,14 @@ public sealed record SnapshotManifest(
     /// neither recorded, a v8 snapshot cannot be told right from wrong, so it is refused in either
     /// layout, serial or parallel. A later change to results needs no bump of its own: the stamp covers it.
     /// </para>
+    /// <para>
+    /// v9 → v10: the DOUBLE sums of SUM, AVG, VAR and STDDEV (#209). A group's running total was 8 bytes and
+    /// is now a <c>DoubleSum</c>: the total, then the NaNs, infinities and huge values held beside it, if any.
+    /// A v9 total would be misread, and one that is NaN no longer says which rows made it so. Refused in
+    /// either layout, serial or parallel.
+    /// </para>
     /// </summary>
-    public const int CurrentSchemaVersion = 9;
+    public const int CurrentSchemaVersion = 10;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -125,6 +131,7 @@ public sealed record SnapshotManifest(
                          "matching row (#98), and for SELECT * beside a NOT IN, IN or EXISTS subquery (#99); a query compiled on its own no longer " +
                          "counts a row on which COUNT's argument fails, as in COUNT(i / z) (#102); and version 8 did not notice a changed predicate, projection or constant " +
                          "(docs/persistence.md, \"Format compatibility\"), so start the program from empty state",
+                    9 => "; its running sums of DOUBLEs may be stuck at NaN or an infinity whose row was deleted (#209), so start the program from empty state",
                     _ => FormatAge.Advice(SchemaVersion, CurrentSchemaVersion),
                 });
         }

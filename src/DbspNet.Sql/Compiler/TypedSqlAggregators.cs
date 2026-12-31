@@ -87,14 +87,6 @@ internal abstract class TypedSqlAggregator<TIn>
     public virtual void MergePersistedState(ref object? state, ReadOnlySpan<byte> blob)
         => throw new NotSupportedException(
             $"{GetType().Name} does not persist state; check CanPersistState first.");
-
-    private protected static void WriteDoubleLong(IBufferWriter<byte> writer, double d, long n)
-    {
-        var span = writer.GetSpan(16);
-        BitConverter.TryWriteBytes(span[..8], d);
-        BitConverter.TryWriteBytes(span.Slice(8, 8), n);
-        writer.Advance(16);
-    }
 }
 
 /// <summary>
@@ -197,42 +189,46 @@ internal sealed class TypedSumDoubleAggregator<TIn> : TypedSqlAggregator<TIn>
         _argExtract = argExtract;
     }
 
+    private sealed class SumState
+    {
+        public DoubleSum Sum;
+    }
+
     public override Type ResultClrType => typeof(double);
 
     public override object? Compute(IMultiset<TIn, Z64> rows)
     {
-        double sum = 0;
+        var sum = default(DoubleSum);
         foreach (var (row, w) in rows)
         {
-            sum += _argExtract(row) * w.Value;
+            sum.Add(_argExtract(row), w.Value);
         }
 
-        return sum;
+        return sum.Value;
     }
 
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
     {
-        var s = state is double prior ? prior : 0.0;
+        var s = state as SumState ?? new SumState();
         foreach (var (row, w) in delta)
         {
-            s += _argExtract(row) * w.Value;
+            s.Sum.Add(_argExtract(row), w.Value);
         }
 
         state = s;
-        return s;
+        return s.Sum.Value;
     }
 
     public override bool CanPersistState => true;
 
     public override void WriteState(IBufferWriter<byte> writer, object? state)
     {
-        var span = writer.GetSpan(8);
-        BitConverter.TryWriteBytes(span[..8], state is double d ? d : 0.0);
-        writer.Advance(8);
+        var s = state as SumState ?? new SumState();
+        s.Sum.Write(writer);
     }
 
     public override void MergePersistedState(ref object? state, ReadOnlySpan<byte> blob)
-        => state = BitConverter.ToDouble(blob[..8]);
+        => state = new SumState { Sum = DoubleSum.Read(ref blob) };
 }
 
 /// <summary>
@@ -360,7 +356,7 @@ internal sealed class TypedAvgDoubleAggregator<TIn> : TypedSqlAggregator<TIn>
 
     private sealed class AvgState
     {
-        public double Sum;
+        public DoubleSum Sum;
         public long Count;
     }
 
@@ -368,19 +364,19 @@ internal sealed class TypedAvgDoubleAggregator<TIn> : TypedSqlAggregator<TIn>
 
     public override object? Compute(IMultiset<TIn, Z64> rows)
     {
-        double sum = 0;
+        var sum = default(DoubleSum);
         long count = 0;
         Int128 countExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in rows)
         {
-            sum += _argExtract(row) * w.Value;
+            sum.Add(_argExtract(row), w.Value);
             countExact += w.Value;
         }
 
         count = checked((long)(count + countExact));
 
         // Guarded by the operator: empty group skips the aggregator.
-        return sum / count;
+        return sum.Value / count;
     }
 
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
@@ -389,14 +385,14 @@ internal sealed class TypedAvgDoubleAggregator<TIn> : TypedSqlAggregator<TIn>
         Int128 countExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in delta)
         {
-            s.Sum += _argExtract(row) * w.Value;
+            s.Sum.Add(_argExtract(row), w.Value);
             countExact += w.Value;
         }
 
         s.Count = checked((long)(s.Count + countExact));
 
         state = s;
-        return s.Sum / s.Count;
+        return s.Sum.Value / s.Count;
     }
 
     public override bool CanPersistState => true;
@@ -404,11 +400,12 @@ internal sealed class TypedAvgDoubleAggregator<TIn> : TypedSqlAggregator<TIn>
     public override void WriteState(IBufferWriter<byte> writer, object? state)
     {
         var s = state as AvgState ?? new AvgState();
-        WriteDoubleLong(writer, s.Sum, s.Count);
+        s.Sum.Write(writer);
+        LinearStateIo.WriteInt64(writer, s.Count);
     }
 
     public override void MergePersistedState(ref object? state, ReadOnlySpan<byte> blob)
-        => state = new AvgState { Sum = BitConverter.ToDouble(blob[..8]), Count = BitConverter.ToInt64(blob.Slice(8, 8)) };
+        => state = new AvgState { Sum = DoubleSum.Read(ref blob), Count = LinearStateIo.ReadInt64(ref blob) };
 }
 
 // ---- Nullable-arg variants (Phase N4) ----
@@ -548,7 +545,7 @@ internal sealed class TypedSumDoubleNullableAggregator<TIn> : TypedSqlAggregator
 
     private sealed class SumState
     {
-        public double Sum;
+        public DoubleSum Sum;
         public long DistinctNonNullRows;
     }
 
@@ -556,7 +553,7 @@ internal sealed class TypedSumDoubleNullableAggregator<TIn> : TypedSqlAggregator
 
     public override object? Compute(IMultiset<TIn, Z64> rows)
     {
-        double sum = 0;
+        var sum = default(DoubleSum);
         var any = false;
         long n = 0;
         Int128 nExact = 0; // #49: summed exactly, narrowed once
@@ -564,14 +561,14 @@ internal sealed class TypedSumDoubleNullableAggregator<TIn> : TypedSqlAggregator
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
-            sum += v.GetValueOrDefault() * w.Value;
+            sum.Add(v.GetValueOrDefault(), w.Value);
             any = true;
             nExact += w.Value;
         }
 
         n = checked((long)(n + nExact));
 
-        return SumPresence.Present(_summedWeight, any, n) ? (object)sum : null;
+        return SumPresence.Present(_summedWeight, any, n) ? (object)sum.Value : null;
     }
 
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
@@ -582,14 +579,14 @@ internal sealed class TypedSumDoubleNullableAggregator<TIn> : TypedSqlAggregator
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
-            s.Sum += v.GetValueOrDefault() * w.Value;
+            s.Sum.Add(v.GetValueOrDefault(), w.Value);
             SumPresence.Track(_summedWeight, ref s.DistinctNonNullRows, ref summed, row, w.Value, after);
         }
 
         SumPresence.Settle(ref s.DistinctNonNullRows, summed);
 
         state = s;
-        return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)s.Sum : null;
+        return SumPresence.Present(_summedWeight, s.DistinctNonNullRows) ? (object)s.Sum.Value : null;
     }
 
     public override bool CanPersistState => true;
@@ -597,14 +594,15 @@ internal sealed class TypedSumDoubleNullableAggregator<TIn> : TypedSqlAggregator
     public override void WriteState(IBufferWriter<byte> writer, object? state)
     {
         var s = state as SumState ?? new SumState();
-        WriteDoubleLong(writer, s.Sum, s.DistinctNonNullRows);
+        s.Sum.Write(writer);
+        LinearStateIo.WriteInt64(writer, s.DistinctNonNullRows);
     }
 
     public override void MergePersistedState(ref object? state, ReadOnlySpan<byte> blob)
         => state = new SumState
         {
-            Sum = BitConverter.ToDouble(blob[..8]),
-            DistinctNonNullRows = BitConverter.ToInt64(blob.Slice(8, 8)),
+            Sum = DoubleSum.Read(ref blob),
+            DistinctNonNullRows = LinearStateIo.ReadInt64(ref blob),
         };
 }
 
@@ -756,7 +754,7 @@ internal sealed class TypedAvgDoubleNullableAggregator<TIn> : TypedSqlAggregator
 
     private sealed class AvgState
     {
-        public double Sum;
+        public DoubleSum Sum;
         public long NonNullCount;
     }
 
@@ -764,20 +762,20 @@ internal sealed class TypedAvgDoubleNullableAggregator<TIn> : TypedSqlAggregator
 
     public override object? Compute(IMultiset<TIn, Z64> rows)
     {
-        double sum = 0;
+        var sum = default(DoubleSum);
         long count = 0;
         Int128 countExact = 0; // #49: summed exactly, narrowed once
         foreach (var (row, w) in rows)
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
-            sum += v.GetValueOrDefault() * w.Value;
+            sum.Add(v.GetValueOrDefault(), w.Value);
             countExact += w.Value;
         }
 
         count = checked((long)(count + countExact));
 
-        return count == 0 ? null : (object)(sum / count);
+        return count == 0 ? null : (object)(sum.Value / count);
     }
 
     public override object? Update(ref object? state, ZSet<TIn, Z64> delta, IMultiset<TIn, Z64> after)
@@ -788,14 +786,14 @@ internal sealed class TypedAvgDoubleNullableAggregator<TIn> : TypedSqlAggregator
         {
             var v = _argExtract(row);
             if (!v.HasValue) continue;
-            s.Sum += v.GetValueOrDefault() * w.Value;
+            s.Sum.Add(v.GetValueOrDefault(), w.Value);
             nonNullCountExact += w.Value;
         }
 
         s.NonNullCount = checked((long)(s.NonNullCount + nonNullCountExact));
 
         state = s;
-        return s.NonNullCount == 0 ? null : (object)(s.Sum / s.NonNullCount);
+        return s.NonNullCount == 0 ? null : (object)(s.Sum.Value / s.NonNullCount);
     }
 
     public override bool CanPersistState => true;
@@ -803,14 +801,15 @@ internal sealed class TypedAvgDoubleNullableAggregator<TIn> : TypedSqlAggregator
     public override void WriteState(IBufferWriter<byte> writer, object? state)
     {
         var s = state as AvgState ?? new AvgState();
-        WriteDoubleLong(writer, s.Sum, s.NonNullCount);
+        s.Sum.Write(writer);
+        LinearStateIo.WriteInt64(writer, s.NonNullCount);
     }
 
     public override void MergePersistedState(ref object? state, ReadOnlySpan<byte> blob)
         => state = new AvgState
         {
-            Sum = BitConverter.ToDouble(blob[..8]),
-            NonNullCount = BitConverter.ToInt64(blob.Slice(8, 8)),
+            Sum = DoubleSum.Read(ref blob),
+            NonNullCount = LinearStateIo.ReadInt64(ref blob),
         };
 }
 
