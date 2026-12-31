@@ -680,15 +680,16 @@ public class ClusterTests
 
     /// <summary>The groups fail together, whichever has the bad row, and each says why.</summary>
     [Theory]
-    [InlineData("0 1|2 3")]
-    [InlineData("0|1|2|3")]
-    [InlineData("3|0 1 2")]
-    public void AnOperatorThatFails_FailsTheTickInEveryGroup(string placement)
+    [InlineData("0 1|2 3", false)]
+    [InlineData("0|1|2|3", false)]
+    [InlineData("3|0 1 2", false)]
+    [InlineData("3|0 1 2", true)]
+    public void AnOperatorThatFails_FailsTheTickInEveryGroup(string placement, bool tcp)
     {
         for (var bad = 0; bad < 4; bad++)
         {
             using var cluster = new SimulatedCluster(
-                Placement(placement), (shape, _) => Compile(shape, "SELECT DISTINCT 100 / v AS q FROM t", "SELECT k, COUNT(*) AS n FROM t GROUP BY k"));
+                Placement(placement), (shape, _) => Compile(shape, "SELECT DISTINCT 100 / v AS q FROM t", "SELECT k, COUNT(*) AS n FROM t GROUP BY k"), control: Control(tcp));
             void Push(int n, bool zero) => cluster.Push(p =>
             {
                 p.Table("t").Push(Enumerable.Range(1, n).Select(i => (new object?[] { i, i }, 1L)));
@@ -707,7 +708,7 @@ public class ClusterTests
 
             var failures = Enumerable.Range(0, cluster.Programs.Count).Select(g => SimulatedCluster.Root(cluster.Failure(g)!)).ToArray();
             Assert.All(failures, f => Assert.Contains("divide by zero", f.Message, StringComparison.OrdinalIgnoreCase));
-            Assert.Single(failures, f => f.GetType() == e.GetType() && !f.Message.StartsWith("group ", StringComparison.Ordinal));
+            Assert.Single(failures, f => (tcp || f.GetType() == e.GetType()) && !f.Message.StartsWith("group ", StringComparison.Ordinal));
             Assert.All(cluster.Programs, p => Assert.NotNull(p.Circuit.Fault));
             Assert.Throws<DbspPoisonedException>(cluster.Step);
             var exchanges = cluster.Exchanges;
@@ -738,11 +739,18 @@ public class ClusterTests
         }
     });
 
+    /// <summary>How the groups reach the control side: over connections of its own, or by direct calls.</summary>
+    internal static ControlWiring Control(bool tcp) => new() { Tcp = tcp };
+
     // The verdict, without where each worker was.
     internal static string Verdict(SimulatedCluster cluster, Exception e)
     {
         var hang = Assert.IsType<DbspHangException>(e);
-        Assert.All(cluster.Programs, p => Assert.Same(hang, p.Circuit.Fault is AggregateException many ? Assert.Single(many.InnerExceptions) : p.Circuit.Fault));
+        Assert.All(cluster.Programs, p =>
+        {
+            var fault = p.Circuit.Fault is AggregateException many ? Assert.Single(many.InnerExceptions) : p.Circuit.Fault;
+            Assert.True(cluster.Server is null ? ReferenceEquals(hang, fault) : hang.Message == Assert.IsType<DbspHangException>(fault).Message, fault?.ToString());
+        });
         Assert.Equal(cluster.Placement.Workers, hang.Workers.Count);
         return hang.Message.Split('\n')[0];
     }
@@ -750,14 +758,16 @@ public class ClusterTests
     /// <summary>A message that never comes fails every group with the same exception, which says which one it was: the first or the
     /// last of its source, whether or not others are held back behind it.</summary>
     [Theory]
-    [InlineData("0|1", 0, 1, 0)]
-    [InlineData("0|1", 1, 0, 1)]
-    [InlineData("0 1|2", 1, 0, 2)]
-    [InlineData("0 1|2", 0, 1, 1)]
-    [InlineData("2|3|0 1", 0, 2, 2)]
-    public void AMessageThatIsLost_FailsEveryGroup_ByName(string placement, int from, int to, int position)
+    [InlineData("0|1", 0, 1, 0, false)]
+    [InlineData("0|1", 1, 0, 1, false)]
+    [InlineData("0 1|2", 1, 0, 2, false)]
+    [InlineData("0 1|2", 0, 1, 1, false)]
+    [InlineData("2|3|0 1", 0, 2, 2, false)]
+    [InlineData("0 1|2", 1, 0, 2, true)]
+    [InlineData("2|3|0 1", 0, 2, 2, true)]
+    public void AMessageThatIsLost_FailsEveryGroup_ByName(string placement, int from, int to, int position, bool tcp)
     {
-        using var cluster = new SimulatedCluster(Placement(placement), (shape, _) => Compile(shape, TwoViews));
+        using var cluster = new SimulatedCluster(Placement(placement), (shape, _) => Compile(shape, TwoViews), control: Control(tcp));
         PushBoth(cluster);
         cluster.Step();
         var source = cluster.Placement.WorkersOf(from)[^1];
@@ -782,10 +792,12 @@ public class ClusterTests
     }
 
     /// <summary>Whole links that carry nothing: nothing of a source came, so only the marker says that there was something.</summary>
-    [Fact]
-    public void ALinkThatLosesEverything_FailsEveryGroup()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ALinkThatLosesEverything_FailsEveryGroup(bool tcp)
     {
-        using var cluster = new SimulatedCluster(Placement("0|1"), (shape, _) => Compile(shape, TwoViews));
+        using var cluster = new SimulatedCluster(Placement("0|1"), (shape, _) => Compile(shape, TwoViews), control: Control(tcp));
         cluster.Network.Tamper = (_, _) => [];
         Assert.StartsWith("Tick 1 of the cluster hung: a message from group 0 to group 1 was lost: message 0 of worker 0 in exchange 0 (",
             Verdict(cluster, Record.Exception(cluster.Step)!), StringComparison.Ordinal);
@@ -793,12 +805,14 @@ public class ClusterTests
 
     /// <summary>A link that is slow, for however long, has lost nothing. Its messages here come only once a marker is behind them, and
     /// each marker is sent once.</summary>
-    [Fact]
-    public void ASlowLink_IsNotTakenForALoss()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ASlowLink_IsNotTakenForALoss(bool tcp)
     {
         using var whole = Compile(ExecutionShape.SingleProcess(3), TwoViews);
         using var cluster = new SimulatedCluster(Placement("0 1|2"), (shape, _) => Compile(shape, TwoViews),
-            network: new InMemoryNetwork(2, new NetworkFaults(5, Delayed: 100, Copied: 20)));
+            network: new InMemoryNetwork(2, new NetworkFaults(5, Delayed: 100, Copied: 20)), control: Control(tcp));
         cluster.Network.Quiet = _ => false;
         cluster.Poll = TimeSpan.FromMilliseconds(1);
         var asked = new HashSet<(int, int, long)>();
@@ -829,11 +843,12 @@ public class ClusterTests
 
     /// <summary>The groups take two exchanges in opposite orders. Neither can tell: each waits for the other.</summary>
     [Theory]
-    [InlineData("0|1")]
-    [InlineData("0 1|2 3")]
-    public void GroupsThatWaitForEachOther_AreADeadlock(string placement)
+    [InlineData("0|1", false)]
+    [InlineData("0 1|2 3", false)]
+    [InlineData("0 1|2 3", true)]
+    public void GroupsThatWaitForEachOther_AreADeadlock(string placement, bool tcp)
     {
-        using var cluster = new SimulatedCluster(Placement(placement), (shape, _) => Compile(shape, TwoViews));
+        using var cluster = new SimulatedCluster(Placement(placement), (shape, _) => Compile(shape, TwoViews), control: Control(tcp));
         foreach (var circuit in cluster.Programs[1].Circuit.Replicas)
         {
             var ops = (List<IOperator>)circuit.Operators;
@@ -991,11 +1006,13 @@ public class ClusterTests
     /// <summary>A group that is done with the tick fails while its peer still waits: it cannot send the marker it is asked for, or refuses a
     /// message. Its driver has finished, and the peer waits for a message that was lost; the tick fails with the group's reason.</summary>
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void AGroupThatFailsOnceItIsDone_FailsTheTick(bool marker)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void AGroupThatFailsOnceItIsDone_FailsTheTick(bool marker, bool tcp)
     {
-        using var cluster = new SimulatedCluster(Placement("0|1"), (shape, _) => Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"));
+        using var cluster = new SimulatedCluster(Placement("0|1"), (shape, _) => Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"), control: Control(tcp));
         cluster.Network.Tamper = (to, m) => to == 1 ? [] : [m];
         var done = false;
         cluster.AfterTick = group => done |= group == 0;
@@ -1014,7 +1031,7 @@ public class ClusterTests
         var e = Record.Exception(cluster.Step);
         Assert.Contains(marker ? "the link is down" : "a message of tick 2 was expected", e!.Message, StringComparison.Ordinal);
         Assert.Null(cluster.Failure(0));
-        Assert.All(cluster.Programs, p => Assert.Same(e, SimulatedCluster.Root(p.Circuit.Fault!)));
+        Assert.All(cluster.Programs, p => Assert.Contains(tcp ? "group 0 of the cluster failed: " : e.Message, tcp ? e.Message : p.Circuit.Fault!.ToString(), StringComparison.Ordinal));
     }
 
     /// <summary>A link that fails under a marker fails the circuit, not the control side.</summary>
@@ -1150,11 +1167,12 @@ public class ClusterTests
     /// rule sees, and the abort is what frees it.</summary>
     [Theory]
     [InlineData("crashed")]
-    [InlineData("deaf")]
+    [InlineData("deaf")] // it says so at once, so nobody asks
     public void ASenderToAGroupThatIsGone_IsFreedByTheAbort(string how)
     {
         using var cluster = new SimulatedCluster(Placement("0 1|2"), (shape, _) => Compile(shape, TwoViews), network: new InMemoryNetwork(2) { Capacity = 1 });
         cluster.Step();
+        cluster.CrashesUnnoticed = true; // until its own thread throws
         var asked = new List<(GroupState, bool)>();
         var times = 0;
         cluster.Asked = (reports, found) =>
@@ -1175,13 +1193,16 @@ public class ClusterTests
 
             var dead = how == "crashed" ? cluster.Crash(1) : null;
             gone.Set();
+            if (dead is null)
+            {
+                Assert.True(SpinWait.SpinUntil(() => cluster.Programs[0].Circuit.Fault is not null, HangGuard.Timeout));
+                return;
+            }
+
             Assert.True(SpinWait.SpinUntil(() => Interlocked.Read(ref cluster.Network.Blocked) > 0, HangGuard.Timeout));
             var before = Volatile.Read(ref times);
             Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref times) >= before + 2, HangGuard.Timeout)); // the second began after the link was full
-            if (dead is not null)
-            {
-                throw dead;
-            }
+            throw dead;
         };
         PushBoth(cluster);
         var e = Record.Exception(cluster.Step);
@@ -1194,7 +1215,7 @@ public class ClusterTests
             Assert.Contains("checksum", Assert.IsType<InvalidDataException>(e).Message, StringComparison.Ordinal);
         }
 
-        Assert.NotEmpty(asked);
+        Assert.Equal(how == "deaf", asked.Count < 2);
         Assert.All(asked, a => Assert.Equal((GroupState.Running, false), a));
         Assert.NotNull(cluster.Programs[0].Circuit.Fault);
     }
@@ -1290,16 +1311,21 @@ public class ClusterTests
     /// <summary>A group's process ends: before it runs a tick, as it sends a message, after it has run it, or between two. Every group fails, and a
     /// new cluster on the same network runs all the ticks again, whatever still comes of the first.</summary>
     [Theory]
-    [InlineData("before", "0 1|2")]
-    [InlineData("during", "0 1|2")]
-    [InlineData("during", "0|1|2")]
-    [InlineData("after", "0 1|2")]
-    [InlineData("between", "0|1|2")]
-    public void ACrash_FailsEveryGroup_AndTheNextClusterStartsOver(string when, string placement)
+    [InlineData("before", "0 1|2", false)]
+    [InlineData("during", "0 1|2", false)]
+    [InlineData("during", "0|1|2", false)]
+    [InlineData("after", "0 1|2", false)]
+    [InlineData("between", "0|1|2", false)]
+    [InlineData("before", "0 1|2", true)]
+    [InlineData("during", "0 1|2", true)]
+    [InlineData("during", "0|1|2", true)]
+    [InlineData("after", "0 1|2", true)]
+    [InlineData("between", "0|1|2", true)]
+    public void ACrash_FailsEveryGroup_AndTheNextClusterStartsOver(string when, string placement, bool tcp)
     {
         const int Dies = 1;
         var network = new InMemoryNetwork(Placement(placement).Groups, new NetworkFaults(9, Kept: 10));
-        using (var first = new SimulatedCluster(Placement(placement), (shape, _) => Compile(shape, PerKey), network: network, inbox: 0))
+        using (var first = new SimulatedCluster(Placement(placement), (shape, _) => Compile(shape, PerKey), network: network, inbox: 0, control: Control(tcp)))
         {
             void Run(int tick)
             {
@@ -1317,8 +1343,9 @@ public class ClusterTests
                 first.Crash(Dies);
             }
 
-            var e = Assert.IsType<GroupCrashedException>(Record.Exception(() => Run(2)));
-            Assert.Equal((Dies, 1L), (e.Group, network.Crashes));
+            var e = Record.Exception(() => Run(2));
+            Assert.Equal((Dies, 1L), (tcp ? Assert.IsType<GroupFailedException>(e).Group : Assert.IsType<GroupCrashedException>(e).Group, network.Crashes));
+            Assert.Contains(tcp ? "group 1 of the cluster failed: its process ended" : "crashed", e!.Message, StringComparison.Ordinal);
             Assert.All(first.Programs.Where((_, g) => g != Dies || when is "during" or "between"), p => Assert.NotNull(p.Circuit.Fault));
             Assert.ThrowsAny<Exception>(first.Step);
         }
@@ -1473,11 +1500,13 @@ public sealed class ClusterHangTests : IDisposable
 
     /// <summary>A worker leaves its step early. Its own group can tell, once every other group has sent all it will: it fails, and
     /// takes the others with it. They cannot tell, and wait.</summary>
-    [Fact]
-    public void AWorkerThatSkipsAnExchange_FailsEveryGroup_AsItsOwnGroupsDeadlock()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AWorkerThatSkipsAnExchange_FailsEveryGroup_AsItsOwnGroupsDeadlock(bool tcp)
     {
         using var cluster = new SimulatedCluster(
-            ClusterProgramTests.Placement("0 1|2 3"), (shape, _) => ClusterTests.Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"));
+            ClusterProgramTests.Placement("0 1|2 3"), (shape, _) => ClusterTests.Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"), control: ClusterTests.Control(tcp));
         cluster.Step();
         var circuit = cluster.Programs[0].Circuit.Replicas[1];
         StepFaults.Hook = (c, op, at) =>
@@ -1488,18 +1517,20 @@ public sealed class ClusterHangTests : IDisposable
             }
         };
         var e = Assert.ThrowsAny<Exception>(cluster.Step);
-        var hang = Assert.IsType<DbspHangException>(e is AggregateException many ? many.InnerExceptions[0] : e);
+        var hang = Assert.IsType<DbspHangException>(e is AggregateException many ? many.InnerExceptions[0] : tcp ? e.InnerException : e);
         Assert.StartsWith("The parallel step hung (W=2)", hang.Message, StringComparison.Ordinal); // not the cluster's rule
         Assert.All(cluster.Programs, p => Assert.NotNull(p.Circuit.Fault));
     }
 
     /// <summary>A worker alone in its group leaves its step early, and the group is done. What its peer sends it afterwards is of a finished tick:
     /// not lost, and yet the peer waits for ever.</summary>
-    [Fact]
-    public void AGroupThatIsDoneWithoutAnExchange_LeavesItsPeersInADeadlock()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AGroupThatIsDoneWithoutAnExchange_LeavesItsPeersInADeadlock(bool tcp)
     {
         using var cluster = new SimulatedCluster(
-            ClusterProgramTests.Placement("0|1"), (shape, _) => ClusterTests.Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"));
+            ClusterProgramTests.Placement("0|1"), (shape, _) => ClusterTests.Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"), control: ClusterTests.Control(tcp));
         cluster.Step();
         var circuits = cluster.Programs.Select(p => p.Circuit.Replicas[0]).ToArray();
         using var done = new ManualResetEventSlim();
@@ -1529,11 +1560,12 @@ public sealed class ClusterHangTests : IDisposable
     /// <summary>However often the groups are asked, and whatever their waits do meanwhile, the verdict is the same. Two links lose a message here,
     /// and a third is slow: which one is named may not depend on which was seen first.</summary>
     [Theory]
-    [InlineData(1, false)]
-    [InlineData(7, false)]
-    [InlineData(300, false)]
-    [InlineData(1, true)]
-    public void HowOftenTheGroupsAreAsked_DoesNotChangeTheVerdict(int poll, bool pressure)
+    [InlineData(1, false, false)]
+    [InlineData(7, false, false)]
+    [InlineData(300, false, false)]
+    [InlineData(1, true, false)]
+    [InlineData(1, false, true)]
+    public void HowOftenTheGroupsAreAsked_DoesNotChangeTheVerdict(int poll, bool pressure, bool tcp)
     {
         using var level = pressure ? MemoryPressure.Use(PressureLevel.High) : null;
         for (var i = 0; i < (poll == 1 ? 10 : 2); i++)
@@ -1541,7 +1573,7 @@ public sealed class ClusterHangTests : IDisposable
             using var cluster = new SimulatedCluster(
                 ClusterProgramTests.Placement("0|1|2"),
                 (shape, _) => ClusterTests.Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k", "SELECT w, COUNT(*) AS n FROM u GROUP BY w"),
-                network: new InMemoryNetwork(3, new NetworkFaults(i, Delayed: 50, Copied: 10)));
+                network: new InMemoryNetwork(3, new NetworkFaults(i, Delayed: 50, Copied: 10)), control: ClusterTests.Control(tcp));
             cluster.Poll = TimeSpan.FromMilliseconds(poll);
             cluster.Network.Tamper = (to, m) => (to, m.Source, m.Position) is (0, 2, 0) or (1, 2, 0) or (2, 1, 0) ? [] : [m];
             Assert.StartsWith("Tick 1 of the cluster hung: a message from group 1 to group 2 was lost: message 0 of worker 1 in exchange 0 (",

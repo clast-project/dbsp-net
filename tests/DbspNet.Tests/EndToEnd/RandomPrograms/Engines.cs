@@ -133,7 +133,7 @@ internal sealed class ClusterProgramEngine(SimulatedCluster cluster, Func<Simula
         _pushed.Clear();
         try
         {
-            cluster.Step();
+            Tick();
         }
         catch (Exception e) when (restart is not null && cluster.Incarnation == 1 && Injected(e))
         {
@@ -147,14 +147,29 @@ internal sealed class ClusterProgramEngine(SimulatedCluster cluster, Func<Simula
             foreach (var tick in _ticks)
             {
                 tick.ForEach(cluster.Push);
-                cluster.Step();
+                Tick();
             }
+        }
+    }
+
+    // One of the cluster's ticks. A group's error that came over a connection is only words: thrown is the one that the group has, if it reads the same.
+    private void Tick()
+    {
+        try
+        {
+            cluster.Step();
+        }
+        catch (GroupFailedException e) when (e.InnerException is RemoteFailureException said && cluster.Failure(e.Group) is { } own
+            && SimulatedCluster.Root(own) is var root && root.GetType().Name == said.Type && root.Message == said.Message)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(root);
         }
     }
 
     // The failure that the network's fault must lead to. Any other, or one in the next life, which has none, is a bug.
     private bool Injected(Exception e) => e switch
     {
+        GroupFailedException { InnerException.Message: var why } when why.StartsWith("its process ended", StringComparison.Ordinal) => Interlocked.Read(ref cluster.Network.Crashes) > 0,
         GroupCrashedException => Interlocked.Read(ref cluster.Network.Crashes) > 0,
         DbspHangException => Interlocked.Read(ref cluster.Network.Lost) > 0 && e.Message.Contains(" was lost: ", StringComparison.Ordinal),
         _ => false,

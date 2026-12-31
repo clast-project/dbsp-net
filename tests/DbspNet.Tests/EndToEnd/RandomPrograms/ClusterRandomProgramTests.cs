@@ -17,6 +17,9 @@ internal sealed record ClusterRun(ClusterPlacement Placement, Func<long, int, in
 {
     /// <summary>Real connections, instead of <see cref="Network"/>; null: none. Made for each run.</summary>
     public Func<TcpNetwork>? Tcp { get; init; }
+
+    /// <summary>The groups reach their control side over connections too.</summary>
+    public bool ControlOverTcp { get; init; }
 }
 
 /// <summary>
@@ -24,7 +27,7 @@ internal sealed record ClusterRun(ClusterPlacement Placement, Func<long, int, in
 /// which must equal the batch oracle, after every tick (<see cref="ProgramOracle"/>). The seed picks the worker count, which
 /// workers share a group, for half of the programs an order of its own in which each worker hears its sources, and for half a
 /// network that delays messages and delivers some twice. For half the links hold only a few messages, and for three in four the groups have
-/// little or no room for what they receive. The nightly runs a quarter as many programs as of the plain oracle.
+/// little or no room for what they receive. Every other seed's control side is reached over connections, up to a limit. The nightly runs a quarter as many programs as of the plain oracle.
 /// </summary>
 [Trait("Category", "RandomPrograms")]
 public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
@@ -74,7 +77,7 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
         Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) }, i =>
         {
             var seed = baseSeed + i;
-            var cluster = Cluster(seed, family, tcp);
+            var cluster = Cluster(seed, family, tcp, i);
             InMemoryNetwork? network = null;
             TcpNetwork? connections = null;
             var run = cluster with
@@ -87,6 +90,7 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
                 var o = ProgramOracle.Run(Program(seed), cluster.Placement.Workers, cluster: run);
                 coverage.Record(o);
                 coverage.Add($"groups: {cluster.Placement.Groups}");
+                coverage.Add("control over TCP", cluster.ControlOverTcp ? 1 : 0);
                 coverage.Add("frames through a file", (int)(network?.Spilled ?? 0));
                 coverage.Add("sends that met a full link", (int)((network?.Blocked ?? 0) + (connections?.Waits ?? 0)));
                 coverage.Add("messages over TCP", (int)(connections?.Messages ?? 0));
@@ -119,10 +123,10 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
         }
 
         var (first, message) = failures.OrderBy(x => x.Seed).First();
-        var failing = Cluster(first, family, tcp);
+        var failing = Cluster(first, family, tcp, first - baseSeed);
         var shrunk = ProgramOracle.Shrink(Program(first), p => ProgramOracle.Run(p, failing.Placement.Workers, cluster: failing).Diverged);
         Assert.Fail(
-            $"random program seed {first} ({family}, signed: {signedStream}, groups {failing.Placement}) diverged; "
+            $"random program seed {first} ({family}, signed: {signedStream}, groups {failing.Placement}{(failing.ControlOverTcp ? ", control over TCP" : "")}) diverged; "
             + $"{failures.Count} of {count} programs failed (seeds {string.Join(", ", failures.Select(x => x.Seed).Order().Take(10))}).\n"
             + $"Replay: DBSPNET_RANDOM_SEED={first} DBSPNET_RANDOM_PROGRAMS=1 dotnet test tests/DbspNet.Tests "
             + $"--filter \"FullyQualifiedName~{(tcp ? nameof(AClusterOverTcpEqualsTheSerialProgram) : nameof(AClusterEqualsTheSerialProgram))}\"\n"
@@ -144,10 +148,13 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
         Assert.InRange(clusters.Count(c => c.Network().Faults?.Fatal > 0), 8, 40);
         Assert.InRange(clusters.Count(c => c.Network().Capacity is not null), 60, 140);
         Assert.InRange(clusters.Count(c => c.Inbox is 0), 25, 75);
+        Assert.Contains(clusters, c => c.ControlOverTcp && c.Network().Faults?.Lost > 0);
+        Assert.Contains(clusters, c => c.ControlOverTcp && c.Network().Faults?.Fatal > 0);
         Assert.InRange(clusters.Count(c => c.Inbox is > 0), 60, 140);
     }
 
-    private static ClusterRun Cluster(long seed, string family, bool tcp = false)
+    // The number of the run is only for the limit on ports.
+    private static ClusterRun Cluster(long seed, string family, bool tcp = false, long number = 0)
     {
         var workers = RandomProgramTests.Workers(seed);
         var mixed = unchecked((int)(family.Aggregate(seed * 31, static (h, c) => (h * 31) + c) >> 3)); // the same in every process
@@ -172,6 +179,7 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
             new ClusterPlacement(groups), order, () => new InMemoryNetwork(groups.Length, faulty && !tcp ? faults : null) { Capacity = capacity }, inbox)
         {
             Tcp = tcp ? () => new TcpNetwork(groups.Length) { Tight = faulty } : null,
+            ControlOverTcp = seed % 2 == 0 && number < MostOverTcp,
         };
     }
 }

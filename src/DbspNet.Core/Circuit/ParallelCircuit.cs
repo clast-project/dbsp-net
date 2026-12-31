@@ -534,7 +534,16 @@ public sealed class ParallelCircuit : IDisposable
             Interlocked.CompareExchange(ref _fault, reason, null);
             _abort.Cancel();
         }
+
+        Aborted?.Invoke(reason);
     }
+
+    /// <summary>Called once the circuit is aborted, with the reason, on the thread that did it: for a group of a cluster, whose control side must hear of
+    /// what failed it outside a tick. Null: nobody is told.</summary>
+    internal Action<Exception>? Aborted { get; set; }
+
+    /// <summary>The oldest disk call of this group's inbox that has not returned (<see cref="DiskCalls"/>). From any thread.</summary>
+    internal DiskWait? DiskWait => Group.Disk.Oldest();
 
     /// <summary>Where this group of a cluster is in <paramref name="tick"/>, which it was told to run (<see cref="ClusterWatch"/>). For the
     /// control side, from any thread, while the circuit is not being disposed.</summary>

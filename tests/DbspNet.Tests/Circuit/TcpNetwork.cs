@@ -34,6 +34,18 @@ internal sealed class TcpNetwork(int groups) : IDisposable
 
     public Relay Between(int low, int high) => _relays[(low, high)];
 
+    /// <summary>Every relayed connection of a group closes without a goodbye, as when its process ends.</summary>
+    public void CutAll(int group)
+    {
+        foreach (var (pair, relay) in _relays)
+        {
+            if (pair.Low == group || pair.High == group)
+            {
+                relay.Cut();
+            }
+        }
+    }
+
     public long NextIncarnation() => ++_incarnation;
 
     public TcpGroupTransport Listen(int group, long incarnation)
