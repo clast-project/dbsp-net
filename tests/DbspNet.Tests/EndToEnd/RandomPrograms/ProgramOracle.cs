@@ -594,6 +594,7 @@ internal static class ProgramOracle
 
         whole!.Dispose();
         var network = run.Network();
+        var tcp = run.Tcp?.Invoke();
         try
         {
             SimulatedCluster Life() => new(
@@ -603,7 +604,8 @@ internal static class ProgramOracle
                     : throw new InvalidOperationException("the program compiles in one process and not in a group"),
                 run.Order,
                 network,
-                run.Inbox);
+                run.Inbox,
+                tcp);
             var engine = new ClusterProgramEngine(Life(), network.Faults is null ? null : Life);
             engines.Add(engine);
             pairs.Add((engine, serial));

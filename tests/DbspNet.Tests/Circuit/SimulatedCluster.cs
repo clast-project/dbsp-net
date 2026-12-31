@@ -538,15 +538,17 @@ internal sealed class SimulatedCluster : IDisposable
     /// <param name="order">See <see cref="GroupExchanges.SourceOrder"/>.</param>
     /// <param name="network">One that an earlier cluster used makes this one its next life. Null: a network of its own.</param>
     /// <param name="inbox">See <see cref="GroupExchanges.InboxBudget"/>. Null: the setting's.</param>
+    /// <param name="tcp">Real connections, instead of <paramref name="network"/>.</param>
     public SimulatedCluster(
         ClusterPlacement placement, Func<ExecutionShape, int, ParallelCompiledProgram> compile, Func<long, int, int, int[]>? order = null,
-        InMemoryNetwork? network = null, long? inbox = null)
+        InMemoryNetwork? network = null, long? inbox = null, TcpNetwork? tcp = null)
     {
         Placement = placement;
+        Tcp = tcp;
         Network = network ?? new InMemoryNetwork(placement.Groups);
         Exchanges = new GroupExchanges[placement.Groups];
-        Incarnation = Network.NextIncarnation();
-        _ends = new InMemoryNetwork.Endpoint[placement.Groups];
+        Incarnation = tcp?.NextIncarnation() ?? Network.NextIncarnation();
+        _ends = new InMemoryNetwork.Endpoint[tcp is null ? placement.Groups : 0];
         Network.Quiet = null;
         var programs = new List<ParallelCompiledProgram>();
         try
@@ -555,7 +557,8 @@ internal sealed class SimulatedCluster : IDisposable
             {
                 var group = g;
                 programs.Add(compile(
-                    placement.Shape(g, () => Exchanges[group] = new GroupExchanges(placement, group, _ends[group] = Network.Connect(group, Incarnation))
+                    placement.Shape(g, () => Exchanges[group] = new GroupExchanges(
+                        placement, group, tcp is null ? _ends[group] = Network.Connect(group, Incarnation) : tcp.Listen(group, Incarnation))
                     {
                         SourceOrder = order,
                         InboxBudget = inbox ?? GroupExchanges.DefaultInboxBudget,
@@ -567,6 +570,7 @@ internal sealed class SimulatedCluster : IDisposable
 
             Programs = programs;
             var signatures = programs.Select(p => p.Circuit.Signature()).ToArray();
+            tcp?.Connect();
             foreach (var p in programs)
             {
                 p.Circuit.Admit(signatures);
@@ -586,6 +590,9 @@ internal sealed class SimulatedCluster : IDisposable
     public ClusterPlacement Placement { get; }
 
     public InMemoryNetwork Network { get; }
+
+    /// <summary>The connections, if it is these that join the groups: then nothing crosses <see cref="Network"/>.</summary>
+    public TcpNetwork? Tcp { get; }
 
     /// <summary>Which life of the cluster this is, on its network.</summary>
     public long Incarnation { get; }
@@ -817,6 +824,7 @@ internal sealed class SimulatedCluster : IDisposable
     public void AssertNoFrameHeld()
     {
         Assert.Equal(0, Network.Queued);
+        Tcp?.AssertNothingHeld();
         Assert.All(Exchanges, e => Assert.Equal((0, 0, 0), (e.HeldFrames, e.Inbox.Bytes, e.Inbox.FileBytes)));
         Assert.Empty(Files);
     }
@@ -840,6 +848,7 @@ internal sealed class SimulatedCluster : IDisposable
         }
 
         Assert.All(_ends, e => Assert.Equal(0, e.Left));
+        Tcp?.AssertNothingHeld();
         Assert.All(Exchanges, e => Assert.Equal((0, 0, 0), (e.HeldFrames, e.Inbox.Bytes, e.Inbox.FileBytes)));
         Assert.All(Exchanges, e => Assert.InRange(e.Inbox.MostBytes, 0, e.InboxBudget));
         Assert.Empty(Files);

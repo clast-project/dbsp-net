@@ -116,6 +116,7 @@ internal interface IGroupTransport : IDisposable
     void SendMarker(int group, in GroupMessage marker, ReadOnlyMemory<byte> bytes);
 
     /// <summary>The next message for this group, waiting for one; false once this end is disposed. One thread calls it. The
-    /// frame belongs to the caller.</summary>
+    /// frame belongs to the caller. It throws when the link to a group failed, and a <see cref="GroupLeftException"/>, once, when a group
+    /// closed its end in good order: after that one it can be called again.</summary>
     bool Receive(out GroupMessage message, out ExchangeFrame frame);
 }

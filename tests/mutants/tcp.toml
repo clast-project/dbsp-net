@@ -1,0 +1,344 @@
+# Mutants over the connections between groups (scripts/ci/run_mutants.py; docs/design-distributed.md, D3, D5, D10 and "Groups over TCP"): what a full
+# link holds up, what a broken one says and to whom, how a group leaves, what disposal lets go of, who may join, and where from.
+
+[[mutant]]
+id      = "tcp-send-never-waits"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''if (mayWait)'''
+replace = '''if (mayWait && Environment.ProcessorCount == 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-marker-waits"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''mayWait: false, CancellationToken.None'''
+replace = '''mayWait: true, CancellationToken.None'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-abort-does-not-wake"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''        Monitor.PulseAll(q);
+'''
+replace = '''        _ = q;
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-aborted-send-is-queued"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''abort.ThrowIfCancellationRequested();'''
+replace = '''_ = abort;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-waiting-unbounded"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''from.Waiting > 0 && from.Waiting + (long)bytes > WaitingBytes'''
+replace = '''from.Waiting + (long)bytes < 0'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-taken-messages-still-count"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''next.From.Waiting -= frame.Memory.Length;'''
+replace = '''next.From.Waiting -= 0;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-written-bytes-still-count"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''_queued -= length;'''
+replace = '''_queued -= 0;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-length-unchecked"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''length < 0 || BinaryPrimitives.ReadInt32LittleEndian(envelope[4..]) != ~length'''
+replace = '''length < 0'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-close-is-a-goodbye"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''Broken(end > 0 ? "closed in the middle of a message" : "closed without a goodbye", null);'''
+replace = '''Fail(new GroupLeftException(_peer, "left"));'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-goodbye-unreported"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''Fail(new GroupLeftException(_peer, $"group {_peer} has left group {_owner._group}'s cluster"));'''
+replace = '''_ = _peer;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-goodbye-with-messages-left"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''if (_queued == 0 && _failure is null)'''
+replace = '''if (_failure is null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "equivalent"
+reason  = "a link with something left has a writer that is blocked, so the poll finds no room for a goodbye either; the check is for the moment in which that changes"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-goodbye-does-not-wait"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''while (_queued > 0 && _failure is null && _writer.IsAlive && !limit.Over)'''
+replace = '''while (_queued < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-failure-kept-from-senders"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''if (_failure is { } failure)
+                    {
+                        throw'''
+replace = '''if (_failure is { } failure && _queued < 0)
+                    {
+                        throw'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-failure-kept-from-receiver"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''_owner.Fail(this, failure);'''
+replace = '''_ = failure;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-queue-not-returned"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''                foreach (var (buffer, _) in _queue)
+                {
+                    _owner.Return(buffer);
+                }
+'''
+replace = '''                _ = _queue.Count;
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-arrived-not-returned"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''                if (frame is not null)
+                {
+                    frame.Dispose();
+                    Interlocked.Decrement(ref _held);
+                }'''
+replace = '''                _ = frame;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-magic-unchecked"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''BinaryPrimitives.ReadUInt32LittleEndian(hello) == HelloMagic'''
+replace = '''BinaryPrimitives.ReadUInt32LittleEndian(hello) >= 0'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-version-unchecked"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''BinaryPrimitives.ReadUInt32LittleEndian(hello[4..]) == Version'''
+replace = '''BinaryPrimitives.ReadUInt32LittleEndian(hello[4..]) >= Version'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-lower-group-may-dial"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''from > _group && from < _links.Length'''
+replace = '''from >= _group && from < _links.Length'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-group-unbounded"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''from > _group && from < _links.Length'''
+replace = '''from > _group && from <= _links.Length'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-wanted-group-unchecked"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''BinaryPrimitives.ReadInt32LittleEndian(hello[12..]) == _group'''
+replace = '''BinaryPrimitives.ReadInt32LittleEndian(hello[12..]) >= _group'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-older-incarnation-joins"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''BinaryPrimitives.ReadInt64LittleEndian(hello[16..]) == Incarnation'''
+replace = '''BinaryPrimitives.ReadInt64LittleEndian(hello[16..]) <= Incarnation'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-newer-incarnation-joins"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''BinaryPrimitives.ReadInt64LittleEndian(hello[16..]) == Incarnation'''
+replace = '''BinaryPrimitives.ReadInt64LittleEndian(hello[16..]) >= Incarnation'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-dialer-unproven"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''CryptographicOperations.FixedTimeEquals(proof, Proof(DialerProof, hello, nonce)) && Join(from, socket)'''
+replace = '''proof.Length == MacBytes && Join(from, socket)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-proofs-alike"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''"dbspnet group: connects"u8'''
+replace = '''"dbspnet group: accepts"u8'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-listener-unproven"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''if (!CryptographicOperations.FixedTimeEquals(answer[NonceBytes..], Proof(ListenerProof, hello, nonce)))'''
+replace = '''if (answer.Length == 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-one-stranger-at-a-time"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''                thread.Start();
+            }
+        }
+        finally'''
+replace = '''                thread.Start();
+                thread.Join();
+            }
+        }
+        finally'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-port-stays-open"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''        Accept(limit);
+        _listener.Dispose();
+'''
+replace = '''        Accept(limit);
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-listens-anywhere"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''RequireLoopback(address, "listen at");'''
+replace = '''_ = address;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-connects-anywhere"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''RequireLoopback(address.Address, "connect to");'''
+replace = '''_ = address;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-dispose-leaves-a-dial"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''Close(dialing); // ends its handshake'''
+replace = '''_ = dialing;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "group-leaves-in-a-tick"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''when (_refused is not null || !_inTick)'''
+replace = '''when (_refused is not null || _tick > 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "group-may-never-leave"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''when (_refused is not null || !_inTick)'''
+replace = '''when (_refused is not null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "group-tick-never-ends"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''            _inTick = false;
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-short-secret"
+file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+find    = '''if (secret.Length < SecretBytes)'''
+replace = '''if (secret.Length < SecretBytes - 1)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
+expect  = "killed"
+timeout = 90

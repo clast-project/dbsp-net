@@ -114,12 +114,29 @@ public class ClusterProgramTests
         Compare(Layout.Default, "0 1|2 3", network);
     }
 
-    private static void Compare(Layout layout, string groups, InMemoryNetwork? network, long? inbox = null)
+    /// <summary>The same over real connections, on one machine and in one process: with the shipped sizes, and with a queue, a waiting room and an
+    /// inbox that have no room, over connections with small buffers, so every sender and reader waits.</summary>
+    [Theory]
+    [InlineData(Layout.Default, "0 1|2 3", false)]
+    [InlineData(Layout.Default, "0|1|2|3", true)]
+    [InlineData(Layout.Broadcast, "3|0 1 2", false)]
+    [InlineData(Layout.FusedJoins, "1 3|0 2", true)]
+    [InlineData(Layout.Spilled, "0|1", true)]
+    [InlineData(Layout.Default, "1|0 2", false)]
+    public void OverTcp_EveryTickIsWhatOneCircuitGives(Layout layout, string groups, bool tight)
+    {
+        using var tcp = new TcpNetwork(Placement(groups).Groups) { Tight = tight };
+        Compare(layout, groups, network: null, inbox: tight ? 0 : null, tcp);
+        Assert.True(tcp.Bytes > 0);
+        Assert.Equal(tight, tcp.Waits > 0);
+    }
+
+    private static void Compare(Layout layout, string groups, InMemoryNetwork? network, long? inbox = null, TcpNetwork? tcp = null)
     {
         using var spill = CodecExchangeProgramTests.Spill(layout);
         var placement = Placement(groups);
         using var whole = CodecExchangeProgramTests.Compile(layout, ExecutionShape.SingleProcess(placement.Workers));
-        using var cluster = new SimulatedCluster(placement, (shape, _) => CodecExchangeProgramTests.Compile(layout, shape), network: network, inbox: inbox);
+        using var cluster = new SimulatedCluster(placement, (shape, _) => CodecExchangeProgramTests.Compile(layout, shape), network: network, inbox: inbox, tcp: tcp);
         for (var tick = 0; tick < Ticks; tick++)
         {
             Step(whole, cluster, tick);
@@ -147,8 +164,8 @@ public class ClusterProgramTests
         Assert.All(Views, v => Assert.False(cluster.CurrentView(v).IsEmpty, $"{v} is empty: the test exercises nothing"));
 
         // One group has nobody to send to.
-        Assert.Equal(placement.Groups > 1, cluster.Network.Messages > 0);
-        if (layout == Layout.Broadcast)
+        Assert.Equal(placement.Groups > 1, (tcp?.Messages ?? cluster.Network.Messages) > 0);
+        if (layout == Layout.Broadcast && tcp is null)
         {
             Assert.True(cluster.Network.Broadcasts > 0);
         }

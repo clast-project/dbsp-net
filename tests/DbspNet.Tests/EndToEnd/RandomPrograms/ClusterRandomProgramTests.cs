@@ -13,7 +13,11 @@ namespace DbspNet.Tests.EndToEnd.RandomPrograms;
 /// <param name="Order">The order in which a worker hears its sources, given the tick, the exchange and the worker; null: ascending.</param>
 /// <param name="Network">Made for each run, so that the same faults come again.</param>
 /// <param name="Inbox">The bytes that a group holds of what it received; null: the setting's.</param>
-internal sealed record ClusterRun(ClusterPlacement Placement, Func<long, int, int, int[]>? Order, Func<InMemoryNetwork> Network, long? Inbox);
+internal sealed record ClusterRun(ClusterPlacement Placement, Func<long, int, int, int[]>? Order, Func<InMemoryNetwork> Network, long? Inbox)
+{
+    /// <summary>Real connections, instead of <see cref="Network"/>; null: none. Made for each run.</summary>
+    public Func<TcpNetwork>? Tcp { get; init; }
+}
 
 /// <summary>
 /// The random programs in the groups of a simulated cluster (docs/design-distributed.md, D14): each must equal the serial program,
@@ -41,12 +45,21 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
 
     [Theory]
     [MemberData(nameof(Families))]
-    public void AClusterEqualsTheSerialProgram(string family, bool signedStream)
+    public void AClusterEqualsTheSerialProgram(string family, bool signedStream) => Run(family, signedStream, tcp: false);
+
+    /// <summary>The same programs, placements, orders and inboxes over real connections, in one process. No faults: TCP has none of those. A third as many programs, and
+    /// for half of them every queue is as short as it can be.</summary>
+    [Theory]
+    [MemberData(nameof(Families))]
+    public void AClusterOverTcpEqualsTheSerialProgram(string family, bool signedStream) => Run(family, signedStream, tcp: true);
+
+    private void Run(string family, bool signedStream, bool tcp)
     {
         var f = TypeFamily.ByName(family);
         var ingest = TypeFamily.Ingest.Contains(f);
         var settings = DbspNetSettings.Current;
         var count = settings.RandomPrograms is { } n ? Math.Max(1, n / 4) : PrPrograms;
+        count = tcp ? (count + 2) / 3 : count;
         var baseSeed = settings.RandomSeed ?? RandomProgramTests.PrSeed;
         var coverage = new Coverage();
         var failures = new ConcurrentBag<(long Seed, string Message)>();
@@ -58,16 +71,22 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
         Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) }, i =>
         {
             var seed = baseSeed + i;
-            var cluster = Cluster(seed, family);
+            var cluster = Cluster(seed, family, tcp);
             InMemoryNetwork? network = null;
-            var run = cluster with { Network = () => network = cluster.Network() };
+            TcpNetwork? connections = null;
+            var run = cluster with
+            {
+                Network = () => network = cluster.Network(),
+                Tcp = cluster.Tcp is { } make ? () => connections = make() : null,
+            };
             try
             {
                 var o = ProgramOracle.Run(Program(seed), cluster.Placement.Workers, cluster: run);
                 coverage.Record(o);
                 coverage.Add($"groups: {cluster.Placement.Groups}");
                 coverage.Add("frames through a file", (int)(network?.Spilled ?? 0));
-                coverage.Add("sends that met a full link", (int)(network?.Blocked ?? 0));
+                coverage.Add("sends that met a full link", (int)((network?.Blocked ?? 0) + (connections?.Waits ?? 0)));
+                coverage.Add("messages over TCP", (int)(connections?.Messages ?? 0));
                 if (network is { Faults: not null, Met: var met })
                 {
                     coverage.Add("messages held back", (int)met.HeldBack);
@@ -89,7 +108,7 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
             }
         });
 
-        output.WriteLine($"{family} (signed: {signedStream}, cluster): {count} programs from seed {baseSeed} in {sw.Elapsed.TotalSeconds:F1} s");
+        output.WriteLine($"{family} (signed: {signedStream}, cluster{(tcp ? " over TCP" : "")}): {count} programs from seed {baseSeed} in {sw.Elapsed.TotalSeconds:F1} s");
         output.WriteLine(coverage.ToString());
         if (failures.IsEmpty)
         {
@@ -97,13 +116,13 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
         }
 
         var (first, message) = failures.OrderBy(x => x.Seed).First();
-        var failing = Cluster(first, family);
+        var failing = Cluster(first, family, tcp);
         var shrunk = ProgramOracle.Shrink(Program(first), p => ProgramOracle.Run(p, failing.Placement.Workers, cluster: failing).Diverged);
         Assert.Fail(
             $"random program seed {first} ({family}, signed: {signedStream}, groups {failing.Placement}) diverged; "
             + $"{failures.Count} of {count} programs failed (seeds {string.Join(", ", failures.Select(x => x.Seed).Order().Take(10))}).\n"
             + $"Replay: DBSPNET_RANDOM_SEED={first} DBSPNET_RANDOM_PROGRAMS=1 dotnet test tests/DbspNet.Tests "
-            + $"--filter \"FullyQualifiedName~{nameof(ClusterRandomProgramTests)}\"\n"
+            + $"--filter \"FullyQualifiedName~{(tcp ? nameof(AClusterOverTcpEqualsTheSerialProgram) : nameof(AClusterEqualsTheSerialProgram))}\"\n"
             + message + "\nShrunk program:\n" + shrunk.Describe());
     }
 
@@ -125,7 +144,7 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
         Assert.InRange(clusters.Count(c => c.Inbox is > 0), 60, 140);
     }
 
-    private static ClusterRun Cluster(long seed, string family)
+    private static ClusterRun Cluster(long seed, string family, bool tcp = false)
     {
         var workers = RandomProgramTests.Workers(seed);
         var mixed = unchecked((int)(family.Aggregate(seed * 31, static (h, c) => (h * 31) + c) >> 3)); // the same in every process
@@ -147,6 +166,9 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
         int? capacity = rng.Next(2) == 0 ? 1 + rng.Next(6) : null;
         long? inbox = rng.Next(4) switch { 0 => 0, 1 => 256, 2 => 4096, _ => null };
         return new ClusterRun(
-            new ClusterPlacement(groups), order, () => new InMemoryNetwork(groups.Length, faulty ? faults : null) { Capacity = capacity }, inbox);
+            new ClusterPlacement(groups), order, () => new InMemoryNetwork(groups.Length, faulty && !tcp ? faults : null) { Capacity = capacity }, inbox)
+        {
+            Tcp = tcp ? () => new TcpNetwork(groups.Length) { Tight = faulty } : null,
+        };
     }
 }
