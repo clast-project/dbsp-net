@@ -106,6 +106,12 @@ public class RankTopKTests
             "SELECT k FROM d WHERE EXISTS (SELECT 1 FROM (SELECT p, v, RANK() OVER (PARTITION BY p ORDER BY o) AS r FROM t) AS q " +
             "WHERE q.p = d.k AND q.r = 3)", 0, 1, true),
 
+        // A rank nobody reads is gone, under a filter, a join or a cut (#231 review).
+        ("derived_unread",
+            "SELECT p, v FROM (SELECT p, v, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o) AS r FROM t) AS q WHERE v > 0", 0, 1, true),
+        ("joined_unread",
+            "SELECT d.name, q.v FROM (SELECT p, v, RANK() OVER (ORDER BY o) AS r FROM t) AS q INNER JOIN d ON q.p = d.k", 0, 1, true),
+
         // The rank read beside the filter in the query over the derived table: by star, by name, in an
         // expression, a residual, a GROUP BY, a window, under a semi-join (#106). The resolver forms these
         // TOP-Ks, so the batch oracle reads each as the same query over a CTE, which ranks every row.
@@ -378,7 +384,8 @@ public class RankTopKTests
                 (v.RanksOn, v.RanksOff) == (Count(on.Circuit, v.Name, "PartitionedRankOp"), Count(off.Circuit, v.Name, "PartitionedRankOp")),
                 $"{v.Name}: ranks on/off = {Count(on.Circuit, v.Name, "PartitionedRankOp")}/{Count(off.Circuit, v.Name, "PartitionedRankOp")}, " +
                 $"expected {v.RanksOn}/{v.RanksOff}");
-            var rewritten = v.RanksOn < v.RanksOff && !v.Name.StartsWith("outer_", StringComparison.Ordinal);
+            var rewritten = v.RanksOn < v.RanksOff && !v.Name.StartsWith("outer_", StringComparison.Ordinal)
+                && !v.Name.EndsWith("_unread", StringComparison.Ordinal);
             var topKsOff = Count(off.Circuit, v.Name, "PartitionedTopK");
             Assert.Equal(topKsOff + (rewritten ? 1 : 0), Count(on.Circuit, v.Name, "PartitionedTopK"));
             if (v.Name.StartsWith("outer_", StringComparison.Ordinal))
@@ -417,6 +424,57 @@ public class RankTopKTests
             q.Step();
             Assert.Equal(expected, string.Join(" ", q.Current.Select(r => $"{r.Key[0]}").Order(StringComparer.Ordinal)));
         }
+    }
+
+    private static CompiledQuery Optimized(string query)
+    {
+        var resolver = new Resolver(new Catalog());
+        resolver.Resolve(Parser.ParseStatement("CREATE TABLE w (o INT NOT NULL)"));
+        var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
+        return PlanToCircuit.Compile(PlanOptimizer.Optimize(plan));
+    }
+
+    // The copies of a row are one output row, not a numbered one each, added up again.
+    [Fact]
+    public void An_unread_rank_does_not_number_the_copies_of_a_row()
+    {
+        var q = Optimized("SELECT o FROM (SELECT o, ROW_NUMBER() OVER (ORDER BY o) AS rn FROM w) AS q");
+        Assert.DoesNotContain(q.Circuit.Operators, o => o.GetType().Name.StartsWith("PartitionedRankOp", StringComparison.Ordinal));
+        q.Table("w").Push([([1], 1000L)]);
+        q.Step();
+        Assert.Equal(1000L, Assert.Single(q.Current).Value.Value);
+    }
+
+    // A rank leaves out rows of negative weight, which only DBSPNET_SIGNED_INPUTS admits: there it stays, read or not.
+    [Fact]
+    public void An_unread_rank_stays_where_weights_may_be_negative()
+    {
+        SignedInputsMode.Enabled = true;
+        try
+        {
+            var q = Optimized("SELECT o FROM (SELECT o, RANK() OVER (ORDER BY o) AS rn FROM w) AS q");
+            q.Table("w").Push([([1], 1L), ([2], -1L)]);
+            q.Step();
+            Assert.Equal(1, Assert.Single(q.Current).Key[0]);
+        }
+        finally
+        {
+            SignedInputsMode.Reset();
+        }
+    }
+
+    // A position past BIGINT is outside every cut, not an error (docs/design-data-errors.md, "Positions"): the
+    // second row's rank would be 2^63, and no row has rank 2.
+    [Theory]
+    [InlineData("rn <= 2", 1)]
+    [InlineData("rn = 2", 0)]
+    public void A_rank_past_bigint_is_outside_the_cut(string bound, int rows)
+    {
+        var q = Optimized($"WITH r AS (SELECT o, RANK() OVER (ORDER BY o) AS rn FROM w) SELECT o FROM r WHERE {bound}");
+        q.Table("w").Push([([1], long.MaxValue)]);
+        q.Table("w").Push([([2], 1L)]);
+        q.Step();
+        Assert.Equal(rows, q.Current.Count);
     }
 
     // The CTE pair compiles with no rank at W > 1 as well (the parallel program compiles CTE bodies

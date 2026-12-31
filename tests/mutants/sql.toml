@@ -3559,6 +3559,30 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
 expect  = "killed"
 
 [[mutant]]
+id      = "rank-dropped-where-the-filter-reads-it"
+file    = "src/DbspNet.Sql/Optimizer/RankTopK.cs"
+find    = "|| (filter is not null && ExpressionRewriter.CollectColumnIndices(filter.Predicate).Contains(rankIndex))"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rank-dropped-over-negative-weights"
+file    = "src/DbspNet.Sql/Optimizer/RankTopK.cs"
+find    = "|| (SignedInputsMode.Enabled && !PlanWeightPositivity.IsNonNegative(rank.Input))"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rank-unread-kept"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "if (RankTopK.DropUnreadRank(plan) is { } rankless)"
+replace = "if (plan.Projections.Count < 0 && RankTopK.DropUnreadRank(plan) is { } rankless)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
+expect  = "killed"
+
+[[mutant]]
 id      = "rank-without-a-bound-only-where-read"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "if (readsRank || limit is null)"

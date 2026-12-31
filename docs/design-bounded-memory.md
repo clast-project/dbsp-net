@@ -4504,6 +4504,11 @@ It is (2) with the equality kept, since the first k ranks hold the k-th. The kep
 the next pass, so a rank already over a cut of the same ranking at k or less is left alone, and one over a
 larger cut has that cut replaced.
 
+A rank that nothing reads is dropped: π(R) and π(σ(R)) read X instead (`DropUnreadRank`, #231 review), which
+also spares a ROW_NUMBER numbering each copy of a heavy row. A rank leaves out rows of negative weight, so under
+`DBSPNET_SIGNED_INPUTS` it stays unless X is known to have none. It also stays where something other than a
+projection, a filter or a join is directly above it, such as a semi-join.
+
 #### 5.51.2 Getting the filter onto the rank
 
 **Below an INNER JOIN (op 175).** The resolver gives σ[isf.rn = 1](isf ⋈ acd). `PushFilterPastJoin` sends

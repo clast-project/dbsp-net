@@ -122,6 +122,35 @@ internal static class RankTopK
         return conjuncts.Count == 0 ? replaced : new FilterPlan(replaced, ExpressionRewriter.AndAll(conjuncts));
     }
 
+    /// <summary>
+    /// <c>π(R)</c> or <c>π(σ(R))</c> over the rank's input where neither reads the rank, the last column;
+    /// <see langword="null"/> otherwise. A rank gives every row its weight back, but a ROW_NUMBER one copy at a
+    /// time, so a row of weight 2^40 would be 2^40 rows that the projection adds up again (#231 review).
+    /// </summary>
+    /// <remarks>
+    /// A rank also leaves out rows whose integrated weight is negative. There are none by the input contract
+    /// (docs/input-contract.md row A), except under DBSPNET_SIGNED_INPUTS, where the rank stays unless its input
+    /// is known to have none.
+    /// </remarks>
+    internal static ProjectPlan? DropUnreadRank(ProjectPlan plan)
+    {
+        var filter = plan.Input as FilterPlan;
+        if (!RankTopKMode.Enabled || (filter?.Input ?? plan.Input) is not PartitionedRankPlan rank)
+        {
+            return null;
+        }
+
+        var rankIndex = rank.Schema.Count - 1;
+        if (plan.Projections.Any(p => ExpressionRewriter.CollectColumnIndices(p.Expression).Contains(rankIndex))
+            || (filter is not null && ExpressionRewriter.CollectColumnIndices(filter.Predicate).Contains(rankIndex))
+            || (SignedInputsMode.Enabled && !PlanWeightPositivity.IsNonNegative(rank.Input)))
+        {
+            return null;
+        }
+
+        return plan with { Input = filter is null ? rank.Input : new FilterPlan(rank.Input, filter.Predicate) };
+    }
+
     private static ResolvedLiteral OneOf(SqlType type) => type switch
     {
         SqlIntegerType => new ResolvedLiteral(LiteralKind.Integer, 1, type),

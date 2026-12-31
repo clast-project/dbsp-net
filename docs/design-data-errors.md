@@ -549,7 +549,8 @@ silently when the true value didn't fit.
 - **Positions** (`pos`, `rowsBefore`). A rank cut (the TOP-K operators' `ROW_NUMBER`/`RANK`/
   `DENSE_RANK <= k`) never outputs the position, so a position past 2^63 just means outside the
   cut: the count is held at MAX once it reaches it (`ExactWeights.Advance`), which is exact for a
-  comparison with any long limit. `TopKOp` (LIMIT / OFFSET / FETCH) counts in `Int128`, because
+  comparison with any long limit. That holds for `rn = k` too, which the optimizer cuts at `k` (#160): with
+  2^63 - 1 rows before it, a row's RANK raises as a column, but under `rn = 2` it is only not the second. `TopKOp` (LIMIT / OFFSET / FETCH) counts in `Int128`, because
   OFFSET + LIMIT can pass 2^63 too and no LIMIT means no end: a held position would cut off the rows
   past MAX. A rank in the output (`PartitionedRankOp`, and `RangeRankOp`'s offsets as before) is
   formed with checked arithmetic from the held count, so a RANK or ROW_NUMBER past BIGINT is a clean
