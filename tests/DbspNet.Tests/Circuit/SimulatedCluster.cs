@@ -405,6 +405,8 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
 
                     Monitor.Wait(_queue);
                 }
+
+                abort.ThrowIfCancellationRequested(); // room may have come with the abort
             }
             finally
             {

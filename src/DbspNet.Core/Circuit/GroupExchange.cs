@@ -46,6 +46,7 @@ internal sealed class GroupExchanges : IExchangeFactory
     private GroupInboxCounts _inbox; // the receive thread's; read by others
     private volatile FrameFile? _file; // the last one; the receive thread's
     private volatile bool _disposed;
+    private bool _left; // under the gate: disposed without the receive thread, which was at the disk
 
     /// <param name="transport">This group's end; disposed with this.</param>
     internal GroupExchanges(ClusterPlacement placement, int group, IGroupTransport transport)
@@ -73,6 +74,9 @@ internal sealed class GroupExchanges : IExchangeFactory
 
     /// <summary>Tests: called before each write (true) and read (false) of the file, on the thread that does it.</summary>
     internal Action<bool>? OnDisk { get; init; }
+
+    /// <summary>How long <see cref="Dispose"/> waits for the receive thread, which only a disk that does not answer can hold up.</summary>
+    internal TimeSpan DisposePatience { get; init; } = TimeSpan.FromSeconds(10);
 
     /// <summary>What was received and not decoded, now and since the circuit started.</summary>
     internal GroupInboxCounts Inbox => new()
@@ -281,9 +285,15 @@ internal sealed class GroupExchanges : IExchangeFactory
 
                 lock (_gate)
                 {
+                    // Nobody is left to tell, or the tick ended during the write: then it was of a copy, which File only counts.
+                    if (_left || message.Tick < Tick)
+                    {
+                        failure = null;
+                    }
+
                     try
                     {
-                        if (failure is null)
+                        if (failure is null && !_left)
                         {
                             File(message, frame.Memory.Span, stored, ref taken);
                         }
@@ -508,13 +518,17 @@ internal sealed class GroupExchanges : IExchangeFactory
 
         _disposed = true;
         _transport.Dispose();
-        _receiver?.Join();
-
-        // Nothing files any more, and the workers have stopped. One the hang watch abandoned may still decode a frame: it took
-        // that one out of its inbox, and returns it itself.
-        foreach (var exchange in _exchanges)
+        var stopped = _receiver?.Join(DisposePatience) != false;
+        lock (_gate)
         {
-            exchange.Drop();
+            _left = !stopped; // if it comes back, it lets go of what it has in hand, and ends
+
+            // Nothing files any more, and the workers have stopped. One the hang watch abandoned may still decode a frame: it took
+            // that one out of its inbox, and returns it itself.
+            foreach (var exchange in _exchanges)
+            {
+                exchange.Drop();
+            }
         }
 
         _file?.Dispose(); // an abandoned worker may still have a frame in it

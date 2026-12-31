@@ -50,7 +50,7 @@ public class ClusterTests
     internal sealed class Ports : IDisposable
     {
         public Ports(string placement, Func<long, int, int, int[]>? order = null, NetworkFaults? faults = null, long incarnation = 1,
-            long? inbox = null, int? capacity = null, Action<bool>? onDisk = null, string? directory = null)
+            long? inbox = null, int? capacity = null, Action<bool>? onDisk = null, string? directory = null, TimeSpan? patience = null)
         {
             var p = Placement(placement);
             Network = new InMemoryNetwork(p.Groups, faults) { Capacity = capacity };
@@ -62,6 +62,7 @@ public class ClusterTests
                 InboxBudget = inbox ?? GroupExchanges.DefaultInboxBudget,
                 FileDirectory = FileDirectory,
                 OnDisk = onDisk,
+                DisposePatience = patience ?? HangGuard.Timeout,
             })];
             Exchanges = [.. Groups.Select((g, i) => (GroupExchange<Bucket>)g.Create<Bucket>(p.Shape(i, () => g), 0, "test"))];
             var rows = new Stream<ZSet<StructuralRow, Z64>> { RowFormat = ExchangeRowFormat.Of(new Schema([new SchemaColumn("k", new SqlIntegerType(true))])) };
@@ -288,7 +289,8 @@ public class ClusterTests
     internal static void Forge(Ports ports, ExchangeCompletion completion, int position, int destination = 1, long tick = 1, long incarnation = 1)
     {
         using var frame = completion.Encode();
-        ports.Endpoints[0].Send(1, new GroupMessage(incarnation, tick, 0, 0, destination, position, Completes: true), frame.Memory, default);
+        using var limit = new CancellationTokenSource(HangGuard.Timeout); // the test's, not the circuit's: some send after its abort
+        ports.Endpoints[0].Send(1, new GroupMessage(incarnation, tick, 0, 0, destination, position, Completes: true), frame.Memory, limit.Token);
     }
 
     internal static readonly ExchangeCompletion Nothing = new(0, 0, null);
@@ -1072,8 +1074,13 @@ public class ClusterTests
         sends.Start();
         Assert.True(SpinWait.SpinUntil(() => Interlocked.Read(ref network.Blocked) == 1, HangGuard.Timeout));
         Assert.False(sends.Join(50));
-        other.Send(2, Message(1, 0), new byte[8], abort.Token);
-        from.SendMarker(2, GroupMessage.Marker(1, 1, 0), new byte[8]); // never waits
+        var passes = new Thread(() =>
+        {
+            other.Send(2, Message(1, 0), new byte[8], default);
+            from.SendMarker(2, GroupMessage.Marker(1, 1, 0), new byte[8]); // never waits
+        }) { IsBackground = true };
+        passes.Start();
+        Assert.True(passes.Join(HangGuard.Timeout));
         Assert.False(sends.Join(50));
         GroupMessage Next()
         {

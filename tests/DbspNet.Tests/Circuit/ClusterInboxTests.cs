@@ -133,9 +133,11 @@ public class ClusterInboxTests(ITestOutputHelper output)
     }
 
     /// <summary>While the receive thread writes, the group can say where it is and end the tick. What it then has in hand is a copy of a
-    /// tick that is over.</summary>
-    [Fact]
-    public void ASlowDisk_HoldsUpNeitherAReportNorTheEndOfATick()
+    /// tick that is over: whether it could be written does not matter.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ASlowDisk_HoldsUpNeitherAReportNorTheEndOfATick(bool fails)
     {
         using var slow = new ManualResetEventSlim(initialState: true);
         using var writing = new SemaphoreSlim(0);
@@ -144,7 +146,12 @@ public class ClusterInboxTests(ITestOutputHelper output)
             if (write)
             {
                 writing.Release();
+                var held = !slow.IsSet;
                 slow.Wait(HangGuard.Timeout);
+                if (held && fails)
+                {
+                    throw new IOException("the disk is broken");
+                }
             }
         });
         Forge(ports, Nothing, position: 0);
@@ -271,6 +278,38 @@ public class ClusterInboxTests(ITestOutputHelper output)
         Assert.IsType<ObjectDisposedException>(thrown);
     }
 
+    /// <summary>A disk that never answers holds the receive thread, but not whoever disposes the circuit. If it answers after all, or fails, the
+    /// thread lets go of its frame, tells nobody and ends.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AWriteThatHangs_DoesNotHoldUpDispose(bool fails)
+    {
+        using var writing = new ManualResetEventSlim();
+        using var go = new ManualResetEventSlim();
+        using var ports = new Ports("0|1", inbox: 0, patience: TimeSpan.FromMilliseconds(50), onDisk: _ =>
+        {
+            writing.Set();
+            go.Wait(HangGuard.Timeout);
+            if (fails)
+            {
+                throw new IOException("the disk is broken");
+            }
+        });
+        var group = ports.Groups[1];
+        Forge(ports, Nothing, position: 0);
+        Assert.True(writing.Wait(HangGuard.Timeout));
+        var disposes = new Thread(group.Dispose) { IsBackground = true };
+        disposes.Start();
+        var went = disposes.Join(TimeSpan.FromSeconds(10));
+        var receiving = group.Receiving;
+        go.Set();
+        Assert.True(went);
+        Assert.True(receiving);
+        Assert.True(SpinWait.SpinUntil(() => !group.Receiving, HangGuard.Timeout));
+        Assert.Empty(ports.Failures);
+    } // no frame, byte or file is left
+
     /// <summary>What comes back from the disk is checked: that it is whole, and that it is what was written there.</summary>
     [Theory]
     [InlineData("altered", "does not match its bytes")]
@@ -283,7 +322,7 @@ public class ClusterInboxTests(ITestOutputHelper output)
         ports.All[0].Send(1, Rows(4, 5, 6), 3);
         Array.ForEach(ports.All, p => p.Complete());
         ports.All[1].Await();
-        using (var file = File.Open(Assert.Single(Files(ports)), FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+        using (var file = File.Open(Assert.Single(Files(ports)), FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
         {
             var bytes = new byte[file.Length];
             file.ReadExactly(bytes);
@@ -412,14 +451,21 @@ public class ClusterInboxTests(ITestOutputHelper output)
             {
                 peak = Math.Max(peak, GC.GetTotalMemory(false));
             }
-        });
+        }) { IsBackground = true };
         var before = GC.GetTotalMemory(true);
         sampler.Start();
         var sw = Stopwatch.StartNew();
-        cluster.Step();
-        sw.Stop();
-        done.Set();
-        sampler.Join();
+        try
+        {
+            cluster.Step();
+        }
+        finally
+        {
+            sw.Stop();
+            done.Set();
+            sampler.Join();
+        }
+
         cluster.AssertNoFrameHeld();
         var most = cluster.Exchanges.Select(e => e.Inbox).MaxBy(i => i.MostBytes + i.SpilledBytes);
         output.WriteLine(

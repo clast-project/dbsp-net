@@ -991,13 +991,9 @@ id      = "group-tick-ends-while-filing"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
 find    = '''                lock (_gate)
                 {
-                    try
-                    {
-                        if (failure is null)'''
+                    // Nobody is left'''
 replace = '''                {
-                    try
-                    {
-                        if (failure is null)'''
+                    // Nobody is left'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
 expect  = "killed"
 timeout = 60
@@ -1664,6 +1660,33 @@ id      = "frame-file-not-deleted-on-close"
 file    = "src/DbspNet.Core/Circuit/FrameFile.cs"
 find    = '''FileOptions.DeleteOnClose'''
 replace = '''FileOptions.None'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "inbox-write-of-an-ended-tick-fails-the-next"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''                    if (_left || message.Tick < Tick)'''
+replace = '''                    if (_left)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "group-left-behind-tells-the-circuit"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''                    if (_left || message.Tick < Tick)'''
+replace = '''                    if (message.Tick < Tick)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "group-dispose-waits-for-the-disk"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''_receiver?.Join(DisposePatience) != false;'''
+replace = '''_receiver?.Join(Timeout.Infinite) != false;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
 expect  = "killed"
 timeout = 100
