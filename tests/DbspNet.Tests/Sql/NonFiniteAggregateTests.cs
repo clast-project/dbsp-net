@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Globalization;
 using System.Numerics;
+using System.Reflection;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful.Blocks;
@@ -48,6 +49,7 @@ public sealed class NonFiniteAggregateTests : IDisposable
         {
             data.Add("program", NotLinear, nullable, "IncrementalAggregateOp");
             data.Add("program-blocks", NotLinear, nullable, "IncrementalAggregateOp");
+            data.Add("program-managed", NotLinear, nullable, "IncrementalAggregateOp");
             data.Add("program-typed", Linear, nullable, "LinearAggregateOp");
             data.Add("query", Linear, nullable, "LinearAggregateOp");
             data.Add("query", WithMin, nullable, "IncrementalAggregateOp");
@@ -68,6 +70,12 @@ public sealed class NonFiniteAggregateTests : IDisposable
             var random = new Random(seed);
             var engine = new Engine(path, aggregates, nullable);
             Assert.Contains(op, engine.Circuit.Operators.Select(o => o.GetType().Name.Split('`')[0]));
+
+            if (aggregates == NotLinear && path.StartsWith("program", StringComparison.Ordinal))
+            {
+                // Blocked is the default; the two traces rebuild a group's state on different paths.
+                Assert.Equal(path != "program-managed", engine.IsBlocked);
+            }
 
             var live = new List<object?[]>();
             var id = 0;
@@ -107,6 +115,7 @@ public sealed class NonFiniteAggregateTests : IDisposable
     /// <summary>The issue's own steps: 1 to 8, a NaN, its deletion, and a 5.</summary>
     [Theory]
     [InlineData("program")]
+    [InlineData("program-managed")]
     [InlineData("query")]
     public void DeletedNaN_IsGone(string path)
     {
@@ -198,9 +207,12 @@ public sealed class NonFiniteAggregateTests : IDisposable
             var select = $"SELECT g, {aggregates} FROM e GROUP BY g";
             if (path.StartsWith("program", StringComparison.Ordinal))
             {
-                using var blocks = path == "program-blocks"
-                    ? TraceBlocksMode.Use(join: true, freezeEntries: 3, blockEntries: 2)
-                    : null;
+                using var blocks = path switch
+                {
+                    "program-blocks" => TraceBlocksMode.Use(join: true, freezeEntries: 3, blockEntries: 2),
+                    "program-managed" => TraceBlocksMode.Use(join: false),
+                    _ => null,
+                };
                 var program = SqlProgram.Compile(
                     [ddl, "CREATE VIEW v AS " + select],
                     new HashSet<string>(["v"], StringComparer.Ordinal),
@@ -234,6 +246,16 @@ public sealed class NonFiniteAggregateTests : IDisposable
         public RootCircuit Circuit { get; }
 
         public TableInput Table { get; }
+
+        /// <summary>Whether the aggregate holds its input trace as blocks.</summary>
+        public bool IsBlocked
+        {
+            get
+            {
+                var op = Circuit.Operators.Single(o => o.GetType().Name.StartsWith("IncrementalAggregateOp", StringComparison.Ordinal));
+                return (bool)op.GetType().GetProperty("IsBlocked", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(op)!;
+            }
+        }
 
         public List<string> View => [.. _view.Select(e => $"{e.Key}#{e.Value}").Order(StringComparer.Ordinal)];
 
