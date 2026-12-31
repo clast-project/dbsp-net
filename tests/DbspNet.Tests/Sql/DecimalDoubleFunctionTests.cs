@@ -63,6 +63,25 @@ public class DecimalDoubleFunctionTests
         Assert.Equal([1.53125, 0.765625], Assert.Single(exact));
     }
 
+    /// <summary>...and as window functions, over a partition and over a frame.</summary>
+    [Theory]
+    [InlineData(CompilePath.Query)]
+    [InlineData(CompilePath.Structural)]
+    [InlineData(CompilePath.Program)]
+    public void TheVarianceAggregates_OfADecimal_OverAWindow(CompilePath path)
+    {
+        object?[][] rows = [[1, "2.25", "0.5"], [1, "4.00", null], [1, "9.75", "3.5"], [2, "1.50", "1.5"]];
+        foreach (var window in new[] { "PARTITION BY k", "PARTITION BY e ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW" })
+        {
+            var sql = $"SELECT k, e, STDDEV_SAMP(#) OVER ({window}) AS a, STDDEV_POP(#) OVER ({window}) AS b, "
+                + $"VAR_SAMP(#) OVER ({window}) AS c, VAR_POP(#) OVER ({window}) AS v FROM m";
+            List<string> Of(string argument) => Text(Run(sql.Replace("#", argument, StringComparison.Ordinal), path, rows, deletes: [rows[0]]));
+            var got = Of("d");
+            Assert.Equal(Of("CAST(d AS DOUBLE)"), got);
+            Assert.Equal(3, got.Count);
+        }
+    }
+
     /// <summary>The DECIMAL argument is cast in the plan, so every path, the batch evaluator included, reads
     /// a DOUBLE; other numeric arguments keep their plans.</summary>
     [Fact]
