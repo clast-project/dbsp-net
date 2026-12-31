@@ -1142,7 +1142,12 @@ public class ClusterTests
         using var cluster = new SimulatedCluster(Placement("0 1|2"), (shape, _) => Compile(shape, TwoViews), network: new InMemoryNetwork(2) { Capacity = 1 });
         cluster.Step();
         var asked = new List<(GroupState, bool)>();
-        cluster.Asked = (reports, found) => asked.Add((reports[0].State, found.Verdict is not null || found.Unsettled.Count > 0));
+        var times = 0;
+        cluster.Asked = (reports, found) =>
+        {
+            asked.Add((reports[0].State, found.Verdict is not null || found.Unsettled.Count > 0));
+            Interlocked.Increment(ref times);
+        };
         cluster.Network.DamageHeader = how == "deaf" ? header => header[8] ^= 1 : null; // the receive threads stop at the first message
         Interlocked.Exchange(ref cluster.Network.Blocked, 0);
         using var gone = new ManualResetEventSlim();
@@ -1157,7 +1162,8 @@ public class ClusterTests
             var dead = how == "crashed" ? cluster.Crash(1) : null;
             gone.Set();
             Assert.True(SpinWait.SpinUntil(() => Interlocked.Read(ref cluster.Network.Blocked) > 0, HangGuard.Timeout));
-            Thread.Sleep(100); // the groups are asked a few times
+            var before = Volatile.Read(ref times);
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref times) >= before + 2, HangGuard.Timeout)); // the second began after the link was full
             if (dead is not null)
             {
                 throw dead;
