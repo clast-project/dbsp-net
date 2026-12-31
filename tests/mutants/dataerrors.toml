@@ -383,8 +383,8 @@ expect  = "killed"
 [[mutant]]
 id      = "dataerrors-rank-bound-sees-through-a-narrow-cast"
 file    = "src/DbspNet.Sql/Optimizer/RankTopK.cs"
-find    = "ResolvedCast { Safe: false, NarrowIntegerBits: 0, Operand: var o } => IntegerLiteral(o),"
-replace = "ResolvedCast { Operand: var o } => IntegerLiteral(o),"
+find    = "ResolvedCast { Safe: false, NarrowIntegerBits: 0, Type: SqlIntegerType, Operand: var o }"
+replace = "ResolvedCast { Type: SqlIntegerType, Operand: var o }"
 tests   = "FullyQualifiedName~DbspNet.Tests.EndToEnd.RandomPrograms.DataErrorTests"
 expect  = "killed"
 

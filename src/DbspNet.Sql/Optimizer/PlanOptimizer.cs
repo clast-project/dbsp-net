@@ -508,6 +508,11 @@ public static class PlanOptimizer
             return OptimizeNode(new ProjectPlan(inner.Input, composed, plan.Schema), memo);
         }
 
+        if (RankTopK.DropUnreadRank(plan) is { } rankless)
+        {
+            return OptimizeNode(rankless, memo);
+        }
+
         return plan.Input switch
         {
             ProjectPlan apart => DropUnread(plan, null, apart),

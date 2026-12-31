@@ -3522,3 +3522,70 @@ find    = ''' or AggregateKind.ApproxCountDistinct ? 0L'''
 replace = ''' ? 0L'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# A rank bounded by rn = k, and a derived table's rank without a bound (#160)
+
+[[mutant]]
+id      = "rank-equality-read-as-a-bound"
+file    = "src/DbspNet.Sql/Optimizer/RankTopK.cs"
+find    = "if (limit == 1 || conjuncts[at] is not ResolvedBinary { Operator: BinOp.Equal })"
+replace = "if (limit >= 1)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rank-cut-again-on-every-pass"
+file    = "src/DbspNet.Sql/Optimizer/RankTopK.cs"
+find    = "if (input is PartitionedTopKPlan cut && PlanCse.SameRanking(cut, rank))"
+replace = "if (limit < 0 && input is PartitionedTopKPlan cut && PlanCse.SameRanking(cut, rank))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rank-bound-through-a-lossy-cast"
+file    = "src/DbspNet.Sql/Optimizer/RankTopK.cs"
+find    = "NarrowIntegerBits: 0, Type: SqlBigintType, Operand: var o }"
+replace = "NarrowIntegerBits: 0, Type: not SqlIntegerType, Operand: var o }"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rank-bound-past-the-range-of-its-cast"
+file    = "src/DbspNet.Sql/Optimizer/RankTopK.cs"
+find    = "is >= int.MinValue and <= int.MaxValue and var v => v,"
+replace = "is { } v => v,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rank-dropped-where-the-filter-reads-it"
+file    = "src/DbspNet.Sql/Optimizer/RankTopK.cs"
+find    = "|| (filter is not null && ExpressionRewriter.CollectColumnIndices(filter.Predicate).Contains(rankIndex))"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rank-dropped-over-negative-weights"
+file    = "src/DbspNet.Sql/Optimizer/RankTopK.cs"
+find    = "|| (SignedInputsMode.Enabled && !PlanWeightPositivity.IsNonNegative(rank.Input))"
+replace = ""
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rank-unread-kept"
+file    = "src/DbspNet.Sql/Optimizer/PlanOptimizer.cs"
+find    = "if (RankTopK.DropUnreadRank(plan) is { } rankless)"
+replace = "if (plan.Projections.Count < 0 && RankTopK.DropUnreadRank(plan) is { } rankless)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rank-without-a-bound-only-where-read"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (readsRank || limit is null)"
+replace = "if (readsRank)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PartitionedTopKTests"
+expect  = "killed"

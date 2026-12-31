@@ -151,14 +151,99 @@ public class PartitionedTopKTests
         Assert.Equal(1, WeightOf(q.Current, 1, 100));
     }
 
-    [Fact]
-    public void RowNumber_EqualsKGreaterThanOne_IsRejected()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RowNumber_EqualsKGreaterThanOne_IsTheKthRowAlone(bool typed)
     {
-        // `rn = 3` selects the third rank alone, which TOP-K cannot express — only
-        // `= 1` collapses to a limit. Must not be silently read as `<= 3`.
-        Assert.ThrowsAny<ResolveException>(() => Compile(Emp,
+        // `rn = 3` selects the third rank alone. Must not be silently read as `<= 3`.
+        var q = Compile(Emp,
             "SELECT dept, sal FROM (SELECT dept, sal, ROW_NUMBER() OVER " +
-            "(PARTITION BY dept ORDER BY sal DESC) AS rn FROM emp) s WHERE rn = 3", false));
+            "(PARTITION BY dept ORDER BY sal DESC) AS rn FROM emp) s WHERE rn = 3", typed);
+        foreach (var sal in new[] { 100, 90, 80, 70 })
+        {
+            q.Table("emp").Insert(1, sal);
+        }
+
+        q.Table("emp").Insert(2, 50);
+        q.Step();
+        Assert.Equal(1, q.Current.Count);
+        Assert.Equal(1, WeightOf(q.Current, 1, 80));
+
+        // The first row leaves: the fourth is now the third.
+        q.Table("emp").Delete(1, 100);
+        q.Step();
+        Assert.Equal(-1, WeightOf(q.Current, 1, 80));
+        Assert.Equal(1, WeightOf(q.Current, 1, 70));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void NoFilterOnTheRank_RanksEveryRow(bool typed)
+    {
+        // #160: refused before, while the same query over a CTE worked.
+        foreach (var sql in new[]
+        {
+            "SELECT * FROM (SELECT dept, RANK() OVER (PARTITION BY dept ORDER BY sal) AS r, sal FROM emp) s",
+            "SELECT * FROM (SELECT dept, RANK() OVER (PARTITION BY dept ORDER BY sal) AS r, sal FROM emp) s WHERE r >= 1",
+        })
+        {
+            var q = Compile(Emp, sql, typed);
+            q.Table("emp").Insert(1, 10);
+            q.Table("emp").Insert(1, 20);
+            q.Table("emp").Insert(1, 20);
+            q.Table("emp").Insert(1, 30);
+            q.Table("emp").Insert(2, 5);
+            q.Step();
+            Assert.Equal(4, q.Current.Count);
+            Assert.Equal(1, WeightOf(q.Current, 1, 1L, 10));
+            Assert.Equal(2, WeightOf(q.Current, 1, 2L, 20));
+            Assert.Equal(1, WeightOf(q.Current, 1, 4L, 30));
+            Assert.Equal(1, WeightOf(q.Current, 2, 1L, 5));
+        }
+    }
+
+    /// <summary>Tied rows get one number each, whichever filter reads it: the TOP-K breaks ties by the
+    /// subquery's columns, and so must the rank of every row (over the source rows, x decides).</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RowNumber_NumbersTiesAlikeWithAndWithoutABound(bool typed)
+    {
+        const string ddl = "CREATE TABLE t (g INT NOT NULL, v INT NOT NULL, x INT NOT NULL, y INT NOT NULL)";
+        const string from = "FROM (SELECT y, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v) AS rn FROM t) s";
+        foreach (var (sql, y) in new[]
+        {
+            ($"SELECT y {from} WHERE rn <= 1", 8),
+            ($"SELECT y {from} WHERE rn = 1", 8),
+            ($"SELECT y {from} WHERE rn = 2", 9),
+            ($"SELECT y {from} WHERE rn > 1", 9),
+        })
+        {
+            var q = Compile(ddl, sql, typed);
+            q.Table("t").Insert(1, 0, 1, 9);
+            q.Table("t").Insert(1, 0, 2, 8);
+            q.Step();
+            Assert.Equal(1, q.Current.Count);
+            Assert.Equal(1, WeightOf(q.Current, y));
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ASubqueryReadsAnUnboundedRank(bool typed)
+    {
+        var q = Compile(Emp,
+            "SELECT dept, sal FROM (SELECT dept, sal, RANK() OVER (PARTITION BY dept ORDER BY sal) AS r FROM emp) s " +
+            "WHERE EXISTS (SELECT 1 FROM emp e WHERE e.dept = s.r)", typed);
+        q.Table("emp").Insert(2, 10);
+        q.Table("emp").Insert(2, 20);
+        q.Table("emp").Insert(3, 30);
+        q.Step();
+        Assert.Equal(1, q.Current.Count);
+        Assert.Equal(1, WeightOf(q.Current, 2, 20));
     }
 
     [Theory]
@@ -392,12 +477,6 @@ public class PartitionedTopKTests
             "(PARTITION BY dept ORDER BY sal) AS total FROM emp) s WHERE total <= 2"));
 
     [Fact]
-    public void Rejects_NoQualifyingFilter() =>
-        Assert.Throws<ResolveException>(() => Resolve(Emp,
-            "SELECT dept, sal FROM (SELECT dept, sal, ROW_NUMBER() OVER " +
-            "(PARTITION BY dept ORDER BY sal) AS rn FROM emp) s"));
-
-    [Fact]
     public void Rejects_WindowWithoutAlias() =>
         Assert.Throws<ResolveException>(() => Resolve(Emp,
             "SELECT dept, sal FROM (SELECT dept, sal, ROW_NUMBER() OVER " +
@@ -408,10 +487,4 @@ public class PartitionedTopKTests
         Assert.Throws<ResolveException>(() => Resolve(Emp,
             "SELECT dept, sal FROM (SELECT dept, sal, ROW_NUMBER() OVER " +
             "(PARTITION BY dept) AS rn FROM emp) s WHERE rn <= 2"));
-
-    [Fact]
-    public void Rejects_EqualityOnRank() =>
-        Assert.Throws<ResolveException>(() => Resolve(Emp,
-            "SELECT dept, sal FROM (SELECT dept, sal, ROW_NUMBER() OVER " +
-            "(PARTITION BY dept ORDER BY sal) AS rn FROM emp) s WHERE rn = 2"));
 }
