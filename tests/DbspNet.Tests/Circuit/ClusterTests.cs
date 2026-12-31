@@ -997,9 +997,12 @@ public class ClusterTests
     {
         using var cluster = new SimulatedCluster(Placement("0|1"), (shape, _) => Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"));
         cluster.Network.Tamper = (to, m) => to == 1 ? [] : [m];
+        var done = false;
+        cluster.AfterTick = group => done |= group == 0;
         cluster.Network.MarkersFail = marker ? new IOException("the link is down") : null;
         cluster.Asked = (reports, _) =>
         {
+            Assert.True(SpinWait.SpinUntil(() => done, HangGuard.Timeout)); // or a marker that group 1 is asked for fails the tick while group 0 is in it
             if (!marker && reports[0].State == GroupState.Done)
             {
                 cluster.Asked = null;

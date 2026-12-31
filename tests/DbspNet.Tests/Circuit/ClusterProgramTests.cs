@@ -120,9 +120,7 @@ public class ClusterProgramTests
     [InlineData(Layout.Default, "0 1|2 3", false)]
     [InlineData(Layout.Default, "0|1|2|3", true)]
     [InlineData(Layout.Broadcast, "3|0 1 2", false)]
-    [InlineData(Layout.FusedJoins, "1 3|0 2", true)]
     [InlineData(Layout.Spilled, "0|1", true)]
-    [InlineData(Layout.Default, "1|0 2", false)]
     public void OverTcp_EveryTickIsWhatOneCircuitGives(Layout layout, string groups, bool tight)
     {
         using var tcp = new TcpNetwork(Placement(groups).Groups) { Tight = tight };

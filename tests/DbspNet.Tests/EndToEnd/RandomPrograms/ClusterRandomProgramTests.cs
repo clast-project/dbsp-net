@@ -31,6 +31,9 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
 {
     private const int PrPrograms = 15;
 
+    // For each family. A closed connection keeps its port for up to a minute, and a machine has some 16,000 to 28,000 to give.
+    private const int MostOverTcp = 100;
+
     public static TheoryData<string, bool> Families()
     {
         var data = new TheoryData<string, bool>();
@@ -47,7 +50,7 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
     [MemberData(nameof(Families))]
     public void AClusterEqualsTheSerialProgram(string family, bool signedStream) => Run(family, signedStream, tcp: false);
 
-    /// <summary>The same programs, placements, orders and inboxes over real connections, in one process. No faults: TCP has none of those. A third as many programs, and
+    /// <summary>The same programs, placements, orders and inboxes over real connections, in one process. No faults: TCP has none of those. A third as many programs, up to a limit, and
     /// for half of them every queue is as short as it can be.</summary>
     [Theory]
     [MemberData(nameof(Families))]
@@ -59,7 +62,7 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
         var ingest = TypeFamily.Ingest.Contains(f);
         var settings = DbspNetSettings.Current;
         var count = settings.RandomPrograms is { } n ? Math.Max(1, n / 4) : PrPrograms;
-        count = tcp ? (count + 2) / 3 : count;
+        count = tcp ? Math.Min((count + 2) / 3, MostOverTcp) : count;
         var baseSeed = settings.RandomSeed ?? RandomProgramTests.PrSeed;
         var coverage = new Coverage();
         var failures = new ConcurrentBag<(long Seed, string Message)>();
