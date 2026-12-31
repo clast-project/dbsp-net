@@ -76,7 +76,7 @@ replace = '''
 internal sealed class SqlCountStarAggregator : SqlAggregator
 {
     public override object? EmptyValue => null;'''
-tests   = "FullyQualifiedName~RandomProgramFindingsTests.EmptyGlobalAggregate"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.WindowFrameAggregateTests"
 expect  = "killed"
 
 [[mutant]]
