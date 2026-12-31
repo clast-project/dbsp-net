@@ -187,9 +187,12 @@ internal static class RankTopK
         ResolvedLiteral { Kind: LiteralKind.Integer, Value: long v } => v,
         ResolvedLiteral { Kind: LiteralKind.Integer, Value: int v } => v,
         ResolvedLiteral { Kind: LiteralKind.Integer, Value: short v } => v,
-        // Only a cast that can't fail or yield NULL: TRY_CAST(1000 AS TINYINT) is NULL (no row passes)
-        // and CAST(1000 AS TINYINT) raises, neither a bound of 1000 (#48 review).
-        ResolvedCast { Safe: false, NarrowIntegerBits: 0, Operand: var o } => IntegerLiteral(o),
+        // Only a cast that can't fail, yield NULL or change the value: TRY_CAST(1000 AS TINYINT) is NULL
+        // (no row passes) and CAST(1000 AS TINYINT) raises, neither a bound of 1000 (#48 review); nor is
+        // CAST(3000000000 AS INT) one, and CAST(16777219 AS REAL) is 16777220 (#231 review).
+        ResolvedCast { Safe: false, NarrowIntegerBits: 0, Type: SqlBigintType, Operand: var o } => IntegerLiteral(o),
+        ResolvedCast { Safe: false, NarrowIntegerBits: 0, Type: SqlIntegerType, Operand: var o }
+            when IntegerLiteral(o) is >= int.MinValue and <= int.MaxValue and var v => v,
         _ => null,
     };
 

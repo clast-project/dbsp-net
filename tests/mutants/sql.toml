@@ -3543,6 +3543,22 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
 expect  = "killed"
 
 [[mutant]]
+id      = "rank-bound-through-a-lossy-cast"
+file    = "src/DbspNet.Sql/Optimizer/RankTopK.cs"
+find    = "NarrowIntegerBits: 0, Type: SqlBigintType, Operand: var o }"
+replace = "NarrowIntegerBits: 0, Type: not SqlIntegerType, Operand: var o }"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rank-bound-past-the-range-of-its-cast"
+file    = "src/DbspNet.Sql/Optimizer/RankTopK.cs"
+find    = "is >= int.MinValue and <= int.MaxValue and var v => v,"
+replace = "is { } v => v,"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
+expect  = "killed"
+
+[[mutant]]
 id      = "rank-without-a-bound-only-where-read"
 file    = "src/DbspNet.Sql/Plan/Resolver.cs"
 find    = "if (readsRank || limit is null)"

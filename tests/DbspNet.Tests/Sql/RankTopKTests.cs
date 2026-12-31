@@ -388,6 +388,37 @@ public class RankTopKTests
         }
     }
 
+    // A bound's literal is read through casts that keep its value only. 16777219 is 16777220 as a REAL, the
+    // rank of the second row here; and 3000000000 is no INT, which the filter must still say.
+    [Theory]
+    [InlineData("rn = CAST(CAST(16777219 AS REAL) AS BIGINT)", "2")]
+    [InlineData("rn <= CAST(CAST(16777219 AS REAL) AS BIGINT)", "1 2")]
+    [InlineData("rn <= CAST(3000000000 AS INT)", null)]
+    [InlineData("rn <= CAST(CAST(1 AS INT) AS BIGINT)", "1")]
+    public void A_bound_is_not_read_through_a_cast_that_changes_it(string bound, string? expected)
+    {
+        foreach (var on in new[] { false, true })
+        {
+            var q = With(on, () =>
+            {
+                var resolver = new Resolver(new Catalog());
+                resolver.Resolve(Parser.ParseStatement("CREATE TABLE w (o INT NOT NULL)"));
+                var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(
+                    $"SELECT o FROM (SELECT o, RANK() OVER (ORDER BY o) AS rn FROM w) AS q WHERE {bound}"))).Query;
+                return PlanToCircuit.Compile(PlanOptimizer.Optimize(plan));
+            });
+            q.Table("w").Push([([1], 16777219L), ([2], 1L)]);
+            if (expected is null)
+            {
+                Assert.ThrowsAny<Exception>(q.Step);
+                continue;
+            }
+
+            q.Step();
+            Assert.Equal(expected, string.Join(" ", q.Current.Select(r => $"{r.Key[0]}").Order(StringComparer.Ordinal)));
+        }
+    }
+
     // The CTE pair compiles with no rank at W > 1 as well (the parallel program compiles CTE bodies
     // apart from the view's plan).
     [Fact]
