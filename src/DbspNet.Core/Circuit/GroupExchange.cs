@@ -19,8 +19,8 @@ namespace DbspNet.Core.Circuit;
 /// which a peer may have been told to run first. One of a later tick is an error.</para>
 /// <para><b>Faults (D10).</b> A message says what it is, so a transport may deliver it late, out of order or twice. One that comes
 /// before its turn is held back until the ones before it have come; a second copy, one of a finished tick, and one of an earlier
-/// life of the cluster are ignored, and counted (<see cref="Received"/>). A message that never comes is not noticed here: its worker waits, and the control side asks each group where it is
-/// (<see cref="Report"/>).</para>
+/// life of the cluster are ignored, and counted (<see cref="Received"/>). A message that never comes is not noticed here: its worker
+/// waits, and the control side asks each group where it is (<see cref="Report"/>).</para>
 /// <para><b>Memory (D5).</b> What waits for a worker, in its turn or held back, has one budget for the group (<see cref="InboxBudget"/>). A frame that
 /// would exceed it goes to a file (<see cref="FrameFile"/>). The receive thread writes it, before it takes the gate, so neither a report nor the end of a
 /// tick waits for the disk. The worker reads it. That a file cannot be written fails the circuit: the frame is not kept in memory instead.</para>
@@ -294,12 +294,10 @@ internal sealed class GroupExchanges : IExchangeFactory
                     }
 
                     _refused = failure;
-                }
-
-                // Taken, the frame may be gone already, unless it is in the file.
-                if (stored is null or { InFile: true })
-                {
-                    Return(frame);
+                    if (stored is null or { InFile: true })
+                    {
+                        Return(frame); // here: the message may have been the tick's last, and the tick ends under the gate
+                    }
                 }
 
                 if (!taken)
