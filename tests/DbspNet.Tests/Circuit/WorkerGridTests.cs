@@ -3,6 +3,7 @@
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
+using DbspNet.Persistence;
 
 namespace DbspNet.Tests.Circuit;
 
@@ -90,7 +91,7 @@ public class WorkerGridTests
             using var pc = ParallelCircuit.Build(workers, b =>
             {
                 var (_, s) = b.Input<ZSet<int, Z64>>(ZSet.Empty<int, Z64>(), (x, y) => x.Plus(y), name: "in");
-                b.Output(b.GridExchange(s, static k => -k, lines), name: "out");
+                b.Output(b.GridExchange(s, static k => -k, lines, "grid"), name: "out");
             });
 
             for (var step = 1; step <= 2; step++)
@@ -113,12 +114,33 @@ public class WorkerGridTests
         }
     }
 
+    /// <summary>State behind the rows of a grid lies on other workers than behind its columns, or behind another grid: a
+    /// snapshot of one is refused by the others. The number of workers makes no difference, so it can be re-sharded.</summary>
+    [Fact]
+    public void AFingerprint_TellsRowsFromColumns_AndOneWayFromAnother()
+    {
+        static string Of(int workers, Func<WorkerGrid, WorkerLines> lines, string placement)
+        {
+            using var pc = ParallelCircuit.Build(workers, b =>
+            {
+                var (_, s) = b.Input<ZSet<int, Z64>>(ZSet.Empty<int, Z64>(), (x, y) => x.Plus(y), name: "in");
+                b.Output(b.GridExchange(s, static k => k, lines(WorkerGrid.Of(workers)), placement), name: "out");
+            });
+            return SnapshotManifest.ComputeCircuitFingerprint(pc.Replicas[0]);
+        }
+
+        var byRow = Of(4, static g => g.ByRow, "grid");
+        Assert.Equal(byRow, Of(6, static g => g.ByRow, "grid"));
+        Assert.NotEqual(byRow, Of(4, static g => g.ByColumn, "grid"));
+        Assert.NotEqual(byRow, Of(4, static g => g.ByRow, "another"));
+    }
+
     [Fact]
     public void AGridLargerThanTheWorkers_IsRefused() =>
         Assert.Throws<ArgumentOutOfRangeException>(() => ParallelCircuit.Build(3, b =>
         {
             var (_, s) = b.Input<ZSet<int, Z64>>(ZSet.Empty<int, Z64>(), (x, y) => x.Plus(y), name: "in");
-            b.GridExchange(s, static k => k, WorkerGrid.Of(4).ByRow);
+            b.GridExchange(s, static k => k, WorkerGrid.Of(4).ByRow, "grid");
         }));
 
     private static IEnumerable<int> WorkersOf(WorkerLines lines, int line) =>

@@ -2832,6 +2832,24 @@ replace = '''foreach (var j in _workers[_lines.LineOf(_hash(kv.Key))].AsSpan(0, 
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardSubqueryPairsTests"
 expect  = "killed"
 
+# The four placements compile to the same operators: a snapshot of one is then taken by another, and rows go missing.
+[[mutant]]
+id      = "pairs-placement-not-in-the-fingerprint"
+file    = "src/DbspNet.Persistence/SnapshotManifest.cs"
+find    = '''if (op is IFingerprintPlacement placed)'''
+replace = '''if (op is IFingerprintPlacement { FingerprintPlacement: "" } placed)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardSubqueryPairsTests"
+expect  = "killed"
+
+# A host that swaps the two sides of a grid then loads each side's rows where the other's belong.
+[[mutant]]
+id      = "grid-fingerprint-without-the-kind-of-its-lines"
+file    = "src/DbspNet.Core/Circuit/Operators/GridExchangeOp.cs"
+find    = '''lines.IsRow ? $"{placement}, by row" : $"{placement}, by column"'''
+replace = '''placement'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WorkerGridTests"
+expect  = "killed"
+
 [[mutant]]
 id      = "pairs-both-sides-by-the-rows-of-the-grid"
 file    = "src/DbspNet.Sql/Compiler/PlanToCircuit.cs"

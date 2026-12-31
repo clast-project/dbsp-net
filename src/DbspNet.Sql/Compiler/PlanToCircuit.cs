@@ -4692,11 +4692,11 @@ public static partial class PlanToCircuit
             if (leftLine is not null && rightLine is not null)
             {
                 leftIndexed = builder.GroupProject(
-                    builder.GridExchange(ExchangeFormats.Attach(builder, leftFiltered, plan.Left.Schema), leftLine.Of, leftLine.Lines(ctx.Workers)),
+                    builder.GridExchange(ExchangeFormats.Attach(builder, leftFiltered, plan.Left.Schema), leftLine.Of, leftLine.Lines(ctx.Workers), $"{pairs}"),
                     leftKeyOf,
                     static row => row);
                 rightIndexed = builder.GroupProject(
-                    builder.GridExchange(ExchangeFormats.Attach(builder, rightFiltered, plan.Right.Schema), rightLine.Of, rightLine.Lines(ctx.Workers)),
+                    builder.GridExchange(ExchangeFormats.Attach(builder, rightFiltered, plan.Right.Schema), rightLine.Of, rightLine.Lines(ctx.Workers), $"{pairs}"),
                     rightKeyOf,
                     static row => row);
             }
@@ -4796,7 +4796,8 @@ public static partial class PlanToCircuit
     /// <summary>
     /// How the pairs of a join without a key are spread over W workers (<see cref="JoinPlan.Spread"/>). Each is a
     /// <see cref="WorkerGrid"/>: a left row goes to one of its rows, a right row to one of its columns. The choice does not
-    /// depend on W, so a program has the same operators for every W and its snapshot can be re-sharded.
+    /// depend on W, so a program has the same operators for every W and its snapshot can be re-sharded. The names are in the
+    /// fingerprints of snapshots (<see cref="CircuitBuilder.GridExchange"/>).
     /// </summary>
     private enum PairPlacement
     {

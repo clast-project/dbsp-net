@@ -16,7 +16,7 @@ namespace DbspNet.Core.Circuit.Operators;
 /// block-backed delta (in-step spilling, docs/design-bounded-memory.md §5.27) is written once for each worker: a trace may
 /// take over the runs it is given.
 /// </remarks>
-internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
+internal sealed class GridExchangeOp<TRow, TWeight> : IOperator, IFingerprintPlacement
     where TRow : notnull
     where TWeight : struct, IZRing<TWeight>
 {
@@ -33,6 +33,7 @@ internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
         Stream<ZSet<TRow, TWeight>> output,
         Func<TRow, int> hash,
         WorkerLines lines,
+        string placement,
         ExchangePort<IReadOnlyList<KeyValuePair<TRow, TWeight>>> port)
     {
         _input = input;
@@ -43,7 +44,10 @@ internal sealed class GridExchangeOp<TRow, TWeight> : IOperator
             line => Enumerable.Range(0, lines.Length).Select(i => lines.Worker(line, i)).ToArray())];
         _port = port;
         _slot = port.Worker.LocalIndex;
+        FingerprintPlacement = lines.IsRow ? $"{placement}, by row" : $"{placement}, by column";
     }
+
+    public string FingerprintPlacement { get; }
 
     public void Step()
     {

@@ -315,6 +315,61 @@ public class ReshardSubqueryPairsTests
         Assert.Equal(pointer, await fs.ReadAllBytesAsync("current.txt"));
     }
 
+    /// <summary>
+    /// With other options, or other row counts, the same query compiles to the same operators, but they keep the rows on other
+    /// workers. The rows a snapshot holds would then miss those to come, so it is refused, by a restore as by a re-shard.
+    /// </summary>
+    [Theory]
+    [InlineData("count", 4)]
+    [InlineData("count", 3)]
+    [InlineData("not_exists", 4)]
+    [InlineData("not_exists", 3)]
+    [InlineData("every_pair", 4)]
+    [InlineData("every_pair", 3)]
+    public async Task ASnapshotOfAProgramWithOtherOptions_IsRefused(string query, int to)
+    {
+        const int From = 4;
+        foreach (var written in Placements)
+        {
+            var fs = new InMemoryTableFileSystem();
+            string expected;
+            using (var producer = Compile(Queries[query], written, From))
+            {
+                Push(producer, Feed(0));
+                await ParallelSnapshot.WriteAsync(producer.Circuit, fs);
+                Push(producer, Feed(1));
+                expected = Dump(producer.Outputs["v"].CurrentView, producer.Outputs["v"].Schema.Count);
+            }
+
+            var pointer = await fs.ReadAllBytesAsync("current.txt");
+            foreach (var read in Placements.Where(p => p != written).Append(written)) // its own last: a re-shard writes a new one
+            {
+                using var restored = Compile(Queries[query], read, to);
+                async Task Restore()
+                {
+                    if (to != From)
+                    {
+                        Assert.Equal(From, await ParallelReshard.RewriteAsync(fs, restored));
+                    }
+
+                    await ParallelSnapshot.ReadAsync(restored.Circuit, fs);
+                }
+
+                if (read != written)
+                {
+                    var ex = await Assert.ThrowsAsync<InvalidDataException>(Restore);
+                    Assert.Contains("operator fingerprint mismatch", ex.Message, StringComparison.Ordinal);
+                    Assert.Equal(pointer, await fs.ReadAllBytesAsync("current.txt"));
+                    continue;
+                }
+
+                await Restore();
+                Push(restored, Feed(1));
+                Assert.Equal(expected, Dump(restored.Outputs["v"].CurrentView, restored.Outputs["v"].Schema.Count));
+            }
+        }
+    }
+
     /// <summary>After a re-shard the delete of a row reaches every worker that keeps a copy of it. Where one stayed, a row
     /// of the other side that comes later would be divided by zero with it.</summary>
     [Theory]
