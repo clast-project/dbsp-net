@@ -41,8 +41,9 @@ internal static class RankTopKMode
 /// <code>
 ///   σ[rn = 1 ∧ q](R)  ≡  σ[q](π[X, 1 AS rn](TopK(X, 1)))
 ///   σ[rn ≤ k ∧ q](R)  ≡  σ[q](Rank(TopK(X, k)))            k &gt; 1
+///   σ[rn = k ∧ q](R)  ≡  σ[rn = k ∧ q](Rank(TopK(X, k)))   k &gt; 1
 /// </code>
-/// Both are local equivalences: rn keeps its value for every row the filter passes, so the rewrite is
+/// All are local equivalences: rn keeps its value for every row the filter passes, so the rewrite is
 /// right whoever else reads rn. Predicate pushdown brings the filter to the rank; a single-use CTE
 /// between them is inlined by <see cref="InlineRankCtes"/>.
 /// </summary>
@@ -65,10 +66,10 @@ internal static class RankTopK
         long limit = 0;
         for (var i = 0; i < conjuncts.Count; i++)
         {
-            if (TryBound(conjuncts[i], c => c == rankIndex, out _, out limit))
+            if (TryBound(conjuncts[i], c => c == rankIndex, out _, out var bound) && (at < 0 || bound < limit))
             {
                 at = i;
-                break;
+                limit = bound;
             }
         }
 
@@ -77,7 +78,20 @@ internal static class RankTopK
             return null;
         }
 
-        var topK = new PartitionedTopKPlan(rank.Input, rank.PartitionKeys, rank.SortKeys, rank.Function, limit);
+        // Over a cut by the same rank, a smaller k replaces it; another would do nothing, and rn = k,
+        // which stays above the rank, would form it again on every pass.
+        var input = rank.Input;
+        if (input is PartitionedTopKPlan cut && PlanCse.SameRanking(cut, rank))
+        {
+            if (cut.Limit <= limit)
+            {
+                return null;
+            }
+
+            input = cut.Input;
+        }
+
+        var topK = new PartitionedTopKPlan(input, rank.PartitionKeys, rank.SortKeys, rank.Function, limit);
         LogicalPlan replaced;
         if (limit == 1)
         {
@@ -100,7 +114,11 @@ internal static class RankTopK
         }
 
         Interlocked.Increment(ref RankTopKMode.Rewritten);
-        conjuncts.RemoveAt(at);
+        if (limit == 1 || conjuncts[at] is not ResolvedBinary { Operator: BinOp.Equal })
+        {
+            conjuncts.RemoveAt(at);
+        }
+
         return conjuncts.Count == 0 ? replaced : new FilterPlan(replaced, ExpressionRewriter.AndAll(conjuncts));
     }
 
@@ -111,8 +129,9 @@ internal static class RankTopK
     };
 
     /// <summary>
-    /// Whether <paramref name="c"/> bounds a column <paramref name="isRank"/> accepts: <c>col = 1</c>,
+    /// Whether <paramref name="c"/> bounds a column <paramref name="isRank"/> accepts: <c>col = k</c>,
     /// <c>col &lt;= k</c>, <c>col &lt; k</c> or a reversed form, k an integer literal, limit ≥ 1.
+    /// An equality bounds the column by k without being that bound: it holds for the k-th rank alone.
     /// </summary>
     internal static bool TryBound(ResolvedExpression c, Func<int, bool> isRank, out int column, out long limit)
     {
@@ -156,8 +175,7 @@ internal static class RankTopK
 
         limit = op switch
         {
-            BinOp.Equal when k == 1 => 1,
-            BinOp.LessEqual => k,
+            BinOp.Equal or BinOp.LessEqual => k,
             BinOp.Less => k - 1,
             _ => 0,
         };

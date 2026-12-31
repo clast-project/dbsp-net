@@ -85,10 +85,26 @@ public class RankTopKTests
             "SELECT d.k, x.id FROM d LEFT JOIN (SELECT id, p, " +
             "ROW_NUMBER() OVER (PARTITION BY p ORDER BY id) AS rn FROM t) AS x ON d.k = x.p WHERE x.rn = 1", 1, 1, true),
 
-        // rn = 2 is not a TOP-K.
+        // rn = 2: the TOP-K of 2 emits the rank, and the filter stays.
         ("eq2",
             "WITH r AS (SELECT id, p, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o, id) AS rn FROM t) " +
-            "SELECT id, p FROM r WHERE rn = 2", 1, 1, true),
+            "SELECT id, p FROM r WHERE rn = 2", 0, 1, true),
+
+        // A derived table's rank with no bound the resolver takes (#160): the same rank of every row, which
+        // the optimizer bounds where it can. ROW_NUMBER's ties are the subquery's own columns.
+        ("derived_all",
+            "SELECT * FROM (SELECT p, v, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o) AS r FROM t) AS q", 1, 1, true),
+        ("derived_eq2",
+            "SELECT * FROM (SELECT p, v, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o) AS r FROM t) AS q WHERE r = 2", 0, 1, true),
+        ("derived_eq2rank",
+            "SELECT p, v FROM (SELECT p, v, RANK() OVER (PARTITION BY p ORDER BY o) AS r FROM t) AS q WHERE 2 = r AND v > 0", 0, 1, true),
+        ("derived_ge2",
+            "SELECT p, r FROM (SELECT p, v, DENSE_RANK() OVER (PARTITION BY p ORDER BY o) AS r FROM t) AS q WHERE r >= 2", 1, 1, true),
+        ("derived_scalar",
+            "SELECT * FROM (SELECT p, RANK() OVER (PARTITION BY p ORDER BY o) AS r, (SELECT MAX(k) FROM d) AS m FROM t) AS q WHERE r > 1", 1, 1, true),
+        ("derived_correlated",
+            "SELECT k FROM d WHERE EXISTS (SELECT 1 FROM (SELECT p, v, RANK() OVER (PARTITION BY p ORDER BY o) AS r FROM t) AS q " +
+            "WHERE q.p = d.k AND q.r = 3)", 0, 1, true),
 
         // The rank read beside the filter in the query over the derived table: by star, by name, in an
         // expression, a residual, a GROUP BY, a window, under a semi-join (#106). The resolver forms these
@@ -117,6 +133,11 @@ public class RankTopKTests
         ("outer_semijoin",
             "SELECT * FROM (SELECT p, r1.v, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o DESC, id, v) AS r, id " +
             "FROM t AS r1) AS q WHERE r <= 2 AND id IN (SELECT k FROM d)", 0, 1, true),
+
+        // r = 2 tightens the resolver's cut at 3 instead of putting another TOP-K over it.
+        ("outer_tighter",
+            "SELECT * FROM (SELECT p, v, RANK() OVER (PARTITION BY p ORDER BY o) AS r " +
+            "FROM t) AS q WHERE r <= 3 AND r = 2", 0, 1, true),
     ];
 
     private static string[] Program(IEnumerable<string>? names = null)

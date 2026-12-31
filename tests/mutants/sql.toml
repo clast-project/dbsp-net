@@ -3522,3 +3522,30 @@ find    = ''' or AggregateKind.ApproxCountDistinct ? 0L'''
 replace = ''' ? 0L'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql"
 expect  = "killed"
+
+# ---------------------------------------------------------------------------------------------
+# A rank bounded by rn = k, and a derived table's rank without a bound (#160)
+
+[[mutant]]
+id      = "rank-equality-read-as-a-bound"
+file    = "src/DbspNet.Sql/Optimizer/RankTopK.cs"
+find    = "if (limit == 1 || conjuncts[at] is not ResolvedBinary { Operator: BinOp.Equal })"
+replace = "if (limit >= 1)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rank-cut-again-on-every-pass"
+file    = "src/DbspNet.Sql/Optimizer/RankTopK.cs"
+find    = "if (input is PartitionedTopKPlan cut && PlanCse.SameRanking(cut, rank))"
+replace = "if (limit < 0 && input is PartitionedTopKPlan cut && PlanCse.SameRanking(cut, rank))"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RankTopKTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "rank-without-a-bound-only-where-read"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = "if (readsRank || limit is null)"
+replace = "if (readsRank)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PartitionedTopKTests"
+expect  = "killed"
