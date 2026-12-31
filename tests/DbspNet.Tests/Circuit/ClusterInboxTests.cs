@@ -243,6 +243,34 @@ public class ClusterInboxTests(ITestOutputHelper output)
         Assert.False(Directory.Exists(directory));
     }
 
+    /// <summary>A worker that the hang watch abandoned may be reading when the circuit is disposed: the file goes all the same.</summary>
+    [Fact]
+    public void AReaderThatIsLeftBehind_DoesNotKeepTheFile()
+    {
+        using var reading = new ManualResetEventSlim();
+        using var go = new ManualResetEventSlim();
+        using var ports = new Ports("0|1", inbox: 0, onDisk: write =>
+        {
+            if (!write)
+            {
+                reading.Set();
+                go.Wait(HangGuard.Timeout);
+            }
+        });
+        Array.ForEach(ports.All, p => p.Complete());
+        Exception? thrown = null;
+        var reader = new Thread(() => thrown = Record.Exception(() => ports.All[1].Receive(out _, out _)));
+        reader.Start();
+        Assert.True(reading.Wait(HangGuard.Timeout));
+        Assert.Single(Files(ports));
+        ports.Groups[1].Dispose();
+        var left = Files(ports);
+        go.Set();
+        reader.Join();
+        Assert.Empty(left);
+        Assert.IsType<ObjectDisposedException>(thrown);
+    }
+
     /// <summary>What comes back from the disk is checked: that it is whole, and that it is what was written there.</summary>
     [Theory]
     [InlineData("altered", "does not match its bytes")]
