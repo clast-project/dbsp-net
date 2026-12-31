@@ -2,7 +2,6 @@
 
 - [Residual pushdown](residual-pushdown-next.md) — DONE+pushed: join residuals pushed into flat join combine (structural) so temporal SCD joins don't OOM at SF=3. Landmine: Sql.dll incremental build flaky → clean-rebuild before trusting mutation tests
 - [DbspNet overview](dbspnet-overview.md) — what the project is; docs are the source of truth for state/roadmap
-- [Works directly on main](works-directly-on-main.md) — commit/push straight to main; no feature branches unless asked
 - [Docker runs in WSL](docker-runs-in-wsl.md) — OBSOLETE after the Mac move; don't invoke docker, hand Curt the commands. See [[machine-migration-to-mac]]
 - [ivm-bench repo topology](ivm-bench-repo-topology.md) — both old checkouts GONE; clone fresh, branch dbspnet-engine-experiments; edits must be COMMITTED+PUSHED or no run sees them
 - [ivm-bench batch-1 perf gap](ivm-bench-batch1-perf-gap.md) — Feldera ~7x faster on SF=3 bulk historical load (20.9s vs 147.6s); the per-row/allocation gap; profile-first. UPDATE: now ~3.5x (gap halved via algorithmic wins) → see [[batch1-next-arc-scoping]]
