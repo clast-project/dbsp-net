@@ -31,7 +31,7 @@ metadata:
    `BatchPlanEvaluator.BatchFullOuterJoin` oracle for the PBT.
 
 Both have operator unit tests, end-to-end (structural+typed+spine), PBT shapes,
-and (FULL) snapshot round-trip. See [[works-directly-on-main]].
+and (FULL) snapshot round-trip.
 
 **Deferred follow-ons** (in `docs/skipped.md`):
 - `NATURAL JOIN` (P1); comma-join `FROM a, b` (P2).
