@@ -50,7 +50,7 @@ public class ClusterTests
     internal sealed class Ports : IDisposable
     {
         public Ports(string placement, Func<long, int, int, int[]>? order = null, NetworkFaults? faults = null, long incarnation = 1,
-            long? inbox = null, int? capacity = null, Action<bool>? onDisk = null, string? directory = null, TimeSpan? patience = null)
+            long? inbox = null, int? capacity = null, Action<bool>? onDisk = null, string? directory = null, TimeSpan? patience = null, Action? onClose = null, Action? onCreate = null)
         {
             var p = Placement(placement);
             Network = new InMemoryNetwork(p.Groups, faults) { Capacity = capacity };
@@ -59,9 +59,11 @@ public class ClusterTests
             Groups = [.. Endpoints.Select((e, g) => new GroupExchanges(p, g, e)
             {
                 SourceOrder = order,
-                InboxBudget = inbox ?? GroupExchanges.DefaultInboxBudget,
+                InboxBudget = inbox ?? long.MaxValue,
                 FileDirectory = FileDirectory,
                 OnDisk = onDisk,
+                OnClose = onClose,
+                OnCreate = onCreate,
                 DisposePatience = patience ?? HangGuard.Timeout,
             })];
             Exchanges = [.. Groups.Select((g, i) => (GroupExchange<Bucket>)g.Create<Bucket>(p.Shape(i, () => g), 0, "test"))];
@@ -1074,13 +1076,15 @@ public class ClusterTests
         sends.Start();
         Assert.True(SpinWait.SpinUntil(() => Interlocked.Read(ref network.Blocked) == 1, HangGuard.Timeout));
         Assert.False(sends.Join(50));
-        var passes = new Thread(() =>
+        Exception? refused = null;
+        var passes = new Thread(() => refused = Record.Exception(() =>
         {
             other.Send(2, Message(1, 0), new byte[8], default);
             from.SendMarker(2, GroupMessage.Marker(1, 1, 0), new byte[8]); // never waits
-        }) { IsBackground = true };
+        })) { IsBackground = true };
         passes.Start();
         Assert.True(passes.Join(HangGuard.Timeout));
+        Assert.Null(refused);
         Assert.False(sends.Join(50));
         GroupMessage Next()
         {

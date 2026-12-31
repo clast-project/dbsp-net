@@ -1549,7 +1549,7 @@ timeout = 100
 [[mutant]]
 id      = "inbox-file-taken-from-an-abandoned-worker-never"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
-find    = '''        _file?.Dispose(); // an abandoned worker may still have a frame in it
+find    = '''                    open.Close();
 '''
 replace = ''''''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
@@ -1642,15 +1642,15 @@ file    = "src/DbspNet.Core/Circuit/FrameFile.cs"
 find    = '''            _closed = true;
         }
 
-        _handle.Dispose();
+        Close();
     }
 
-    /// <summary>Delete it'''
+    /// <summary>Whatever is in it'''
 replace = '''            _closed = true;
         }
     }
 
-    /// <summary>Delete it'''
+    /// <summary>Whatever is in it'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
 expect  = "killed"
 timeout = 100
@@ -1687,6 +1687,42 @@ id      = "group-dispose-waits-for-the-disk"
 file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
 find    = '''_receiver?.Join(DisposePatience) != false;'''
 replace = '''_receiver?.Join(Timeout.Infinite) != false;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "group-late-file-is-used"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''                    left = _left;'''
+replace = '''                    left = false;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "group-closes-the-file-on-the-disposing-thread"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''            closer.Join(left > TimeSpan.Zero ? left : TimeSpan.Zero);'''
+replace = '''            closer.Join();'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "group-closes-the-file-under-the-gate"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''_file is { } file && file.Retire() ? file : null;'''
+replace = '''_file;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
+expect  = "killed"
+timeout = 100
+
+[[mutant]]
+id      = "frame-file-for-everybody"
+file    = "src/DbspNet.Core/Circuit/FrameFile.cs"
+find    = '''UnixFileMode.UserRead | UnixFileMode.UserWrite;'''
+replace = '''UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherRead;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInboxTests."
 expect  = "killed"
 timeout = 100

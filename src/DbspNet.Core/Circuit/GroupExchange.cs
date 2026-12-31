@@ -1,5 +1,6 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using DbspNet.Core.Operators.Stateful.Blocks;
@@ -75,7 +76,14 @@ internal sealed class GroupExchanges : IExchangeFactory
     /// <summary>Tests: called before each write (true) and read (false) of the file, on the thread that does it.</summary>
     internal Action<bool>? OnDisk { get; init; }
 
-    /// <summary>How long <see cref="Dispose"/> waits for the receive thread, which only a disk that does not answer can hold up.</summary>
+    /// <summary>Tests: called before a file is made, on the receive thread.</summary>
+    internal Action? OnCreate { get; init; }
+
+    /// <summary>Tests: called before <see cref="Dispose"/> closes a file, on the thread that does it.</summary>
+    internal Action? OnClose { get; init; }
+
+    /// <summary>How long <see cref="Dispose"/> waits in all, for the receive thread and to close the file. Only a disk that does not answer
+    /// makes it wait.</summary>
     internal TimeSpan DisposePatience { get; init; } = TimeSpan.FromSeconds(10);
 
     /// <summary>What was received and not decoded, now and since the circuit started.</summary>
@@ -362,7 +370,20 @@ internal sealed class GroupExchanges : IExchangeFactory
             while (file?.TryReserve(bytes.Length, out at) != true)
             {
                 IO.SpillDirectory.RegisterCleanup();
-                _file = file = new FrameFile(FileDirectory, _group);
+                OnCreate?.Invoke();
+                file = new FrameFile(FileDirectory, _group);
+                bool left;
+                lock (_gate)
+                {
+                    left = _left;
+                    _file = left ? _file : file;
+                }
+
+                if (left)
+                {
+                    file.Dispose(); // the disk took too long: nobody would delete it
+                    throw new ObjectDisposedException(nameof(GroupExchanges));
+                }
             }
 
             try
@@ -518,9 +539,12 @@ internal sealed class GroupExchanges : IExchangeFactory
 
         _disposed = true;
         _transport.Dispose();
+        var since = Stopwatch.GetTimestamp();
         var stopped = _receiver?.Join(DisposePatience) != false;
+        FrameFile? open;
         lock (_gate)
         {
+            open = _file is { } file && file.Retire() ? file : null; // so nothing below closes it, under the gate
             _left = !stopped; // if it comes back, it lets go of what it has in hand, and ends
 
             // Nothing files any more, and the workers have stopped. One the hang watch abandoned may still decode a frame: it took
@@ -531,7 +555,24 @@ internal sealed class GroupExchanges : IExchangeFactory
             }
         }
 
-        _file?.Dispose(); // an abandoned worker may still have a frame in it
+        if (open is not null) // an abandoned worker may still have a frame in it
+        {
+            var closer = new Thread(() =>
+            {
+                try
+                {
+                    OnClose?.Invoke();
+                    open.Close();
+                }
+                catch (IOException)
+                {
+                    // The process deletes its directory when it exits.
+                }
+            }) { IsBackground = true, Name = $"DbspGroup-{_group}-close" };
+            closer.Start();
+            var left = DisposePatience - Stopwatch.GetElapsedTime(since);
+            closer.Join(left > TimeSpan.Zero ? left : TimeSpan.Zero);
+        }
     }
 
     /// <summary>An exchange, whatever its batches are.</summary>

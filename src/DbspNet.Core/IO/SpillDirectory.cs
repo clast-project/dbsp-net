@@ -23,14 +23,14 @@ internal static class SpillDirectory
     /// <summary>Called with a directory before it is deleted: whoever keeps handles on its files lets go of them.</summary>
     internal static Action<string>? Deleting { get; set; }
 
-    /// <summary>Delete the directory at process exit (once), and first those of processes that
+    /// <summary>Delete the directory at process exit (once), and now those of processes that
     /// died without deleting theirs (docs/design-bounded-memory.md §5.20).</summary>
     internal static void RegisterCleanup()
     {
         if (Interlocked.Exchange(ref _registered, 1) == 0)
         {
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => Delete(Root); // first: the sweep may take long, or never end
             SweepStale(Parent);
-            AppDomain.CurrentDomain.ProcessExit += (_, _) => Delete(Root);
         }
     }
 

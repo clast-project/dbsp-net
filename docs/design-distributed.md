@@ -1570,7 +1570,7 @@ changed code. All mutants of `cluster.toml`, `batchcodec.toml`, `waits.toml`, `e
 - *Checks.* A frame's own checksum is checked when it is decoded, as before. When it is read back, that checksum must also be the one it came with, or a frame from another place in the file would pass.
 - *A disk that fails* fails the circuit with an error that says which group, file and message, how many bytes, and why. The receive thread does not keep the frame in memory instead: that would take the bound away
   when it matters. A read that fails is the worker's fault, like a frame it refuses. *A disk that neither answers nor fails* gives no verdict: the message counts as under way.
-  Nor does it hold up disposal for more than 10 s: the receive thread is then left behind, and if it comes back it lets go of its frame and ends.
+  Nor does it hold up disposal for more than 10 s, whether it hangs in a write or in closing the file: the thread is then left behind, and if it comes back it lets go of what it has and ends.
 
 *I5.1* (`ClusterInboxTests`; M4, four workers in two groups, links of four messages). 98% of 4 million rows have one key, and are joined and summed by one worker, whose group gets 39 MB from the other. Median of six runs:
 

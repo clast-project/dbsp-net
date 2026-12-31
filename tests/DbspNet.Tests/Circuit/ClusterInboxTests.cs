@@ -143,7 +143,7 @@ public class ClusterInboxTests(ITestOutputHelper output)
         using var writing = new SemaphoreSlim(0);
         using var ports = new Ports("0|1", inbox: 0, onDisk: write =>
         {
-            if (write)
+            if (write && Thread.CurrentThread.Name == "DbspGroup-1-receive") // group 0 writes what it is sent, whenever that comes
             {
                 writing.Release();
                 var held = !slow.IsSet;
@@ -306,9 +306,78 @@ public class ClusterInboxTests(ITestOutputHelper output)
         go.Set();
         Assert.True(went);
         Assert.True(receiving);
-        Assert.True(SpinWait.SpinUntil(() => !group.Receiving, HangGuard.Timeout));
+        Assert.True(SpinWait.SpinUntil(() => !group.Receiving && ports.Files.Length == 0, HangGuard.Timeout));
         Assert.Empty(ports.Failures);
     } // no frame, byte or file is left
+
+    /// <summary>The same where closing the file is what hangs. The group can still be asked, since the close is not under the gate.</summary>
+    [Fact]
+    public void ACloseThatHangs_DoesNotHoldUpDispose()
+    {
+        using var closing = new ManualResetEventSlim();
+        using var go = new ManualResetEventSlim();
+        using var ports = new Ports("0|1", inbox: 0, patience: TimeSpan.FromMilliseconds(500), onClose: () =>
+        {
+            closing.Set();
+            go.Wait(HangGuard.Timeout);
+        });
+        var group = ports.Groups[1];
+        Forge(ports, Nothing, position: 0);
+        Await(ports, () => group.Report(1, []).Received[0] == 1);
+        var disposes = new Thread(group.Dispose) { IsBackground = true };
+        disposes.Start();
+        var hung = closing.Wait(HangGuard.Timeout);
+        var asks = new Thread(() => group.Report(1, [])) { IsBackground = true };
+        asks.Start();
+        var answered = asks.Join(TimeSpan.FromSeconds(10));
+        var went = disposes.Join(TimeSpan.FromSeconds(10));
+        var kept = Files(ports).Length;
+        go.Set();
+        Assert.Equal((true, true, true, 1), (hung, answered, went, kept));
+        Assert.True(SpinWait.SpinUntil(() => ports.Files.Length == 0, HangGuard.Timeout));
+    }
+
+    /// <summary>A file that the disk made only after the group was disposed is not used, and does not stay.</summary>
+    [Fact]
+    public void AFileThatComesTooLate_IsDeleted()
+    {
+        using var sweeping = new ManualResetEventSlim();
+        using var go = new ManualResetEventSlim();
+        var writes = 0;
+        using var ports = new Ports("0|1", inbox: 0, patience: TimeSpan.FromMilliseconds(50), onDisk: _ => Interlocked.Increment(ref writes), onCreate: () =>
+        {
+            sweeping.Set();
+            go.Wait(HangGuard.Timeout);
+        });
+        var group = ports.Groups[1];
+        Forge(ports, Nothing, position: 0);
+        Assert.True(sweeping.Wait(HangGuard.Timeout));
+        group.Dispose();
+        var receiving = group.Receiving;
+        go.Set();
+        Assert.True(receiving);
+        Assert.True(SpinWait.SpinUntil(() => !group.Receiving, HangGuard.Timeout));
+        Assert.Equal((0, 0), (writes, ports.Files.Length));
+        Assert.Empty(ports.Failures);
+    }
+
+    /// <summary>It holds rows, and its directory may be one that everybody can read.</summary>
+    [Fact]
+    public void TheFile_IsItsOwnersOnly()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var directory = Path.Combine(Path.GetTempPath(), "dbspnet-mode-" + Guid.NewGuid().ToString("N"));
+        using (var file = new FrameFile(directory, 0))
+        {
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(file.Path));
+        }
+
+        Directory.Delete(directory);
+    }
 
     /// <summary>What comes back from the disk is checked: that it is whole, and that it is what was written there.</summary>
     [Theory]
@@ -408,7 +477,7 @@ public class ClusterInboxTests(ITestOutputHelper output)
     {
         var network = new InMemoryNetwork(2);
         using var group = new GroupExchanges(ClusterProgramTests.Placement("0|1"), 0, network.Connect(0));
-        Assert.Equal(DbspNetSettings.Current.ExchangeInboxMib << 20, group.InboxBudget);
+        Assert.Equal(DbspNetSettings.Current.ExchangeInboxMib << 20 ?? long.MaxValue, group.InboxBudget);
         Assert.Equal(256, new DbspNetSettings().ExchangeInboxMib);
         Assert.StartsWith(Core.IO.SpillDirectory.Root, group.FileDirectory, StringComparison.Ordinal);
     }

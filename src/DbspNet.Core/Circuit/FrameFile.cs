@@ -14,6 +14,7 @@ namespace DbspNet.Core.Circuit;
 /// its cleanup after a process that died are the same (<see cref="IO.SpillDirectory"/>).</remarks>
 internal sealed class FrameFile : IDisposable
 {
+    private readonly FileStream _stream; // for its options; nothing goes through it
     private readonly SafeFileHandle _handle;
     private readonly Lock _lock = new(); // the three below; never held for I/O
     private long _length;
@@ -24,7 +25,17 @@ internal sealed class FrameFile : IDisposable
     {
         Directory.CreateDirectory(directory);
         Path = System.IO.Path.Combine(directory, $"group-{group}-{Guid.NewGuid():N}.frames");
-        _handle = File.OpenHandle(Path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite, FileOptions.DeleteOnClose);
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.ReadWrite, Options = FileOptions.DeleteOnClose, BufferSize = 0,
+        };
+        if (!OperatingSystem.IsWindows())
+        {
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; // it holds rows, and the directory may be /tmp
+        }
+
+        _stream = new FileStream(Path, options);
+        _handle = _stream.SafeFileHandle;
     }
 
     public string Path { get; }
@@ -89,18 +100,26 @@ internal sealed class FrameFile : IDisposable
             _closed = true;
         }
 
-        _handle.Dispose();
+        Close();
     }
 
-    /// <summary>Delete it, whatever is in it: a read after this throws.</summary>
-    public void Dispose()
+    /// <summary>Whatever is in it, it takes no more, and no <see cref="Release"/> closes it: the caller does. False if it was closed.</summary>
+    public bool Retire()
     {
         lock (_lock)
         {
-            _closed = true;
+            return !_closed && (_closed = true);
         }
+    }
 
-        _handle.Dispose();
+    /// <summary>Delete it: a read after this throws. For whoever retired it.</summary>
+    public void Close() => _stream.Dispose();
+
+    /// <summary>Delete it, whatever is in it.</summary>
+    public void Dispose()
+    {
+        Retire();
+        Close();
     }
 }
 
