@@ -351,6 +351,22 @@ tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ChecksumCorruptionTests.
 expect  = "killed"
 
 [[mutant]]
+id      = "wal-opens-without-its-snapshot"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "if (walStart > snapshotTick)"
+replace = "if (Environment.ProcessorCount < 0)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.HybridSnapshotWalTests.Reopen_"
+expect  = "killed"
+
+[[mutant]]
+id      = "wal-takes-a-damaged-snapshot-for-none"
+file    = "src/DbspNet.Persistence/WalRecorder.cs"
+find    = "await Snapshot.PointerExistsAsync(_snapshotFs, cancellationToken)"
+replace = "await Snapshot.ExistsAsync(_snapshotFs, cancellationToken)"
+tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.HybridSnapshotWalTests.Reopen_"
+expect  = "killed"
+
+[[mutant]]
 id      = "wal-steps-unrecorded-after-failed-snapshot"
 file    = "src/DbspNet.Persistence/WalRecorder.cs"
 find    = "        if (_needsRotation)"

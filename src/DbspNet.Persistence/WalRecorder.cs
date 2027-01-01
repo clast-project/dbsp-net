@@ -187,9 +187,10 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         // Hybrid recovery: load the snapshot first (if present), then
         // replay the WAL from snapshotTick onwards. The snapshot brings
         // the circuit to tick T quickly; the WAL replays only the
-        // incremental delta since.
+        // incremental delta since. Only a missing pointer means "no snapshot": one that names a
+        // snapshot that cannot be read fails here (ReadAsync throws), as in SnapshotCheckpointStore.
         long snapshotTick = 0;
-        if (_snapshotFs is not null && await Snapshot.ExistsAsync(_snapshotFs, cancellationToken).ConfigureAwait(false))
+        if (_snapshotFs is not null && await Snapshot.PointerExistsAsync(_snapshotFs, cancellationToken).ConfigureAwait(false))
         {
             await Snapshot.ReadAsync(_compiled.Circuit, _snapshotFs, cancellationToken).ConfigureAwait(false);
             snapshotTick = _compiled.Circuit.TickCount;
@@ -209,7 +210,7 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
             }
 
             ValidateTablesMatch(manifest);
-            ValidateSnapshotPairing(manifest, snapshotTick);
+            ValidateSnapshotPairing(manifest, snapshotTick, _snapshotFs is not null);
             await ReplayAsync(manifest, snapshotTick, cancellationToken).ConfigureAwait(false);
             _segments = manifest.Segments.ToList();
             _currentSegmentId = (_segments.Count == 0 ? 0 : _segments[^1].Id) + 1;
@@ -812,8 +813,22 @@ public sealed class WalRecorder : IAsyncDisposable, IDisposable
         }
     }
 
-    private static void ValidateSnapshotPairing(WalManifest manifest, long snapshotTick)
+    private static void ValidateSnapshotPairing(WalManifest manifest, long snapshotTick, bool snapshotStore)
     {
+        // The WAL is cut only up to a committed snapshot, so one that starts past tick 0 needs that
+        // snapshot, or a later one: the input before it is nowhere else. Replaying what is left would
+        // lose that state, and number the ticks wrong, so that a later snapshot and the WAL overlap (#235).
+        var walStart = manifest.Segments.Count > 0 ? manifest.Segments[0].StartTick : 0;
+        if (walStart > snapshotTick)
+        {
+            throw new InvalidDataException(
+                $"snapshot/WAL pairing inconsistent: the WAL starts at tick {walStart}, but " +
+                (snapshotTick > 0
+                    ? $"the snapshot is at tick {snapshotTick}"
+                    : snapshotStore ? "the snapshot store holds no committed snapshot (tick 0)" : "no snapshot store was given (tick 0)") +
+                ". The ticks between are in neither: open the WAL with the snapshot store it was written with.");
+        }
+
         if (snapshotTick == 0)
         {
             return;
