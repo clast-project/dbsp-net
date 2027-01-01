@@ -25,6 +25,9 @@ internal sealed record PlanSignature(int Group, IReadOnlyList<PlanFact> Facts)
     /// <summary>The kinds of the step-boundary collectives, in order.</summary>
     internal CollectiveKind[] Kinds => [.. Facts.Where(f => f.Section == Collective).Select(f => Enum.Parse<CollectiveKind>(f.Value))];
 
+    /// <summary>What it says of a collective that is no <see cref="CollectiveKind"/>, or null.</summary>
+    internal string? UnknownKind => Facts.Where(f => f.Section == Collective && !Enum.GetNames<CollectiveKind>().Contains(f.Value)).Select(f => f.Value).FirstOrDefault();
+
     /// <summary>A hash of the facts, and not of whose they are: groups that agree have the same.</summary>
     internal string Digest()
     {

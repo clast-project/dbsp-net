@@ -135,6 +135,7 @@ public class ClusterStartUpTests
             Assert.Equal(0, Clients.Sum(c => c.Left) + (_server?.Left ?? 0));
             Assert.All(_ends, e => Assert.Equal(0, e?.Threads ?? 0));
             Assert.All(Agents, a => Assert.False(a.Busy));
+            Assert.All(Agents, a => Assert.Null(a.CleanupFailure));
         }
     }
 
@@ -278,6 +279,7 @@ public class ClusterStartUpTests
     [Fact]
     public void AGroupThatCompiles_DoesNotHoldUpTheError()
     {
+        using var compiling = new ManualResetEventSlim();
         using var compiles = new ManualResetEventSlim();
         using var cluster = new Starting(2, tcp: true, new ControlTimes { Stop = TimeSpan.FromMilliseconds(50) })
         {
@@ -285,10 +287,12 @@ public class ClusterStartUpTests
             {
                 if (g == 0)
                 {
+                    compiling.Set();
                     compiles.Wait(HangGuard.Timeout);
                     return;
                 }
 
+                Assert.True(compiling.Wait(HangGuard.Timeout)); // else the other may hear of it before it compiles
                 throw new InvalidOperationException("no such table");
             },
         };
@@ -335,7 +339,11 @@ public class ClusterStartUpTests
                 Assert.True(gaveUp.Wait(HangGuard.Timeout));
                 throw new IOException("closed");
             },
-            GiveUp = gaveUp.Set,
+            GiveUp = () =>
+            {
+                gaveUp.Set();
+                throw new InvalidOperationException("cleaning up failed"); // which neither ends the process nor hides why the group stopped
+            },
         });
         agent.Start(heard);
         agent.Compile();
@@ -343,6 +351,8 @@ public class ClusterStartUpTests
         Assert.True(connects.Wait(HangGuard.Timeout));
         agent.Dispose();
         Assert.True(gaveUp.IsSet);
+        Assert.Equal("cleaning up failed", agent.CleanupFailure!.Message);
+        Assert.Equal("closed", agent.Failure!.Message);
         Assert.Equal(["built", "planned"], heard.Said); // nobody is there to hear that it failed
     }
 
@@ -387,16 +397,25 @@ public class ClusterStartUpTests
 
     private sealed class Silent : IGroupLink
     {
+        public Action? OnCompile { get; init; }
+
+        public Action? OnJoin { get; init; }
+
         public ConcurrentQueue<string> Heard { get; } = new();
 
         public GroupIntroduction? Introduction { get; private set; }
 
-        public void Compile() => Heard.Enqueue("compile");
+        public void Compile()
+        {
+            Heard.Enqueue("compile");
+            OnCompile?.Invoke();
+        }
 
         public void Join(GroupIntroduction introduction)
         {
             Introduction = introduction;
             Heard.Enqueue("join");
+            OnJoin?.Invoke();
         }
 
         public void Go(in TickGo go) => Heard.Enqueue("go");
@@ -512,6 +531,78 @@ public class ClusterStartUpTests
 
         Assert.Equal(1, Assert.Throws<GroupFailedException>(control.StartUp).Group);
         Assert.All(groups, g => Assert.Equal(["abort"], g.Heard));
+    }
+
+    /// <summary>A group that answers before it was told, while another one hears it: what it says cannot be so.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AGroupThatAnswersBeforeItIsTold_HasFailed(bool ready)
+    {
+        ClusterControl? control = null;
+        Silent[] groups =
+        [
+            new() { OnCompile = () => control!.Planned(ready ? 0 : 1, Of(0), At(1)), OnJoin = () => control!.Ready(1) },
+            new() { OnCompile = () => control!.Planned(1, Of(1), At(2)) },
+        ];
+        using (control = new ClusterControl(2, kinds: null, new ControlTimes { Stop = TimeSpan.Zero }))
+        {
+            control.Attach(groups);
+            control.Built(0, Of(0));
+            control.Built(1, Of(1));
+            var e = Assert.Throws<GroupFailedException>(control.StartUp);
+            Assert.Equal(1, e.Group);
+            Assert.Contains(ready ? "says Ready out of turn" : "says Planned out of turn", e.Message, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>An answer that comes after the limit is late, also if nobody has looked at the clock since.</summary>
+    [Fact]
+    public void AnAnswerAfterTheLimit_IsLate()
+    {
+        var (now, looks) = (0L, 0L);
+        using var control = new ClusterControl(1, kinds: null, new ControlTimes
+        {
+            Beat = TimeSpan.FromHours(1),
+            Stop = TimeSpan.Zero,
+            Now = () =>
+            {
+                Interlocked.Increment(ref looks);
+                return Interlocked.Read(ref now);
+            },
+        })
+        {
+            Poll = TimeSpan.FromHours(1),
+        };
+        control.Attach([new Silent()]);
+        Exception? thrown = null;
+        var before = Interlocked.Read(ref looks);
+        var starts = new Thread(() => thrown = Record.Exception(control.StartUp));
+        starts.Start();
+        Assert.True(SpinWait.SpinUntil(() => Interlocked.Read(ref looks) >= before + 2, HangGuard.Timeout)); // the step has begun, and it waits
+        Interlocked.Add(ref now, 10 * Stopwatch.Frequency);
+        control.Built(0, Of(0));
+        Assert.Equal("group 0 of the cluster failed: it has not said what it is within 10 s", control.Failure?.Message);
+        Assert.True(starts.Join(HangGuard.Timeout));
+        Assert.Same(control.Failure, thrown);
+    }
+
+    /// <summary>With one group there is nobody to compare it with.</summary>
+    [Theory]
+    [InlineData("Median")]
+    [InlineData("99")]
+    [InlineData("0")]
+    public void AnUnknownCollective_IsThatGroupsFailure(string kind)
+    {
+        ClusterControl? control = null;
+        using (control = new ClusterControl(1, kinds: null, new ControlTimes { Stop = TimeSpan.Zero }))
+        {
+            control.Attach([new Silent { OnCompile = () => control.Planned(0, new PlanSignature(0, [new PlanFact(PlanSignature.Collective, "0", kind)]), At(1)) }]);
+            control.Built(0, Of(0));
+            var e = Assert.Throws<GroupFailedException>(control.StartUp);
+            Assert.Equal(0, e.Group);
+            Assert.EndsWith("of no known kind, " + kind, e.Message, StringComparison.Ordinal);
+        }
     }
 
     /// <summary>A group compares what it is told that all agreed on with what it compiled, before it connects.</summary>

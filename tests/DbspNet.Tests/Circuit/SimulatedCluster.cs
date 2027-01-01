@@ -619,7 +619,7 @@ internal sealed class SimulatedCluster : IDisposable
             {
                 Polled = StandsStill,
             };
-            _agents = [.. programs.Select((p, g) => new GroupAgent(Start(p, g), (_, go) =>
+            _agents = [.. programs.Select((p, g) => new GroupAgent(Start(p, g, times.Links), (_, go) =>
             {
                 BeforeTick?.Invoke(g);
                 var done = p.RunTick(go);
@@ -670,13 +670,13 @@ internal sealed class SimulatedCluster : IDisposable
     }
 
     // What a real process does before its first tick, but that it compiled already: on the test's thread, whose switches are in force there.
-    private GroupStart Start(ParallelCompiledProgram program, int group) => new()
+    private GroupStart Start(ParallelCompiledProgram program, int group, TimeSpan links) => new()
     {
         Group = group,
         Build = s_build,
         Compile = () => program.Circuit,
         Address = Tcp is null ? null : () => Tcp.Ends[group].Address,
-        Connect = Tcp is null ? null : addresses => Tcp.Connect(group, addresses),
+        Connect = Tcp is null ? null : addresses => Tcp.Connect(group, addresses, links),
         GiveUp = Tcp is null ? null : () => Tcp.Ends[group].Dispose(),
     };
 

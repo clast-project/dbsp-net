@@ -298,7 +298,12 @@ public sealed class ParallelCircuit : IDisposable
     internal void Admit(IReadOnlyList<PlanSignature> groups)
     {
         ArgumentNullException.ThrowIfNull(groups);
-        RequireGroup();
+        var cluster = RequireGroup();
+        if (groups.Count == 0)
+        {
+            throw new PlanDisagreementException($"no group came, where the placement {cluster} has {cluster.Groups}");
+        }
+
         if (PlanSignature.Difference(groups) is { } difference)
         {
             throw new PlanDisagreementException(difference);

@@ -172,6 +172,7 @@ internal sealed class ClusterControl : IDisposable
     private readonly Member[] _members;
     private BoundaryCombiner? _combiner; // null until the groups have agreed
     private StartStep? _awaited; // what the groups are to say next, before the first tick
+    private TimeSpan? _opened; // since when; null before the start
     private readonly ControlTimes _times;
     private readonly AwakeClock _awake;
     private IReadOnlyList<IGroupLink> _links = [];
@@ -196,6 +197,8 @@ internal sealed class ClusterControl : IDisposable
         public TickDone Done { get; set; }
 
         public StartStep? Said { get; set; } // its last step before the first tick
+
+        public StartStep Told { get; set; } // the last it may say: one that is ahead of its turn has not done what it says
 
         public PlanSignature? Signature { get; set; } // what it said of its process, then of its plan
 
@@ -271,26 +274,20 @@ internal sealed class ClusterControl : IDisposable
             {
                 throw new InvalidOperationException("the cluster has started already");
             }
+
+            _opened = _awake.Look();
         }
 
         try
         {
-            if (Meet(StartStep.Built, _times.Build, "has not said what it is", "are not alike"))
+            if (Meet(StartStep.Built))
             {
-                foreach (var link in _links)
-                {
-                    link.Compile();
-                }
-
-                if (Meet(StartStep.Planned, _times.Compile, "has not compiled its program", null))
+                TellAll(StartStep.Planned, link => link.Compile());
+                if (Meet(StartStep.Planned))
                 {
                     var introduction = new GroupIntroduction(_members[0].Signature!.Digest(), [.. _members.Select(m => m.Address)]);
-                    foreach (var link in _links)
-                    {
-                        link.Join(introduction);
-                    }
-
-                    Meet(StartStep.Ready, _times.Ready, "has not connected to the others", null);
+                    TellAll(StartStep.Ready, link => link.Join(introduction));
+                    Meet(StartStep.Ready);
                 }
             }
         }
@@ -305,29 +302,59 @@ internal sealed class ClusterControl : IDisposable
         Stopped();
     }
 
+    // Each group is told to go on to this step, and may say from then on that it has.
+    private void TellAll(StartStep step, Action<IGroupLink> say)
+    {
+        for (var g = 0; g < _links.Count; g++)
+        {
+            lock (_gate)
+            {
+                _members[g].Told = step;
+            }
+
+            say(_links[g]);
+        }
+    }
+
+    // Under the gate: whether the step's time is over and a group is missing, which then is the failure. While a link is suspected, that is judged first.
+    private bool Late()
+    {
+        var missing = Array.FindIndex(_members, m => m.Said != _awaited);
+        if (_awaited is not { } step || _opened is not { } opened || _suspicion is not null || missing < 0)
+        {
+            return false;
+        }
+
+        var (limit, late) = step switch
+        {
+            StartStep.Built => (_times.Build, "has not said what it is"),
+            StartStep.Planned => (_times.Compile, "has not compiled its program"),
+            _ => (_times.Ready, "has not connected to the others"),
+        };
+        if (_awake.Look() - opened < limit)
+        {
+            return false;
+        }
+
+        Fail(new GroupFailedException(missing, new TimeoutException(string.Create(CultureInfo.InvariantCulture, $"it {late} within {limit.TotalSeconds:F0} s"))));
+        return true;
+    }
+
     // Wait until every group has come so far, and compare what they said. False if the cluster has failed, or is no longer wanted.
-    private bool Meet(StartStep step, TimeSpan limit, string late, string? unlike)
+    private bool Meet(StartStep step)
     {
         lock (_gate)
         {
-            var since = _awake.Look();
             while (true)
             {
-                if (_disposed || Judge())
+                if (_disposed || Judge() || Late())
                 {
                     return false;
                 }
 
-                var missing = Array.FindIndex(_members, m => m.Said != step);
-                if (missing < 0 && _suspicion is null)
+                if (_suspicion is null && Array.TrueForAll(_members, m => m.Said == step))
                 {
                     break;
-                }
-
-                if (missing >= 0 && _suspicion is null && _awake.Look() - since >= limit)
-                {
-                    Fail(new GroupFailedException(missing, new TimeoutException(string.Create(CultureInfo.InvariantCulture, $"it {late} within {limit.TotalSeconds:F0} s"))));
-                    return false;
                 }
 
                 Monitor.Wait(_gate, Pause(Poll));
@@ -335,7 +362,7 @@ internal sealed class ClusterControl : IDisposable
 
             if (step != StartStep.Ready && PlanSignature.Difference([.. _members.Select(m => m.Signature!)]) is { } difference)
             {
-                Fail(unlike is null ? new PlanDisagreementException(difference) : new PlanDisagreementException(unlike, difference));
+                Fail(step == StartStep.Built ? new PlanDisagreementException("are not alike", difference) : new PlanDisagreementException(difference));
                 return false;
             }
 
@@ -345,6 +372,7 @@ internal sealed class ClusterControl : IDisposable
             }
 
             _awaited = step == StartStep.Ready ? null : step + 1; // before anyone is told to go on, and can answer
+            _opened = _awake.Look();
             return true;
         }
     }
@@ -585,7 +613,11 @@ internal sealed class ClusterControl : IDisposable
         lock (_gate)
         {
             var member = _members[group];
-            if (_awaited != step || member.Said == step)
+            if (Late()) // also if nobody has looked since: whether it came in time is not for the order of two threads to say
+            {
+                member.Busy &= step != StartStep.Ready;
+            }
+            else if (_awaited != step || member.Told < step || member.Said == step)
             {
                 Fail(new GroupFailedException(group, new InvalidDataException($"it says {step} out of turn")));
             }
@@ -593,6 +625,10 @@ internal sealed class ClusterControl : IDisposable
             {
                 (member.Said, member.Signature, member.Address) = (step, signature, address);
                 member.Busy = step != StartStep.Ready;
+                if (step == StartStep.Planned && signature!.UnknownKind is { } unknown)
+                {
+                    Fail(new GroupFailedException(group, new InvalidDataException($"its plan has a step-boundary collective of no known kind, {unknown}")));
+                }
             }
 
             Monitor.PulseAll(_gate);

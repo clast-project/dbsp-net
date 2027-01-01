@@ -26,25 +26,24 @@ internal static class ClusterBuild
             new("runtime", ".NET", $"{Environment.Version}"),
             new("runtime", "architecture", $"{RuntimeInformation.ProcessArchitecture}"),
             new("runtime", "culture", CultureInfo.CurrentCulture.Name),
+            .. Loaded(),
             .. Modules(directory ?? AppContext.BaseDirectory).Select(m => new PlanFact("module", m.Key, m.Value)),
             .. DbspNetSettings.Registry.Where(s => s.Shared is not null)
                 .Select(s => new PlanFact("setting", s.Name, Convert.ToString(s.Shared!(settings), CultureInfo.InvariantCulture) is { Length: > 0 } v ? v : "unset")),
         ];
     }
 
+    // What runs, for which the file need no longer be the same.
+    private static IEnumerable<PlanFact> Loaded() =>
+        from assembly in (Assembly?[])[typeof(ClusterBuild).Assembly, Assembly.GetEntryAssembly()]
+        where assembly is not null
+        select new PlanFact("loaded module", assembly.GetName().Name + ".dll", $"{assembly.ManifestModule.ModuleVersionId}");
+
     // Every managed module there, not only the engine's: a row can depend on any. A deterministic build's id is a hash of all that was compiled in. Read from the files, since which of
     // them are loaded yet differs.
     private static SortedDictionary<string, string> Modules(string directory)
     {
         var all = new SortedDictionary<string, string>(StringComparer.Ordinal);
-        foreach (var assembly in (Assembly?[])[typeof(ClusterBuild).Assembly, Assembly.GetEntryAssembly()])
-        {
-            if (assembly is not null)
-            {
-                all[assembly.GetName().Name + ".dll"] = $"{assembly.ManifestModule.ModuleVersionId}"; // also where there are no files
-            }
-        }
-
         foreach (var file in Directory.EnumerateFiles(directory, "*.dll"))
         {
             using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);

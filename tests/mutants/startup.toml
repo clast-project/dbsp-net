@@ -4,8 +4,8 @@
 [[mutant]]
 id      = "start-limit-unchecked"
 file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
-find    = '''if (missing >= 0 && _suspicion is null && _awake.Look() - since >= limit)'''
-replace = '''if (_awake.Look() - since >= TimeSpan.MaxValue)'''
+find    = '''if (_awake.Look() - opened < limit)'''
+replace = '''if (limit > TimeSpan.Zero)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
 expect  = "killed"
 timeout = 90
@@ -22,10 +22,11 @@ timeout = 90
 [[mutant]]
 id      = "start-limit-from-the-beginning"
 file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
-find    = '''            var since = _awake.Look();
-            while (true)'''
-replace = '''            var since = TimeSpan.Zero;
-            while (true)'''
+find    = '''step + 1; // before anyone is told to go on, and can answer
+            _opened = _awake.Look();
+'''
+replace = '''step + 1; // before anyone is told to go on, and can answer
+'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
 expect  = "killed"
 timeout = 90
@@ -82,8 +83,8 @@ timeout = 90
 [[mutant]]
 id      = "start-dispose-unheard"
 file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
-find    = '''if (_disposed || Judge())'''
-replace = '''if (Judge())'''
+find    = '''if (_disposed || Judge() || Late())'''
+replace = '''if (Judge() || Late())'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
 expect  = "killed"
 timeout = 90
@@ -248,5 +249,60 @@ find    = '''            circuit.RequireAgreed(agreed, addresses.Count); // befo
 '''
 replace = ''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "start-answer-before-it-is-told"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''|| member.Told < step ||'''
+replace = '''||'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "start-late-answer-counts"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (Late()) // also'''
+replace = '''if (_disposed) // also'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "start-unknown-collective"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (step == StartStep.Planned && signature!.UnknownKind is { } unknown)'''
+replace = '''if (step == StartStep.Ready && signature!.UnknownKind is { } unknown)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "agent-cleanup-failure-hidden"
+file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
+find    = '''CleanupFailure = e; //'''
+replace = '''_ = e; //'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "build-loaded-code-uncompared"
+file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
+find    = '''            .. Loaded(),
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "admit-without-groups"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''if (groups.Count == 0)'''
+replace = '''if (groups.Count < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
 expect  = "killed"
 timeout = 90

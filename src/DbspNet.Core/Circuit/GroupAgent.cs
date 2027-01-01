@@ -65,6 +65,9 @@ internal sealed class GroupAgent : IGroupLink, IDisposable
     /// <summary>What failed its last tick, also if that was before the tick began; null if it did not fail.</summary>
     internal Exception? Failure { get; private set; }
 
+    /// <summary>What <see cref="GroupStart.GiveUp"/> threw, if it did. To be read once the agent is disposed.</summary>
+    internal Exception? CleanupFailure { get; private set; }
+
     /// <summary>Whether it runs a tick, or is about to.</summary>
     internal bool Busy
     {
@@ -250,7 +253,21 @@ internal sealed class GroupAgent : IGroupLink, IDisposable
     {
         if (_connecting && _givesUp is null && _start!.GiveUp is { } giveUp)
         {
-            _givesUp = new Thread(() => giveUp()) { IsBackground = true, Name = $"DbspGroup-{_start.Group}-gives-up" };
+            _givesUp = new Thread(() =>
+            {
+                try
+                {
+                    giveUp();
+                }
+                catch (Exception e)
+                {
+                    CleanupFailure = e; // out of a thread it would end the process; and it is not why the group failed
+                }
+            })
+            {
+                IsBackground = true,
+                Name = $"DbspGroup-{_start.Group}-gives-up",
+            };
             _givesUp.Start(); // it may take a while, and whoever brings an abort may not wait
         }
     }

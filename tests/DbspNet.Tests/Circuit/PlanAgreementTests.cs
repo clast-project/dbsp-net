@@ -111,6 +111,7 @@ public class PlanAgreementTests
         var placement = new ClusterPlacement([0], [1]);
         var circuits = Enumerable.Range(0, 2).Select(g => ClusterTests.Compile(placement.Shape(g, () => Exchanges(placement, g, network)), Count).Circuit).ToArray();
         var all = circuits.Select(c => c.Signature()).ToArray();
+        Assert.Contains("no group came", Assert.Throws<PlanDisagreementException>(() => circuits[0].Admit([])).Message, StringComparison.Ordinal);
         Assert.Contains("1 groups came", Assert.Throws<PlanDisagreementException>(() => circuits[0].Admit(all[..1])).Message, StringComparison.Ordinal);
         Assert.Contains("given as group 0's", Assert.Throws<PlanDisagreementException>(() => circuits[0].Admit([all[1], all[0]])).Message, StringComparison.Ordinal);
 
@@ -369,6 +370,8 @@ public class PlanAgreementTests
         }
 
         Assert.Equal("setting DBSPNET_SIGNED_INPUTS: False in group 0, True in group 1", Difference("DBSPNET_SIGNED_INPUTS", "on"));
+        Assert.Equal("setting DBSPNET_BROADCAST_VIEWS: [] in group 0, [\"unset\"] in group 1", Difference("DBSPNET_BROADCAST_VIEWS", "unset"));
+        Assert.Null(PlanSignature.Difference([new(0, Facts("DBSPNET_BROADCAST_VIEWS", "a,b")), new(1, Facts("DBSPNET_BROADCAST_VIEWS", "b,a"))]));
         Assert.Null(Difference("DBSPNET_EXCHANGE_INBOX_MIB", "1"));
         Assert.Null(Difference("DBSPNET_BLOCK_SPILL_DIR", "/elsewhere"));
     }
@@ -388,6 +391,12 @@ public class PlanAgreementTests
             Assert.DoesNotContain(facts, f => f.Item == "native.dll");
             File.Copy(typeof(BlockCache).Assembly.Location, Sql(directory), overwrite: true);
             Assert.StartsWith("module DbspNet.Sql.dll: ", PlanSignature.Difference([new(0, facts), new(1, ClusterBuild.Facts(directory: directory))]), StringComparison.Ordinal);
+
+            // A file that was replaced after the process started says nothing of what runs, and the other way round.
+            File.Copy(typeof(BlockCache).Assembly.Location, Path.Combine(directory, "DbspNet.Core.dll"));
+            var replaced = ClusterBuild.Facts(directory: directory);
+            Assert.Contains(new PlanFact("loaded module", "DbspNet.Core.dll", $"{typeof(ParallelCircuit).Module.ModuleVersionId}"), replaced);
+            Assert.Contains(new PlanFact("module", "DbspNet.Core.dll", $"{typeof(BlockCache).Module.ModuleVersionId}"), replaced);
             Assert.Contains(ClusterBuild.Facts(), f => f is { Section: "module", Item: "Apache.Arrow.dll" });
         }
         finally

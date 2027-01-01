@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Collections;
 using System.Globalization;
+using System.Text.Json;
 
 namespace DbspNet.Core.Configuration;
 
@@ -572,7 +573,7 @@ public sealed record DbspNetSettings
         S("BROADCAST_MAX_ROWS", "1000", "Broadcast dimensions of at most this many rows in parallel joins; 0 or off disables.",
             (s, v) => s with { BroadcastMaxRows = IsWord(v, "off") ? 0 : Long(v, min: 0) }).Same(s => s.BroadcastMaxRows),
         S("BROADCAST_VIEWS", "unset", "Comma-separated views to broadcast as small dimensions too.",
-            (s, v) => s with { BroadcastViews = List(v) }).Same(s => string.Join(",", s.BroadcastViews)),
+            (s, v) => s with { BroadcastViews = List(v) }).Same(s => JsonSerializer.Serialize(s.BroadcastViews.Order(StringComparer.Ordinal))),
         S("SUBQUERY_PAIRS", "spread", "spread compares a correlated subquery without an equality on all workers; gather on one.",
             (s, v) => s with { GatherSubqueryPairs = Choice(v, ("spread", false), ("gather", true)) }).Same(s => s.GatherSubqueryPairs),
         S("INPUT_ORDER", "size", "size reads inputs smallest first; spec keeps the spec's order.",
