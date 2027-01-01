@@ -777,6 +777,28 @@ public class ClusterControlTests
         Assert.Equal("a message was refused", alone.Next(ControlKind.Failed).Failure!.Message);
     }
 
+    /// <summary>A connection that is refused is not waited for, also where the system does not say with the poll that it was (macOS).</summary>
+    [Fact]
+    public void ARefusedConnection_IsNotWaitedFor()
+    {
+        IPEndPoint nobody;
+        using (var listened = Door(ClusterDoor.ControlSide))
+        {
+            nobody = listened.Address;
+        }
+
+        using var door = new ClusterDoor(DoorKind.Control, 0, [], 1, TcpNetwork.Secret, listens: false)
+        {
+            Reached = () =>
+            {
+                Thread.Sleep(1);
+                return false;
+            },
+        };
+        var e = Assert.Throws<GroupLinkException>(() => door.Connect([(ClusterDoor.ControlSide, nobody)], TimeSpan.FromSeconds(5)));
+        Assert.Contains("refused", e.Message, StringComparison.Ordinal);
+    }
+
     /// <summary>The first heartbeat comes with the start, and however much else there is to say, the others come too.</summary>
     [Fact]
     public void Heartbeats_ComeBetweenOtherMessages()
