@@ -1718,7 +1718,7 @@ all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and
 `PlanAgreementTests`: every setting, module and static.
 
 Gates, against main (`61565360`), on the M4: the default, codec, forced and forced+critical suites pass. The random programs of a cluster pass at `DBSPNET_RANDOM_PROGRAMS=4000` with three seeds (one run at a time: three at once use up the machine's ports). `w1profile` B/ev is identical on
-all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, gives the same digests, and B/ev within 0.1 bytes. TPC-DI was not run: a circuit without groups runs none of the changed code on a step, but for the seed of a range rank's sample. The mutants of `startup.toml` (new, 24),
+all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, gives the same digests, and B/ev within 0.1 bytes. TPC-DI was not run: a circuit without groups runs none of the changed code on a step, but for the seed of a range rank's sample. The mutants of `startup.toml` (new, 25),
 `control.toml` and `cluster.toml` are killed. The new tests take about 1.5 s.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
