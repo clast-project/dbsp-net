@@ -9,7 +9,7 @@ Status: **goal decided (Q1, 2026-12-17: G1 capacity and G2 throughput on bulk lo
 deployment target decided (I0.3, Q3, Q4, 2026-12-18); no other design decision taken;
 step 1 (seams 1 and 2, step-boundary collectives) built (2026-12-27 and 12-28), behaviour unchanged but for two
 diagnostics; step 2 (the simulated cluster) built (2026-12-28 to 12-31); step 3 (processes over TCP on one host) designed and
-approved 2026-12-31, its first part, the transport, built (§6.5, "Groups over TCP").**
+approved 2026-12-31, its first two parts built: the transport (§6.5, "Groups over TCP") and the control side (§6.5, "The control side").**
 Survey taken 2026-12-17 on `main` @ `e61ea47`. I0.1 and I0.2 measured 2026-12-17 (§6): on bulk
 loads the network cost is bandwidth, not latency, and D1(b) needs no asynchronous dataflow (D1(c)).
 I3.1 and I7.1 measured 2026-12-18 (§6.3): the block encoding with zstd sends 0.31× the estimated
@@ -170,6 +170,9 @@ Ties to Phase 4a: under (a) and (b), hosts see one engine and the engine API sta
 single-engine. Under (c), every process exposes the API and hosts orchestrate.
 Investigation: sketch the Phase 4a engine API calls (step, checkpoint, recover, stats)
 against (a) and (c) before 4a freezes it.
+
+**Built (2026-12-31):** the control side is an object, `ClusterControl` (§6.5, "The control side"), which reaches the groups by direct calls or over TCP. A launcher
+could host it, as in (a), or one of the groups, as in (b). That is still open.
 
 ### D3. Transport and codec
 
@@ -405,7 +408,7 @@ whether (a) is good enough for G1/G2.
 ### D10. Failure handling and recovery
 
 Detection: TCP errors plus heartbeats with a timeout, joined with the hang watch so a
-silent peer becomes a named state ("waiting on process P since tick T").
+silent peer becomes a named state ("waiting on process P since tick T"). **Built (2026-12-31; §6.5, "The control side").**
 
 Fencing: every message carries an incarnation number; a restarted cluster ignores
 anything from an earlier incarnation.
@@ -577,7 +580,7 @@ stays offline), and availability (D10(b)/(c)).
    process. Designed 2026-12-28 (D14); the wait points, the batch codec, the row formats, and the groups with their cluster are built (§6.5, "Wait points", "Batch codec", "Exchange row formats" and "Groups of a cluster"), and so are the faults a cluster survives, those that fail a tick, the cluster's rule, and bounded links with a bounded inbox (§6.5). **This step is done**; what it leaves for step 3 is at the end of
    §6.5, "Bounded links and the inbox budget".
 3. **Multiprocess over TCP**, fixed membership, on one host (I7.2), then two machines. The first host's part is approved in four pieces
-   (2026-12-31): the transport (**built**, §6.5, "Groups over TCP"); the control side's loop in the engine with its own connections, heartbeats and verdicts; real processes
+   (2026-12-31): the transport (**built**, §6.5, "Groups over TCP"); the control side's loop in the engine with its own connections, heartbeats and verdicts (**built**, §6.5, "The control side"); real processes
    with a launcher; and I7.2. Measure
    against the bars from I0.3 (§0): first the one-host G2 bar (SF10 batch 1, 2 × 6 within 5% of
    1 × 12 on the M4), then ≥1.6× one machine on two machines at 10 GbE, and the G1 bar (SF100
@@ -1641,6 +1644,49 @@ A mistake the repeated runs found: an end that was disposed just after its last 
 Gates, against main (`3cb3145f`), on the M4: the default, codec, forced and forced+critical suites pass. The random programs of a cluster pass at `DBSPNET_RANDOM_PROGRAMS=4000` with three seeds, of which over TCP 100 for each family: more would use up the machine's ports, which closed connections
 keep for up to a minute. `w1profile` B/ev is identical on all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, gives the same digests, and B/ev within 0.3%. TPC-DI was not run: a circuit without groups runs none of the changed code. The mutants of `cluster.toml` and
 `tcp.toml` are killed; 43 are new. The new tests take about 5 s in the default suite, and four minutes in each forced one, on one thread.
+
+**The control side (2026-12-31).** The second part of step 3. The loop that ran the simulation's ticks is now in the engine, so real processes will run what the simulation tests. The groups still
+share a process, and nothing in the engine makes a control side yet, only tests.
+
+- **`ClusterControl`** runs a tick: "go" to every group, reports when it takes long (`ClusterWatch`), "done" from all, the step boundary. It knows only events, not how they come.
+- **`GroupAgent`** is a group's side. It has the thread that runs the ticks (the driver), and answers the rest on the thread that brings it.
+- **Two ways to join them** (`IGroupLink`, `IControlLink`): direct calls (`DirectControl`), and a connection for each group (`TcpControlServer`, `TcpControlClient`), beside the data links. On that go messages of
+  JSON (`ControlMessage`), after their length and the same with every bit turned; at most 16 MiB. Markers stay on the data link, whose messages they count.
+- **Who may join** is checked as for the data links, by the same code (`ClusterDoor`): the loopback interface, the secret, the incarnation. The words that prove it are others, so what is said on one kind of connection does not open the other.
+
+| thread | waits for |
+|---|---|
+| a control connection's writer | its queue, the time of the next heartbeat; its socket |
+| a control connection's reader | its socket |
+| a group's driver | "go"; its workers |
+| the thread that calls `Tick` | what the groups say |
+
+*Whom it blames.* A group's own failure is its word, and stands at once: every other group is stopped with an error that names it (`GroupFailedException`). So is one whose control connection closes, since its process has ended, one that is silent, and one whose
+disk does not answer. A group that says only that its link to another broke does not know whose fault it is. The control side then waits up to 5 s for that other one's word, and so on along a chain. If nothing comes, or the
+other says the same of its end, the error names the link and both groups.
+
+*Between two ticks* all this is judged as it comes, and the groups are told; the next tick throws it. A group says at once that it failed after it was done, and again with every heartbeat.
+
+*Heartbeats* come once a second from each end, also when there is much else to say. 30 s without a word is a failure, for both ends: a group whose control side is gone or silent fails with `ControlLostException`. A group that is slow is never judged, however long it takes.
+A stopped process must not take the others for silent when it goes on, so each look at the clock adds 2 s at most (`AwakeClock`). A group that was given up as silent is still told, if it wakes.
+
+*A disk that does not answer.* A heartbeat says how long the oldest disk call of the group's inbox file has run, and on which file (`DiskCalls`). At 60 s the tick fails and names it. **The traces' own spill is not covered**: that would change the step of every circuit, so a spill call that hangs still
+gives no verdict. `DBSPNET_STALL_TIMEOUT_SECS` is what there is for that.
+
+*A failed tick* returns once all groups have stopped, or after 10 s. By then they have all been told.
+
+*What is left out.* Pushes are still direct calls: in the next part each process reads the input itself. So is the comparison of plans, which the next part puts on this connection, before the data links open. The simulation still gives up a tick that
+stands still for a minute; that is the harness's, not the control side's.
+
+*What is checked.* `ClusterControlTests`: a process that ends before, in, after and between ticks, also when its data links break first; one that is silent, one that is slow; a control side that ends, is silent, or stands still for an hour; a link that breaks; a disk that hangs in a write and in a read; what is no message, both
+ways; strangers. In each, every other group fails and names the one, and no thread, socket, frame or file is left. The 26-view program, the lost messages, the deadlocks and the crashes run with either control side, and of the random clusters every other one (up to 100 for each family, for the ports) has its control side over TCP.
+A mistake they found: on macOS, closing both directions of a connection whose other end has closed does nothing and does not say so. That end then waited out its patience of a second. `ClusterDoor.Close` now closes the sending side first.
+The gates found another, which the transport had from its first part on: a connection was made with `ConnectAsync`, whose end needs a thread of the pool. Workers can hold all of those while they wait for each other, and then the hello came 12–14 s late, after the
+listener had given up. Links now connect without the pool (`ClusterDoor.Reach`, a connect that does not block, and a poll). `ClusterWithoutPoolTests` takes the whole pool and fails on the old code.
+
+Gates, against main (`f1e93066`), on the M4: the default, codec, forced and forced+critical suites pass. The random programs of a cluster pass at `DBSPNET_RANDOM_PROGRAMS=4000` with three seeds, of which over TCP 100 for each family, as before. `w1profile` B/ev is identical on
+all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, gives the same digests, and B/ev within 0.4% (0.2 bytes, on q3). TPC-DI was not run: a circuit without groups runs none of the changed code on a step. The mutants of `control.toml`, `tcp.toml`, `cluster.toml`, `waits.toml` and
+`hang.toml` are killed. The new tests add 3 s to the cluster classes in the default suite, and 75 s to a forced one, nearly all of it for three more runs of the 26-view program.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into
