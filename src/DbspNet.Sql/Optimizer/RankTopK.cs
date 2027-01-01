@@ -41,8 +41,9 @@ internal static class RankTopKMode
 /// <code>
 ///   σ[rn = 1 ∧ q](R)  ≡  σ[q](π[X, 1 AS rn](TopK(X, 1)))
 ///   σ[rn ≤ k ∧ q](R)  ≡  σ[q](Rank(TopK(X, k)))            k &gt; 1
+///   σ[rn = k ∧ q](R)  ≡  σ[rn = k ∧ q](Rank(TopK(X, k)))   k &gt; 1
 /// </code>
-/// Both are local equivalences: rn keeps its value for every row the filter passes, so the rewrite is
+/// All are local equivalences: rn keeps its value for every row the filter passes, so the rewrite is
 /// right whoever else reads rn. Predicate pushdown brings the filter to the rank; a single-use CTE
 /// between them is inlined by <see cref="InlineRankCtes"/>.
 /// </summary>
@@ -65,10 +66,10 @@ internal static class RankTopK
         long limit = 0;
         for (var i = 0; i < conjuncts.Count; i++)
         {
-            if (TryBound(conjuncts[i], c => c == rankIndex, out _, out limit))
+            if (TryBound(conjuncts[i], c => c == rankIndex, out _, out var bound) && (at < 0 || bound < limit))
             {
                 at = i;
-                break;
+                limit = bound;
             }
         }
 
@@ -77,7 +78,20 @@ internal static class RankTopK
             return null;
         }
 
-        var topK = new PartitionedTopKPlan(rank.Input, rank.PartitionKeys, rank.SortKeys, rank.Function, limit);
+        // Over a cut by the same rank, a smaller k replaces it; another would do nothing, and rn = k,
+        // which stays above the rank, would form it again on every pass.
+        var input = rank.Input;
+        if (input is PartitionedTopKPlan cut && PlanCse.SameRanking(cut, rank))
+        {
+            if (cut.Limit <= limit)
+            {
+                return null;
+            }
+
+            input = cut.Input;
+        }
+
+        var topK = new PartitionedTopKPlan(input, rank.PartitionKeys, rank.SortKeys, rank.Function, limit);
         LogicalPlan replaced;
         if (limit == 1)
         {
@@ -100,8 +114,41 @@ internal static class RankTopK
         }
 
         Interlocked.Increment(ref RankTopKMode.Rewritten);
-        conjuncts.RemoveAt(at);
+        if (limit == 1 || conjuncts[at] is not ResolvedBinary { Operator: BinOp.Equal })
+        {
+            conjuncts.RemoveAt(at);
+        }
+
         return conjuncts.Count == 0 ? replaced : new FilterPlan(replaced, ExpressionRewriter.AndAll(conjuncts));
+    }
+
+    /// <summary>
+    /// <c>π(R)</c> or <c>π(σ(R))</c> over the rank's input where neither reads the rank, the last column;
+    /// <see langword="null"/> otherwise. A rank gives every row its weight back, but a ROW_NUMBER one copy at a
+    /// time, so a row of weight 2^40 would be 2^40 rows that the projection adds up again (#231 review).
+    /// </summary>
+    /// <remarks>
+    /// A rank also leaves out rows whose integrated weight is negative. There are none by the input contract
+    /// (docs/input-contract.md row A), except under DBSPNET_SIGNED_INPUTS, where the rank stays unless its input
+    /// is known to have none.
+    /// </remarks>
+    internal static ProjectPlan? DropUnreadRank(ProjectPlan plan)
+    {
+        var filter = plan.Input as FilterPlan;
+        if (!RankTopKMode.Enabled || (filter?.Input ?? plan.Input) is not PartitionedRankPlan rank)
+        {
+            return null;
+        }
+
+        var rankIndex = rank.Schema.Count - 1;
+        if (plan.Projections.Any(p => ExpressionRewriter.CollectColumnIndices(p.Expression).Contains(rankIndex))
+            || (filter is not null && ExpressionRewriter.CollectColumnIndices(filter.Predicate).Contains(rankIndex))
+            || (SignedInputsMode.Enabled && !PlanWeightPositivity.IsNonNegative(rank.Input)))
+        {
+            return null;
+        }
+
+        return plan with { Input = filter is null ? rank.Input : new FilterPlan(rank.Input, filter.Predicate) };
     }
 
     private static ResolvedLiteral OneOf(SqlType type) => type switch
@@ -111,8 +158,9 @@ internal static class RankTopK
     };
 
     /// <summary>
-    /// Whether <paramref name="c"/> bounds a column <paramref name="isRank"/> accepts: <c>col = 1</c>,
+    /// Whether <paramref name="c"/> bounds a column <paramref name="isRank"/> accepts: <c>col = k</c>,
     /// <c>col &lt;= k</c>, <c>col &lt; k</c> or a reversed form, k an integer literal, limit ≥ 1.
+    /// An equality bounds the column by k without being that bound: it holds for the k-th rank alone.
     /// </summary>
     internal static bool TryBound(ResolvedExpression c, Func<int, bool> isRank, out int column, out long limit)
     {
@@ -156,8 +204,7 @@ internal static class RankTopK
 
         limit = op switch
         {
-            BinOp.Equal when k == 1 => 1,
-            BinOp.LessEqual => k,
+            BinOp.Equal or BinOp.LessEqual => k,
             BinOp.Less => k - 1,
             _ => 0,
         };
@@ -169,9 +216,12 @@ internal static class RankTopK
         ResolvedLiteral { Kind: LiteralKind.Integer, Value: long v } => v,
         ResolvedLiteral { Kind: LiteralKind.Integer, Value: int v } => v,
         ResolvedLiteral { Kind: LiteralKind.Integer, Value: short v } => v,
-        // Only a cast that can't fail or yield NULL: TRY_CAST(1000 AS TINYINT) is NULL (no row passes)
-        // and CAST(1000 AS TINYINT) raises, neither a bound of 1000 (#48 review).
-        ResolvedCast { Safe: false, NarrowIntegerBits: 0, Operand: var o } => IntegerLiteral(o),
+        // Only a cast that can't fail, yield NULL or change the value: TRY_CAST(1000 AS TINYINT) is NULL
+        // (no row passes) and CAST(1000 AS TINYINT) raises, neither a bound of 1000 (#48 review); nor is
+        // CAST(3000000000 AS INT) one, and CAST(16777219 AS REAL) is 16777220 (#231 review).
+        ResolvedCast { Safe: false, NarrowIntegerBits: 0, Type: SqlBigintType, Operand: var o } => IntegerLiteral(o),
+        ResolvedCast { Safe: false, NarrowIntegerBits: 0, Type: SqlIntegerType, Operand: var o }
+            when IntegerLiteral(o) is >= int.MinValue and <= int.MaxValue and var v => v,
         _ => null,
     };
 

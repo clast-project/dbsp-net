@@ -349,7 +349,8 @@ Checked on 2026-12-07:
   bounded number of times, and then assert once:
   - `GcSurvivalTests.Promotions_AndDeaths_AreChargedToTheirCategory` redoes its allocation phase
     if another test's GC landed inside it, before any assertion has run. It also collects until
-    the kept arrays leave gen0, because the GC chooses whether to promote.
+    the kept arrays leave gen0, adding survivors before each GC: a compacting GC can keep a few
+    in gen0 however often it runs (#237).
   - `GcSurvivalTests.TheSentinel_PollsAfterEveryGc` forces up to 10 GCs until the sentinel has
     polled, then asserts that it did.
   - `KeyProbeTests` runs one pass unmeasured, every time, so that one-off runtime allocations land

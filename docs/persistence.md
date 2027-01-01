@@ -244,7 +244,13 @@ interrupted write's temporary is a note), and a WAL store if the directory is on
 segment, with ticks or without; WAL segment files with no WAL manifest are a problem, not an empty
 store, except empty segment-0 files alone, which a first start leaves when it fails or is killed
 before its first manifest (a note: nothing was recorded, and the next start begins fresh over them; the rest of the store is still checked); a segment file for a table the manifest does not list is a problem, one with an id it does
-not name is a note, since a pruned segment's delete is best effort and replay ignores it). It reports files a manifest lists that are missing, files in a snapshot directory no
+not name is a note, since a pruned segment's delete is best effort and replay ignores it). Snapshot directories with no `current.txt` are a problem (the pointer may have been lost), except
+where the journal still holds every tick from the first up to each snapshot's (the one its manifest
+records, or without a manifest the one its directory is named for): a note, as nothing can have been lost. A process killed during its first snapshot leaves that, and a restart
+replays from tick zero. With no journal beside the snapshots (a snapshot every batch, or a WAL, which
+is another store), or one that ends before the snapshot (a forced checkpoint also covers ticks not
+journaled), an interrupted first snapshot cannot be told from a lost one, and is a problem.
+It reports files a manifest lists that are missing, files in a snapshot directory no
 manifest lists, incomplete snapshot directories (an interrupted write; a note), and run files no
 snapshot names (a note). `--quick` reads manifests, run footers and cross-references only, and
 checks listed files' and WAL segments' lengths, and that every block a block set names lies within
@@ -937,7 +943,8 @@ recovery, input-schema drift and table-set mismatch refused, and a view-body
 refactor still replaying — the fingerprint covers input schemas only).
 
 `WalRecorder.CreateAsync` accepts an optional snapshot store. On reopen,
-the recorder loads the snapshot first (if `Snapshot.ExistsAsync`), then
+the recorder loads the snapshot first (if there is a `current.txt`; one naming a
+snapshot that cannot be read fails the open), then
 replays only WAL ticks past
 the snapshot's tick. `WalSegment` carries `StartTick` (manifest schema
 v2, with v1 → v2 cumulative-reconstruction on read) so whole segments
@@ -994,6 +1001,11 @@ tick so absolute tick numbers stay consistent across the
 snapshot/WAL boundary. The recorder validates the pairing on open:
 if the snapshot's tick exceeds the WAL's coverage, it throws
 `InvalidDataException` rather than silently producing wrong state.
+So it does if the WAL starts past the snapshot's tick, or past tick
+zero with no snapshot (#235): the WAL is cut only up to a committed
+snapshot, so that snapshot has been lost, or the store was opened
+without it or with an older one. A store where no snapshot ever
+committed has a WAL from tick zero, and opens by replaying all of it.
 
 ### What ships in (D) — spine
 

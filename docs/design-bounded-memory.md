@@ -4494,7 +4494,20 @@ side of an outer join only. It never moves across a TOP-K, a window or a rank, b
 pushdown barrier.
 
 Rule (2) costs a rank over at most k rows per partition. Both xt views and 27 of the 96 models that filter a
-rank use k = 1. A `rn = k` for k > 1, `rn >= k`, `rn BETWEEN` and `rn <> 1` stay as they are.
+rank use k = 1. `rn >= k`, `rn BETWEEN` and `rn <> 1` stay as they are.
+
+Added for #160, `rn = k` for k > 1:
+
+    (3)  σ[rn = k ∧ q](R)   ≡  σ[rn = k ∧ q](Rank(TopK(X, P, O, f, k), P, O, f))
+
+It is (2) with the equality kept, since the first k ranks hold the k-th. The kept filter would match again on
+the next pass, so a rank already over a cut of the same ranking at k or less is left alone, and one over a
+larger cut has that cut replaced.
+
+A rank that nothing reads is dropped: π(R) and π(σ(R)) read X instead (`DropUnreadRank`, #231 review), which
+also spares a ROW_NUMBER numbering each copy of a heavy row. A rank leaves out rows of negative weight, so under
+`DBSPNET_SIGNED_INPUTS` it stays unless X is known to have none. It also stays where something other than a
+projection, a filter or a join is directly above it, such as a semi-join.
 
 #### 5.51.2 Getting the filter onto the rank
 
@@ -4547,7 +4560,7 @@ inlined every scan it should.
   equals serial.
 - **Shapes covered:** the CTE pair; below an INNER JOIN; rn selected after `rn = 1`; `rn <= 2` with rn
   selected (rule 2); `RANK` / `DENSE_RANK` with ties; a global rank; a CTE scanned twice (no inline); a
-  filter above a LEFT JOIN on the ranked nullable side (no rewrite); `rn = 2` (no rewrite).
+  filter above a LEFT JOIN on the ranked nullable side (no rewrite); `rn = 2` (rule 3).
 - **The data:** inserts, deletes, weight-2 rows, NULL keys, and ties that differ only in the tie-break
   columns.
 - **Structure:** `PartitionedRankOp` count per view with the rewrite on and off.

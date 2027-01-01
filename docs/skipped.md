@@ -374,9 +374,13 @@ reflect that shape, not a backlog.
         `k = 1`, and for a larger `k` the rank from the TOP-K itself (#159; on
         the structural path, a rank having no typed one). `ROW_NUMBER` breaks
         ties by the subquery's own columns, as the TOP-K picks its rows; over a CTE it breaks them by the whole source row, so
-        tied rows may be numbered differently there. Still refused: a subquery rank
-        with no `<= k` filter, and a correlated reference to the rank from inside a
-        subquery, unless the query also reads the rank outside it.
+        tied rows may be numbered differently there. Without a `<= k` filter the rank is
+        an ordinary column of the subquery (#160), numbered as the TOP-K numbers it; a
+        changed row can then re-emit every later row of its partition. `rn = k` for
+        `k > 1` is bounded by the optimizer, over a CTE too: a TOP-K at `k`, ranked,
+        with the filter kept above it. Still refused: a correlated reference to the
+        rank from inside a subquery beside a `<= k` filter, unless the query also
+        reads the rank outside that subquery.
       - **[P2]** `QUALIFY` (Snowflake/BigQuery/DuckDB sugar for the same pattern
         without a derived table).
       - **[P2]** A window function over a grouped/aggregated/`DISTINCT` inner

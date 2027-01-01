@@ -324,10 +324,9 @@ public sealed partial class Resolver
     {
         var scope = WithCtes(stmt.Ctes, outerCteScope, outer);
 
-        // Partitioned TOP-K (ROW_NUMBER/RANK/DENSE_RANK in the `… OVER (…) <= k`
-        // filter pattern) is recognised structurally before normal resolution,
-        // because there is no general window-function plan node — only this
-        // shape is supported.
+        // A ranking function in a derived table: a partitioned TOP-K where this
+        // query bounds the rank (`… OVER (…) <= k`), a rank of every row otherwise.
+        // Recognised structurally before normal resolution.
         if (TryResolvePartitionedTopK(stmt, scope, outer) is { } partitioned)
         {
             return partitioned;
@@ -1137,16 +1136,19 @@ public sealed partial class Resolver
     /// Recognise the incremental partitioned TOP-K pattern —
     /// <c>SELECT … FROM (SELECT …, {ROW_NUMBER|RANK|DENSE_RANK}() OVER
     /// (PARTITION BY … ORDER BY …) AS rn FROM …) WHERE rn &lt;= k</c> — and lower
-    /// it to a <see cref="PartitionedTopKPlan"/>. Returns <c>null</c> when
-    /// <paramref name="stmt"/> is not a window query at all (ordinary resolution
-    /// proceeds); throws a <see cref="ResolveException"/> when a window function
-    /// is present but used outside the supported pattern.
+    /// it to a <see cref="PartitionedTopKPlan"/>. Without such a filter the derived
+    /// table is a <see cref="PartitionedRankPlan"/> over every row (#160). Returns
+    /// <c>null</c> when <paramref name="stmt"/> is not a window query at all (ordinary
+    /// resolution proceeds); throws a <see cref="ResolveException"/> when a window
+    /// function is present but used outside the supported pattern.
     /// </summary>
     /// <remarks>
     /// The derived table exposes the rank only where the enclosing query reads it
     /// beside the filter, by name or through a star (#106): a <see cref="PartitionedRankPlan"/>
     /// over the TOP-K's rows, or the constant 1 for <c>k = 1</c>. Otherwise it is never
-    /// materialised. The <c>&lt;= k</c> filter is consumed, and the rest of the enclosing query is resolved normally over the
+    /// materialised. Without a bound it is always there, and ranks the same rows the TOP-K would,
+    /// so <c>ROW_NUMBER</c> numbers tied rows alike whether or not a filter bounds it.
+    /// The <c>&lt;= k</c> filter is consumed, and the rest of the enclosing query is resolved normally over the
     /// TOP-K result via a <see cref="PreResolvedRelation"/>. Standard SQL forbids
     /// referencing a window alias in the same query's WHERE, so the derived-table
     /// spelling is the portable one; <c>QUALIFY</c> is deferred (see
@@ -1220,18 +1222,11 @@ public sealed partial class Resolver
                 "a window function over a grouped/aggregated query is not supported in v1");
         }
 
-        // The enclosing query must filter the rank alias with `< k` / `<= k`
-        // (or the reversed `k >= rn` / `k > rn`).
-        if (stmt.Where is null)
-        {
-            throw new ResolveException(
-                "a ranking window function requires a `" + rankAlias + " <= k` filter in the " +
-                "enclosing query (the incremental TOP-K pattern)");
-        }
-
+        // A `< k` / `<= k` filter on the rank alias (or the reversed `k >= rn` / `k > rn`)
+        // in the enclosing query makes it a TOP-K.
         long? limit = null;
         var residual = new List<Expression>();
-        foreach (var c in SplitAndConjuncts(stmt.Where))
+        foreach (var c in stmt.Where is null ? [] : SplitAndConjuncts(stmt.Where))
         {
             if (limit is null && TryMatchRankFilter(c, rankAlias, dt.Alias, out var k))
             {
@@ -1241,13 +1236,6 @@ public sealed partial class Resolver
             {
                 residual.Add(c);
             }
-        }
-
-        if (limit is null)
-        {
-            throw new ResolveException(
-                "a ranking window function requires a `" + rankAlias + " <= k` (or `< k`) filter in " +
-                "the enclosing query; other comparisons on the rank are not the TOP-K pattern");
         }
 
         // Whether the enclosing query reads the rank beside the filter, by name or through a star (#106).
@@ -1267,7 +1255,7 @@ public sealed partial class Resolver
         // as hidden trailing columns so they resolve against the inner FROM scope.
         var visiblePlan = ResolveQuery(innerNoWindow, scope, outer);
         var visibleSchema = visiblePlan.Schema;
-        if (readsRank && visibleSchema.Columns.Any(c => c.Name == rankAlias))
+        if (limit is not null && readsRank && visibleSchema.Columns.Any(c => c.Name == rankAlias))
         {
             throw new ResolveException($"column '{rankAlias}' is ambiguous");
         }
@@ -1306,16 +1294,19 @@ public sealed partial class Resolver
             sortKeys.Add(new SortKey(new ResolvedColumn(idx, baseSchema[idx].Type), descending, nullsFirst));
         }
 
-        LogicalPlan topk = new PartitionedTopKPlan(basePlan, partitionKeys, sortKeys, func, limit.Value);
+        LogicalPlan topk = limit is { } bound
+            ? new PartitionedTopKPlan(basePlan, partitionKeys, sortKeys, func, bound)
+            : basePlan;
 
         // The rank, where the enclosing query reads it: 1 under a limit of 1, otherwise a rank over the
         // kept rows, which rank as they did among all rows (docs/design-bounded-memory.md §5.51.1).
+        // Without a limit it is an ordinary column, read or not: a subquery may read it (#160).
         ResolvedExpression? rank = null;
         var rankAt = -1;
-        if (readsRank)
+        if (readsRank || limit is null)
         {
             var rankType = new SqlBigintType(false);
-            if (limit.Value == 1)
+            if (limit == 1)
             {
                 rank = new ResolvedLiteral(LiteralKind.Integer, 1L, rankType);
             }
@@ -1442,8 +1433,8 @@ public sealed partial class Resolver
     /// Equality matches only at <c>k = 1</c>. Ranks start at 1, so <c>rank = 1</c> is
     /// exactly <c>rank &lt;= 1</c> (true for RANK/DENSE_RANK under ties as well). For
     /// <c>k &gt; 1</c> the two diverge — <c>rank = 3</c> selects the third rank alone,
-    /// which TOP-K cannot express — so those fall through unmatched and are reported
-    /// as an unsupported rank use.
+    /// which a TOP-K alone cannot express — so those are left to the filter over the
+    /// rank, which the optimizer bounds (<c>RankTopK</c>).
     /// </summary>
     private static bool TryMatchRankFilter(Expression c, string rankAlias, string dtAlias, out long limit)
     {

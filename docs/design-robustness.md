@@ -890,7 +890,10 @@ about finding those failures before users do.
       is left out of the listing.
     - *Noted, not changed.* `verify` on a store whose first checkpoint failed reports "snapshot
       directories exist but nothing is committed" as a problem; a restart there correctly starts
-      empty, and the loops treat it as nothing to check.
+      empty, and the loops treat it as nothing to check. *Changed since (#185):* the loops' final
+      check did not, and failed a whole store when every snapshot of a loop had been killed and the
+      last child finished from the journal or the WAL. It is now a note when nothing can have been
+      lost (docs/persistence.md, "Checking a store offline").
     - *Mutants.* `tests/mutants/crashloops.toml`, seven, all killed: the two fixes undone, a
       restart that skips the tick journal, a dead process's spill directory never swept, a
       snapshot's tick recorded before it is written, journal ticks dropped before they are appended,

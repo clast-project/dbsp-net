@@ -42,10 +42,9 @@ public class GcSurvivalTests
 
         const long keptBytes = 100 * 1000, droppedBytes = 50 * 1000;
 
-        // A gen0 GC: what is kept leaves gen0, what is not dies there. The GC decides per collection
-        // whether to promote gen0's survivors, and under load it often keeps them in gen0 (seen on
-        // 4-core CI runners): collect again until they have left. The dropped arrays died in the
-        // first one, so the later ones see only what is kept.
+        // A gen0 GC: what is kept leaves gen0, what is not dies there. The GC may keep so few
+        // survivors in gen0: see CollectUntilOutOfGen0. The dropped arrays died in the first GC, so
+        // the later ones see only what is kept.
         GC.Collect(0, GCCollectionMode.Forced, blocking: true);
         CollectUntilOutOfGen0(holder.Arrays!);
         GcSurvival.Poll();
@@ -96,14 +95,43 @@ public class GcSurvivalTests
 
     private static GcSurvival.Totals Of(string name) => GcSurvival.Snapshot().Single(c => c.Name == name).Totals;
 
+    // A compacting gen0 GC promotes its survivors only if they exceed a threshold (a fraction of
+    // gen0's minimum budget, so it grows with the L3 cache) or gen1 is smaller than that threshold
+    // (decide_on_promotion_surv in the runtime's gc.cpp). The 100 KB kept here is under it, and while
+    // parallel tests fill gen0 with garbage every GC compacts: the arrays can then stay in gen0
+    // however many GCs run, or however long the test waits (#237). So each retry adds survivors,
+    // doubling up to 128 MB in all, until the GC promotes everything that survives.
     private static void CollectUntilOutOfGen0(List<byte[]> arrays)
     {
-        for (var i = 0; i < 100 && AnyInGen0(arrays); i++)
+        const int maxGcs = 100, maxBallastMb = 128;
+        var (gen0, gen1, gen2) = (GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2));
+        var ballast = new List<byte[]>();
+        var ballastMb = 0;
+        for (var i = 0; i < maxGcs && AnyInGen0(arrays); i++)
         {
+            for (var target = Math.Min(Math.Max(1, ballastMb * 2), maxBallastMb); ballastMb < target; ballastMb++)
+            {
+                // Small arrays: one of 85,000 bytes or more would go to the LOH, not gen0.
+                for (var k = 0; k < 1024; k++)
+                {
+                    ballast.Add(new byte[1024]);
+                }
+            }
+
             GC.Collect(0, GCCollectionMode.Forced, blocking: true);
         }
 
-        Assert.False(AnyInGen0(arrays), "the kept arrays stayed in gen0 through 100 forced gen0 GCs");
+        GC.KeepAlive(ballast);
+        if (AnyInGen0(arrays))
+        {
+            var info = GC.GetGCMemoryInfo(GCKind.Any);
+            Assert.Fail(
+                $"kept arrays stayed in gen0 through {maxGcs} forced gen0 GCs with {ballastMb} MB of ballast; "
+                + $"GCs since: gen0 {GC.CollectionCount(0) - gen0}, gen1 {GC.CollectionCount(1) - gen1}, "
+                + $"gen2 {GC.CollectionCount(2) - gen2}; last GC: gen{info.Generation}, compacted {info.Compacted}, "
+                + $"promoted {info.PromotedBytes} bytes, pinned {info.PinnedObjectsCount}, gen1 size "
+                + $"{info.GenerationInfo[1].SizeAfterBytes}; latency mode {System.Runtime.GCSettings.LatencyMode}");
+        }
     }
 
     private static bool AnyInGen0(List<byte[]> arrays)

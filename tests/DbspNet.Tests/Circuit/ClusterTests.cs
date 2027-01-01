@@ -815,14 +815,6 @@ public class ClusterTests
             network: new InMemoryNetwork(2, new NetworkFaults(5, Delayed: 100, Copied: 20)), control: Control(tcp));
         cluster.Network.Quiet = _ => false;
         cluster.Poll = TimeSpan.FromMilliseconds(1);
-        var asked = new HashSet<(int, int, long)>();
-        cluster.Asked = (reports, found) =>
-        {
-            foreach (var (from, to) in found.Unsettled)
-            {
-                asked.Add((from, to, reports[from].Sent[to]));
-            }
-        };
         for (var tick = 0; tick < 3; tick++)
         {
             foreach (var table in new[] { "t", "u" })
@@ -837,8 +829,10 @@ public class ClusterTests
             Assert.Equal(whole.Outputs["q1"].CurrentView, cluster.CurrentView("q1"));
         }
 
-        Assert.NotEmpty(asked);
-        Assert.InRange(cluster.Network.Markers, 1, asked.Count);
+        // Not against the reports: a group may send more between its report and its marker, which then has a total that no report had.
+        var markers = cluster.Network.MarkersSent.Select(m => (m.From, m.To, GroupMarker.Decode(m.Bytes).Total)).ToArray();
+        Assert.NotEmpty(markers);
+        Assert.Distinct(markers);
     }
 
     /// <summary>The groups take two exchanges in opposite orders. Neither can tell: each waits for the other.</summary>

@@ -85,10 +85,32 @@ public class RankTopKTests
             "SELECT d.k, x.id FROM d LEFT JOIN (SELECT id, p, " +
             "ROW_NUMBER() OVER (PARTITION BY p ORDER BY id) AS rn FROM t) AS x ON d.k = x.p WHERE x.rn = 1", 1, 1, true),
 
-        // rn = 2 is not a TOP-K.
+        // rn = 2: the TOP-K of 2 emits the rank, and the filter stays.
         ("eq2",
             "WITH r AS (SELECT id, p, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o, id) AS rn FROM t) " +
-            "SELECT id, p FROM r WHERE rn = 2", 1, 1, true),
+            "SELECT id, p FROM r WHERE rn = 2", 0, 1, true),
+
+        // A derived table's rank with no bound the resolver takes (#160): the same rank of every row, which
+        // the optimizer bounds where it can. ROW_NUMBER's ties are the subquery's own columns.
+        ("derived_all",
+            "SELECT * FROM (SELECT p, v, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o) AS r FROM t) AS q", 1, 1, true),
+        ("derived_eq2",
+            "SELECT * FROM (SELECT p, v, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o) AS r FROM t) AS q WHERE r = 2", 0, 1, true),
+        ("derived_eq2rank",
+            "SELECT p, v FROM (SELECT p, v, RANK() OVER (PARTITION BY p ORDER BY o) AS r FROM t) AS q WHERE 2 = r AND v > 0", 0, 1, true),
+        ("derived_ge2",
+            "SELECT p, r FROM (SELECT p, v, DENSE_RANK() OVER (PARTITION BY p ORDER BY o) AS r FROM t) AS q WHERE r >= 2", 1, 1, true),
+        ("derived_scalar",
+            "SELECT * FROM (SELECT p, RANK() OVER (PARTITION BY p ORDER BY o) AS r, (SELECT MAX(k) FROM d) AS m FROM t) AS q WHERE r > 1", 1, 1, true),
+        ("derived_correlated",
+            "SELECT k FROM d WHERE EXISTS (SELECT 1 FROM (SELECT p, v, RANK() OVER (PARTITION BY p ORDER BY o) AS r FROM t) AS q " +
+            "WHERE q.p = d.k AND q.r = 3)", 0, 1, true),
+
+        // A rank nobody reads is gone, under a filter, a join or a cut (#231 review).
+        ("derived_unread",
+            "SELECT p, v FROM (SELECT p, v, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o) AS r FROM t) AS q WHERE v > 0", 0, 1, true),
+        ("joined_unread",
+            "SELECT d.name, q.v FROM (SELECT p, v, RANK() OVER (ORDER BY o) AS r FROM t) AS q INNER JOIN d ON q.p = d.k", 0, 1, true),
 
         // The rank read beside the filter in the query over the derived table: by star, by name, in an
         // expression, a residual, a GROUP BY, a window, under a semi-join (#106). The resolver forms these
@@ -117,6 +139,11 @@ public class RankTopKTests
         ("outer_semijoin",
             "SELECT * FROM (SELECT p, r1.v, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o DESC, id, v) AS r, id " +
             "FROM t AS r1) AS q WHERE r <= 2 AND id IN (SELECT k FROM d)", 0, 1, true),
+
+        // r = 2 tightens the resolver's cut at 3 instead of putting another TOP-K over it.
+        ("outer_tighter",
+            "SELECT * FROM (SELECT p, v, RANK() OVER (PARTITION BY p ORDER BY o) AS r " +
+            "FROM t) AS q WHERE r <= 3 AND r = 2", 0, 1, true),
     ];
 
     private static string[] Program(IEnumerable<string>? names = null)
@@ -357,7 +384,8 @@ public class RankTopKTests
                 (v.RanksOn, v.RanksOff) == (Count(on.Circuit, v.Name, "PartitionedRankOp"), Count(off.Circuit, v.Name, "PartitionedRankOp")),
                 $"{v.Name}: ranks on/off = {Count(on.Circuit, v.Name, "PartitionedRankOp")}/{Count(off.Circuit, v.Name, "PartitionedRankOp")}, " +
                 $"expected {v.RanksOn}/{v.RanksOff}");
-            var rewritten = v.RanksOn < v.RanksOff && !v.Name.StartsWith("outer_", StringComparison.Ordinal);
+            var rewritten = v.RanksOn < v.RanksOff && !v.Name.StartsWith("outer_", StringComparison.Ordinal)
+                && !v.Name.EndsWith("_unread", StringComparison.Ordinal);
             var topKsOff = Count(off.Circuit, v.Name, "PartitionedTopK");
             Assert.Equal(topKsOff + (rewritten ? 1 : 0), Count(on.Circuit, v.Name, "PartitionedTopK"));
             if (v.Name.StartsWith("outer_", StringComparison.Ordinal))
@@ -365,6 +393,88 @@ public class RankTopKTests
                 Assert.Equal(1, topKsOff);
             }
         }
+    }
+
+    // A bound's literal is read through casts that keep its value only. 16777219 is 16777220 as a REAL, the
+    // rank of the second row here; and 3000000000 is no INT, which the filter must still say.
+    [Theory]
+    [InlineData("rn = CAST(CAST(16777219 AS REAL) AS BIGINT)", "2")]
+    [InlineData("rn <= CAST(CAST(16777219 AS REAL) AS BIGINT)", "1 2")]
+    [InlineData("rn <= CAST(3000000000 AS INT)", null)]
+    [InlineData("rn <= CAST(CAST(1 AS INT) AS BIGINT)", "1")]
+    public void A_bound_is_not_read_through_a_cast_that_changes_it(string bound, string? expected)
+    {
+        foreach (var on in new[] { false, true })
+        {
+            var q = With(on, () =>
+            {
+                var resolver = new Resolver(new Catalog());
+                resolver.Resolve(Parser.ParseStatement("CREATE TABLE w (o INT NOT NULL)"));
+                var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(
+                    $"SELECT o FROM (SELECT o, RANK() OVER (ORDER BY o) AS rn FROM w) AS q WHERE {bound}"))).Query;
+                return PlanToCircuit.Compile(PlanOptimizer.Optimize(plan));
+            });
+            q.Table("w").Push([([1], 16777219L), ([2], 1L)]);
+            if (expected is null)
+            {
+                Assert.ThrowsAny<Exception>(q.Step);
+                continue;
+            }
+
+            q.Step();
+            Assert.Equal(expected, string.Join(" ", q.Current.Select(r => $"{r.Key[0]}").Order(StringComparer.Ordinal)));
+        }
+    }
+
+    private static CompiledQuery Optimized(string query)
+    {
+        var resolver = new Resolver(new Catalog());
+        resolver.Resolve(Parser.ParseStatement("CREATE TABLE w (o INT NOT NULL)"));
+        var plan = ((SelectPlan)resolver.Resolve(Parser.ParseStatement(query))).Query;
+        return PlanToCircuit.Compile(PlanOptimizer.Optimize(plan));
+    }
+
+    // The copies of a row are one output row, not a numbered one each, added up again.
+    [Fact]
+    public void An_unread_rank_does_not_number_the_copies_of_a_row()
+    {
+        var q = Optimized("SELECT o FROM (SELECT o, ROW_NUMBER() OVER (ORDER BY o) AS rn FROM w) AS q");
+        Assert.DoesNotContain(q.Circuit.Operators, o => o.GetType().Name.StartsWith("PartitionedRankOp", StringComparison.Ordinal));
+        q.Table("w").Push([([1], 1000L)]);
+        q.Step();
+        Assert.Equal(1000L, Assert.Single(q.Current).Value.Value);
+    }
+
+    // A rank leaves out rows of negative weight, which only DBSPNET_SIGNED_INPUTS admits: there it stays, read or not.
+    [Fact]
+    public void An_unread_rank_stays_where_weights_may_be_negative()
+    {
+        SignedInputsMode.Enabled = true;
+        try
+        {
+            var q = Optimized("SELECT o FROM (SELECT o, RANK() OVER (ORDER BY o) AS rn FROM w) AS q");
+            q.Table("w").Push([([1], 1L), ([2], -1L)]);
+            q.Step();
+            Assert.Equal(1, Assert.Single(q.Current).Key[0]);
+        }
+        finally
+        {
+            SignedInputsMode.Reset();
+        }
+    }
+
+    // A position past BIGINT is outside every cut, not an error (docs/design-data-errors.md, "Positions"): the
+    // second row's rank would be 2^63, and no row has rank 2.
+    [Theory]
+    [InlineData("rn <= 2", 1)]
+    [InlineData("rn = 2", 0)]
+    public void A_rank_past_bigint_is_outside_the_cut(string bound, int rows)
+    {
+        var q = Optimized($"WITH r AS (SELECT o, RANK() OVER (ORDER BY o) AS rn FROM w) SELECT o FROM r WHERE {bound}");
+        q.Table("w").Push([([1], long.MaxValue)]);
+        q.Table("w").Push([([2], 1L)]);
+        q.Step();
+        Assert.Equal(rows, q.Current.Count);
     }
 
     // The CTE pair compiles with no rank at W > 1 as well (the parallel program compiles CTE bodies
