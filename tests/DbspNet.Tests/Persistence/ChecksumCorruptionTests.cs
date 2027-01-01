@@ -916,6 +916,72 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>Snapshot directories and no pointer (issue #185): a note when the journal still holds every tick from
+    /// the first up to the snapshot's; otherwise the pointer may have been lost, and a problem.</summary>
+    [Theory]
+    [InlineData("snap-6/op-0/x", 1, 6, true)] // the first snapshot, interrupted
+    [InlineData("snap-6/op-0/x", 0, 0, false)] // or a committed one that lost its manifest too: nothing tells
+    [InlineData("snap-6/worker-0/manifest.json", 1, 6, true)] // a parallel one: its marker is parallel.json
+    [InlineData("snap-6/manifest.json", 0, 0, false)]
+    [InlineData("snap-6.1/parallel.json", 0, 0, false)]
+    [InlineData("snap-6/manifest.json", 1, 6, false)] // its manifest does not open, so its tick is unknown
+    [InlineData("snap-6/op-0/x", 4, 9, false)]
+    [InlineData("snap-6/op-0/x", 1, 3, false)] // a forced checkpoint commits ticks that were never journaled
+    [InlineData("snap-6.1/op-0/x", 1, 5, false)]
+    [InlineData("snap-6/worker-0/manifest.json", 1, 5, false)]
+    [InlineData("snap-6.1/op-0/x", 1, 6, true)]
+    [InlineData("snap-x/op-0/x", 1, 6, false)] // no tick to compare
+    public async Task Verify_SnapshotsAndNoPointer_IsAProblemOnlyIfSomethingMayBeLost(string file, int first, int last, bool ok)
+    {
+        var fs = new InMemoryTableFileSystem();
+        await fs.WriteAllBytesAsync(file, "{}"u8.ToArray());
+        if (last > 0)
+        {
+            await new TickJournal(fs).AppendAsync([.. Enumerable.Range(first, last - first + 1).Select(t => new JournalTick(t, "a", "0"))]);
+        }
+
+        var report = await CheckpointVerifier.VerifyAsync(fs);
+        Assert.Equal(!ok, report.Problems.Any(p => p.Path == "current.txt"));
+        Assert.Equal(ok, report.Notes.Any(n => n.StartsWith("no current.txt", StringComparison.Ordinal)));
+    }
+
+    /// <summary>As above, for a finished snapshot at tick 6: the tick its manifest records counts, not the one its
+    /// directory is named for.</summary>
+    [Theory]
+    [InlineData("snap-6", 1, 6, true)]
+    [InlineData("snap-6", 1, 5, false)] // the journal ends before the snapshot
+    [InlineData("snap-6", 4, 9, false)] // it was cut: a snapshot did commit
+    [InlineData("snap-4", 1, 5, false)]
+    [InlineData("snap-4", 1, 6, true)]
+    public async Task Verify_AFinishedSnapshotAndNoPointer_IsJudgedByItsManifestsTick(string dir, int first, int last, bool ok)
+    {
+        var written = new InMemoryTableFileSystem();
+        var program = Compile(["CREATE TABLE t (id INT NOT NULL)"], "SELECT id FROM t");
+        for (var i = 0; i < 6; i++)
+        {
+            program.Table("t").Insert(i);
+            program.Step();
+        }
+
+        await Snapshot.WriteAsync(program.Circuit, written);
+        var fs = new InMemoryTableFileSystem();
+        foreach (var f in await written.ListAsync(string.Empty).ToListAsync())
+        {
+            if (f.Path != "current.txt")
+            {
+                await fs.WriteAllBytesAsync(f.Path.Replace("snap-6/", dir + "/", StringComparison.Ordinal), await written.ReadAllBytesAsync(f.Path));
+            }
+        }
+
+        await new TickJournal(fs).AppendAsync([.. Enumerable.Range(first, last - first + 1).Select(t => new JournalTick(t, "a", "0"))]);
+
+        var report = await CheckpointVerifier.VerifyAsync(fs);
+        Assert.Contains(dir, report.Snapshots);
+        Assert.True(ok == report.Ok, string.Join("; ", report.Problems));
+        Assert.Equal(!ok, report.Problems.Any(p => p.Path == "current.txt"));
+        Assert.Equal(ok, report.Notes.Any(n => n.StartsWith("no current.txt", StringComparison.Ordinal)));
+    }
+
     [Fact]
     public async Task Verify_AWalSegmentClosedWithNoTicks_IsChecked()
     {
