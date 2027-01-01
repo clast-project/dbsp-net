@@ -26,6 +26,7 @@ internal sealed class ControlConnection : IDisposable
     private readonly Thread _writer;
     private readonly Thread _reader;
     private volatile bool _leaving;
+    private volatile bool _mute;
     private bool _started;
     private int _disposed;
 
@@ -43,7 +44,14 @@ internal sealed class ControlConnection : IDisposable
     internal Func<bool>? Holding { get; init; }
 
     /// <summary>Tests: as if this end's process had ended.</summary>
-    internal void Cut() => ClusterDoor.Close(_socket);
+    internal void Cut()
+    {
+        Mute();
+        ClusterDoor.Close(_socket);
+    }
+
+    /// <summary>Tests: nothing more is sent, as by a process that has ended.</summary>
+    internal void Mute() => _mute = true;
 
     /// <summary>Whether its socket is closed (tests).</summary>
     internal bool IsClosed => _socket.SafeHandle.IsClosed;
@@ -61,6 +69,11 @@ internal sealed class ControlConnection : IDisposable
     /// <summary>Queue a message. One that nobody is there to take is dropped: whoever has to know hears it from the reader.</summary>
     internal void Send(ControlMessage message)
     {
+        if (_mute)
+        {
+            return;
+        }
+
         var bytes = message.Encode(); // now: what it refers to may change
         lock (_queue)
         {
@@ -256,7 +269,12 @@ internal sealed class TcpControlServer : IDisposable
     internal Func<int, bool>? Holding { get; init; }
 
     /// <summary>Tests: see <see cref="ControlConnection.Cut"/>.</summary>
-    internal void Cut() => Array.ForEach(_links, l => l.Connection.Cut());
+    internal void Cut()
+    {
+        // All first: a process that has ended does not tell one group that it lost another.
+        Array.ForEach(_links, l => l.Connection.Mute());
+        Array.ForEach(_links, l => l.Connection.Cut());
+    }
 
     /// <summary>Threads of its connections that run, and sockets that are open (tests).</summary>
     internal int Left => _links.Sum(l => l.Connection.Threads + (l.Connection.IsClosed ? 0 : 1));
