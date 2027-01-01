@@ -388,7 +388,8 @@ internal sealed class CrashHarness : IDisposable
     /// <summary>Tests: ends a launch as its 3-minute limit would.</summary>
     internal CancellationToken GiveUp { get; set; }
 
-    /// <summary>Tests: called before a timed-out child's stacks are asked for; may throw, as that may.</summary>
+    /// <summary>Tests: called before a timed-out child's stacks are collected. It may throw, to stand for a
+    /// collection that fails: the child must be killed all the same.</summary>
     internal Action? Diagnosing { get; set; }
 
     /// <summary>Tests: called with all a child has written to stdout so far, each time it writes; null: nothing.</summary>
