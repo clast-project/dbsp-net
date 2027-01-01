@@ -85,8 +85,8 @@ internal sealed class TcpGroupTransport : IGroupTransport
     /// <summary>Tests: the size of a connection's own buffers; null: the system's.</summary>
     internal int? SocketBuffer { get => _door.SocketBuffer; init => _door.SocketBuffer = value; }
 
-    /// <summary>Tests: instead of connecting, as a listener with a full backlog cannot be had on every system.</summary>
-    internal Func<CancellationToken, Task>? Reaching { init => _door.Reaching = value; }
+    /// <summary>Tests: whether a connection is made, as a listener with a full backlog cannot be had on every system.</summary>
+    internal Func<bool>? Reached { init => _door.Reached = value; }
 
     /// <summary>Tests: called on a link's writer before each write, with a message or more in its hand.</summary>
     internal Action? Writing { get; init; }

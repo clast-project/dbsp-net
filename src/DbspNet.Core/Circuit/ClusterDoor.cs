@@ -71,7 +71,6 @@ internal sealed class ClusterDoor : IDisposable
     private readonly Dictionary<int, Socket> _joined = []; // under its own lock, as the two below
     private Socket? _dialing;
     private volatile bool _closed;
-    private readonly CancellationTokenSource _ending = new(); // no timer and no handle, so nobody has to dispose it
 
     /// <param name="self">Its number: a group's, or <see cref="ControlSide"/>.</param>
     /// <param name="expected">Who will connect to it.</param>
@@ -114,8 +113,8 @@ internal sealed class ClusterDoor : IDisposable
     /// <summary>Tests: the size of a connection's own buffers; null: the system's.</summary>
     internal int? SocketBuffer { get; set; }
 
-    /// <summary>Tests: instead of connecting, as a listener with a full backlog cannot be had on every system.</summary>
-    internal Func<CancellationToken, Task>? Reaching { get; set; }
+    /// <summary>Tests: whether a connection is made, as a listener with a full backlog cannot be had on every system.</summary>
+    internal Func<bool>? Reached { get; set; }
 
     /// <summary>How long a new connection has to say who it is.</summary>
     internal TimeSpan HandshakePatience { get; set; } = TimeSpan.FromSeconds(10);
@@ -169,7 +168,6 @@ internal sealed class ClusterDoor : IDisposable
             _joined.Clear();
         }
 
-        _ending.Cancel(); // a connection that is still being made
         if (dialing is not null)
         {
             Close(dialing); // ends its handshake
@@ -233,20 +231,44 @@ internal sealed class ClusterDoor : IDisposable
         }
     }
 
-    // Refused at once if nobody listens. But if whoever listens has a full backlog, the system tries for minutes.
+    // Refused at once if nobody listens. But if whoever listens has a full backlog, the system tries for minutes. Not ConnectAsync: that ends on a thread of the pool, and
+    // while workers hold all of those, the listener has long given up a connection that says nothing.
     private void Reach(Socket socket, IPEndPoint address, Deadline limit)
     {
-        using var end = CancellationTokenSource.CreateLinkedTokenSource(_ending.Token);
-        end.CancelAfter(limit.Left);
+        socket.Blocking = false;
         try
         {
-            (Reaching?.Invoke(end.Token) ?? socket.ConnectAsync(address, end.Token).AsTask()).GetAwaiter().GetResult();
+            socket.Connect(address);
         }
-        catch (OperationCanceledException)
+        catch (SocketException e) when (e.SocketErrorCode is SocketError.WouldBlock or SocketError.InProgress)
         {
-            ObjectDisposedException.ThrowIf(_closed, this);
-            throw new IOException("nobody took the connection in time");
+            // Being made.
         }
+
+        while (true)
+        {
+            var made = Reached?.Invoke() ?? socket.Poll(TimeSpan.FromMilliseconds(10), SelectMode.SelectWrite);
+            var error = (SocketError)(int)socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error)!;
+            ObjectDisposedException.ThrowIf(_closed, this); // while it was being made; before the error, which may come of that
+
+            // Also if it is not made: macOS does not say with the poll that it was refused.
+            if (error != SocketError.Success)
+            {
+                throw new SocketException((int)error);
+            }
+
+            if (made)
+            {
+                break;
+            }
+
+            if (limit.Over)
+            {
+                throw new IOException("nobody took the connection in time");
+            }
+        }
+
+        socket.Blocking = true;
     }
 
     // Until everyone who is expected has connected. Each connection is heard on a thread of its own, so one that says nothing keeps nobody out.
@@ -441,14 +463,18 @@ internal sealed class ClusterDoor : IDisposable
     // Ends whatever another thread does with it, without a reset that would overtake what was sent.
     internal static void Close(Socket socket)
     {
-        try
+        // Both, and whatever becomes of the first. macOS: once the other end has closed, the second alone does nothing, and that end never hears of it. And the first fails if this
+        // end had said already that it sends no more, which says nothing of the second: only that ends a read here.
+        foreach (var how in (ReadOnlySpan<SocketShutdown>)[SocketShutdown.Send, SocketShutdown.Both])
         {
-            socket.Shutdown(SocketShutdown.Send); // macOS: once the other end has closed, the next call alone does nothing, and that end never hears of it
-            socket.Shutdown(SocketShutdown.Both);
-        }
-        catch (Exception e) when (e is SocketException or ObjectDisposedException)
-        {
-            // Closed by the other end, or here.
+            try
+            {
+                socket.Shutdown(how);
+            }
+            catch (Exception e) when (e is SocketException or ObjectDisposedException)
+            {
+                // Closed by the other end, or here.
+            }
         }
     }
 }

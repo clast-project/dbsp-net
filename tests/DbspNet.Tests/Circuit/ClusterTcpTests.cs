@@ -656,10 +656,11 @@ public class ClusterTcpTests
         using var asked = new ManualResetEventSlim();
         using var group = new TcpGroupTransport(1, 2, 1, TcpNetwork.Secret)
         {
-            Reaching = end =>
+            Reached = () =>
             {
                 asked.Set();
-                return Task.Delay(Timeout.Infinite, end);
+                Thread.Sleep(1);
+                return false;
             },
         };
         Exception? thrown = null;

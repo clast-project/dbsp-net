@@ -479,6 +479,24 @@ expect  = "killed"
 timeout = 90
 
 [[mutant]]
+id      = "door-refusal-is-waited-for"
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
+find    = '''if (error != SocketError.Success)'''
+replace = '''if (error != SocketError.Success && made)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "door-close-gives-up-after-the-first"
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
+find    = '''[SocketShutdown.Send, SocketShutdown.Both]'''
+replace = '''[SocketShutdown.Send]'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
 id      = "door-kinds-alike"
 file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
 find    = '''new(0x43584244, "dbspnet control: accepts"u8'''

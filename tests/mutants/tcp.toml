@@ -369,8 +369,12 @@ timeout = 90
 [[mutant]]
 id      = "tcp-connect-without-limit"
 file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
-find    = '''end.CancelAfter(limit.Left);'''
-replace = '''_ = limit;'''
+find    = '''            if (limit.Over)
+            {
+                throw new IOException("nobody took'''
+replace = '''            if (limit.Over && _closed)
+            {
+                throw new IOException("nobody took'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
 timeout = 90
@@ -378,8 +382,9 @@ timeout = 90
 [[mutant]]
 id      = "tcp-dispose-leaves-a-connect"
 file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
-find    = '''_ending.Cancel(); // a connection that is still being made'''
-replace = '''_ = _ending;'''
+find    = '''            ObjectDisposedException.ThrowIf(_closed, this); // while it was being made; before the error, which may come of that
+'''
+replace = ''''''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
 timeout = 90

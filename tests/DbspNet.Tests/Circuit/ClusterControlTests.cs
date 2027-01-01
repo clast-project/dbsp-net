@@ -703,7 +703,10 @@ public class ClusterControlTests
         using var right = new TcpControlClient(0, 7, TcpNetwork.Secret);
         right.Connect(server.Address, HangGuard.Timeout);
         Assert.True(accepts.Join(HangGuard.Timeout));
-        Assert.Throws<ControlLostException>(() => new TcpControlClient(0, 7, TcpNetwork.Secret).Connect(server.Address, HangGuard.Timeout)); // nobody listens any more
+        var from = Stopwatch.GetTimestamp();
+        using var late = new TcpControlClient(0, 7, TcpNetwork.Secret);
+        Assert.Contains("refused", Assert.Throws<ControlLostException>(() => late.Connect(server.Address, HangGuard.Timeout)).Message, StringComparison.Ordinal); // nobody listens any more
+        Assert.True(Stopwatch.GetElapsedTime(from) < HangGuard.Timeout / 2, "a refusal was waited for");
 
         using var waits = new TcpControlServer(2, 7, TcpNetwork.Secret);
         Assert.Contains("the control side waited for group 0, 1", Assert.Throws<GroupLinkException>(() => waits.Accept(TimeSpan.FromMilliseconds(50))).Message, StringComparison.Ordinal);
