@@ -917,7 +917,7 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
     }
 
     /// <summary>Snapshot directories and no pointer (issue #185): a note when the journal still holds every tick from
-    /// the first; otherwise the pointer may have been lost, and a problem.</summary>
+    /// the first up to the snapshot's; otherwise the pointer may have been lost, and a problem.</summary>
     [Theory]
     [InlineData("snap-6/op-0/x", 1, 6, true)] // the first snapshot, interrupted
     [InlineData("snap-6/op-0/x", 0, 0, false)] // or a committed one that lost its manifest too: nothing tells
@@ -926,6 +926,11 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
     [InlineData("snap-6.1/parallel.json", 0, 0, false)]
     [InlineData("snap-6/manifest.json", 1, 6, false)] // its manifest does not open, so its tick is unknown
     [InlineData("snap-6/op-0/x", 4, 9, false)]
+    [InlineData("snap-6/op-0/x", 1, 3, false)] // a forced checkpoint commits ticks that were never journaled
+    [InlineData("snap-6.1/op-0/x", 1, 5, false)]
+    [InlineData("snap-6/worker-0/manifest.json", 1, 5, false)]
+    [InlineData("snap-6.1/op-0/x", 1, 6, true)]
+    [InlineData("snap-x/op-0/x", 1, 6, false)] // no tick to compare
     public async Task Verify_SnapshotsAndNoPointer_IsAProblemOnlyIfSomethingMayBeLost(string file, int first, int last, bool ok)
     {
         var fs = new InMemoryTableFileSystem();

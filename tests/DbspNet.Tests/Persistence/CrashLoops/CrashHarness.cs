@@ -726,6 +726,12 @@ internal sealed class CrashHarness : IDisposable
 
         await CheckPointerAsync();
 
+        // verify calls an empty or missing WAL store whole, and the snapshots alone do not hold the last ticks.
+        if (Config.Wal && !File.Exists(Path.Combine(WalDir, "manifest.json")))
+        {
+            Fail("the finished WAL store has no manifest.json");
+        }
+
         // A WAL configuration keeps two stores, the snapshots and the WAL; both must verify.
         foreach (var store in Config.Wal ? [Store, WalDir] : new[] { Store })
         {
@@ -736,7 +742,7 @@ internal sealed class CrashHarness : IDisposable
                 {
                     // No snapshot ever committed (issue #185): each was killed, and every restart replayed the
                     // WAL. To the verifier that looks like a lost pointer: it cannot see the WAL, which is
-                    // another store.
+                    // another store, and is there (above) and verified in its turn.
                     problems.RemoveAll(p => p.Path == "current.txt");
                 }
 

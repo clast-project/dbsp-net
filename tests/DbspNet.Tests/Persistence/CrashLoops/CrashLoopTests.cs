@@ -277,6 +277,18 @@ public sealed class CrashLoopTests(ITestOutputHelper output)
         Assert.Equal(atPointer, Directory.GetDirectories(h.Store, "snap-*").Any(d => File.Exists(Path.Combine(d, "manifest.json"))));
         await h.FinishAsync();
         output.WriteLine(h.Log);
+
+        if (wal)
+        {
+            // All of it was in the WAL, so without that nothing is whole: emptied, or gone.
+            Directory.Delete(h.WalDir, recursive: true);
+            Directory.CreateDirectory(h.WalDir);
+            var e = await Assert.ThrowsAsync<CrashLoopException>(h.CheckFinishedAsync);
+            Assert.Contains("the finished WAL store has no manifest.json", e.Message, StringComparison.Ordinal);
+            Directory.Delete(h.WalDir);
+            e = await Assert.ThrowsAsync<CrashLoopException>(h.CheckFinishedAsync);
+            Assert.Contains("the finished WAL store has no manifest.json", e.Message, StringComparison.Ordinal);
+        }
     }
 
     // Which checkpoint mutation of a first launch writes the pointer: found by killing at later and later ones.
