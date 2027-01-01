@@ -274,7 +274,7 @@ public sealed class ParallelCircuit : IDisposable
         facts.Add(new("plan", "fingerprint", PlanFingerprint ?? "none"));
         for (var i = 0; i < Boundary.Kinds.Length; i++)
         {
-            facts.Add(new("step-boundary collective", $"{i}", $"{Boundary.Kinds[i]}"));
+            facts.Add(new(PlanSignature.Collective, $"{i}", $"{Boundary.Kinds[i]}"));
         }
 
         facts.AddRange(_exchangeFacts);
@@ -298,28 +298,43 @@ public sealed class ParallelCircuit : IDisposable
     internal void Admit(IReadOnlyList<PlanSignature> groups)
     {
         ArgumentNullException.ThrowIfNull(groups);
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        ThrowIfPoisoned();
-        var cluster = Shape.Cluster ?? throw new InvalidOperationException("the circuit is not a group of a cluster");
-        if (_admitted)
-        {
-            throw new InvalidOperationException("the group was admitted already");
-        }
-
+        RequireGroup();
         if (PlanSignature.Difference(groups) is { } difference)
         {
             throw new PlanDisagreementException(difference);
         }
 
-        // Every group sees the same placement now, so the count is right for all.
-        if (groups.Count != cluster.Groups)
+        Admit(groups[0].Digest(), groups.Count);
+    }
+
+    /// <summary>The same, where the control side compared the groups' plans, and says what they agreed on.</summary>
+    /// <param name="agreed">See <see cref="RequireAgreed"/>.</param>
+    /// <param name="groups">How many agreed.</param>
+    internal void Admit(string agreed, int groups)
+    {
+        RequireAgreed(agreed, groups);
+        if (_admitted)
         {
-            throw new PlanDisagreementException($"{groups.Count} groups came, where the placement {cluster} has {cluster.Groups}");
+            throw new InvalidOperationException("the group was admitted already");
         }
 
-        if (!groups[Shape.Group].Facts.SequenceEqual(Signature().Facts))
+        _factory!.Start(TickCount + 1, Abort);
+        _admitted = true;
+    }
+
+    /// <summary>Throw unless this group compiled what all agreed on: the <see cref="PlanSignature.Digest"/> of their signatures. Before it connects to them.</summary>
+    internal void RequireAgreed(string agreed, int groups)
+    {
+        var cluster = RequireGroup();
+        if (Signature().Digest() != agreed)
         {
             throw new PlanDisagreementException($"what was given as group {Shape.Group}'s plan is not what it compiled");
+        }
+
+        // All have the same placement, so the count is right for all.
+        if (groups != cluster.Groups)
+        {
+            throw new PlanDisagreementException($"{groups} groups came, where the placement {cluster} has {cluster.Groups}");
         }
 
         // The other facts do not say what an operator computes: two filters with different predicates look the same.
@@ -327,9 +342,13 @@ public sealed class ParallelCircuit : IDisposable
         {
             throw new PlanDisagreementException("the circuits have no plan fingerprint, so what they compute cannot be compared");
         }
+    }
 
-        _factory!.Start(TickCount + 1, Abort);
-        _admitted = true;
+    private ClusterPlacement RequireGroup()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ThrowIfPoisoned();
+        return Shape.Cluster ?? throw new InvalidOperationException("the circuit is not a group of a cluster");
     }
 
     /// <summary>The number of workers <c>W</c> the circuit's rows are partitioned over.</summary>

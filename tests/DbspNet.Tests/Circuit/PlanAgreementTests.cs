@@ -3,11 +3,13 @@
 // The groups of a cluster compare what they compiled before the first tick (docs/design-distributed.md, D13). Required:
 //   1. every kind of difference is refused, alone, before any tick, and the message names it and both groups;
 //   2. every compile option and every switch a thread or an async context can override is compared, and a new one that is
-//      neither compared nor exempt with a reason fails here.
+//      neither compared nor exempt with a reason fails here; so does a new setting, and a new static that the simulation's groups would share;
+//   3. so are the processes themselves: their modules, their runtime, and the settings that can change a row.
 using System.Reflection;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
+using DbspNet.Core.Configuration;
 using DbspNet.Core.Operators.Linear;
 using DbspNet.Core.Operators.Stateful;
 using DbspNet.Core.Operators.Stateful.Spine;
@@ -322,6 +324,90 @@ public class PlanAgreementTests
         Assert.Contains("s2 in group 1", cut, StringComparison.Ordinal);
     }
 
+    // ---- what the processes are ----
+
+    /// <summary>Of a setting that somebody adds it must be said whether the processes of a cluster need the same.</summary>
+    [Fact]
+    public void EverySetting_IsSharedOrMayDiffer() =>
+        Assert.All(DbspNetSettings.Registry, s => Assert.True(s.Shared is null != string.IsNullOrEmpty(s.MayDiffer), $"{s.Name}: say .Same(…) or .Own(why)"));
+
+    /// <summary>A shared setting with another value than its default is the difference that is named, and another one is none.</summary>
+    [Fact]
+    public void EverySharedSetting_IsCompared_AndNoOther()
+    {
+        static IReadOnlyList<PlanFact> Facts(string name, string? value)
+        {
+            var variables = new Dictionary<string, string>();
+            if (name == "DBSPNET_STEP_SPILL_FORCED_CHUNK")
+            {
+                variables["DBSPNET_STEP_SPILL_ROWS"] = "0"; // it has no effect without
+            }
+
+            if (value is not null)
+            {
+                variables[name] = value;
+            }
+
+            return ClusterBuild.Facts(DbspNetSettings.FromVariables(variables));
+        }
+
+        static string? Difference(string name, string value) => PlanSignature.Difference([new(0, Facts(name, null)), new(1, Facts(name, value))]);
+        foreach (var s in DbspNetSettings.Registry.Where(s => s.Shared is not null))
+        {
+            string[] values = ["off", "on", "7", "reject", "gather", "spec", "a_view"];
+            Assert.Contains(values, v =>
+            {
+                try
+                {
+                    return Difference(s.Name, v)?.StartsWith($"setting {s.Name}: ", StringComparison.Ordinal) == true;
+                }
+                catch (DbspNetSettingsException)
+                {
+                    return false; // no value of this one
+                }
+            });
+        }
+
+        Assert.Equal("setting DBSPNET_SIGNED_INPUTS: False in group 0, True in group 1", Difference("DBSPNET_SIGNED_INPUTS", "on"));
+        Assert.Null(Difference("DBSPNET_EXCHANGE_INBOX_MIB", "1"));
+        Assert.Null(Difference("DBSPNET_BLOCK_SPILL_DIR", "/elsewhere"));
+    }
+
+    /// <summary>The code is compared module by module, also what the engine only uses, and read from the files.</summary>
+    [Fact]
+    public void AnotherBinary_IsNamed()
+    {
+        var directory = Directory.CreateTempSubdirectory("dbspnet-modules-").FullName;
+        try
+        {
+            string Sql(string from) => Path.Combine(from, "DbspNet.Sql.dll");
+            File.Copy(Sql(AppContext.BaseDirectory), Sql(directory));
+            File.WriteAllText(Path.Combine(directory, "native.dll"), "no module");
+            var facts = ClusterBuild.Facts(directory: directory);
+            Assert.Contains(new PlanFact("module", "DbspNet.Sql.dll", $"{typeof(SqlProgram).Module.ModuleVersionId}"), facts);
+            Assert.DoesNotContain(facts, f => f.Item == "native.dll");
+            File.Copy(typeof(BlockCache).Assembly.Location, Sql(directory), overwrite: true);
+            Assert.StartsWith("module DbspNet.Sql.dll: ", PlanSignature.Difference([new(0, facts), new(1, ClusterBuild.Facts(directory: directory))]), StringComparison.Ordinal);
+            Assert.Contains(ClusterBuild.Facts(), f => f is { Section: "module", Item: "Apache.Arrow.dll" });
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    /// <summary>The hash that stands for a signature changes with every part of it, and with where one part ends; whose it is does not count.</summary>
+    [Fact]
+    public void ADigest_IsOfTheFacts()
+    {
+        static string Of(int group, params PlanFact[] facts) => new PlanSignature(group, facts).Digest();
+        var one = Of(0, new PlanFact("a", "b", "c"));
+        Assert.Equal(one, Of(1, new PlanFact("a", "b", "c")));
+        string[] others = [Of(0), Of(0, new PlanFact("x", "b", "c")), Of(0, new PlanFact("a", "x", "c")), Of(0, new PlanFact("a", "b", "x")), Of(0, new PlanFact("ab", "", "c")),
+            Of(0, new PlanFact("a", "b", "c"), new PlanFact("a", "b", "c"))];
+        Assert.Equal(others.Length + 1, others.Append(one).Distinct().Count());
+    }
+
     // ---- options and switches ----
 
     /// <summary>Every option changes what is compared.</summary>
@@ -413,6 +499,67 @@ public class PlanAgreementTests
         Assert.Equal([], fields.Except(known));
         Assert.Equal([], known.Except(fields)); // and none that is gone
         Assert.Equal(fields.Count, fields.Distinct().Count());
+    }
+
+    // Fields of a whole process that can change, by why groups need not agree on them. In the simulation they share each: a difference between real processes would not show there.
+    private static readonly Dictionary<string, string[]> ProcessWide = new()
+    {
+        ["a switch or a limit that only a test or a benchmark sets: in every process it is what the code says, and the code is compared (ClusterBuild)"] =
+        [
+            "IncrementalLeftJoinOp`5.CrossProductGuardRows", "FlatAggregateMode.ForceEagerRebuild", "StarLeftJoinOp.DirectoryCap", "SpineAggregateProbeMode.ForcePointProbe",
+            "SpineJoinProbeMode.ForcePointProbe", "BlockedGroups.StreamGiantGroups", "BlockedIndexedTrace.GiantGroupEntries", "BlockedIndexedTrace.CopyMerges",
+            "BlockedIndexedTrace.ValueHashMerges", "ExecutionShape.DefaultExchanges", "StepFaults.Hook", "HangWatch.*", "ExchangeBuckets.GroupedSplits",
+            "BuiltinScalarFunctions.FusedConcatWs", "BuiltinScalarFunctions.FusedMd5Concat",
+        ],
+        ["the settings, of which those that matter are compared (ClusterBuild)"] = ["DbspNetSettings._current", "DbspNetSettings.Known"],
+        ["filled once, the same in every process, or a cache of what can be made again"] =
+        [
+            "StateFootprint.*", "StreamRelease.FieldCache", "StreamRelease.MayHold", "StreamRelease.FreeNamespaces", "StreamRelease.AssemblySees", "SideView.None",
+            "PlanFingerprint.Properties", "Lexer.*", "SqlPatternMatch.*", "ScalarFunctionRegistry.ByName", "ExchangeFormats.Factory", "TraceBlockFormats.Factory",
+            "TypedRowEmitter.*", "CodecInterning.*", "ZSetBuilder`2.s_pending", "ExchangeCapture.CellWriter", "ExchangeCensus.CellBytes",
+        ],
+        ["a number, or what a test or a diagnostic counts and nothing decides by"] =
+        [
+            "SpineBatchId._next", "IntegrateOp`1.*", "PartitionedWindowAggregateLoadProfile.*", "SnapshotRestoreProfile.*", "DeltaSpill.*", "ChunkBudget.*",
+            "BlockedGroups.StreamedGroups", "BlockedIndexedTrace.StreamedRuns", "BlockedIndexedTrace.GiantMerges", "BlockedIndexedTrace.GiantFallbacks",
+            "BlockedIndexedTrace.CopiedHashes", "BlockedIndexedTrace.SummedHashes", "BlockedIndexedTrace.ValueHashMerged", "BlockTraceProfile.*", "StepSpillProfile.*",
+            "ColdStats.*", "TraceAccessProfile.*", "AllocCensus.*", "ExchangeCapture.Files", "ExchangeCensus._circuits", "ExchangeCensus._headerWritten", "ExchangeCensus.Active",
+            "ExchangeCensus._exitHooked", "GcSurvival.*", "ParallelCircuit.s_abandonedAlive", "RootCircuit.AfterOperatorStep", "StepProfiler.*", "StreamRelease.ReleasedInFirstTick",
+            "StreamRelease.OpaqueOperators", "StreamRelease.Released", "StreamRelease.PlanTime", "RankTopKMode.Rewritten", "RankTopKMode.CtesInlined", "HotKeySplitMode.Built",
+            "RangeRankMode.Built", "StarJoinMode.Built", "PlanToCircuit.*",
+        ],
+        ["this process's own memory and files: when it freezes, spills, releases or reads back, which changes no row"] =
+        [
+            "MemoryPressure.*", "PressureRelief.*", "BlockAccess.*", "OrderedPartitionStore.*", "SpillSettings._stepSpillOverridden", "SpillSettings._spillSuppressedEver",
+            "SpillDirectory.*", "MemoryBudget.Raised", "StreamRelease.Enabled", "BlockCache.*", "LazyTraceBlock.*", "RunSpiller.*", "LocalReadHandles.*", "LocalFileFaults.Mutating",
+            "RunFile.*", "RunStreamWriter.*", "StreamedRunFile.*", "BlockCompression.ZstdLevel",
+        ],
+        ["whether anything was ever restored, which a group refuses, or is held cold: a shortcut past a look-up"] = ["CheckpointTracking._anyRestored", "IndexedZSet`3._anyCold"],
+        ["checkpoints, which a group refuses"] = ["CheckpointCleanup.Pending", "CheckpointGcMode.*", "Snapshot.*", "SnapshotNames.Local", "RunCheckpoint.Verify", "RunColdGroups.*"],
+    };
+
+    /// <summary>A static that is no constant is one that the groups of a simulated cluster share, and real processes do not. Whoever adds one says here why that changes nothing, or has it compared.</summary>
+    [Fact]
+    public void EveryStaticThatCanChange_IsComparedOrExempt()
+    {
+        var fields = new[] { typeof(ParallelCircuit).Assembly, typeof(SqlProgram).Assembly, typeof(ExchangeRowFormat).Assembly, typeof(BlockCache).Assembly }.Distinct()
+            .SelectMany(a => a.GetTypes())
+            .Where(t => !t.Name.Contains('<', StringComparison.Ordinal))
+            .SelectMany(t => t.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+            .Where(f => !f.IsLiteral && !f.IsDefined(typeof(ThreadStaticAttribute)) && (!f.IsInitOnly || Holds(f.FieldType)))
+            .Select(f => f.Name is ['<', .. var property, '>', 'k', '_', '_', 'B', 'a', 'c', 'k', 'i', 'n', 'g', 'F', 'i', 'e', 'l', 'd'] ? $"{f.DeclaringType!.Name}.{property}" : Name(f))
+            .Distinct().ToList();
+        static string All(string field) => field[..field.LastIndexOf('.')] + ".*";
+        var exempt = ProcessWide.Values.SelectMany(e => e).ToList();
+        var known = CompileSettings.Switches.SelectMany(s => s.Fields).Concat(exempt).ToHashSet();
+        var open = fields.Where(f => !known.Contains(f) && !known.Contains(All(f))).ToList();
+        Assert.True(open.Count == 0, "not said of: " + string.Join("\n", open));
+        Assert.Equal([], exempt.Except(fields).Except(fields.Select(All))); // and none that is gone
+        Assert.Equal(exempt.Count, exempt.Distinct().Count());
+
+        // What a static that never changes itself can collect.
+        static bool Holds(Type t) => t.IsGenericType && !t.IsValueType && t.Namespace?.StartsWith("System.Collections", StringComparison.Ordinal) == true
+            && !t.IsInterface && !t.Name.StartsWith("Frozen", StringComparison.Ordinal) && !t.Name.StartsWith("Immutable", StringComparison.Ordinal);
     }
 
     /// <summary>Each switch, set to another value than the one in force, is the difference that is named.</summary>

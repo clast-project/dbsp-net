@@ -227,7 +227,7 @@ timeout = 90
 [[mutant]]
 id      = "agent-fault-between-ticks-unsaid"
 file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
-find    = '''        _circuit.Aborted = control.Faulted;
+find    = '''        circuit.Aborted = control.Faulted;
 '''
 replace = ''''''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
@@ -237,8 +237,8 @@ timeout = 90
 [[mutant]]
 id      = "agent-ignores-a-lost-control-side"
 file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
-find    = '''_circuit.Abort(new ControlLostException(how.Message, how));'''
-replace = '''_ = how;'''
+find    = '''=> Abort(new ControlLostException(how.Message, how));'''
+replace = '''=> _ = how;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
 timeout = 90
@@ -246,8 +246,8 @@ timeout = 90
 [[mutant]]
 id      = "agent-health-without-fault"
 file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
-find    = '''new(_circuit.Fault, _circuit.DiskWait)'''
-replace = '''new(null, _circuit.DiskWait)'''
+find    = '''new(c.Fault ?? _stopped, c.DiskWait)'''
+replace = '''new(null, c.DiskWait)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
 timeout = 90
@@ -255,8 +255,8 @@ timeout = 90
 [[mutant]]
 id      = "agent-health-without-disk"
 file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
-find    = '''new(_circuit.Fault, _circuit.DiskWait)'''
-replace = '''new(_circuit.Fault, null)'''
+find    = '''new(c.Fault ?? _stopped, c.DiskWait)'''
+replace = '''new(c.Fault ?? _stopped, null)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
 timeout = 90
@@ -526,7 +526,7 @@ timeout = 90
 [[mutant]]
 id      = "control-done-with-any-tick"
 file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
-find    = '''if (done.Tick != _tick)'''
+find    = '''if (done.Tick != _tick || _tick == 0)'''
 replace = '''if (_tick < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"

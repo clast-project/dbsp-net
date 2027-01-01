@@ -345,10 +345,11 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
     }
 
     // Up to SampleRows of this worker's inserted rows and its state, uniformly (a reservoir), with the
-    // number of rows they stand for. Need not be deterministic: every replica reads the same samples.
+    // number of rows they stand for. Every replica reads the same samples, so any would do. The seed is the same
+    // in every process all the same: then two runs hold each row on the same worker, and can be compared worker by worker.
     private (List<StructuralRow> Rows, long Population) Sample(ZSet<StructuralRow, Z64> delta)
     {
-        var rng = new Random(HashCode.Combine(_worker, _rowsAtSplit));
+        var rng = new Random(unchecked((StableHash.Of(_rowsAtSplit) * 31) + _worker));
         var sample = new List<StructuralRow>(SampleRows);
         long seen = 0;
         void Offer(StructuralRow row)

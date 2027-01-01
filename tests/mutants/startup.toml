@@ -1,0 +1,253 @@
+# Mutants over how a cluster comes to its first tick (scripts/ci/run_mutants.py; docs/design-distributed.md, D13): what is compared, in which order, how long each step may take, whom
+# it blames, and what a group does when it is stopped on the way.
+
+[[mutant]]
+id      = "start-limit-unchecked"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (missing >= 0 && _suspicion is null && _awake.Look() - since >= limit)'''
+replace = '''if (_awake.Look() - since >= TimeSpan.MaxValue)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "start-blames-the-first"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''Fail(new GroupFailedException(missing, new TimeoutException('''
+replace = '''Fail(new GroupFailedException(0, new TimeoutException('''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "start-limit-from-the-beginning"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''            var since = _awake.Look();
+            while (true)'''
+replace = '''            var since = TimeSpan.Zero;
+            while (true)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "start-compiles-unlike-processes"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (step != StartStep.Ready && PlanSignature.Difference('''
+replace = '''if (step == StartStep.Planned && PlanSignature.Difference('''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "start-connects-unlike-plans"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (step != StartStep.Ready && PlanSignature.Difference('''
+replace = '''if (step == StartStep.Built && PlanSignature.Difference('''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "start-tick-before-it-is-over"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''            if (_awaited is not null)
+            {
+                throw new InvalidOperationException("the cluster has not started up");'''
+replace = '''            if (_disposed)
+            {
+                throw new InvalidOperationException("the cluster has not started up");'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "start-twice"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (_awaited != StartStep.Built || _told)'''
+replace = '''if (_told)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "start-other-addresses"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''[.. _members.Select(m => m.Address)]'''
+replace = '''[.. _members.Select(_ => _members[0].Address)]'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "start-dispose-unheard"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (_disposed || Judge())'''
+replace = '''if (Judge())'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "agent-compiles-untold"
+file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
+find    = '''            Await(() => _compile);
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "agent-start-deaf-to-an-abort"
+file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
+find    = '''            _stopped ??= reason; // also if there is a circuit: it may wait to be told to connect
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "agent-connecting-is-not-ended"
+file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
+find    = '''            Monitor.PulseAll(_going);
+            StopConnecting();
+        }
+
+        circuit?'''
+replace = '''            Monitor.PulseAll(_going);
+        }
+
+        circuit?'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "agent-disposed-connects-on"
+file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
+find    = '''            _disposed = true;
+            Monitor.PulseAll(_going);
+            StopConnecting();
+'''
+replace = '''            _disposed = true;
+            Monitor.PulseAll(_going);
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "agent-start-failure-unsaid"
+file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
+find    = '''            _control!.Failed(Failure);
+            return false;'''
+replace = '''            return false;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "agreement-group-count-first"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''        RequireAgreed(agreed, groups);
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "digest-without-lengths"
+file    = "src/DbspNet.Core/Circuit/PlanSignature.cs"
+find    = '''                hash.AppendData(length);
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "digest-without-items"
+file    = "src/DbspNet.Core/Circuit/PlanSignature.cs"
+find    = '''[f.Section, f.Item, f.Value])'''
+replace = '''[f.Section, f.Value])'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "build-modules-uncompared"
+file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
+find    = '''            .. Modules(directory ?? AppContext.BaseDirectory).Select(m => new PlanFact("module", m.Key, m.Value)),
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "build-of-loaded-code-only"
+file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
+find    = '''if (pe.HasMetadata)'''
+replace = '''if (pe.HasMetadata && directory.Length == 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "build-settings-uncompared"
+file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
+find    = '''Where(s => s.Shared is not null)'''
+replace = '''Where(s => s.Shared is not null && s.Name.Length > 30)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "message-address-without-port"
+file    = "src/DbspNet.Core/Circuit/ControlMessage.cs"
+find    = ''' && address.Port != 0 ?'''
+replace = ''' ?'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "message-facts-with-holes"
+file    = "src/DbspNet.Core/Circuit/ControlMessage.cs"
+find    = '''return facts.All(f => f.Section is not null && f.Item is not null && f.Value is not null) ?'''
+replace = '''return facts.Count >= 0 ?'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "server-takes-ready-for-nothing"
+file    = "src/DbspNet.Core/Circuit/TcpControl.cs"
+find    = '''                    _control.Ready(_group);
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "range-rank-seed-of-the-process"
+file    = "src/DbspNet.Core/Operators/Stateful/RangeRankOp.cs"
+find    = '''new Random(unchecked((StableHash.Of(_rowsAtSplit) * 31) + _worker))'''
+replace = '''new Random(HashCode.Combine(_worker, _rowsAtSplit))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RangeRankTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "agent-connects-to-another-plan"
+file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
+find    = '''            circuit.RequireAgreed(agreed, addresses.Count); // before anything goes to another group
+'''
+replace = ''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90

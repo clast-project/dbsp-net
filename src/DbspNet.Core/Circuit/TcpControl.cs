@@ -340,6 +340,10 @@ internal sealed class TcpControlServer : IDisposable
 
         public ControlConnection Connection { get; }
 
+        public void Compile() => Connection.Send(new ControlMessage(ControlKind.Compile));
+
+        public void Join(GroupIntroduction introduction) => Connection.Send(ControlMessage.Join(introduction));
+
         public void Go(in TickGo go) => Connection.Send(ControlMessage.Go(go));
 
         public void Ask(long tick, long round) => Connection.Send(new ControlMessage(ControlKind.Ask, tick, round));
@@ -354,6 +358,15 @@ internal sealed class TcpControlServer : IDisposable
             {
                 case ControlKind.Beat:
                     _control.Beat(_group, m.Health);
+                    break;
+                case ControlKind.Built:
+                    _control.Built(_group, m.SignatureOf(_group));
+                    break;
+                case ControlKind.Planned:
+                    _control.Planned(_group, m.SignatureOf(_group), m.OwnAddress);
+                    break;
+                case ControlKind.Ready:
+                    _control.Ready(_group);
                     break;
                 case ControlKind.Done:
                     _control.Done(_group, m.ToDone());
@@ -432,6 +445,12 @@ internal sealed class TcpControlClient(int group, long incarnation, ReadOnlyMemo
         {
             case ControlKind.Beat:
                 break;
+            case ControlKind.Compile:
+                agent.Compile();
+                break;
+            case ControlKind.Join:
+                agent.Join(m.ToIntroduction());
+                break;
             case ControlKind.Go:
                 agent.Go(m.ToGo());
                 break;
@@ -448,6 +467,12 @@ internal sealed class TcpControlClient(int group, long incarnation, ReadOnlyMemo
                 throw new InvalidDataException($"the control side does not say {m.Kind}");
         }
     }
+
+    public void Built(PlanSignature build) => _connection!.Send(new ControlMessage(ControlKind.Built, Facts: build.Facts));
+
+    public void Planned(PlanSignature plan, IPEndPoint? address) => _connection!.Send(ControlMessage.Planned(plan, address));
+
+    public void Ready() => _connection!.Send(new ControlMessage(ControlKind.Ready));
 
     public void Done(in TickDone done) => _connection!.Send(ControlMessage.Done(done));
 

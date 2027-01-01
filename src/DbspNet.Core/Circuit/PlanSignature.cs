@@ -1,5 +1,9 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text;
+
 namespace DbspNet.Core.Circuit;
 
 /// <summary>One thing every group of a cluster must have the same: the <paramref name="Item"/> of a
@@ -9,12 +13,37 @@ internal readonly record struct PlanFact(string Section, string Item, string Val
 /// <summary>
 /// What a group compiled, so that it can be compared with the others before the first tick (docs/design-distributed.md, D13).
 /// Exchanges and collectives match by position, so groups that compiled different circuits would hang, or answer wrong. Plain
-/// strings, in an order every group shares.
+/// strings, in an order every group shares. Before that, and before anything is compiled, the same for what each process is (<see cref="ClusterBuild"/>).
 /// </summary>
 /// <param name="Group">The group it describes.</param>
 /// <param name="Facts">In the order they are compared: what explains a difference comes before what it causes.</param>
 internal sealed record PlanSignature(int Group, IReadOnlyList<PlanFact> Facts)
 {
+    /// <summary>The section of the step-boundary collectives.</summary>
+    internal const string Collective = "step-boundary collective";
+
+    /// <summary>The kinds of the step-boundary collectives, in order.</summary>
+    internal CollectiveKind[] Kinds => [.. Facts.Where(f => f.Section == Collective).Select(f => Enum.Parse<CollectiveKind>(f.Value))];
+
+    /// <summary>A hash of the facts, and not of whose they are: groups that agree have the same.</summary>
+    internal string Digest()
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> length = stackalloc byte[4];
+        foreach (var f in Facts)
+        {
+            foreach (var part in (ReadOnlySpan<string>)[f.Section, f.Item, f.Value])
+            {
+                var bytes = Encoding.UTF8.GetBytes(part);
+                BinaryPrimitives.WriteInt32LittleEndian(length, bytes.Length);
+                hash.AppendData(length);
+                hash.AppendData(bytes);
+            }
+        }
+
+        return Convert.ToHexStringLower(hash.GetHashAndReset());
+    }
+
     /// <summary>The first difference between the groups, or null when there is none.</summary>
     /// <param name="all">One of each group, in group order.</param>
     internal static string? Difference(IReadOnlyList<PlanSignature> all)
@@ -84,6 +113,13 @@ public sealed class PlanDisagreementException : InvalidOperationException
 {
     internal PlanDisagreementException(string difference)
         : base("the groups of the cluster did not compile the same plan: " + difference)
+    {
+    }
+
+    /// <param name="what">What the processes of a cluster are, where they are not the same.</param>
+    /// <param name="difference">See <see cref="PlanSignature.Difference(IReadOnlyList{PlanSignature})"/>.</param>
+    internal PlanDisagreementException(string what, string difference)
+        : base($"the processes of the cluster {what}: {difference}")
     {
     }
 }

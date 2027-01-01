@@ -208,6 +208,22 @@ public class RangeRankTests
         Assert.True(resplits[0] >= 3, $"{resplits[0]} re-splits");
     }
 
+    /// <summary>Where the ranges end is the same in every process: two runs of a program hold each row on the same worker. Each worker has more rows than it samples, so the sample is
+    /// drawn, and the draw decides. A seed that differs between processes misses this value in nearly every run.</summary>
+    [Fact]
+    public void The_ranges_are_the_same_in_every_process()
+    {
+        using var p = With(range: true, () =>
+        {
+            Assert.True(SqlProgram.TryCompileParallel(
+                ["CREATE TABLE t (id INT NOT NULL)", "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM t"], new HashSet<string> { "v" }, 3, out var compiled));
+            return compiled!;
+        });
+        p.Table("t").Push(Enumerable.Range(0, 30_000).Select(i => (new object?[] { i * 7919 % 30_011 }, 1L)));
+        p.Step();
+        Assert.Equal("10014,20236", string.Join(" ", Assert.Single(Ranges(p).Select(o => string.Join(",", o.Splitters.Select(r => r[0]))).Distinct())));
+    }
+
     [Fact]
     public void Below_the_threshold_the_rank_stays_on_worker_zero()
     {
