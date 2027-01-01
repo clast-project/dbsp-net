@@ -95,6 +95,9 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
     /// <summary>and markers that were sent.</summary>
     public long Markers;
 
+    /// <summary>Each of those markers: its link, and its bytes.</summary>
+    public ConcurrentQueue<(int From, int To, byte[] Bytes)> MarkersSent { get; } = new();
+
     /// <summary>Whether a fault has failed a cluster, or is about to.</summary>
     public bool Failing => Interlocked.Read(ref Lost) + Interlocked.Read(ref Crashes) > 0;
 
@@ -265,6 +268,7 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
                 var bytes = new byte[GroupMessage.Bytes];
                 message.Write(bytes);
                 Interlocked.Increment(ref network.Markers);
+                network.MarkersSent.Enqueue((group, to, frame.ToArray()));
                 peer.Enqueue(group, bytes, Copy(frame), peer.Incarnation == incarnation ? Kind.Marker : Kind.Old, abort: abort);
                 return;
             }
