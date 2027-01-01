@@ -178,6 +178,58 @@ public class ClusterControlTests
         Assert.All(groups, g => Assert.Equal(["abort"], g.Heard)); // told at once, and not told to go
     }
 
+    /// <summary>Along a chain each one has its own time to speak, from when it was suspected. If it does not, the link to it is blamed, and not the first one.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EachOfAChain_HasTimeToSpeak(bool speaks)
+    {
+        var clock = 0L;
+        var (control, _) = Loop(4, new ControlTimes { Word = TimeSpan.FromSeconds(5), Now = () => Interlocked.Read(ref clock) });
+        void Pass(int seconds)
+        {
+            for (; seconds > 0; seconds--)
+            {
+                Assert.Null(control.Failure);
+                Interlocked.Add(ref clock, Stopwatch.Frequency);
+                control.Beat(3, default);
+            }
+        }
+
+        control.Faulted(0, Link(1));
+        Pass(4);
+        control.Faulted(1, Link(2));
+        Pass(4);
+        Assert.Null(control.Failure);
+        if (speaks)
+        {
+            control.Faulted(2, new IOException("no memory"));
+        }
+        else
+        {
+            control.Beat(1, new GroupHealth(Link(2), null)); // said again, which is no new word
+            Pass(1);
+        }
+
+        var e = Assert.IsType<GroupFailedException>(control.Failure);
+        Assert.Equal(speaks ? (2, null) : (1, (int?)2), (e.Group, e.Peer));
+    }
+
+    /// <summary>All have spoken, and none had a reason: the link whose two ends blame each other is named, or one of a ring.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(0)]
+    public void AChainThatEndsInItself_IsJudgedAtOnce(int blamedByTheLast)
+    {
+        var (control, _) = Loop(3, new ControlTimes { Word = TimeSpan.FromDays(1) });
+        control.Faulted(0, Link(1));
+        control.Faulted(1, Link(2));
+        Assert.Null(control.Failure);
+        control.Faulted(2, Link(blamedByTheLast));
+        var e = Assert.IsType<GroupFailedException>(control.Failure);
+        Assert.Equal((1, (int?)2), (e.Group, e.Peer));
+    }
+
     /// <summary>A tick that is told to run while a link's break is being judged waits for that.</summary>
     [Fact]
     public void ATick_WaitsForTheWordOnABrokenLink()

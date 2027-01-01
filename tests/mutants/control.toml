@@ -616,3 +616,32 @@ replace = '''(disk is null)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
 timeout = 90
+
+[[mutant]]
+id      = "control-chain-has-one-wait"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''_awake.Look() - _members[last].Since)'''
+replace = '''_awake.Look() - _members[first].Since)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-chain-blames-its-first-link"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''var last = LastSuspect(first);'''
+replace = '''var last = first;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-word-again-is-a-new-word"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (_members[group].Suspects is null)
+'''
+replace = '''if (_tick >= 0)
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90

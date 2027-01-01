@@ -114,7 +114,8 @@ internal sealed class RemoteFailureException(string type, string message) : Exce
 /// connection (<see cref="TcpControlServer"/>).</para>
 /// <para><b>Whom it blames.</b> The first group that gives a reason of its own, whose process ended, that has been silent for too long, or whose disk does not answer. A group that
 /// only says that its link to another broke (<see cref="GroupLinkException"/>) does not know which of the two it was. So it waits for that other one's word, for at most
-/// <see cref="ControlTimes.Word"/>; if that says nothing, or the same of its end, it blames the link.</para>
+/// <see cref="ControlTimes.Word"/>; if that blames a third, it waits as long for that one. If the last of such a chain says nothing, or
+/// blames one before it, the link to it is blamed.</para>
 /// <para><b>What it does not judge.</b> A group that is slow. A tick in which nothing can move any more is <see cref="ClusterWatch"/>'s, by the reports it asks for.</para>
 /// </remarks>
 internal sealed class ClusterControl : IDisposable
@@ -128,8 +129,7 @@ internal sealed class ClusterControl : IDisposable
     private long _tick;
     private long _round;
     private bool _asked; // and not all have answered
-    private (int Group, GroupLinkException Link)? _suspicion; // the first
-    private TimeSpan _suspected;
+    private int? _suspicion; // the first group that only says that a link of its broke
     private Exception? _failure;
     private bool _abort; // the groups have yet to hear of it
     private bool _telling; // somebody is at it
@@ -141,6 +141,8 @@ internal sealed class ClusterControl : IDisposable
         public bool Busy { get; set; } // told to go, and has not stopped
 
         public GroupLinkException? Suspects { get; set; }
+
+        public TimeSpan Since { get; set; } // when it said so
 
         public TickDone Done { get; set; }
 
@@ -265,7 +267,6 @@ internal sealed class ClusterControl : IDisposable
             }
         }
 
-        Tell();
         Stopped();
     }
 
@@ -369,7 +370,7 @@ internal sealed class ClusterControl : IDisposable
         }
     }
 
-    // The tick is over. If it failed, the groups have been told, or another thread is at it: wait for that, and for them.
+    // The tick is over. If it failed: see that the groups are told, here or by the thread that is at it, and wait for that, and for them.
     private void Stopped()
     {
         lock (_gate)
@@ -380,13 +381,19 @@ internal sealed class ClusterControl : IDisposable
             }
 
             _told = true;
+        }
+
+        Tell(); // only now: it may have failed since the tick was over, and whoever said so may not have come to this yet
+
+        lock (_gate)
+        {
             var limit = new Deadline(_times.Stop);
             while ((_telling || Array.Exists(_members, m => m.Busy)) && !limit.Over)
             {
                 Monitor.Wait(_gate, Pause(limit.Left));
             }
 
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(_failure);
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(_failure!);
         }
     }
 
@@ -509,11 +516,10 @@ internal sealed class ClusterControl : IDisposable
             return;
         }
 
-        _members[group].Suspects ??= link;
-        if (_suspicion is null)
+        if (_members[group].Suspects is null)
         {
-            _suspicion = (group, link);
-            _suspected = _awake.Look();
+            (_members[group].Suspects, _members[group].Since) = (link, _awake.Look());
+            _suspicion ??= group;
         }
 
         Judge();
@@ -524,15 +530,34 @@ internal sealed class ClusterControl : IDisposable
     {
         if (_failure is null && _suspicion is { } first)
         {
-            var waited = _awake.Look() - _suspected;
+            var last = LastSuspect(first);
+            var (link, waited) = (_members[last].Suspects!, _awake.Look() - _members[last].Since);
             if (waited >= _times.Word
                 || Array.TrueForAll(_members, m => m.Suspects is not { } s || s.Peer < 0 || s.Peer >= _members.Length || _members[s.Peer].Suspects is not null))
             {
-                Fail(new GroupFailedException(first.Group, first.Link));
+                Fail(new GroupFailedException(last, link));
             }
         }
 
         return _failure is not null;
+    }
+
+    // Along a chain, where each says that its link to the next one broke: the last that did. The next one has yet to speak, or blames one before it.
+    private int LastSuspect(int group)
+    {
+        var seen = new HashSet<int>();
+        while (seen.Add(group))
+        {
+            var next = _members[group].Suspects!.Peer;
+            if (next < 0 || next >= _members.Length || _members[next].Suspects is not { } link || seen.Contains(link.Peer))
+            {
+                break;
+            }
+
+            group = next;
+        }
+
+        return group;
     }
 
     // The first reason stands.
