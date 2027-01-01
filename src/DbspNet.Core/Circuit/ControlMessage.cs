@@ -68,7 +68,7 @@ internal sealed record FailureWords(string Type, string Message, int? Group = nu
 /// <param name="To">The group that a marker is for.</param>
 /// <param name="Failure">Of an abort, a failed and a faulted; in a beat and a report, what failed the group earlier.</param>
 internal sealed record ControlMessage(
-    ControlKind Kind,
+    [property: JsonRequired] ControlKind Kind,
     long? Tick = null,
     long? Round = null,
     long? Clock = null,
@@ -125,6 +125,11 @@ internal sealed record ControlMessage(
         var json = JsonSerializer.SerializeToUtf8Bytes(this, ControlJson.Default.ControlMessage);
         if (json.Length > MostBytes)
         {
+            if (Failure?.Workers is not null)
+            {
+                return (this with { Failure = Failure with { Workers = null } }).Encode(); // a hang's are those of every group; that it failed has to arrive
+            }
+
             throw new InvalidDataException($"a control message ({Kind}) of {json.Length} bytes: {MostBytes} is the most");
         }
 

@@ -153,6 +153,7 @@ internal sealed class GroupAgent : IGroupLink, IDisposable
 }
 
 /// <summary>Joins a group and the control side in one process, by direct calls. There is nothing to be silent on, so there are no heartbeats: how the group is comes with its reports.</summary>
+/// <remarks>So nobody looks at the time between two ticks either. If only one end says that a link broke, the next tick fails with that, and the groups hear of it then. Over connections a heartbeat finds out.</remarks>
 internal sealed class DirectControl(ClusterControl control, GroupAgent agent, int group) : IGroupLink, IControlLink
 {
     private volatile bool _cut;

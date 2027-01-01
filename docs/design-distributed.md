@@ -1666,6 +1666,7 @@ disk does not answer. A group that says only that its link to another broke does
 other says the same of its end, the error names the link and both groups.
 
 *Between two ticks* all this is judged as it comes, and the groups are told; the next tick throws it. A group says at once that it failed after it was done, and again with every heartbeat.
+Direct calls have no heartbeats, so nobody looks at the time there: if only one end says that a link broke, the next tick waits for the word and fails.
 
 *Heartbeats* come once a second from each end, also when there is much else to say. 30 s without a word is a failure, for both ends: a group whose control side is gone or silent fails with `ControlLostException`. A group that is slow is never judged, however long it takes.
 A stopped process must not take the others for silent when it goes on, so each look at the clock adds 2 s at most (`AwakeClock`). A group that was given up as silent is still told, if it wakes.

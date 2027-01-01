@@ -84,8 +84,8 @@ timeout = 90
 [[mutant]]
 id      = "control-old-report-counts"
 file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
-find    = '''if (round == _round)'''
-replace = '''if (round <= _round)'''
+find    = '''if (_asked && round == _round)'''
+replace = '''if (_asked && round <= _round)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
 timeout = 90
@@ -120,7 +120,7 @@ timeout = 90
 [[mutant]]
 id      = "control-nobody-judges-between-ticks"
 file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
-find    = '''            Judge(); // between two ticks nobody else looks at the time
+find    = '''        Judge(); // between two ticks nobody else looks at the time
 '''
 replace = ''''''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
@@ -160,7 +160,7 @@ timeout = 90
 [[mutant]]
 id      = "control-does-not-wait-for-a-stop"
 file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
-find    = '''while (Array.Exists(_members, m => m.Busy) && !limit.Over)'''
+find    = '''while ((_telling || Array.Exists(_members, m => m.Busy)) && !limit.Over)'''
 replace = '''while (_tick < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
@@ -169,8 +169,8 @@ timeout = 90
 [[mutant]]
 id      = "control-waits-for-a-stop-for-ever"
 file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
-find    = '''while (Array.Exists(_members, m => m.Busy) && !limit.Over)'''
-replace = '''while (Array.Exists(_members, m => m.Busy))'''
+find    = '''while ((_telling || Array.Exists(_members, m => m.Busy)) && !limit.Over)'''
+replace = '''while (_telling || Array.Exists(_members, m => m.Busy))'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
 timeout = 90
@@ -510,6 +510,64 @@ id      = "door-control-proofs-alike"
 file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
 find    = '''"dbspnet control: connects"u8'''
 replace = '''"dbspnet control: accepts"u8'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-answer-of-the-last-tick-counts"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''                _asked = false; // what'''
+replace = '''                _ = _asked; // what'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-done-with-any-tick"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (done.Tick != _tick)'''
+replace = '''if (_tick < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-tick-over-while-groups-are-told"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''while ((_telling || Array.Exists(_members, m => m.Busy)) && !limit.Over)'''
+replace = '''while (Array.Exists(_members, m => m.Busy) && !limit.Over)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-broken-link-is-a-hang"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''                if (_suspicion is null)
+                {
+                    Fail(verdict);'''
+replace = '''                if (_tick > 0)
+                {
+                    Fail(verdict);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-message-hang-too-long"
+file    = "src/DbspNet.Core/Circuit/ControlMessage.cs"
+find    = '''if (Failure?.Workers is not null)'''
+replace = '''if (json.Length < 0 && Failure?.Workers is not null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-message-without-a-kind"
+file    = "src/DbspNet.Core/Circuit/ControlMessage.cs"
+find    = '''[property: JsonRequired] ControlKind Kind'''
+replace = '''ControlKind Kind'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
 timeout = 90

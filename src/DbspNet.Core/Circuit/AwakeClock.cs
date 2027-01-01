@@ -53,10 +53,9 @@ internal sealed class DiskCalls(AwakeClock clock)
     /// <summary>A call begins; it ends when the result is disposed.</summary>
     internal Call Begin(string doing, string path)
     {
-        var since = clock.Look();
         lock (_running)
         {
-            _running.Add(++_next, (doing, path, since));
+            _running.Add(++_next, (doing, path, clock.Look())); // under the lock, so the lowest number is the oldest
             return new Call(this, _next);
         }
     }

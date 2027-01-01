@@ -36,6 +36,8 @@ public class ClusterControlTests
 
         public Action<long>? OnAsk { get; set; }
 
+        public Action? OnAbort { get; set; }
+
         public void Go(in TickGo go)
         {
             Heard.Enqueue($"go {go.Tick}");
@@ -48,6 +50,7 @@ public class ClusterControlTests
 
         public void Abort(Exception reason)
         {
+            OnAbort?.Invoke();
             Heard.Enqueue("abort");
             Assert.Null(Aborted);
             Aborted = reason;
@@ -90,10 +93,31 @@ public class ClusterControlTests
         control.Tick(6);
         Assert.Equal([(0, ""), (1, "23,1")], previous);
         Assert.Empty(control.Running);
-        groups[1].OnGo = go => control.Done(1, new TickDone(go.Tick - 1, [default, default]));
+        groups[1].OnGo = go => control.Done(1, new TickDone(go.Tick, [default]));
         Assert.Contains("processes disagree", Thrown<InvalidOperationException>(control).Message, StringComparison.Ordinal);
         Assert.All(groups, g => Assert.NotNull(g.Aborted));
         Assert.Contains("processes disagree", Thrown<DbspPoisonedException>(control).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A group is done with the tick it was told to run, and no other: also if all say the same.</summary>
+    [Theory]
+    [InlineData(1, -1)]
+    [InlineData(2, -1)]
+    [InlineData(2, 1)]
+    public void ATickThatNobodyWasToldToRun_FailsTheGroupThatIsDoneWithIt(int wrong, int by)
+    {
+        var (control, groups) = Loop(2);
+        for (var g = 0; g < 2; g++)
+        {
+            var group = g;
+            groups[g].OnGo = go => control.Done(group, new TickDone(go.Tick + (go.Tick == 2 && group >= 2 - wrong ? by : 0), []));
+        }
+
+        control.Tick(0);
+        Assert.Equal(
+            (2 - wrong, $"group {2 - wrong} of the cluster failed: it is done with tick {2 + by}, where tick 2 was the last it was told to run"),
+            Thrown<GroupFailedException>(control) is var e ? (e.Group, e.Message) : default);
+        Assert.All(groups, g => Assert.NotNull(g.Aborted));
     }
 
     /// <summary>A group that only says that its link broke is heard, and not blamed, as long as the one it blames may still have a reason.</summary>
@@ -253,6 +277,81 @@ public class ClusterControlTests
         gone.Join();
     }
 
+    /// <summary>A failed tick is not over while another thread still tells the groups: whoever gets its error may close what they would hear it by.</summary>
+    [Fact]
+    public void AFailedTick_IsNotOverBeforeEveryGroupWasTold()
+    {
+        var (control, groups) = Loop(2);
+        using var telling = new ManualResetEventSlim();
+        Thread? says = null;
+        groups[0].OnAbort = () =>
+        {
+            telling.Set();
+            Thread.Sleep(50); // whoever does not wait for it is back by now
+        };
+        groups[0].OnGo = _ =>
+        {
+            says = new Thread(() => control.Failed(0, new IOException("no memory")));
+            says.Start();
+            Assert.True(telling.Wait(HangGuard.Timeout));
+        };
+        groups[1].OnGo = go => control.Done(1, new TickDone(go.Tick, []));
+        var e = Thrown<GroupFailedException>(control);
+        Assert.Same(e, groups[1].Aborted);
+        says!.Join();
+    }
+
+    private static readonly GroupReport Nowhere = new(GroupState.Quiet, [0, 0], [0, 0], [0, 0], [null, null], []);
+
+    /// <summary>A tick can end while answers are still under way. They say nothing of the next one.</summary>
+    [Fact]
+    public void AnAnswerAboutTheLastTick_IsIgnored()
+    {
+        var (control, groups) = Loop(2);
+        control.Poll = TimeSpan.FromMilliseconds(1);
+        control.Asked = (_, _) => Assert.Fail("what was said of the last tick is judged");
+        var asked = 0L;
+        groups[1].OnAsk = round =>
+        {
+            asked = round;
+            control.Done(0, new TickDone(1, []));
+            control.Done(1, new TickDone(1, []));
+        };
+        control.Tick(0);
+        Assert.NotEqual(0, asked);
+        groups[0].OnGo = _ => control.Report(0, asked, Nowhere, default);
+        groups[1].OnGo = _ => control.Report(1, asked, Nowhere, default);
+        groups[1].OnAsk = round =>
+        {
+            Assert.NotEqual(asked, round);
+            control.Done(0, new TickDone(2, []));
+            control.Done(1, new TickDone(2, []));
+        };
+        control.Tick(0);
+        Assert.Null(control.Failure);
+    }
+
+    /// <summary>Nothing moves any more, because of a link that one of the reports says is broken: that is what the tick fails with, not with a hang.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ABrokenLink_IsNotTakenForAHang(bool broken)
+    {
+        var (control, groups) = Loop(2, new ControlTimes { Word = TimeSpan.FromMilliseconds(20), Stop = TimeSpan.Zero });
+        control.Poll = TimeSpan.FromMilliseconds(1);
+        groups[0].OnAsk = round => control.Report(0, round, Nowhere, default);
+        groups[1].OnAsk = round => control.Report(1, round, Nowhere, broken ? new GroupHealth(Link(0), null) : default);
+        var e = Record.Exception(() => control.Tick(0));
+        if (broken)
+        {
+            Assert.Equal((1, (int?)0), Assert.IsType<GroupFailedException>(e) is var f ? (f.Group, f.Peer) : default);
+        }
+        else
+        {
+            Assert.IsType<DbspHangException>(e);
+        }
+    }
+
     /// <summary>An answer to an earlier question says where the group was then.</summary>
     [Fact]
     public void AReportOfAnEarlierRound_IsIgnored()
@@ -374,6 +473,9 @@ public class ClusterControlTests
         var hang = Assert.IsType<DbspHangException>(Failure(new AggregateException(new DbspHangException("it hung", workers, [], 0), new IOException("then"))));
         Assert.Equal(("it hung", true), (hang.Message, hang.Workers.SequenceEqual(workers)));
         Assert.Equal((2, "broke"), Assert.IsType<GroupLinkException>(Failure(new AggregateException(new GroupLeftException(2, "broke")))) is var l ? (l.Peer, l.Message) : default);
+        var many = Enumerable.Repeat(workers[0] with { OperatorName = new string('x', 1000) }, 20_000).ToArray(); // of every group together, more than a message may take
+        hang = Assert.IsType<DbspHangException>(Failure(new DbspHangException("it hung", many, [], 0)));
+        Assert.Equal(("it hung", 0), (hang.Message, hang.Workers.Count));
         var named = Assert.IsType<GroupFailedException>(Failure(new GroupFailedException(1, Link(2))));
         Assert.Equal((1, (int?)2), (named.Group, named.Peer));
         Assert.Equal("half \uFFFD of a pair", Failure(new IOException("half \uD800 of a pair")).Message);
@@ -518,6 +620,7 @@ public class ClusterControlTests
         { "json", "is not what was sent" },
         { "null", "is null" },
         { "kind", "is not what was sent" },
+        { "no kind", "is not what was sent" },
         { "other side", "does not say" },
         { "part", "lacks what a" },
         { "cut", "closed in the middle of a message" },
@@ -533,6 +636,7 @@ public class ClusterControlTests
         "json" => Framed("{\"Kind\":"),
         "null" => Framed("null"),
         "kind" => Framed("{\"Kind\":\"Sing\"}"),
+        "no kind" => Framed("{}"),
         "other side" => Framed(toGroup ? "{\"Kind\":\"Done\"}" : "{\"Kind\":\"Go\"}"),
         "part" => Framed(toGroup ? "{\"Kind\":\"Ask\"}" : "{\"Kind\":\"Report\",\"Round\":1}"),
         "cut" => Framed("{\"Kind\":\"Beat\"}")[..12],

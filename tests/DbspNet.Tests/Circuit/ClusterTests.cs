@@ -1031,7 +1031,18 @@ public class ClusterTests
         var e = Record.Exception(cluster.Step);
         Assert.Contains(marker ? "the link is down" : "a message of tick 2 was expected", e!.Message, StringComparison.Ordinal);
         Assert.Null(cluster.Failure(0));
-        Assert.All(cluster.Programs, p => Assert.Contains(tcp ? "group 0 of the cluster failed: " : e.Message, tcp ? e.Message : p.Circuit.Fault!.ToString(), StringComparison.Ordinal));
+        if (tcp)
+        {
+            // Group 0 has its own error, and the other was told whose it is.
+            Assert.Equal(0, Assert.IsType<GroupFailedException>(e).Group);
+            Assert.IsNotType<GroupFailedException>(SimulatedCluster.Root(cluster.Programs[0].Circuit.Fault!));
+            Assert.Contains(marker ? "the link is down" : "a message of tick 2 was expected", cluster.Programs[0].Circuit.Fault!.ToString(), StringComparison.Ordinal);
+            Assert.Equal((0, e.Message), Assert.IsType<GroupFailedException>(SimulatedCluster.Root(cluster.Programs[1].Circuit.Fault!)) is var told ? (told.Group, told.Message) : default);
+        }
+        else
+        {
+            Assert.All(cluster.Programs, p => Assert.Contains(e.Message, p.Circuit.Fault!.ToString(), StringComparison.Ordinal));
+        }
     }
 
     /// <summary>A link that fails under a marker fails the circuit, not the control side.</summary>
@@ -1306,6 +1317,13 @@ public class ClusterTests
         old.Programs[0].Circuit.Abort(new InvalidOperationException("told at last"));
         Assert.True(step.Join(HangGuard.Timeout));
         Assert.Contains("told at last", failure!.Message, StringComparison.Ordinal);
+
+        old.Crash(1); // nor does the new one take the old one's end for its own
+        PushLife(whole, 3);
+        cluster.Push(p => PushLife(p, 3));
+        whole.Step();
+        cluster.Step();
+        Assert.Equal(whole.Outputs["q0"].CurrentView, cluster.CurrentView("q0"));
     }
 
     /// <summary>A group's process ends: before it runs a tick, as it sends a message, after it has run it, or between two. Every group fails, and a

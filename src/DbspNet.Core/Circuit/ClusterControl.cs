@@ -132,6 +132,7 @@ internal sealed class ClusterControl : IDisposable
     private TimeSpan _suspected;
     private Exception? _failure;
     private bool _abort; // the groups have yet to hear of it
+    private bool _telling; // somebody is at it
     private bool _told;
     private bool _disposed;
 
@@ -224,6 +225,7 @@ internal sealed class ClusterControl : IDisposable
             if (_failure is null)
             {
                 go = new TickGo(++_tick, clock, _combiner.Last);
+                _asked = false; // what is still to come of a round of the last tick says nothing of this one
                 Array.ForEach(_members, m => m.Busy = true);
             }
             else
@@ -358,12 +360,16 @@ internal sealed class ClusterControl : IDisposable
         {
             lock (_gate)
             {
-                Fail(verdict);
+                // Not if a link is known to have broken since: that is why nothing moves, and the word on it is to come.
+                if (_suspicion is null)
+                {
+                    Fail(verdict);
+                }
             }
         }
     }
 
-    // The tick is over. If it failed, the groups have been told: wait for them.
+    // The tick is over. If it failed, the groups have been told, or another thread is at it: wait for that, and for them.
     private void Stopped()
     {
         lock (_gate)
@@ -375,7 +381,7 @@ internal sealed class ClusterControl : IDisposable
 
             _told = true;
             var limit = new Deadline(_times.Stop);
-            while (Array.Exists(_members, m => m.Busy) && !limit.Over)
+            while ((_telling || Array.Exists(_members, m => m.Busy)) && !limit.Over)
             {
                 Monitor.Wait(_gate, Pause(limit.Left));
             }
@@ -391,9 +397,16 @@ internal sealed class ClusterControl : IDisposable
     {
         lock (_gate)
         {
-            _members[group].Done = done; // the combiner refuses one of another tick
+            if (done.Tick != _tick)
+            {
+                Fail(new GroupFailedException(group, new InvalidOperationException($"it is done with tick {done.Tick}, where tick {_tick} was the last it was told to run")));
+            }
+
+            _members[group].Done = done;
             Stop(group);
         }
+
+        Tell();
     }
 
     /// <summary>See <see cref="IControlLink.Failed"/>.</summary>
@@ -425,14 +438,15 @@ internal sealed class ClusterControl : IDisposable
     {
         lock (_gate)
         {
-            if (round == _round)
+            Hear(group, health); // with the report, not after it: a round that is complete may be a hang, and this may be why
+            if (_asked && round == _round)
             {
                 _members[group].Report = report;
                 Monitor.PulseAll(_gate);
             }
         }
 
-        Beat(group, health);
+        Tell();
     }
 
     /// <summary>A group is there, and says how it is.</summary>
@@ -440,18 +454,7 @@ internal sealed class ClusterControl : IDisposable
     {
         lock (_gate)
         {
-            if (health.Fault is { } fault)
-            {
-                Blame(group, fault);
-            }
-
-            if (health.Disk is { } disk && disk.Seconds >= _times.Disk.TotalSeconds)
-            {
-                Fail(new GroupFailedException(group, new IOException(
-                    string.Create(CultureInfo.InvariantCulture, $"its disk has not answered for {disk.Seconds:F0} s ({disk.What})"))));
-            }
-
-            Judge(); // between two ticks nobody else looks at the time
+            Hear(group, health);
         }
 
         Tell();
@@ -470,6 +473,22 @@ internal sealed class ClusterControl : IDisposable
     }
 
     // The rest is under the gate, but for Tell.
+
+    private void Hear(int group, in GroupHealth health)
+    {
+        if (health.Fault is { } fault)
+        {
+            Blame(group, fault);
+        }
+
+        if (health.Disk is { } disk && disk.Seconds >= _times.Disk.TotalSeconds)
+        {
+            Fail(new GroupFailedException(group, new IOException(
+                string.Create(CultureInfo.InvariantCulture, $"its disk has not answered for {disk.Seconds:F0} s ({disk.What})"))));
+        }
+
+        Judge(); // between two ticks nobody else looks at the time
+    }
 
     private void Stop(int group)
     {
@@ -535,13 +554,24 @@ internal sealed class ClusterControl : IDisposable
                 return;
             }
 
-            _abort = false;
+            (_abort, _telling) = (false, true);
             links = _links;
         }
 
-        foreach (var link in links)
+        try
         {
-            link.Abort(_failure!); // the one that failed too, if it can hear: it may not know
+            foreach (var link in links)
+            {
+                link.Abort(_failure!); // the one that failed too, if it can hear: it may not know
+            }
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _telling = false;
+                Monitor.PulseAll(_gate);
+            }
         }
     }
 

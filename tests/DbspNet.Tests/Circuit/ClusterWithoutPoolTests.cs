@@ -63,9 +63,10 @@ public class ClusterWithoutPoolTests
         finally
         {
             release.Set();
+            var restored = ThreadPool.SetMaxThreads(workers, ports); // first: other tests need it, whatever became of this one
             allDone.Signal();
             Assert.True(allDone.Wait(HangGuard.Timeout));
-            Assert.True(ThreadPool.SetMaxThreads(workers, ports));
+            Assert.True(restored);
         }
     }
 }

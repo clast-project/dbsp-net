@@ -120,9 +120,6 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
     /// <summary>Sends that found their link full.</summary>
     public long Blocked;
 
-    /// <summary>Told once of each crash, on the thread that it hits.</summary>
-    public Action<int, GroupCrashedException>? Crashed { get; set; }
-
     /// <summary>Whether no worker of a group can send anything until it hears more: what makes its links idle, once all that was
     /// sent has been received. Null: always.</summary>
     public Func<int, bool>? Quiet { get; set; }
@@ -202,6 +199,9 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
         /// <summary>Set once the group's process is gone: it sends nothing more, and hears nothing.</summary>
         public GroupCrashedException? Crashed => _crashed;
 
+        /// <summary>Told once of its crash, on the thread that it hits. Its own cluster's: a later life on the same network has nothing to do with it.</summary>
+        public Action<int, GroupCrashedException>? OnCrash { get; set; }
+
         public GroupCrashedException Crash()
         {
             GroupCrashedException dead;
@@ -216,7 +216,7 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
                 _crashed = dead = new GroupCrashedException(group);
             }
 
-            network.Crashed?.Invoke(group, dead); // not under the lock: it ends whatever waits here
+            OnCrash?.Invoke(group, dead); // not under the lock: it ends whatever waits here
             return dead;
         }
 
@@ -584,7 +584,6 @@ internal sealed class SimulatedCluster : IDisposable
         Incarnation = tcp?.NextIncarnation() ?? Network.NextIncarnation();
         _ends = new InMemoryNetwork.Endpoint[tcp is null ? placement.Groups : 0];
         Network.Quiet = null;
-        Network.Crashed = null;
         var programs = new List<ParallelCompiledProgram>();
         try
         {
@@ -613,7 +612,7 @@ internal sealed class SimulatedCluster : IDisposable
             }
 
             Network.Quiet = g => programs[g].Circuit.Progress.All(w => w.State != WorkerState.Running);
-            Network.Crashed = Died;
+            Array.ForEach(_ends, e => e.OnCrash = Died);
 
             // A failed tick is waited for as long as it takes to stop, unless a test says otherwise: under forced spill an operator may take long.
             var times = control.Of(-1);
