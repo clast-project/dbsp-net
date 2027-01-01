@@ -968,6 +968,7 @@ public class ClusterControlTests
     public void ADiskThatDoesNotAnswer_FailsTheTick(bool write, bool tcp)
     {
         var limit = Short;
+        var hangs = 0L; // since when; before that no time passes for a disk, which may be slow on a loaded machine
         using var answers = new ManualResetEventSlim();
         using var cluster = new SimulatedCluster(
             ClusterProgramTests.Placement("0 1|2"), (shape, _) => ClusterTests.Compile(shape, ClusterTests.TwoViews), inbox: 0,
@@ -975,13 +976,14 @@ public class ClusterControlTests
             {
                 Tcp = tcp,
                 Times = end => new ControlTimes { Beat = end < 0 ? TimeSpan.FromSeconds(1) : TimeSpan.FromMilliseconds(10), Disk = limit, Stop = TimeSpan.FromMilliseconds(100) },
-                DiskNow = group => group == 1 ? null : () => 0, // only this one's disk can be late
+                DiskNow = group => () => group == 1 && Interlocked.Read(ref hangs) is > 0 and var since ? Stopwatch.GetTimestamp() - since : 0,
             });
         Tick(cluster);
         cluster.OnDisk = (group, w) =>
         {
             if (group == 1 && w == write)
             {
+                Interlocked.CompareExchange(ref hangs, Stopwatch.GetTimestamp(), 0);
                 answers.Wait(HangGuard.Timeout);
             }
         };
