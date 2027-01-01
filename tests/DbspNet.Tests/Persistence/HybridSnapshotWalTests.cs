@@ -1,6 +1,8 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
+using DbspNet.Core.IO;
 using DbspNet.Persistence;
+using DbspNet.Persistence.IO;
 using DbspNet.Sql.Compiler;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
@@ -230,6 +232,158 @@ public class HybridSnapshotWalTests : IDisposable
         var consumer = Compile();
         await using var consumerWal = await WalRecorder.CreateAsync(consumer, _walDir, _snapshotDir);
         Assert.Equal(producerTick, consumer.Circuit.TickCount);
+    }
+
+    public enum Lost
+    {
+        Nothing,
+        PointerFile,
+        CommittedManifest,
+        WholeStore,
+        StoreNotGiven,
+        ReplacedByAnOlderOne,
+    }
+
+    /// <summary>A WAL cut up to a snapshot that is gone is refused, and nothing is written: what it still holds,
+    /// replayed alone, would lose the snapshot's state (#235).</summary>
+    [Theory]
+    [InlineData(Lost.Nothing, 2)]
+    [InlineData(Lost.Nothing, 0)]
+    [InlineData(Lost.PointerFile, 2)]
+    [InlineData(Lost.PointerFile, 0)]
+    [InlineData(Lost.CommittedManifest, 2)]
+    [InlineData(Lost.CommittedManifest, 0)]
+    [InlineData(Lost.WholeStore, 2)]
+    [InlineData(Lost.WholeStore, 0)]
+    [InlineData(Lost.StoreNotGiven, 2)]
+    [InlineData(Lost.StoreNotGiven, 0)]
+    [InlineData(Lost.ReplacedByAnOlderOne, 2)]
+    [InlineData(Lost.ReplacedByAnOlderOne, 0)]
+    public async Task Reopen_WithoutTheSnapshotTheWalWasCutTo_IsRefused(Lost lost, int ticksAfter)
+    {
+        var (wal, snapshots, older) = (new InMemoryTableFileSystem(), new InMemoryTableFileSystem(), new InMemoryTableFileSystem());
+        var producer = Compile();
+        await using (var recorder = await WalRecorder.CreateAsync(producer, wal, snapshots))
+        {
+            for (var i = 1; i <= 3 + ticksAfter; i++)
+            {
+                producer.Table("sales").Insert("a", (long)i);
+                await recorder.StepAsync();
+                if (i == 1)
+                {
+                    await Snapshot.WriteAsync(producer.Circuit, older);
+                }
+                else if (i == 3)
+                {
+                    await recorder.WriteSnapshotAsync();
+                }
+            }
+        }
+
+        ITableFileSystem? reopened = snapshots;
+        switch (lost)
+        {
+            case Lost.PointerFile:
+                await snapshots.DeleteAsync("current.txt");
+                break;
+            case Lost.CommittedManifest:
+                await snapshots.DeleteAsync("snap-3/manifest.json");
+                break;
+            case Lost.WholeStore:
+                reopened = new InMemoryTableFileSystem();
+                break;
+            case Lost.StoreNotGiven:
+                reopened = null;
+                break;
+            case Lost.ReplacedByAnOlderOne:
+                reopened = older;
+                break;
+        }
+
+        var before = await ContentsAsync(wal);
+        var consumer = Compile();
+        if (lost == Lost.Nothing)
+        {
+            await using var recorder = await WalRecorder.CreateAsync(consumer, wal, reopened);
+            Assert.Equal(3 + ticksAfter, consumer.Circuit.TickCount);
+            consumer.Table("sales").Insert("a", 100L);
+            await recorder.StepAsync();
+            Assert.Equal(1, consumer.WeightOf("a", 100L + Enumerable.Range(1, 3 + ticksAfter).Sum()).Value);
+            return;
+        }
+
+        var refused = await Record.ExceptionAsync(async () => await WalRecorder.CreateAsync(consumer, wal, reopened));
+        if (lost == Lost.CommittedManifest)
+        {
+            // The snapshot's own damage, not a store with no snapshot.
+            Assert.IsType<FileNotFoundException>(refused);
+            Assert.Contains("snapshot 'snap-3' is missing its manifest", refused.Message, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.IsType<InvalidDataException>(refused);
+            Assert.Contains("the WAL starts at tick 3", refused.Message, StringComparison.Ordinal);
+            Assert.Contains(lost == Lost.ReplacedByAnOlderOne ? "the snapshot is at tick 1" : "(tick 0)", refused.Message, StringComparison.Ordinal);
+        }
+
+        Assert.Equal(before, await ContentsAsync(wal));
+    }
+
+    /// <summary>A pointer to a damaged snapshot fails the open even where the WAL still goes back to tick 0.</summary>
+    [Fact]
+    public async Task Reopen_WithADamagedSnapshot_AndAWholeWal_IsRefused()
+    {
+        var (wal, snapshots) = (new InMemoryTableFileSystem(), new InMemoryTableFileSystem());
+        var producer = Compile();
+        await using (var recorder = await WalRecorder.CreateAsync(producer, wal, snapshots))
+        {
+            producer.Table("sales").Insert("a", 1L);
+            await recorder.StepAsync();
+
+            // As a kill between the snapshot's commit and the WAL's cut leaves them.
+            await Snapshot.WriteAsync(producer.Circuit, snapshots);
+        }
+
+        var whole = Compile();
+        await using (await WalRecorder.CreateAsync(whole, wal, snapshots))
+        {
+            Assert.Equal(1, whole.Circuit.TickCount);
+        }
+
+        await snapshots.DeleteAsync("snap-1/manifest.json");
+        await Assert.ThrowsAsync<FileNotFoundException>(async () => await WalRecorder.CreateAsync(Compile(), wal, snapshots));
+    }
+
+    /// <summary>Where no snapshot ever committed (each process ended in its first, #185), the WAL goes back to tick 0
+    /// and still opens, as often as that happens.</summary>
+    [Fact]
+    public async Task Reopen_WhereNoSnapshotEverCommitted_ReplaysTheWholeWal()
+    {
+        var (wal, snapshots) = (new InMemoryTableFileSystem(), new InMemoryTableFileSystem());
+        for (var i = 1; i <= 3; i++)
+        {
+            var query = Compile();
+            var recorder = await WalRecorder.CreateAsync(query, wal, snapshots);
+            Assert.Equal(i - 1, query.Circuit.TickCount);
+            query.Table("sales").Insert("a", (long)i);
+            await recorder.StepAsync();
+            Assert.Equal(1, query.WeightOf("a", (long)Enumerable.Range(1, i).Sum()).Value);
+            await recorder.DisposeAsync();
+
+            // What the kill left: a snapshot directory, no manifest, no pointer.
+            await snapshots.WriteAllBytesAsync($"snap-{i}/op-0/x", new byte[] { 1 });
+        }
+    }
+
+    private static async Task<List<(string Path, string Bytes)>> ContentsAsync(InMemoryTableFileSystem fs)
+    {
+        var files = new List<(string, string)>();
+        await foreach (var f in fs.ListAsync(string.Empty))
+        {
+            files.Add((f.Path, Convert.ToHexString(await fs.ReadAllBytesAsync(f.Path))));
+        }
+
+        return files;
     }
 
     [Fact]
