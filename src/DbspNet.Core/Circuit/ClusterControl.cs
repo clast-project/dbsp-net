@@ -236,15 +236,36 @@ internal sealed class ClusterControl : IDisposable
             }
         }
 
-        Tell();
-        if (go.Tick > 0)
+        var told = 0;
+        try
         {
-            foreach (var link in _links)
+            Tell();
+            for (; go.Tick > 0 && told < _links.Count; told++)
             {
-                link.Go(go); // also if one has failed since: then it finds itself stopped, and says so
+                _links[told].Go(go); // also if one has failed since: then it finds itself stopped, and says so
+            }
+
+            Watch();
+        }
+        catch (Exception e)
+        {
+            // It could not say something: the last result may be too long for a message. Who was not told to go runs nothing that could stop.
+            lock (_gate)
+            {
+                Fail(e);
+                for (; go.Tick > 0 && told < _members.Length; told++)
+                {
+                    Stop(told);
+                }
             }
         }
 
+        Stopped();
+    }
+
+    // Until the tick is over, one way or the other.
+    private void Watch()
+    {
         while (true)
         {
             GroupReport[]? reports;
@@ -266,8 +287,6 @@ internal sealed class ClusterControl : IDisposable
                 Ask();
             }
         }
-
-        Stopped();
     }
 
     // Under the gate: until there is something to do. False once the tick is over, one way or the other; reports: once a round is complete.

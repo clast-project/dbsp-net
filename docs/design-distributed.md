@@ -1665,6 +1665,9 @@ share a process, and nothing in the engine makes a control side yet, only tests.
 disk does not answer. A group that says only that its link to another broke does not know whose fault it is. The control side then waits up to 5 s for that other one's word, and so on along a chain, where each has its own 5 s. If nothing comes, or the
 other says the same of its end, the error names that link, the last of the chain, and both its groups.
 
+A worker's error is the group's word as soon as it happens, though another of its workers is still in a long operator. Only out of memory waits until all have stopped, since its report is over all of them.
+If the control side itself cannot send a group its "go", the tick fails as well, and every group is stopped.
+
 *Between two ticks* all this is judged as it comes, and the groups are told; the next tick throws it. A group says at once that it failed after it was done, and again with every heartbeat.
 Direct calls have no heartbeats, so nobody looks at the time there: if only one end says that a link broke, the next tick waits for the word and fails.
 

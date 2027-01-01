@@ -1255,6 +1255,12 @@ public sealed class ParallelCircuit : IDisposable
                 // the "done" barrier — a throwing worker must not strand the
                 // controller waiting forever.
                 _stepErrors[worker] = ex;
+                if (Shape.Cluster is not null && ex is not OperationCanceledException && MemoryBudget.FindOutOfMemory(ex) is null)
+                {
+                    // For the control side, which reads it with the next report: the other workers may be long in an operator. (Out of memory is reported once all have stopped, over all of them.)
+                    Interlocked.CompareExchange(ref _fault, ex, null);
+                }
+
                 _abort.Cancel();
             }
 

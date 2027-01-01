@@ -645,3 +645,36 @@ replace = '''if (_tick >= 0)
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
 timeout = 90
+
+[[mutant]]
+id      = "control-waits-for-who-was-not-told-to-go"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''                    Stop(told);
+'''
+replace = '''                    _ = told;
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-unsent-go-is-not-told"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''                Fail(e);
+                for ('''
+replace = '''                _failure = e;
+                for ('''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-error-waits-for-the-slow-worker"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''                    Interlocked.CompareExchange(ref _fault, ex, null);
+'''
+replace = '''                    _ = ex;
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterHangTests."
+expect  = "killed"
+timeout = 90

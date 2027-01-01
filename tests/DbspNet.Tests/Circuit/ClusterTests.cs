@@ -1617,6 +1617,40 @@ public sealed class ClusterHangTests : IDisposable
         Assert.True(held);
     }
 
+    /// <summary>A worker's error fails the cluster at once, though another worker of its group is still in an operator, where nothing can stop it.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnErrorBesideASlowWorker_IsNotWaitedFor(bool tcp)
+    {
+        using var cluster = new SimulatedCluster(
+            ClusterProgramTests.Placement("0 1|2"), (shape, _) => ClusterTests.Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"),
+            control: new ControlWiring { Tcp = tcp });
+        cluster.Step();
+        var (fails, slow) = (cluster.Programs[0].Circuit.Replicas[0], cluster.Programs[0].Circuit.Replicas[1]);
+        Exception? known = null;
+        StepFaults.Hook = (c, op, at) =>
+        {
+            if (at != StepFaultPoint.BeforeOperator || op != 0)
+            {
+                return;
+            }
+
+            if (ReferenceEquals(c, fails))
+            {
+                throw new InvalidOperationException("no such row");
+            }
+
+            if (ReferenceEquals(c, slow))
+            {
+                SpinWait.SpinUntil(() => cluster.Control.Failure is not null, HangGuard.Timeout / 2);
+                known = cluster.Control.Failure;
+            }
+        };
+        Assert.Contains("no such row", Assert.ThrowsAny<Exception>(cluster.Step).Message, StringComparison.Ordinal);
+        Assert.Equal("group 0 of the cluster failed: no such row", known?.Message);
+    }
+
     /// <summary>The harness waits for a tick that moves, however long it takes, and fails one that does not, also while its
     /// waits relieve memory pressure.</summary>
     [Theory]

@@ -329,6 +329,20 @@ public class ClusterControlTests
         gone.Join();
     }
 
+    /// <summary>A go that cannot be sent, as with a result that is too long for a message, fails the tick: who has it is stopped, and who has not is not waited for.</summary>
+    [Fact]
+    public void AGoThatCannotBeSent_FailsTheTick()
+    {
+        var (control, groups) = Loop(3, new ControlTimes { Stop = TimeSpan.FromSeconds(1) });
+        var tooLong = new InvalidDataException("too long");
+        groups[0].OnAbort = () => control.Failed(0, tooLong);
+        groups[1].OnGo = _ => throw tooLong;
+        Assert.Same(tooLong, Record.Exception(() => control.Tick(0)));
+        Assert.Empty(control.Running);
+        Assert.Equal([["go 1", "abort"], ["go 1", "abort"], ["abort"]], groups.Select(g => g.Heard.ToArray()));
+        Assert.Throws<DbspPoisonedException>(() => control.Tick(0));
+    }
+
     /// <summary>A failed tick is not over while another thread still tells the groups: whoever gets its error may close what they would hear it by.</summary>
     [Fact]
     public void AFailedTick_IsNotOverBeforeEveryGroupWasTold()
