@@ -161,7 +161,14 @@ public static class CheckpointVerifier
         }
         else if (all.Any(p => p.StartsWith("snap-", StringComparison.Ordinal)))
         {
-            report.Problems.Add(new VerifyProblem(Pointer, "missing: snapshot directories exist but nothing is committed"));
+            if (await UncommittedAsync(fs, all, cancellationToken).ConfigureAwait(false) is { } why)
+            {
+                report.Notes.Add($"no {Pointer}: {why}");
+            }
+            else
+            {
+                report.Problems.Add(new VerifyProblem(Pointer, "missing: snapshot directories exist but nothing is committed"));
+            }
         }
 
         // Every snapshot directory: committed ones checked whole, others noted.
@@ -251,6 +258,47 @@ public static class CheckpointVerifier
         }
 
         return VerifyAsync(new IO.Local.LocalTableFileSystem(directory), quick, cancellationToken);
+    }
+
+    // Snapshot directories and no pointer: why nothing can have been lost with it, or null when something may
+    // have been (issue #185). A process killed in its first snapshot leaves the directory, and every restart
+    // replays the journal from tick zero, so a store may go on so, whole, through any number of kills.
+    private static async ValueTask<string?> UncommittedAsync(
+        ITableFileSystem fs, List<string> all, CancellationToken cancellationToken)
+    {
+        // A snapshot's marker file is written last before the pointer, so a directory without one never committed.
+        long? complete = null;
+        foreach (var path in all)
+        {
+            var slash = path.IndexOf('/', StringComparison.Ordinal);
+            if (slash >= 0
+                && path[(slash + 1)..] is Snapshot.ManifestFile or ParallelSnapshot.ParallelManifestFile
+                && Snapshot.TryParseSnapDir(path[..slash], out var tick, out _))
+            {
+                complete = Math.Max(complete ?? 0, tick);
+            }
+        }
+
+        try
+        {
+            // The journal is cut only after a commit, so one that does not begin at the first tick (this throws)
+            // says that a snapshot did commit.
+            var journaled = await new TickJournal(fs).ReadAfterAsync(0, cancellationToken).ConfigureAwait(false);
+            if (complete is not { } last)
+            {
+                return "no snapshot was ever finished (a process ended during the first one); a restart begins from tick zero";
+            }
+
+            // A complete one was either killed just before its pointer, or committed and the pointer lost since. If
+            // the journal still holds every tick, a restart loses nothing either way.
+            return journaled.Count > 0 && journaled[^1].Tick >= last
+                ? "no snapshot is committed, and the journal holds every tick from the first; a restart replays it"
+                : null;
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or CorruptStateException or JsonException)
+        {
+            return null; // the journal's own check reports it
+        }
     }
 
     // A parallel snapshot: parallel.json, then each worker's directory against its recorded checksum

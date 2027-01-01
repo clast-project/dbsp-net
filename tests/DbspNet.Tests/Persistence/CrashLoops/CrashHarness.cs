@@ -145,6 +145,7 @@ internal sealed class CrashHarness : IDisposable
     private int _launches;
     private long _committed;
     private long _reached;
+    private bool _pointerSeen;
 
     /// <param name="under">The directory to work in (a small volume); null: the temp directory.</param>
     /// <param name="memory">Every spec runs <see cref="MemoryWorkload"/> in this shape; null: the crash workload.</param>
@@ -185,6 +186,8 @@ internal sealed class CrashHarness : IDisposable
     public string WalDir => Path.Combine(Root, "wal");
 
     public string Spill => Path.Combine(Root, "spill");
+
+    private string Pointer => Path.Combine(Store, "current.txt");
 
     private string DumpPath => Path.Combine(Root, "views.txt");
 
@@ -370,6 +373,7 @@ internal sealed class CrashHarness : IDisposable
             }
         }
 
+        _pointerSeen |= File.Exists(Pointer);
         Check(launch, spec);
         return launch;
     }
@@ -722,11 +726,27 @@ internal sealed class CrashHarness : IDisposable
         {
             if (Directory.Exists(store))
             {
-                var report = await CheckpointVerifier.VerifyAsync(store);
-                if (report.Problems.Count > 0)
+                var problems = (await CheckpointVerifier.VerifyAsync(store)).Problems.ToList();
+                if (store == Store && !File.Exists(Pointer))
+                {
+                    if (_pointerSeen)
+                    {
+                        // Whatever the verifier can tell from the store alone.
+                        problems.Add(new VerifyProblem("current.txt", "was there after an earlier launch, and is gone"));
+                    }
+                    else if (Config.Wal && _committed == 0)
+                    {
+                        // No snapshot ever committed (issue #185): each was killed, and every restart replayed the
+                        // WAL. One killed between its manifest and the pointer looks to the verifier like a lost
+                        // pointer: it cannot see the WAL, which is another store.
+                        problems.RemoveAll(p => p.Path == "current.txt");
+                    }
+                }
+
+                if (problems.Count > 0)
                 {
                     var state = await StoreStateAsync(store);
-                    Fail($"the finished store {Path.GetFileName(store)} does not verify: {string.Join("; ", report.Problems)}\n{state}");
+                    Fail($"the finished store {Path.GetFileName(store)} does not verify: {string.Join("; ", problems)}\n{state}");
                 }
             }
         }
@@ -785,6 +805,7 @@ internal sealed class CrashHarness : IDisposable
         Directory.CreateDirectory(Spill);
         _committed = 0;
         _reached = 0;
+        _pointerSeen = false;
     }
 
     /// <summary>Oracle self-tests only: forget every commit and drained tick seen, keeping the files,

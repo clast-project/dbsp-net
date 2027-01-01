@@ -230,6 +230,95 @@ public sealed class CrashLoopTests(ITestOutputHelper output)
         Assert.DoesNotContain("could not look further", e.Message, StringComparison.Ordinal);
         output.WriteLine(e.Message);
     }
+
+    /// <summary>
+    /// Every launch is killed in its first snapshot, so none ever commits, and the last finishes the stream from the
+    /// journal or the WAL alone (issue #185). The store has snapshot directories and no <c>current.txt</c>, and
+    /// nothing is wrong with it. Killed in the operator files, and at the pointer's own write, when the snapshot is
+    /// complete but for it.
+    /// </summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task NoSnapshotEverCommits_TheFinishedStoreIsWhole(bool wal, bool atPointer)
+    {
+        // The stream layout: its first files are the snapshot directory's own, not runs.
+        var config = new CrashConfig(wal ? "WAL stream, snapshot every 2" : "serial stream, journal + snapshot every 2", Wal: wal, Runs: false, Journal: !wal, SnapshotEvery: 2);
+        using var h = new CrashHarness(config, PrSeed, batches: 4);
+        var pointer = Path.Combine(h.Store, "current.txt");
+        var at = 12;
+        if (atPointer)
+        {
+            at = await PointerMutationAsync(h);
+        }
+
+        for (var i = 0; ; i++)
+        {
+            Assert.True(i < 10, "the stream never finished\n" + h.Log);
+            var launch = await h.RunAsync(h.Spec(s => s with { Fault = CrashFault.Kill, Category = MutationCategory.Checkpoint, At = at }));
+            Assert.False(File.Exists(pointer), "a snapshot committed\n" + h.Log);
+            if (launch.Done)
+            {
+                break;
+            }
+
+            if (atPointer)
+            {
+                Assert.EndsWith("current.txt", launch.Fault, StringComparison.Ordinal);
+                break; // one is enough: a later launch's snapshot takes other mutations
+            }
+        }
+
+        if (atPointer)
+        {
+            // Finish the stream without another snapshot: the last ones are killed in their files.
+            while (!(await h.RunAsync(h.Spec(s => s with { Fault = CrashFault.Kill, Category = MutationCategory.Checkpoint, At = 12 }))).Done)
+            {
+            }
+        }
+
+        Assert.False(File.Exists(pointer), "a snapshot committed\n" + h.Log);
+        Assert.NotEmpty(Directory.GetDirectories(h.Store, "snap-*"));
+        Assert.Equal(atPointer, Directory.GetDirectories(h.Store, "snap-*").Any(d => File.Exists(Path.Combine(d, "manifest.json"))));
+        await h.FinishAsync();
+        output.WriteLine(h.Log);
+    }
+
+    // Which checkpoint mutation of a first launch writes the pointer: found by killing at later and later ones.
+    private static async Task<int> PointerMutationAsync(CrashHarness h)
+    {
+        var (low, high) = (1, 4096);
+        while (low < high)
+        {
+            // The first mutation after which the pointer is there, less one.
+            var mid = (low + high) / 2;
+            await h.RunAsync(h.Spec(s => s with { Fault = CrashFault.Kill, Category = MutationCategory.Checkpoint, At = mid }));
+            (low, high) = File.Exists(Path.Combine(h.Store, "current.txt")) ? (low, mid) : (mid + 1, high);
+            h.Reset();
+        }
+
+        return low - 1;
+    }
+
+    /// <summary>A pointer that was there and is gone fails, even where the verifier, which sees only the store as it is
+    /// now, takes the store for one that never committed.</summary>
+    [Fact]
+    public async Task ALostPointer_FailsWhateverTheVerifierCanTell()
+    {
+        using var h = new CrashHarness(Config("WAL runs, snapshot every 2"), PrSeed, batches: 2);
+        await h.FinishAsync();
+        File.Delete(Path.Combine(h.Store, "current.txt"));
+        foreach (var d in Directory.GetDirectories(h.Store, "snap-*"))
+        {
+            File.Delete(Path.Combine(d, "manifest.json"));
+        }
+
+        Assert.True((await CheckpointVerifier.VerifyAsync(h.Store)).Ok);
+        var e = await Assert.ThrowsAsync<CrashLoopException>(h.CheckFinishedAsync);
+        Assert.Contains("was there after an earlier launch, and is gone", e.Message, StringComparison.Ordinal);
+    }
 }
 
 /// <summary>Real-process crash loops: a full disk in each category (see <see cref="CrashLoopTests"/>).</summary>

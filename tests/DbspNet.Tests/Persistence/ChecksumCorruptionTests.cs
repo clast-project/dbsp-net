@@ -916,6 +916,33 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>Snapshot directories and no pointer (issue #185): a note when no snapshot was finished, or when the
+    /// journal still holds every tick from the first; otherwise the pointer may have been lost, and a problem.</summary>
+    [Theory]
+    [InlineData("snap-6/op-0/x", 0, 0, true)] // the first snapshot, interrupted
+    [InlineData("snap-6/worker-0/manifest.json", 0, 0, true)] // a parallel one: its marker is parallel.json
+    [InlineData("snap-6/manifest.json", 0, 0, false)]
+    [InlineData("snap-6.1/parallel.json", 0, 0, false)]
+    [InlineData("snap-6/manifest.json", 1, 6, true)]
+    [InlineData("snap-6/manifest.json", 1, 5, false)] // the journal ends before the snapshot
+    [InlineData("snap-6/manifest.json", 4, 9, false)] // it was cut: a snapshot did commit
+    [InlineData("snap-6/op-0/x", 4, 9, false)]
+    public async Task Verify_SnapshotsAndNoPointer_IsAProblemOnlyIfSomethingMayBeLost(string file, int first, int last, bool ok)
+    {
+        var fs = new InMemoryTableFileSystem();
+        await fs.WriteAllBytesAsync(file, "{}"u8.ToArray());
+        if (last > 0)
+        {
+            await new TickJournal(fs).AppendAsync([.. Enumerable.Range(first, last - first + 1).Select(t => new JournalTick(t, "a", "0"))]);
+        }
+
+        var report = await CheckpointVerifier.VerifyAsync(fs);
+        // The stand-in manifests do not open; that is not what is tested.
+        var problems = report.Problems.Where(p => p.Path != file).ToList();
+        Assert.True(ok == (problems.Count == 0), string.Join("; ", report.Problems));
+        Assert.Equal(ok, report.Notes.Any(n => n.StartsWith("no current.txt", StringComparison.Ordinal)));
+    }
+
     [Fact]
     public async Task Verify_AWalSegmentClosedWithNoTicks_IsChecked()
     {
