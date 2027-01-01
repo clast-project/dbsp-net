@@ -244,6 +244,7 @@ public class ClusterControlTests
         var gone = new Thread(() =>
         {
             Until(() => groups[1].Aborted is not null, "the abort");
+            Thread.Sleep(50); // whoever does not wait for it is back by now
             control.Gone(1, new IOException("its process ended"));
         });
         gone.Start();
@@ -436,6 +437,45 @@ public class ClusterControlTests
 
         // The other end answers with its own close, also on macOS, so nobody waits out the patience.
         Assert.True(took.Min() < TimeSpan.FromMilliseconds(500), $"{took.Min()}");
+    }
+
+    /// <summary>A heartbeat does not wait for the queue to be empty: here it never is.</summary>
+    [Fact]
+    public void Heartbeats_GoOut_ThoughTheQueueIsNeverEmpty()
+    {
+        var (a, b) = Pair();
+        using var other = new ControlConnection(b, "b", ControlTimes.Shipped, () => new ControlMessage(ControlKind.Beat), _ => { }, _ => { });
+        var (writes, beats) = (0, 0);
+        using var done = new ManualResetEventSlim();
+        ControlConnection? end = null;
+        using (end = new ControlConnection(a, "a", new ControlTimes { Beat = TimeSpan.FromMilliseconds(5) }, () =>
+        {
+            beats++; // on the writer, as what follows
+            return new ControlMessage(ControlKind.Beat);
+        }, _ => { }, _ => { })
+        {
+            Holding = () =>
+            {
+                if (++writes < 100)
+                {
+                    end!.Send(new ControlMessage(ControlKind.Mark, writes)); // before each write, one more
+                    Thread.Sleep(1);
+                }
+                else
+                {
+                    done.Set();
+                }
+
+                return false;
+            },
+        })
+        {
+            end.Send(new ControlMessage(ControlKind.Mark, 0));
+            other.Start();
+            end.Start();
+            Assert.True(done.Wait(HangGuard.Timeout));
+            Assert.InRange(beats, 3, 99);
+        }
     }
 
     /// <summary>An end is disposed in bounded time, though the other reads nothing and its connection is full.</summary>
