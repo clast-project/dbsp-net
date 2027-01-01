@@ -116,6 +116,9 @@ internal sealed class ClusterDoor : IDisposable
     /// <summary>Tests: whether a connection is made, as a listener with a full backlog cannot be had on every system.</summary>
     internal Func<bool>? Reached { get; set; }
 
+    /// <summary>Tests: whether to stop waiting for those still missing, as if the patience had ended.</summary>
+    internal Func<IReadOnlyList<int>, bool>? GivesUp { get; set; }
+
     /// <summary>How long a new connection has to say who it is.</summary>
     internal TimeSpan HandshakePatience { get; set; } = TimeSpan.FromSeconds(10);
 
@@ -280,7 +283,7 @@ internal sealed class ClusterDoor : IDisposable
             while (Missing() is { Count: > 0 } missing)
             {
                 ObjectDisposedException.ThrowIf(_closed, this);
-                if (limit.Over)
+                if (limit.Over || GivesUp?.Invoke(missing) == true)
                 {
                     throw new GroupLinkException(missing[0], $"{Name(_self)} waited for group {string.Join(", ", missing)} to connect, for as long as it may");
                 }

@@ -722,13 +722,14 @@ public class ClusterTcpTests
     [Fact]
     public void AGroupThatDoesNotCome_IsNamed()
     {
-        using var a = new TcpGroupTransport(0, 3, 1, TcpNetwork.Secret);
+        // Its time is up once group 1 is here, however long that takes (#246).
+        using var a = new TcpGroupTransport(0, 3, 1, TcpNetwork.Secret) { GivesUp = missing => !missing.Contains(1) };
         using var b = new TcpGroupTransport(1, 3, 1, TcpNetwork.Secret);
         using var c = new TcpGroupTransport(2, 3, 1, TcpNetwork.Secret);
         IPEndPoint[] addresses = [a.Address, b.Address, c.Address];
         var connects = new Thread(() => Record.Exception(() => b.Connect(addresses, HangGuard.Timeout)));
         connects.Start();
-        var e = Assert.Throws<GroupLinkException>(() => a.Connect(addresses, TimeSpan.FromMilliseconds(300)));
+        var e = Assert.Throws<GroupLinkException>(() => a.Connect(addresses, HangGuard.Timeout));
         Assert.Equal((2, true), (e.Peer, e.Message.Contains("waited for group 2 to connect", StringComparison.Ordinal)));
 
         // One that listens and never answers.
