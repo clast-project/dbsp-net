@@ -619,6 +619,10 @@ internal sealed class BlockedRows : ZSetExternalStore<StructuralRow, Z64>
             run.Lease?.Hold(inner);
         }
 
+        // Until then only this set's traces hold them. Nothing above reads this set once it has the runs, so
+        // a set its caller has dropped could be collected, and its files swept, before the holds (#230).
+        GC.KeepAlive(this);
+
         return StepSpillProfile.Enabled ? new Profiled(inner) : inner;
     }
 

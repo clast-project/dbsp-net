@@ -1897,6 +1897,9 @@ runs piled up (217 GB left by xt61, 518 GB in xt60).
 - **Readers hold it until collected.** A lazy reader that captured runs (`StreamRows`/`StreamEntries` snapshot
   arrays, the checkpoint's list) and a block-backed delta's own trace hold the lease without releasing it.
   Holds are weak references, so a trace dropped whole also frees its files at the next sweep.
+- **The owner stays reachable until the reader holds.** A hold is weak, so code that takes runs out of a set and
+  then holds them for a reader must keep the set alive in between (`GC.KeepAlive`): the JIT ends a local's life at
+  its last use, and a sweep on another thread then deletes the files first (#230, `BlockedRows.GetEnumerator`).
 - **Adopted runs hold their delta's lease** (§5.19's `Run.AdoptedFrom` is gone).
 - **A tripwire.** A hold on a deleted file throws, so a missed hold fails loudly, not as a missing-file read.
 - **Startup sweep.** The first spill in a process deletes the `dbspnet-spill-<pid>` roots of processes that are
