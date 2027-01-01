@@ -159,17 +159,6 @@ public static class CheckpointVerifier
                 }
             }).ConfigureAwait(false);
         }
-        else if (all.Any(p => p.StartsWith("snap-", StringComparison.Ordinal)))
-        {
-            if (await UncommittedAsync(fs, all, cancellationToken).ConfigureAwait(false) is { } why)
-            {
-                report.Notes.Add($"no {Pointer}: {why}");
-            }
-            else
-            {
-                report.Problems.Add(new VerifyProblem(Pointer, "missing: snapshot directories exist but nothing is committed"));
-            }
-        }
 
         // Every snapshot directory: committed ones checked whole, others noted.
         var dirs = all.Where(p => p.StartsWith("snap-", StringComparison.Ordinal) && p.Contains('/', StringComparison.Ordinal))
@@ -183,6 +172,7 @@ public static class CheckpointVerifier
         var referencedRuns = new HashSet<string>(StringComparer.Ordinal);
         var checkedRuns = new HashSet<string>(StringComparer.Ordinal);
         long? currentTick = null;
+        var finished = new List<long?>();
         foreach (var dir in dirs)
         {
             var files = all.Where(p => p.StartsWith(dir + "/", StringComparison.Ordinal)).ToHashSet(StringComparer.Ordinal);
@@ -204,9 +194,23 @@ public static class CheckpointVerifier
                     ? await VerifyParallelAsync(fs, dir, expected, files, report, referencedRuns, checkedRuns, quick, cancellationToken).ConfigureAwait(false)
                     : await VerifyDirAsync(fs, dir, expected, files, report, referencedRuns, checkedRuns, quick, cancellationToken).ConfigureAwait(false);
             }).ConfigureAwait(false);
+            finished.Add(tick);
             if (dir == current)
             {
                 currentTick = tick;
+            }
+        }
+
+        // No pointer, judged by the ticks the manifests record: a directory's name proves nothing.
+        if (!all.Contains(Pointer) && all.Any(p => p.StartsWith("snap-", StringComparison.Ordinal)))
+        {
+            if (await UncommittedAsync(fs, finished, cancellationToken).ConfigureAwait(false) is { } why)
+            {
+                report.Notes.Add($"no {Pointer}: {why}");
+            }
+            else
+            {
+                report.Problems.Add(new VerifyProblem(Pointer, "missing: snapshot directories exist but nothing is committed"));
             }
         }
 
@@ -263,35 +267,25 @@ public static class CheckpointVerifier
     // Snapshot directories and no pointer: why nothing can have been lost with it, or null when something may
     // have been (issue #185). A process killed in its first snapshot leaves the directory, and every restart
     // replays the journal from tick zero, so a store may go on so, whole, through any number of kills.
+    // finished: for each directory with a manifest, the tick that records, or null if it did not verify.
     private static async ValueTask<string?> UncommittedAsync(
-        ITableFileSystem fs, List<string> all, CancellationToken cancellationToken)
+        ITableFileSystem fs, List<long?> finished, CancellationToken cancellationToken)
     {
-        // A snapshot's marker file is written last before the pointer, so a directory without one never committed.
-        long? complete = null;
-        foreach (var path in all)
-        {
-            var slash = path.IndexOf('/', StringComparison.Ordinal);
-            if (slash >= 0
-                && path[(slash + 1)..] is Snapshot.ManifestFile or ParallelSnapshot.ParallelManifestFile
-                && Snapshot.TryParseSnapDir(path[..slash], out var tick, out _))
-            {
-                complete = Math.Max(complete ?? 0, tick);
-            }
-        }
-
         try
         {
             // The journal is cut only after a commit, so one that does not begin at the first tick (this throws)
             // says that a snapshot did commit.
             var journaled = await new TickJournal(fs).ReadAfterAsync(0, cancellationToken).ConfigureAwait(false);
-            if (complete is not { } last)
+
+            // A snapshot's manifest is written last before the pointer, so a directory without one never committed.
+            if (finished.Count == 0)
             {
                 return "no snapshot was ever finished (a process ended during the first one); a restart begins from tick zero";
             }
 
-            // A complete one was either killed just before its pointer, or committed and the pointer lost since. If
+            // A finished one was either killed just before its pointer, or committed and the pointer lost since. If
             // the journal still holds every tick, a restart loses nothing either way.
-            return journaled.Count > 0 && journaled[^1].Tick >= last
+            return journaled.Count > 0 && finished.TrueForAll(tick => tick <= journaled[^1].Tick)
                 ? "no snapshot is committed, and the journal holds every tick from the first; a restart replays it"
                 : null;
         }

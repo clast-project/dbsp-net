@@ -859,7 +859,7 @@ public static class Snapshot
             ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"snap-{tick}")
             : string.Create(System.Globalization.CultureInfo.InvariantCulture, $"snap-{tick}.{generation}");
 
-    internal static bool TryParseSnapDir(string name, out long tick, out int generation)
+    private static bool TryParseSnapDir(string name, out long tick, out int generation)
     {
         tick = 0;
         generation = 0;

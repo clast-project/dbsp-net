@@ -318,6 +318,11 @@ public sealed class CrashLoopTests(ITestOutputHelper output)
         Assert.True((await CheckpointVerifier.VerifyAsync(h.Store)).Ok);
         var e = await Assert.ThrowsAsync<CrashLoopException>(h.CheckFinishedAsync);
         Assert.Contains("was there after an earlier launch, and is gone", e.Message, StringComparison.Ordinal);
+
+        // The whole store gone: there is nothing left to verify, and the views still match.
+        Directory.Delete(h.Store, recursive: true);
+        e = await Assert.ThrowsAsync<CrashLoopException>(h.CheckFinishedAsync);
+        Assert.Contains("was there after an earlier launch, and is gone", e.Message, StringComparison.Ordinal);
     }
 }
 

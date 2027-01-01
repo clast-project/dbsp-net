@@ -721,26 +721,26 @@ internal sealed class CrashHarness : IDisposable
             }
         }
 
+        // A pointer that was there must still be, whatever verify can tell from the store alone (nothing, if the whole
+        // store is gone).
+        if (_pointerSeen && !File.Exists(Pointer))
+        {
+            var state = await StoreStateAsync(Store);
+            Fail($"current.txt was there after an earlier launch, and is gone\n{state}");
+        }
+
         // A WAL configuration keeps two stores, the snapshots and the WAL; both must verify.
         foreach (var store in Config.Wal ? [Store, WalDir] : new[] { Store })
         {
             if (Directory.Exists(store))
             {
                 var problems = (await CheckpointVerifier.VerifyAsync(store)).Problems.ToList();
-                if (store == Store && !File.Exists(Pointer))
+                if (store == Store && !File.Exists(Pointer) && Config.Wal && _committed == 0)
                 {
-                    if (_pointerSeen)
-                    {
-                        // Whatever the verifier can tell from the store alone.
-                        problems.Add(new VerifyProblem("current.txt", "was there after an earlier launch, and is gone"));
-                    }
-                    else if (Config.Wal && _committed == 0)
-                    {
-                        // No snapshot ever committed (issue #185): each was killed, and every restart replayed the
-                        // WAL. One killed between its manifest and the pointer looks to the verifier like a lost
-                        // pointer: it cannot see the WAL, which is another store.
-                        problems.RemoveAll(p => p.Path == "current.txt");
-                    }
+                    // No snapshot ever committed (issue #185): each was killed, and every restart replayed the
+                    // WAL. One killed between its manifest and the pointer looks to the verifier like a lost
+                    // pointer: it cannot see the WAL, which is another store.
+                    problems.RemoveAll(p => p.Path == "current.txt");
                 }
 
                 if (problems.Count > 0)
