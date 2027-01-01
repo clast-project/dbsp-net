@@ -2105,7 +2105,8 @@ public static partial class PlanToCircuit
     }
 
     /// <summary>A scalar subquery's LEFT join with <paramref name="fold"/> inside: the traces, files and placement
-    /// of the join <see cref="EmitLeftJoin"/> would emit.</summary>
+    /// of the join <see cref="EmitLeftJoin"/> would emit. Outer rows kept in an order (<see cref="ScalarFold.Order"/>) are
+    /// stored under <paramref name="orderedKey"/>.</summary>
     private static Stream<ZSet<StructuralRow, Z64>> EmitFilteredScalarJoin(
         CircuitBuilder builder,
         CompileContext ctx,
@@ -2121,7 +2122,8 @@ public static partial class PlanToCircuit
         ReshardPlacement? leftReshard,
         ReshardPlacement? rightReshard,
         (Schema Key, Schema Value) leftShape,
-        (Schema Key, Schema Value) rightShape)
+        (Schema Key, Schema Value) rightShape,
+        Schema? orderedKey = null)
     {
         var blocks = OuterBlockFormats(ctx, leftShape, rightShape);
         if (blocks is ({ } leftFormat, { } rightFormat))
@@ -2130,8 +2132,9 @@ public static partial class PlanToCircuit
             AttachIndexedDeltaFormat(right, rightFormat);
         }
 
-        static IGroupTrace<StructuralRow, StructuralRow, Z64> Trace(ITraceBlockFormat? format) =>
-            format is null ? new ManagedGroupTrace<StructuralRow, StructuralRow, Z64>() : new BlockedGroupTrace(format);
+        static IGroupTrace<StructuralRow, StructuralRow, Z64> Trace(ITraceBlockFormat? format, Func<StructuralRow, int>? hash = null) =>
+            format is null ? new ManagedGroupTrace<StructuralRow, StructuralRow, Z64>() : new BlockedGroupTrace(format, hash);
+        var leftTraceFormat = blocks is null || fold.Order is null ? blocks?.Left : TraceBlockFormats.Create(orderedKey!, leftShape.Value);
         return Recorded(
             builder, ctx,
             () =>
@@ -2140,7 +2143,8 @@ public static partial class PlanToCircuit
                 AttachDeltaFormat(output, fold.OutSchema);
                 builder.AddRawOperator(new FilteredScalarJoinOp(
                     left, right, unkeyed, output, fold.Filter, fold.Project, fold.ReadsScalar, leftShape.Value.Count, scalar, scalarMayRaise,
-                    empty, Trace(blocks?.Left), Trace(blocks?.Right), leftCodec, rightCodec));
+                    empty, Trace(leftTraceFormat, fold.Order is null ? null : ScalarOrder.Hash), Trace(blocks?.Right), leftCodec, rightCodec,
+                    fold.Order));
                 return output;
             },
             IZ("left.arrows", leftReshard, leftCodec),
@@ -3944,6 +3948,9 @@ public static partial class PlanToCircuit
         Func<IReadOnlyList<object?>, object?>[]? Delegates,
         Schema? OutSchema)
     {
+        /// <summary>What <see cref="Predicate"/> was compiled from.</summary>
+        public ResolvedExpression? Condition { get; init; }
+
         /// <summary>The input columns a <see cref="LinearStageKind.Map"/> reads.</summary>
         public HashSet<int>? Reads { get; init; }
 
@@ -4092,7 +4099,10 @@ public static partial class PlanToCircuit
                     LinearStageKind.Filter,
                     ExpressionCompiler.CompilePredicate(f.Predicate),
                     null,
-                    null));
+                    null)
+                {
+                    Condition = f.Predicate,
+                });
                 node = f.Input;
             }
             else if (node is ProjectPlan p)
@@ -4346,7 +4356,11 @@ public static partial class PlanToCircuit
     /// <summary>The filter, if any, and projection a scalar subquery's join runs itself.</summary>
     private sealed record ScalarFold(
         Func<IReadOnlyList<object?>, bool>? Filter, Func<IReadOnlyList<object?>, StructuralRow> Project, Schema OutSchema,
-        bool ReadsScalar = false);
+        bool ReadsScalar = false)
+    {
+        /// <summary>The order to keep the outer rows in, if the filter has one and the scalar is uncorrelated.</summary>
+        public ScalarOrder? Order { get; init; }
+    }
 
     /// <summary>
     /// A filter on a scalar subquery's join, then a projection that drops the scalar, run inside the join
@@ -4388,7 +4402,12 @@ public static partial class PlanToCircuit
                 _ => row => Array.TrueForAll(filters, f => f(row)),
             },
             row => ApplyMap(map, row, codec),
-            map.OutSchema!);
+            map.OutSchema!)
+        {
+            Order = inputPlan is ScalarSubqueryJoinPlan && ScalarOrderMode.Enabled
+                ? ScalarComparisonOrder.Of(stages.Take(filters.Length).Select(st => st.Condition!), inputPlan.Schema.Count - 1)
+                : null,
+        };
         stages.RemoveRange(0, filters.Length + 1);
         return inputPlan is ScalarSubqueryJoinPlan s
             ? CompileScalarSubqueryJoin(builder, s, ctx, fold)
@@ -5876,6 +5895,9 @@ public static partial class PlanToCircuit
     /// </summary>
     private static readonly StructuralRow s_unitKey = new(Array.Empty<object?>());
 
+    // The key of outer rows kept in a scalar comparison's order (ScalarOrder).
+    private static readonly Schema s_bucketKey = new([new SchemaColumn("bucket", new SqlIntegerType(Nullable: false))]);
+
     /// <summary>
     /// Compile <c>WHERE probe IN (subquery)</c>: dedup the subquery's
     /// projection on the join key, equi-join with the outer rows on the
@@ -6160,12 +6182,26 @@ public static partial class PlanToCircuit
 
         if (fold is not null)
         {
+            var leftKey = Schema.Empty;
+            if (fold.Order is not null)
+            {
+                var ordered = snapshotCodecs?.CreateOrderedIndexedZSetTraceCodec(s_bucketKey, outerSchema, ScalarOrder.Hash);
+                if (snapshotCodecs is not null && ordered is null)
+                {
+                    fold = fold with { Order = null };
+                }
+                else
+                {
+                    (leftCodec, leftKey) = (ordered, s_bucketKey);
+                }
+            }
+
             // The projection may drop or move the outer partition's columns, so the output claims none.
             return EmitFilteredScalarJoin(
                 builder, ctx, outerIndexed, subqIndexed, unkeyed: null, fold, static row => row[0], scalarMayRaise: false, static () => null,
                 leftCodec, rightCodec,
                 parallel ? BroadcastLeftPlacement(outerPartition, outerArrival) : null, parallel ? ReshardPlacement.OnEveryWorker : null,
-                (Schema.Empty, outerSchema), (Schema.Empty, subqSchema));
+                (Schema.Empty, outerSchema), (Schema.Empty, subqSchema), leftKey);
         }
 
         // ScalarSubqueryJoin appends one column per subquery; the per-iteration

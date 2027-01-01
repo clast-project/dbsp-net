@@ -14,8 +14,10 @@ namespace DbspNet.Core.Operators.Stateful.Blocks;
 /// </summary>
 internal sealed class BlockedGroupTrace : IGroupTrace<StructuralRow, StructuralRow, Z64>
 {
-    public BlockedGroupTrace(ITraceBlockFormat format) =>
-        Trace = new BlockedIndexedTrace(format, TraceBlocksMode.FreezeEntries, blockEntries: TraceBlocksMode.BlockEntries);
+    /// <param name="format">The block encoding.</param>
+    /// <param name="hash">The key hash; the row's own by default.</param>
+    public BlockedGroupTrace(ITraceBlockFormat format, Func<StructuralRow, int>? hash = null) =>
+        Trace = new BlockedIndexedTrace(format, TraceBlocksMode.FreezeEntries, blockEntries: TraceBlocksMode.BlockEntries, hash: hash);
 
     internal BlockedIndexedTrace Trace { get; }
 

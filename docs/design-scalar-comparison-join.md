@@ -1,7 +1,7 @@
 # Design: comparing outer rows with a scalar that moves (#165)
 
-**Status (2026-12-26): decided, A (both, option 1 first). Option 1 and the pushdown of outer-only predicates (§8) are
-built; option 2 is not started.**
+**Status (2027-01-01): decided, A (both, option 1 first). Option 1, the pushdown of outer-only predicates (§8) and, for
+uncorrelated scalars, option 2 (§10, in another form than §7 expected) are built.**
 
 ```sql
 SELECT o.id, o.amt FROM o WHERE o.amt * 1000000 > (SELECT SUM(i.qty) FROM i)
@@ -263,3 +263,48 @@ keep their plan. With a GROUP BY of its own there may be no group or several, wh
 **State.** The right trace holds the aggregates in place of the scalar, one row per key as before. `Value` is part of
 the plan's fingerprint only when it is set (`FingerprintedWhenSet`), so only the queries whose plan changed refuse an
 older checkpoint.
+
+## 10. The outer side in the order of the compared value (2027-01-01)
+
+Option 2 for uncorrelated scalars. §7 expected an order *within* a key in `BlockedIndexedTrace`, but its freeze, merges and
+gathers all rely on the value-hash order there. Instead the join's one, empty key is replaced: the outer trace is keyed by a
+**bucket** of `f(outer)`, and the bucket is also the key's hash (`ScalarOrder`). Runs are sorted by hash, so they are sorted by
+bucket, and a move is a range of hashes (`BlockedIndexedTrace.ProbeRange`). Merging, spilling and checkpoints are unchanged.
+
+**Buckets.** The nearest REAL to the value, as an integer that compares alike. The conversion keeps the order, so a row
+whose answer changes lies between the buckets of the two thresholds. One more bucket is read at each end, since two types
+may round one value differently. Every row read still goes through the whole filter with both scalars, as in option 1, so
+a coarse bucket costs time and never an answer. All numeric and date/time types have buckets. A REAL has 24 significant bits: values that
+share more (timestamps within about two minutes) share a bucket.
+
+**Which filters** (`ScalarComparisonOrder`). Every conjunct that reads the scalar compares the same `f` with it by `<`, `<=`, `>`,
+`>=` or `=`, and no other conjunct may raise. Otherwise, and for VARCHAR, INTERVAL, correlated scalars and the spine traces, the
+plan is option 1's. `BETWEEN` two subqueries is two joins: the upper is ordered if the rest of the filter cannot raise, and a
+move of the lower still re-emits its rows.
+
+**Errors** stay the filter's. `g(scalar)` may raise, unlike in §6: such a move reads every row, those with a NULL `f` too, which
+are stored for that. A row whose `f` raises would be read at every move.
+
+**Bulk load.** A change of 4,096 rows or more is sorted into runs directly (`IntegrateDistinct`); one that arrives in blocks,
+262,144 rows at a time.
+
+**Checkpoints and re-shards.** The left file's key is the bucket, so the operator fingerprint refuses an older checkpoint of an
+affected program. The codec orders what it writes by the trace's hash (`CreateOrderedIndexedZSetTraceCodec`), which a re-shard
+needs; placement goes by the row, as before. A codec factory without that method keeps option 1.
+
+**Left open.** Correlated scalars with large groups: 32 bits of hash do not hold a key and an order.
+
+**Measured** with `scalarpar scale gt_sum,gt_merge 12 2`, and `SCALAR_ORDER=0` for option 1: i9-12900K, Windows, 1M rows a table, the
+GC settings of §2, one process of 2 runs per arm, so small differences mean nothing. Option 1 → ordered; every view identical.
+
+| shape | | serial | W=12 |
+|---|---|--:|--:|
+| `gt_sum` | 100-row tick, ms | 45 → 0.20 | 6.3 → 0.48 |
+| | 10k-row tick, ms | 48 → 4.4 | 8.6 → 3.0 |
+| | bulk, ms | 330 → 617 | 276 → 352 |
+| | live, MiB | 112 → 116 | 129 → 133 |
+| `gt_merge` | 200k-row tick, ms | 323 → 144 | 61 → 49 |
+| | bulk, ms | 316 → 696 | 199 → 356 |
+
+**The bulk load is the price:** about twice option 1's serial, 1.3-1.8 times at W=12, for sorting the rows by value. In `gt_sum` seven
+moves of the scalar repay it, serial. A scalar that never moves does not.

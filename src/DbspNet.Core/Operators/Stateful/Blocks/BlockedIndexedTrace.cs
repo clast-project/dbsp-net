@@ -112,6 +112,13 @@ internal sealed class BlockedIndexedTrace
         /// is still <paramref name="hash"/>.</summary>
         public int Find(uint hash)
         {
+            var b = FirstReaching(hash);
+            return b < _first.Length && _first[b] <= hash ? b : -1;
+        }
+
+        /// <summary>The first block whose last hash is not below <paramref name="hash"/>; the number of blocks if none.</summary>
+        public int FirstReaching(uint hash)
+        {
             int lo = 0, hi = _last.Length;
             while (lo < hi)
             {
@@ -126,7 +133,7 @@ internal sealed class BlockedIndexedTrace
                 }
             }
 
-            return lo < _first.Length && _first[lo] <= hash ? lo : -1;
+            return lo;
         }
 
         /// <summary>The first hash of block <paramref name="b"/>.</summary>
@@ -154,7 +161,7 @@ internal sealed class BlockedIndexedTrace
     /// <param name="maxManaged">Managed levels allowed to wait before a freeze.</param>
     /// <param name="blockEntries">Entries per block, cut where the hash changes (a block can exceed it
     /// up to <paramref name="blockBytes"/>).</param>
-    /// <param name="hash">The key hash (a test seam for forced collisions; default the row's own).</param>
+    /// <param name="hash">The key hash (a <see cref="ScalarOrder"/>'s, or a test's for forced collisions; default the row's own).</param>
     /// <param name="blockBytes">Encoded bytes at which a block is cut even inside one hash
     /// (default <see cref="BlockBytes"/>).</param>
     public BlockedIndexedTrace(
@@ -385,6 +392,59 @@ internal sealed class BlockedIndexedTrace
         {
             Compact();
         }
+    }
+
+    /// <summary>
+    /// Push entries that are already consolidated (no repeated key and value, no zero weight: a delta's) as one new run, for a
+    /// trace whose hash no two keys share (<see cref="ScalarOrder"/>). <see cref="IntegrateEntries(int, Func{int, StructuralRow}, Func{int, StructuralRow}, Func{int, long})"/>
+    /// sums equal entries and tells keys of one hash apart, which costs more than the run when a key has many. Canonical order
+    /// (§5.24), and streamed to a file past the spiller's threshold, as a freeze's run is.
+    /// </summary>
+    /// <param name="entries">The entries, each with its key's hash.</param>
+    /// <param name="key">The key with a hash; asked once per key.</param>
+    internal void IntegrateDistinct(List<(uint Hash, StructuralRow Value, long Weight)> entries, Func<uint, StructuralRow> key)
+    {
+        if (entries.Count == 0)
+        {
+            return;
+        }
+
+        var t0 = BlockTraceProfile.Now();
+        _materialized = null;
+        var order = new ulong[entries.Count];
+        var index = new int[entries.Count];
+        for (var i = 0; i < order.Length; i++)
+        {
+            order[i] = ((ulong)entries[i].Hash << 32) | (uint)entries[i].Value.GetHashCode();
+            index[i] = i;
+        }
+
+        Array.Sort(order, index);
+        var run = new RunBuilder(this, stream: true);
+        StructuralRow? last = null;
+        var lastHash = 0u;
+        foreach (var i in index)
+        {
+            var (hash, value, weight) = entries[i];
+            if (last is null || hash != lastHash)
+            {
+                (last, lastHash) = (key(hash), hash);
+            }
+
+            run.Add(hash, last, value, weight);
+        }
+
+        if (run.Finish() is { } built)
+        {
+            _runs.Insert(0, built);
+        }
+
+        if (BlockTraceProfile.Enabled)
+        {
+            BlockTraceProfile.Freeze(t0, entries.Count);
+        }
+
+        Compact();
     }
 
     // IntegrateEntries' sort and encode: the entries as blocks in hash order.
@@ -1136,6 +1196,44 @@ internal sealed class BlockedIndexedTrace
                     {
                         visitor.Entry(block, i, new Z64(block.Weight(i)));
                     }
+                }
+            }
+        }
+    }
+
+    /// <summary>Visit every entry whose key hash is in [<paramref name="first"/>, <paramref name="last"/>] (unsigned), in
+    /// every level (unconsolidated): a range of keys, where the trace's hash keeps their order
+    /// (<see cref="ScalarOrder"/>). Runs are searched; the keys of managed levels are all tested. Not for a trace with a
+    /// frontier, whose floors it does not read.</summary>
+    internal void ProbeRange<TVisitor>(uint first, uint last, ref TVisitor visitor)
+        where TVisitor : struct, ITraceVisitor
+    {
+        foreach (var level in _managed)
+        {
+            foreach (var (key, group) in level.Set!)
+            {
+                var hash = (uint)_hash(key);
+                if (hash < first || hash > last)
+                {
+                    continue;
+                }
+
+                foreach (var (value, weight) in group)
+                {
+                    visitor.Row(value, weight);
+                }
+            }
+        }
+
+        foreach (var run in _runs)
+        {
+            for (var b = run.FirstReaching(first); b < run.Blocks.Length && run.FirstOf(b) <= last; b++)
+            {
+                var block = run.Blocks[b].Body;
+                var hashes = block.Hashes;
+                for (var i = block.LowerBound(first); i < hashes.Length && hashes[i] <= last; i++)
+                {
+                    visitor.Entry(block, i, new Z64(block.Weight(i)));
                 }
             }
         }

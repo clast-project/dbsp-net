@@ -1045,3 +1045,39 @@ find    = "if (frontier == long.MinValue || frontier <= _lastGcFrontier)"
 replace = "if (frontier <= _lastGcFrontier || frontier != long.MinValue)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.ReshardBroadcastJoinTests.A_join_on_a_lateness_key"
 expect  = "killed"
+
+# Outer rows in the order of the compared value (#165): a threshold that raises reads every row,
+[[mutant]]
+id      = "scalar-order-error-reads-no-row"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''ReadRange(int.MinValue, int.MaxValue, ref scan);'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOrderTests"
+expect  = "killed"
+
+# a range takes in the rows of managed levels,
+[[mutant]]
+id      = "scalar-order-range-skips-managed-levels"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = '''if (hash < first || hash > last)'''
+replace = '''if (hash >= first || hash > last)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOrderTests"
+expect  = "killed"
+
+# a run is read to the end of the range and no further,
+[[mutant]]
+id      = "scalar-order-range-reads-to-the-end"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = '''i < hashes.Length && hashes[i] <= last; i++'''
+replace = '''i < hashes.Length; i++'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOrderTests"
+expect  = "killed"
+
+# and a checkpoint or re-shard writes the trace's own order.
+[[mutant]]
+id      = "scalar-order-codec-uses-the-row-hash"
+file    = "src/DbspNet.Persistence/ArrowIndexedZSetTraceCodec.cs"
+find    = '''_hash = order ?? (static row => row.GetHashCode());'''
+replace = '''_hash = static row => row.GetHashCode();'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOrderTests"
+expect  = "killed"

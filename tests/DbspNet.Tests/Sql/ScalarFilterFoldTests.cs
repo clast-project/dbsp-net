@@ -49,6 +49,10 @@ public class ScalarFilterFoldTests
     private static readonly Dictionary<string, Case> Cases = new(StringComparer.Ordinal)
     {
         ["gt"] = Filter("o.amt * 3 > (SELECT SUM(i.qty) FROM i)", (o, i) => o.Amt * 3 > Sum(i)),
+        ["lt_flipped"] = Filter("(SELECT SUM(i.qty) FROM i) >= o.amt", (o, i) => Sum(i) >= o.Amt),
+        ["between_one"] = new(
+            "SELECT x.id, x.amt FROM (SELECT o.id, o.amt, (SELECT SUM(i.qty) FROM i) AS s FROM o) x WHERE x.amt BETWEEN x.s - 1 AND x.s + 1",
+            (o, i) => (o.Amt >= Sum(i) - 1 && o.Amt <= Sum(i) + 1, o.Amt)),
         ["eq"] = Filter("o.amt = (SELECT MAX(i.qty) FROM i)", (o, i) => o.Amt is { } a && a == i.Max(r => r.Qty)),
         ["no_row"] = Filter("o.amt > (SELECT SUM(i.qty) FROM i HAVING COUNT(*) > 2)", (o, i) => i.Count > 2 && o.Amt > Sum(i)),
         ["is_null"] = Filter("(SELECT SUM(i.qty) FROM i) IS NULL OR o.amt > (SELECT SUM(i.qty) FROM i)", (o, i) => Sum(i) is null || o.Amt > Sum(i)),
@@ -348,18 +352,20 @@ public class ScalarFilterFoldTests
         Assert.Equal(string.Empty, run.Step([([0L, 1L, 2L], -1)], [([3L, 1L, 1L], 1)]));
     }
 
-    /// <summary>A move emits the rows whose answer changes, and builds none of the others.</summary>
+    /// <summary>A move emits the rows whose answer changes, and builds none of the others. Of an ordered outer side it reads
+    /// only the rows from 500 to 503.</summary>
     [Theory]
-    [InlineData("SELECT o.id, o.amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i)")]
-    [InlineData("SELECT o.id, o.amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i WHERE i.k = o.k)")]
-    public void AMove_EmitsOnlyTheRowsThatChange(string sql)
+    [InlineData("SELECT o.id, o.amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i)", 4)]
+    [InlineData("SELECT o.id, o.amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i) OR o.id = 2000", 1000)]
+    [InlineData("SELECT o.id, o.amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i WHERE i.k = o.k)", 1000)]
+    public void AMove_EmitsOnlyTheRowsThatChange(string sql, int scanned)
     {
         using var run = new Run(Program(sql), 0);
         run.Step([.. Enumerable.Range(0, 1000).Select(n => (new object?[] { (long)n, 1L, (long)n }, 1L))], [([0L, 1L, 500L], 1)]);
         Assert.Equal(0, run.Folds[0].ScannedRows);
         var view = run.Step([], [([1L, 1L, 3L], 1)]);
         Assert.Equal(496, view.Split(' ').Length);
-        Assert.Equal(1000, run.Folds[0].ScannedRows);
+        Assert.Equal(scanned, run.Folds[0].ScannedRows);
         Assert.InRange(run.Circuits[0].CollectStats().Max(s => s.LastOutputRows), 3, 3);
     }
 
@@ -597,6 +603,9 @@ public class ScalarFilterFoldTests
     [InlineData("gt", 2, 2)]
     [InlineData("gt", 2, 3)]
     [InlineData("gt", 4, 2)]
+    [InlineData("or", 2, 3)]
+    [InlineData("between_one", 2, 3)]
+    [InlineData("between_one", 4, 2)]
     [InlineData("corr_count", 2, 2)]
     [InlineData("corr_count", 2, 3)]
     [InlineData("corr_count", 4, 2)]

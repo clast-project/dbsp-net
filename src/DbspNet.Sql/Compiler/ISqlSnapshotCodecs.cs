@@ -41,4 +41,14 @@ public interface ISqlSnapshotCodecs
     IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64> CreateIndexedZSetTraceCodec(
         Schema keySchema,
         Schema valueSchema);
+
+    /// <summary>
+    /// As <see cref="CreateIndexedZSetTraceCodec"/>, for a trace whose entries are ordered by
+    /// <paramref name="order"/> of their key instead of the key's own hash. Null when there is none (the default):
+    /// the compiler then keeps the trace in the usual order.
+    /// </summary>
+    IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64>? CreateOrderedIndexedZSetTraceCodec(
+        Schema keySchema,
+        Schema valueSchema,
+        Func<StructuralRow, int> order) => null;
 }
