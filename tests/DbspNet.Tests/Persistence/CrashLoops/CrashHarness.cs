@@ -388,6 +388,9 @@ internal sealed class CrashHarness : IDisposable
     /// <summary>Tests: ends a launch as its 3-minute limit would.</summary>
     internal CancellationToken GiveUp { get; set; }
 
+    /// <summary>Tests: called before a timed-out child's stacks are asked for; may throw, as that may.</summary>
+    internal Action? Diagnosing { get; set; }
+
     /// <summary>Tests: called with all a child has written to stdout so far, each time it writes; null: nothing.</summary>
     internal Action<string>? ChildWrote { get; set; }
 
@@ -441,28 +444,35 @@ internal sealed class CrashHarness : IDisposable
             }
 
             using var child = Process.GetProcessById(pid);
-            if (memory)
+            try
             {
-                await OutputAsync(TimeSpan.FromSeconds(10), "kill", "-ABRT", pid.ToString(CultureInfo.InvariantCulture));
-                string? report = null;
-                for (var waited = Stopwatch.StartNew(); waited.Elapsed < TimeSpan.FromSeconds(30); await Task.Delay(100))
+                if (memory)
                 {
-                    var ended = child.HasExited; // read first: a report it finished just before it ended counts
-                    report = Directory.GetFiles(Root, $"crash-{launch}.*crashreport.json").FirstOrDefault(IsWhole);
-                    if (report is not null || ended)
+                    Diagnosing?.Invoke();
+                    await OutputAsync(TimeSpan.FromSeconds(10), "kill", "-ABRT", pid.ToString(CultureInfo.InvariantCulture));
+                    string? report = null;
+                    for (var waited = Stopwatch.StartNew(); waited.Elapsed < TimeSpan.FromSeconds(30); await Task.Delay(100))
                     {
-                        break;
+                        var ended = child.HasExited; // read first: a report it finished just before it ended counts
+                        report = Directory.GetFiles(Root, $"crash-{launch}.*crashreport.json").FirstOrDefault(IsWhole);
+                        if (report is not null || ended)
+                        {
+                            break;
+                        }
                     }
+
+                    said.Append(report is null
+                        ? $"  child {pid} wrote no crash report\n"
+                        : $"  child {pid}'s threads when it was killed:\n{CrashStacks(report, all: true)}");
                 }
-
-                said.Append(report is null
-                    ? $"  child {pid} wrote no crash report\n"
-                    : $"  child {pid}'s threads when it was killed:\n{CrashStacks(report, all: true)}");
             }
-
-            if (!child.HasExited)
+            finally
             {
-                child.Kill();
+                // Whatever became of the stacks: nothing else can kill a scope's child.
+                if (!child.HasExited)
+                {
+                    child.Kill();
+                }
             }
 
             await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); // a scope's wrapper ends with its child

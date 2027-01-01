@@ -144,9 +144,12 @@ public sealed class CgroupMemoryLimitTests(ITestOutputHelper output)
     }
 
     /// <summary>A child stuck in a scope (issue #187) fails its test with its threads' stacks, and does not outlive it,
-    /// though the process the harness started is root's sudo: here one whose every sync sleeps.</summary>
-    [Fact]
-    public async Task AStuckChild_FailsWithItsStacks_AndIsKilled()
+    /// though the process the harness started is root's sudo: here one whose every sync sleeps. It is killed even if
+    /// asking for its stacks fails.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AStuckChild_FailsWithItsStacks_AndIsKilled(bool noStacks)
     {
         if (!Enabled())
         {
@@ -156,6 +159,7 @@ public sealed class CgroupMemoryLimitTests(ITestOutputHelper output)
         using var h = new CrashHarness(GateRuns, CrashLoopTests.PrSeed, batches: 3, memory: "step", cgroupMiB: CgroupMiB);
         using var giveUp = new CancellationTokenSource();
         h.GiveUp = giveUp.Token;
+        h.Diagnosing = noStacks ? () => throw new IOException("no stacks today") : null;
         h.ChildWrote = text =>
         {
             if (text.Contains("drained 2", StringComparison.Ordinal))
@@ -165,8 +169,16 @@ public sealed class CgroupMemoryLimitTests(ITestOutputHelper output)
         };
         var e = await Assert.ThrowsAsync<TimeoutException>(() => h.RunAsync(h.Spec(s => s with { Fault = CrashFault.Slow, SlowMs = 600_000 })));
         output.WriteLine(e.Message);
-        Assert.Contains("threads when it was killed:", e.Message, StringComparison.Ordinal);
-        Assert.Contains("Faults.OnMutation", e.Message, StringComparison.Ordinal); // where it sleeps
+        if (noStacks)
+        {
+            Assert.Contains("ending the child: no stacks today", e.Message, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Contains("threads when it was killed:", e.Message, StringComparison.Ordinal);
+            Assert.Contains("Faults.OnMutation", e.Message, StringComparison.Ordinal); // where it sleeps
+        }
+
         Assert.Null(CrashHarness.FindChild(Path.Combine(h.Root, "spec-1.json")));
     }
 
