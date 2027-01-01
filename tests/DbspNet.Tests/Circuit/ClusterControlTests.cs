@@ -477,6 +477,40 @@ public class ClusterControlTests
         Assert.Throws<ObjectDisposedException>(() => control.Tick(0));
     }
 
+    /// <summary>A tick that runs, or waits for the word on a link, ends when the cluster is no longer wanted, and is not taken for one that succeeded.</summary>
+    [Theory]
+    [InlineData("suspicion")]
+    [InlineData("waits")]
+    [InlineData("done")]
+    public void ATickOfAClusterThatIsNoLongerWanted_Ends(string when)
+    {
+        var (control, groups) = Loop(2, new ControlTimes { Word = TimeSpan.FromDays(1) });
+        control.Poll = TimeSpan.FromHours(1); // so that only being woken ends a wait
+        if (when == "suspicion")
+        {
+            control.Faulted(0, Link(1));
+        }
+
+        groups[0].OnGo = go => control.Done(0, new TickDone(go.Tick, []));
+        groups[1].OnGo = go =>
+        {
+            if (when == "done")
+            {
+                control.Dispose();
+                control.Done(1, new TickDone(go.Tick, []));
+            }
+        };
+        var disposes = new Thread(() =>
+        {
+            Thread.Sleep(50); // by then the tick waits; if not, it ends the same
+            control.Dispose();
+        });
+        disposes.Start();
+        Assert.Throws<ObjectDisposedException>(() => control.Tick(0));
+        disposes.Join();
+        Assert.Null(control.Failure);
+    }
+
     // ---- time ----
 
     /// <summary>A standstill of one's own counts as one look, however long it was: neither silence nor a disk call grows by it.</summary>

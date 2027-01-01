@@ -678,3 +678,54 @@ replace = '''                    _ = ex;
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterHangTests."
 expect  = "killed"
 timeout = 90
+
+[[mutant]]
+id      = "control-unwanted-tick-waits-for-the-word"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''                ObjectDisposedException.ThrowIf(_disposed, this);
+            }
+'''
+replace = '''            }
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-unwanted-tick-runs-on"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''_failure is not null || _disposed || Judge()'''
+replace = '''_failure is not null || Judge()'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-unwanted-tick-succeeds"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''                ObjectDisposedException.ThrowIf(_disposed, this); // what the groups'''
+replace = '''                _ = _disposed; // what the groups'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-unwanted-tick-is-not-woken"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''            _disposed = true;
+            Monitor.PulseAll(_gate);
+'''
+replace = '''            _disposed = true;
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-error-hides-out-of-memory"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''&& !AnyOutOfMemory())'''
+replace = '''&& MemoryBudget.FindOutOfMemory(ex) is null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterHangTests."
+expect  = "killed"
+timeout = 90

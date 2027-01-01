@@ -1651,6 +1651,48 @@ public sealed class ClusterHangTests : IDisposable
         Assert.Equal("group 0 of the cluster failed: no such row", known?.Message);
     }
 
+    /// <summary>Out of memory comes before another worker's error, also if a third is still in an operator when both are known.</summary>
+    [Fact]
+    public void AnErrorAfterOutOfMemory_DoesNotHideIt()
+    {
+        using var cluster = new SimulatedCluster(
+            ClusterProgramTests.Placement("0 1 2|3"), (shape, _) => ClusterTests.Compile(shape, "SELECT k, COUNT(*) AS n FROM t GROUP BY k"));
+        cluster.Step();
+        var group = cluster.Programs[0].Circuit;
+        var (rounds, early) = (0, (Exception?)null);
+        cluster.Asked = (_, _) => Interlocked.Increment(ref rounds);
+        StepFaults.Hook = (c, op, at) =>
+        {
+            if (at != StepFaultPoint.BeforeOperator || op != 0)
+            {
+                return;
+            }
+
+            if (ReferenceEquals(c, group.Replicas[0]))
+            {
+#pragma warning disable CA2201 // what the runtime throws is what is tested
+                throw new OutOfMemoryException("injected");
+#pragma warning restore CA2201
+            }
+
+            if (ReferenceEquals(c, group.Replicas[1]))
+            {
+                HangHarness.WaitForPeers(group, [0], "the first worker to have failed");
+                throw new InvalidOperationException("no such row");
+            }
+
+            if (ReferenceEquals(c, group.Replicas[2]))
+            {
+                HangHarness.WaitForPeers(group, [0, 1], "both to have failed");
+                var from = Volatile.Read(ref rounds);
+                HangHarness.WaitUntil(() => cluster.Control.Failure is not null || Volatile.Read(ref rounds) >= from + 3, "the control side to ask");
+                early = cluster.Control.Failure;
+            }
+        };
+        Assert.IsType<DbspMemoryBudgetException>(Record.Exception(cluster.Step));
+        Assert.Null(early);
+    }
+
     /// <summary>The harness waits for a tick that moves, however long it takes, and fails one that does not, also while its
     /// waits relieve memory pressure.</summary>
     [Theory]

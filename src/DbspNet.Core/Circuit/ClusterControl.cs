@@ -222,6 +222,7 @@ internal sealed class ClusterControl : IDisposable
             while (_suspicion is not null && !Judge())
             {
                 Monitor.Wait(_gate, Pause(Poll));
+                ObjectDisposedException.ThrowIf(_disposed, this);
             }
 
             if (_failure is null)
@@ -296,7 +297,7 @@ internal sealed class ClusterControl : IDisposable
         var since = System.Diagnostics.Stopwatch.GetTimestamp();
         while (true)
         {
-            if (_failure is not null || Judge())
+            if (_failure is not null || _disposed || Judge())
             {
                 return false;
             }
@@ -396,6 +397,7 @@ internal sealed class ClusterControl : IDisposable
         {
             if (_failure is null)
             {
+                ObjectDisposedException.ThrowIf(_disposed, this); // what the groups said since is not to be relied on
                 return;
             }
 
@@ -626,12 +628,13 @@ internal sealed class ClusterControl : IDisposable
     internal static Exception Root(Exception e) =>
         e is AggregateException { InnerExceptions: [var first, ..] } && first is not (DbspHangException or OperationCanceledException) ? first : e;
 
-    /// <summary>The cluster is no longer wanted: whatever its groups do now, it is no failure. They are the caller's to stop.</summary>
+    /// <summary>The cluster is no longer wanted: whatever its groups do now, it is no failure. They are the caller's to stop. A tick that runs throws <see cref="ObjectDisposedException"/>, or what it had failed with.</summary>
     public void Dispose()
     {
         lock (_gate)
         {
             _disposed = true;
+            Monitor.PulseAll(_gate);
         }
     }
 }
