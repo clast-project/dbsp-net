@@ -985,7 +985,16 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         var dir = Path.Combine(Path.GetTempPath(), "dbspnet-wal-empty-" + Guid.NewGuid().ToString("N"));
         try
         {
-            await using (var wal = await WalRecorder.CreateAsync(Compile(ddl, Query), dir))
+            // A session with a tick, then one closed without any: its segment starts past tick 0, so replay
+            // reaches it, as it does not one wholly within the snapshot (here, tick 0).
+            var recorded = Compile(ddl, Query);
+            await using (var wal = await WalRecorder.CreateAsync(recorded, dir))
+            {
+                recorded.Table("t").Insert(1, "a");
+                await wal.StepAsync();
+            }
+
+            await using (await WalRecorder.CreateAsync(Compile(ddl, Query), dir))
             {
             }
 
@@ -995,33 +1004,19 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
 
             var key = string.Create(CultureInfo.InvariantCulture, $"{manifest.Tables[0]}.{closed.Id}.arrows");
 
-            // Replay checks it too, before decoding: it has no ticks, but its digest is recorded. Replay
-            // reaches a segment only past the snapshot's tick, so the manifest is forged to put it there.
-            var local = new DbspNet.Persistence.IO.Local.LocalTableFileSystem(dir);
+            // Replay checks it too, before decoding: it has no ticks, but its digest is recorded.
             var path = Path.Combine(dir, key);
             var clean = await File.ReadAllBytesAsync(path);
             Assert.NotEmpty(clean);
             var damaged = clean.ToArray();
             damaged[clean.Length / 2] ^= 0x04;
             await File.WriteAllBytesAsync(path, damaged);
-            var manifestBytes = await File.ReadAllBytesAsync(Path.Combine(dir, "manifest.json"));
-            await CheckpointForgery.EditSealedJsonAsync(local, "manifest.json", json =>
-            {
-                foreach (var seg in json["segments"]!.AsArray())
-                {
-                    if ((int)seg!["id"]! == closed.Id)
-                    {
-                        seg["start_tick"] = 1_000;
-                    }
-                }
-            });
             var e = await Assert.ThrowsAsync<CorruptStateException>(async () =>
             {
                 await using var replay = await WalRecorder.CreateAsync(Compile(ddl, Query), dir);
             });
             Assert.Equal(key, Path.GetFileName(e.Path));
             await File.WriteAllBytesAsync(path, clean);
-            await File.WriteAllBytesAsync(Path.Combine(dir, "manifest.json"), manifestBytes);
 
             File.Delete(path);
             var report = await CheckpointVerifier.VerifyAsync(dir);

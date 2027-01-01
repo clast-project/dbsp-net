@@ -942,7 +942,8 @@ recovery, input-schema drift and table-set mismatch refused, and a view-body
 refactor still replaying — the fingerprint covers input schemas only).
 
 `WalRecorder.CreateAsync` accepts an optional snapshot store. On reopen,
-the recorder loads the snapshot first (if `Snapshot.ExistsAsync`), then
+the recorder loads the snapshot first (if there is a `current.txt`; one naming a
+snapshot that cannot be read fails the open), then
 replays only WAL ticks past
 the snapshot's tick. `WalSegment` carries `StartTick` (manifest schema
 v2, with v1 → v2 cumulative-reconstruction on read) so whole segments
@@ -999,6 +1000,11 @@ tick so absolute tick numbers stay consistent across the
 snapshot/WAL boundary. The recorder validates the pairing on open:
 if the snapshot's tick exceeds the WAL's coverage, it throws
 `InvalidDataException` rather than silently producing wrong state.
+So it does if the WAL starts past the snapshot's tick, or past tick
+zero with no snapshot (#235): the WAL is cut only up to a committed
+snapshot, so that snapshot has been lost, or the store was opened
+without it or with an older one. A store where no snapshot ever
+committed has a WAL from tick zero, and opens by replaying all of it.
 
 ### What ships in (D) — spine
 
