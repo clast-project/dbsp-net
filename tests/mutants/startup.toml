@@ -310,7 +310,7 @@ timeout = 90
 id      = "build-loaded-dependency-as-its-file"
 file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
 find    = '''(all.ContainsKey(name) || always.Contains(assembly))'''
-replace = '''always.Contains(assembly)'''
+replace = '''(always.Contains(assembly))'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
 expect  = "killed"
 timeout = 90
@@ -349,5 +349,23 @@ file    = "src/DbspNet.Core/Circuit/TcpControl.cs"
 find    = '''s.Group == group ? s :'''
 replace = '''s.Group <= group ? s :'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "build-loaded-by-simple-name-only"
+file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
+find    = '''all.ContainsKey(file) ? file : assembly'''
+replace = '''assembly'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "build-loaded-in-its-own-context-only"
+file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
+find    = '''AssemblyLoadContext.All.SelectMany(c => c.Assemblies)'''
+replace = '''AssemblyLoadContext.GetLoadContext(typeof(ClusterBuild).Assembly)!.Assemblies'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
 expect  = "killed"
 timeout = 90

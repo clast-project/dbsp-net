@@ -169,13 +169,15 @@ public class ClusterStartUpTests
             },
         };
         Assert.Contains("has not started up", Assert.Throws<InvalidOperationException>(() => cluster.Control.Tick(0)).Message, StringComparison.Ordinal);
-        var starts = new Thread(cluster.StartUp);
+        Exception? thrown = null;
+        var starts = new Thread(() => thrown = Record.Exception(cluster.StartUp));
         starts.Start();
         Assert.True(SpinWait.SpinUntil(() => cluster.Programs[0] is not null && cluster.Programs[1] is not null, HangGuard.Timeout));
         Thread.Sleep(50); // whoever does not wait for the third plan connects by now
         Assert.DoesNotContain(cluster.Log, l => l.StartsWith("connect", StringComparison.Ordinal));
         compiles.Set();
         starts.Join();
+        Assert.Null(thrown);
         Assert.Equal(["connect 0", "connect 1", "connect 2"], cluster.Log.Skip(3).Order());
         Assert.Empty(cluster.Control.Running);
         for (var tick = 0; tick < 2; tick++)

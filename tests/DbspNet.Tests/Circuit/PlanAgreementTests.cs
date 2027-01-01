@@ -5,7 +5,10 @@
 //   2. every compile option and every switch a thread or an async context can override is compared, and a new one that is
 //      neither compared nor exempt with a reason fails here; so does a new setting, and a new static that the simulation's groups would share;
 //   3. so are the processes themselves: their modules, their runtime, and the settings that can change a row.
+using System.Globalization;
 using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.Loader;
 using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
@@ -404,6 +407,54 @@ public class PlanAgreementTests
         }
     }
 
+    /// <summary>What is loaded counts in whatever context it is, by the name of its file if that is there, and two builds of it are two.</summary>
+    [Fact]
+    public void WhatAnotherContextLoaded_Counts()
+    {
+        var root = Directory.CreateTempSubdirectory("dbspnet-modules-");
+        var contexts = Enumerable.Range(0, 3).Select(i => new AssemblyLoadContext($"modules {i}", isCollectible: true)).ToList();
+        try
+        {
+            string At(params string[] path) => Path.Combine([root.FullName, .. path]);
+            byte[] Build()
+            {
+                var assembly = new PersistedAssemblyBuilder(new AssemblyName("DbspNetTestExtra"), typeof(object).Assembly);
+                assembly.DefineDynamicModule("DbspNetTestExtra").DefineType("T").CreateType();
+                using var bytes = new MemoryStream();
+                assembly.Save(bytes);
+                return bytes.ToArray();
+            }
+
+            root.CreateSubdirectory("files");
+            root.CreateSubdirectory("before");
+            File.WriteAllBytes(At("files", "Renamed.dll"), Build());
+            File.WriteAllBytes(At("files", "DbspNetTestExtra.dll"), Build());
+            File.WriteAllBytes(At("before", "Renamed.dll"), Build());
+            string Of(string file) => Assert.Single(ClusterBuild.Facts(directory: At("files")), f => f.Item == file).Value;
+            var (renamed, extra) = (Of("Renamed.dll"), Of("DbspNetTestExtra.dll"));
+            Assert.NotEqual(renamed, extra);
+
+            var first = $"{contexts[0].LoadFromAssemblyPath(At("before", "Renamed.dll")).ManifestModule.ModuleVersionId}";
+            Assert.NotEqual(renamed, first);
+            Assert.Equal((first, extra), (Of("Renamed.dll"), Of("DbspNetTestExtra.dll")));
+
+            var ids = contexts[1..].Select(c => $"{c.LoadFromStream(new MemoryStream(Build())).ManifestModule.ModuleVersionId}").Order(StringComparer.Ordinal).ToList();
+            Assert.Equal((first, string.Join(", ", ids)), (Of("Renamed.dll"), Of("DbspNetTestExtra.dll")));
+        }
+        finally
+        {
+            contexts.ForEach(c => c.Unload());
+            try
+            {
+                root.Delete(recursive: true);
+            }
+            catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows())
+            {
+                // The file is in use until the context is collected.
+            }
+        }
+    }
+
     /// <summary>The hash that stands for a signature changes with every part of it, and with where one part ends; whose it is does not count.</summary>
     [Fact]
     public void ADigest_IsOfTheFacts()
@@ -578,12 +629,12 @@ public class PlanAgreementTests
             "BuiltinScalarFunctions: NullObject", "DecimalRuntime: DoublePowersOfTen SinglePowersOfTen Pow10", "ExpressionCompiler: NullObject", "StrptimeFunction: Formats",
             "CompileOptions: Default", "CompileSettings: Switches", "ErrorView: Schema", "IngestValidation: Pow10", "SentinelPlan: Instance", "EngineStamp: EngineAssemblies",
             "ParallelSnapshotManifest: JsonOptions", "SnapshotManifest: JsonOptions", "TickJournal: Json", "WalManifest: JsonOptions", "ExchangeRowFormat: EmptyRow",
-            "OutputRowIndex: AddressSchema",
+            "OutputRowIndex: AddressSchema", "JsonExtractStringFunction: JsonOptions", "ErrorRows: Options",
         ],
     };
 
     // Classes of .NET that do not change once they are made.
-    private static readonly string[] Fixed = ["Frozen", "Immutable", "Regex", "CultureInfo", "UTF8Encoding", "Encoding", "Comparer`", "EqualityComparer`", "StringComparer", "Version"];
+    private static readonly string[] Fixed = ["Frozen", "Immutable", "Regex", "UTF8Encoding", "Encoding", "Comparer`", "EqualityComparer`", "StringComparer", "Version", "JsonEncodedText"];
 
     /// <summary>A static that is no constant is one that the groups of a simulated cluster share, and real processes do not. Whoever adds one says here why that changes nothing, or has it compared.</summary>
     [Fact]
@@ -605,31 +656,70 @@ public class PlanAgreementTests
 
         // "Type: field field", or "Type.field".
         static IEnumerable<string> Each(string entry) => entry.Split(": ") is [var type, var names] ? names.Split(' ').Select(n => $"{type}.{n}") : [entry];
+    }
 
-        // Whether a static that never changes itself can hold what does: unless its type says otherwise, all the way down.
-        static bool Holds(Type type)
+    // Whether a static that never changes itself can hold what does: unless its type says otherwise, all the way down.
+    private static bool Holds(Type type)
+    {
+        var seen = new HashSet<Type>();
+        return Changes(type);
+
+        bool Changes(Type t)
         {
-            var seen = new HashSet<Type>();
-            return Changes(type);
-
-            bool Changes(Type t) =>
-                !t.IsPrimitive && !t.IsEnum && !t.IsPointer && !t.IsFunctionPointer && !t.IsGenericParameter && t != typeof(string) && seen.Add(t)
-                && !typeof(Delegate).IsAssignableFrom(t) && !typeof(MemberInfo).IsAssignableFrom(t)
-                && (t.IsArray || t.IsInterface || t == typeof(object)
-                    || (t.Namespace?.StartsWith("System", StringComparison.Ordinal) == true
-                        ? !t.IsValueType && !Fixed.Any(f => t.Name.StartsWith(f, StringComparison.Ordinal))
-                        : Chain(t).SelectMany(c => c.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
-                            .Any(f => (!t.IsValueType && !f.IsInitOnly) || Changes(f.FieldType))));
-
-            static IEnumerable<Type> Chain(Type? t)
+            if (t.IsPrimitive || t.IsEnum || t.IsPointer || t.IsFunctionPointer || t.IsGenericParameter || t == typeof(string) || !seen.Add(t)
+                || typeof(Delegate).IsAssignableFrom(t) || typeof(MemberInfo).IsAssignableFrom(t))
             {
-                for (; t is not null && t != typeof(object) && t != typeof(ValueType); t = t.BaseType)
+                return false;
+            }
+
+            if (t.IsArray || t.IsInterface || t == typeof(object))
+            {
+                return true;
+            }
+
+            if (t.Namespace?.StartsWith("System", StringComparison.Ordinal) == true)
+            {
+                if (Fixed.Any(f => t.Name.StartsWith(f, StringComparison.Ordinal)))
                 {
-                    yield return t;
+                    return t.Namespace.StartsWith("System.Collections", StringComparison.Ordinal) && !t.Name.Contains("Comparer", StringComparison.Ordinal)
+                        && t.GetGenericArguments().Any(Changes); // it does not change, but what it holds may
                 }
+
+                if (!t.IsValueType)
+                {
+                    return true;
+                }
+            }
+
+            // A value in such a static cannot be changed in place; what it refers to can.
+            return Chain(t).SelectMany(c => c.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                .Any(f => (!t.IsValueType && !f.IsInitOnly) || Changes(f.FieldType));
+        }
+
+        static IEnumerable<Type> Chain(Type? t)
+        {
+            for (; t is not null && t != typeof(object) && t != typeof(ValueType); t = t.BaseType)
+            {
+                yield return t;
             }
         }
     }
+
+    [Theory]
+    [InlineData(typeof(int[]), true)]
+    [InlineData(typeof(Random), true)]
+    [InlineData(typeof(CultureInfo), true)]
+    [InlineData(typeof(IReadOnlyList<int>), true)]
+    [InlineData(typeof((List<int> Rows, int Version)), true)]
+    [InlineData(typeof(KeyValuePair<string, int[]>), true)]
+    [InlineData(typeof(System.Collections.Immutable.ImmutableArray<List<int>>), true)]
+    [InlineData(typeof(System.Collections.Frozen.FrozenDictionary<string, int[]>), true)]
+    [InlineData(typeof((string Name, int Version)), false)]
+    [InlineData(typeof(System.Collections.Immutable.ImmutableArray<string>), false)]
+    [InlineData(typeof(System.Collections.Frozen.FrozenSet<string>), false)]
+    [InlineData(typeof(TimeSpan), false)]
+    [InlineData(typeof(PlanFact), false)]
+    public void WhatCanChange_IsSeen(Type type, bool changes) => Assert.Equal(changes, Holds(type));
 
     /// <summary>Each switch, set to another value than the one in force, is the difference that is named.</summary>
     [Fact]

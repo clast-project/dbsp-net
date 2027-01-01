@@ -56,13 +56,28 @@ internal static class ClusterBuild
             }
         }
 
+        // In every load context: an assembly can use one of another context, and only a use that has yet to come would tell which. Two builds of one module both count, so at worst a cluster
+        // that would have run is refused, with the module's name; copies of one build are one.
         Assembly?[] always = [typeof(ClusterBuild).Assembly, Assembly.GetEntryAssembly()]; // also if they came from elsewhere
-        foreach (var assembly in AssemblyLoadContext.GetLoadContext(typeof(ClusterBuild).Assembly)!.Assemblies.Concat(always))
+        var loaded = new Dictionary<string, SortedSet<string>>(StringComparer.Ordinal);
+        foreach (var assembly in AssemblyLoadContext.All.SelectMany(c => c.Assemblies).Concat(always))
         {
-            if (assembly is { IsDynamic: false } && assembly.GetName().Name + ".dll" is var name && (all.ContainsKey(name) || always.Contains(assembly)))
+            if (assembly is not { IsDynamic: false })
             {
-                all[name] = $"{assembly.ManifestModule.ModuleVersionId}";
+                continue;
             }
+
+            var file = Path.GetFileName(assembly.Location); // empty if it came from no file
+            var name = all.ContainsKey(file) ? file : assembly.GetName().Name + ".dll";
+            if (all.ContainsKey(name) || always.Contains(assembly))
+            {
+                (CollectionsMarshal.GetValueRefOrAddDefault(loaded, name, out _) ??= new(StringComparer.Ordinal)).Add($"{assembly.ManifestModule.ModuleVersionId}");
+            }
+        }
+
+        foreach (var (name, ids) in loaded)
+        {
+            all[name] = string.Join(", ", ids);
         }
 
         return all;
