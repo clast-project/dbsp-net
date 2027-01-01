@@ -330,14 +330,18 @@ internal sealed class CrashHarness : IDisposable
                 // What it was doing, for a failure nobody can rerun: the processes while they live, then all it wrote.
                 var pid = process.Id;
                 var processes = await ProcessesAsync();
+                var stacks = await EndChildAsync(process, n, specPath, spec.Memory is not null);
                 var kill = string.Empty;
                 try
                 {
-                    process.Kill(entireProcessTree: true);
+                    if (!process.HasExited)
+                    {
+                        process.Kill(entireProcessTree: true);
+                    }
                 }
                 catch (Exception e) when (e is AggregateException or System.ComponentModel.Win32Exception or InvalidOperationException)
                 {
-                    // A child under sudo is root's, and may not be ours to kill: still report what there is.
+                    // The sudo of a scope is root's, and not ours to kill (its child, above, is): still report what there is.
                     kill = $"  the kill failed: {e.Message}\n";
                 }
 
@@ -350,7 +354,7 @@ internal sealed class CrashHarness : IDisposable
                     // A process that outlived the kill holds the pipes: what was read so far will do.
                 }
 
-                _log.Append(CultureInfo.InvariantCulture, $"  pid {pid} killed after {sw.Elapsed.TotalSeconds:F0} s, having written:\n{Text(outText)}\n  stderr: {Text(errText)}\n{kill}{processes}");
+                _log.Append(CultureInfo.InvariantCulture, $"  pid {pid} killed after {sw.Elapsed.TotalSeconds:F0} s, having written:\n{Text(outText)}\n  stderr: {Text(errText)}\n{kill}{processes}{stacks}");
                 throw new TimeoutException($"a crash-loop child ran for {sw.Elapsed.TotalSeconds:F0} s without ending\n{Log}");
             }
         }
@@ -417,6 +421,103 @@ internal sealed class CrashHarness : IDisposable
         return Text(text);
     }
 
+    // End a timed-out child that Process.Kill may not reach or that can say where it is stuck (issue #187). In a scope,
+    // the process started is root's sudo, but the child under it is this user's, so it is found and signalled itself. A
+    // memory child (Linux) first gets SIGABRT, on which the runtime writes the crash report RunAsync's settings ask for
+    // (its threads' stacks) and then goes on, so SIGKILL follows. Returns those, or why there are none. Best effort, and bounded.
+    private async Task<string> EndChildAsync(Process process, int launch, string specPath, bool memory)
+    {
+        if (!OperatingSystem.IsLinux() || (CgroupMiB is null && !memory))
+        {
+            return string.Empty; // the caller's kill does it
+        }
+
+        var said = new StringBuilder();
+        try
+        {
+            if ((CgroupMiB is null ? process.Id : FindChild(specPath)) is not { } pid)
+            {
+                return "  no child process: the wrapper (sudo, systemd-run) never started it, or it had already ended\n";
+            }
+
+            using var child = Process.GetProcessById(pid);
+            if (memory)
+            {
+                await OutputAsync(TimeSpan.FromSeconds(10), "kill", "-ABRT", pid.ToString(CultureInfo.InvariantCulture));
+                string? report = null;
+                for (var waited = Stopwatch.StartNew(); waited.Elapsed < TimeSpan.FromSeconds(30); await Task.Delay(100))
+                {
+                    var ended = child.HasExited; // read first: a report it finished just before it ended counts
+                    report = Directory.GetFiles(Root, $"crash-{launch}.*crashreport.json").FirstOrDefault(IsWhole);
+                    if (report is not null || ended)
+                    {
+                        break;
+                    }
+                }
+
+                said.Append(report is null
+                    ? $"  child {pid} wrote no crash report\n"
+                    : $"  child {pid}'s threads when it was killed:\n{CrashStacks(report, all: true)}");
+            }
+
+            if (!child.HasExited)
+            {
+                child.Kill();
+            }
+
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); // a scope's wrapper ends with its child
+        }
+        catch (Exception e) when (e is ArgumentException or System.ComponentModel.Win32Exception or InvalidOperationException
+            or IOException or UnauthorizedAccessException or TimeoutException)
+        {
+            said.Append(CultureInfo.InvariantCulture, $"  ending the child: {e.Message}\n");
+        }
+
+        return said.ToString();
+    }
+
+    // Whether a crash report is written to its end.
+    private static bool IsWhole(string path)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
+            return true;
+        }
+        catch (Exception e) when (e is IOException or JsonException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>The process running <paramref name="specPath"/> itself (Linux), not a wrapper, whose command line also
+    /// names it; null: none.</summary>
+    internal static int? FindChild(string specPath)
+    {
+        foreach (var dir in Directory.EnumerateDirectories("/proc"))
+        {
+            if (!int.TryParse(Path.GetFileName(dir), NumberStyles.None, CultureInfo.InvariantCulture, out var pid))
+            {
+                continue;
+            }
+
+            try
+            {
+                var args = File.ReadAllText(Path.Combine(dir, "cmdline")).Split('\0');
+                if (args[0] == DotnetHost && args.Contains(specPath))
+                {
+                    return pid;
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // It ended meanwhile, or is not ours to read.
+            }
+        }
+
+        return null;
+    }
+
     // Every process that may be the child's: its state and its CPU time tell one that is stuck from one that is slow,
     // and from a wrapper (sudo, systemd-run) that never started it. Unix only; best effort, and bounded: the child is
     // not killed until this returns.
@@ -431,7 +532,8 @@ internal sealed class CrashHarness : IDisposable
         {
             var lines = (await OutputAsync(TimeSpan.FromSeconds(10), "ps", "-eo", "pid,ppid,stat,etime,time,rss,comm")).Split('\n')
                 .Where((l, i) => i == 0 || l.Contains("dotnet", StringComparison.Ordinal) || l.Contains("sudo", StringComparison.Ordinal)
-                    || l.Contains("systemd-run", StringComparison.Ordinal) || l.Contains("bash", StringComparison.Ordinal));
+                    || l.Contains("systemd-run", StringComparison.Ordinal) || l.Contains("bash", StringComparison.Ordinal)
+                    || l.Contains("createdump", StringComparison.Ordinal));
             return "  processes when it was killed:\n" + string.Join('\n', lines) + "\n";
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or IOException or TimeoutException)
@@ -458,9 +560,10 @@ internal sealed class CrashHarness : IDisposable
 
     /// <summary>
     /// The threads of a .NET crash report that ran managed code or were aborting, at most 25 frames each: a
-    /// frame is its managed method, or its native symbol, or module and offset.
+    /// frame is its managed method, or its native symbol, or module and offset. <paramref name="all"/>: every thread,
+    /// for a child that was stuck, perhaps in the GC, and not crashing.
     /// </summary>
-    internal static string CrashStacks(string path)
+    internal static string CrashStacks(string path, bool all = false)
     {
         var sb = new StringBuilder();
         try
@@ -479,7 +582,7 @@ internal sealed class CrashHarness : IDisposable
                 var aborting = text.Any(t => t.Contains("abort", StringComparison.OrdinalIgnoreCase)
                     || t.Contains("FatalError", StringComparison.Ordinal) || t.Contains("FailFast", StringComparison.Ordinal)
                     || t.Contains("OutOfMemory", StringComparison.Ordinal));
-                if (!aborting && !frames.Any(x => x.TryGetProperty("method_name", out _)))
+                if (!all && !aborting && !frames.Any(x => x.TryGetProperty("method_name", out _)))
                 {
                     continue;
                 }

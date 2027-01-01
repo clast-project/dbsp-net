@@ -143,6 +143,33 @@ public sealed class CgroupMemoryLimitTests(ITestOutputHelper output)
         await h.CheckFinishedAsync();
     }
 
+    /// <summary>A child stuck in a scope (issue #187) fails its test with its threads' stacks, and does not outlive it,
+    /// though the process the harness started is root's sudo: here one whose every sync sleeps.</summary>
+    [Fact]
+    public async Task AStuckChild_FailsWithItsStacks_AndIsKilled()
+    {
+        if (!Enabled())
+        {
+            return;
+        }
+
+        using var h = new CrashHarness(GateRuns, CrashLoopTests.PrSeed, batches: 3, memory: "step", cgroupMiB: CgroupMiB);
+        using var giveUp = new CancellationTokenSource();
+        h.GiveUp = giveUp.Token;
+        h.ChildWrote = text =>
+        {
+            if (text.Contains("drained 2", StringComparison.Ordinal))
+            {
+                giveUp.CancelAfter(TimeSpan.FromSeconds(1)); // into the commit, and its first sync
+            }
+        };
+        var e = await Assert.ThrowsAsync<TimeoutException>(() => h.RunAsync(h.Spec(s => s with { Fault = CrashFault.Slow, SlowMs = 600_000 })));
+        output.WriteLine(e.Message);
+        Assert.Contains("threads when it was killed:", e.Message, StringComparison.Ordinal);
+        Assert.Contains("Faults.OnMutation", e.Message, StringComparison.Ordinal); // where it sleeps
+        Assert.Null(CrashHarness.FindChild(Path.Combine(h.Root, "spec-1.json")));
+    }
+
     private static IEnumerable<int> Occurrences(string text, string what)
     {
         for (var i = text.IndexOf(what, StringComparison.Ordinal); i >= 0; i = text.IndexOf(what, i + what.Length, StringComparison.Ordinal))
@@ -212,6 +239,7 @@ public sealed class CgroupHarnessOracleTests
             Assert.Contains("libcoreclr.so!EEPolicy::HandleFatalError+0x20", text, StringComparison.Ordinal);
             Assert.DoesNotContain("futex_wait", text, StringComparison.Ordinal);
             Assert.Contains("DbspNet.Core.Op.Step", text, StringComparison.Ordinal);
+            Assert.Contains("futex_wait", CrashHarness.CrashStacks(path, all: true), StringComparison.Ordinal);
         }
         finally
         {
