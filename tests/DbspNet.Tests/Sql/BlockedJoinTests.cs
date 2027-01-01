@@ -58,7 +58,10 @@ public class BlockedJoinTests
         Assert.True(_engaged >= 100, $"only {_engaged} of 1500 random queries compiled a blocked join");
         Assert.True(_engagedOuter >= 50, $"only {_engagedOuter} of 1500 random queries compiled a blocked outer join");
         Assert.True(_engagedAggregate >= 100, $"only {_engagedAggregate} of 1500 random queries compiled a blocked aggregate");
-        Assert.True(_engagedDistinct >= 150, $"only {_engagedDistinct} of 1500 random queries compiled a blocked DISTINCT");
+        // The queries are unseeded, so each count varies from run to run: a floor must sit far below
+        // its mean. DISTINCT's is about 193 (9 of GenQuery's 70 or so templates), with a standard
+        // deviation of 13; a floor of 150 would fail about once in 3,600 runs (#233).
+        Assert.True(_engagedDistinct >= 100, $"only {_engagedDistinct} of 1500 random queries compiled a blocked DISTINCT");
     }
 
     private static int _engaged;
