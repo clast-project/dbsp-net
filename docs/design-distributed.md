@@ -1717,7 +1717,9 @@ all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and
 *What is checked.* `ClusterStartUpTests`: the order, with either control side; processes and plans that differ; a group that throws or ends while it compiles or connects; one that is late at each step, and one that speaks out of turn; a cluster or a group that is disposed meanwhile. In each, no thread or socket is left.
 `PlanAgreementTests`: every setting, module and static.
 
-GATES
+Gates, against main (`61565360`), on the M4: the default, codec, forced and forced+critical suites pass. The random programs of a cluster pass at `DBSPNET_RANDOM_PROGRAMS=4000` with three seeds (one run at a time: three at once use up the machine's ports). `w1profile` B/ev is identical on
+all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, gives the same digests, and B/ev within 0.1 bytes. TPC-DI was not run: a circuit without groups runs none of the changed code on a step, but for the seed of a range rank's sample. The mutants of `startup.toml` (new, 24),
+`control.toml` and `cluster.toml` are killed. The new tests take about 1.5 s.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into
