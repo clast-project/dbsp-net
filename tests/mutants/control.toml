@@ -1,0 +1,740 @@
+# Mutants over the control side of a cluster (scripts/ci/run_mutants.py; docs/design-distributed.md, D2, D10 and "The control side"): whom it blames and
+# when, whom it tells, how long it waits; what a group says of itself; silence, standstills and disks; and its connections.
+
+[[mutant]]
+id      = "control-link-blamed-at-once"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''        if (reason is not GroupLinkException link)
+'''
+replace = '''        if (reason is not GroupLinkException link || reason.Message.Length > 0)
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-word-is-not-waited-for"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (waited >= _times.Word
+'''
+replace = '''if (waited >= TimeSpan.Zero
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-word-is-waited-for-ever"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (waited >= _times.Word
+'''
+replace = '''if (waited < TimeSpan.Zero
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-both-suspect-and-still-waits"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''_members[s.Peer].Suspects is not null))'''
+replace = '''_members[s.Peer].Suspects is null && false))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-chain-ends-early"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''Array.TrueForAll(_members, m => m.Suspects is not { } s'''
+replace = '''Array.Exists(_members, m => m.Suspects is not { } s'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-last-reason-stands"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (_failure is null && !_disposed)'''
+replace = '''if (!_disposed)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-failure-is-not-told"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''            _abort = true;
+'''
+replace = '''            _abort = _tick < 0;
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-unwanted-cluster-fails"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (_failure is null && !_disposed)'''
+replace = '''if (_failure is null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-old-report-counts"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (_asked && round == _round)'''
+replace = '''if (_asked && round <= _round)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-disk-is-not-judged"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''oldest.Seconds >= _times.Disk.TotalSeconds'''
+replace = '''oldest.Seconds < 0'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-disk-judged-late"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''oldest.Seconds >= _times.Disk.TotalSeconds'''
+replace = '''oldest.Seconds > _times.Disk.TotalSeconds'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-fault-in-a-heartbeat-ignored"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (health.Fault is { } fault && ('''
+replace = '''if (health.Fault is { } fault && _tick < 0 && ('''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-nobody-judges-between-ticks"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''        Judge(); // between two ticks nobody else looks at the time
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-gone-group-is-waited-for"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''            Fail(new GroupFailedException(group, how));
+            Stop(group);
+'''
+replace = '''            Fail(new GroupFailedException(group, how));
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-goes-with-a-broken-link"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''while (_suspicion is not null && !Judge())'''
+replace = '''while (_suspicion is not null && _tick < 0 && !Judge())'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-tick-ends-with-a-suspicion"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''m => !m.Busy) && _suspicion is null)'''
+replace = '''m => !m.Busy))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-does-not-wait-for-a-stop"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''while ((_telling || Array.Exists(_members, m => m.Busy)) && !limit.Over)'''
+replace = '''while (_tick < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-waits-for-a-stop-for-ever"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''while ((_telling || Array.Exists(_members, m => m.Busy)) && !limit.Over)'''
+replace = '''while (_telling || Array.Exists(_members, m => m.Busy))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-asks-about-a-failed-tick"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (_asked || _suspicion is not null)'''
+replace = '''if (_asked)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-ticks-again-after-a-failure"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''            _told = true;
+'''
+replace = '''            _told = _tick < 0;
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-does-not-mark"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''            _links[from].Mark(_tick, to);
+'''
+replace = '''            _ = (from, to);
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests.|FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-verdict-ignored"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (found.Verdict is { } verdict)'''
+replace = '''if (found.Verdict is { } verdict && _tick < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests.|FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "agent-says-poisoned"
+file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
+find    = '''Failure = e is DbspPoisonedException { InnerException: { } before } ? before : e;'''
+replace = '''Failure = e;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "agent-fault-between-ticks-unsaid"
+file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
+find    = '''        _circuit.Aborted = control.Faulted;
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "agent-ignores-a-lost-control-side"
+file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
+find    = '''_circuit.Abort(new ControlLostException(how.Message, how));'''
+replace = '''_ = how;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "agent-health-without-fault"
+file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
+find    = '''new(_circuit.Fault, _circuit.DiskWait)'''
+replace = '''new(null, _circuit.DiskWait)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "agent-health-without-disk"
+file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
+find    = '''new(_circuit.Fault, _circuit.DiskWait)'''
+replace = '''new(_circuit.Fault, null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "circuit-tells-nobody-of-an-abort"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''        Aborted?.Invoke(first);
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "clock-counts-a-standstill"
+file    = "src/DbspNet.Core/Circuit/AwakeClock.cs"
+find    = '''Math.Clamp(at - _last, 0, _most)'''
+replace = '''Math.Max(at - _last, 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "clock-goes-back"
+file    = "src/DbspNet.Core/Circuit/AwakeClock.cs"
+find    = '''Math.Clamp(at - _last, 0, _most)'''
+replace = '''Math.Min(at - _last, _most)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "disk-names-the-youngest"
+file    = "src/DbspNet.Core/Circuit/AwakeClock.cs"
+find    = '''_running.Keys.Min()'''
+replace = '''_running.Keys.Max()'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "disk-call-never-ends"
+file    = "src/DbspNet.Core/Circuit/AwakeClock.cs"
+find    = '''            _running.Remove(id);
+'''
+replace = '''            _ = id;
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "disk-write-uncounted"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''using var call = Disk.Begin("writing to", file.Path);'''
+replace = '''_ = Disk;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "disk-read-uncounted"
+file    = "src/DbspNet.Core/Circuit/GroupExchange.cs"
+find    = '''using var call = Disk.Begin("reading from", file.Path);'''
+replace = '''_ = Disk;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-control-no-heartbeats"
+file    = "src/DbspNet.Core/Circuit/TcpControl.cs"
+find    = '''                    due = new Deadline(_times.Beat);
+'''
+replace = '''                    due = new Deadline(TimeSpan.FromHours(1));
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-control-heartbeat-gives-way"
+file    = "src/DbspNet.Core/Circuit/TcpControl.cs"
+find    = '''if (_queue.Count > 0 && (_leaving || !due.Over || beaten))'''
+replace = '''if (_queue.Count > 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-control-silence-ignored"
+file    = "src/DbspNet.Core/Circuit/TcpControl.cs"
+find    = '''if (clock.Look() - last >= _times.Silence)'''
+replace = '''if (clock.Look() - last < TimeSpan.Zero)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-control-silence-since-the-start"
+file    = "src/DbspNet.Core/Circuit/TcpControl.cs"
+find    = '''                    last = clock.Look();
+'''
+replace = '''                    clock.Look();
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-control-silence-without-a-clock-of-its-own"
+file    = "src/DbspNet.Core/Circuit/TcpControl.cs"
+find    = '''new AwakeClock(_times.MostPerLook, _times.Now)'''
+replace = '''new AwakeClock(TimeSpan.FromDays(9), _times.Now)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-control-loss-unsaid"
+file    = "src/DbspNet.Core/Circuit/TcpControl.cs"
+find    = '''            _lost(over);
+'''
+replace = '''            _ = over;
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-control-last-words-dropped"
+file    = "src/DbspNet.Core/Circuit/TcpControl.cs"
+find    = '''if (_leaving && _queue.Count == 0)'''
+replace = '''if (_leaving)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-control-closes-both-ways-at-once"
+file    = "src/DbspNet.Core/Circuit/TcpControl.cs"
+find    = '''_socket.Shutdown(SocketShutdown.Send);
+                    _reader.Join(limit.Left);'''
+replace = '''_socket.Close();'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-control-silent-end-is-not-told"
+file    = "src/DbspNet.Core/Circuit/TcpControl.cs"
+find    = '''if (over is not TimeoutException)'''
+replace = '''if (over.Message.Length > 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "tcp-control-half-a-message-is-a-close"
+file    = "src/DbspNet.Core/Circuit/TcpControl.cs"
+find    = '''have > 0 ?'''
+replace = '''have < 0 ?'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-message-prefix-unchecked"
+file    = "src/DbspNet.Core/Circuit/ControlMessage.cs"
+find    = '''length <= 0 || BinaryPrimitives.ReadInt32LittleEndian(prefix[4..]) != ~length'''
+replace = '''length <= 0'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-message-of-any-length-read"
+file    = "src/DbspNet.Core/Circuit/ControlMessage.cs"
+find    = '''return length <= MostBytes ?'''
+replace = '''return length > 0 ?'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-message-of-any-length-sent"
+file    = "src/DbspNet.Core/Circuit/ControlMessage.cs"
+find    = '''if (json.Length > MostBytes)'''
+replace = '''if (json.Length < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-report-of-other-groups"
+file    = "src/DbspNet.Core/Circuit/ControlMessage.cs"
+find    = '''r.Sent?.Length == groups'''
+replace = '''r.Sent is not null'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-hang-without-workers"
+file    = "src/DbspNet.Core/Circuit/ControlMessage.cs"
+find    = '''new DbspHangException(Message, Workers ?? [], [], capacity: 0)'''
+replace = '''new DbspHangException(Message, [], [], capacity: 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-link-failure-is-any"
+file    = "src/DbspNet.Core/Circuit/ControlMessage.cs"
+find    = '''GroupLinkException l => new(nameof(GroupLinkException), message, Peer: l.Peer),'''
+replace = '''GroupLinkException l => new(nameof(GroupLinkException), message),'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "door-refusal-is-waited-for"
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
+find    = '''if (error != SocketError.Success)'''
+replace = '''if (error != SocketError.Success && made)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "door-close-gives-up-after-the-first"
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
+find    = '''[SocketShutdown.Send, SocketShutdown.Both]'''
+replace = '''[SocketShutdown.Send]'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "door-kinds-alike"
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
+find    = '''new(0x43584244, "dbspnet control: accepts"u8'''
+replace = '''new(0x48584244, "dbspnet control: accepts"u8'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "door-control-proofs-alike"
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
+find    = '''"dbspnet control: connects"u8'''
+replace = '''"dbspnet control: accepts"u8'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-answer-of-the-last-tick-counts"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''                _asked = false; // what'''
+replace = '''                _ = _asked; // what'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-done-with-any-tick"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (done.Tick != _tick)'''
+replace = '''if (_tick < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-tick-over-while-groups-are-told"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''while ((_telling || Array.Exists(_members, m => m.Busy)) && !limit.Over)'''
+replace = '''while (Array.Exists(_members, m => m.Busy) && !limit.Over)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-broken-link-is-a-hang"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''                if (_suspicion is null)
+                {
+                    Fail(verdict);'''
+replace = '''                if (_tick > 0)
+                {
+                    Fail(verdict);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-message-hang-too-long"
+file    = "src/DbspNet.Core/Circuit/ControlMessage.cs"
+find    = '''if (Failure?.Workers is not null)'''
+replace = '''if (json.Length < 0 && Failure?.Workers is not null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-message-without-a-kind"
+file    = "src/DbspNet.Core/Circuit/ControlMessage.cs"
+find    = '''[property: JsonRequired] ControlKind Kind'''
+replace = '''ControlKind Kind'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "circuit-tells-the-abort-not-the-first-error"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''Aborted?.Invoke(first);'''
+replace = '''Aborted?.Invoke(reason);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-go-without-a-result"
+file    = "src/DbspNet.Core/Circuit/ControlMessage.cs"
+find    = '''(Values is not null || go.Tick == 1)'''
+replace = '''(Values is not null || go.Tick > 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-go-with-another-result"
+file    = "src/DbspNet.Core/Circuit/ControlMessage.cs"
+find    = '''return go.Previous.Tick == go.Tick - 1 && '''
+replace = '''return go.Previous.Tick < go.Tick && '''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-link-before-the-disk"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''(disk is null || Root(fault) is not GroupLinkException)'''
+replace = '''(disk is null || fault is not null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-disk-before-an-error"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''(disk is null || Root(fault) is not GroupLinkException)'''
+replace = '''(disk is null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-chain-has-one-wait"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''_awake.Look() - _members[last].Since)'''
+replace = '''_awake.Look() - _members[first].Since)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-chain-blames-its-first-link"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''var last = LastSuspect(first);'''
+replace = '''var last = first;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-word-again-is-a-new-word"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''if (_members[group].Suspects is null)
+'''
+replace = '''if (_tick >= 0)
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-waits-for-who-was-not-told-to-go"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''                    Stop(told);
+'''
+replace = '''                    _ = told;
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-unsent-go-is-not-told"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''                Fail(e);
+                for ('''
+replace = '''                _failure = e;
+                for ('''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-error-waits-for-the-slow-worker"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''                    Interlocked.CompareExchange(ref _fault, ex, null);
+'''
+replace = '''                    _ = ex;
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterHangTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-unwanted-tick-waits-for-the-word"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''                ObjectDisposedException.ThrowIf(_disposed, this);
+            }
+'''
+replace = '''            }
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-unwanted-tick-runs-on"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''_failure is not null || _disposed || Judge()'''
+replace = '''_failure is not null || Judge()'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-unwanted-tick-succeeds"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''                ObjectDisposedException.ThrowIf(_disposed, this); // what the groups'''
+replace = '''                _ = _disposed; // what the groups'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-unwanted-tick-is-not-woken"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''            _disposed = true;
+            Monitor.PulseAll(_gate);
+'''
+replace = '''            _disposed = true;
+'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-error-hides-out-of-memory"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''&& !AnyOutOfMemory())'''
+replace = '''&& MemoryBudget.FindOutOfMemory(ex) is null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterHangTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-slow-beats-starve-the-rest"
+file    = "src/DbspNet.Core/Circuit/TcpControl.cs"
+find    = '''!due.Over || beaten)'''
+replace = '''!due.Over)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90

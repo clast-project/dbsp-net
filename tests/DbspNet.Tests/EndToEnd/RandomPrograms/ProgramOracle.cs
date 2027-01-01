@@ -605,7 +605,8 @@ internal static class ProgramOracle
                 run.Order,
                 network,
                 run.Inbox,
-                tcp);
+                tcp,
+                new ControlWiring { Tcp = run.ControlOverTcp });
             var engine = new ClusterProgramEngine(Life(), network.Faults is null ? null : Life);
             engines.Add(engine);
             pairs.Add((engine, serial));

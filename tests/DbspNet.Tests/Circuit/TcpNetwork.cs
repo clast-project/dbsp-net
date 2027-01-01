@@ -16,6 +16,7 @@ internal sealed class TcpNetwork(int groups) : IDisposable
     private readonly List<TcpGroupTransport> _all = [];
     private readonly Dictionary<(int Low, int High), Relay> _relays = [];
     private long _incarnation;
+    private long _relaysOf; // the life that they join; its own and theirs are changed and read under their lock
 
     /// <summary>No queue has room for a second message, and the connections' own buffers are small.</summary>
     public bool Tight { get; init; }
@@ -34,6 +35,23 @@ internal sealed class TcpNetwork(int groups) : IDisposable
 
     public Relay Between(int low, int high) => _relays[(low, high)];
 
+    /// <summary>Every relayed connection of a group closes without a goodbye, as when its process ends. Not those of a later life than the group's.</summary>
+    public void CutAll(int group, long incarnation)
+    {
+        Relay[] own;
+        lock (_relays)
+        {
+            if (incarnation != _relaysOf)
+            {
+                return; // they closed when the next life connected
+            }
+
+            own = [.. _relays.Where(r => r.Key.Low == group || r.Key.High == group).Select(r => r.Value)];
+        }
+
+        Array.ForEach(own, r => r.Cut()); // those of its life, whatever has connected since
+    }
+
     public long NextIncarnation() => ++_incarnation;
 
     public TcpGroupTransport Listen(int group, long incarnation)
@@ -48,16 +66,19 @@ internal sealed class TcpNetwork(int groups) : IDisposable
     /// <summary>Joins the latest end of every group.</summary>
     public void Connect()
     {
-        foreach (var relay in _relays.Values)
+        Relay[] earlier;
+        lock (_relays)
         {
-            relay.Dispose(); // of an earlier life
+            earlier = [.. _relays.Values];
+            _relays.Clear();
+            _relaysOf = Ends[0].Incarnation;
+            foreach (var pair in Relayed)
+            {
+                _relays.Add(pair, new Relay(Ends[pair.Low].Address));
+            }
         }
 
-        _relays.Clear();
-        foreach (var pair in Relayed)
-        {
-            _relays.Add(pair, new Relay(Ends[pair.Low].Address));
-        }
+        Array.ForEach(earlier, r => r.Dispose()); // not under the lock: it waits for threads that may call CutAll
 
         var failures = new Exception?[groups];
         var threads = Enumerable.Range(0, groups).Select(g => new Thread(() => failures[g] = Record.Exception(() => Ends[g].Connect(

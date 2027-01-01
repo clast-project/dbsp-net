@@ -60,7 +60,7 @@ internal sealed record NetworkFaults(long Seed, int Delayed = 15, int Copied = 1
 }
 
 /// <summary>
-/// The process of a group is gone (docs/design-distributed.md, D10). The control side sees it at once here; how it learns of it is step 3's.
+/// The process of a group is gone (docs/design-distributed.md, D10).
 /// </summary>
 internal sealed class GroupCrashedException(int group) : Exception($"the process of group {group} crashed")
 {
@@ -203,18 +203,25 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
         /// <summary>Set once the group's process is gone: it sends nothing more, and hears nothing.</summary>
         public GroupCrashedException? Crashed => _crashed;
 
+        /// <summary>Told once of its crash, on the thread that it hits. Its own cluster's: a later life on the same network has nothing to do with it.</summary>
+        public Action<int, GroupCrashedException>? OnCrash { get; set; }
+
         public GroupCrashedException Crash()
         {
+            GroupCrashedException dead;
             lock (_queue)
             {
-                if (_crashed is null)
+                if (_crashed is { } already)
                 {
-                    Interlocked.Increment(ref network.Crashes);
-                    _crashed = new GroupCrashedException(group);
+                    return already;
                 }
 
-                return _crashed;
+                Interlocked.Increment(ref network.Crashes);
+                _crashed = dead = new GroupCrashedException(group);
             }
+
+            OnCrash?.Invoke(group, dead); // not under the lock: it ends whatever waits here
+            return dead;
         }
 
         public void SendMarker(int to, in GroupMessage marker, ReadOnlyMemory<byte> bytes)
@@ -522,18 +529,44 @@ internal sealed class InMemoryNetwork(int groups, NetworkFaults? faults = null)
     }
 }
 
+/// <summary>How the groups of a simulated cluster reach their control side.</summary>
+internal sealed record ControlWiring
+{
+    /// <summary>Over connections of their own; else by direct calls.</summary>
+    public bool Tcp { get; init; }
+
+    /// <summary>The times of each end: a group's number, or -1 for the control side. Null: as shipped.</summary>
+    public Func<int, ControlTimes>? Times { get; init; }
+
+    /// <summary>The control side's times for one group's connection; null: its own.</summary>
+    public Func<int, ControlTimes>? TimesOf { get; init; }
+
+    /// <summary>See <see cref="ControlConnection.Holding"/>, by group.</summary>
+    public Func<int, bool>? Holding { get; init; }
+
+    /// <summary>The same for the control side's end of a group's connection.</summary>
+    public Func<int, bool>? ControlHolding { get; init; }
+
+    /// <summary>The clock by which the age of a group's disk calls is measured; null: the system's.</summary>
+    public Func<int, Func<long>?>? DiskNow { get; init; }
+
+    public ControlTimes Of(int end) => Times?.Invoke(end) ?? ControlTimes.Shipped;
+}
+
 /// <summary>
 /// Several groups of a cluster in this process (docs/design-distributed.md, D14): each a program compiled for its own workers,
-/// driven by a thread of its own, joined by an <see cref="InMemoryNetwork"/>. "Go" and "done" are direct calls. Every group is
-/// given every push.
+/// driven by its <see cref="GroupAgent"/>, joined by an <see cref="InMemoryNetwork"/> or a <see cref="TcpNetwork"/>, and run by a <see cref="ClusterControl"/>, which reaches them by direct calls or
+/// over connections. So what is simulated is the network and the processes, not the control side. Every group is given every push.
 /// </summary>
 internal sealed class SimulatedCluster : IDisposable
 {
-    private readonly Driver[] _drivers;
-    private readonly BlockingCollection<Driver> _finished = [];
-    private readonly BoundaryCombiner _combiner;
+    private readonly GroupAgent[] _agents = [];
+    private readonly DirectControl[] _direct = [];
+    private readonly TcpControlClient[] _clients = [];
+    private readonly TcpControlServer? _server;
     private readonly InMemoryNetwork.Endpoint[] _ends;
-    private long _tick;
+    private (long Tick, int Operator)[] _places = [];
+    private long _since;
     private long _clock = long.MinValue;
     private bool _failed;
     private bool _disposed;
@@ -543,12 +576,14 @@ internal sealed class SimulatedCluster : IDisposable
     /// <param name="network">One that an earlier cluster used makes this one its next life. Null: a network of its own.</param>
     /// <param name="inbox">See <see cref="GroupExchanges.InboxBudget"/>. Null: the setting's.</param>
     /// <param name="tcp">Real connections, instead of <paramref name="network"/>.</param>
+    /// <param name="control">Null: direct calls.</param>
     public SimulatedCluster(
         ClusterPlacement placement, Func<ExecutionShape, int, ParallelCompiledProgram> compile, Func<long, int, int, int[]>? order = null,
-        InMemoryNetwork? network = null, long? inbox = null, TcpNetwork? tcp = null)
+        InMemoryNetwork? network = null, long? inbox = null, TcpNetwork? tcp = null, ControlWiring? control = null)
     {
         Placement = placement;
         Tcp = tcp;
+        control ??= new ControlWiring();
         Network = network ?? new InMemoryNetwork(placement.Groups);
         Exchanges = new GroupExchanges[placement.Groups];
         Incarnation = tcp?.NextIncarnation() ?? Network.NextIncarnation();
@@ -568,6 +603,7 @@ internal sealed class SimulatedCluster : IDisposable
                         InboxBudget = inbox ?? GroupExchanges.DefaultInboxBudget,
                         FileDirectory = FileDirectory,
                         OnDisk = write => OnDisk?.Invoke(group, write),
+                        Disk = new DiskCalls(new AwakeClock(control.Of(group).MostPerLook, control.DiskNow?.Invoke(group))),
                     }),
                     g));
             }
@@ -581,15 +617,65 @@ internal sealed class SimulatedCluster : IDisposable
             }
 
             Network.Quiet = g => programs[g].Circuit.Progress.All(w => w.State != WorkerState.Running);
-            _combiner = new BoundaryCombiner(programs[0].Circuit.Boundary.Kinds, placement.Groups);
-            _drivers = [.. programs.Select((p, g) => new Driver(p, g, () => BeforeTick?.Invoke(g), () => AfterTick?.Invoke(g), _finished))];
+            Array.ForEach(_ends, e => e.OnCrash = Died);
+
+            // A failed tick is waited for as long as it takes to stop, unless a test says otherwise: under forced spill an operator may take long.
+            var times = control.Of(-1);
+            Control = new ClusterControl(placement.Groups, programs[0].Circuit.Boundary.Kinds, times == ControlTimes.Shipped ? times with { Stop = HangGuard.Timeout } : times)
+            {
+                Polled = StandsStill,
+            };
+            _agents = [.. programs.Select((p, g) => new GroupAgent(p.Circuit, go =>
+            {
+                BeforeTick?.Invoke(g);
+                var done = p.RunTick(go);
+                AfterTick?.Invoke(g);
+                return done;
+            }))];
+            if (!control.Tcp)
+            {
+                _direct = [.. _agents.Select((a, g) => new DirectControl(Control, a, g))];
+                Control.Attach(_direct);
+                for (var g = 0; g < _agents.Length; g++)
+                {
+                    _agents[g].Start(_direct[g]);
+                }
+
+                return;
+            }
+
+            _server = new TcpControlServer(placement.Groups, Incarnation, TcpNetwork.Secret, times) { TimesOf = control.TimesOf, Holding = control.ControlHolding };
+            _clients = [.. _agents.Select((_, g) => new TcpControlClient(g, Incarnation, TcpNetwork.Secret, control.Of(g))
+            {
+                Holding = control.Holding is { } holding ? () => holding(g) : null,
+            })];
+            Exception? refused = null;
+            var accepts = new Thread(() => refused = Record.Exception(() => _server.Accept(HangGuard.Timeout)));
+            accepts.Start();
+            Array.ForEach(_clients, c => c.Connect(_server.Address, HangGuard.Timeout));
+            accepts.Join();
+            Assert.Null(refused);
+            _server.Start(Control);
+            for (var g = 0; g < _agents.Length; g++)
+            {
+                _clients[g].Start(_agents[g]);
+            }
         }
         catch
         {
+            Array.ForEach(_clients, c => c.Dispose());
+            _server?.Dispose();
+            Array.ForEach(_agents, a => a.Dispose());
             programs.ForEach(p => p.Dispose());
             throw;
         }
     }
+
+    /// <summary>The control side, as real processes have it.</summary>
+    public ClusterControl Control { get; }
+
+    /// <summary>The control side's connections; null if there are none.</summary>
+    public TcpControlServer? Server => _server;
 
     public ClusterPlacement Placement { get; }
 
@@ -635,14 +721,55 @@ internal sealed class SimulatedCluster : IDisposable
 
     /// <summary>How long the control side waits for a group to finish before it asks every group where it is. It decides how soon a hang is
     /// noticed, and nothing else.</summary>
-    public TimeSpan Poll { get; set; } = TimeSpan.FromMilliseconds(20);
+    public TimeSpan Poll
+    {
+        get => Control.Poll;
+        set => Control.Poll = value;
+    }
 
     /// <summary>Tests: sees each round of reports, and what followed from it.</summary>
-    public Action<IReadOnlyList<GroupReport>, ClusterFinding>? Asked { get; set; }
+    public Action<IReadOnlyList<GroupReport>, ClusterFinding>? Asked
+    {
+        get => Control.Asked;
+        set => Control.Asked = value;
+    }
 
-    /// <summary>End the process of a group: nothing it sends from now on arrives. Thrown by <see cref="BeforeTick"/> or
+    /// <summary>End the process of a group: nothing it sends from now on arrives, and its control connection closes without a word. Thrown by <see cref="BeforeTick"/> or
     /// <see cref="AfterTick"/>, it is how the group dies there; between ticks, the next one fails.</summary>
-    public Exception Crash(int group) => _ends[group].Crash();
+    public Exception Crash(int group)
+    {
+        if (Tcp is null)
+        {
+            return _ends[group].Crash(); // which calls Died
+        }
+
+        var dead = new GroupCrashedException(group);
+        Died(group, dead); // first: a dead process does not say that its links broke
+        Tcp.CutAll(group, Incarnation);
+        return dead;
+    }
+
+    /// <summary>Whether nobody notices when a process ends, as with a machine that is gone: only what the group's own thread throws is heard.</summary>
+    public bool CrashesUnnoticed { get; set; }
+
+    private void Died(int group, GroupCrashedException dead)
+    {
+        if (CrashesUnnoticed)
+        {
+            return;
+        }
+
+        if (_direct.Length > 0)
+        {
+            _direct[group].Cut(dead);
+        }
+        else
+        {
+            _clients[group].Cut();
+        }
+
+        Programs[group].Circuit.Abort(dead); // its threads are still here
+    }
 
     /// <summary>What the cluster's rule cannot tell, a worker that stands still: a tick is given up when no worker of any group reached another operator for this long. A tick that moves may take
     /// longer: under forced spill, on a loaded machine, one takes over a minute.</summary>
@@ -659,106 +786,40 @@ internal sealed class SimulatedCluster : IDisposable
     public void AdvanceClock(long micros) => _clock = micros;
 
     /// <summary>One tick of every group. When one fails, the others are aborted with its reason, and every one stops; the
-    /// failure is thrown.</summary>
+    /// failure is thrown: as it was, if the group and the control side reach each other by direct calls.</summary>
     public void Step()
     {
-        if (_ends.FirstOrDefault(e => e.Crashed is not null) is { } dead)
+        (_places, _since) = (Places(), System.Diagnostics.Stopwatch.GetTimestamp());
+        try
         {
-            Array.ForEach(_drivers, d => d.Program.Circuit.Abort(dead.Crashed!));
+            Control.Tick(_clock);
         }
-
-        var go = new TickGo(++_tick, _clock, _combiner.Last);
-        foreach (var d in _drivers)
+        catch (Exception e)
         {
-            d.Start(go);
-        }
-
-        // In the order the groups finish, so a failure reaches a peer that waits for the failed group.
-        Exception? first = null;
-        var left = _drivers.ToList();
-        var places = Places();
-        var since = System.Diagnostics.Stopwatch.GetTimestamp();
-        while (left.Count > 0)
-        {
-            if (!_finished.TryTake(out var done, first is null ? Poll : Patience))
-            {
-                if (first is null && ((Exception?)Watch() ?? FaultAfterDone(left)) is { } verdict)
-                {
-                    // The same for every group, also one that had finished: the tick did not happen.
-                    first = verdict;
-                    Array.ForEach(_drivers, d => d.Program.Circuit.Abort(verdict));
-                    continue;
-                }
-
-                var now = Places();
-                if (!now.SequenceEqual(places))
-                {
-                    places = now;
-                    since = System.Diagnostics.Stopwatch.GetTimestamp();
-                    continue;
-                }
-
-                if (System.Diagnostics.Stopwatch.GetElapsedTime(since) < Patience)
-                {
-                    continue;
-                }
-
-                var hung = new TimeoutException(
-                    $"tick {_tick}: groups {string.Join(", ", left.Select(d => d.Group))} of {Placement} did not finish. "
-                    + string.Join("; ", Programs.SelectMany(p => p.Circuit.Progress)));
-                left.ForEach(d => d.Program.Circuit.Abort(hung));
-                for (var i = 0; i < left.Count; i++)
-                {
-                    if (!_finished.TryTake(out _, HangGuard.Timeout))
-                    {
-                        Environment.FailFast(hung.Message); // disposing would hang too, and say nothing
-                    }
-                }
-
-                _failed = true;
-                throw hung;
-            }
-
-            left.Remove(done);
-            if (done.Failure is { } e && first is null)
-            {
-                first = e;
-                foreach (var d in _drivers.Where(d => d != done)) // those that are done with the tick too: it did not happen
-                {
-                    d.Program.Circuit.Abort(new InvalidOperationException($"group {done.Group} of the cluster failed: {Root(e).Message}", Root(e)));
-                }
-            }
-        }
-
-        if (first is not null)
-        {
-            // A message can fail a group between two ticks, or before the group begins this one, which then finds its circuit
-            // poisoned. The first failed tick has the reason; a later one says poisoned.
-            var reason = first is DbspPoisonedException { InnerException: { } why } && !_failed ? why : first;
             _failed = true;
-            ExceptionDispatchInfo.Throw(Root(reason));
-        }
+            Assert.True(SpinWait.SpinUntil(() => Programs.All(p => p.Circuit.Fault is not null), HangGuard.Timeout), "a group outlives the cluster");
+            if (e is GroupFailedException { InnerException: { } why } && _server is null)
+            {
+                ExceptionDispatchInfo.Throw(why);
+            }
 
-        _combiner.Combine([.. _drivers.Select(d => d.Done)]);
+            throw;
+        }
     }
 
-    // What failed a group once it was done with the tick, a message it refused or a marker it could not send: its driver has
-    // finished, and will not say so.
-    private Exception? FaultAfterDone(List<Driver> left) =>
-        _drivers.Except(left).Select(d => d.Program.Circuit.Fault).FirstOrDefault(f => f is not null);
-
-    // One round of reports, and what the rule makes of it.
-    private DbspHangException? Watch()
+    private TimeoutException? StandsStill()
     {
-        var reports = Programs.Select(p => p.Circuit.Report(_tick)).ToArray();
-        var found = ClusterWatch.Decide(_tick, reports);
-        Asked?.Invoke(reports, found);
-        foreach (var (from, to) in found.Unsettled)
+        var now = Places();
+        if (!now.SequenceEqual(_places))
         {
-            Programs[from].Circuit.Mark(_tick, to);
+            (_places, _since) = (now, System.Diagnostics.Stopwatch.GetTimestamp());
+            return null;
         }
 
-        return found.Verdict;
+        return System.Diagnostics.Stopwatch.GetElapsedTime(_since) < Patience
+            ? null
+            : new TimeoutException(
+                $"groups {string.Join(", ", Control.Running)} of {Placement} did not finish a tick. " + string.Join("; ", Programs.SelectMany(p => p.Circuit.Progress)));
     }
 
     // Where every worker is. Not for how long: a wait that relieves memory pressure starts that anew, also in a hang.
@@ -766,11 +827,10 @@ internal sealed class SimulatedCluster : IDisposable
         [.. Programs.SelectMany(p => p.Circuit.Progress).Select(w => (w.Tick, w.Operator))];
 
     /// <summary>What a group's last tick threw, if it failed.</summary>
-    public Exception? Failure(int group) => _drivers[group].Failure;
+    public Exception? Failure(int group) => _agents[group].Failure;
 
     /// <summary>The error a serial step would raise (as <see cref="ParallelStepErrors"/>).</summary>
-    public static Exception Root(Exception e) =>
-        e is AggregateException { InnerExceptions: [var first, ..] } && first is not (DbspHangException or OperationCanceledException) ? first : e;
+    public static Exception Root(Exception e) => ClusterControl.Root(e);
 
     /// <summary>Each worker's delta of a view, by global id.</summary>
     public ZSet<StructuralRow, Z64>[] ShardDeltas(string view) => ByWorker(p => p.Outputs[view].LocalDeltas);
@@ -841,9 +901,17 @@ internal sealed class SimulatedCluster : IDisposable
         }
 
         _disposed = true;
-        foreach (var d in _drivers)
+        Control.Dispose();
+        Array.ForEach(_clients, c => c.Dispose());
+        _server?.Dispose();
+        foreach (var a in _agents)
         {
-            d.Dispose();
+            if (!a.Stopped(HangGuard.Timeout))
+            {
+                Environment.FailFast("a group did not stop: " + string.Join("; ", Programs.SelectMany(p => p.Circuit.Progress))); // disposing would hang too, and say nothing
+            }
+
+            a.Dispose();
         }
 
         foreach (var p in Programs)
@@ -851,6 +919,7 @@ internal sealed class SimulatedCluster : IDisposable
             p.Dispose();
         }
 
+        Assert.Equal(0, _clients.Sum(c => c.Left) + (_server?.Left ?? 0));
         Assert.All(_ends, e => Assert.Equal(0, e.Left));
         Tcp?.AssertNothingHeld();
         Assert.All(Exchanges, e => Assert.Equal((0, 0, 0), (e.HeldFrames, e.Inbox.Bytes, e.Inbox.FileBytes)));
@@ -868,74 +937,5 @@ internal sealed class SimulatedCluster : IDisposable
         }
 
         Network.Met = Received;
-    }
-
-    // A group's control thread: what its process's main thread will be.
-    private sealed class Driver : IDisposable
-    {
-        private readonly AutoResetEvent _go = new(false);
-        private readonly Thread _thread;
-        private TickGo? _next;
-
-        private readonly Action _before;
-        private readonly Action _after;
-
-        private readonly BlockingCollection<Driver> _finished;
-
-        public Driver(ParallelCompiledProgram program, int group, Action before, Action after, BlockingCollection<Driver> finished)
-        {
-            (Program, Group, _before, _after, _finished) = (program, group, before, after, finished);
-            _thread = new Thread(Run) { IsBackground = true, Name = $"cluster-driver-{group}" };
-            _thread.Start();
-        }
-
-        public ParallelCompiledProgram Program { get; }
-
-        public int Group { get; }
-
-        public TickDone Done { get; private set; }
-
-        public Exception? Failure { get; private set; }
-
-        public void Start(TickGo go)
-        {
-            _next = go;
-            Failure = null;
-            _go.Set();
-        }
-
-        private void Run()
-        {
-            while (true)
-            {
-                _go.WaitOne();
-                if (_next is not { } go)
-                {
-                    return;
-                }
-
-                _next = null;
-                try
-                {
-                    _before();
-                    Done = Program.RunTick(go);
-                    _after();
-                }
-                catch (Exception e)
-                {
-                    Failure = e;
-                }
-
-                _finished.Add(this);
-            }
-        }
-
-        public void Dispose()
-        {
-            _next = null;
-            _go.Set();
-            _thread.Join();
-            _go.Dispose();
-        }
     }
 }

@@ -87,6 +87,9 @@ internal sealed class GroupExchanges : IExchangeFactory
     /// makes it wait.</summary>
     internal TimeSpan DisposePatience { get; init; } = TimeSpan.FromSeconds(10);
 
+    /// <summary>The calls of this file that the disk has not answered.</summary>
+    internal DiskCalls Disk { get; init; } = new();
+
     /// <summary>What was received and not decoded, now and since the circuit started.</summary>
     internal GroupInboxCounts Inbox => new()
     {
@@ -392,9 +395,13 @@ internal sealed class GroupExchanges : IExchangeFactory
             long at = 0;
             while (file?.TryReserve(bytes.Length, out at) != true)
             {
-                IO.SpillDirectory.RegisterCleanup();
-                OnCreate?.Invoke();
-                file = new FrameFile(FileDirectory, _group);
+                using (Disk.Begin("making a file in", FileDirectory))
+                {
+                    IO.SpillDirectory.RegisterCleanup();
+                    OnCreate?.Invoke();
+                    file = new FrameFile(FileDirectory, _group, Disk);
+                }
+
                 bool left;
                 lock (_gate)
                 {
@@ -411,6 +418,7 @@ internal sealed class GroupExchanges : IExchangeFactory
 
             try
             {
+                using var call = Disk.Begin("writing to", file.Path);
                 OnDisk?.Invoke(true);
                 file.Write(at, bytes);
             }
@@ -451,6 +459,7 @@ internal sealed class GroupExchanges : IExchangeFactory
         var bytes = MemoryMarshal.AsMemory(frame.Memory).Span;
         try
         {
+            using var call = Disk.Begin("reading from", file.Path);
             OnDisk?.Invoke(false);
             file.Read(at, bytes);
         }

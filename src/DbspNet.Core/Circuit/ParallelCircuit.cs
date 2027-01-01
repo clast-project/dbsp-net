@@ -523,6 +523,7 @@ public sealed class ParallelCircuit : IDisposable
     internal void Abort(Exception reason)
     {
         ArgumentNullException.ThrowIfNull(reason);
+        Exception first;
         lock (_abortLock)
         {
             if (_disposed || _aborted is not null)
@@ -531,10 +532,19 @@ public sealed class ParallelCircuit : IDisposable
             }
 
             Volatile.Write(ref _aborted, reason);
-            Interlocked.CompareExchange(ref _fault, reason, null);
+            first = Interlocked.CompareExchange(ref _fault, reason, null) ?? reason; // read before the waits end, whose workers may put another there
             _abort.Cancel();
         }
+
+        Aborted?.Invoke(first);
     }
+
+    /// <summary>Called once the circuit is aborted, with what failed it first, that or an error of its own before, on the thread that did it: for a group of a cluster, whose control side must hear of
+    /// what failed it outside a tick. Null: nobody is told.</summary>
+    internal Action<Exception>? Aborted { get; set; }
+
+    /// <summary>The oldest disk call of this group's inbox that has not returned (<see cref="DiskCalls"/>). From any thread.</summary>
+    internal DiskWait? DiskWait => Group.Disk.Oldest();
 
     /// <summary>Where this group of a cluster is in <paramref name="tick"/>, which it was told to run (<see cref="ClusterWatch"/>). For the
     /// control side, from any thread, while the circuit is not being disposed.</summary>
@@ -1245,6 +1255,12 @@ public sealed class ParallelCircuit : IDisposable
                 // the "done" barrier — a throwing worker must not strand the
                 // controller waiting forever.
                 _stepErrors[worker] = ex;
+                if (Shape.Cluster is not null && ex is not OperationCanceledException && !AnyOutOfMemory())
+                {
+                    // For the control side, which reads it with the next report: the other workers may be long in an operator. (Out of memory, of this or another, is reported once all have stopped, over all of them.)
+                    Interlocked.CompareExchange(ref _fault, ex, null);
+                }
+
                 _abort.Cancel();
             }
 
@@ -1273,6 +1289,20 @@ public sealed class ParallelCircuit : IDisposable
 
             progress.End();
         }
+    }
+
+    // Whether a worker has run out of memory in this dispatch: that comes before any other error. From any worker.
+    private bool AnyOutOfMemory()
+    {
+        for (var w = 0; w < _stepErrors.Length; w++)
+        {
+            if (Volatile.Read(ref _stepErrors[w]) is { } error && MemoryBudget.FindOutOfMemory(error) is not null)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // An abandoned worker's thread came back: it drops its own replica's state (another abandoned worker,

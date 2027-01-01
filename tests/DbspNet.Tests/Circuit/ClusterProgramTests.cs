@@ -55,13 +55,20 @@ public class ClusterProgramTests
     [MemberData(nameof(Cases))]
     public void EveryTick_IsWhatOneCircuitGives(Layout layout, string groups) => Compare(layout, groups, network: null);
 
+    /// <summary>The same, with a control side that the groups reach over connections of their own: what it says and hears comes as bytes.</summary>
+    [Theory]
+    [InlineData(Layout.Default, "3|0 1 2")]
+    [InlineData(Layout.Broadcast, "0|1|2|3")]
+    [InlineData(Layout.Spilled, "0|1")]
+    public void WithControlOverTcp_EveryTickIsWhatOneCircuitGives(Layout layout, string groups) => Compare(layout, groups, network: null, control: true);
+
     /// <summary>The workers cannot tell a transport with faults from a perfect one. The first case is a cluster's second life: rows
     /// of the first, which had others, still come.</summary>
     [Theory]
-    [InlineData(Layout.Default, "0 1|2 3", 11, true, 3, 2000)]
-    [InlineData(Layout.Default, "0|1|2|3", 12, false, 2, 0)]
-    [InlineData(Layout.Spilled, "0|1", 13, false, 5, 8000)]
-    public void LateRepeatedAndOldMessages_ChangeNothing(Layout layout, string groups, long seed, bool secondLife, int capacity, long inbox)
+    [InlineData(Layout.Default, "0 1|2 3", 11, true, 3, 2000, false)]
+    [InlineData(Layout.Default, "0|1|2|3", 12, false, 2, 0, true)]
+    [InlineData(Layout.Spilled, "0|1", 13, false, 5, 8000, false)]
+    public void LateRepeatedAndOldMessages_ChangeNothing(Layout layout, string groups, long seed, bool secondLife, int capacity, long inbox, bool control)
     {
         var placement = Placement(groups);
         var network = new InMemoryNetwork(placement.Groups, new NetworkFaults(seed, Kept: secondLife ? 5 : 0)) { Capacity = capacity };
@@ -76,7 +83,7 @@ public class ClusterProgramTests
             }
         }
 
-        Compare(layout, groups, network, inbox);
+        Compare(layout, groups, network, inbox, control: control);
         Assert.True(network.Spilled > 0, "nothing went to a file");
         var met = network.Met;
         Assert.True(met.HeldBack > 0, "no message was overtaken");
@@ -117,24 +124,24 @@ public class ClusterProgramTests
     /// <summary>The same over real connections, on one machine and in one process: with the shipped sizes, and with a queue, a waiting room and an
     /// inbox that have no room, over connections with small buffers, so every sender and reader waits.</summary>
     [Theory]
-    [InlineData(Layout.Default, "0 1|2 3", false)]
-    [InlineData(Layout.Default, "0|1|2|3", true)]
-    [InlineData(Layout.Broadcast, "3|0 1 2", false)]
-    [InlineData(Layout.Spilled, "0|1", true)]
-    public void OverTcp_EveryTickIsWhatOneCircuitGives(Layout layout, string groups, bool tight)
+    [InlineData(Layout.Default, "0 1|2 3", false, true)]
+    [InlineData(Layout.Default, "0|1|2|3", true, false)]
+    [InlineData(Layout.Broadcast, "3|0 1 2", false, false)]
+    [InlineData(Layout.Spilled, "0|1", true, true)]
+    public void OverTcp_EveryTickIsWhatOneCircuitGives(Layout layout, string groups, bool tight, bool control)
     {
         using var tcp = new TcpNetwork(Placement(groups).Groups) { Tight = tight };
-        Compare(layout, groups, network: null, inbox: tight ? 0 : null, tcp);
+        Compare(layout, groups, network: null, inbox: tight ? 0 : null, tcp, control);
         Assert.True(tcp.Bytes > 0);
         Assert.Equal(tight, tcp.Waits > 0);
     }
 
-    private static void Compare(Layout layout, string groups, InMemoryNetwork? network, long? inbox = null, TcpNetwork? tcp = null)
+    private static void Compare(Layout layout, string groups, InMemoryNetwork? network, long? inbox = null, TcpNetwork? tcp = null, bool control = false)
     {
         using var spill = CodecExchangeProgramTests.Spill(layout);
         var placement = Placement(groups);
         using var whole = CodecExchangeProgramTests.Compile(layout, ExecutionShape.SingleProcess(placement.Workers));
-        using var cluster = new SimulatedCluster(placement, (shape, _) => CodecExchangeProgramTests.Compile(layout, shape), network: network, inbox: inbox, tcp: tcp);
+        using var cluster = new SimulatedCluster(placement, (shape, _) => CodecExchangeProgramTests.Compile(layout, shape), network: network, inbox: inbox, tcp: tcp, control: ClusterTests.Control(control));
         for (var tick = 0; tick < Ticks; tick++)
         {
             Step(whole, cluster, tick);

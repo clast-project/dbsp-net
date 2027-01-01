@@ -20,9 +20,12 @@ internal sealed class FrameFile : IDisposable
     private long _length;
     private int _frames;
     private bool _closed;
+    private readonly DiskCalls? _calls;
 
-    public FrameFile(string directory, int group)
+    /// <param name="calls">Told while the disk is asked to delete it.</param>
+    public FrameFile(string directory, int group, DiskCalls? calls = null)
     {
+        _calls = calls;
         Directory.CreateDirectory(directory);
         Path = System.IO.Path.Combine(directory, $"group-{group}-{Guid.NewGuid():N}.frames");
         var options = new FileStreamOptions
@@ -113,7 +116,11 @@ internal sealed class FrameFile : IDisposable
     }
 
     /// <summary>Delete it: a read after this throws. For whoever retired it.</summary>
-    public void Close() => _stream.Dispose();
+    public void Close()
+    {
+        using var call = _calls?.Begin("deleting", Path);
+        _stream.Dispose();
+    }
 
     /// <summary>Delete it, whatever is in it.</summary>
     public void Dispose()

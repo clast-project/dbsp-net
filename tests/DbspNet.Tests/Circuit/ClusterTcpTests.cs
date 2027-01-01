@@ -424,16 +424,18 @@ public class ClusterTcpTests
 
     // ---- whole clusters ----
 
-    private static SimulatedCluster Cluster(TcpNetwork tcp, string placement, params string[] queries) =>
-        new(Placement(placement), (shape, _) => ClusterTests.Compile(shape, queries.Length == 0 ? ClusterTests.TwoViews : queries), tcp: tcp);
+    private static SimulatedCluster Cluster(TcpNetwork tcp, string placement, bool control = false) =>
+        new(Placement(placement), (shape, _) => ClusterTests.Compile(shape, ClusterTests.TwoViews), tcp: tcp, control: ClusterTests.Control(control));
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void ACutLink_FailsTheTickInEveryGroup(bool between)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ACutLink_FailsTheTickInEveryGroup(bool between, bool control)
     {
         using var tcp = new TcpNetwork(3) { Relayed = [(0, 2)] };
-        using var cluster = Cluster(tcp, "0 1|2|3");
+        using var cluster = Cluster(tcp, "0 1|2|3", control);
         ClusterTests.PushBoth(cluster);
         cluster.Step();
         if (between)
@@ -447,19 +449,24 @@ public class ClusterTcpTests
         }
 
         ClusterTests.PushBoth(cluster);
-        var e = Assert.IsType<GroupLinkException>(Record.Exception(cluster.Step));
-        Assert.Contains(e.Peer, new[] { 0, 2 });
+        var e = Record.Exception(cluster.Step);
+        var link = Assert.IsType<GroupLinkException>(control ? Assert.IsType<GroupFailedException>(e).InnerException : e);
+        Assert.Contains(link.Peer, new[] { 0, 2 });
+        Assert.StartsWith(
+            "the connection between groups ", Assert.IsType<GroupFailedException>(cluster.Control.Failure).Message, StringComparison.Ordinal); // both say so: nobody waits
         Assert.All(cluster.Programs, p => Assert.NotNull(p.Circuit.Fault));
         Assert.Throws<DbspPoisonedException>(cluster.Step);
     }
 
     /// <summary>A link that stands still has lost nothing: the tick waits, whatever the control side asks, and goes on when the link does.</summary>
-    [Fact]
-    public void AStalledLink_IsNotTakenForALoss()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStalledLink_IsNotTakenForALoss(bool control)
     {
         using var tcp = new TcpNetwork(2) { Relayed = [(0, 1)] };
         using var whole = ClusterTests.Compile(ExecutionShape.SingleProcess(3), ClusterTests.TwoViews);
-        using var cluster = Cluster(tcp, "0 1|2");
+        using var cluster = Cluster(tcp, "0 1|2", control);
         cluster.Poll = TimeSpan.FromMilliseconds(1);
         var asked = 0;
         cluster.Asked = (_, found) =>
@@ -503,7 +510,7 @@ public class ClusterTcpTests
                 if (group == 1)
                 {
                     Assert.True(SpinWait.SpinUntil(() => cluster.Programs[0].Circuit.Progress.All(w => w.State == WorkerState.AtExchange), HangGuard.Timeout));
-                    tcp.Ends[1].Dispose();
+                    cluster.Exchanges[1].Dispose(); // its own receive thread takes no offence: only group 0 can say so
                     Assert.True(SpinWait.SpinUntil(() => cluster.Programs[0].Circuit.Fault is not null, HangGuard.Timeout), "group 0 waits still");
                 }
             };
@@ -535,7 +542,7 @@ public class ClusterTcpTests
         return socket;
     }
 
-    private static byte[] Hello(uint magic = 0x48584244, uint version = 1, int from = 1, int to = 0, long incarnation = 7)
+    internal static byte[] Hello(uint magic = 0x48584244, uint version = 1, int from = 1, int to = 0, long incarnation = 7)
     {
         var hello = new byte[56];
         BinaryPrimitives.WriteUInt32LittleEndian(hello, magic);
@@ -649,10 +656,11 @@ public class ClusterTcpTests
         using var asked = new ManualResetEventSlim();
         using var group = new TcpGroupTransport(1, 2, 1, TcpNetwork.Secret)
         {
-            Reaching = end =>
+            Reached = () =>
             {
                 asked.Set();
-                return Task.Delay(Timeout.Infinite, end);
+                Thread.Sleep(1);
+                return false;
             },
         };
         Exception? thrown = null;

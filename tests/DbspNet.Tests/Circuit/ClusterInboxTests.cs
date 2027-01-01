@@ -220,13 +220,14 @@ public class ClusterInboxTests(ITestOutputHelper output)
 
     /// <summary>In a cluster: every group fails with the reason, whichever of them has the bad disk, and nothing is left.</summary>
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void ADiskThatFails_FailsTheTickInEveryGroup(bool write)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void ADiskThatFails_FailsTheTickInEveryGroup(bool write, bool control)
     {
         string directory;
         using (var cluster = new SimulatedCluster(
-            ClusterProgramTests.Placement("0 1|2"), (shape, _) => Compile(shape, TwoViews), network: new InMemoryNetwork(2) { Capacity = 1 }, inbox: 0))
+            ClusterProgramTests.Placement("0 1|2"), (shape, _) => Compile(shape, TwoViews), network: new InMemoryNetwork(2) { Capacity = 1 }, inbox: 0, control: Control(control)))
         {
             directory = cluster.FileDirectory;
             PushBoth(cluster);
@@ -240,8 +241,10 @@ public class ClusterInboxTests(ITestOutputHelper output)
                 }
             };
             PushBoth(cluster);
-            var e = Assert.IsType<IOException>(Record.Exception(cluster.Step));
-            Assert.StartsWith(write ? "group 1 could not write " : "group 1 could not read back ", e.Message, StringComparison.Ordinal);
+            var e = Record.Exception(cluster.Step)!;
+            Assert.True(control ? e is GroupFailedException { Group: 1 } : e is IOException, e.ToString());
+            Assert.StartsWith(
+                (control ? "group 1 of the cluster failed: " : "") + (write ? "group 1 could not write " : "group 1 could not read back "), e.Message, StringComparison.Ordinal);
             Assert.EndsWith("the disk is broken", e.Message, StringComparison.Ordinal);
             Assert.All(cluster.Programs, p => Assert.NotNull(p.Circuit.Fault));
             Assert.Throws<DbspPoisonedException>(cluster.Step);

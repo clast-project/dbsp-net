@@ -164,8 +164,8 @@ timeout = 90
 
 [[mutant]]
 id      = "tcp-magic-unchecked"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
-find    = '''BinaryPrimitives.ReadUInt32LittleEndian(hello) == HelloMagic'''
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
+find    = '''BinaryPrimitives.ReadUInt32LittleEndian(hello) == _kind.Magic'''
 replace = '''BinaryPrimitives.ReadUInt32LittleEndian(hello) >= 0'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
@@ -173,7 +173,7 @@ timeout = 90
 
 [[mutant]]
 id      = "tcp-version-unchecked"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
 find    = '''BinaryPrimitives.ReadUInt32LittleEndian(hello[4..]) == Version'''
 replace = '''BinaryPrimitives.ReadUInt32LittleEndian(hello[4..]) >= Version'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
@@ -183,52 +183,52 @@ timeout = 90
 [[mutant]]
 id      = "tcp-lower-group-may-dial"
 file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
-find    = '''from > _group && from < _links.Length'''
-replace = '''from >= _group && from < _links.Length'''
+find    = '''Enumerable.Range(group + 1, groups - group - 1)'''
+replace = '''Enumerable.Range(group, groups - group)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
 timeout = 90
 
 [[mutant]]
 id      = "tcp-group-unbounded"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
-find    = '''from > _group && from < _links.Length'''
-replace = '''from > _group && from <= _links.Length'''
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
+find    = '''_expected.Contains(from)'''
+replace = '''from > _self'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
 timeout = 90
 
 [[mutant]]
 id      = "tcp-wanted-group-unchecked"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
-find    = '''BinaryPrimitives.ReadInt32LittleEndian(hello[12..]) == _group'''
-replace = '''BinaryPrimitives.ReadInt32LittleEndian(hello[12..]) >= _group'''
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
+find    = '''BinaryPrimitives.ReadInt32LittleEndian(hello[12..]) == _self'''
+replace = '''BinaryPrimitives.ReadInt32LittleEndian(hello[12..]) >= _self'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
 timeout = 90
 
 [[mutant]]
 id      = "tcp-older-incarnation-joins"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
-find    = '''BinaryPrimitives.ReadInt64LittleEndian(hello[16..]) == Incarnation'''
-replace = '''BinaryPrimitives.ReadInt64LittleEndian(hello[16..]) <= Incarnation'''
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
+find    = '''BinaryPrimitives.ReadInt64LittleEndian(hello[16..]) == _incarnation'''
+replace = '''BinaryPrimitives.ReadInt64LittleEndian(hello[16..]) <= _incarnation'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
 timeout = 90
 
 [[mutant]]
 id      = "tcp-newer-incarnation-joins"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
-find    = '''BinaryPrimitives.ReadInt64LittleEndian(hello[16..]) == Incarnation'''
-replace = '''BinaryPrimitives.ReadInt64LittleEndian(hello[16..]) >= Incarnation'''
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
+find    = '''BinaryPrimitives.ReadInt64LittleEndian(hello[16..]) == _incarnation'''
+replace = '''BinaryPrimitives.ReadInt64LittleEndian(hello[16..]) >= _incarnation'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
 timeout = 90
 
 [[mutant]]
 id      = "tcp-dialer-unproven"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
-find    = '''CryptographicOperations.FixedTimeEquals(proof, Proof(DialerProof, hello, nonce)) && Join(from, socket, newcomer)'''
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
+find    = '''CryptographicOperations.FixedTimeEquals(proof, Proof(_kind.Connects, hello, nonce)) && Join(from, socket, newcomer)'''
 replace = '''proof.Length == MacBytes && Join(from, socket, newcomer)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
@@ -236,7 +236,7 @@ timeout = 90
 
 [[mutant]]
 id      = "tcp-proofs-alike"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
 find    = '''"dbspnet group: connects"u8'''
 replace = '''"dbspnet group: accepts"u8'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
@@ -245,8 +245,8 @@ timeout = 90
 
 [[mutant]]
 id      = "tcp-listener-unproven"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
-find    = '''if (!CryptographicOperations.FixedTimeEquals(answer[NonceBytes..], Proof(ListenerProof, hello, nonce)))'''
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
+find    = '''if (!CryptographicOperations.FixedTimeEquals(answer[NonceBytes..], Proof(_kind.Accepts, hello, nonce)))'''
 replace = '''if (answer.Length == 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
@@ -254,7 +254,7 @@ timeout = 90
 
 [[mutant]]
 id      = "tcp-one-stranger-at-a-time"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
 find    = '''                newcomer.Thread.Start();
             }
         }
@@ -270,9 +270,9 @@ timeout = 90
 
 [[mutant]]
 id      = "tcp-port-stays-open"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
 find    = '''        Accept(limit);
-        _listener.Dispose();
+        _listener?.Dispose();
 '''
 replace = '''        Accept(limit);
 '''
@@ -282,7 +282,7 @@ timeout = 90
 
 [[mutant]]
 id      = "tcp-listens-anywhere"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
 find    = '''RequireLoopback(address, "listen at");'''
 replace = '''_ = address;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
@@ -291,7 +291,7 @@ timeout = 90
 
 [[mutant]]
 id      = "tcp-connects-anywhere"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
 find    = '''RequireLoopback(address.Address, "connect to");'''
 replace = '''_ = address;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
@@ -300,7 +300,7 @@ timeout = 90
 
 [[mutant]]
 id      = "tcp-dispose-leaves-a-dial"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
 find    = '''Close(dialing); // ends its handshake'''
 replace = '''_ = dialing;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
@@ -337,7 +337,7 @@ timeout = 90
 
 [[mutant]]
 id      = "tcp-short-secret"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
 find    = '''if (secret.Length < SecretBytes)'''
 replace = '''if (secret.Length < SecretBytes - 1)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
@@ -346,7 +346,7 @@ timeout = 90
 
 [[mutant]]
 id      = "tcp-strangers-unbounded"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
 find    = '''while (hearing.Count >= MostHeard)'''
 replace = '''while (hearing.Count < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
@@ -355,7 +355,7 @@ timeout = 90
 
 [[mutant]]
 id      = "tcp-newest-stranger-goes"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
 find    = '''TurnAway(hearing[0]);
                     hearing[0].Thread!.Join();
                     hearing.RemoveAt(0);'''
@@ -368,18 +368,23 @@ timeout = 90
 
 [[mutant]]
 id      = "tcp-connect-without-limit"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
-find    = '''end.CancelAfter(limit.Left);'''
-replace = '''_ = limit;'''
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
+find    = '''            if (limit.Over)
+            {
+                throw new IOException("nobody took'''
+replace = '''            if (limit.Over && _closed)
+            {
+                throw new IOException("nobody took'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
 timeout = 90
 
 [[mutant]]
 id      = "tcp-dispose-leaves-a-connect"
-file    = "src/DbspNet.Core/Circuit/TcpGroupTransport.cs"
-find    = '''_ending.Cancel(); // a connection that is still being made'''
-replace = '''_ = _ending;'''
+file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
+find    = '''            ObjectDisposedException.ThrowIf(_closed, this); // while it was being made; before the error, which may come of that
+'''
+replace = ''''''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"
 timeout = 90
