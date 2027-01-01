@@ -637,6 +637,123 @@ public class RunSpillerTests
         });
     }
 
+    // #230: the set must stay reachable until its enumerator holds the files. Its trace is their only holder
+    // and the enumerator takes the runs out of it first, so in optimized code a set nobody else references
+    // (a slice a rank enumerates straight from its builder) was collectable in between, and a sweep on
+    // another thread then deleted the files. Here the enumerating thread is parked on the first file's lease,
+    // in between, while a collection and a sweep run. Only optimized code can fail this: unoptimized code
+    // keeps every local to the end of its method, hence the warm-up, and a Debug build always passes.
+    [Fact]
+    public async Task A_delta_is_kept_until_its_enumerator_holds_its_files()
+    {
+        await WithSpillerAsync(0, (spiller, dir) =>
+        {
+            using var mode = TraceBlocksMode.Use(join: true, freezeEntries: 1000, blockEntries: 8);
+            using var spill = SpillSettings.UseStepSpill(0, 8);
+            var format = TraceBlockFormats.Create(RowSchema, Schema.Empty)!;
+            var warm = SpilledDelta(format);
+            for (var round = 0; round < 8; round++)
+            {
+                for (var i = 0; i < 200; i++)
+                {
+                    Assert.Equal(40, Drain(EnumeratorOf(() => warm)));
+                }
+
+                Thread.Sleep(150); // the tiered JIT promotes in the background, by way of an instrumented tier
+            }
+
+            GC.KeepAlive(warm);
+
+            using var built = new ManualResetEventSlim();
+            using var parked = new ManualResetEventSlim();
+            RunFileLease[] leases = [];
+            var read = 0;
+            Exception? failure = null;
+            var reader = new Thread(() =>
+            {
+                try
+                {
+                    read = Drain(EnumeratorOf(() =>
+                    {
+                        var delta = SpilledDelta(format);
+                        leases = LeasesOf(delta);
+                        built.Set();
+                        parked.Wait();
+                        return delta;
+                    }));
+                }
+                catch (Exception e)
+                {
+                    failure = e;
+                    built.Set();
+                }
+            })
+            { IsBackground = true };
+
+            reader.Start();
+            built.Wait();
+            Assert.Null(failure);
+            Assert.Equal(5, leases.Length);
+            lock (LockOf(leases[0]))
+            {
+                parked.Set();
+                Assert.True(
+                    SpinWait.SpinUntil(() => (reader.ThreadState & ThreadState.WaitSleepJoin) != 0 && parked.IsSet, TimeSpan.FromSeconds(30)),
+                    "the reader never reached the lease");
+                Thread.Sleep(50); // past the event's own wait, if that was the one seen
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                spiller.Sweep();
+            }
+
+            Assert.True(reader.Join(TimeSpan.FromSeconds(30)), "the reader hung");
+            Assert.Null(failure);
+            Assert.Equal(40, read);
+            return Task.CompletedTask;
+        });
+    }
+
+    // What the lease locks: held, it parks whoever takes a hold.
+    private static object LockOf(RunFileLease lease) =>
+        typeof(RunFileLease).GetField("_holders", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(lease)!;
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static RunFileLease[] LeasesOf(BlockedRows delta)
+    {
+        var parts = (BlockedRows.Part[])typeof(BlockedRows)
+            .GetField("_parts", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(delta)!;
+        return [.. parts.SelectMany(p => p.Trace.Runs).Select(r => r.Lease!)];
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static BlockedRows SpilledDelta(ITraceBlockFormat format)
+    {
+        var b = DeltaSpill.Rows(format, 40);
+        foreach (var (row, w) in Rows(0, 40))
+        {
+            b.Add(row, w);
+        }
+
+        return (BlockedRows)b.Build().External!;
+    }
+
+    // Optimized from the first call, so the set is referenced by nothing here once its GetEnumerator runs.
+    [System.Runtime.CompilerServices.MethodImpl(
+        System.Runtime.CompilerServices.MethodImplOptions.NoInlining | System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+    private static IEnumerator<KeyValuePair<StructuralRow, Z64>> EnumeratorOf(Func<BlockedRows> delta) => delta().GetEnumerator();
+
+    private static int Drain(IEnumerator<KeyValuePair<StructuralRow, Z64>> rows)
+    {
+        var n = 0;
+        while (rows.MoveNext())
+        {
+            n++;
+        }
+
+        return n;
+    }
+
     // §5.41: a delta builder that is one of N filled side by side (an exchange split) freezes runs at 1/N of
     // the step chunk, so it spills at 1/N of the usual floor; otherwise none of its runs would reach it and a
     // gather's union of them stayed in memory whole. Under a 1 TiB floor, a lone builder's run stays in
