@@ -301,7 +301,7 @@ timeout = 90
 [[mutant]]
 id      = "tcp-dispose-leaves-a-dial"
 file    = "src/DbspNet.Core/Circuit/ClusterDoor.cs"
-find    = '''Close(dialing); // ends its handshake'''
+find    = '''CloseAndWake(dialing); // ends its handshake'''
 replace = '''_ = dialing;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterTcpTests."
 expect  = "killed"

@@ -237,7 +237,7 @@ internal sealed class ControlConnection : IDisposable
                 }
             }
 
-            ClusterDoor.Close(_socket);
+            ClusterDoor.CloseAndWake(_socket);
             _writer.Join();
             _reader.Join();
         }

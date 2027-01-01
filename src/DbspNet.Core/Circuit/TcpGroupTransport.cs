@@ -658,7 +658,7 @@ internal sealed class TcpGroupTransport : IGroupTransport
                 }
             }
 
-            ClusterDoor.Close(Socket);
+            ClusterDoor.CloseAndWake(Socket);
         }
 
         /// <summary>Once <see cref="Close"/> was called: wait for the threads, which nothing holds up any more, and let go of the rest.</summary>

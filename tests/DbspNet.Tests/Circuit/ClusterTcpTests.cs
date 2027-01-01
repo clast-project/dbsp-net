@@ -335,6 +335,32 @@ public class ClusterTcpTests
         Assert.Equal(200, Receive(network.Ends[0])!.Value.Frame.Length);
     }
 
+    /// <summary>What was sent, and the goodbye, arrive though the other end had yet to read them when this one was disposed.</summary>
+    [Fact]
+    public void WhatAGroupSentBeforeItLeft_Arrives()
+    {
+        using var a = new TcpGroupTransport(0, 2, 1, TcpNetwork.Secret) { WaitingBytes = 1 }; // its reader stops at the second message
+        using var b = new TcpGroupTransport(1, 2, 1, TcpNetwork.Secret);
+        IPEndPoint[] addresses = [a.Address, b.Address];
+        var accepts = new Thread(() => a.Connect(addresses, HangGuard.Timeout)) { IsBackground = true };
+        accepts.Start();
+        b.Connect(addresses, HangGuard.Timeout);
+        Assert.True(accepts.Join(HangGuard.Timeout));
+        const int Frames = 10; // together more than the reader takes at once, so the last are still in the connection
+        for (var i = 0; i < Frames; i++)
+        {
+            Send(b, 0, i, Frame(i, 10_000));
+        }
+
+        b.Dispose();
+        for (var i = 0; i < Frames; i++)
+        {
+            Assert.Equal(Frame(i, 10_000), Receive(a)!.Value.Frame);
+        }
+
+        Assert.Equal(1, Assert.Throws<GroupLeftException>(() => Receive(a)).Peer);
+    }
+
     /// <summary>Whoever is disposed with something left to send has not left in good order.</summary>
     [Fact]
     public void AnEndDisposedWithAFullQueue_SaysNoGoodbye_AndWaitsForNobody()

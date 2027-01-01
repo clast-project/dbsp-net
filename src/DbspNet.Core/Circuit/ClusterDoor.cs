@@ -170,7 +170,7 @@ internal sealed class ClusterDoor : IDisposable
 
         if (dialing is not null)
         {
-            Close(dialing); // ends its handshake
+            CloseAndWake(dialing); // ends its handshake
         }
 
         _listener?.Dispose();
@@ -353,7 +353,7 @@ internal sealed class ClusterDoor : IDisposable
             if (!newcomer.Joined)
             {
                 newcomer.TurnedAway = true;
-                Close(newcomer.Socket); // ends its thread
+                CloseAndWake(newcomer.Socket); // ends its thread
             }
         }
     }
@@ -460,7 +460,19 @@ internal sealed class ClusterDoor : IDisposable
         }
     }
 
-    // Ends whatever another thread does with it, without a reset that would overtake what was sent.
+    // Close, and end whatever another thread waits for in it, so that the thread can be joined. Nobody may use the socket after that.
+    // Windows: a shutdown fails what begins after it, but does not wake a Receive or Send that another thread is blocked in. Disposing the socket does. After the shutdown
+    // that is no reset by itself: the system still delivers what was sent. Elsewhere the shutdown is enough, and the socket stays open until its threads have ended.
+    internal static void CloseAndWake(Socket socket)
+    {
+        Close(socket);
+        if (OperatingSystem.IsWindows())
+        {
+            socket.Dispose();
+        }
+    }
+
+    // Says that nothing more is sent or read, without a reset that would overtake what was sent. For who waits in it on another thread, see CloseAndWake.
     internal static void Close(Socket socket)
     {
         // Both, and whatever becomes of the first. macOS: once the other end has closed, the second alone does nothing, and that end never hears of it. And the first fails if this
