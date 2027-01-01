@@ -91,9 +91,8 @@ timeout = 90
 [[mutant]]
 id      = "agent-compiles-untold"
 file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
-find    = '''            Await(() => _compile);
-'''
-replace = ''''''
+find    = '''Await(() => _compile);'''
+replace = '''Await(() => _compile || _start is not null);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
 expect  = "killed"
 timeout = 90

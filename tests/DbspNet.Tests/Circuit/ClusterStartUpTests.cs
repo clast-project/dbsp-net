@@ -310,7 +310,7 @@ public class ClusterStartUpTests
         starts.Start();
         Assert.True(SpinWait.SpinUntil(() => cluster.Log.Count == 2, HangGuard.Timeout));
         cluster.Control.Dispose();
-        starts.Join();
+        Assert.True(starts.Join(TimeSpan.FromSeconds(20)), "it waits for the groups, which still compile");
         Assert.IsType<ObjectDisposedException>(thrown);
         compiles.Set();
     }

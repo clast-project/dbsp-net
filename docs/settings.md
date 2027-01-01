@@ -27,6 +27,10 @@ There are three classes of setting (the settings audit in
 - **Diagnostic** settings are instruments. They cost nothing when off, and their output may
   change.
 
+The processes of a cluster ([design-distributed.md](design-distributed.md), D13) compare the settings that
+can change a row when they start, and refuse to run if one differs. The others, such as memory and spilling, may
+differ between them. The registry in `DbspNetSettings.cs` says which is which.
+
 A setting that was an experiment has either been settled and removed (see
 [removed-settings.md](removed-settings.md)) or is an override that only tests can reach. Tests
 change behaviour through per-thread or per-async-context hooks, never through the environment.
