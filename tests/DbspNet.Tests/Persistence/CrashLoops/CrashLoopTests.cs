@@ -264,18 +264,11 @@ public sealed class CrashLoopTests(ITestOutputHelper output)
                 break;
             }
 
-            if (atPointer)
+            if (atPointer && i == 0)
             {
+                // Once is enough: a later launch's snapshot takes other mutations, and is killed in its files.
                 Assert.EndsWith("current.txt", launch.Fault, StringComparison.Ordinal);
-                break; // one is enough: a later launch's snapshot takes other mutations
-            }
-        }
-
-        if (atPointer)
-        {
-            // Finish the stream without another snapshot: the last ones are killed in their files.
-            while (!(await h.RunAsync(h.Spec(s => s with { Fault = CrashFault.Kill, Category = MutationCategory.Checkpoint, At = 12 }))).Done)
-            {
+                at = 12;
             }
         }
 
@@ -302,27 +295,23 @@ public sealed class CrashLoopTests(ITestOutputHelper output)
         return low - 1;
     }
 
-    /// <summary>A pointer that was there and is gone fails, even where the verifier, which sees only the store as it is
-    /// now, takes the store for one that never committed.</summary>
+    /// <summary>A pointer that was there and is gone fails: at the next launch, before it can write a new one, and at the
+    /// end, even when the whole store is gone and there is nothing left to verify.</summary>
     [Fact]
-    public async Task ALostPointer_FailsWhateverTheVerifierCanTell()
+    public async Task ALostPointer_Fails()
     {
+        const string Gone = "was there after an earlier launch, and is gone";
         using var h = new CrashHarness(Config("WAL runs, snapshot every 2"), PrSeed, batches: 2);
         await h.FinishAsync();
         File.Delete(Path.Combine(h.Store, "current.txt"));
-        foreach (var d in Directory.GetDirectories(h.Store, "snap-*"))
-        {
-            File.Delete(Path.Combine(d, "manifest.json"));
-        }
+        var e = await Assert.ThrowsAsync<CrashLoopException>(() => h.RunAsync(h.Spec()));
+        Assert.Contains(Gone, e.Message, StringComparison.Ordinal);
+        e = await Assert.ThrowsAsync<CrashLoopException>(h.CheckFinishedAsync);
+        Assert.Contains(Gone, e.Message, StringComparison.Ordinal);
 
-        Assert.True((await CheckpointVerifier.VerifyAsync(h.Store)).Ok);
-        var e = await Assert.ThrowsAsync<CrashLoopException>(h.CheckFinishedAsync);
-        Assert.Contains("was there after an earlier launch, and is gone", e.Message, StringComparison.Ordinal);
-
-        // The whole store gone: there is nothing left to verify, and the views still match.
         Directory.Delete(h.Store, recursive: true);
         e = await Assert.ThrowsAsync<CrashLoopException>(h.CheckFinishedAsync);
-        Assert.Contains("was there after an earlier launch, and is gone", e.Message, StringComparison.Ordinal);
+        Assert.Contains(Gone, e.Message, StringComparison.Ordinal);
     }
 }
 

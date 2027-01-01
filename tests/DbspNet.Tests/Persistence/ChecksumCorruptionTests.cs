@@ -916,11 +916,12 @@ public class ChecksumCorruptionTests(ITestOutputHelper output)
         }
     }
 
-    /// <summary>Snapshot directories and no pointer (issue #185): a note when no snapshot was finished, or when the
-    /// journal still holds every tick from the first; otherwise the pointer may have been lost, and a problem.</summary>
+    /// <summary>Snapshot directories and no pointer (issue #185): a note when the journal still holds every tick from
+    /// the first; otherwise the pointer may have been lost, and a problem.</summary>
     [Theory]
-    [InlineData("snap-6/op-0/x", 0, 0, true)] // the first snapshot, interrupted
-    [InlineData("snap-6/worker-0/manifest.json", 0, 0, true)] // a parallel one: its marker is parallel.json
+    [InlineData("snap-6/op-0/x", 1, 6, true)] // the first snapshot, interrupted
+    [InlineData("snap-6/op-0/x", 0, 0, false)] // or a committed one that lost its manifest too: nothing tells
+    [InlineData("snap-6/worker-0/manifest.json", 1, 6, true)] // a parallel one: its marker is parallel.json
     [InlineData("snap-6/manifest.json", 0, 0, false)]
     [InlineData("snap-6.1/parallel.json", 0, 0, false)]
     [InlineData("snap-6/manifest.json", 1, 6, false)] // its manifest does not open, so its tick is unknown

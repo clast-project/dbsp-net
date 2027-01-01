@@ -277,14 +277,10 @@ public static class CheckpointVerifier
             // says that a snapshot did commit.
             var journaled = await new TickJournal(fs).ReadAfterAsync(0, cancellationToken).ConfigureAwait(false);
 
-            // A snapshot's manifest is written last before the pointer, so a directory without one never committed.
-            if (finished.Count == 0)
-            {
-                return "no snapshot was ever finished (a process ended during the first one); a restart begins from tick zero";
-            }
-
-            // A finished one was either killed just before its pointer, or committed and the pointer lost since. If
-            // the journal still holds every tick, a restart loses nothing either way.
+            // With no journal there is nothing to tell a first snapshot that was interrupted from a committed one that
+            // lost its pointer and its manifest. A finished snapshot was either killed just before its pointer, or
+            // committed and the pointer lost since: if the journal still holds every tick, a restart loses nothing
+            // either way.
             return journaled.Count > 0 && finished.TrueForAll(tick => tick <= journaled[^1].Tick)
                 ? "no snapshot is committed, and the journal holds every tick from the first; a restart replays it"
                 : null;

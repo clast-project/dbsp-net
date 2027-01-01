@@ -245,10 +245,10 @@ segment, with ticks or without; WAL segment files with no WAL manifest are a pro
 store, except empty segment-0 files alone, which a first start leaves when it fails or is killed
 before its first manifest (a note: nothing was recorded, and the next start begins fresh over them; the rest of the store is still checked); a segment file for a table the manifest does not list is a problem, one with an id it does
 not name is a note, since a pruned segment's delete is best effort and replay ignores it). Snapshot directories with no `current.txt` are a problem (the pointer may have been lost), except
-where nothing can have been lost with it, which is a note: no snapshot was ever finished (none has
-its manifest) and no journal has been cut, or the journal still holds every tick from the first. A process killed during its
-first snapshot leaves that, and a restart replays from tick zero. A snapshot store beside a WAL
-cannot see the WAL, so one killed between its first manifest and the pointer is still reported.
+where the journal still holds every tick from the first, up to any finished snapshot's: a note, as
+nothing can have been lost. A process killed during its first snapshot leaves that, and a restart
+replays from tick zero. With no journal beside the snapshots (a snapshot every batch, or a WAL, which
+is another store) an interrupted first snapshot cannot be told from a lost one, and is a problem.
 It reports files a manifest lists that are missing, files in a snapshot directory no
 manifest lists, incomplete snapshot directories (an interrupted write; a note), and run files no
 snapshot names (a note). `--quick` reads manifests, run footers and cross-references only, and

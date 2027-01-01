@@ -242,6 +242,8 @@ internal sealed class CrashHarness : IDisposable
             _sourcesWritten = true;
         }
 
+        // Before the launch, too: it may write a new one.
+        await CheckPointerAsync();
         var n = ++_launches;
         var specPath = Path.Combine(Root, $"spec-{n}.json");
         await File.WriteAllTextAsync(specPath, JsonSerializer.Serialize(spec));
@@ -373,6 +375,7 @@ internal sealed class CrashHarness : IDisposable
             }
         }
 
+        await CheckPointerAsync();
         _pointerSeen |= File.Exists(Pointer);
         Check(launch, spec);
         return launch;
@@ -721,13 +724,7 @@ internal sealed class CrashHarness : IDisposable
             }
         }
 
-        // A pointer that was there must still be, whatever verify can tell from the store alone (nothing, if the whole
-        // store is gone).
-        if (_pointerSeen && !File.Exists(Pointer))
-        {
-            var state = await StoreStateAsync(Store);
-            Fail($"current.txt was there after an earlier launch, and is gone\n{state}");
-        }
+        await CheckPointerAsync();
 
         // A WAL configuration keeps two stores, the snapshots and the WAL; both must verify.
         foreach (var store in Config.Wal ? [Store, WalDir] : new[] { Store })
@@ -738,8 +735,8 @@ internal sealed class CrashHarness : IDisposable
                 if (store == Store && !File.Exists(Pointer) && Config.Wal && _committed == 0)
                 {
                     // No snapshot ever committed (issue #185): each was killed, and every restart replayed the
-                    // WAL. One killed between its manifest and the pointer looks to the verifier like a lost
-                    // pointer: it cannot see the WAL, which is another store.
+                    // WAL. To the verifier that looks like a lost pointer: it cannot see the WAL, which is
+                    // another store.
                     problems.RemoveAll(p => p.Path == "current.txt");
                 }
 
@@ -756,6 +753,16 @@ internal sealed class CrashHarness : IDisposable
         if (Config.Forced && Directory.EnumerateDirectories(Spill).ToList() is { Count: > 0 } left)
         {
             Fail("spill directories left behind: " + string.Join(", ", left.Select(Path.GetFileName)));
+        }
+    }
+
+    /// <summary>A pointer that was there after a launch must still be, whatever verify can tell from the store alone
+    /// (nothing, if the whole store is gone).</summary>
+    private async Task CheckPointerAsync()
+    {
+        if (_pointerSeen && !File.Exists(Pointer))
+        {
+            Fail($"current.txt was there after an earlier launch, and is gone\n{await StoreStateAsync(Store)}");
         }
     }
 
