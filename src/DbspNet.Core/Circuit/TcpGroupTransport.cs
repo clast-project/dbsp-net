@@ -88,6 +88,9 @@ internal sealed class TcpGroupTransport : IGroupTransport
     /// <summary>Tests: whether a connection is made, as a listener with a full backlog cannot be had on every system.</summary>
     internal Func<bool>? Reached { init => _door.Reached = value; }
 
+    /// <summary>See <see cref="ClusterDoor.GivesUp"/>.</summary>
+    internal Func<IReadOnlyList<int>, bool>? GivesUp { init => _door.GivesUp = value; }
+
     /// <summary>Tests: called on a link's writer before each write, with a message or more in its hand.</summary>
     internal Action? Writing { get; init; }
 
