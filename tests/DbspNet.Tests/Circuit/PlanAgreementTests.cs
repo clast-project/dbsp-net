@@ -379,79 +379,82 @@ public class PlanAgreementTests
         Assert.Null(Difference("DBSPNET_BLOCK_SPILL_DIR", "/elsewhere"));
     }
 
-    /// <summary>The code is compared module by module, also what the engine only uses, and read from the files.</summary>
+    private static byte[] Build(string name, params string[] uses)
+    {
+        var assembly = new PersistedAssemblyBuilder(new AssemblyName(name), typeof(object).Assembly);
+        var type = assembly.DefineDynamicModule(name).DefineType("T");
+        foreach (var other in uses)
+        {
+            // A field of a type that is there makes a reference.
+            var there = new PersistedAssemblyBuilder(new AssemblyName(other), typeof(object).Assembly);
+            type.DefineField(other, there.DefineDynamicModule(other).DefineType("T").CreateType(), FieldAttributes.Public);
+        }
+
+        type.CreateType();
+        using var bytes = new MemoryStream();
+        assembly.Save(bytes);
+        return bytes.ToArray();
+    }
+
+    /// <summary>The code is compared module by module, also what the engine only uses, and read from the files. A process is refused if what it has loaded is not that.</summary>
     [Fact]
     public void AnotherBinary_IsNamed()
     {
         var directory = Directory.CreateTempSubdirectory("dbspnet-modules-").FullName;
+        var contexts = new List<AssemblyLoadContext>();
         try
         {
-            var (other, sql) = (Path.Combine(directory, "Other.dll"), Path.Combine(directory, "DbspNet.Sql.dll"));
-            File.Copy(typeof(SqlProgram).Assembly.Location, other);
-            File.WriteAllText(Path.Combine(directory, "native.dll"), "no module");
-            var facts = ClusterBuild.Facts(directory: directory);
-            Assert.Contains(new PlanFact("module", "Other.dll", $"{typeof(SqlProgram).Module.ModuleVersionId}"), facts);
-            Assert.DoesNotContain(facts, f => f.Item == "native.dll");
-            File.Copy(typeof(BlockCache).Assembly.Location, other, overwrite: true);
-            Assert.StartsWith("module Other.dll: ", PlanSignature.Difference([new(0, facts), new(1, ClusterBuild.Facts(directory: directory))]), StringComparison.Ordinal);
+            Assembly Load(byte[] bytes)
+            {
+                contexts.Add(new AssemblyLoadContext("modules", isCollectible: true));
+                return contexts[^1].LoadFromStream(new MemoryStream(bytes));
+            }
 
-            // What is loaded counts, for the engine and for what it uses, also if the file was replaced since.
-            Assert.Contains(new PlanFact("module", "DbspNet.Core.dll", $"{typeof(ParallelCircuit).Module.ModuleVersionId}"), facts); // though it is not there
-            File.Copy(typeof(BlockCache).Assembly.Location, sql);
-            Assert.Contains(new PlanFact("module", "DbspNet.Sql.dll", $"{typeof(SqlProgram).Module.ModuleVersionId}"), ClusterBuild.Facts(directory: directory));
+            void Write(string file, byte[] bytes) => File.WriteAllBytes(Path.Combine(directory, file), bytes);
+            static string Id(Assembly a) => $"{a.ManifestModule.ModuleVersionId}";
+            var (engineFile, usedFile) = (Build("Engine", "Used"), Build("Used", "Deep"));
+            var (engine, program, used) = (Load(engineFile), Load(Build("Program")), Load(usedFile));
+            IReadOnlyList<PlanFact> Facts(params Assembly[] loaded) => ClusterBuild.Modules(directory, engine, program, loaded);
+            void Refused(string why, params Assembly[] loaded) =>
+                Assert.Contains(why, Assert.Throws<InvalidOperationException>(() => Facts(loaded)).Message, StringComparison.Ordinal);
+
+            // What runs counts, also if it is not there.
+            Assert.Equal([new("running", "engine", $"Engine {Id(engine)}"), new("running", "program", $"Program {Id(program)}")], Facts());
+            Refused($"it has loaded Used from no file, and it is not in {directory}", used); // which the engine refers to, and no file does
+
+            Write("Engine.dll", engineFile);
+            Write("Renamed.dll", usedFile);
+            Write("native.dll", "no module"u8.ToArray());
+            var facts = Facts();
+            Assert.Equal([new("module", "Engine.dll", Id(engine)), new("module", "Renamed.dll", Id(used))], facts.Skip(2));
+            Assert.Equal(facts, Facts(engine, used)); // whatever is loaded yet
+            Assert.Equal(facts, Facts(used, Load(usedFile))); // and however often
+            Assert.Equal(facts, Facts(Load(Build("Unrelated")), typeof(Uri).Assembly));
+            Refused("it has loaded two builds of Engine: ", Load(Build("Engine")));
+            Refused($"it has loaded two builds of Used: {Id(used)} and ", used, Load(Build("Used")));
+            Refused($"of Used, and in {directory} is {Id(used)}", Load(Build("Used")));
+            Refused($"it has loaded Deep from no file, and it is not in {directory}", Load(Build("Deep")));
+
+            Write("Renamed.dll", Build("Used"));
+            Assert.StartsWith("module Renamed.dll: ", PlanSignature.Difference([new(0, facts), new(1, Facts())]), StringComparison.Ordinal);
+            Refused($"it has loaded build {Id(used)} of Used, and in {directory} is ", used);
+            Write("Used.dll", usedFile);
+            Refused(" and ", used); // either could be the one to come
+
+            // Two engines: the one that runs is named, also if both processes have the same files.
+            File.Delete(Path.Combine(directory, "Engine.dll"));
+            var other = ClusterBuild.Modules(directory, Load(Build("Engine")), program, []);
+            Assert.StartsWith("running engine: Engine ", PlanSignature.Difference([new(0, Facts()), new(1, other)]), StringComparison.Ordinal);
+
+            // This process.
+            Assert.Contains(ClusterBuild.Facts(), f => f == new PlanFact("running", "engine", $"DbspNet.Core {Id(typeof(ParallelCircuit).Assembly)}"));
+            Assert.Contains(ClusterBuild.Facts(), f => f == new PlanFact("module", "DbspNet.Sql.dll", Id(typeof(SqlProgram).Assembly)));
             Assert.Contains(ClusterBuild.Facts(), f => f is { Section: "module", Item: "Apache.Arrow.dll" });
         }
         finally
         {
-            Directory.Delete(directory, recursive: true);
-        }
-    }
-
-    /// <summary>What is loaded counts in whatever context it is, by the name of its file if that is there, and two builds of it are two.</summary>
-    [Fact]
-    public void WhatAnotherContextLoaded_Counts()
-    {
-        var root = Directory.CreateTempSubdirectory("dbspnet-modules-");
-        var contexts = Enumerable.Range(0, 3).Select(i => new AssemblyLoadContext($"modules {i}", isCollectible: true)).ToList();
-        try
-        {
-            string At(params string[] path) => Path.Combine([root.FullName, .. path]);
-            byte[] Build()
-            {
-                var assembly = new PersistedAssemblyBuilder(new AssemblyName("DbspNetTestExtra"), typeof(object).Assembly);
-                assembly.DefineDynamicModule("DbspNetTestExtra").DefineType("T").CreateType();
-                using var bytes = new MemoryStream();
-                assembly.Save(bytes);
-                return bytes.ToArray();
-            }
-
-            root.CreateSubdirectory("files");
-            root.CreateSubdirectory("before");
-            File.WriteAllBytes(At("files", "Renamed.dll"), Build());
-            File.WriteAllBytes(At("files", "DbspNetTestExtra.dll"), Build());
-            File.WriteAllBytes(At("before", "Renamed.dll"), Build());
-            string Of(string file) => Assert.Single(ClusterBuild.Facts(directory: At("files")), f => f.Item == file).Value;
-            var (renamed, extra) = (Of("Renamed.dll"), Of("DbspNetTestExtra.dll"));
-            Assert.NotEqual(renamed, extra);
-
-            var first = $"{contexts[0].LoadFromAssemblyPath(At("before", "Renamed.dll")).ManifestModule.ModuleVersionId}";
-            Assert.NotEqual(renamed, first);
-            Assert.Equal((first, extra), (Of("Renamed.dll"), Of("DbspNetTestExtra.dll")));
-
-            var ids = contexts[1..].Select(c => $"{c.LoadFromStream(new MemoryStream(Build())).ManifestModule.ModuleVersionId}").Order(StringComparer.Ordinal).ToList();
-            Assert.Equal((first, string.Join(", ", ids)), (Of("Renamed.dll"), Of("DbspNetTestExtra.dll")));
-        }
-        finally
-        {
             contexts.ForEach(c => c.Unload());
-            try
-            {
-                root.Delete(recursive: true);
-            }
-            catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows())
-            {
-                // The file is in use until the context is collected.
-            }
+            Directory.Delete(directory, recursive: true);
         }
     }
 
@@ -630,6 +633,7 @@ public class PlanAgreementTests
             "CompileOptions: Default", "CompileSettings: Switches", "ErrorView: Schema", "IngestValidation: Pow10", "SentinelPlan: Instance", "EngineStamp: EngineAssemblies",
             "ParallelSnapshotManifest: JsonOptions", "SnapshotManifest: JsonOptions", "TickJournal: Json", "WalManifest: JsonOptions", "ExchangeRowFormat: EmptyRow",
             "OutputRowIndex: AddressSchema", "JsonExtractStringFunction: JsonOptions", "ErrorRows: Options",
+            "ControlTimes: Shipped", "Stream`1: CountOf", "DdSketchSupport: DoubleIdentity",
         ],
     };
 
@@ -667,12 +671,12 @@ public class PlanAgreementTests
         bool Changes(Type t)
         {
             if (t.IsPrimitive || t.IsEnum || t.IsPointer || t.IsFunctionPointer || t.IsGenericParameter || t == typeof(string) || !seen.Add(t)
-                || typeof(Delegate).IsAssignableFrom(t) || typeof(MemberInfo).IsAssignableFrom(t))
+                || typeof(MemberInfo).IsAssignableFrom(t))
             {
                 return false;
             }
 
-            if (t.IsArray || t.IsInterface || t == typeof(object))
+            if (t.IsArray || t.IsInterface || t == typeof(object) || typeof(Delegate).IsAssignableFrom(t)) // a delegate has what it captured
             {
                 return true;
             }
@@ -708,6 +712,7 @@ public class PlanAgreementTests
     [Theory]
     [InlineData(typeof(int[]), true)]
     [InlineData(typeof(Random), true)]
+    [InlineData(typeof(Func<int>), true)]
     [InlineData(typeof(CultureInfo), true)]
     [InlineData(typeof(IReadOnlyList<int>), true)]
     [InlineData(typeof((List<int> Rows, int Version)), true)]
