@@ -20,21 +20,13 @@ public class ClusterWithoutPoolTests
     {
         ThreadPool.GetMaxThreads(out var workers, out var ports);
         ThreadPool.GetMinThreads(out var least, out _);
-        using var release = new ManualResetEvent(false);
-        using var allDone = new CountdownEvent(1);
+        var release = new ManualResetEvent(false); // not disposed: work that could not begin for want of threads still waits for it, after this test
         Assert.True(ThreadPool.SetMaxThreads(least, ports));
         try
         {
             for (var i = 0; i < least; i++)
             {
-                allDone.AddCount();
-                ThreadPool.UnsafeQueueUserWorkItem(
-                    _ =>
-                    {
-                        release.WaitOne();
-                        allDone.Signal();
-                    },
-                    null);
+                ThreadPool.UnsafeQueueUserWorkItem(_ => release.WaitOne(), null);
             }
 
             // The test host has some of them itself.
@@ -63,10 +55,7 @@ public class ClusterWithoutPoolTests
         finally
         {
             release.Set();
-            var restored = ThreadPool.SetMaxThreads(workers, ports); // first: other tests need it, whatever became of this one
-            allDone.Signal();
-            Assert.True(allDone.Wait(HangGuard.Timeout));
-            Assert.True(restored);
+            Assert.True(ThreadPool.SetMaxThreads(workers, ports)); // whatever became of this test: the others need it
         }
     }
 }
