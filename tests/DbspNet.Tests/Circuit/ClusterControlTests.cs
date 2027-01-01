@@ -695,6 +695,44 @@ public class ClusterControlTests
         }
     }
 
+    /// <summary>On a connection so slow that a heartbeat is due whenever the last one is out, what is queued still goes out.</summary>
+    [Fact]
+    public void HeartbeatsThatTakeTooLong_LeaveRoomForTheRest()
+    {
+        var (a, b) = Pair();
+        var heard = new ConcurrentQueue<int>();
+        using var other = new ControlConnection(b, "b", ControlTimes.Shipped, () => new ControlMessage(ControlKind.Beat), m =>
+        {
+            if (m.Kind == ControlKind.Mark)
+            {
+                heard.Enqueue(m.To!.Value);
+            }
+        }, _ => { });
+        var beats = 0;
+        using var end = new ControlConnection(a, "a", new ControlTimes { Beat = TimeSpan.FromMilliseconds(1) }, () =>
+        {
+            Interlocked.Increment(ref beats);
+            return new ControlMessage(ControlKind.Beat);
+        }, _ => { }, _ => { })
+        {
+            Holding = () =>
+            {
+                Thread.Sleep(5); // each takes longer than it is to the next beat
+                return false;
+            },
+        };
+        for (var i = 0; i < 10; i++)
+        {
+            end.Send(new ControlMessage(ControlKind.Mark, 1, To: i));
+        }
+
+        other.Start();
+        end.Start();
+        Until(() => heard.Count == 10, "what was queued");
+        Assert.Equal(Enumerable.Range(0, 10), heard);
+        Assert.True(Volatile.Read(ref beats) >= 10, "a beat goes out before each");
+    }
+
     /// <summary>An end is disposed in bounded time, though the other reads nothing and its connection is full.</summary>
     [Fact]
     public void AnEndThatNobodyReads_CanBeDisposed()

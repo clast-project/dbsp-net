@@ -341,8 +341,8 @@ timeout = 90
 [[mutant]]
 id      = "tcp-control-heartbeat-gives-way"
 file    = "src/DbspNet.Core/Circuit/TcpControl.cs"
-find    = '''if (_leaving || !due.Over)'''
-replace = '''if (_leaving || !due.Over || _queue.Count > 0)'''
+find    = '''if (_queue.Count > 0 && (_leaving || !due.Over || beaten))'''
+replace = '''if (_queue.Count > 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
 timeout = 90
@@ -727,5 +727,14 @@ file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
 find    = '''&& !AnyOutOfMemory())'''
 replace = '''&& MemoryBudget.FindOutOfMemory(ex) is null)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterHangTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-slow-beats-starve-the-rest"
+file    = "src/DbspNet.Core/Circuit/TcpControl.cs"
+find    = '''!due.Over || beaten)'''
+replace = '''!due.Over)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
 timeout = 90

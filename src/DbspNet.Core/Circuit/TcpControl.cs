@@ -85,6 +85,7 @@ internal sealed class ControlConnection : IDisposable
     private void Write()
     {
         var due = new Deadline(TimeSpan.Zero);
+        var beaten = false; // the last that went out was a beat
         try
         {
             while (true)
@@ -102,12 +103,14 @@ internal sealed class ControlConnection : IDisposable
                         return;
                     }
 
-                    if (_leaving || !due.Over)
+                    // Never two beats while something waits: on a connection so slow that one takes longer than it is to the next, nothing else would go out.
+                    if (_queue.Count > 0 && (_leaving || !due.Over || beaten))
                     {
                         next = _queue.Dequeue();
                     }
                 }
 
+                beaten = next is null;
                 if (next is null)
                 {
                     next = _beat().Encode(); // also while there is much else to say: only this tells how the group is
