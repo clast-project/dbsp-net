@@ -668,6 +668,7 @@ public class RunSpillerTests
             using var parked = new ManualResetEventSlim();
             RunFileLease[] leases = [];
             var read = 0;
+            var returning = false;
             Exception? failure = null;
             var reader = new Thread(() =>
             {
@@ -679,6 +680,7 @@ public class RunSpillerTests
                         leases = LeasesOf(delta);
                         built.Set();
                         parked.Wait();
+                        Volatile.Write(ref returning, true); // from here on, the lease is all it can wait for
                         return delta;
                     }));
                 }
@@ -698,9 +700,8 @@ public class RunSpillerTests
             {
                 parked.Set();
                 Assert.True(
-                    SpinWait.SpinUntil(() => (reader.ThreadState & ThreadState.WaitSleepJoin) != 0 && parked.IsSet, TimeSpan.FromSeconds(30)),
+                    SpinWait.SpinUntil(() => Volatile.Read(ref returning) && (reader.ThreadState & ThreadState.WaitSleepJoin) != 0, TimeSpan.FromSeconds(30)),
                     "the reader never reached the lease");
-                Thread.Sleep(50); // past the event's own wait, if that was the one seen
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
                 GC.Collect();
