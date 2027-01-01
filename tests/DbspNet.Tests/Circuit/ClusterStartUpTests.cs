@@ -35,7 +35,7 @@ public class ClusterStartUpTests
             Agents = [.. Enumerable.Range(0, groups).Select(g => new GroupAgent(new GroupStart
             {
                 Group = g,
-                Build = [new PlanFact("setting", "S", setting?.Invoke(g) ?? "off")],
+                Build = () => [new PlanFact("setting", "S", setting?.Invoke(g) ?? "off")],
                 Compile = () =>
                 {
                     Log.Enqueue($"compile {g}");
@@ -346,7 +346,7 @@ public class ClusterStartUpTests
         var agent = new GroupAgent(new GroupStart
         {
             Group = 0,
-            Build = [],
+            Build = () => [],
             Compile = () => program.Circuit,
             Connect = _ =>
             {
@@ -383,7 +383,7 @@ public class ClusterStartUpTests
         using var agent = new GroupAgent(new GroupStart
         {
             Group = 0,
-            Build = [],
+            Build = () => [],
             Compile = () =>
             {
                 compiling.Set();
@@ -410,7 +410,7 @@ public class ClusterStartUpTests
         var placement = new ClusterPlacement([0], [1]);
         using var program = ClusterTests.Compile(placement.Shape(0, () => new GroupExchanges(placement, 0, new InMemoryNetwork(2).Connect(0))), Count);
         var heard = new Answers();
-        using var agent = new GroupAgent(new GroupStart { Group = 1, Build = [], Compile = () => program.Circuit });
+        using var agent = new GroupAgent(new GroupStart { Group = 1, Build = () => [], Compile = () => program.Circuit });
         agent.Start(heard);
         agent.Compile();
         Assert.True(SpinWait.SpinUntil(() => heard.Said.Contains("failed"), HangGuard.Timeout));
@@ -422,6 +422,33 @@ public class ClusterStartUpTests
         Assert.Throws<PlanDisagreementException>(() => client.Planned(Of(0), null));
     }
 
+    /// <summary>What a process has loaded and its files can change until it has compiled.</summary>
+    [Theory]
+    [InlineData("other", "what group 0's process is changed while it compiled: module M")]
+    [InlineData("throws", "two builds")]
+    public void AProcessThatChanges_WhileItCompiles_IsRefused(string how, string expected)
+    {
+        var placement = new ClusterPlacement([0], [1]);
+        using var program = ClusterTests.Compile(placement.Shape(0, () => new GroupExchanges(placement, 0, new InMemoryNetwork(2).Connect(0))), Count);
+        var heard = new Answers();
+        var compiled = false;
+        using var agent = new GroupAgent(new GroupStart
+        {
+            Group = 0,
+            Build = () => compiled && how == "throws" ? throw new InvalidOperationException("two builds") : [new PlanFact("module", "M", compiled ? "b" : "a")],
+            Compile = () =>
+            {
+                compiled = true;
+                return program.Circuit;
+            },
+        });
+        agent.Start(heard);
+        agent.Compile();
+        Assert.True(SpinWait.SpinUntil(() => heard.Said.Contains("failed"), HangGuard.Timeout));
+        Assert.Equal(["built", "failed"], heard.Said);
+        Assert.Contains(expected, agent.Failure!.Message, StringComparison.Ordinal);
+    }
+
     /// <summary>A group that is told of another plan than its own fails before it connects, and says so.</summary>
     [Fact]
     public void AGroupThatHearsOfAnotherPlan_ConnectsToNobody()
@@ -430,7 +457,7 @@ public class ClusterStartUpTests
         using var program = ClusterTests.Compile(placement.Shape(0, () => new GroupExchanges(placement, 0, new InMemoryNetwork(2).Connect(0))), Count);
         var heard = new Answers();
         var connected = false;
-        using var agent = new GroupAgent(new GroupStart { Group = 0, Build = [], Compile = () => program.Circuit, Connect = _ => connected = true });
+        using var agent = new GroupAgent(new GroupStart { Group = 0, Build = () => [], Compile = () => program.Circuit, Connect = _ => connected = true });
         agent.Start(heard);
         agent.Compile();
         agent.Join(new GroupIntroduction("another", [null, null]));

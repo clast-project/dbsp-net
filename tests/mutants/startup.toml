@@ -318,7 +318,7 @@ timeout = 90
 [[mutant]]
 id      = "build-modules-uncompared"
 file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
-find    = '''                facts.Add(new("module", Path.GetFileName(file), id));
+find    = '''                facts.Add(new("module", Path.GetFileName(file), module.Id));
 '''
 replace = ''''''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
@@ -344,46 +344,18 @@ expect  = "killed"
 timeout = 90
 
 [[mutant]]
-id      = "build-two-loaded"
-file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
-find    = '''if (!ids.TryAdd(name, id) && ids[name] != id)'''
-replace = '''if (!ids.TryAdd(name, id) && ids[name].Length == 0)'''
-tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
-expect  = "killed"
-timeout = 90
-
-[[mutant]]
 id      = "build-two-files"
 file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
-find    = '''there.Count > 1 || '''
-replace = ''''''
+find    = ''' && there[module.Name] != module.Id)'''
+replace = ''' && there[module.Name].Length == 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
 expect  = "killed"
 timeout = 90
 
 [[mutant]]
-id      = "build-loaded-is-not-its-file"
+id      = "build-running-uses-nothing"
 file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
-find    = ''' || !there.Contains(id)'''
-replace = ''''''
-tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
-expect  = "killed"
-timeout = 90
-
-[[mutant]]
-id      = "build-loaded-from-elsewhere"
-file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
-find    = '''else if (!roots.Contains(assembly))'''
-replace = '''else if (name.Length == 0)'''
-tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
-expect  = "killed"
-timeout = 90
-
-[[mutant]]
-id      = "build-loaded-uses-nothing"
-file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
-find    = '''            used.UnionWith(assembly.GetReferencedAssemblies().Select(r => r.Name!));
-'''
+find    = '''Array.ForEach(root.GetReferencedAssemblies(), r => used.Enqueue(r.Name!));'''
 replace = ''''''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
 expect  = "killed"
@@ -392,8 +364,36 @@ timeout = 90
 [[mutant]]
 id      = "build-runtime-counts"
 file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
-find    = '''if (assembly.Location.Length == 0 || runtime =='''
-replace = '''if (assembly.Location.Length >= 0 || runtime =='''
+find    = '''return runtime != directory && Path'''
+replace = '''return runtime == directory && Path'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "build-shared-before-it-is-used"
+file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
+find    = '''if (all.Add(name) && elsewhere.TryGetValue(name, out var file) && Read(file) is { } module)'''
+replace = '''if (all.Add(name) && elsewhere.TryGetValue(name, out var file) && Read(file) is { } module && name != "Deeper")'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "build-own-before-shared"
+file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
+find    = '''there[name] = shared[name] = module.Id;'''
+replace = '''there.TryAdd(name, shared[name] = module.Id);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "build-shared-uncompared"
+file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
+find    = '''        facts.AddRange(shared.Select(m => new PlanFact("shared module", m.Key, m.Value)));
+'''
+replace = ''''''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
 expect  = "killed"
 timeout = 90
@@ -401,8 +401,26 @@ timeout = 90
 [[mutant]]
 id      = "build-unrelated-counts"
 file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
-find    = '''left.Find(a => used.Contains(a.GetName().Name!))'''
-replace = '''left.FirstOrDefault()'''
+find    = ''' && all.Contains(a.GetName().Name!)'''
+replace = ''''''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "build-loaded-is-not-its-file"
+file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
+find    = '''if (id != expected)'''
+replace = '''if (id.Length == 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "agent-process-changes-unseen"
+file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
+find    = '''!now.SequenceEqual(build)'''
+replace = '''now.Count != build.Count'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
 expect  = "killed"
 timeout = 90

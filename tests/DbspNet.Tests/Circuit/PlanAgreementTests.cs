@@ -410,46 +410,69 @@ public class PlanAgreementTests
                 return contexts[^1].LoadFromStream(new MemoryStream(bytes));
             }
 
-            void Write(string file, byte[] bytes) => File.WriteAllBytes(Path.Combine(directory, file), bytes);
+            string Write(string file, byte[] bytes)
+            {
+                var path = Path.Combine(directory, file);
+                File.WriteAllBytes(path, bytes);
+                return path;
+            }
+
             static string Id(Assembly a) => $"{a.ManifestModule.ModuleVersionId}";
+            string[] platform = [];
             var (engineFile, usedFile) = (Build("Engine", "Used"), Build("Used", "Deep"));
             var (engine, program, used) = (Load(engineFile), Load(Build("Program")), Load(usedFile));
-            IReadOnlyList<PlanFact> Facts(params Assembly[] loaded) => ClusterBuild.Modules(directory, engine, program, loaded);
+            IReadOnlyList<PlanFact> Facts(params Assembly[] loaded) => ClusterBuild.Modules(directory, platform, engine, program, loaded);
             void Refused(string why, params Assembly[] loaded) =>
                 Assert.Contains(why, Assert.Throws<InvalidOperationException>(() => Facts(loaded)).Message, StringComparison.Ordinal);
 
             // What runs counts, also if it is not there.
-            Assert.Equal([new("running", "engine", $"Engine {Id(engine)}"), new("running", "program", $"Program {Id(program)}")], Facts());
-            Refused($"it has loaded Used from no file, and it is not in {directory}", used); // which the engine refers to, and no file does
+            PlanFact[] running = [new("running", "engine", $"Engine {Id(engine)}"), new("running", "program", $"Program {Id(program)}")];
+            Assert.Equal(running, Facts(engine));
+            Refused("it has loaded Used from no file, where .NET does not look for it", used); // which the engine refers to, and no file does
+
+            // Two engines: the one that runs is named, also if both processes have the same files.
+            var other = ClusterBuild.Modules(directory, [], Load(Build("Engine")), program, []);
+            Assert.StartsWith("running engine: Engine ", PlanSignature.Difference([new(0, Facts()), new(1, other)]), StringComparison.Ordinal);
 
             Write("Engine.dll", engineFile);
             Write("Renamed.dll", usedFile);
             Write("native.dll", "no module"u8.ToArray());
             var facts = Facts();
-            Assert.Equal([new("module", "Engine.dll", Id(engine)), new("module", "Renamed.dll", Id(used))], facts.Skip(2));
+            Assert.Equal([.. running, new("module", "Engine.dll", Id(engine)), new("module", "Renamed.dll", Id(used))], facts);
             Assert.Equal(facts, Facts(engine, used)); // whatever is loaded yet
             Assert.Equal(facts, Facts(used, Load(usedFile))); // and however often
             Assert.Equal(facts, Facts(Load(Build("Unrelated")), typeof(Uri).Assembly));
-            Refused("it has loaded two builds of Engine: ", Load(Build("Engine")));
-            Refused($"it has loaded two builds of Used: {Id(used)} and ", used, Load(Build("Used")));
-            Refused($"of Used, and in {directory} is {Id(used)}", Load(Build("Used")));
-            Refused($"it has loaded Deep from no file, and it is not in {directory}", Load(Build("Deep")));
+            Refused($"of Engine, where {Id(engine)} was expected", engine, Load(Build("Engine")));
+            Refused($"of Used, where {Id(used)} was expected", Load(Build("Used")));
+            Refused("it has loaded Deep from no file, where .NET does not look for it", Load(Build("Deep")));
+
+            // What .NET finds elsewhere counts before anybody has loaded it, if something refers to it, also through another such.
+            Directory.CreateDirectory(Path.Combine(directory, "shared"));
+            var (deep, deeper) = (Load(Build("Deep", "Deeper")), Build("Deeper"));
+            platform = [Path.Combine(directory, "Renamed.dll"), typeof(Uri).Assembly.Location, Write("shared/Unrelated.dll", Build("Unrelated")),
+                Write("shared/Deeper.dll", deeper), Write("shared/Deep.dll", Build("Deep", "Deeper"))];
+            var found = Facts();
+            Assert.Equal(facts, found.SkipLast(2));
+            Assert.Equal([("shared module", "Deep"), ("shared module", "Deeper")], found.TakeLast(2).Select(f => (f.Section, f.Item)));
+            Assert.Equal(found, Facts(Load(deeper), Load(Build("Unrelated"))));
+            Refused("of Deep, where ", deep);
+            Write("shared/Deeper.dll", Build("Deeper"));
+            Assert.StartsWith("shared module Deeper: ", PlanSignature.Difference([new(0, found), new(1, Facts())]), StringComparison.Ordinal);
+            platform = [Write("shared/Used.dll", Build("Used"))]; // before the program's own
+            Refused("of Used, where ", used);
+            platform = [];
 
             Write("Renamed.dll", Build("Used"));
             Assert.StartsWith("module Renamed.dll: ", PlanSignature.Difference([new(0, facts), new(1, Facts())]), StringComparison.Ordinal);
-            Refused($"it has loaded build {Id(used)} of Used, and in {directory} is ", used);
+            Refused($"it has loaded build {Id(used)} of Used, where ", used);
             Write("Used.dll", usedFile);
-            Refused(" and ", used); // either could be the one to come
-
-            // Two engines: the one that runs is named, also if both processes have the same files.
-            File.Delete(Path.Combine(directory, "Engine.dll"));
-            var other = ClusterBuild.Modules(directory, Load(Build("Engine")), program, []);
-            Assert.StartsWith("running engine: Engine ", PlanSignature.Difference([new(0, Facts()), new(1, other)]), StringComparison.Ordinal);
+            Refused("two builds of Used are in "); // either could be the one to come
 
             // This process.
             Assert.Contains(ClusterBuild.Facts(), f => f == new PlanFact("running", "engine", $"DbspNet.Core {Id(typeof(ParallelCircuit).Assembly)}"));
             Assert.Contains(ClusterBuild.Facts(), f => f == new PlanFact("module", "DbspNet.Sql.dll", Id(typeof(SqlProgram).Assembly)));
             Assert.Contains(ClusterBuild.Facts(), f => f is { Section: "module", Item: "Apache.Arrow.dll" });
+            Assert.DoesNotContain(ClusterBuild.Facts(), f => f.Item is "System.Runtime" or "System.Private.CoreLib");
         }
         finally
         {

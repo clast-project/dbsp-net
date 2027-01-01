@@ -673,7 +673,7 @@ internal sealed class SimulatedCluster : IDisposable
     private GroupStart Start(ParallelCompiledProgram program, int group, TimeSpan links) => new()
     {
         Group = group,
-        Build = s_build,
+        Build = () => s_build,
         Compile = () => program.Circuit,
         Address = Tcp is null ? null : () => Tcp.Ends[group].Address,
         Connect = Tcp is null ? null : addresses => Tcp.Connect(group, addresses, links),

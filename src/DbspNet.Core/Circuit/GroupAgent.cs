@@ -9,8 +9,8 @@ internal sealed record GroupStart
 {
     internal required int Group { get; init; }
 
-    /// <summary>What this process is (<see cref="ClusterBuild.Facts"/>).</summary>
-    internal required IReadOnlyList<PlanFact> Build { get; init; }
+    /// <summary>What this process is (<see cref="ClusterBuild.Facts"/>). Asked before it compiles and again after, when more is loaded: that must be the same.</summary>
+    internal required Func<IReadOnlyList<PlanFact>> Build { get; init; }
 
     /// <summary>Compiles the program for this group. The circuit is the caller's to dispose, also when the start fails after this.</summary>
     internal required Func<ParallelCircuit> Compile { get; init; }
@@ -127,7 +127,8 @@ internal sealed class GroupAgent : IGroupLink, IDisposable
     {
         try
         {
-            _control!.Built(new PlanSignature(start.Group, start.Build));
+            var build = start.Build();
+            _control!.Built(new PlanSignature(start.Group, build));
             Await(() => _compile);
             var circuit = start.Compile();
             Exception? stopped;
@@ -146,6 +147,12 @@ internal sealed class GroupAgent : IGroupLink, IDisposable
             if (circuit.Shape.Group != start.Group)
             {
                 throw new PlanDisagreementException($"group {start.Group} compiled the program for group {circuit.Shape.Group}"); // no fact that is compared says whose it is
+            }
+
+            if (start.Build() is var now && !now.SequenceEqual(build))
+            {
+                var changed = now.Except(build).Concat(build.Except(now)).First();
+                throw new PlanDisagreementException($"what group {start.Group}'s process is changed while it compiled: {changed.Section} {changed.Item}");
             }
 
             Listen(circuit, _control);
