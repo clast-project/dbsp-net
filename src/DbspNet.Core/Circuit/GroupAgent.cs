@@ -25,7 +25,7 @@ internal sealed class GroupAgent : IGroupLink, IDisposable
         _driver = new Thread(Drive) { IsBackground = true, Name = $"DbspGroup-{circuit.Shape.Group}-driver" };
     }
 
-    /// <summary>What its last tick threw; null if that did not fail.</summary>
+    /// <summary>What failed its last tick, also if that was before the tick began; null if it did not fail.</summary>
     internal Exception? Failure { get; private set; }
 
     /// <summary>Whether it runs a tick, or is about to.</summary>
@@ -114,8 +114,8 @@ internal sealed class GroupAgent : IGroupLink, IDisposable
             }
             catch (Exception e)
             {
-                Failure = e;
-                _control!.Failed(e is DbspPoisonedException { InnerException: { } before } ? before : e); // it had failed before it was told to go
+                Failure = e is DbspPoisonedException { InnerException: { } before } ? before : e; // it had failed before it ran the tick
+                _control!.Failed(Failure);
             }
         }
     }

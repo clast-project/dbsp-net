@@ -96,7 +96,14 @@ internal sealed record ControlMessage(
 
     private static FailureWords? Words(Exception? fault) => fault is null ? null : FailureWords.Of(fault);
 
-    internal TickGo ToGo() => new(Need(Tick), Need(Clock), new BoundaryResult(Need(Previous), Values));
+    /// <summary>A go with the result of the tick before it, which only the first has none of: whoever ran without it would hold other values than its peers, and not know.</summary>
+    internal TickGo ToGo()
+    {
+        var go = new TickGo(Need(Tick), Need(Clock), new BoundaryResult(Need(Previous), Values));
+        return go.Previous.Tick == go.Tick - 1 && (Values is not null || go.Tick == 1)
+            ? go
+            : throw new InvalidDataException($"told to run tick {go.Tick} {(Values is null ? "without a result" : "with the result of tick " + go.Previous.Tick)}");
+    }
 
     internal TickDone ToDone() => new(Need(Tick), Need(Values));
 

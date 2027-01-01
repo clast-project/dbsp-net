@@ -34,9 +34,9 @@ timeout = 60
 [[mutant]]
 id      = "abort-does-not-release"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
-find    = '''            Interlocked.CompareExchange(ref _fault, reason, null);
+find    = '''whose workers may put another there
             _abort.Cancel();'''
-replace = '''            Interlocked.CompareExchange(ref _fault, reason, null);
+replace = '''whose workers may put another there
             _ = _abort;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
 expect  = "killed"
@@ -45,9 +45,8 @@ timeout = 60
 [[mutant]]
 id      = "abort-between-ticks-does-not-poison"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
-find    = '''            Interlocked.CompareExchange(ref _fault, reason, null);
-            _abort.Cancel();'''
-replace = '''            _abort.Cancel();'''
+find    = '''first = Interlocked.CompareExchange(ref _fault, reason, null) ?? reason;'''
+replace = '''first = _fault ?? reason;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.WaitPointTests"
 expect  = "killed"
 timeout = 60

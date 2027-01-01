@@ -1178,7 +1178,7 @@ public class ClusterTests
     /// rule sees, and the abort is what frees it.</summary>
     [Theory]
     [InlineData("crashed")]
-    [InlineData("deaf")] // it says so at once, so nobody asks
+    [InlineData("deaf")]
     public void ASenderToAGroupThatIsGone_IsFreedByTheAbort(string how)
     {
         using var cluster = new SimulatedCluster(Placement("0 1|2"), (shape, _) => Compile(shape, TwoViews), network: new InMemoryNetwork(2) { Capacity = 1 });
@@ -1226,7 +1226,7 @@ public class ClusterTests
             Assert.Contains("checksum", Assert.IsType<InvalidDataException>(e).Message, StringComparison.Ordinal);
         }
 
-        Assert.Equal(how == "deaf", asked.Count < 2);
+        Assert.True(how == "deaf" || asked.Count >= 2, $"{asked.Count} rounds"); // the deaf one may be asked too, until its receive thread gets to run
         Assert.All(asked, a => Assert.Equal((GroupState.Running, false), a));
         Assert.NotNull(cluster.Programs[0].Circuit.Fault);
     }

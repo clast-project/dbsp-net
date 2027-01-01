@@ -250,7 +250,8 @@ internal sealed class TcpControlServer : IDisposable
     private readonly ControlTimes _times;
     private readonly int _groups;
     private Link[] _links = [];
-    private List<(int Member, Socket Socket)> _sockets = [];
+    private List<(int Member, Socket Socket)> _sockets = []; // under the door's lock, as the next, while they come
+    private bool _disposed;
 
     /// <summary>Listens at once, on the loopback interface, at a port the system picks (<see cref="Address"/>).</summary>
     /// <param name="secret">See <see cref="ClusterDoor"/>.</param>
@@ -280,7 +281,21 @@ internal sealed class TcpControlServer : IDisposable
     internal int Left => _links.Sum(l => l.Connection.Threads + (l.Connection.IsClosed ? 0 : 1));
 
     /// <summary>Wait until every group has connected. A <see cref="GroupLinkException"/> names one that did not.</summary>
-    internal void Accept(TimeSpan patience) => _sockets = _door.Connect([], patience);
+    internal void Accept(TimeSpan patience)
+    {
+        var sockets = _door.Connect([], patience);
+        lock (_door)
+        {
+            if (!_disposed)
+            {
+                _sockets = sockets;
+                return;
+            }
+        }
+
+        sockets.ForEach(s => s.Socket.Dispose()); // nobody else will
+        throw new ObjectDisposedException(nameof(TcpControlServer));
+    }
 
     /// <summary>Join the groups to <paramref name="control"/>. From now on their silence counts.</summary>
     internal void Start(ClusterControl control)
@@ -294,7 +309,12 @@ internal sealed class TcpControlServer : IDisposable
     public void Dispose()
     {
         _door.Dispose();
-        _sockets.ForEach(s => s.Socket.Dispose());
+        lock (_door)
+        {
+            _disposed = true;
+            _sockets.ForEach(s => s.Socket.Dispose());
+        }
+
         Array.ForEach(_links, l => l.Connection.Dispose());
     }
 
@@ -356,7 +376,8 @@ internal sealed class TcpControlClient(int group, long incarnation, ReadOnlyMemo
 {
     private readonly ControlTimes _times = times ?? ControlTimes.Shipped;
     private readonly ClusterDoor _door = new(DoorKind.Control, group, [], incarnation, secret.Span, listens: false);
-    private Socket? _socket;
+    private Socket? _socket; // under the door's lock, as the next, while it comes
+    private bool _disposed;
     private ControlConnection? _connection;
 
     /// <summary>Tests: see <see cref="ControlConnection.Holding"/>.</summary>
@@ -370,14 +391,27 @@ internal sealed class TcpControlClient(int group, long incarnation, ReadOnlyMemo
 
     internal void Connect(IPEndPoint address, TimeSpan patience)
     {
+        Socket socket;
         try
         {
-            _socket = _door.Connect([(ClusterDoor.ControlSide, address)], patience)[0].Socket;
+            socket = _door.Connect([(ClusterDoor.ControlSide, address)], patience)[0].Socket;
         }
         catch (GroupLinkException e)
         {
             throw new ControlLostException(e.Message, e);
         }
+
+        lock (_door)
+        {
+            if (!_disposed)
+            {
+                _socket = socket;
+                return;
+            }
+        }
+
+        socket.Dispose(); // nobody else will
+        throw new ObjectDisposedException(nameof(TcpControlClient));
     }
 
     /// <summary>Join <paramref name="agent"/> to the control side, and begin it. From now on that one's silence counts.</summary>
@@ -423,9 +457,13 @@ internal sealed class TcpControlClient(int group, long incarnation, ReadOnlyMemo
     public void Dispose()
     {
         _door.Dispose();
-        if (_connection is null)
+        lock (_door)
         {
-            _socket?.Dispose();
+            _disposed = true;
+            if (_connection is null)
+            {
+                _socket?.Dispose();
+            }
         }
 
         _connection?.Dispose();

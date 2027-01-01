@@ -64,8 +64,7 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
         var f = TypeFamily.ByName(family);
         var ingest = TypeFamily.Ingest.Contains(f);
         var settings = DbspNetSettings.Current;
-        var count = settings.RandomPrograms is { } n ? Math.Max(1, n / 4) : PrPrograms;
-        count = tcp ? Math.Min((count + 2) / 3, MostOverTcp) : count;
+        var count = Count(settings.RandomPrograms, tcp);
         var baseSeed = settings.RandomSeed ?? RandomProgramTests.PrSeed;
         var coverage = new Coverage();
         var failures = new ConcurrentBag<(long Seed, string Message)>();
@@ -125,12 +124,33 @@ public sealed class ClusterRandomProgramTests(ITestOutputHelper output)
         var (first, message) = failures.OrderBy(x => x.Seed).First();
         var failing = Cluster(first, family, tcp, first - baseSeed);
         var shrunk = ProgramOracle.Shrink(Program(first), p => ProgramOracle.Run(p, failing.Placement.Workers, cluster: failing).Diverged);
+        var (replaySeed, replayPrograms) = Replay(first, baseSeed, family, tcp);
         Assert.Fail(
             $"random program seed {first} ({family}, signed: {signedStream}, groups {failing.Placement}{(failing.ControlOverTcp ? ", control over TCP" : "")}) diverged; "
             + $"{failures.Count} of {count} programs failed (seeds {string.Join(", ", failures.Select(x => x.Seed).Order().Take(10))}).\n"
-            + $"Replay: DBSPNET_RANDOM_SEED={first} DBSPNET_RANDOM_PROGRAMS=1 dotnet test tests/DbspNet.Tests "
+            + $"Replay: DBSPNET_RANDOM_SEED={replaySeed} DBSPNET_RANDOM_PROGRAMS={replayPrograms} dotnet test tests/DbspNet.Tests "
             + $"--filter \"FullyQualifiedName~{(tcp ? nameof(AClusterOverTcpEqualsTheSerialProgram) : nameof(AClusterEqualsTheSerialProgram))}\"\n"
             + message + "\nShrunk program:\n" + shrunk.Describe());
+    }
+
+    private static int Count(int? programs, bool tcp)
+    {
+        var count = programs is { } n ? Math.Max(1, n / 4) : PrPrograms;
+        return tcp ? Math.Min((count + 2) / 3, MostOverTcp) : count;
+    }
+
+    // What runs a seed again in the same cluster: alone, or if its place in the run decides how it reaches its control side, with all before it.
+    private static (long Seed, int Programs) Replay(long seed, long baseSeed, string family, bool tcp) =>
+        Cluster(seed, family, tcp).ControlOverTcp == Cluster(seed, family, tcp, seed - baseSeed).ControlOverTcp ? (seed, 1) : (baseSeed, checked((int)(4 * (seed - baseSeed + 1))));
+
+    [Fact]
+    public void AReplay_RunsTheSameCluster()
+    {
+        Assert.Equal((1050, 1), Replay(1050, 1000, "int", tcp: false));
+        Assert.Equal((1151, 1), Replay(1151, 1000, "int", tcp: false)); // direct calls either way
+        var (seed, programs) = Replay(1150, 1000, "int", tcp: false);
+        Assert.Equal((1000, 151), (seed, Count(programs, tcp: false)));
+        Assert.Equal((1098, 1), Replay(1098, 1000, "int", tcp: true)); // those have no more than the limit
     }
 
     /// <summary>The seeds reach what they should: every number of groups, uneven ones, both orders, both networks, links that are bounded and

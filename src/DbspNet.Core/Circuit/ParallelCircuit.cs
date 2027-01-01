@@ -523,6 +523,7 @@ public sealed class ParallelCircuit : IDisposable
     internal void Abort(Exception reason)
     {
         ArgumentNullException.ThrowIfNull(reason);
+        Exception first;
         lock (_abortLock)
         {
             if (_disposed || _aborted is not null)
@@ -531,14 +532,14 @@ public sealed class ParallelCircuit : IDisposable
             }
 
             Volatile.Write(ref _aborted, reason);
-            Interlocked.CompareExchange(ref _fault, reason, null);
+            first = Interlocked.CompareExchange(ref _fault, reason, null) ?? reason; // read before the waits end, whose workers may put another there
             _abort.Cancel();
         }
 
-        Aborted?.Invoke(reason);
+        Aborted?.Invoke(first);
     }
 
-    /// <summary>Called once the circuit is aborted, with the reason, on the thread that did it: for a group of a cluster, whose control side must hear of
+    /// <summary>Called once the circuit is aborted, with what failed it first, that or an error of its own before, on the thread that did it: for a group of a cluster, whose control side must hear of
     /// what failed it outside a tick. Null: nobody is told.</summary>
     internal Action<Exception>? Aborted { get; set; }
 

@@ -16,6 +16,7 @@ internal sealed class TcpNetwork(int groups) : IDisposable
     private readonly List<TcpGroupTransport> _all = [];
     private readonly Dictionary<(int Low, int High), Relay> _relays = [];
     private long _incarnation;
+    private long _relaysOf; // the life that they join
 
     /// <summary>No queue has room for a second message, and the connections' own buffers are small.</summary>
     public bool Tight { get; init; }
@@ -34,9 +35,14 @@ internal sealed class TcpNetwork(int groups) : IDisposable
 
     public Relay Between(int low, int high) => _relays[(low, high)];
 
-    /// <summary>Every relayed connection of a group closes without a goodbye, as when its process ends.</summary>
-    public void CutAll(int group)
+    /// <summary>Every relayed connection of a group closes without a goodbye, as when its process ends. Not those of a later life than the group's.</summary>
+    public void CutAll(int group, long incarnation)
     {
+        if (incarnation != _relaysOf)
+        {
+            return; // they closed when the next life connected
+        }
+
         foreach (var (pair, relay) in _relays)
         {
             if (pair.Low == group || pair.High == group)
@@ -66,6 +72,7 @@ internal sealed class TcpNetwork(int groups) : IDisposable
         }
 
         _relays.Clear();
+        _relaysOf = Ends[0].Incarnation;
         foreach (var pair in Relayed)
         {
             _relays.Add(pair, new Relay(Ends[pair.Low].Address));

@@ -93,8 +93,8 @@ timeout = 90
 [[mutant]]
 id      = "control-disk-is-not-judged"
 file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
-find    = '''disk.Seconds >= _times.Disk.TotalSeconds'''
-replace = '''disk.Seconds < 0'''
+find    = '''oldest.Seconds >= _times.Disk.TotalSeconds'''
+replace = '''oldest.Seconds < 0'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
 timeout = 90
@@ -102,8 +102,8 @@ timeout = 90
 [[mutant]]
 id      = "control-disk-judged-late"
 file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
-find    = '''disk.Seconds >= _times.Disk.TotalSeconds'''
-replace = '''disk.Seconds > _times.Disk.TotalSeconds'''
+find    = '''oldest.Seconds >= _times.Disk.TotalSeconds'''
+replace = '''oldest.Seconds > _times.Disk.TotalSeconds'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
 timeout = 90
@@ -111,8 +111,8 @@ timeout = 90
 [[mutant]]
 id      = "control-fault-in-a-heartbeat-ignored"
 file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
-find    = '''if (health.Fault is { } fault)'''
-replace = '''if (health.Fault is { } fault && _tick < 0)'''
+find    = '''if (health.Fault is { } fault && ('''
+replace = '''if (health.Fault is { } fault && _tick < 0 && ('''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
 timeout = 90
@@ -218,8 +218,8 @@ timeout = 90
 [[mutant]]
 id      = "agent-says-poisoned"
 file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
-find    = '''_control!.Failed(e is DbspPoisonedException { InnerException: { } before } ? before : e);'''
-replace = '''_control!.Failed(e);'''
+find    = '''Failure = e is DbspPoisonedException { InnerException: { } before } ? before : e;'''
+replace = '''Failure = e;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
 timeout = 90
@@ -264,7 +264,7 @@ timeout = 90
 [[mutant]]
 id      = "circuit-tells-nobody-of-an-abort"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
-find    = '''        Aborted?.Invoke(reason);
+find    = '''        Aborted?.Invoke(first);
 '''
 replace = ''''''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
@@ -568,6 +568,51 @@ id      = "control-message-without-a-kind"
 file    = "src/DbspNet.Core/Circuit/ControlMessage.cs"
 find    = '''[property: JsonRequired] ControlKind Kind'''
 replace = '''ControlKind Kind'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "circuit-tells-the-abort-not-the-first-error"
+file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
+find    = '''Aborted?.Invoke(first);'''
+replace = '''Aborted?.Invoke(reason);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-go-without-a-result"
+file    = "src/DbspNet.Core/Circuit/ControlMessage.cs"
+find    = '''(Values is not null || go.Tick == 1)'''
+replace = '''(Values is not null || go.Tick > 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-go-with-another-result"
+file    = "src/DbspNet.Core/Circuit/ControlMessage.cs"
+find    = '''return go.Previous.Tick == go.Tick - 1 && '''
+replace = '''return go.Previous.Tick < go.Tick && '''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-link-before-the-disk"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''(disk is null || Root(fault) is not GroupLinkException)'''
+replace = '''(disk is null || fault is not null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "control-disk-before-an-error"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''(disk is null || Root(fault) is not GroupLinkException)'''
+replace = '''(disk is null)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterControlTests."
 expect  = "killed"
 timeout = 90

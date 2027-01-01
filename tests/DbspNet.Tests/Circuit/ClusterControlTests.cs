@@ -394,6 +394,15 @@ public class ClusterControlTests
         control.Beat(1, new GroupHealth(null, new DiskWait("writing to /x", 60)));
         Assert.Equal("group 1 of the cluster failed: its disk has not answered for 60 s (writing to /x)", control.Failure!.Message);
 
+        // It is a reason of the group's own, and so is an error, which came first; a broken link is none, also if the other end has said so.
+        foreach (var own in new[] { false, true })
+        {
+            (control, _) = Loop(2);
+            control.Faulted(0, Link(1));
+            control.Beat(1, new GroupHealth(own ? new IOException("no memory") : Link(0), new DiskWait("writing to /x", 61)));
+            Assert.Equal("group 1 of the cluster failed: " + (own ? "no memory" : "its disk has not answered for 61 s (writing to /x)"), control.Failure!.Message);
+        }
+
         (control, var groups) = Loop(1);
         control.Dispose();
         control.Gone(0, new IOException("its process ended"));
@@ -451,6 +460,12 @@ public class ClusterControlTests
         Assert.Equal((7, long.MinValue, 6), (go.Tick, go.Clock, go.Previous.Tick));
         Assert.Equal(values, go.Previous.Values);
         Assert.Equal(default, Cross(ControlMessage.Go(new TickGo(1, 5, default))).ToGo().Previous);
+        Assert.Empty(Cross(ControlMessage.Go(new TickGo(2, 5, new BoundaryResult(1, [])))).ToGo().Previous.Values!);
+        foreach (var previous in (BoundaryResult[])[default, new(6, null), new(0, values), new(5, values), new(7, values)])
+        {
+            Assert.Throws<InvalidDataException>(() => Cross(ControlMessage.Go(new TickGo(7, 5, previous))).ToGo());
+        }
+
         var done = Cross(ControlMessage.Done(new TickDone(long.MaxValue, values))).ToDone();
         Assert.Equal((long.MaxValue, true), (done.Tick, done.Partials.SequenceEqual(values)));
 
@@ -773,7 +788,7 @@ public class ClusterControlTests
         }
 
         // Told to go on, it says why it cannot.
-        ClusterDoor.SendAll(alone.Socket, ControlMessage.Go(new TickGo(2, 0, default)).Encode());
+        ClusterDoor.SendAll(alone.Socket, ControlMessage.Go(new TickGo(2, 0, new BoundaryResult(1, []))).Encode());
         Assert.Equal("a message was refused", alone.Next(ControlKind.Failed).Failure!.Message);
     }
 
@@ -923,7 +938,7 @@ public class ClusterControlTests
             if (linksFirst)
             {
                 Volatile.Write(ref mute, true); // it is dead, though its threads are here
-                tcp.CutAll(Dies);
+                tcp.CutAll(Dies, cluster.Incarnation);
                 Until(() => cluster.Programs[0].Circuit.Fault is not null && cluster.Programs[2].Circuit.Fault is not null, "the links to break");
                 Assert.Null(cluster.Control.Failure); // they wait for its word
             }
@@ -1134,5 +1149,61 @@ public class ClusterControlTests
         var e = Assert.IsType<GroupFailedException>(cluster.Control.Failure);
         Assert.Equal([0, 2], new[] { e.Group, e.Peer!.Value }.Order());
         Assert.Same(e, Record.Exception(cluster.Step));
+    }
+    /// <summary>A link breaks while a group waits for what should come over it. Its tick ends with that, not with the wait that was ended, so the control side still waits for the other one's word.</summary>
+    [Theory]
+    [InlineData("0|1")] // a group of one worker has a thread for it too
+    [InlineData("0 1|2")]
+    public void AWaitThatABrokenLinkEnds_IsNoReasonOfTheGroupsOwn(string groups)
+    {
+        using var cluster = Cluster(groups, null, new ControlWiring());
+        Tick(cluster);
+        cluster.BeforeTick = g =>
+        {
+            if (g == 0)
+            {
+                return;
+            }
+
+            Until(() => cluster.Programs[0].Circuit.Progress.All(w => w.State == WorkerState.AtExchange), "group 0 to wait");
+            cluster.Programs[0].Circuit.Abort(Link(1));
+            Until(() => cluster.Failure(0) is not null, "its tick to end");
+            throw new IOException("no memory");
+        };
+        Assert.Contains("no memory", Record.Exception(cluster.Step)!.Message, StringComparison.Ordinal);
+        Assert.IsType<GroupLinkException>(SimulatedCluster.Root(cluster.Failure(0)!));
+        Assert.IsType<GroupLinkException>(SimulatedCluster.Root(cluster.Programs[0].Circuit.Fault!));
+        Assert.Equal((1, (int?)null), Assert.IsType<GroupFailedException>(cluster.Control.Failure) is var e ? (e.Group, e.Peer) : default);
+    }
+
+    /// <summary>What is told of an abort is what failed the circuit first.</summary>
+    [Fact]
+    public void AnAbortAfterAnErrorOfItsOwn_TellsThatError()
+    {
+        using var cluster = Cluster("0|1", null, new ControlWiring());
+        var circuit = cluster.Programs[0].Circuit;
+        Exception? said = null;
+        circuit.Aborted = e => said = e;
+        var own = Assert.Throws<InvalidOperationException>(() => circuit.RunTick(new TickGo(9, 0, default)));
+        circuit.Abort(Link(1));
+        Assert.Same(own, said);
+        Assert.Same(own, circuit.Fault);
+
+        // The control side has not heard, and says go: the tick never begins, and what the group gives as the reason is the same.
+        Assert.Contains("told to run tick 9", Record.Exception(cluster.Step)!.Message, StringComparison.Ordinal);
+        Assert.Same(own, cluster.Failure(0));
+    }
+
+    /// <summary>The end of a cluster that was replaced cuts nothing of the next one's.</summary>
+    [Fact]
+    public void ACrashOfAnEarlierLife_LeavesTheConnectionsAlone()
+    {
+        using var tcp = new TcpNetwork(2) { Relayed = [(0, 1)] };
+        using var old = Cluster("0|1", tcp, new ControlWiring());
+        using var cluster = Cluster("0|1", tcp, new ControlWiring());
+        Tick(cluster);
+        old.Crash(1);
+        Tick(cluster);
+        Assert.All(cluster.Programs, p => Assert.Null(p.Circuit.Fault));
     }
 }

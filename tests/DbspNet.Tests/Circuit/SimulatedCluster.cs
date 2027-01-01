@@ -740,7 +740,7 @@ internal sealed class SimulatedCluster : IDisposable
 
         var dead = new GroupCrashedException(group);
         Died(group, dead); // first: a dead process does not say that its links broke
-        Tcp.CutAll(group);
+        Tcp.CutAll(group, Incarnation);
         return dead;
     }
 

@@ -476,12 +476,15 @@ internal sealed class ClusterControl : IDisposable
 
     private void Hear(int group, in GroupHealth health)
     {
-        if (health.Fault is { } fault)
+        var disk = health.Disk is { } oldest && oldest.Seconds >= _times.Disk.TotalSeconds ? oldest : null;
+
+        // A disk is a reason of the group's own; that a link broke is none, and could be judged at once.
+        if (health.Fault is { } fault && (disk is null || Root(fault) is not GroupLinkException))
         {
             Blame(group, fault);
         }
 
-        if (health.Disk is { } disk && disk.Seconds >= _times.Disk.TotalSeconds)
+        if (disk is not null)
         {
             Fail(new GroupFailedException(group, new IOException(
                 string.Create(CultureInfo.InvariantCulture, $"its disk has not answered for {disk.Seconds:F0} s ({disk.What})"))));
