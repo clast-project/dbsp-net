@@ -394,6 +394,11 @@ public class ClusterInboxTests(ITestOutputHelper output)
         ports.All[0].Send(1, Rows(4, 5, 6), 3);
         Array.ForEach(ports.All, p => p.Complete());
         ports.All[1].Await();
+        lock (ports.Groups[1].Gate)
+        {
+            // The receive thread has let go of the last frame: it does so after it wakes the worker, still under the gate.
+        }
+
         using (var file = File.Open(Assert.Single(Files(ports)), FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
         {
             var bytes = new byte[file.Length];

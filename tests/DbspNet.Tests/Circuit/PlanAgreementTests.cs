@@ -383,20 +383,19 @@ public class PlanAgreementTests
         var directory = Directory.CreateTempSubdirectory("dbspnet-modules-").FullName;
         try
         {
-            string Sql(string from) => Path.Combine(from, "DbspNet.Sql.dll");
-            File.Copy(Sql(AppContext.BaseDirectory), Sql(directory));
+            var (other, sql) = (Path.Combine(directory, "Other.dll"), Path.Combine(directory, "DbspNet.Sql.dll"));
+            File.Copy(typeof(SqlProgram).Assembly.Location, other);
             File.WriteAllText(Path.Combine(directory, "native.dll"), "no module");
             var facts = ClusterBuild.Facts(directory: directory);
-            Assert.Contains(new PlanFact("module", "DbspNet.Sql.dll", $"{typeof(SqlProgram).Module.ModuleVersionId}"), facts);
+            Assert.Contains(new PlanFact("module", "Other.dll", $"{typeof(SqlProgram).Module.ModuleVersionId}"), facts);
             Assert.DoesNotContain(facts, f => f.Item == "native.dll");
-            File.Copy(typeof(BlockCache).Assembly.Location, Sql(directory), overwrite: true);
-            Assert.StartsWith("module DbspNet.Sql.dll: ", PlanSignature.Difference([new(0, facts), new(1, ClusterBuild.Facts(directory: directory))]), StringComparison.Ordinal);
+            File.Copy(typeof(BlockCache).Assembly.Location, other, overwrite: true);
+            Assert.StartsWith("module Other.dll: ", PlanSignature.Difference([new(0, facts), new(1, ClusterBuild.Facts(directory: directory))]), StringComparison.Ordinal);
 
-            // A file that was replaced after the process started says nothing of what runs, and the other way round.
-            File.Copy(typeof(BlockCache).Assembly.Location, Path.Combine(directory, "DbspNet.Core.dll"));
-            var replaced = ClusterBuild.Facts(directory: directory);
-            Assert.Contains(new PlanFact("loaded module", "DbspNet.Core.dll", $"{typeof(ParallelCircuit).Module.ModuleVersionId}"), replaced);
-            Assert.Contains(new PlanFact("module", "DbspNet.Core.dll", $"{typeof(BlockCache).Module.ModuleVersionId}"), replaced);
+            // What is loaded counts, for the engine and for what it uses, also if the file was replaced since.
+            Assert.Contains(new PlanFact("module", "DbspNet.Core.dll", $"{typeof(ParallelCircuit).Module.ModuleVersionId}"), facts); // though it is not there
+            File.Copy(typeof(BlockCache).Assembly.Location, sql);
+            Assert.Contains(new PlanFact("module", "DbspNet.Sql.dll", $"{typeof(SqlProgram).Module.ModuleVersionId}"), ClusterBuild.Facts(directory: directory));
             Assert.Contains(ClusterBuild.Facts(), f => f is { Section: "module", Item: "Apache.Arrow.dll" });
         }
         finally
@@ -517,35 +516,74 @@ public class PlanAgreementTests
         [
             "IncrementalLeftJoinOp`5.CrossProductGuardRows", "FlatAggregateMode.ForceEagerRebuild", "StarLeftJoinOp.DirectoryCap", "SpineAggregateProbeMode.ForcePointProbe",
             "SpineJoinProbeMode.ForcePointProbe", "BlockedGroups.StreamGiantGroups", "BlockedIndexedTrace.GiantGroupEntries", "BlockedIndexedTrace.CopyMerges",
-            "BlockedIndexedTrace.ValueHashMerges", "ExecutionShape.DefaultExchanges", "StepFaults.Hook", "HangWatch.*", "ExchangeBuckets.GroupedSplits",
-            "BuiltinScalarFunctions.FusedConcatWs", "BuiltinScalarFunctions.FusedMd5Concat",
+            "BlockedIndexedTrace.ValueHashMerges", "ExecutionShape.DefaultExchanges", "StepFaults.Hook",
+            "HangWatch: SliceMs Now StallTimeoutOverride Looks Detected BetweenPasses Dumping Aggregating", "ExchangeBuckets.GroupedSplits", "BuiltinScalarFunctions.FusedConcatWs",
+            "BuiltinScalarFunctions.FusedMd5Concat",
         ],
-        ["the settings, of which those that matter are compared (ClusterBuild)"] = ["DbspNetSettings._current", "DbspNetSettings.Known"],
+        ["the settings, of which those that matter are compared (ClusterBuild)"] =
+        [
+            "DbspNetSettings._current", "DbspNetSettings.Known", "DbspNetSettings: Gate",
+        ],
         ["filled once, the same in every process, or a cache of what can be made again"] =
         [
-            "StateFootprint.*", "StreamRelease.FieldCache", "StreamRelease.MayHold", "StreamRelease.FreeNamespaces", "StreamRelease.AssemblySees", "SideView.None",
-            "PlanFingerprint.Properties", "Lexer.*", "SqlPatternMatch.*", "ScalarFunctionRegistry.ByName", "ExchangeFormats.Factory", "TraceBlockFormats.Factory",
-            "TypedRowEmitter.*", "CodecInterning.*", "ZSetBuilder`2.s_pending", "ExchangeCapture.CellWriter", "ExchangeCensus.CellBytes",
+            "StateFootprint: Pushers Skip TopFields EntriesProperty", "StreamRelease.FieldCache", "StreamRelease.MayHold", "StreamRelease.FreeNamespaces", "StreamRelease.AssemblySees",
+            "SideView.None", "PlanFingerprint.Properties", "Lexer: Keywords KeywordKinds", "SqlPatternMatch: Cache PosixCache", "ScalarFunctionRegistry.ByName",
+            "ExchangeFormats.Factory", "TraceBlockFormats.Factory", "TypedRowEmitter: _cache _module _defineLock _defined _definedNames", "CodecInterning: Rows Indexed Formats",
+            "ZSetBuilder`2.s_pending", "ExchangeCapture.CellWriter", "ExchangeCensus.CellBytes", "EmittedEqualityCodec: Instance _module",
         ],
         ["a number, or what a test or a diagnostic counts and nothing decides by"] =
         [
-            "SpineBatchId._next", "IntegrateOp`1.*", "PartitionedWindowAggregateLoadProfile.*", "SnapshotRestoreProfile.*", "DeltaSpill.*", "ChunkBudget.*",
+            "SpineBatchId._next", "IntegrateOp`1: SpilledDeltas SpilledDeltaRows", "PartitionedWindowAggregateLoadProfile: _deserializeMs _rebuildMs _count",
+            "SnapshotRestoreProfile: Enabled ReadMs DecodeMs ExtractMs ExtractStringMs MaterializeMs IndexMs IntegrateMs RebuildMs Files Rows Bytes Columns StringColumns",
+            "DeltaSpill: BlockedBuilds BlockedRows BlockedGroupBuilds BlockedGroupEntries Adopted AdoptedRows Unioned", "ChunkBudget: ByteFreezes ByteFreezeEntries",
             "BlockedGroups.StreamedGroups", "BlockedIndexedTrace.StreamedRuns", "BlockedIndexedTrace.GiantMerges", "BlockedIndexedTrace.GiantFallbacks",
-            "BlockedIndexedTrace.CopiedHashes", "BlockedIndexedTrace.SummedHashes", "BlockedIndexedTrace.ValueHashMerged", "BlockTraceProfile.*", "StepSpillProfile.*",
-            "ColdStats.*", "TraceAccessProfile.*", "AllocCensus.*", "ExchangeCapture.Files", "ExchangeCensus._circuits", "ExchangeCensus._headerWritten", "ExchangeCensus.Active",
-            "ExchangeCensus._exitHooked", "GcSurvival.*", "ParallelCircuit.s_abandonedAlive", "RootCircuit.AfterOperatorStep", "StepProfiler.*", "StreamRelease.ReleasedInFirstTick",
+            "BlockedIndexedTrace.CopiedHashes", "BlockedIndexedTrace.SummedHashes", "BlockedIndexedTrace.ValueHashMerged",
+            "BlockTraceProfile: _freezeTicks _freezeEntries _freezes _mergeTicks _mergeEntries _merges _probeTicks _probes _encodeTicks _blocks Sections SectionBytes",
+            "StepSpillProfile: Names Ticks Bytes Calls RowsDecoded Enumerations OpBytes OpCalls OpRowsDecoded",
+            "ColdStats: _resolves _resolvedPresent _promotions _promotedGroups _readTicks _promoteTicks _rowResolves _rowResolvedPresent", "TraceAccessProfile: Counting Counters Table",
+            "AllocCensus: Gate Logs MarkerList PhaseList CounterSets Batch", "ExchangeCapture.Files", "ExchangeCensus._circuits", "ExchangeCensus._headerWritten",
+            "ExchangeCensus.Active", "ExchangeCensus._exitHooked", "GcSurvival: Gate Names _entries _count _totals _sentinel _gcsSeen HistoryList", "ParallelCircuit.s_abandonedAlive",
+            "RootCircuit.AfterOperatorStep", "StepProfiler: _stepTicks _splitTicks _waitTicks _gatherTicks _splitRows _gatherRows Enabled Steps", "StreamRelease.ReleasedInFirstTick",
             "StreamRelease.OpaqueOperators", "StreamRelease.Released", "StreamRelease.PlanTime", "RankTopKMode.Rewritten", "RankTopKMode.CtesInlined", "HotKeySplitMode.Built",
-            "RangeRankMode.Built", "StarJoinMode.Built", "PlanToCircuit.*",
+            "RangeRankMode.Built", "StarJoinMode.Built", "PlanToCircuit: LastProgramTypedTally s_noValue MemoHits MemoMisses s_unitKey", "StateAttribution: Captures",
+            "ExchangeCapture: Gate", "ExchangeCensus: Gate",
         ],
         ["this process's own memory and files: when it freezes, spills, releases or reads back, which changes no row"] =
         [
-            "MemoryPressure.*", "PressureRelief.*", "BlockAccess.*", "OrderedPartitionStore.*", "SpillSettings._stepSpillOverridden", "SpillSettings._spillSuppressedEver",
-            "SpillDirectory.*", "MemoryBudget.Raised", "StreamRelease.Enabled", "BlockCache.*", "LazyTraceBlock.*", "RunSpiller.*", "LocalReadHandles.*", "LocalFileFaults.Mutating",
-            "RunFile.*", "RunStreamWriter.*", "StreamedRunFile.*", "BlockCompression.ZstdLevel",
+            "MemoryPressure: _level _epoch _overridden Changes PeakUsedBytes LastUsedBytes Changed Samples SentinelFactory _lastAvailable",
+            "PressureRelief: Pushes PushedEntries WaitChecks", "BlockAccess: Epoch Phase Stacks AlignSpans Evicting _spiller", "OrderedPartitionStore: Live WriteBackDrops NoKey",
+            "SpillSettings._stepSpillOverridden", "SpillSettings._spillSuppressedEver", "SpillDirectory: _registered Deleting", "MemoryBudget.Raised", "StreamRelease.Enabled",
+            "BlockCache: Gate Ring _hand _bytes _budget Evictions Admissions _mergeFaults _mergeFaultBytes _faults _faultBytes _openTicks _readTicks _adoptTicks _hashBlocks _hashEntries _hashTicks _parseTicks _copyTicks Dropped",
+            "LazyTraceBlock: _largeLoads _largeLoadBytes", "RunSpiller: Runs Bytes LiveFiles LiveFileBytes PeakFileBytes DeletedOnRelease DeletedBySweep",
+            "LocalReadHandles: Gate Open Lru", "LocalFileFaults.Mutating", "RunFile: MaxSpanBlockBytes MaxSpanBlockEntries FingerprintRow",
+            "RunStreamWriter: MaxInFlight MaxInFlightBytes", "StreamedRunFile: PeakHeldBytes ChainBytes", "BlockCompression.ZstdLevel", "SpillContext: Digests",
+            "CgroupMemory: ProcessDirectory Warning", "IndexedZSet`3: ColdTable", "ZSetBuilder`2: s_refused", "MemoryBudgetReport: Fallback FallbackGate",
+            "BlockedTraceCheckpoint: LastBlockSet",
         ],
-        ["whether anything was ever restored, which a group refuses, or is held cold: a shortcut past a look-up"] = ["CheckpointTracking._anyRestored", "IndexedZSet`3._anyCold"],
-        ["checkpoints, which a group refuses"] = ["CheckpointCleanup.Pending", "CheckpointGcMode.*", "Snapshot.*", "SnapshotNames.Local", "RunCheckpoint.Verify", "RunColdGroups.*"],
+        ["whether anything was ever restored, which a group refuses, or is held cold: a shortcut past a look-up"] =
+        [
+            "CheckpointTracking._anyRestored", "IndexedZSet`3._anyCold",
+        ],
+        ["checkpoints, which a group refuses"] =
+        [
+            "CheckpointCleanup.Pending", "CheckpointGcMode: Gate _depth _saved LastRestoreCollectMs",
+            "Snapshot: Durable ProfileLoad ProfileSave SaveProfile RestoreProfile RestoreAlloc DefaultRestoreParallelism _lastLoadProfile", "SnapshotNames.Local", "RunCheckpoint.Verify",
+            "RunColdGroups: _giantWaitTicks _giantWaits", "CheckpointTracking: Traces RestoredChains", "EngineStamp: Built", "SnapshotNames: Others",
+            "RunCheckpoint: Jobs CompactionSlots", "RunPins: Pins",
+        ],
+        ["made once, and never changed after that, though its type would let it"] =
+        [
+            "BlockedIndexedTrace: NoValue", "DbspNetSettings: Registry RemovedSettings", "IndexedZSet`3: Empty", "SqlComparer`1: Default", "ZSet`2: Empty", "DoorKind: Data Control",
+            "ClusterWatch: None", "ControlJson: s_defaultOptions Default", "ExchangePayload: Nothing", "Resolver: NoColumns EmptyCteScope", "Schema: Empty",
+            "BuiltinScalarFunctions: NullObject", "DecimalRuntime: DoublePowersOfTen SinglePowersOfTen Pow10", "ExpressionCompiler: NullObject", "StrptimeFunction: Formats",
+            "CompileOptions: Default", "CompileSettings: Switches", "ErrorView: Schema", "IngestValidation: Pow10", "SentinelPlan: Instance", "EngineStamp: EngineAssemblies",
+            "ParallelSnapshotManifest: JsonOptions", "SnapshotManifest: JsonOptions", "TickJournal: Json", "WalManifest: JsonOptions", "ExchangeRowFormat: EmptyRow",
+            "OutputRowIndex: AddressSchema",
+        ],
     };
+
+    // Classes of .NET that do not change once they are made.
+    private static readonly string[] Fixed = ["Frozen", "Immutable", "Regex", "CultureInfo", "UTF8Encoding", "Encoding", "Comparer`", "EqualityComparer`", "StringComparer", "Version"];
 
     /// <summary>A static that is no constant is one that the groups of a simulated cluster share, and real processes do not. Whoever adds one says here why that changes nothing, or has it compared.</summary>
     [Fact]
@@ -558,17 +596,39 @@ public class PlanAgreementTests
             .Where(f => !f.IsLiteral && !f.IsDefined(typeof(ThreadStaticAttribute)) && (!f.IsInitOnly || Holds(f.FieldType)))
             .Select(f => f.Name is ['<', .. var property, '>', 'k', '_', '_', 'B', 'a', 'c', 'k', 'i', 'n', 'g', 'F', 'i', 'e', 'l', 'd'] ? $"{f.DeclaringType!.Name}.{property}" : Name(f))
             .Distinct().ToList();
-        static string All(string field) => field[..field.LastIndexOf('.')] + ".*";
-        var exempt = ProcessWide.Values.SelectMany(e => e).ToList();
-        var known = CompileSettings.Switches.SelectMany(s => s.Fields).Concat(exempt).ToHashSet();
-        var open = fields.Where(f => !known.Contains(f) && !known.Contains(All(f))).ToList();
+        var exempt = ProcessWide.Values.SelectMany(e => e).SelectMany(Each).ToList();
+        var known = CompileSettings.Switches.SelectMany(s => s.Fields).Concat(exempt).Concat(Exempt.Values.SelectMany(e => e)).ToHashSet();
+        var open = fields.Where(f => !known.Contains(f)).ToList();
         Assert.True(open.Count == 0, "not said of: " + string.Join("\n", open));
-        Assert.Equal([], exempt.Except(fields).Except(fields.Select(All))); // and none that is gone
+        Assert.Equal([], exempt.Except(fields)); // and none that is gone
         Assert.Equal(exempt.Count, exempt.Distinct().Count());
 
-        // What a static that never changes itself can collect.
-        static bool Holds(Type t) => t.IsGenericType && !t.IsValueType && t.Namespace?.StartsWith("System.Collections", StringComparison.Ordinal) == true
-            && !t.IsInterface && !t.Name.StartsWith("Frozen", StringComparison.Ordinal) && !t.Name.StartsWith("Immutable", StringComparison.Ordinal);
+        // "Type: field field", or "Type.field".
+        static IEnumerable<string> Each(string entry) => entry.Split(": ") is [var type, var names] ? names.Split(' ').Select(n => $"{type}.{n}") : [entry];
+
+        // Whether a static that never changes itself can hold what does: unless its type says otherwise, all the way down.
+        static bool Holds(Type type)
+        {
+            var seen = new HashSet<Type>();
+            return Changes(type);
+
+            bool Changes(Type t) =>
+                !t.IsPrimitive && !t.IsEnum && !t.IsPointer && !t.IsFunctionPointer && !t.IsGenericParameter && t != typeof(string) && seen.Add(t)
+                && !typeof(Delegate).IsAssignableFrom(t) && !typeof(MemberInfo).IsAssignableFrom(t)
+                && (t.IsArray || t.IsInterface || t == typeof(object)
+                    || (t.Namespace?.StartsWith("System", StringComparison.Ordinal) == true
+                        ? !t.IsValueType && !Fixed.Any(f => t.Name.StartsWith(f, StringComparison.Ordinal))
+                        : Chain(t).SelectMany(c => c.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                            .Any(f => (!t.IsValueType && !f.IsInitOnly) || Changes(f.FieldType))));
+
+            static IEnumerable<Type> Chain(Type? t)
+            {
+                for (; t is not null && t != typeof(object) && t != typeof(ValueType); t = t.BaseType)
+                {
+                    yield return t;
+                }
+            }
+        }
     }
 
     /// <summary>Each switch, set to another value than the one in force, is the difference that is named.</summary>

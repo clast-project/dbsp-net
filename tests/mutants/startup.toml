@@ -234,10 +234,10 @@ expect  = "killed"
 timeout = 90
 
 [[mutant]]
-id      = "range-rank-seed-of-the-process"
+id      = "range-rank-sample-of-the-process"
 file    = "src/DbspNet.Core/Operators/Stateful/RangeRankOp.cs"
-find    = '''new Random(unchecked((StableHash.Of(_rowsAtSplit) * 31) + _worker))'''
-replace = '''new Random(HashCode.Combine(_worker, _rowsAtSplit))'''
+find    = '''unchecked((uint)row.GetHashCode())'''
+replace = '''unchecked((uint)HashCode.Combine(row))'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RangeRankTests."
 expect  = "killed"
 timeout = 90
@@ -291,9 +291,8 @@ timeout = 90
 [[mutant]]
 id      = "build-loaded-code-uncompared"
 file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
-find    = '''            .. Loaded(),
-'''
-replace = ''''''
+find    = '''(all.ContainsKey(name) || always.Contains(assembly))'''
+replace = '''(all.ContainsKey(name) && !always.Contains(assembly))'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
 expect  = "killed"
 timeout = 90
@@ -304,5 +303,51 @@ file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
 find    = '''if (groups.Count == 0)'''
 replace = '''if (groups.Count < 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "build-loaded-dependency-as-its-file"
+file    = "src/DbspNet.Core/Circuit/ClusterBuild.cs"
+find    = '''(all.ContainsKey(name) || always.Contains(assembly))'''
+replace = '''always.Contains(assembly)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "range-rank-sample-by-order"
+file    = "src/DbspNet.Core/Operators/Stateful/RangeRankOp.cs"
+find    = '''unchecked((uint)row.GetHashCode())'''
+replace = '''(uint)seen'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.RangeRankTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "agent-compiled-but-not-stopped"
+file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
+find    = '''                circuit.Abort(stopped);
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "agent-compiles-for-another-group"
+file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
+find    = '''if (circuit.Shape.Group != start.Group)'''
+replace = '''if (circuit.Shape.Group > start.Group)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
+expect  = "killed"
+timeout = 90
+
+[[mutant]]
+id      = "client-speaks-for-another-group"
+file    = "src/DbspNet.Core/Circuit/TcpControl.cs"
+find    = '''s.Group == group ? s :'''
+replace = '''s.Group <= group ? s :'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterStartUpTests."
 expect  = "killed"
 timeout = 90

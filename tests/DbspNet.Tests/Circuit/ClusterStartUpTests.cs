@@ -61,10 +61,23 @@ public class ClusterStartUpTests
 
             _server = new TcpControlServer(groups, 1, TcpNetwork.Secret, times);
             Clients = [.. Agents.Select((_, g) => new TcpControlClient(g, 1, TcpNetwork.Secret, times))];
-            var accepts = new Thread(() => _server.Accept(HangGuard.Timeout));
+            Exception? refused = null;
+            var accepts = new Thread(() => refused = Record.Exception(() => _server.Accept(HangGuard.Timeout)));
             accepts.Start();
-            Array.ForEach(Clients, c => c.Connect(_server.Address, HangGuard.Timeout));
-            accepts.Join();
+            try
+            {
+                Array.ForEach(Clients, c => c.Connect(_server.Address, HangGuard.Timeout));
+                accepts.Join();
+                Assert.Null(refused);
+            }
+            catch
+            {
+                Array.ForEach(Clients, c => c.Dispose());
+                _server.Dispose(); // ends the accept
+                accepts.Join();
+                Control.Dispose();
+                throw;
+            }
         }
 
         public ClusterControl Control { get; }
@@ -354,6 +367,57 @@ public class ClusterStartUpTests
         Assert.Equal("cleaning up failed", agent.CleanupFailure!.Message);
         Assert.Equal("closed", agent.Failure!.Message);
         Assert.Equal(["built", "planned"], heard.Said); // nobody is there to hear that it failed
+    }
+
+    /// <summary>A group that is stopped while it compiles has a circuit afterwards, and that is stopped too: nothing runs it any more.</summary>
+    [Fact]
+    public void AGroupThatIsStopped_WhileItCompiles_StopsWhatItCompiled()
+    {
+        using var compiling = new ManualResetEventSlim();
+        using var compiles = new ManualResetEventSlim();
+        var placement = new ClusterPlacement([0], [1]);
+        using var program = ClusterTests.Compile(placement.Shape(0, () => new GroupExchanges(placement, 0, new InMemoryNetwork(2).Connect(0))), Count);
+        var heard = new Answers();
+        using var agent = new GroupAgent(new GroupStart
+        {
+            Group = 0,
+            Build = [],
+            Compile = () =>
+            {
+                compiling.Set();
+                Assert.True(compiles.Wait(HangGuard.Timeout));
+                return program.Circuit;
+            },
+        });
+        agent.Start(heard);
+        agent.Compile();
+        Assert.True(compiling.Wait(HangGuard.Timeout));
+        var reason = new IOException("another group failed");
+        agent.Abort(reason);
+        compiles.Set();
+        Assert.True(SpinWait.SpinUntil(() => heard.Said.Contains("failed"), HangGuard.Timeout));
+        Assert.Equal(["built", "failed"], heard.Said);
+        Assert.Same(reason, program.Circuit.Fault);
+        Assert.Same(reason, agent.Failure);
+    }
+
+    /// <summary>The facts do not say whose they are, so whoever sends them checks it: what it compiled, and the connection it speaks over.</summary>
+    [Fact]
+    public void AGroupThatCompiledForAnother_SaysSo()
+    {
+        var placement = new ClusterPlacement([0], [1]);
+        using var program = ClusterTests.Compile(placement.Shape(0, () => new GroupExchanges(placement, 0, new InMemoryNetwork(2).Connect(0))), Count);
+        var heard = new Answers();
+        using var agent = new GroupAgent(new GroupStart { Group = 1, Build = [], Compile = () => program.Circuit });
+        agent.Start(heard);
+        agent.Compile();
+        Assert.True(SpinWait.SpinUntil(() => heard.Said.Contains("failed"), HangGuard.Timeout));
+        Assert.Equal(["built", "failed"], heard.Said);
+        Assert.Contains("group 1 compiled the program for group 0", Assert.IsType<PlanDisagreementException>(agent.Failure).Message, StringComparison.Ordinal);
+
+        using var client = new TcpControlClient(1, 1, TcpNetwork.Secret);
+        Assert.Throws<PlanDisagreementException>(() => client.Built(Of(0)));
+        Assert.Throws<PlanDisagreementException>(() => client.Planned(Of(0), null));
     }
 
     /// <summary>A group that is told of another plan than its own fails before it connects, and says so.</summary>

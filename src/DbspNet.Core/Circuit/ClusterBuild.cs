@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
+using System.Runtime.Loader;
 using DbspNet.Core.Configuration;
 
 namespace DbspNet.Core.Circuit;
@@ -26,21 +27,14 @@ internal static class ClusterBuild
             new("runtime", ".NET", $"{Environment.Version}"),
             new("runtime", "architecture", $"{RuntimeInformation.ProcessArchitecture}"),
             new("runtime", "culture", CultureInfo.CurrentCulture.Name),
-            .. Loaded(),
             .. Modules(directory ?? AppContext.BaseDirectory).Select(m => new PlanFact("module", m.Key, m.Value)),
             .. DbspNetSettings.Registry.Where(s => s.Shared is not null)
                 .Select(s => new PlanFact("setting", s.Name, Convert.ToString(s.Shared!(settings), CultureInfo.InvariantCulture) is { Length: > 0 } v ? v : "unset")),
         ];
     }
 
-    // What runs, for which the file need no longer be the same.
-    private static IEnumerable<PlanFact> Loaded() =>
-        from assembly in (Assembly?[])[typeof(ClusterBuild).Assembly, Assembly.GetEntryAssembly()]
-        where assembly is not null
-        select new PlanFact("loaded module", assembly.GetName().Name + ".dll", $"{assembly.ManifestModule.ModuleVersionId}");
-
-    // Every managed module there, not only the engine's: a row can depend on any. A deterministic build's id is a hash of all that was compiled in. Read from the files, since which of
-    // them are loaded yet differs.
+    // Every managed module there, not only the engine's: a row can depend on any. A deterministic build's id is a hash of all that was compiled in. What is loaded counts as it is loaded,
+    // since its file may have been replaced; the rest as the file is, which is what would be loaded. So processes that have loaded different ones so far can be compared.
     private static SortedDictionary<string, string> Modules(string directory)
     {
         var all = new SortedDictionary<string, string>(StringComparer.Ordinal);
@@ -59,6 +53,15 @@ internal static class ClusterBuild
             catch (BadImageFormatException)
             {
                 // Native code.
+            }
+        }
+
+        Assembly?[] always = [typeof(ClusterBuild).Assembly, Assembly.GetEntryAssembly()]; // also if they came from elsewhere
+        foreach (var assembly in AssemblyLoadContext.GetLoadContext(typeof(ClusterBuild).Assembly)!.Assemblies.Concat(always))
+        {
+            if (assembly is { IsDynamic: false } && assembly.GetName().Name + ".dll" is var name && (all.ContainsKey(name) || always.Contains(assembly)))
+            {
+                all[name] = $"{assembly.ManifestModule.ModuleVersionId}";
             }
         }
 

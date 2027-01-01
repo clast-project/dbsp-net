@@ -468,9 +468,12 @@ internal sealed class TcpControlClient(int group, long incarnation, ReadOnlyMemo
         }
     }
 
-    public void Built(PlanSignature build) => _connection!.Send(new ControlMessage(ControlKind.Built, Facts: build.Facts));
+    public void Built(PlanSignature build) => _connection!.Send(new ControlMessage(ControlKind.Built, Facts: Own(build).Facts));
 
-    public void Planned(PlanSignature plan, IPEndPoint? address) => _connection!.Send(ControlMessage.Planned(plan, address));
+    public void Planned(PlanSignature plan, IPEndPoint? address) => _connection!.Send(ControlMessage.Planned(Own(plan), address));
+
+    // The message does not say whose it is: the connection does.
+    private PlanSignature Own(PlanSignature s) => s.Group == group ? s : throw new PlanDisagreementException($"group {s.Group} speaks over the connection of group {group}");
 
     public void Ready() => _connection!.Send(new ControlMessage(ControlKind.Ready));
 

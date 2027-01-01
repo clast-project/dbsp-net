@@ -130,9 +130,22 @@ internal sealed class GroupAgent : IGroupLink, IDisposable
             _control!.Built(new PlanSignature(start.Group, start.Build));
             Await(() => _compile);
             var circuit = start.Compile();
+            Exception? stopped;
             lock (_going)
             {
                 _circuit = circuit; // from now on a failure goes to it
+                stopped = _stopped; // and one that came before goes here
+            }
+
+            if (stopped is not null)
+            {
+                circuit.Abort(stopped);
+                throw new OperationCanceledException("the group is not to start", stopped);
+            }
+
+            if (circuit.Shape.Group != start.Group)
+            {
+                throw new PlanDisagreementException($"group {start.Group} compiled the program for group {circuit.Shape.Group}"); // no fact that is compared says whose it is
             }
 
             Listen(circuit, _control);
