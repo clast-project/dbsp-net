@@ -265,7 +265,12 @@ internal sealed class TcpNetwork(int groups) : IDisposable
         {
             _listener.Dispose();
             _accepts.Join();
-            Cut();
+            ClusterDoor.CloseAndWake(_low); // the groups' own ends may still be open, and silent
+            if (_high is not null)
+            {
+                ClusterDoor.CloseAndWake(_high);
+            }
+
             Array.ForEach(_open, o => o.Set());
             _pumps.ForEach(p => p.Join());
             _low.Dispose();
