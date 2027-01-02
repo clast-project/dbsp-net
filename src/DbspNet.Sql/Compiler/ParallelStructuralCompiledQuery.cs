@@ -475,6 +475,9 @@ public sealed class ShardedTableInput
     /// <summary>The source a runner is pushing from (see <see cref="TableInput.Source"/>).</summary>
     internal IngestSource? Source { get; set; }
 
+    /// <summary>See <see cref="ShardedInputHandle{TKey,TWeight}.Counts"/>.</summary>
+    internal (long Split, long Kept) Counts => _handle.Counts;
+
     public Schema Schema { get; }
 
     /// <summary>The table's name, as the errors of the input contract report it.</summary>

@@ -21,5 +21,6 @@
     <!-- Benchmarks compare internal ZSetTrace / IndexedZSetTrace against
          the public Spine variants. -->
     <InternalsVisibleTo Include="DbspNet.Benchmarks" />
+    <InternalsVisibleTo Include="DbspNet.Cluster" />
   </ItemGroup>
 </Project>

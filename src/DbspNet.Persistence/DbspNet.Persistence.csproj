@@ -19,6 +19,7 @@
     <InternalsVisibleTo Include="DbspNet.Connectors.EngineeredWood" />
     <!-- The exchange codec benchmark (docs/design-distributed.md, I3.1) encodes captured buckets as blocks and run batches. -->
     <InternalsVisibleTo Include="DbspNet.Benchmarks" />
+    <InternalsVisibleTo Include="DbspNet.Cluster" />
   </ItemGroup>
   <!-- The release stamp (EngineStamp.cs; docs/persistence.md, "Format compatibility"): record in this
        assembly which commit it is built from and whether anything the engine is built from differs from it.

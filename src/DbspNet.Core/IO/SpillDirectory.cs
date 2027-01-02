@@ -18,7 +18,10 @@ internal static class SpillDirectory
     private static int _registered;
 
     /// <summary>Its path. Nothing creates it but the first file.</summary>
-    internal static string Root { get; } = Path.Combine(Parent, Prefix + Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
+    internal static string Root { get; } = Of(Parent, Environment.ProcessId);
+
+    /// <summary>That of another process, whose <c>DBSPNET_BLOCK_SPILL_DIR</c> is <paramref name="parent"/>.</summary>
+    internal static string Of(string parent, int pid) => Path.Combine(parent, Prefix + pid.ToString(CultureInfo.InvariantCulture));
 
     /// <summary>Called with a directory before it is deleted: whoever keeps handles on its files lets go of them.</summary>
     internal static Action<string>? Deleting { get; set; }

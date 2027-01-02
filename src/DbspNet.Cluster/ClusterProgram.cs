@@ -1,0 +1,68 @@
+// Copyright (c) clast-project. All rights reserved.
+// Licensed under the MIT License. See LICENSE in the project root for license information.
+using System.Diagnostics;
+using System.Reflection;
+
+namespace DbspNet.Cluster;
+
+/// <summary>What a host calls first in its <c>Main</c>, so that it can be started again as a process of a cluster.</summary>
+internal static class ClusterProgram
+{
+    /// <summary>Whether the process was started as one of a cluster. If so, it has been one, and <paramref name="exitCode"/> is for <c>Main</c> to return.</summary>
+    internal static bool TryRun(string[] args, ClusterWorkloads workloads, out int exitCode)
+    {
+        switch (args)
+        {
+            case [GroupProcess.Verb]:
+                exitCode = GroupProcess.Run(workloads);
+                return true;
+            case [ClusterGuard.Verb]:
+                exitCode = ClusterGuard.Run();
+                return true;
+            default:
+                exitCode = 0;
+                return false;
+        }
+    }
+
+    // Whoever read it may be gone.
+    internal static void Say(TextWriter to, string line)
+    {
+        try
+        {
+            to.WriteLine(line);
+            to.Flush();
+        }
+        catch (Exception e) when (e is IOException or ObjectDisposedException)
+        {
+        }
+    }
+}
+
+/// <summary>How a process is started: a file, and what comes before the one word that says what it is to be.</summary>
+internal sealed record ClusterCommand(string File, IReadOnlyList<string> Arguments)
+{
+    /// <summary>The running program again: its own executable, or <c>dotnet</c> with its assembly.</summary>
+    internal static ClusterCommand Own
+    {
+        get
+        {
+            var file = Environment.ProcessPath ?? throw new InvalidOperationException("this process has no executable to start again");
+            return Path.GetFileNameWithoutExtension(file).Equals("dotnet", StringComparison.OrdinalIgnoreCase) && Assembly.GetEntryAssembly() is { Location.Length: > 0 } program
+                ? new(file, [program.Location])
+                : new(file, []);
+        }
+    }
+
+    internal ProcessStartInfo StartInfo(string verb)
+    {
+        var start = new ProcessStartInfo(File) { UseShellExecute = false };
+        foreach (var argument in Arguments)
+        {
+            start.ArgumentList.Add(argument);
+        }
+
+        start.ArgumentList.Add(verb);
+        return start;
+    }
+}

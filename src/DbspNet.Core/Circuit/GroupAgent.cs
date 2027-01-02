@@ -68,6 +68,9 @@ internal sealed class GroupAgent : IGroupLink, IDisposable
     /// <summary>What <see cref="GroupStart.GiveUp"/> threw, if it did. To be read once the agent is disposed.</summary>
     internal Exception? CleanupFailure { get; private set; }
 
+    /// <summary>Told whenever the group is stopped from outside, and why: by the control side, which has judged by then who failed, or because that is gone. On the thread that brings it, which must not wait.</summary>
+    internal Action<Exception>? Told { get; init; }
+
     /// <summary>Whether it runs a tick, or is about to.</summary>
     internal bool Busy
     {
@@ -266,6 +269,7 @@ internal sealed class GroupAgent : IGroupLink, IDisposable
         }
 
         circuit?.Abort(reason);
+        Told?.Invoke(reason);
     }
 
     // Under the lock.
