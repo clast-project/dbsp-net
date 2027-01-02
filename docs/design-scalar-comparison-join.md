@@ -1,7 +1,7 @@
 # Design: comparing outer rows with a scalar that moves (#165)
 
-**Status (2027-01-01): decided, A (both, option 1 first). Option 1, the pushdown of outer-only predicates (§8) and, for
-uncorrelated scalars, option 2 (§10, in another form than §7 expected) are built.**
+**Status (2027-01-02): decided, A (both, option 1 first). Option 1, the pushdown of outer-only predicates (§8) and option 2 are
+built: for uncorrelated scalars in another form than §7 expected (§10), for correlated ones as an order within each key (§11).**
 
 ```sql
 SELECT o.id, o.amt FROM o WHERE o.amt * 1000000 > (SELECT SUM(i.qty) FROM i)
@@ -278,7 +278,7 @@ a coarse bucket costs time and never an answer. All numeric and date/time types 
 share more (timestamps within about two minutes) share a bucket.
 
 **Which filters** (`ScalarComparisonOrder`). Every conjunct that reads the scalar compares the same `f` with it by `<`, `<=`, `>`,
-`>=` or `=`, and no other conjunct may raise. Otherwise, and for VARCHAR, INTERVAL, correlated scalars and the spine traces, the
+`>=` or `=`, and no other conjunct may raise. Otherwise, and for VARCHAR, INTERVAL and the spine traces, the
 plan is option 1's. `BETWEEN` two subqueries is two joins: the upper is ordered if the rest of the filter cannot raise, and a
 move of the lower still re-emits its rows.
 
@@ -292,7 +292,7 @@ are stored for that. A row whose `f` raises would be read at every move.
 affected program. The codec orders what it writes by the trace's hash (`CreateOrderedIndexedZSetTraceCodec`), which a re-shard
 needs; placement goes by the row, as before. A codec factory without that method keeps option 1.
 
-**Left open.** Correlated scalars with large groups: 32 bits of hash do not hold a key and an order. Prototyped below (#250).
+**Correlated scalars** need another form, since 32 bits of hash do not hold a key and an order: §11.
 
 **Measured** with `scalarpar scale gt_sum,gt_merge 12 2`, and `SCALAR_ORDER=0` for option 1: i9-12900K, Windows, 1M rows a table, the
 GC settings of §2, one process of 2 runs per arm, so small differences mean nothing. Option 1 → ordered; every view identical.
@@ -309,7 +309,9 @@ GC settings of §2, one process of 2 runs per arm, so small differences mean not
 **The bulk load is the price:** about twice option 1's serial, 1.3-1.8 times at W=12, for sorting the rows by value. In `gt_sum` seven
 moves of the scalar repay it, serial. A scalar that never moves does not.
 
-### Correlated scalars: two prototypes, not built (#250, 2027-01-01)
+### Correlated scalars: two prototypes (#250, 2027-01-01)
+
+The first, *within-key*, is now built (§11). What follows is the comparison that chose it.
 
 **Recommendation: an order within the key, not a wider hash, built before the first release, though it need not be next.** Such a
 query can come at any time, and its author would see only a slow engine. The change affects what a checkpoint holds or how it is
@@ -355,3 +357,51 @@ planted in each prototype were caught. The full suite was not run.
 
 **Not prototyped:** checkpoints, re-shards, spilling, and LATENESS garbage collection. A block read from a file computes the
 row's ordinary hash, so a restore must compute the bucket instead.
+
+## 11. Correlated scalars: an order within each key (2027-01-02, #250)
+
+The outer trace keeps the join's key, and each key's rows are in the order of the buckets of §10 (`ScalarOrder.WithinKey`). The
+filters that qualify, the ranges a move reads and the bucket read at each end are those of §10.
+
+**The trace.** A run in canonical order (design-bounded-memory.md §5.24) already has a key's entries together, by ascending value
+hash, which each block stores. A block format may now name another number to store there (`ITraceBlockFormat.ValueOrder`): here
+the bucket. A freeze of such a trace always sorts. Merges read the stored number, so they keep the order as they are.
+
+**A move** searches each run (`BlockedIndexedTrace.ProbeWithin`): the key's span once, then the start of each range by binary search
+over blocks and within one. A span of up to 8 entries in one block is read whole. Keys that share a hash are mixed in its span, so there
+every entry is tested.
+
+**What still reads the whole key:** a scalar that is an error before or after the move, a comparison whose ranges cannot be told
+(§10), and a trace without blocks.
+
+**Checkpoints and re-shards.** The files have the columns they had; only the order within a key is new. Everything that writes one
+keeps it (`CreateValueOrderedIndexedZSetTraceCodec`), and a block read back computes the bucket from the cells it needs. The operator
+fingerprint refuses an older checkpoint of an affected program. The background compactor does not know the order, so a chain
+written by a trace without blocks is not compacted; it is rewritten whole once it is too long to extend. A codec factory without that
+method keeps option 1.
+
+**Spilling.** A block dropped from memory leaves its buckets there, 4 bytes an entry, so that a move loads only the blocks it reads from.
+A bulk change that arrives in blocks is in the order of its value hashes: it is decoded, 262,144 rows at a time, not adopted.
+
+**Limits.** Rows of one key that share a bucket are decoded in a merge to be told apart, so a large key whose rows nearly all have
+one value merges more slowly. The operator drops no state for LATENESS, as before; the trace's own floors go by key and still work.
+
+**Measured** with `scalarpar scale gt_corr_big 12 3` and `gt_corr_small`, and `SCALAR_ORDER=0` for option 1: machine, rows and GC settings
+of §10, medians of 3 runs in one process per arm. Option 1 → ordered, ms; every view identical, and live state the same.
+
+| | | serial | W=12 |
+|---|---|--:|--:|
+| 4 large groups | 100-row tick | 70 → 0.22 | 21 → 0.51 |
+| | 10k-row tick | 71 → 5.0 | 23 → 2.6 |
+| | bulk | 597 → 768 | 436 → 499 |
+| 200k groups of 5 | 100-row tick | 0.50 → 0.47 | 0.48 → 0.45 |
+| | 10k-row tick | 42 → 44 | 8.6 → 8.9 |
+| | bulk | 2140 → 2423 | 470 → 510 |
+
+**The bulk load is the price** again: serial, 29% more for large groups, which three ticks that move the scalar repay, and 13% more for
+small ones, which have nothing to gain (the prototype measured 7%). Their ticks differ by no more than the runs do.
+
+**Checked.** Each comparison against the raw rows, in groups larger than the search's cutoff, in small runs that merge, with and without
+blocks, serial and at W=3; `scalarpar check`; and the trace's search against a scan of all it was given, with keys that share a hash,
+both ways of merging and a floor. Checkpoints and re-shards go from a trace with or without blocks to either. Mutants
+`within-key-order-*`.
