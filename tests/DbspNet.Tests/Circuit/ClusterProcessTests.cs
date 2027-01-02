@@ -276,6 +276,20 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
         AssertNothingLeft(cluster);
     });
 
+    /// <summary>The groups would read theirs, whatever this one says.</summary>
+    [Fact]
+    public void ATickThatWasNotFixed_IsRefused_AndOneWhoseOutputCannotBeHeardIsNot() => Bounded(() =>
+    {
+        var options = Options("0|1", new ProcessWorkloads.Arguments(Ticks: 1)) with { Heard = (_, _) => throw new IOException("a test's ear") };
+        var loud = options with { Groups = g => options.Groups!(g) with { Environment = new Dictionary<string, string?>(options.Groups(g).Environment!) { ["DBSPNET_SPILL"] = "on", ["DBSPNET_BLOCK_CACHE_MIB"] = "1" } } }; // says so
+        using var cluster = Start(loud);
+        Assert.Throws<ArgumentException>(() => cluster.Tick(cluster.Input.Ticks[0] with { Clock = 1 }));
+        cluster.Tick(cluster.Input.Ticks[0]);
+        var e = Assert.Throws<InvalidOperationException>(cluster.Stop);
+        Assert.EndsWith("a test's ear", e.Message, StringComparison.Ordinal);
+        AssertNothingLeft(cluster);
+    });
+
     // ---- a group that ends ----
 
     public static TheoryData<What, string, int, string> Troubles => new()
@@ -506,7 +520,9 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
             start.Environment[name] = value;
         }
 
-        start.Environment["DBSPNET_BLOCK_SPILL_DIR"] = Path.Combine(_root, "launcher");
+        var own = Path.Combine(_root, "launcher");
+        start.Environment["DBSPNET_BLOCK_SPILL_DIR"] = own;
+        (start.Environment["DBSPNET_SPILL"], start.Environment["DBSPNET_BLOCK_CACHE_MIB"]) = ("on", "1"); // so that it has a directory itself, as soon as it starts
         var said = new System.Collections.Concurrent.BlockingCollection<string>();
         using var launcher = new ChildProcess("launcher", start, said.Add, _ => said.CompleteAdding());
         _processes.Add(launcher.Identity!);
@@ -529,6 +545,7 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
         Assert.Equal(4, _processes.Count); // the launcher, two groups and the guard
         Until(how == "hangs" ? "starts tick 1" : "idle");
         Assert.Equal(2, Directory.GetDirectories(Spills).Length);
+        Assert.Contains(Directory.GetDirectories(own), d => d.EndsWith("-" + launcher.Pid, StringComparison.Ordinal));
         if (how == "hangs")
         {
             Thread.Sleep(500);
@@ -550,6 +567,7 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
         }
 
         AssertNothingLeft(patience: TimeSpan.FromSeconds(30));
+        Assert.Empty(Directory.GetFileSystemEntries(own));
         var took = Stopwatch.GetElapsedTime(began);
         Assert.True(how == "stopped" == took >= Short.Guard, $"{took}"); // it did not wait for what had ended
     });
@@ -614,7 +632,9 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
             Tell(new LauncherLine(LauncherWord.Started, Process: identity, Spill: spill));
         }
 
-        guard.StandardInput.Close(); // the launcher is gone
+        guard.StandardInput.WriteLine("nothing"); // passed over
+        guard.StandardInput.Write("{\"Kind\":\"Sta"); // the launcher is gone, in the middle of a line
+        guard.StandardInput.Close();
         Assert.True(guard.WaitForExit((int)HangGuard.Timeout.TotalMilliseconds));
         Assert.Equal(0, guard.ExitCode);
         Assert.True(own.Ended(HangGuard.Timeout));

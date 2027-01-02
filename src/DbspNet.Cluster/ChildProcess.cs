@@ -55,7 +55,7 @@ internal sealed class ChildProcess : IDisposable
                 }
             }
 
-            heard?.Invoke(line);
+            Pass(line);
         }));
         _threads =
         [
@@ -63,7 +63,7 @@ internal sealed class ChildProcess : IDisposable
             new Thread(() => Hear(_process.StandardOutput, line =>
             {
                 FirstLine.TrySetResult(line);
-                heard?.Invoke(line);
+                Pass(line);
             })),
             new Thread(Tell),
             new Thread(() =>
@@ -76,6 +76,21 @@ internal sealed class ChildProcess : IDisposable
                 ended?.Invoke(this);
             }),
         ];
+        void Pass(string line)
+        {
+            try
+            {
+                if (HearingFailure is null)
+                {
+                    heard?.Invoke(line);
+                }
+            }
+            catch (Exception e)
+            {
+                HearingFailure = e; // and read on, or the process waits for room in the pipe
+            }
+        }
+
         foreach (var thread in _threads)
         {
             (thread.IsBackground, thread.Name) = (true, "DbspCluster-" + name);
@@ -92,6 +107,9 @@ internal sealed class ChildProcess : IDisposable
 
     /// <summary>What it writes first to its standard output.</summary>
     internal TaskCompletionSource<string> FirstLine { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>What whoever was given its lines threw; that one was given no more.</summary>
+    internal Exception? HearingFailure { get; private set; }
 
     /// <summary>Once it has ended.</summary>
     internal int ExitCode { get; private set; }
@@ -202,7 +220,7 @@ internal sealed class ChildProcess : IDisposable
             }
         }
 
-        _process.Dispose();
+        _process.Dispose(); // not the streams of a thread that still reads: closing one waits for that read, and so for whoever holds the other end
     }
 
     public override string ToString() => $"{_name} (process {Pid})";

@@ -33,6 +33,7 @@ internal sealed class GroupProcess : IDisposable
     private readonly Dictionary<string, TickInput> _input;
     private TcpGroupTransport? _transport;
     private ParallelCompiledProgram? _program;
+    private bool _disposed;
 
     private GroupProcess(GroupSpec spec, ClusterWorkloads workloads)
     {
@@ -100,7 +101,16 @@ internal sealed class GroupProcess : IDisposable
 
         client.Dispose(); // as GroupAgent asks: first whatever speaks to it
         agent.Dispose();
-        Dispose();
+        try
+        {
+            Dispose();
+        }
+        catch (Exception e)
+        {
+            ClusterProgram.Say(Console.Error, $"group {group} did not end well: {e}");
+            return Failed;
+        }
+
         if ((agent.Failure ?? agent.CleanupFailure) is { } own)
         {
             ClusterProgram.Say(Console.Error, $"group {group} failed: {own}");
@@ -113,6 +123,12 @@ internal sealed class GroupProcess : IDisposable
     /// <summary>Says goodbye to the other groups.</summary>
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
         _program?.Dispose();
         _transport?.Dispose(); // the circuit has, unless there is none
         (_workload as IDisposable)?.Dispose();

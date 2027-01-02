@@ -82,6 +82,7 @@ public static class ProcessWorkloads
     private sealed class ViewsWorkload(Arguments arguments) : IClusterWorkload, IDisposable
     {
         private IDisposable? _spill;
+        private bool _disposed;
 
         public ClusterInput Fix() => new([.. Enumerable.Range(0, arguments.Ticks).Select(t => new TickInput(
             Version(t), CodecExchangeProgramTests.Clock(t),
@@ -96,7 +97,12 @@ public static class ProcessWorkloads
         public long Read(ParallelCompiledProgram program, TickInput tick, TableVersion table) => Push(
             program, table.Table, [.. CodecExchangeProgramTests.Changes(Tick(tick)).Where(c => c.Table == table.Table).Select(c => (c.Row, c.Insert ? 1L : -1L))]);
 
-        public void Dispose() => _spill?.Dispose();
+        public void Dispose()
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this); // once
+            _disposed = true;
+            _spill?.Dispose();
+        }
     }
 
     private sealed class RandomWorkload(Arguments arguments) : IClusterWorkload

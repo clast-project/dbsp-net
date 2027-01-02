@@ -20,9 +20,10 @@ internal sealed record TickReport(IReadOnlyList<TableCount> Tables, double Inges
     /// something else gives a wrong result, and nobody notices.
     /// </summary>
     /// <param name="groups">By group; null: that one says nothing of its input. All do, or none.</param>
-    internal static string? Difference(IReadOnlyList<TickReport?> groups)
+    /// <param name="named">Whether they were told which input to read. Then none may be silent.</param>
+    internal static string? Difference(IReadOnlyList<TickReport?> groups, bool named)
     {
-        if (groups.All(g => g is null))
+        if (!named && groups.All(g => g is null))
         {
             return null;
         }

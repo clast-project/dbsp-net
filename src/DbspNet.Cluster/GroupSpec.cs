@@ -47,7 +47,7 @@ internal sealed record GroupSpec(
 /// <summary>A line that the launcher sends to a process it started, after the first: to a group, how it is to end; to the guard, what to look after.</summary>
 /// <param name="Kind">What it is.</param>
 /// <param name="Why">Of a failed cluster.</param>
-/// <param name="Process">Of a guard's process,</param>
+/// <param name="Process">To the guard, a group's process, or in its first line the launcher's,</param>
 /// <param name="Spill">and that one's spill directory.</param>
 /// <param name="Grace">The guard's first line: how long it waits once the launcher is gone.</param>
 internal sealed record LauncherLine(LauncherWord Kind, string? Why = null, ProcessIdentity? Process = null, string? Spill = null, TimeSpan? Grace = null)

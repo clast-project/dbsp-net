@@ -177,6 +177,7 @@ internal sealed class ClusterControl : IDisposable
     private readonly AwakeClock _awake;
     private IReadOnlyList<IGroupLink> _links = [];
     private long _tick;
+    private bool _named; // whether it named its input
     private long _round;
     private bool _asked; // and not all have answered
     private int? _suspicion; // the first group that only says that a link of its broke
@@ -409,6 +410,7 @@ internal sealed class ClusterControl : IDisposable
             if (_failure is null)
             {
                 go = new TickGo(++_tick, clock, _combiner!.Last, input);
+                _named = input is not null;
                 _asked = false; // what is still to come of a round of the last tick says nothing of this one
                 Array.ForEach(_members, m => m.Busy = true);
             }
@@ -488,7 +490,7 @@ internal sealed class ClusterControl : IDisposable
             {
                 try
                 {
-                    if (TickReport.Difference([.. _members.Select(m => m.Done.Report)]) is { } difference)
+                    if (TickReport.Difference([.. _members.Select(m => m.Done.Report)], _named) is { } difference)
                     {
                         throw new InvalidDataException($"the groups did not read the same input for tick {_tick}: {difference}");
                     }

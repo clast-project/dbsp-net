@@ -17,7 +17,26 @@ internal static class ClusterOutput
     internal static string ViewPath(string directory, string version, string view, int worker) => Path(directory, version, view, worker, "view");
 
     private static string Path(string directory, string version, string view, int worker, string what) =>
-        System.IO.Path.Combine(directory, Uri.EscapeDataString(version), string.Create(CultureInfo.InvariantCulture, $"{Uri.EscapeDataString(view)}.{worker}.{what}"));
+        System.IO.Path.Combine(directory, Name(version), string.Create(CultureInfo.InvariantCulture, $"{Name(view)}.{worker}.{what}"));
+
+    /// <summary>A file's name for any text: another for each, also where a file system takes upper and lower case for one, and none that means something to a system, such as <c>..</c> or <c>con</c>.</summary>
+    internal static string Name(string text)
+    {
+        var name = new StringBuilder("_");
+        foreach (var b in Encoding.UTF8.GetBytes(text))
+        {
+            if (b is >= (byte)'a' and <= (byte)'z' or >= (byte)'0' and <= (byte)'9' or (byte)'_' or (byte)'-')
+            {
+                name.Append((char)b);
+            }
+            else
+            {
+                name.Append(CultureInfo.InvariantCulture, $"%{b:x2}");
+            }
+        }
+
+        return name.ToString();
+    }
 
     internal static void Write(ParallelCompiledProgram program, TickInput tick, IReadOnlyList<int> workers, string directory)
     {

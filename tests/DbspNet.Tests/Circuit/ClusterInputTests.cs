@@ -13,17 +13,18 @@ public sealed class ClusterInputTests
     [Fact]
     public void GroupsThatReadTheSame_Agree()
     {
-        Assert.Null(TickReport.Difference([null, null]));
-        Assert.Null(TickReport.Difference([Report(), Report()]));
-        Assert.Null(TickReport.Difference([Report(("a", 5, 4, 1), ("b", 2, 2, 2)), Report(("a", 5, 4, 3), ("b", 2, 2, 0))]));
+        Assert.Null(TickReport.Difference([null, null], named: false));
+        Assert.Null(TickReport.Difference([Report(), Report()], named: true));
+        Assert.Null(TickReport.Difference([Report(("a", 5, 4, 1), ("b", 2, 2, 2)), Report(("a", 5, 4, 3), ("b", 2, 2, 0))], named: true));
     }
 
     [Fact]
     public void GroupsThatDoNot_AreTold()
     {
-        static string? Of(TickReport? one, TickReport? two) => TickReport.Difference([one, two]);
+        static string? Of(TickReport? one, TickReport? two) => TickReport.Difference([one, two], named: false);
 
         Assert.Equal("group 1 does not say what it read", Of(Report(), null));
+        Assert.Equal("group 0 does not say what it read", TickReport.Difference([null, null], named: true));
         Assert.Equal("group 0 does not say what it read", Of(null, Report()));
         Assert.Equal("group 0 read the tables [a], and group 1 [b]", Of(Report(("a", 1, 1, 1)), Report(("b", 1, 1, 0))));
         Assert.Equal("table a: group 0 read 5 rows, and group 1 6", Of(Report(("a", 5, 4, 1)), Report(("a", 6, 4, 3))));
@@ -62,6 +63,16 @@ public sealed class ClusterInputTests
     {
         var e = Assert.Throws<ArgumentException>(() => ClusterLauncher.Start(new ClusterOptions { Placement = new ClusterPlacement([[0]]), Workloads = (_, _) => new Twice(), Workload = "" }));
         Assert.StartsWith("two ticks of the input have the version v", e.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>Where a file system takes upper and lower case for one too, and nowhere else than in the directory.</summary>
+    [Fact]
+    public void OutputNames_AreNamesAndDiffer()
+    {
+        string[] texts = ["v", "V", "..", ".", "", "a/b", "a\\b", "a b", "a%20b", "con", "ü", "Ü", "_", "-"];
+        var names = texts.Select(ClusterOutput.Name).ToList();
+        Assert.Equal(texts.Length, names.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        Assert.All(names, n => Assert.Matches("^_[a-z0-9_%-]*$", n));
     }
 
     private sealed class Twice : IClusterWorkload

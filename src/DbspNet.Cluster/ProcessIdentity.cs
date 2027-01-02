@@ -22,9 +22,16 @@ internal sealed record ProcessIdentity(int Pid, string Started)
 
     internal bool Runs => Of(Pid) == this;
 
-    /// <summary>End it, if it is still the one. Returns whether it was.</summary>
+    /// <summary>End it, if it is still the one. Returns whether it was. On Linux and Windows no other process can get the number between the look and the kill. macOS has no such handle on a process: there it
+    /// would have to end, be reaped and have its number come round again in the microseconds between.</summary>
     internal bool Kill()
     {
+        if (OperatingSystem.IsLinux() && PidFdOpen(PidFdOpenNumber, Pid, 0) is var handle and >= 0)
+        {
+            using var held = new Microsoft.Win32.SafeHandles.SafeFileHandle((nint)handle, ownsHandle: true); // whoever had the number when it was opened
+            return Runs && PidFdSendSignal(PidFdSendSignalNumber, (int)handle, 9, 0, 0) == 0;
+        }
+
         try
         {
             using var process = Process.GetProcessById(Pid);
@@ -79,6 +86,16 @@ internal sealed record ProcessIdentity(int Pid, string Started)
 
     [DllImport("libproc", EntryPoint = "proc_pidinfo")]
     private static extern int ProcPidInfo(int pid, int flavor, ulong arg, byte[] buffer, int size);
+
+    // The same numbers on x64 and arm64. A kernel without them (before 5.3) says so, and the number is used.
+    private const long PidFdOpenNumber = 434;
+    private const long PidFdSendSignalNumber = 424;
+
+    [DllImport("libc", EntryPoint = "syscall")]
+    private static extern long PidFdOpen(long number, int pid, uint flags);
+
+    [DllImport("libc", EntryPoint = "syscall")]
+    private static extern long PidFdSendSignal(long number, int handle, int signal, nint info, uint flags);
 
     private static string? Elsewhere(int pid)
     {

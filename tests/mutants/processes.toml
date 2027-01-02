@@ -40,8 +40,8 @@ timeout = 120
 [[mutant]]
 id      = "input-silence-accepted"
 file    = "src/DbspNet.Core/Circuit/TickReport.cs"
-find    = '''if (groups.All(g => g is null))'''
-replace = '''if (groups.Any(g => g is null))'''
+find    = '''if (!named && groups.All(g => g is null))'''
+replace = '''if (!named && groups.Any(g => g is null))'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
 expect  = "killed"
 timeout = 120
@@ -347,8 +347,8 @@ timeout = 120
 [[mutant]]
 id      = "input-difference-ignored"
 file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
-find    = '''_members.Select(m => m.Done.Report)]) is { } difference)'''
-replace = '''_members.Select(m => m.Done.Report)]) is { Length: 0 } difference)'''
+find    = '''_members.Select(m => m.Done.Report)], _named) is { } difference)'''
+replace = '''_members.Select(m => m.Done.Report)], _named) is { Length: 0 } difference)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupThatReadsSomethingElse"
 expect  = "killed"
 timeout = 120
@@ -361,3 +361,67 @@ replace = '''if (!process.Stopped(limit.Left) | g == 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupThatDoesNotEnd"
 expect  = "killed"
 timeout = 60
+
+[[mutant]]
+id      = "input-named-silence-accepted"
+file    = "src/DbspNet.Core/Circuit/TickReport.cs"
+find    = '''if (!named && groups'''
+replace = '''if (groups'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "output-name-keeps-case"
+file    = "src/DbspNet.Cluster/ClusterOutput.cs"
+find    = '''b is >= (byte)'a' and'''
+replace = '''b is >= (byte)'A' and <= (byte)'Z' or >= (byte)'a' and'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "guard-partial-line-is-an-error"
+file    = "src/DbspNet.Cluster/ClusterGuard.cs"
+find    = '''when (e is System.Text.Json.JsonException or InvalidDataException)'''
+replace = '''when (e is InvalidDataException)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheGuard"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "guard-leaves-the-launchers-files"
+file    = "src/DbspNet.Cluster/ClusterGuard.cs"
+find    = '''processes.Add(gone);'''
+replace = '''_ = gone;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheLauncherKilled"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "launcher-runs-a-tick-not-fixed"
+file    = "src/DbspNet.Cluster/ClusterLauncher.cs"
+find    = '''if (!Input.Ticks.Any(t => ReferenceEquals(t, input)))'''
+replace = '''if (Input.Ticks.Count == 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.ATickThatWasNotFixed"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "launcher-hides-what-hearing-threw"
+file    = "src/DbspNet.Cluster/ClusterLauncher.cs"
+find    = '''FirstOrDefault(f => f is not null) is { } hearing'''
+replace = '''FirstOrDefault(f => f is null) is { } hearing'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.ATickThatWasNotFixed"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "group-disposes-twice"
+file    = "src/DbspNet.Cluster/GroupProcess.cs"
+find    = '''        _disposed = true;
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupThatReadsSlowly"
+expect  = "killed"
+timeout = 120

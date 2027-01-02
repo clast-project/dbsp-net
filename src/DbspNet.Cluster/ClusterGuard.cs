@@ -27,14 +27,15 @@ internal static class ClusterGuard
         using var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
         ClusterProgram.Say(Console.Out, Ready);
         var grace = ClusterTimes.Shipped.Guard;
+        (ProcessIdentity Process, string Spill)? launcher = null;
         var processes = new List<(ProcessIdentity Process, string Spill)>();
-        while (input.ReadLine() is { } text)
+        while (Next(input) is { } line)
         {
-            var line = LauncherLine.Parse(text);
             switch (line.Kind)
             {
                 case LauncherWord.Guard:
                     grace = line.Grace ?? grace;
+                    launcher = line is { Process: { } itself, Spill: { } own } ? (itself, own) : null;
                     break;
                 case LauncherWord.Started when line is { Process: { } process, Spill: { } spill }:
                     processes.Add((process, spill));
@@ -42,7 +43,8 @@ internal static class ClusterGuard
                 case LauncherWord.Done:
                     return 0;
                 default:
-                    throw new InvalidDataException($"the launcher does not say {line.Kind} to its guard");
+                    ClusterProgram.Say(Console.Error, $"the launcher does not say {line.Kind} to its guard");
+                    break;
             }
         }
 
@@ -51,6 +53,12 @@ internal static class ClusterGuard
         {
             processes.ForEach(p => p.Process.Kill());
             Gone(processes, TimeSpan.FromSeconds(10));
+        }
+
+        // Never killed: it lives if it has only given up a process that the system does not end.
+        if (launcher is { } gone && Gone([gone], TimeSpan.FromSeconds(1)))
+        {
+            processes.Add(gone);
         }
 
         foreach (var (process, spill) in processes)
@@ -63,6 +71,26 @@ internal static class ClusterGuard
         }
 
         return 0;
+    }
+
+    // Null once the launcher is gone. It may have gone in the middle of a line, and those that it told of before are to be ended all the same: what cannot be read is passed over.
+    private static LauncherLine? Next(StreamReader input)
+    {
+        while (true)
+        {
+            try
+            {
+                return input.ReadLine() is { } text ? LauncherLine.Parse(text) : null;
+            }
+            catch (Exception e) when (e is System.Text.Json.JsonException or InvalidDataException)
+            {
+                ClusterProgram.Say(Console.Error, "the guard was told something that it cannot read");
+            }
+            catch (IOException)
+            {
+                return null;
+            }
+        }
     }
 
     private static bool Gone(List<(ProcessIdentity Process, string Spill)> processes, TimeSpan patience)

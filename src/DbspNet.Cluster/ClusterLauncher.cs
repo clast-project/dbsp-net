@@ -58,7 +58,12 @@ internal sealed class ClusterLauncher : IDisposable
     private ClusterLauncher(ClusterOptions options)
     {
         (_options, _times) = (options, options.Times);
-        Input = options.Workloads(options.Workload, options.Arguments).Fix();
+        var workload = options.Workloads(options.Workload, options.Arguments);
+        using (workload as IDisposable)
+        {
+            Input = workload.Fix();
+        }
+
         if (Input.Ticks.GroupBy(t => t.Version, StringComparer.Ordinal).FirstOrDefault(v => v.Count() > 1) is { } twice)
         {
             throw new ArgumentException($"two ticks of the input have the version {twice.Key}", nameof(options));
@@ -114,7 +119,7 @@ internal sealed class ClusterLauncher : IDisposable
             throw new InvalidOperationException("the cluster has no guard: " + e.Message, e);
         }
 
-        _guard.Say(new LauncherLine(LauncherWord.Guard, Grace: _times.Guard).ToLine());
+        _guard.Say(new LauncherLine(LauncherWord.Guard, Process: ProcessIdentity.Of(Environment.ProcessId), Spill: SpillDirectory.Root, Grace: _times.Guard).ToLine());
         for (var g = 0; g < _options.Placement.Groups; g++)
         {
             StartGroup(g, own);
@@ -175,9 +180,14 @@ internal sealed class ClusterLauncher : IDisposable
             _options.Workload, _options.Arguments, Input, _options.Output is { } output ? Path.GetFullPath(output) : null, _times, Secret).ToLine());
     }
 
-    /// <summary>Have every group read that input, and run a tick over it.</summary>
+    /// <summary>Have every group read that input, and run a tick over it. It is one of <see cref="Input"/>'s: the groups know no other, and would read theirs under its name.</summary>
     internal ClusterTick Tick(TickInput input)
     {
+        if (!Input.Ticks.Any(t => ReferenceEquals(t, input)))
+        {
+            throw new ArgumentException($"the tick {input.Version} is not one of the input that was fixed", nameof(input));
+        }
+
         try
         {
             return _coordinator.Tick(input);
@@ -212,6 +222,11 @@ internal sealed class ClusterLauncher : IDisposable
             if (problems.Count > 0)
             {
                 throw problems[0];
+            }
+
+            if (_groups.Select(g => g.Process.HearingFailure).FirstOrDefault(f => f is not null) is { } hearing)
+            {
+                throw new InvalidOperationException("whoever was given the groups' output failed: " + hearing.Message, hearing);
             }
         }
     }
