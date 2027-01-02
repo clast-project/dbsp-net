@@ -242,7 +242,7 @@ public sealed class ClusterDeltaProgramTests(ITestOutputHelper output) : IDispos
         Assert.Contains("NOW()", Assert.Throws<NotSupportedException>(() => workload.Compile(ExecutionShape.SingleProcess(2), input)).Message, StringComparison.Ordinal);
     }
 
-    /// <summary>A commit that only deletes has the files of the one before, each with a deletion vector: the log does not say how many changes that is.</summary>
+    /// <summary>A commit that only deletes: the files' counts in the log do not say how many rows that is.</summary>
     [Fact]
     public async Task ACommitThatOnlyDeletes_IsReadWithoutACount()
     {

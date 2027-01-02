@@ -76,8 +76,8 @@ internal sealed class DeltaProgramWorkload(DeltaProgramWorkload.Arguments argume
             {
                 var snapshot = await table.GetSnapshotAtVersionAsync(version).ConfigureAwait(false);
                 var now = DeltaRowCounts.Of(snapshot);
-                // With deletion vectors the files' counts are not the rows', and a commit that only deletes changes no file.
-                var counted = before.All(snapshot.ActiveFiles.ContainsKey) && !snapshot.ActiveFiles.Values.Any(f => f.DeletionVector is not null);
+                // A file's key has its deletion vector's id in it, so a version that deletes rows lacks a file of the one before, as one that rewrites files does.
+                var counted = before.All(snapshot.ActiveFiles.ContainsKey);
                 versions.Add(counted ? now - total : null);
                 (before, total) = ([.. snapshot.ActiveFiles.Keys], now);
                 if (version == 0 && now is > 0 and var n)

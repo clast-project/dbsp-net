@@ -193,8 +193,8 @@ timeout = 120
 [[mutant]]
 id      = "cluster-program-deletions-counted"
 file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
-find    = ''' && !snapshot.ActiveFiles.Values.Any(f => f.DeletionVector is not null)'''
-replace = ''''''
+find    = '''var counted = before.All(snapshot.ActiveFiles.ContainsKey);'''
+replace = '''var counted = true;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
 expect  = "killed"
 timeout = 120
