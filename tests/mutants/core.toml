@@ -896,6 +896,14 @@ tests   = "FullyQualifiedName~TemporalFilter"
 expect  = "killed"
 
 [[mutant]]
+id      = "temporal-dead-rows-kept-without-input"
+file    = "src/DbspNet.Core/Operators/Stateful/TemporalFilterOp.cs"
+find    = "if (_dead > _accum.Count - _dead)"
+replace = "if (!delta.IsEmpty && _dead > _accum.Count - _dead)"
+tests   = "FullyQualifiedName~TemporalFilter"
+expect  = "killed"
+
+[[mutant]]
 id      = "temporal-revived-row-still-dead"
 file    = "src/DbspNet.Core/Operators/Stateful/TemporalFilterOp.cs"
 find    = '''

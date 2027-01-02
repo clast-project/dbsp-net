@@ -114,11 +114,12 @@ internal sealed class TemporalFilterOp<TRow> : IOperator, ISnapshotable, IIntros
             {
                 Apply(row, dw.Value, now, ref output);
             }
+        }
 
-            if (_dead > _accum.Count - _dead)
-            {
-                DropDeadRows();
-            }
+        // With or without input: the clock alone can retire the other rows.
+        if (_dead > _accum.Count - _dead)
+        {
+            DropDeadRows();
         }
 
         _output.SetCurrent(output.Build());

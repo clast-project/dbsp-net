@@ -300,6 +300,19 @@ public class TemporalFilterOpTests
         }
     }
 
+    /// <summary>The live rows can leave by the clock alone, with no input, and the deleted rows then outnumber them.</summary>
+    [Fact]
+    public void DeletedRows_AreDroppedWhenTheClockRetiresTheOthers()
+    {
+        var rig = new Rig(Both);
+        var far = Enumerable.Range(0, 10).Select(i => new Row(i, 1_000_000)).ToArray();
+        rig.Step(0, [.. far.Select(r => (r, 1L)), .. far.Select(r => (r with { Time = 0 }, 1L))]);
+        rig.Step(0, [.. far.Select(r => (r, -1L))]);
+        Assert.Equal(20, rig.Op.Memory.Entries); // as many deleted as live: kept
+        Assert.Equal(10, rig.Step(10).Count);
+        Assert.Equal(0, rig.Op.Memory.Entries);
+    }
+
     /// <summary>A delete in an appear-only filter leaves nothing at all once the row has appeared.</summary>
     [Fact]
     public void AnAppearedRowWithNoUpperBound_IsDroppedWhenDeleted()
