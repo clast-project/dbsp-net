@@ -292,7 +292,7 @@ are stored for that. A row whose `f` raises would be read at every move.
 affected program. The codec orders what it writes by the trace's hash (`CreateOrderedIndexedZSetTraceCodec`), which a re-shard
 needs; placement goes by the row, as before. A codec factory without that method keeps option 1.
 
-**Left open.** Correlated scalars with large groups: 32 bits of hash do not hold a key and an order.
+**Left open.** Correlated scalars with large groups: 32 bits of hash do not hold a key and an order. Prototyped below (#250).
 
 **Measured** with `scalarpar scale gt_sum,gt_merge 12 2`, and `SCALAR_ORDER=0` for option 1: i9-12900K, Windows, 1M rows a table, the
 GC settings of §2, one process of 2 runs per arm, so small differences mean nothing. Option 1 → ordered; every view identical.
@@ -308,3 +308,46 @@ GC settings of §2, one process of 2 runs per arm, so small differences mean not
 
 **The bulk load is the price:** about twice option 1's serial, 1.3-1.8 times at W=12, for sorting the rows by value. In `gt_sum` seven
 moves of the scalar repay it, serial. A scalar that never moves does not.
+
+### Correlated scalars: two prototypes, not built (#250, 2027-01-01)
+
+**Recommendation: an order within the key, not a wider hash, and only once someone runs such a query.** Both were put inside
+`FilteredScalarJoinOp`, with the buckets and ranges above, and compared with today's engine:
+
+- *within-key*: merges can already keep a key's rows in the order of the value hash their block stores. The trace stores the
+  bucket there instead, and its freeze always sorts by it. Merges barely change, and no state is added.
+- *wide*: runs sorted by 64 bits, the key's hash above the bucket. The prototype keeps the other 32 bits in an array beside
+  each block, about 4 MiB per 1M rows. In the engine's own hash they would touch every trace.
+
+Medians of 3-5 runs in ms, today → within-key / wide. The machine and GC settings are those of the table above, 1M rows a table,
+every final view identical. W=12 bulk differences under about 10% mean little.
+
+| | | serial | W=12 |
+|---|---|--:|--:|
+| 4 large groups | 100-row tick | 75 → 0.27 / 0.19 | 22 → 0.47 / 0.48 |
+| | 10k-row tick | 74 → 4.7 / 4.1 | 21 → 2.5 / 2.3 |
+| | bulk | 586 → 749 / 779 | 441 → 499 / 497 |
+| 4 large groups, 999 distinct values | 200k-row tick | 271 → 154 / 115 | 105 → 59 / 45 |
+| 1,000 groups of 1,000 | 100-row tick | 2.9 → 0.40 / 0.38 | 1.0 → 0.44 / 0.42 |
+| | bulk | 1028 → 1129 / 1151 | 343 → 386 / 351 |
+| 200k groups of 5, process 1 | 10k-row tick | 40 → 41 / 39 | 8.0 → 8.0 / 7.4 |
+| | bulk | 2159 → 2319 / 2301 | 451 → 459 / 514 |
+| the same, process 2 | 10k-row tick | 40 → 41 / 39 | 8.0 → 8.1 / 7.4 |
+| | bulk | 2080 → 2228 / 2222 | 429 → 457 / 459 |
+| TPC-DS Q1's core, 4 stores | 100-row tick | 25 → 0.45 / 0.44 | 7.2 → 0.56 / 0.58 |
+| | bulk | 1441 → 1523 / 1671 | 422 → 453 / 449 |
+
+- **Small groups** pay about 7% more on a serial bulk load with either, and nothing measurable on ticks. Groups of 30 already
+  gain 10-17% on serial ticks of 100 rows or more (within-key).
+- **Large groups** pay 23-30% more on a serial bulk load (within-key), which two to four ticks that move the scalar repay.
+- **Wide is faster only where much merges:** entries that share a bucket are decoded to be told apart in the within-key order.
+
+**Queries of this form.** TPC-DS Q1 (returns above 1.2 times the store's average), Q30 and Q81 (the state's) and Q6 (the item
+category's). Q1 and the core of Q6 compile to this operator. The row above is Q1's aggregate and comparison without its dimension
+joins, on synthetic data. No workload run here is known to depend on it.
+
+**Checked** as in §3, with `>=`, `<` and `=` added for correlated scalars: serial and at W=1, 2 and 4 against the raw rows, and bugs
+planted in each prototype were caught. The full suite was not run.
+
+**Not prototyped:** checkpoints, re-shards, spilling, and LATENESS garbage collection. A block read from a file computes the
+row's ordinary hash, so a restore must compute the bucket instead.
