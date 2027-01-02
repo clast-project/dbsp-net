@@ -475,6 +475,31 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
         Assert.Contains("range rank", Difference(new(Trouble: new(What.CompilesOtherwise, 1, "compile")), s_plain), StringComparison.Ordinal);
     });
 
+    /// <summary>The workload's code runs after the settings were looked at, in the launcher and in a group. The others would not have what it sets.</summary>
+    [Fact]
+    public void AWorkloadThatSetsTheSettings_IsRefused() => Bounded(() =>
+    {
+        const string Why = "DbspNetSettings were already resolved";
+        var configures = new Dictionary<string, string?> { [ProcessWorkloads.Configures] = "1" };
+        var e = Assert.ThrowsAny<Exception>(() => Start(Options("0|1", new(), of: g => g == 1 ? new GroupOptions(configures) : s_plain)));
+        Assert.Contains("group 1", e.Message, StringComparison.Ordinal);
+        Assert.Contains(Why, Heard(1), StringComparison.Ordinal);
+        Assert.Empty(Directory.GetFileSystemEntries(Spills));
+
+        var start = Own().StartInfo(LauncherProcess.Verb);
+        start.ArgumentList.Add(System.Text.Json.JsonSerializer.Serialize(new LauncherProcess.Plan("0|1", new(Ticks: 1), Short, Spills)));
+        start.Environment[ProcessWorkloads.Configures] = "1"; // and not in its groups', which would refuse in its place
+        var said = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        using var launcher = new ChildProcess("launcher", start, said.Enqueue, ended: null);
+        _processes.Add(launcher.Identity!);
+        launcher.CloseInput(); // one that does start stops at once
+        Assert.True(launcher.Ended(HangGuard.Timeout));
+        var all = string.Join("\n", said);
+        Assert.Contains(Why, all, StringComparison.Ordinal);
+        Assert.DoesNotContain("processes ", all, StringComparison.Ordinal);
+        AssertNothingLeft();
+    });
+
     // This program, but for the id of one of its modules. Returns the test assembly of that copy.
     private string OtherBuild()
     {

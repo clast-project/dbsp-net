@@ -53,7 +53,7 @@ internal sealed class GroupProcess : IDisposable
         try
         {
             var spec = GroupSpec.Parse(input.ReadLine() ?? throw new EndOfStreamException("nothing came on the standard input"));
-            ClusterProgram.RequireSettingsOfTheEnvironment(DbspNetSettings.Configured);
+            ClusterProgram.SettleSettings(); // before any code of the workload runs
             var ending = new Ending(spec);
             new Thread(() => ending.Listen(input)) { IsBackground = true, Name = "DbspCluster-launcher" }.Start();
 

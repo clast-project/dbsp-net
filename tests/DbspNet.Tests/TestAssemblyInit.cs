@@ -15,6 +15,17 @@ internal static class TestAssemblyInit
 #pragma warning restore CA2255
     internal static void Init()
     {
+        // It reads the settings, and one test is about a program in which nothing has before its workload runs.
+        if (Environment.GetEnvironmentVariable(Circuit.ProcessWorkloads.Configures) is null)
+        {
+            SetUp();
+        }
+    }
+
+    // Apart, since compiling this already runs the initializers of the modules it names.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void SetUp()
+    {
         RuntimeHelpers.RunModuleConstructor(typeof(DbspNet.Persistence.Blocks.BlockSchema).Module.ModuleHandle);
 
         // Every parallel SQL circuit's exchanges through the batch codec (docs/design-distributed.md, D14). A process a test

@@ -59,7 +59,7 @@ internal sealed class ClusterLauncher : IDisposable
     private ClusterLauncher(ClusterOptions options)
     {
         (_options, _times) = (options, options.Times);
-        ClusterProgram.RequireSettingsOfTheEnvironment(DbspNetSettings.Configured);
+        ClusterProgram.SettleSettings(); // before any code of the workload runs
         var workload = options.Workloads(options.Workload, options.Arguments);
         using (workload as IDisposable)
         {

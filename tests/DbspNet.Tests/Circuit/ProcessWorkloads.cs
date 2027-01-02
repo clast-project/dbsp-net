@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using DbspNet.Cluster;
 using DbspNet.Core.Circuit;
+using DbspNet.Core.Configuration;
 using DbspNet.Sql.Compiler;
 using DbspNet.Tests.EndToEnd.RandomPrograms;
 using Layout = DbspNet.Tests.Circuit.CodecExchangeProgramTests.Layout;
@@ -52,8 +53,16 @@ public static class ProcessWorkloads
     internal const string Views = "views";
     internal const string Random = "random";
 
+    /// <summary>In the environment of a process whose workload sets the settings in code.</summary>
+    internal const string Configures = "CLUSTER_TEST_CONFIGURES";
+
     internal static IClusterWorkload Make(string name, string arguments)
     {
+        if (Environment.GetEnvironmentVariable(Configures) is not null)
+        {
+            DbspNetSettings.Configure(new DbspNetSettings { SignedInputs = true });
+        }
+
         var parsed = JsonSerializer.Deserialize<Arguments>(arguments)!;
         IClusterWorkload workload = name switch
         {
@@ -265,7 +274,7 @@ internal static class LauncherProcess
             Workload = ProcessWorkloads.Views,
             Arguments = p.Arguments.ToString(),
             Times = p.Times,
-            Groups = _ => new GroupOptions(new Dictionary<string, string?> { ["DBSPNET_BLOCK_SPILL_DIR"] = p.Spills }),
+            Groups = _ => new GroupOptions(new Dictionary<string, string?> { ["DBSPNET_BLOCK_SPILL_DIR"] = p.Spills, [ProcessWorkloads.Configures] = null }),
         });
         Say("processes " + string.Join(" ", cluster.Groups.Append(cluster.Guard).Select(c => c.Pid)));
         foreach (var tick in cluster.Input.Ticks)

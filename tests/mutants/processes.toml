@@ -478,3 +478,12 @@ replace = '''t'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
 expect  = "killed"
 timeout = 120
+
+[[mutant]]
+id      = "settings-not-settled-first"
+file    = "src/DbspNet.Cluster/ClusterProgram.cs"
+find    = '''        DbspNetSettings.Validate();'''
+replace = ''''''
+tests   = "FullyQualifiedName~AWorkloadThatSetsTheSettings_IsRefused"
+expect  = "killed"
+timeout = 120

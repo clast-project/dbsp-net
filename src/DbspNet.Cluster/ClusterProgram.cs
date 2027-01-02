@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Diagnostics;
 using System.Reflection;
+using DbspNet.Core.Configuration;
 
 namespace DbspNet.Cluster;
 
@@ -25,7 +26,16 @@ internal static class ClusterProgram
         }
     }
 
-    /// <summary>The launcher gives a group its settings in its environment, and deletes the group's files where that says they are. So neither can have settings that only its own code knows.</summary>
+    /// <summary>
+    /// The launcher gives a group its settings in its environment, and deletes the group's files where that says they are. So neither can have settings that only its own code knows:
+    /// not by now, and not later, since <see cref="DbspNetSettings.Configure"/> throws once the settings have been read.
+    /// </summary>
+    internal static void SettleSettings()
+    {
+        DbspNetSettings.Validate();
+        RequireSettingsOfTheEnvironment(DbspNetSettings.Configured);
+    }
+
     internal static void RequireSettingsOfTheEnvironment(bool configured)
     {
         if (configured)
