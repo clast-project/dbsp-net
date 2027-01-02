@@ -10,6 +10,12 @@ using DbspNet.Sql.Optimizer;
 using DbspNet.Sql.Parser;
 using DbspNet.Sql.Plan;
 
+// First, since a cluster's launcher starts this program again as each of its processes (TpcdiCluster).
+if (DbspNet.Cluster.ClusterProgram.TryRun(args, DeltaProgramWorkload.Make, out var ofCluster))
+{
+    return ofCluster;
+}
+
 // Nexmark B/ev gate (nightly): `dotnet run -c Release -- bevgate check|write [baseline] [events] [batch] [runs]`
 // Exact per-query W=1 allocation against a pinned baseline; see docs/benchmarks-bev-gate.md.
 if (args.Length > 0 && args[0] == "bevgate")
@@ -30,6 +36,12 @@ if (args.Length > 0 && args[0] == "exchangecodec")
 if (args.Length > 0 && args[0] == "tpcdigate")
 {
     return DbspNet.Benchmarks.TpcdiGate.Run(args);
+}
+
+// TPC-DI on a cluster of processes (docs/design-distributed.md, §6.5): `tpcdicluster <dataRoot> [--batches N] [--delta] [--out file.json] [12 | 1x12 | 2x6 ...]`
+if (args is ["tpcdicluster" or TpcdiCluster.WholeVerb, ..])
+{
+    return TpcdiCluster.Run(args);
 }
 
 // State-representation round 3: deterministic live-bytes / B/ev at W>1.

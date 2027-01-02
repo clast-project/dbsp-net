@@ -20,5 +20,10 @@
     <ProjectReference Include="..\DbspNet.Persistence\DbspNet.Persistence.csproj" />
     <!-- The TPC-DI gate (TpcdiGate) drives the shipped deploy path, DbspNetEngine. -->
     <ProjectReference Include="..\DbspNet.Server\DbspNet.Server.csproj" />
+    <!-- TpcdiCluster runs the same program as a cluster of processes. -->
+    <ProjectReference Include="..\DbspNet.Cluster\DbspNet.Cluster.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="DbspNet.Tests" />
   </ItemGroup>
 </Project>

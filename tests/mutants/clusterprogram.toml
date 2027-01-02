@@ -1,0 +1,255 @@
+# TPC-DI on a cluster of processes (docs/design-distributed.md, §6.5, "TPC-DI on a cluster"): src/DbspNet.Benchmarks/DeltaProgramWorkload.cs, TpcdiCluster.cs, HeldBackCommits.cs, and the digests that add up.
+# tests/DbspNet.Tests/Circuit/ClusterDeltaProgramTests.cs kills them, in seconds.
+
+[[mutant]]
+id      = "cluster-program-counts-not-given"
+file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
+find    = '''BroadcastJoins.WithHints(input.RowCounts!, settings.BroadcastViews)'''
+replace = '''BroadcastJoins.WithHints(new Dictionary<string, long>(), settings.BroadcastViews)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-program-counts-of-last-version"
+file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
+find    = '''if (version == 0 && now is > 0 and var n)'''
+replace = '''if (now is > 0 and var n)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-program-order-of-spec"
+file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
+find    = '''DbspNetSettings.Current.InputsBySize ? InputOrder'''
+replace = '''!DbspNetSettings.Current.InputsBySize ? InputOrder'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-program-stored-not-computed"
+file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
+find    = '''var computed = DbspNetEngine.ComputedViews(_spec);'''
+replace = '''var computed = _spec.Outputs.Select(o => o.View).ToHashSet(StringComparer.Ordinal);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-program-rows-not-per-version"
+file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
+find    = '''versions.Add(counted ? now - total : null)'''
+replace = '''versions.Add(counted ? now : null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-program-refused-row-passes"
+file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
+find    = '''s.Table == table.Table && s.IngestErrors > 0'''
+replace = '''s.Table == table.Table && s.IngestErrors > 1'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-program-clock-accepted"
+file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
+find    = '''if (program!.UsesClock)'''
+replace = '''if (program!.UsesClock && computed.Count == 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-program-weights-ignored"
+file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
+find    = '''digest.Add(batch, [.. rows.Select(r => r.Value.Value)]);'''
+replace = '''digest.Add(batch);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-program-one-worker-digested"
+file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
+find    = '''Parallel.For(0, shards.Count, w =>'''
+replace = '''Parallel.For(0, 1, w =>'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-program-delta-not-read-back"
+file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
+find    = '''views[name] = TpcdiGate.DigestViewAsync(to).GetAwaiter().GetResult();'''
+replace = '''views[name] = TpcdiGate.Sum([]);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-program-batches-unlimited"
+file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
+find    = '''versions.Count < (arguments.Batches ?? int.MaxValue)'''
+replace = '''versions.Count < int.MaxValue'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "digest-columns-without-weight"
+file    = "src/DbspNet.Benchmarks/TpcdiGate.cs"
+find    = '''_columnSums[c] + ((ulong)weight * XxHash64.HashToUInt64(_cell.Written))'''
+replace = '''_columnSums[c] + XxHash64.HashToUInt64(_cell.Written)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "digest-rows-without-weight"
+file    = "src/DbspNet.Benchmarks/TpcdiGate.cs"
+find    = '''Rows += weight;'''
+replace = '''Rows++;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "digest-sum-of-first-part"
+file    = "src/DbspNet.Benchmarks/TpcdiGate.cs"
+find    = '''Add(parts.Select(p => p.Hash))'''
+replace = '''Add(parts.Take(1).Select(p => p.Hash))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-compare-columns-ignored"
+file    = "src/DbspNet.Benchmarks/TpcdiCluster.cs"
+find    = '''&& columns.Count != 0))'''
+replace = '''&& p.Columns.Count != q.Columns.Count))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-compare-first-only-gold"
+file    = "src/DbspNet.Benchmarks/TpcdiCluster.cs"
+find    = '''differences.AddRange(results.SelectMany('''
+replace = '''differences.AddRange(results.Skip(1).SelectMany('''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-compare-other-input"
+file    = "src/DbspNet.Benchmarks/TpcdiCluster.cs"
+find    = '''if (total != digest.RowsByBatch[batch - 1])'''
+replace = '''if (total > digest.RowsByBatch[batch - 1])'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-compare-exit-code"
+file    = "src/DbspNet.Benchmarks/TpcdiCluster.cs"
+find    = '''return differences.Count == 0 ? 0 : 1;'''
+replace = '''return 0;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-layout-workers-not-apart"
+file    = "src/DbspNet.Benchmarks/TpcdiCluster.cs"
+find    = '''Enumerable.Range(g * each, each)'''
+replace = '''Enumerable.Range(g, each)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "held-back-commits-hidden"
+file    = "src/DbspNet.Benchmarks/HeldBackCommits.cs"
+find    = '''foreach (var (path, at) in _held.Where(h => h.Key.StartsWith(prefix, StringComparison.Ordinal)))'''
+replace = '''foreach (var (path, at) in _held.Where(h => h.Key.StartsWith("/" + prefix, StringComparison.Ordinal)))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "held-back-commits-unsorted"
+file    = "src/DbspNet.Benchmarks/HeldBackCommits.cs"
+find    = '''all.OrderBy(f => f.Path, StringComparer.Ordinal)'''
+replace = '''all.OrderByDescending(f => f.Path, StringComparer.Ordinal)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-program-deletions-counted"
+file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
+find    = '''var counted = before.All(snapshot.ActiveFiles.ContainsKey);'''
+replace = '''var counted = true;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-command-no-batches"
+file    = "src/DbspNet.Benchmarks/TpcdiCluster.cs"
+find    = ''' && most > 0'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-whole-outlives-launcher"
+file    = "src/DbspNet.Benchmarks/TpcdiCluster.cs"
+find    = '''        new Thread(EndWithLauncher) { IsBackground = true, Name = "launcher watch" }.Start();
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-compare-columns-in-order"
+file    = "src/DbspNet.Benchmarks/TpcdiCluster.cs"
+find    = '''&& columns.Count != 0)) //'''
+replace = '''&& !p.Columns.SequenceEqual(q.Columns))) //'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-compare-unknown-is-none"
+file    = "src/DbspNet.Benchmarks/TpcdiCluster.cs"
+find    = '''if (version.Rows is not { } rows)'''
+replace = '''if ((long?)(version.Rows ?? 0) is not { } rows)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-program-delta-workers-apart"
+file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
+find    = '''sums.TryGetValue(row, out var sum) ? sum + weight : weight'''
+replace = '''weight'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-program-delta-less-than-nothing"
+file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
+find    = '''return sums.Values.All(w => w.Value >= 0)'''
+replace = '''return sums.Count >= 0'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120

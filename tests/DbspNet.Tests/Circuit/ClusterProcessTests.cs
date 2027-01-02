@@ -386,11 +386,6 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
     [Fact]
     public void AStoppedGroup_IsSilent_AndIsKilled() => Bounded(() =>
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         using var cluster = Start(Options("0|1", new ProcessWorkloads.Arguments(Ticks: 2)));
         cluster.Tick(cluster.Input.Ticks[0]);
         Suspend(cluster.Groups[0].Pid);
@@ -404,11 +399,6 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
     [Fact]
     public void AGroupThatDoesNotEnd_IsNamedByStop() => Bounded(() =>
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         using var cluster = Start(Options("0|1|2", new ProcessWorkloads.Arguments(Ticks: 1), Short with { Stop = TimeSpan.FromSeconds(3) }));
         cluster.Tick(cluster.Input.Ticks[0]);
         Suspend(cluster.Groups[1].Pid);
@@ -419,12 +409,21 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
 
     private static void Suspend(int pid)
     {
-        Assert.False(OperatingSystem.IsWindows());
+        if (OperatingSystem.IsWindows())
+        {
+            using var process = Process.GetProcessById(pid);
+            Assert.Equal(0, NtSuspendProcess(process.SafeHandle));
+            return;
+        }
+
         Assert.Equal(0, Signal(pid, OperatingSystem.IsMacOS() ? 17 : 19)); // SIGSTOP
     }
 
     [DllImport("libc", EntryPoint = "kill")]
     private static extern int Signal(int pid, int signal);
+
+    [DllImport("ntdll", EntryPoint = "NtSuspendProcess")]
+    private static extern int NtSuspendProcess(SafeHandle process);
 
     // ---- one that never starts ----
 
@@ -534,11 +533,6 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
     [InlineData("stopped")]
     public void TheLauncherKilled_LeavesNothing(string how) => Bounded(() =>
     {
-        if (how == "stopped" && OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         Directory.CreateDirectory(Spills);
         var plan = new LauncherProcess.Plan(
             "0|1", new ProcessWorkloads.Arguments(Ticks: 2, Trouble: how == "hangs" ? new(What.Hangs, 1, "step", 1) : null), Short, Spills);
@@ -620,13 +614,10 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
     [Fact]
     public void AProcessWhoseOutputIsHeld_CanBeDisposed() => Bounded(() =>
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         var began = Stopwatch.GetTimestamp();
-        var start = new ProcessStartInfo("/bin/sh") { ArgumentList = { "-c", "sleep 15 & exit 3" }, UseShellExecute = false };
+        var start = OperatingSystem.IsWindows()
+            ? new ProcessStartInfo("cmd.exe", "/c start /b ping -n 16 127.0.0.1 & exit 3") { UseShellExecute = false }
+            : new ProcessStartInfo("/bin/sh") { ArgumentList = { "-c", "sleep 15 & exit 3" }, UseShellExecute = false };
         var child = new ChildProcess("leaves one", start, heard: null, ended: null);
         Assert.True(child.Ended(HangGuard.Timeout));
         Assert.Equal(3, child.ExitCode);

@@ -211,7 +211,7 @@ public static class ArrowExtensions
     }
 
     // Each Arrow column built straight from the rows.
-    private static ArrowDelta AssembleRows(SqlSchema schema, IReadOnlyList<object> rows, long[] weights)
+    internal static ArrowDelta AssembleRows(SqlSchema schema, IReadOnlyList<object> rows, long[] weights)
     {
         var arrays = new IArrowArray[schema.Count];
         for (var c = 0; c < schema.Count; c++)

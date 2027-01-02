@@ -17,7 +17,7 @@ using Xunit;
 
 namespace DbspNet.Tests.Circuit;
 
-public class ClusterTcpTests
+public class ClusterTcpTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     private static ClusterPlacement Placement(string text) => ClusterProgramTests.Placement(text);
 
@@ -317,7 +317,15 @@ public class ClusterTcpTests
         var (sender, thrown, _) = SendThatWaits(network);
         network.Between(0, 1).Cut();
         Assert.True(sender.Join(HangGuard.Timeout));
-        Assert.Equal(1, Assert.IsType<GroupLinkException>(thrown()).Peer);
+        var e = thrown();
+        if (e is null && OperatingSystem.IsWindows())
+        {
+            // There the relay's system still takes what was on its way, so the worker may get its room just before the link is known to be gone. Then the next ones are told.
+            output.WriteLine("the send that waited got its room");
+            Assert.True(SpinWait.SpinUntil(() => (e = Record.Exception(() => Send(network.Ends[0], 1, 100, Frame(100, 10)))) is not null, HangGuard.Timeout));
+        }
+
+        Assert.Equal(1, Assert.IsType<GroupLinkException>(e).Peer);
     }
 
     [Fact]
