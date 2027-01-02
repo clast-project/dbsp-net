@@ -1906,7 +1906,8 @@ public sealed partial class Resolver
                             $"{w.FunctionName.ToUpperInvariant()} OVER takes exactly one argument");
                     }
 
-                    arg = ResolveWithoutOuterReads(w.Arguments[0], baseSchema, outer, "in a window function");
+                    arg = MomentArgument(
+                        kind, ResolveWithoutOuterReads(w.Arguments[0], baseSchema, outer, "in a window function"));
                 }
 
                 var resultType = ComputeAggregateResultType(kind, arg?.Type);
@@ -6087,14 +6088,15 @@ public sealed partial class Resolver
                 $"{call.FunctionName.ToUpperInvariant()} takes exactly 1 argument");
         }
 
-        var value = ResolveAggregateArgument(call.Arguments[0], schema, outer, perRow);
-
-        // A variance or standard deviation sums DOUBLEs (SqlStddevAggregator): a DECIMAL argument
-        // is cast to one, as POWER's and LN's are.
-        return (kind is AggregateKind.VarSamp or AggregateKind.VarPop or AggregateKind.StddevSamp or AggregateKind.StddevPop
-            ? BuiltinScalarFunctions.DecimalAsDouble(value)
-            : value, null, false);
+        return (MomentArgument(kind, ResolveAggregateArgument(call.Arguments[0], schema, outer, perRow)), null, false);
     }
+
+    /// <summary>A variance or standard deviation sums DOUBLEs (SqlStddevAggregator), over groups as over windows: a DECIMAL
+    /// argument is cast to one, as POWER's and LN's are.</summary>
+    private static ResolvedExpression MomentArgument(AggregateKind kind, ResolvedExpression value) =>
+        kind is AggregateKind.VarSamp or AggregateKind.VarPop or AggregateKind.StddevSamp or AggregateKind.StddevPop
+            ? BuiltinScalarFunctions.DecimalAsDouble(value)
+            : value;
 
     /// <summary>
     /// Resolve the value expression and constant fraction of an approximate

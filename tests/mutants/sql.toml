@@ -226,6 +226,18 @@ replace = "? value"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalDoubleFunctionTests"
 expect  = "killed"
 
+# ...in a window, too
+[[mutant]]
+id      = "window-stddev-reads-the-decimal-clr-value"
+file    = "src/DbspNet.Sql/Plan/Resolver.cs"
+find    = '''
+                    arg = MomentArgument(
+                        kind, ResolveWithoutOuterReads(w.Arguments[0], baseSchema, outer, "in a window function"));'''
+replace = '''
+                    arg = ResolveWithoutOuterReads(w.Arguments[0], baseSchema, outer, "in a window function");'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.DecimalDoubleFunctionTests"
+expect  = "killed"
+
 # POWER and SQRT converted a DECIMAL's CLR value to double, which does not compile
 # (Expressions/BuiltinScalarFunctions.cs).
 [[mutant]]
