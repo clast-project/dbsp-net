@@ -44,8 +44,9 @@ internal static class TpcdiCluster
         {
             switch (args[i])
             {
-                case "--batches" when i + 1 < args.Length:
-                    batches = int.Parse(args[++i], CultureInfo.InvariantCulture);
+                case "--batches" when i + 1 < args.Length && int.TryParse(args[i + 1], NumberStyles.None, CultureInfo.InvariantCulture, out var most) && most > 0:
+                    batches = most;
+                    i++;
                     break;
                 case "--out" when i + 1 < args.Length:
                     outPath = args[++i];
@@ -199,6 +200,7 @@ internal static class TpcdiCluster
             start.Environment[name] = value;
         }
 
+        start.RedirectStandardInput = true; // nothing is written to it: its end tells the process that this one is gone
         using var process = Process.Start(start)!;
         process.WaitForExit();
         return process.ExitCode == 0
@@ -208,6 +210,7 @@ internal static class TpcdiCluster
 
     private static int Whole(int workers, string arguments, string output)
     {
+        new Thread(EndWithLauncher) { IsBackground = true, Name = "launcher watch" }.Start();
         using var workload = (DeltaProgramWorkload)DeltaProgramWorkload.Make(DeltaProgramWorkload.Name, arguments);
         var input = workload.Fix();
         using var program = workload.Compile(ExecutionShape.SingleProcess(workers), input);
@@ -235,6 +238,23 @@ internal static class TpcdiCluster
 
         File.WriteAllText(Path.Combine(output, "ticks.json"), JsonSerializer.Serialize(ticks));
         return 0;
+    }
+
+    // It has no guard, as a cluster's processes do. Exit deletes its spill files; if that takes too long it is killed, and the next process that spills there deletes them.
+    private static void EndWithLauncher()
+    {
+        using var input = Console.OpenStandardInput();
+        while (input.ReadByte() >= 0)
+        {
+        }
+
+        new Thread(() =>
+        {
+            Thread.Sleep(TimeSpan.FromSeconds(10));
+            Process.GetCurrentProcess().Kill();
+        }) { IsBackground = true }.Start();
+        Console.Error.WriteLine("tpcdicluster: the launcher is gone");
+        Environment.Exit(1);
     }
 
     private static void Print(Result result)

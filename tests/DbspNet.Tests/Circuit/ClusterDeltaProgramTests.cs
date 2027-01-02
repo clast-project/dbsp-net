@@ -242,6 +242,70 @@ public sealed class ClusterDeltaProgramTests(ITestOutputHelper output) : IDispos
         Assert.Contains("NOW()", Assert.Throws<NotSupportedException>(() => workload.Compile(ExecutionShape.SingleProcess(2), input)).Message, StringComparison.Ordinal);
     }
 
+    /// <summary>A commit that only deletes has the files of the one before, each with a deletion vector: the log does not say how many changes that is.</summary>
+    [Fact]
+    public async Task ACommitThatOnlyDeletes_IsReadWithoutACount()
+    {
+        await SeedAsync(rows: 20);
+        var fact = Path.Combine(Data, "deleted");
+        using (var table = await DeltaTable.CreateAsync(new LocalTableFileSystem(Directory.CreateDirectory(fact).FullName), ArrowSchemaBridge.ToArrow(Fact), enableDeletionVectors: true))
+        {
+            await table.WriteAsync([ArrowTestData.Batch(Fact, [.. Enumerable.Range(0, 20).Select(FactRow)])], DeltaWriteMode.Append, CancellationToken.None);
+            await table.DeleteAsync(batch =>
+            {
+                var mask = new Apache.Arrow.BooleanArray.Builder();
+                var ids = (Apache.Arrow.Int32Array)batch.Column(0);
+                for (var i = 0; i < batch.Length; i++)
+                {
+                    mask.Append(ids.GetValue(i) < 3);
+                }
+
+                return mask.Build();
+            });
+            Assert.Contains(table.CurrentSnapshot.ActiveFiles.Values, f => f.DeletionVector is not null);
+        }
+
+        await File.WriteAllTextAsync(SpecPath, (await File.ReadAllTextAsync(SpecPath)).Replace("staging/fact", "deleted", StringComparison.Ordinal));
+        using var workload = Workload();
+        var input = workload.Fix();
+        var versions = input.Ticks.Where(t => t.Tables[0].Table == "fact").ToList();
+        Assert.Equal([0, 20, null], versions.Select(t => t.Tables[0].Rows)); // it was created without rows
+        using var program = workload.Compile(ExecutionShape.SingleProcess(2), input);
+        Assert.Equal([0, 20, 3], versions.Select(t => workload.Read(program, t, t.Tables[0])));
+    }
+
+    /// <summary>The process of a layout that is no cluster has no guard: it ends when its standard input does, which its launcher holds.</summary>
+    [Fact]
+    public async Task ThePlainProcess_EndsWithItsLauncher()
+    {
+        await SeedAsync(rows: 20);
+        var start = new System.Diagnostics.ProcessStartInfo(CrashHarness.DotnetHost) { UseShellExecute = false };
+        foreach (var argument in (string[])[typeof(TpcdiCluster).Assembly.Location, TpcdiCluster.WholeVerb, "2", new DeltaProgramWorkload.Arguments(SpecPath, Data).ToString(), _root])
+        {
+            start.ArgumentList.Add(argument);
+        }
+
+        var said = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        using var process = new ChildProcess("whole", start, said.Enqueue, ended: null);
+        process.CloseInput();
+        Assert.True(process.Ended(HangGuard.Timeout), "it lives on");
+        Assert.Equal(1, process.ExitCode);
+        Assert.Contains("the launcher is gone", string.Join("\n", said), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-1")]
+    [InlineData("two")]
+    public async Task ANumberOfBatchesThatIsNone_IsAUsageError(string batches)
+    {
+        await SeedAsync(rows: 20);
+        var (exit, said, results) = Command(Baseline([], factRows: 20), ["--batches", batches, "1"]);
+        Assert.Equal(2, exit);
+        Assert.Contains("what is --batches?", said, StringComparison.Ordinal);
+        Assert.Empty(results);
+    }
+
     private string Contents() => string.Join("\n", Directory.EnumerateFiles(Data, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal)
         .Select(f => $"{f} {Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(f)))}"));
 

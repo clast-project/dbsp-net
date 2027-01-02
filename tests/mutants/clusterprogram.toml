@@ -40,8 +40,8 @@ timeout = 120
 [[mutant]]
 id      = "cluster-program-rows-not-per-version"
 file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
-find    = '''ContainsKey) ? now - total : null'''
-replace = '''ContainsKey) ? now : null'''
+find    = '''versions.Add(counted ? now - total : null)'''
+replace = '''versions.Add(counted ? now : null)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
 expect  = "killed"
 timeout = 120
@@ -67,8 +67,8 @@ timeout = 120
 [[mutant]]
 id      = "cluster-program-weights-ignored"
 file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
-find    = '''digest.Add(ArrowExtensions.AssembleRows(view.Schema, [.. rows.Select(r => (object)r.Key)], []).Rows, [.. rows.Select(r => r.Value.Value)]);'''
-replace = '''digest.Add(ArrowExtensions.AssembleRows(view.Schema, [.. rows.Select(r => (object)r.Key)], []).Rows);'''
+find    = '''digest.Add(batch, [.. rows.Select(r => r.Value.Value)]);'''
+replace = '''digest.Add(batch);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
 expect  = "killed"
 timeout = 120
@@ -186,6 +186,34 @@ id      = "held-back-commits-unsorted"
 file    = "src/DbspNet.Benchmarks/HeldBackCommits.cs"
 find    = '''all.OrderBy(f => f.Path, StringComparer.Ordinal)'''
 replace = '''all.OrderByDescending(f => f.Path, StringComparer.Ordinal)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-program-deletions-counted"
+file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
+find    = ''' && !snapshot.ActiveFiles.Values.Any(f => f.DeletionVector is not null)'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-command-no-batches"
+file    = "src/DbspNet.Benchmarks/TpcdiCluster.cs"
+find    = ''' && most > 0'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-whole-outlives-launcher"
+file    = "src/DbspNet.Benchmarks/TpcdiCluster.cs"
+find    = '''        new Thread(EndWithLauncher) { IsBackground = true, Name = "launcher watch" }.Start();
+'''
+replace = ''''''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
 expect  = "killed"
 timeout = 120

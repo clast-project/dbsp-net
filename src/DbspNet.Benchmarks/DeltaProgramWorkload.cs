@@ -76,7 +76,9 @@ internal sealed class DeltaProgramWorkload(DeltaProgramWorkload.Arguments argume
             {
                 var snapshot = await table.GetSnapshotAtVersionAsync(version).ConfigureAwait(false);
                 var now = DeltaRowCounts.Of(snapshot);
-                versions.Add(before.All(snapshot.ActiveFiles.ContainsKey) ? now - total : null);
+                // With deletion vectors the files' counts are not the rows', and a commit that only deletes changes no file.
+                var counted = before.All(snapshot.ActiveFiles.ContainsKey) && !snapshot.ActiveFiles.Values.Any(f => f.DeletionVector is not null);
+                versions.Add(counted ? now - total : null);
                 (before, total) = ([.. snapshot.ActiveFiles.Keys], now);
                 if (version == 0 && now is > 0 and var n)
                 {
@@ -200,7 +202,8 @@ internal sealed class DeltaProgramWorkload(DeltaProgramWorkload.Arguments argume
             var digest = new TpcdiGate.TableDigest(perColumn: true);
             foreach (var rows in shards[w].Chunk(DigestRows))
             {
-                digest.Add(ArrowExtensions.AssembleRows(view.Schema, [.. rows.Select(r => (object)r.Key)], []).Rows, [.. rows.Select(r => r.Value.Value)]);
+                using var batch = ArrowExtensions.AssembleRows(view.Schema, [.. rows.Select(r => (object)r.Key)], []).Rows;
+                digest.Add(batch, [.. rows.Select(r => r.Value.Value)]);
             }
 
             parts[w] = new TpcdiGate.ViewDigest(digest.Rows, TpcdiGate.Hex(digest.Hash), digest.Columns()!);
@@ -222,7 +225,8 @@ internal sealed class DeltaProgramWorkload(DeltaProgramWorkload.Arguments argume
         {
             await sink.BindSchemaAsync(view.Schema, CancellationToken.None).ConfigureAwait(false);
             var arrow = ArrowExtensions.ToArrowView(view.Schema, rows);
-            await sink.WriteViewAsync(arrow.Rows, arrow.Weights, 1, CancellationToken.None).ConfigureAwait(false);
+            using var batch = arrow.Rows;
+            await sink.WriteViewAsync(batch, arrow.Weights, 1, CancellationToken.None).ConfigureAwait(false);
         }
     }
 
