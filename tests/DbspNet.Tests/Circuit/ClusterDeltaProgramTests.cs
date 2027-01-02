@@ -279,18 +279,9 @@ public sealed class ClusterDeltaProgramTests(ITestOutputHelper output) : IDispos
     public async Task ThePlainProcess_EndsWithItsLauncher()
     {
         await SeedAsync(rows: 20);
-        var start = new System.Diagnostics.ProcessStartInfo(CrashHarness.DotnetHost) { UseShellExecute = false };
-        foreach (var argument in (string[])[typeof(TpcdiCluster).Assembly.Location, TpcdiCluster.WholeVerb, "2", new DeltaProgramWorkload.Arguments(SpecPath, Data).ToString(), _root])
-        {
-            start.ArgumentList.Add(argument);
-        }
-
-        var said = new System.Collections.Concurrent.ConcurrentQueue<string>();
-        using var process = new ChildProcess("whole", start, said.Enqueue, ended: null);
-        process.CloseInput();
-        Assert.True(process.Ended(HangGuard.Timeout), "it lives on");
-        Assert.Equal(1, process.ExitCode);
-        Assert.Contains("the launcher is gone", string.Join("\n", said), StringComparison.Ordinal);
+        var (exit, said) = Run(endInput: true, [TpcdiCluster.WholeVerb, "2", new DeltaProgramWorkload.Arguments(SpecPath, Data).ToString(), _root]);
+        Assert.Equal(1, exit);
+        Assert.Contains("the launcher is gone", said, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -322,25 +313,37 @@ public sealed class ClusterDeltaProgramTests(ITestOutputHelper output) : IDispos
 
     private (int Exit, string Said, List<TpcdiCluster.Result> Results) Command(string baseline, string[] more)
     {
-        var start = new System.Diagnostics.ProcessStartInfo(CrashHarness.DotnetHost) { UseShellExecute = false };
         var results = Path.Combine(_root, "results.json");
-        foreach (var argument in (string[])[typeof(TpcdiCluster).Assembly.Location, "tpcdicluster", Data, "--spec", SpecPath, "--baseline", baseline, "--out", results, .. more])
+        var (exit, said) = Run(endInput: false, ["tpcdicluster", Data, "--spec", SpecPath, "--baseline", baseline, "--out", results, .. more]);
+        return (exit, said, File.Exists(results) ? JsonSerializer.Deserialize<List<TpcdiCluster.Result>>(File.ReadAllText(results), TpcdiGate.Json)! : []);
+    }
+
+    // The program of the benchmarks, until it has ended and all that it wrote is read.
+    private (int Exit, string Said) Run(bool endInput, string[] arguments)
+    {
+        var start = new System.Diagnostics.ProcessStartInfo(CrashHarness.DotnetHost, [typeof(TpcdiCluster).Assembly.Location, .. arguments])
         {
-            start.ArgumentList.Add(argument);
+            UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+        };
+        using var process = System.Diagnostics.Process.Start(start)!;
+        if (endInput)
+        {
+            process.StandardInput.Close();
         }
 
-        var said = new System.Collections.Concurrent.ConcurrentQueue<string>();
-        using var process = new ChildProcess("tpcdicluster", start, said.Enqueue, ended: null);
-        var ended = process.Ended(HangGuard.Timeout);
+        var said = Task.WhenAll(process.StandardOutput.ReadToEndAsync(), process.StandardError.ReadToEndAsync());
+        var ended = process.WaitForExit(HangGuard.Timeout);
         if (!ended)
         {
-            process.Kill(); // its guard ends the rest
+            process.Kill(entireProcessTree: true);
         }
 
-        var all = string.Join("\n", said);
+        var read = said.Wait(HangGuard.Timeout);
+        var all = read ? string.Join("\n", said.Result) : "";
         output.WriteLine(all);
         Assert.True(ended, "the command did not come to an end");
-        return (process.ExitCode, all, File.Exists(results) ? JsonSerializer.Deserialize<List<TpcdiCluster.Result>>(File.ReadAllText(results), TpcdiGate.Json)! : []);
+        Assert.True(read, "its output did not come to an end");
+        return (process.ExitCode, all);
     }
 
     /// <summary>However the rows are divided, and if one part has a row less than nothing.</summary>
