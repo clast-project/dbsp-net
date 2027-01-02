@@ -130,7 +130,7 @@ timeout = 120
 [[mutant]]
 id      = "cluster-compare-columns-ignored"
 file    = "src/DbspNet.Benchmarks/TpcdiCluster.cs"
-find    = '''&& !p.Columns.SequenceEqual(q.Columns)))'''
+find    = '''&& columns.Count != 0))'''
 replace = '''&& p.Columns.Count != q.Columns.Count))'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
 expect  = "killed"
@@ -214,6 +214,42 @@ file    = "src/DbspNet.Benchmarks/TpcdiCluster.cs"
 find    = '''        new Thread(EndWithLauncher) { IsBackground = true, Name = "launcher watch" }.Start();
 '''
 replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-compare-columns-in-order"
+file    = "src/DbspNet.Benchmarks/TpcdiCluster.cs"
+find    = '''&& columns.Count != 0)) //'''
+replace = '''&& !p.Columns.SequenceEqual(q.Columns))) //'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-compare-unknown-is-none"
+file    = "src/DbspNet.Benchmarks/TpcdiCluster.cs"
+find    = '''if (version.Rows is not { } rows)'''
+replace = '''if ((long?)(version.Rows ?? 0) is not { } rows)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-program-delta-workers-apart"
+file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
+find    = '''sums.TryGetValue(row, out var sum) ? sum + weight : weight'''
+replace = '''weight'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "cluster-program-delta-less-than-nothing"
+file    = "src/DbspNet.Benchmarks/DeltaProgramWorkload.cs"
+find    = '''return sums.Values.All(w => w.Value >= 0)'''
+replace = '''return sums.Count >= 0'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterDeltaProgramTests."
 expect  = "killed"
 timeout = 120

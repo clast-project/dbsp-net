@@ -211,14 +211,29 @@ internal sealed class DeltaProgramWorkload(DeltaProgramWorkload.Arguments argume
         return TpcdiGate.Sum(parts);
     }
 
-    private static async Task WriteDeltaAsync(string name, ParallelProgramOutput view, string directory)
+    /// <summary>The rows of a process's workers as a table. What one worker holds less than nothing is taken from what the others hold.</summary>
+    internal static IReadOnlyCollection<KeyValuePair<StructuralRow, Z64>> TableRows(string name, IEnumerable<IEnumerable<KeyValuePair<StructuralRow, Z64>>> workers)
     {
-        var rows = view.LocalViews.SelectMany(s => s).ToList();
-        if (rows.Exists(r => r.Value.Value < 0))
+        var rows = workers.SelectMany(s => s).ToList();
+        if (!rows.Exists(r => r.Value.Value < 0))
         {
-            throw new NotSupportedException($"a worker holds a row of view {name} less than nothing, so its rows are no table by themselves");
+            return rows; // equal rows of two workers are written one after the other
         }
 
+        var sums = new Dictionary<StructuralRow, Z64>();
+        foreach (var (row, weight) in rows)
+        {
+            sums[row] = sums.TryGetValue(row, out var sum) ? sum + weight : weight;
+        }
+
+        return sums.Values.All(w => w.Value >= 0)
+            ? [.. sums.Where(r => r.Value.Value != 0)]
+            : throw new NotSupportedException($"this process holds a row of view {name} less than nothing, so its rows are no table by themselves");
+    }
+
+    private static async Task WriteDeltaAsync(string name, ParallelProgramOutput view, string directory)
+    {
+        var rows = TableRows(name, view.LocalViews);
         Directory.CreateDirectory(directory);
         var sink = new DeltaOutputConnector(name, directory);
         await using (sink.ConfigureAwait(false))

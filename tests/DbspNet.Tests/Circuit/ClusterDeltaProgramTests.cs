@@ -8,7 +8,9 @@ using System.Text.Json;
 using DbspNet.Arrow;
 using DbspNet.Benchmarks;
 using DbspNet.Cluster;
+using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
+using DbspNet.Core.Collections;
 using DbspNet.Server;
 using DbspNet.Sql.Plan;
 using DbspNet.Sql.TypeSystem;
@@ -369,6 +371,45 @@ public sealed class ClusterDeltaProgramTests(ITestOutputHelper output) : IDispos
         Assert.Equal(whole, Text(TpcdiGate.Sum([Of((rows, 1)), Of(([], 1))])));
         Assert.NotEqual(whole, Text(TpcdiGate.Sum([Of((rows[..7], 1)), Of((rows[8..], 1))])));
         Assert.NotEqual(whole, Text(TpcdiGate.Sum([Of((rows, 2)), Of((rows[1..], -1))])));
+    }
+
+    /// <summary>A process writes what its workers hold together: a row that one holds less than nothing is an error only if the others do not make up for it.</summary>
+    [Fact]
+    public void TheRowsOfAProcess_AreThoseOfItsWorkersTogether()
+    {
+        static KeyValuePair<StructuralRow, Z64> Row(int id, long weight) => new(new StructuralRow(id), new Z64(weight));
+        static string Text(params KeyValuePair<StructuralRow, Z64>[][] workers) =>
+            string.Join(" ", DeltaProgramWorkload.TableRows("v", workers).Select(r => $"{r.Key[0]}:{r.Value.Value}").Order(StringComparer.Ordinal));
+        Assert.Equal("1:1 1:2 2:1", Text([Row(1, 2), Row(2, 1)], [Row(1, 1)]));
+        Assert.Equal("1:1 3:1", Text([Row(1, 2), Row(2, 1)], [Row(1, -1), Row(2, -1), Row(3, 1)]));
+        Assert.Contains("a row of view v less than nothing", Assert.Throws<NotSupportedException>(() => Text([Row(1, 1)], [Row(1, -2)])).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A count that the log does not say is not zero: the data may be another than the baseline's.</summary>
+    [Fact]
+    public void ABaseline_IsNotComparedWithAnUnknownNumberOfRows()
+    {
+        static ClusterInput Input(long? second) => new(
+            [new TickInput("1/t", null, [new TableVersion("t", "0", 20)]), new TickInput("2/t", null, [new TableVersion("t", "1", second)])], new Dictionary<string, long>());
+        var inputs = new SortedDictionary<string, TpcdiGate.InputDigest>(StringComparer.Ordinal) { ["t"] = new([20, 20], 20, "") };
+        var gold = new TpcdiGate.Baseline(1, 4, null, null, null, null, null, inputs, []);
+        Assert.Null(TpcdiCluster.OtherInput(gold, Input(0)));
+        Assert.Equal("table t has 21 rows in batch 2, and 20 there", TpcdiCluster.OtherInput(gold, Input(1)));
+        Assert.Equal("the log of table t does not say how many rows came in batch 2", TpcdiCluster.OtherInput(gold, Input(null)));
+    }
+
+    /// <summary>A baseline that is read from a file has its columns in the order of the culture, and what is measured has them in ordinal order.</summary>
+    [Fact]
+    public void Columns_AreComparedByName()
+    {
+        var digest = new TpcdiGate.TableDigest(perColumn: true);
+        var schema = new SqlSchema([new SchemaColumn("a", new SqlIntegerType(false)), new SchemaColumn("B", new SqlIntegerType(false))]);
+        digest.Add(ArrowTestData.Batch(schema, [[1, 2]]));
+        List<TpcdiGate.BatchDigest> measured = [new(1, new(StringComparer.Ordinal) { ["v"] = new(digest.Rows, TpcdiGate.Hex(digest.Hash), digest.Columns()!) })];
+        var read = JsonSerializer.Deserialize<List<TpcdiGate.BatchDigest>>(JsonSerializer.Serialize(measured, TpcdiGate.Json), TpcdiGate.Json)!;
+        Assert.Equal(["B", "a"], measured[0].Views["v"].Columns.Keys);
+        Assert.Equal(["a", "B"], read[0].Views["v"].Columns.Keys);
+        Assert.Empty(TpcdiCluster.Differences("gold", read, "1x2", measured));
     }
 
     [Theory]

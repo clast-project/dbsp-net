@@ -13,7 +13,7 @@ namespace DbspNet.Benchmarks;
 /// TPC-DI on a cluster of processes on this host (docs/design-distributed.md, §6.5, "TPC-DI on a cluster"), against one process with as many workers, and against the gate's pinned digests (<see cref="TpcdiGate"/>).
 /// <para>Usage: <c>tpcdicluster &lt;dataRoot&gt; [--batches N] [--delta] [--out results.json] [--spec program.json] [--baseline digests.json] [layout ...]</c>, with the data as the gate has it. A layout is <c>2x6</c> (two processes of six workers), or <c>12</c>: one
 /// process that is no cluster. <c>1x12</c> is a cluster of one. Without any: <c>12</c> and <c>2x6</c>. They run one after another. The data is only read. Exits with 1 if two layouts give another result, or one another
-/// than the baseline, which is compared if the data has its row counts: another scale factor needs no other option.</para>
+/// than the baseline, which is compared if the data has its row counts, and its log says them: another scale factor needs no other option.</para>
 /// </summary>
 /// <remarks>Every process gets as many GC heaps as it has workers, so that each layout has the same number, unless the environment says otherwise.</remarks>
 internal static class TpcdiCluster
@@ -283,7 +283,16 @@ internal static class TpcdiCluster
             var total = 0L;
             for (var batch = 1; batch <= Math.Min(digest.RowsByBatch.Length, input.Ticks.Max(DeltaProgramWorkload.BatchOf)); batch++)
             {
-                total += tables[table].Where(t => t.Batch == batch).Sum(t => t.Rows ?? 0);
+                foreach (var version in tables[table].Where(t => t.Batch == batch))
+                {
+                    if (version.Rows is not { } rows)
+                    {
+                        return $"the log of table {table} does not say how many rows came in batch {batch}";
+                    }
+
+                    total += rows;
+                }
+
                 if (total != digest.RowsByBatch[batch - 1])
                 {
                     return $"table {table} has {total} rows in batch {batch}, and {digest.RowsByBatch[batch - 1]} there";
@@ -309,11 +318,14 @@ internal static class TpcdiCluster
                 if (x.Views.GetValueOrDefault(view) is not { } p || y.Views.GetValueOrDefault(view) is not { } q)
                 {
                     yield return $"batch {x.Batch}, {view}: only in one of {nameA} and {nameB}";
+                    continue;
                 }
-                else if (p.Rows != q.Rows || p.Hash != q.Hash || ((p.Rows != 0 || p.Hash != TpcdiGate.Hex(0)) && !p.Columns.SequenceEqual(q.Columns))) // one without rows need not say its columns
+
+                // By name: a dictionary that was read from a file has another order than one that was made here.
+                var columns = p.Columns.Keys.Union(q.Columns.Keys, StringComparer.Ordinal).Where(c => p.Columns.GetValueOrDefault(c) != q.Columns.GetValueOrDefault(c)).ToList();
+                if (p.Rows != q.Rows || p.Hash != q.Hash || ((p.Rows != 0 || p.Hash != TpcdiGate.Hex(0)) && columns.Count != 0)) // one without rows need not say its columns
                 {
-                    yield return $"batch {x.Batch}, {view}: {nameA} has {p.Rows} rows, {nameB} {q.Rows}; columns that differ: " +
-                        string.Join(", ", p.Columns.Keys.Union(q.Columns.Keys, StringComparer.Ordinal).Where(c => p.Columns.GetValueOrDefault(c) != q.Columns.GetValueOrDefault(c)));
+                    yield return $"batch {x.Batch}, {view}: {nameA} has {p.Rows} rows, {nameB} {q.Rows}; columns that differ: {string.Join(", ", columns)}";
                 }
             }
         }
