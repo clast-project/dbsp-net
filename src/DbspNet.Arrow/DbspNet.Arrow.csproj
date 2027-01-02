@@ -20,6 +20,7 @@
     <InternalsVisibleTo Include="DbspNet.Connectors.EngineeredWood" />
     <InternalsVisibleTo Include="DbspNet.Connectors.Abstractions" />
     <InternalsVisibleTo Include="DbspNet.Tests" />
+    <InternalsVisibleTo Include="DbspNet.Benchmarks" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Apache.Arrow" />

@@ -10,5 +10,6 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="DbspNet.Tests" />
+    <InternalsVisibleTo Include="DbspNet.Benchmarks" />
   </ItemGroup>
 </Project>

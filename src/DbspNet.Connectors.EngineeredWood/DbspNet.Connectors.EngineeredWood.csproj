@@ -5,6 +5,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="DbspNet.Tests" />
+    <InternalsVisibleTo Include="DbspNet.Benchmarks" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\DbspNet.Connectors.Abstractions\DbspNet.Connectors.Abstractions.csproj" />

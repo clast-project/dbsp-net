@@ -42,9 +42,14 @@ public static class DeltaRowCounts
     {
         ArgumentNullException.ThrowIfNull(fs);
         using var table = await DeltaTable.OpenAsync(fs, cancellationToken: cancellationToken).ConfigureAwait(false);
+        return Of(table.CurrentSnapshot);
+    }
 
+    /// <summary>The row count of the table at <paramref name="snapshot"/>, or <c>null</c> as above.</summary>
+    internal static long? Of(global::EngineeredWood.DeltaLake.Snapshot.Snapshot snapshot)
+    {
         long total = 0;
-        foreach (var add in table.CurrentSnapshot.ActiveFiles.Values)
+        foreach (var add in snapshot.ActiveFiles.Values)
         {
             if (TryNumRecords(add.Stats) is not { } n)
             {

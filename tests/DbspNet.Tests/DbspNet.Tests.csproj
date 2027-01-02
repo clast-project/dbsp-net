@@ -22,6 +22,7 @@
     <ProjectReference Include="..\..\src\DbspNet.Connectors.EngineeredWood\DbspNet.Connectors.EngineeredWood.csproj" />
     <ProjectReference Include="..\..\src\DbspNet.Cluster\DbspNet.Cluster.csproj" />
     <ProjectReference Include="..\..\src\DbspNet.Server\DbspNet.Server.csproj" />
+    <ProjectReference Include="..\..\src\DbspNet.Benchmarks\DbspNet.Benchmarks.csproj" />
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />

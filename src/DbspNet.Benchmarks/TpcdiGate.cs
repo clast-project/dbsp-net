@@ -37,7 +37,7 @@ internal static class TpcdiGate
     private const string DataPrefix = "/data/raw/delta/";
     private const int Batches = 3;
 
-    private static readonly JsonSerializerOptions Json = new()
+    internal static readonly JsonSerializerOptions Json = new()
     {
         WriteIndented = true,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -115,9 +115,6 @@ internal static class TpcdiGate
             : pinned?.Workers ?? 4;
         // The committed spec, whatever baseline path was given; TPCDI_SPEC points elsewhere.
         var specPath = Environment.GetEnvironmentVariable("TPCDI_SPEC") is { Length: > 0 } sp ? sp : DefaultSpec;
-        var spec = JsonSerializer.Deserialize<Spec>(File.ReadAllText(specPath), SpecJson)
-            ?? throw new InvalidDataException($"empty spec {specPath}");
-
         var overrides = Environment.GetEnvironmentVariables().Keys.Cast<string>()
             .Where(k => k.StartsWith("DBSPNET_", StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToList();
         Console.WriteLine(
@@ -136,16 +133,9 @@ internal static class TpcdiGate
             Directory.Delete(outRoot, recursive: true);
         }
 
-        string InUri(string uri) => uri.StartsWith(DataPrefix, StringComparison.Ordinal)
-            ? Path.Combine(dataRoot, uri[DataPrefix.Length..])
-            : throw new InvalidDataException($"input uri outside {DataPrefix}: {uri}");
-        var inputs = spec.Inputs.Select(i => (Table: i.Table!, Dir: InUri(i.Uri))).ToList();
-        var bound = spec.Output_Bindings.Select(o => o.View!).ToHashSet(StringComparer.Ordinal);
-        var programSpec = new ProgramSpec(
-            spec.Program,
-            inputs.Select(i => new InputSpec(i.Table, i.Dir)).ToList(),
-            spec.Output_Bindings.Select(o => new OutputSpec(o.View!, Path.Combine(outRoot, o.View!))).ToList(),
-            StoredViews: (spec.Outputs ?? []).Where(v => !bound.Contains(v)).ToList());
+        var programSpec = Program(specPath, dataRoot, outRoot);
+        var inputs = programSpec.Inputs.Select(i => (i.Table, Dir: i.Uri)).ToList();
+        var bound = programSpec.Outputs.Select(o => o.View).ToList();
 
         RewindPendingCommits(staging);
         var rowsByBatch = inputs.ToDictionary(i => i.Table, _ => new long[Batches], StringComparer.Ordinal);
@@ -253,7 +243,23 @@ internal static class TpcdiGate
         return Compare(pinned!, measured);
     }
 
-    private static async Task<ViewDigest> DigestViewAsync(string dir)
+    /// <summary>The program of a spec, over the tables under <paramref name="dataRoot"/>, with its outputs under <paramref name="outRoot"/>.</summary>
+    internal static ProgramSpec Program(string specPath, string dataRoot, string outRoot)
+    {
+        var spec = JsonSerializer.Deserialize<Spec>(File.ReadAllText(specPath), SpecJson)
+            ?? throw new InvalidDataException($"empty spec {specPath}");
+        string InUri(string uri) => uri.StartsWith(DataPrefix, StringComparison.Ordinal)
+            ? Path.Combine(dataRoot, uri[DataPrefix.Length..])
+            : throw new InvalidDataException($"input uri outside {DataPrefix}: {uri}");
+        var bound = spec.Output_Bindings.Select(o => o.View!).ToHashSet(StringComparer.Ordinal);
+        return new ProgramSpec(
+            spec.Program,
+            spec.Inputs.Select(i => new InputSpec(i.Table!, InUri(i.Uri))).ToList(),
+            spec.Output_Bindings.Select(o => new OutputSpec(o.View!, Path.Combine(outRoot, o.View!))).ToList(),
+            StoredViews: (spec.Outputs ?? []).Where(v => !bound.Contains(v)).ToList());
+    }
+
+    internal static async Task<ViewDigest> DigestViewAsync(string dir)
     {
         var (rows, hash, columns) = await DigestTableAsync(dir, perColumn: true).ConfigureAwait(false);
         return new ViewDigest(rows, hash, columns!);
@@ -270,56 +276,93 @@ internal static class TpcdiGate
         string dir, bool perColumn)
     {
         using var table = await DeltaTable.OpenAsync(new LocalTableFileSystem(dir)).ConfigureAwait(false);
-        long rows = 0;
-        ulong rowSum = 0;
-        string[]? names = null;
-        string[]? types = null;
-        ulong[]? columnSums = null;
-        var row = new ArrayBufferWriter(256);
-        var cell = new ArrayBufferWriter(64);
+        var digest = new TableDigest(perColumn);
         await foreach (var batch in table.ReadAllAsync(null, CancellationToken.None).ConfigureAwait(false))
         {
-            if (names is null)
+            digest.Add(batch);
+        }
+
+        return (digest.Rows, Hex(digest.Hash), digest.Columns());
+    }
+
+    /// <summary>The digest of rows that come in batches. Sums, so those of two parts of a table add up to the table's (<see cref="Sum"/>).</summary>
+    internal sealed class TableDigest(bool perColumn)
+    {
+        private readonly ArrayBufferWriter _row = new(256);
+        private readonly ArrayBufferWriter _cell = new(64);
+        private string[]? _names;
+        private string[]? _types;
+        private ulong[]? _columnSums;
+
+        public long Rows { get; private set; }
+
+        public ulong Hash { get; private set; }
+
+        /// <param name="weights">How often each row is there; negative: how often less than in the other parts of the table. Null: once.</param>
+        public void Add(RecordBatch batch, long[]? weights = null)
+        {
+            if (_names is null)
             {
-                names = batch.Schema.FieldsList.Select(f => f.Name).ToArray();
-                types = batch.Schema.FieldsList.Select(f => TypeName(f.DataType)).ToArray();
-                columnSums = new ulong[names.Length];
+                _names = batch.Schema.FieldsList.Select(f => f.Name).ToArray();
+                _types = batch.Schema.FieldsList.Select(f => TypeName(f.DataType)).ToArray();
+                _columnSums = new ulong[_names.Length];
             }
 
             for (var i = 0; i < batch.Length; i++)
             {
-                row.Clear();
+                var weight = weights is null ? 1 : weights[i];
+                _row.Clear();
                 for (var c = 0; c < batch.ColumnCount; c++)
                 {
-                    cell.Clear();
-                    Encode(batch.Column(c), i, cell);
+                    _cell.Clear();
+                    Encode(batch.Column(c), i, _cell);
                     if (perColumn)
                     {
-                        columnSums![c] = unchecked(columnSums[c] + XxHash64.HashToUInt64(cell.Written));
+                        _columnSums![c] = unchecked(_columnSums[c] + ((ulong)weight * XxHash64.HashToUInt64(_cell.Written)));
                     }
 
-                    row.Write(cell.Written);
+                    _row.Write(_cell.Written);
                 }
 
-                rowSum = unchecked(rowSum + XxHash64.HashToUInt64(row.Written));
-                rows++;
+                Hash = unchecked(Hash + ((ulong)weight * XxHash64.HashToUInt64(_row.Written)));
+                Rows += weight;
             }
         }
 
-        SortedDictionary<string, ColumnDigest>? columns = null;
-        if (perColumn)
+        public SortedDictionary<string, ColumnDigest>? Columns()
         {
-            columns = new SortedDictionary<string, ColumnDigest>(StringComparer.Ordinal);
-            for (var c = 0; c < (names?.Length ?? 0); c++)
+            if (!perColumn)
             {
-                columns[names![c]] = new ColumnDigest(types![c], Hex(columnSums![c]));
+                return null;
             }
-        }
 
-        return (rows, Hex(rowSum), columns);
+            var columns = new SortedDictionary<string, ColumnDigest>(StringComparer.Ordinal);
+            for (var c = 0; c < (_names?.Length ?? 0); c++)
+            {
+                columns[_names![c]] = new ColumnDigest(_types![c], Hex(_columnSums![c]));
+            }
+
+            return columns;
+        }
     }
 
-    private static string Hex(ulong value) => value.ToString("x16", CultureInfo.InvariantCulture);
+    /// <summary>The digest of a view from those of its parts.</summary>
+    internal static ViewDigest Sum(IReadOnlyList<ViewDigest> parts)
+    {
+        string Add(IEnumerable<string> hashes) => Hex(hashes.Aggregate(0UL, (sum, h) => unchecked(sum + ulong.Parse(h, NumberStyles.HexNumber, CultureInfo.InvariantCulture))));
+        var columns = new SortedDictionary<string, ColumnDigest>(StringComparer.Ordinal);
+        foreach (var column in parts.SelectMany(p => p.Columns).GroupBy(c => c.Key, StringComparer.Ordinal))
+        {
+            var types = column.Select(c => c.Value.Type).Distinct(StringComparer.Ordinal).ToList();
+            columns[column.Key] = new ColumnDigest(
+                types.Count == 1 ? types[0] : throw new InvalidDataException($"column {column.Key} is {string.Join(" in one part and ", types)} in another"),
+                Add(column.Select(c => c.Value.Hash)));
+        }
+
+        return new ViewDigest(parts.Sum(p => p.Rows), Add(parts.Select(p => p.Hash)), columns);
+    }
+
+    internal static string Hex(ulong value) => value.ToString("x16", CultureInfo.InvariantCulture);
 
     private static string TypeName(IArrowType type) => type switch
     {
@@ -451,7 +494,7 @@ internal static class TpcdiGate
 
     // Batches 2 and 3 are held back as each staging table's _pending/<version>.json; a batch
     // becomes visible when its commit is copied into _delta_log (as the batch loader's append would).
-    private static void RewindPendingCommits(string staging)
+    internal static void RewindPendingCommits(string staging)
     {
         foreach (var table in Directory.GetDirectories(staging))
         {
@@ -472,7 +515,7 @@ internal static class TpcdiGate
         }
     }
 
-    private static void PromotePendingCommits(string staging, int version)
+    internal static void PromotePendingCommits(string staging, int version)
     {
         var name = version.ToString("D20", CultureInfo.InvariantCulture) + ".json";
         var promoted = 0;
@@ -493,7 +536,7 @@ internal static class TpcdiGate
     }
 
     // Peak RSS of this process: getrusage's ru_maxrss is bytes on macOS, KiB on Linux.
-    private static double PeakRssGiB()
+    internal static double PeakRssGiB()
     {
         if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsLinux())
         {

@@ -48,6 +48,16 @@ public sealed class DbspNetEngine
             .Concat(spec.StoredViews ?? Array.Empty<string>())
             .ToHashSet(StringComparer.Ordinal);
 
+    /// <summary>What a program is compiled with, from what was chosen for it.</summary>
+    internal static CompileOptions Options(BroadcastJoins? broadcast, bool gatherPairs) => broadcast is null
+        ? new CompileOptions { GatherSubqueryPairs = gatherPairs }
+        : new CompileOptions
+        {
+            BroadcastMaxRows = broadcast.MaxRows,
+            RelationRowCounts = broadcast.RowCounts,
+            GatherSubqueryPairs = gatherPairs,
+        };
+
     private readonly int _workers;
     private readonly ProgramClock _clock;
     private readonly CheckpointPolicy? _checkpointPolicy;
@@ -239,14 +249,7 @@ public sealed class DbspNetEngine
 
         var gatherPairs = workers > 1
             && await SubqueryPairs.ChooseAsync(_gatherSubqueryPairs, checkpoint, cancellationToken).ConfigureAwait(false);
-        var compileOptions = broadcast is null
-            ? new CompileOptions { GatherSubqueryPairs = gatherPairs }
-            : new CompileOptions
-            {
-                BroadcastMaxRows = broadcast.MaxRows,
-                RelationRowCounts = broadcast.RowCounts,
-                GatherSubqueryPairs = gatherPairs,
-            };
+        var compileOptions = Options(broadcast, gatherPairs);
         ParallelCompiledProgram? parallel = null;
         string? fallback = null;
         if (workers > 1
