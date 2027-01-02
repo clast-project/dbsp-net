@@ -20,6 +20,12 @@ public sealed class LocalTableFileSystem : IDurableTableFileSystem
 
     /// <summary>The full path of the directory this store is rooted at.</summary>
     internal string RootPath => _rootPath;
+
+    /// <summary>What this process knows the store by, the same for every spelling of its root: with or without a separator
+    /// at the end, in upper or lower case. Case never tells two stores apart, as in <see cref="LocalReadHandles"/>: where a
+    /// file system does, they only wait for each other and keep each other's file names.</summary>
+    internal string Identity { get; }
+
     private readonly BufferAllocator? _allocator;
 
     /// <summary>
@@ -29,6 +35,7 @@ public sealed class LocalTableFileSystem : IDurableTableFileSystem
     public LocalTableFileSystem(string rootPath, BufferAllocator? allocator = null)
     {
         _rootPath = Path.GetFullPath(rootPath);
+        Identity = Path.TrimEndingDirectorySeparator(_rootPath).ToUpperInvariant();
         _allocator = allocator;
     }
 

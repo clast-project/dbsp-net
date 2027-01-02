@@ -8,6 +8,7 @@ using System.Reflection;
 using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Persistence;
 using DbspNet.Persistence.IO;
+using DbspNet.Persistence.IO.Local;
 using DbspNet.Persistence.Runs;
 using DbspNet.Sql.Compiler;
 using Xunit;
@@ -178,6 +179,124 @@ public class LayoutSwitchTests
         Tick(p, 700, 7);
         Tick(restored, 700, 7);
         Assert.Equal(p.Outputs[view].CurrentView, restored.Outputs[view].CurrentView);
+    }
+
+    /// <summary>A store opened again under another spelling of its path is the same store: a checkpoint through it takes no name that
+    /// is used (as above), and its cleanup keeps the runs that a circuit restored through the other one reads.</summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task AStoreUnderAnotherSpelling_IsTheSameStore(bool blocked, bool otherCase)
+    {
+        if (otherCase && !OperatingSystem.IsWindows())
+        {
+            return; // another directory
+        }
+
+        var root = Path.Combine(Path.GetTempPath(), "dbspnet-spelling-" + Guid.NewGuid().ToString("N"));
+        var one = new LocalTableFileSystem(root);
+        var two = new LocalTableFileSystem(otherCase ? root.ToUpperInvariant() : root + Path.DirectorySeparatorChar);
+        async Task Write(CompiledProgram p, LocalTableFileSystem fs, bool runs)
+        {
+            using var layout = StateLayout.Use(runs);
+            await Snapshot.WriteAsync(p.Circuit, fs);
+            await CheckpointCleanup.WaitAsync(fs);
+        }
+
+        try
+        {
+            // Another circuit's checkpoint at the same tick, once the first one's runs are swept.
+            var p = Compile(blocked, "g");
+            var other = Compile(blocked, "g");
+            Tick(p, 0, 600);
+            Tick(other, 5_000, 600);
+            await Write(p, one, runs: true);
+            Tick(p, 600, 3);
+            await Write(p, one, runs: false);
+            await Write(other, two, runs: true);
+            Tick(p, 603, 3);
+            await Write(p, one, runs: true);
+            var restored = Compile(blocked, "g");
+            await Snapshot.ReadAsync(restored.Circuit, two);
+            Assert.Equal(p.Outputs["g"].CurrentView, restored.Outputs["g"].CurrentView);
+
+            // The restored circuit reads its runs when it needs them; by then the first one has written them away.
+            var twin = Compile(blocked, "g");
+            Tick(twin, 0, 600);
+            Tick(twin, 600, 3);
+            Tick(twin, 603, 3);
+            for (var i = 0; i < 6; i++)
+            {
+                Tick(p, 1_000 + (600 * i), 600);
+                await Write(p, one, runs: true);
+            }
+
+            Tick(twin, 700, 7);
+            Tick(restored, 700, 7);
+            Assert.Equal(twin.Outputs["g"].CurrentView, restored.Outputs["g"].CurrentView);
+        }
+        finally
+        {
+            TestDirectory.Delete(root);
+        }
+    }
+
+    /// <summary>After a restart nothing remembers the names. A restored circuit still reads the runs of a snapshot that is gone, and
+    /// another circuit's checkpoint at that tick does not write over them.</summary>
+    [Theory]
+    [Cases]
+    public async Task ACheckpointAfterARestart_LeavesTheRunsThatAreThere(bool blocked, string view, int change)
+    {
+        static async Task Write(CompiledProgram p, InMemoryTableFileSystem fs)
+        {
+            using var layout = StateLayout.Use(true);
+            await Snapshot.WriteAsync(p.Circuit, fs);
+            await CheckpointCleanup.WaitAsync(fs);
+        }
+
+        var before = new InMemoryTableFileSystem();
+        var first = Compile(blocked, view);
+        for (var i = 0; i < 5; i++)
+        {
+            Tick(first, i * 120, 120);
+        }
+
+        await Write(first, before);
+
+        // The same files in a store of which this process knows nothing.
+        var fs = new InMemoryTableFileSystem();
+        await foreach (var file in before.ListAsync(string.Empty))
+        {
+            await fs.WriteAllBytesAsync(file.Path, await before.ReadAllBytesAsync(file.Path));
+        }
+
+        var p = Compile(blocked, view);
+        await Snapshot.ReadAsync(p.Circuit, fs);
+        var other = Compile(blocked, view);
+        for (var i = 0; i < 5; i++)
+        {
+            Tick(other, 5_000 + (i * 120), 120);
+            if (i is 2 or 4)
+            {
+                await Write(other, fs); // the first of them ends the snapshot p is restored from, the second is at its tick
+            }
+        }
+
+        Tick(p, 600, change);
+        await Write(p, fs);
+        var restored = Compile(blocked, view);
+        await Snapshot.ReadAsync(restored.Circuit, fs);
+        foreach (var q in new[] { p, restored })
+        {
+            Tick(q, 700, 7);
+        }
+
+        Tick(first, 600, change);
+        Tick(first, 700, 7);
+        Assert.Equal(first.Outputs[view].CurrentView, p.Outputs[view].CurrentView);
+        Assert.Equal(first.Outputs[view].CurrentView, restored.Outputs[view].CurrentView);
     }
 
     /// <summary>The parallel checkpoint and a re-shard after it, as in the issue.</summary>

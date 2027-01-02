@@ -148,18 +148,22 @@ public static class Snapshot
 
     /// <summary>
     /// A snapshot directory nothing names yet for <paramref name="tick"/>: <c>snap-{tick}</c>, or the
-    /// next generation after any directory (committed or orphaned) already at that tick. Nor is it a name
-    /// this process has used in the store before (<see cref="SnapshotNames"/>).
+    /// next generation after any directory (committed or orphaned) already at that tick. A directory of run
+    /// files counts, too: it may be all that is left of a snapshot, kept for a later one or for a circuit that
+    /// still reads it. Nor is it a name this process has used in the store before (<see cref="SnapshotNames"/>).
     /// </summary>
     internal static async ValueTask<(long Tick, int Gen)> NextSnapDirAsync(
         ITableFileSystem fs, long tick, CancellationToken cancellationToken)
     {
         var generation = 0;
-        foreach (var (t, g) in await ListSnapshotDirsAsync(fs, cancellationToken).ConfigureAwait(false))
+        foreach (var under in new[] { string.Empty, Runs.RunSweep.RunsPrefix })
         {
-            if (t == tick)
+            foreach (var (t, g) in await ListSnapshotDirsAsync(fs, cancellationToken, under).ConfigureAwait(false))
             {
-                generation = Math.Max(generation, g + 1);
+                if (t == tick)
+                {
+                    generation = Math.Max(generation, g + 1);
+                }
             }
         }
 
@@ -366,17 +370,19 @@ public static class Snapshot
         return ticks.ToList();
     }
 
-    // Every snap-T / snap-T.G directory present, ordered by (tick, generation) — commit order.
+    // Every snap-T / snap-T.G directory present, ordered by (tick, generation) — commit order: of the store, or under the
+    // directory of it that `under` names.
     internal static async ValueTask<List<(long Tick, int Gen)>> ListSnapshotDirsAsync(
-        ITableFileSystem fs, CancellationToken cancellationToken)
+        ITableFileSystem fs, CancellationToken cancellationToken, string under = "")
     {
         var dirs = new HashSet<(long, int)>();
-        await foreach (var entry in fs.ListAsync("snap-", cancellationToken).ConfigureAwait(false))
+        await foreach (var entry in fs.ListAsync(under + "snap-", cancellationToken).ConfigureAwait(false))
         {
-            // Extract the snap directory name (the part before the first '/'). A path like
+            // Extract the snap directory name (the part before the next '/'). A path like
             // "snap-5/op-3/x" yields "snap-5".
-            var slash = entry.Path.IndexOf('/');
-            var name = slash < 0 ? entry.Path : entry.Path[..slash];
+            var path = entry.Path[under.Length..];
+            var slash = path.IndexOf('/');
+            var name = slash < 0 ? path : path[..slash];
             if (TryParseSnapDir(name, out var tick, out var gen))
             {
                 dirs.Add((tick, gen));

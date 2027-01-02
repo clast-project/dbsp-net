@@ -32,7 +32,7 @@ internal static class SnapshotNames
     internal static int Take(ITableFileSystem fs, long tick, int free)
     {
         var used = fs is IO.Local.LocalTableFileSystem local
-            ? Local.GetOrAdd(local.RootPath, static _ => new Used())
+            ? Local.GetOrAdd(local.Identity, static _ => new Used())
             : Others.GetValue(fs, static _ => new Used());
         lock (used)
         {
