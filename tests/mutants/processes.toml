@@ -352,3 +352,12 @@ replace = '''_members.Select(m => m.Done.Report)]) is { Length: 0 } difference)'
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupThatReadsSomethingElse"
 expect  = "killed"
 timeout = 120
+
+[[mutant]]
+id      = "child-waits-for-its-output"
+file    = "src/DbspNet.Cluster/ChildProcess.cs"
+find    = '''t != Thread.CurrentThread && t.Join(limit.Left)'''
+replace = '''t.Join(limit.Left) || true'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AProcessWhoseOutputIsHeld"
+expect  = "killed"
+timeout = 60

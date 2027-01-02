@@ -31,6 +31,8 @@ DbspNet.Connectors.EngineeredWood  Delta Lake input/output, Parquet input
   │
 DbspNet.Server                  ASP.NET control service (deploy/resume/wait/stats); Dockerfile
 
+DbspNet.Cluster     → Core, Sql, Persistence       a cluster as processes on one host: launcher, guard,
+                                                   group entry point (internal, not a package)
 DbspNet.Demo        → Core, Sql                    end-to-end walkthrough scenarios
 DbspNet.Benchmarks  → Core, Sql, Arrow, Persistence  latency, Nexmark, fraud, probes
 ```

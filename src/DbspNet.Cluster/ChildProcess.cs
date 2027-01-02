@@ -172,19 +172,14 @@ internal sealed class ChildProcess : IDisposable
         }
     }
 
-    /// <summary>Once it has ended.</summary>
+    /// <summary>Once it has ended. Does not wait for its output if another process holds that, such as one that it started.</summary>
     public void Dispose()
     {
-        var limit = new Deadline(TimeSpan.FromSeconds(1)); // longer only if a process that it started holds its output
-        foreach (var thread in _threads)
+        var limit = new Deadline(TimeSpan.FromSeconds(1));
+        if (Array.TrueForAll(_threads, t => t != Thread.CurrentThread && t.Join(limit.Left)))
         {
-            if (thread != Thread.CurrentThread)
-            {
-                thread.Join(limit.Left);
-            }
+            _process.Dispose(); // would hang on a pipe that a thread reads
         }
-
-        _process.Dispose();
     }
 
     public override string ToString() => $"{_name} (process {Pid})";

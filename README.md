@@ -307,6 +307,7 @@ src/
   DbspNet.Sql                       parser, resolver, optimizer, compilers, programs
   DbspNet.Arrow                     Arrow boundary
   DbspNet.Persistence               checkpoints, WAL, journal, run files, block cache, spill
+  DbspNet.Cluster                   a cluster as processes on one host (internal, in progress)
   DbspNet.Connectors.Abstractions   connector interfaces, pipeline/program runners
   DbspNet.Connectors.EngineeredWood Delta Lake + Parquet connectors
   DbspNet.Server                    HTTP control service (ivm-bench engine)

@@ -264,7 +264,7 @@ internal sealed class ClusterLauncher : IDisposable
         {
             if (!process.Ended(TimeSpan.FromSeconds(10)))
             {
-                reaped = false; // in the system's hands: the guard waits on
+                reaped = false; // in the system's hands: left to the guard
                 continue;
             }
 
@@ -286,9 +286,13 @@ internal sealed class ClusterLauncher : IDisposable
                     _guard.Kill();
                     _guard.Ended(TimeSpan.FromSeconds(5));
                 }
-            }
 
-            _guard.Dispose();
+                _guard.Dispose();
+            }
+            else
+            {
+                _guard.CloseInput(); // it does what it would if this process had ended
+            }
         }
 
         _coordinator.Dispose();

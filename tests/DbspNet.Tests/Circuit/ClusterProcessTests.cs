@@ -550,6 +550,24 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
         Assert.False(own.Kill());
     }
 
+    /// <summary>A process that it started holds its output: nobody waits for that one.</summary>
+    [Fact]
+    public void AProcessWhoseOutputIsHeld_CanBeDisposed() => Bounded(() =>
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var began = Stopwatch.GetTimestamp();
+        var start = new ProcessStartInfo("/bin/sh") { ArgumentList = { "-c", "sleep 15 & exit 3" }, UseShellExecute = false };
+        var child = new ChildProcess("leaves one", start, heard: null, ended: null);
+        Assert.True(child.Ended(HangGuard.Timeout));
+        Assert.Equal(3, child.ExitCode);
+        child.Dispose();
+        Assert.InRange(Stopwatch.GetElapsedTime(began), TimeSpan.Zero, TimeSpan.FromSeconds(10));
+    });
+
     [Theory]
     [InlineData("12 (a b) c) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 20", "777")]
     [InlineData("12 (x) Z 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 20", null)]
