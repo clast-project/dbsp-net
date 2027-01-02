@@ -382,7 +382,8 @@ method keeps option 1.
 
 **Spilling.** A block dropped from memory leaves its buckets there, 4 bytes an entry, and the search reads those. So a move loads, in
 each run, the blocks with rows in its ranges and the first and last of the key, which tell that the span is one key's. A restored block
-computes its buckets when it is first loaded, so the first search after a restore may load more.
+computes its buckets when it is first loaded, so the first search after a restore may load more. Memory reports count the buckets;
+the block cache's limit, which is for what it can drop, does not.
 A bulk change that arrives in blocks is in the order of its value hashes: it is decoded, 262,144 rows at a time, not adopted.
 
 **Limits.** Rows of one key that share a bucket are decoded in a merge to be told apart, so a large key whose rows nearly all have

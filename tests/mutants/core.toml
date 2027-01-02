@@ -1245,3 +1245,12 @@ find    = '''Interlocked.CompareExchange(ref _valueHashes, block.ComputedValueHa
 replace = '''_ = block;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarOrderTests"
 expect  = "killed"
+
+# An evicted block's order is memory, and reported as such.
+[[mutant]]
+id      = "evicted-block-reports-no-value-hashes"
+file    = "src/DbspNet.Persistence/Blocks/BlockedTraceCheckpoint.cs"
+find    = '''(Volatile.Read(ref _valueHashes)?.Length ?? 0) * 4L;'''
+replace = '''0;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarOrderTests"
+expect  = "killed"

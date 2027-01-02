@@ -967,7 +967,9 @@ internal sealed class LazyTraceBlock : ITraceBlock
 
     bool ITraceBlock.Resident => Volatile.Read(ref _loaded) is not null;
 
-    long ITraceBlock.ResidentBytes => Volatile.Read(ref _loaded) is { } body ? body.ResidentBytes : 0;
+    // A body counts its value hashes, which are the array kept here: counted once.
+    long ITraceBlock.ResidentBytes =>
+        Volatile.Read(ref _loaded) is { } body ? body.ResidentBytes : (Volatile.Read(ref _valueHashes)?.Length ?? 0) * 4L;
 
     // The message's length, not the stored one: a compressed block loads at its full size, and D2 sizes a view's
     // write from this (docs/design-memory-limits.md).

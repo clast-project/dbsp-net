@@ -431,6 +431,15 @@ public class CorrelatedScalarOrderTests
         var blocks = Assert.Single(trace.Runs).Blocks;
         Assert.True(blocks.Length > 30, $"{blocks.Length} blocks");
         Assert.All(blocks, x => Assert.False(x.Resident));
+
+        // The orders they keep are in memory, and reported; a loaded body has the same array, counted once.
+        Assert.Equal(4 * trace.Memory.BlockEntries, trace.Memory.BlockBytes);
+        BlockCache.Budget = 1 << 20;
+        var body = Assert.IsType<TraceBlock>(blocks[0].Body);
+        Assert.Equal(body.ResidentBytes, blocks[0].ResidentBytes);
+        Assert.Equal(body.ResidentBytes + (4 * (trace.Memory.BlockEntries - body.Count)), trace.Memory.BlockBytes);
+        BlockCache.Budget = 1;
+        BlockCache.Clear();
         var visitor = new Collect { Rows = [] };
         var before = BlockCache.Admissions;
         trace.ProbeWithin(new StructuralRow([1L]), [(1700, 1701)], ref visitor);
