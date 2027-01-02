@@ -177,6 +177,7 @@ internal sealed class ClusterControl : IDisposable
     private readonly AwakeClock _awake;
     private IReadOnlyList<IGroupLink> _links = [];
     private long _tick;
+    private bool _named; // whether it named its input
     private long _round;
     private bool _asked; // and not all have answered
     private int? _suspicion; // the first group that only says that a link of its broke
@@ -381,7 +382,9 @@ internal sealed class ClusterControl : IDisposable
     /// One tick of every group. When it cannot be, every group is told to stop, and it throws what the cluster failed with, once each has stopped or <see cref="ControlTimes.Stop"/> is over. A
     /// later call throws <see cref="DbspPoisonedException"/>. One thread calls it.
     /// </summary>
-    internal void Tick(long clock)
+    /// <param name="input">See <see cref="TickGo.Input"/>.</param>
+    /// <returns>What each group says of it, by group; null for one that does not.</returns>
+    internal IReadOnlyList<TickReport?> Tick(long clock, string? input = null)
     {
         TickGo go;
         lock (_gate)
@@ -406,7 +409,8 @@ internal sealed class ClusterControl : IDisposable
 
             if (_failure is null)
             {
-                go = new TickGo(++_tick, clock, _combiner!.Last);
+                go = new TickGo(++_tick, clock, _combiner!.Last, input);
+                _named = input is not null;
                 _asked = false; // what is still to come of a round of the last tick says nothing of this one
                 Array.ForEach(_members, m => m.Busy = true);
             }
@@ -441,6 +445,7 @@ internal sealed class ClusterControl : IDisposable
         }
 
         Stopped();
+        return [.. _members.Select(m => m.Done.Report)]; // theirs until the next tick
     }
 
     // Until the tick is over, one way or the other.
@@ -485,6 +490,11 @@ internal sealed class ClusterControl : IDisposable
             {
                 try
                 {
+                    if (TickReport.Difference([.. _members.Select(m => m.Done.Report)], _named) is { } difference)
+                    {
+                        throw new InvalidDataException($"the groups did not read the same input for tick {_tick}: {difference}");
+                    }
+
                     _combiner!.Combine([.. _members.Select(m => m.Done)]);
                 }
                 catch (Exception e)

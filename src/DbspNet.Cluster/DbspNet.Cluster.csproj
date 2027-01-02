@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Runs a cluster as processes on one host (docs/design-distributed.md, §6.5). Not a package, and all of it internal: the engine's API for a cluster is step 4. -->
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DbspNet.Core\DbspNet.Core.csproj" />
+    <ProjectReference Include="..\DbspNet.Sql\DbspNet.Sql.csproj" />
+    <ProjectReference Include="..\DbspNet.Persistence\DbspNet.Persistence.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="DbspNet.Tests" />
+  </ItemGroup>
+</Project>

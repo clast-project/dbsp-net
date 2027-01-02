@@ -10,6 +10,23 @@ internal static class Program
 {
     public static async Task<int> Main(string[] args)
     {
+        // One process of a cluster (Circuit/ClusterProcessTests.cs).
+        if (DbspNet.Cluster.ClusterProgram.TryRun(args, Circuit.ProcessWorkloads.Make, out var exitCode))
+        {
+            return exitCode;
+        }
+
+        if (args is [Circuit.LauncherProcess.Verb, var plan])
+        {
+            return Circuit.LauncherProcess.Run(plan);
+        }
+
+        if (args is [Circuit.ClusterProcessTests.LauncherWait, ..])
+        {
+            await Task.Delay(TimeSpan.FromMinutes(5)); // whoever started it ends it
+            return 0;
+        }
+
         // Rewrites the golden checkpoint corpus's current generation (scripts/regen-checkpoint-corpus.sh).
         if (args is ["write-checkpoint-corpus", var root, .. var rest] && rest.All(a => a == "--force"))
         {

@@ -184,31 +184,37 @@ public class CodecExchangeProgramTests
 
     internal static void PushTick(ParallelCompiledProgram p, int tick)
     {
-        void Push(IEnumerable<(string Table, object?[] Row)> rows, bool insert)
+        foreach (var (table, row, insert) in Changes(tick))
         {
-            foreach (var (table, row) in rows)
+            if (insert)
             {
-                if (insert)
-                {
-                    p.Table(table).Insert(row);
-                }
-                else if (table != "e")
-                {
-                    p.Table(table).Delete(row);
-                }
+                p.Table(table).Insert(row);
+            }
+            else
+            {
+                p.Table(table).Delete(row);
             }
         }
+    }
 
-        Push(Rows(tick), insert: true);
+    internal static List<(string Table, object?[] Row, bool Insert)> Changes(int tick)
+    {
+        var changes = new List<(string, object?[], bool)>();
+        void Add(IEnumerable<(string Table, object?[] Row)> rows, bool insert) =>
+            changes.AddRange(rows.Where(r => insert || r.Table != "e").Select(r => (r.Table, r.Row, insert)));
+
+        Add(Rows(tick), insert: true);
         if (tick >= 2)
         {
-            Push(Rows(tick - 2).Where((_, i) => i % 3 == 0), insert: false);
+            Add(Rows(tick - 2).Where((_, i) => i % 3 == 0), insert: false);
         }
 
         if (tick is 5 or 7)
         {
-            Push(Rows(100).Where(r => r.Table != "e").Take(10), insert: tick == 7);
+            Add(Rows(100).Where(r => r.Table != "e").Take(10), insert: tick == 7);
         }
+
+        return changes;
     }
 
     internal static IEnumerable<string> Lines(IEnumerable<KeyValuePair<StructuralRow, Z64>> rows, int width) =>

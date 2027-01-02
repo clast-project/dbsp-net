@@ -175,6 +175,7 @@ against (a) and (c) before 4a freezes it.
 could host it, as in (a), or one of the groups, as in (b).
 
 **Decided (2027-01-01): (a).** The launcher and the coordinator are two classes that share a process on one host. So no group's crash takes the control side with it, and the launcher, which sees a process exit, can tell it at once.
+**Built (2027-01-01):** `ClusterCoordinator` and `ClusterLauncher` (§6.5, "How a cluster runs as processes").
 
 ### D3. Transport and codec
 
@@ -407,6 +408,9 @@ pass that placement on and re-shard their state by it. Source-aware placement wo
 Investigation: **I9.1** ingest share of batch-1 time today, to see
 whether (a) is good enough for G1/G2.
 
+**Built for a cluster on one host (2027-01-01; §6.5, "How a cluster runs as processes"):** none of these yet. Every process reads the whole input and keeps its own workers' rows, as the simulation's groups do. The launcher fixes the
+order, the versions and the row counts once, each "go" names the version, and every tick is checked: all must have read the same numbers of rows, and the rows that they kept must add up. Each process writes its own workers' output. Under (a) or (b) the check stays.
+
 ### D10. Failure handling and recovery
 
 Detection: TCP errors plus heartbeats with a timeout, joined with the hang watch so a
@@ -549,6 +553,8 @@ In PRs: (1) wait points, **built**; (2) the codec, in two parts: (2a) the codec 
 (4) faults and fencing, in two parts: (4a) the faults a cluster survives, **built** (§6.5, "Faults a cluster survives"), and (4b) the cluster's rule, drops, crashes, and a cluster that
 starts again on the same network, **built** (§6.5, "The cluster's rule"); (5) bounded links, the bounded inbox and I5.1, **built** (§6.5, "Bounded links and the inbox budget").
 
+**(a) is built too (2027-01-01; §6.5, "How a cluster runs as processes"):** `ClusterProcessTests` runs the 26 views and random programs as real processes and compares them worker by worker with one circuit, kills processes at every stage, and looks for what is left behind.
+
 ### D15. Out of scope at first
 
 Recursive queries (the parallel compiler rejects recursive CTEs today; distributed
@@ -585,7 +591,7 @@ stays offline), and availability (D10(b)/(c)).
    §6.5, "Bounded links and the inbox budget".
 3. **Multiprocess over TCP**, fixed membership, on one host (I7.2), then two machines. The first host's part is approved in four pieces
    (2026-12-31): the transport (**built**, §6.5, "Groups over TCP"); the control side's loop in the engine with its own connections, heartbeats and verdicts (**built**, §6.5, "The control side"); real processes
-   with a launcher, in three parts (the start-up and what is compared, **built**, §6.5, "How a cluster starts up"; the processes, their launcher and its guard; TPC-DI, and a run on Windows); and I7.2. Measure
+   with a launcher, in three parts (the start-up and what is compared, **built**, §6.5, "How a cluster starts up"; the processes, their launcher and its guard, **built**, §6.5, "How a cluster runs as processes"; TPC-DI, and a run on Windows); and I7.2. Measure
    against the bars from I0.3 (§0): first the one-host G2 bar (SF10 batch 1, 2 × 6 within 5% of
    1 × 12 on the M4), then ≥1.6× one machine on two machines at 10 GbE, and the G1 bar (SF100
    batch 1 on machines each smaller than the working set). Before the two-machine part, **I3.3
@@ -1721,6 +1727,50 @@ all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and
 Gates, against main (`61565360`), on the M4: the default, codec, forced and forced+critical suites pass. The random programs of a cluster pass at `DBSPNET_RANDOM_PROGRAMS=4000` with three seeds (one run at a time: three at once use up the machine's ports). `w1profile` B/ev is identical on
 all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, gives the same digests, and B/ev within 0.1 bytes. TPC-DI was not run: a circuit without groups runs none of the changed code on a step, but for a range rank's sample. The mutants of `startup.toml` (new, 44),
 `control.toml` and `cluster.toml` are killed. The new tests take about 1.5 s.
+
+##### How a cluster runs as processes (2027-01-01)
+
+Step 3c-2. `src/DbspNet.Cluster`, which is not a package and is all internal, runs a cluster as real processes on one host: loopback only, fixed membership. Its parts:
+
+- **`ClusterLauncher`** starts the processes, sees them end, and leaves nothing of them. It has **`ClusterCoordinator`** run the ticks, which has the control side and its connections and knows nothing of processes.
+- **`GroupProcess`** is the entry point of one group: `cluster-group`. The launcher starts its own program again with that one word, so a host calls `ClusterProgram.TryRun` first in its `Main`.
+- **`ClusterGuard`** (`cluster-guard`) is started first, and outlives the launcher.
+- **`IClusterWorkload`** is what the host has the cluster run: it fixes the input (in the launcher), compiles, reads a table for a tick, and takes the output (in a group). This PR's are in the tests. What it does with the output is its own affair, so a large run can keep digests and not files.
+
+*How a group is started.* The command line has nothing but the word. The first line on its standard input is JSON: the group, the placement, the incarnation, the control side's address, the workload and its arguments, the fixed input, the time limits, and the secret, 32 random bytes of this cluster.
+`ClusterSecret` prints `***`, and a line that cannot be read is not quoted in the error. A test looks for the secret in the arguments, the environment and everything that is written. Each group can have its own environment variables. That is where its settings come from: a launcher or a group whose settings were set in code (`DbspNetSettings.Configure`) is refused, since the others could not know them, nor the launcher where the group's files are. Both read their settings before any code of the workload runs, so that it cannot set them either. Limits: 30 s to connect, then those of "How a cluster starts up".
+A process that ends meanwhile fails the start at once, with its exit code and the last lines of its standard error.
+
+*A tick.* "Go" carries the version of the input, and "done" a `TickReport`: for each table the rows read, the weight of the rows split over the workers and of those kept, and the seconds of ingest, step and output. Before the groups' partials are combined, all must have read the same number and split the same weight, and the kept weights must add up to it. Weights and not rows, since how many equal rows are one by then depends on the group's workers.
+A row count that the launcher fixed is checked by each group. This finds a group that read a row more or less, not one that read another row in its place. The cluster's ingest time is the last group's. Its step time is from then until the last group has run the tick: a group that had read early has waited in its step, and that is no time of the step. Each group's clock starts when the "go" reaches it, so the coordinator also gives the whole tick by its own clock.
+**Ticks run in the order that was fixed,** and the launcher refuses any other.
+
+*How it ends.*
+
+| what happens | the groups | limit | then |
+|---|---|---|---|
+| `Stop()` | end their links with a goodbye, and exit with 0 | 30 s | killed, and an error that names the group |
+| a group fails, ends or is silent | are told by the control side whose fault it was, exit with 1 | 10 s | killed |
+| the launcher ends | see the end of standard input, or of the control connection | 10 s | each kills itself |
+| ... and one of them cannot, since it is stopped | | 15 s | the guard kills it |
+
+- **The stop goes over standard input,** and not over the control connection: that one's messages and its shutdown stay as they were. The goodbye is that of the data links.
+- **A group that fails does not exit by itself.** Its connection would close, and the control side, which still asks the others, would take that for the reason. It waits to be told, like the others.
+- **A process that ends is known twice:** its control connection closes, and the launcher sees the exit. The first reason stands. If that was the connection, the launcher adds the exit code and the last lines.
+- **Files.** The launcher gives each group its spill directory's parent explicitly, and deletes `dbspnet-spill-<pid>` once the process is reaped. After a launcher's death the guard does both, and deletes the launcher's own directory too. A directory that is left all the same, since the guard was killed as well, goes when the next process spills there.
+- **The guard never kills another process that got the number.** It holds a handle on the process (a pidfd on Linux) while it looks and kills, and knows each by its number and its start time, as the system wrote it down (`/proc/<pid>/stat`, `proc_pidinfo`). .NET's `Process.StartTime` is not used outside Windows, since there it is computed from the clock of now and two processes can see two times. The files of a number that is in use again stay.
+- **macOS, found on the way:** `waitid` reports a stopped child even if only ended ones are asked for, so .NET sees no child end while one is stopped. The launcher therefore asks the system which process still runs before it blames one.
+- **Ctrl+C** goes to every process of a terminal. The groups and the guard ignore it, so what follows is the launcher's decision.
+
+*What is checked.* `ClusterProcessTests`: the 26 views in three layouts and placements, and six random programs, one of which fails, are worker by worker and row by row what one circuit gives, with every batch between processes going through a file. A process killed before, in and after a tick, between two ticks, and while it compiles; one that hangs, one that is stopped (SIGSTOP);
+one that does not end when the cluster stops;
+a program that is not there, ends at once, or never connects; another setting, another build of one library, another plan; a group that reads a row less, or loses one; the launcher killed between ticks, in one, and with a group stopped. After each, no process, no listener and no spill file is left. By hand: a program published as a single file is refused.
+
+*What is left out.* A group that reads its input or writes its output for ever has no verdict, as a slow one has none ("The control side"): whoever runs the cluster disposes it, and the group is killed. The guard hears of a group just after that has started: if the launcher dies in between, the group ends by itself, unless it is stopped in that moment too. On macOS there is no handle on a process, so between the guard's look at a start time and its kill
+a number could in theory come round again. Nothing watches the guard: if it is killed, and the launcher after it, a group that is stopped stays until it is continued, and then ends by itself. The Windows code is written but has not run. Both TPC-DI and the run on Windows are the next part.
+
+Gates, against main (`995b7dcc`), on the M4: the default, codec, forced and forced+critical suites pass. `w1profile` B/ev is identical on all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, gives the same digests, and B/ev within 0.8 bytes
+(0.2%). TPC-DI was not run: a circuit without groups runs none of the changed code on a step. The mutants of `processes.toml` (new, 53), `control.toml`, `startup.toml` and `cluster.toml` are killed. The process tests take 50 s by themselves, one after another. In CI they are 133 of 4,935 test-seconds on x64 and 71 of 2,275 on arm64 (3%), since they mostly wait beside the others.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into

@@ -151,6 +151,9 @@ public sealed record DbspNetSettings
     /// <summary><c>DBSPNET_BLOCK_SPILL_DIR</c>: scratch directory for spill files; null is the temp dir.</summary>
     public string? BlockSpillDir { get; init; }
 
+    /// <summary>For whoever sets it for a process that it starts.</summary>
+    internal const string BlockSpillDirVariable = "DBSPNET_BLOCK_SPILL_DIR";
+
     /// <summary><c>DBSPNET_EXCHANGE_INBOX_MIB</c>: what one group of a cluster holds in memory of the frames it received and has yet to decode;
     /// null is unbounded (default 256).</summary>
     public long? ExchangeInboxMib { get; init; } = 256;
@@ -354,9 +357,13 @@ public sealed record DbspNetSettings
                     "DbspNetSettings were already resolved; Configure must run before the engine is used.");
             }
 
+            Configured |= _current is null;
             _current = settings;
         }
     }
+
+    /// <summary>Whether the settings are those of <see cref="Configure"/>, of which a process that this one starts knows nothing.</summary>
+    internal static bool Configured { get; private set; }
 
     /// <summary>The settings in the process environment.</summary>
     public static DbspNetSettings FromEnvironment() => FromVariables(Environment.GetEnvironmentVariables());

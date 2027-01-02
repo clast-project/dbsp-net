@@ -59,13 +59,15 @@ internal readonly record struct BoundaryResult(long Tick, CollectiveValue[]? Val
 /// <param name="Tick">The tick to run. A process that is not one tick behind refuses it.</param>
 /// <param name="Clock">The logical clock (<c>NOW()</c>) of the tick; <see cref="long.MinValue"/> while it is not set.</param>
 /// <param name="Previous">The result of the last boundary, for a process that has not applied it yet.</param>
-internal readonly record struct TickGo(long Tick, long Clock, BoundaryResult Previous);
+/// <param name="Input">The version of the input to read, which was fixed before the cluster started; null: the process is given its input some other way.</param>
+internal readonly record struct TickGo(long Tick, long Clock, BoundaryResult Previous, string? Input = null);
 
 /// <summary>"Done": a process ran the tick, on every one of its workers, without a fault. One that failed never says it.</summary>
 /// <param name="Tick">The tick it ran.</param>
 /// <param name="Partials">Its partial of each collective, by position. Reused for the next tick, as
 /// <see cref="BoundaryResult.Values"/>.</param>
-internal readonly record struct TickDone(long Tick, CollectiveValue[] Partials);
+/// <param name="Report">What it read, and how long it took; null: it does not say.</param>
+internal readonly record struct TickDone(long Tick, CollectiveValue[] Partials, TickReport? Report = null);
 
 /// <summary>
 /// One collective, as a process holds it: a slot for each worker it hosts. The i-th one of every replica's identical build

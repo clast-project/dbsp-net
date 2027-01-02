@@ -599,7 +599,7 @@ public class PlanAgreementTests
         ],
         ["the settings, of which those that matter are compared (ClusterBuild)"] =
         [
-            "DbspNetSettings._current", "DbspNetSettings.Known", "DbspNetSettings: Gate",
+            "DbspNetSettings._current", "DbspNetSettings.Configured", "DbspNetSettings.Known", "DbspNetSettings: Gate",
         ],
         ["filled once, the same in every process, or a cache of what can be made again"] =
         [

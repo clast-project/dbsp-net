@@ -25,6 +25,7 @@
     <!-- Benchmark harnesses drive optimizer/operator seams (e.g.
          NonLinearNarrowingMode) for measure-first A/B gates. -->
     <InternalsVisibleTo Include="DbspNet.Benchmarks" />
+    <InternalsVisibleTo Include="DbspNet.Cluster" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\DbspNet.Core\DbspNet.Core.csproj" />

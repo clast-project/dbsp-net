@@ -2,6 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/DbspNet.Arrow/DbspNet.Arrow.csproj" />
     <Project Path="src/DbspNet.Benchmarks/DbspNet.Benchmarks.csproj" />
+    <Project Path="src/DbspNet.Cluster/DbspNet.Cluster.csproj" />
     <Project Path="src/DbspNet.Connectors.Abstractions/DbspNet.Connectors.Abstractions.csproj" />
     <Project Path="src/DbspNet.Connectors.EngineeredWood/DbspNet.Connectors.EngineeredWood.csproj" />
     <Project Path="src/DbspNet.Core/DbspNet.Core.csproj" />

@@ -26,6 +26,8 @@ public sealed class ShardedInputHandle<TKey, TWeight>
     private readonly ExecutionShape _shape;
     private readonly InputHandle<ZSet<TKey, TWeight>>[] _shards;
     private readonly Func<TKey, int> _partition;
+    private long _split; // in a group of a cluster only, as the next
+    private long _kept;
 
     internal ShardedInputHandle(ExecutionShape shape, InputHandle<ZSet<TKey, TWeight>>[] shards, Func<TKey, int> partition)
     {
@@ -39,6 +41,30 @@ public sealed class ShardedInputHandle<TKey, TWeight>
 
     /// <summary>The workers in this process: how many threads to split a large input over.</summary>
     internal int LocalWorkers => _shape.LocalWorkers;
+
+    /// <summary>Of a group of a cluster, since it started: the weights, added up, of the rows that were split over all workers, and of those that this group's workers were given. Every group splits the same rows
+    /// the same way, so the second sums add up to the first. Weights and not rows, since equal rows may or may not have been made one by then: that depends on how many are pushed at once, and on the group's workers.
+    /// The sums wrap around: the rows of a valid input can weigh more than a long holds, and what wraps does so the same way in every group and in any order.</summary>
+    internal (long Split, long Kept) Counts => (Interlocked.Read(ref _split), Interlocked.Read(ref _kept));
+
+    // There is no other weight yet than Z64. Any other would count as nothing.
+    private static long Weight(TWeight weight) => weight is Z64 z ? z.Value : 0;
+
+    private void Count(ZSet<TKey, TWeight> delta, bool kept)
+    {
+        if (_shape.Cluster is null)
+        {
+            return;
+        }
+
+        var sum = 0L;
+        foreach (var (_, weight) in delta)
+        {
+            sum = unchecked(sum + Weight(weight));
+        }
+
+        Interlocked.Add(ref kept ? ref _kept : ref _split, sum);
+    }
 
     /// <summary>Throw unless every worker gets its rows: here, or in another group of the cluster, which is given the same push
     /// and queues its own share. An input that checks its rows first asks before it does: a row the check rejects
@@ -67,6 +93,8 @@ public sealed class ShardedInputHandle<TKey, TWeight>
         if (workers == 1)
         {
             _shards[0].Push(delta);
+            Count(delta, kept: false);
+            Count(delta, kept: true);
             return;
         }
 
@@ -88,11 +116,13 @@ public sealed class ShardedInputHandle<TKey, TWeight>
             buckets[j]?.Add(key, weight);
         }
 
+        Count(delta, kept: false);
         for (var i = 0; i < _shards.Length; i++)
         {
             var shard = buckets[_shape.GlobalId(i)]!.Build();
             if (!shard.IsEmpty)
             {
+                Count(shard, kept: true);
                 _shards[i].Push(shard);
             }
         }
@@ -146,6 +176,17 @@ public sealed class ShardedInputHandle<TKey, TWeight>
                 }
             });
 
+        if (_shape.Cluster is not null)
+        {
+            var sum = 0L;
+            for (var i = 0; i < count; i++)
+            {
+                sum = unchecked(sum + Weight(weights[i]));
+            }
+
+            Interlocked.Add(ref _split, sum);
+        }
+
         var perBucket = (count / workers) + 1;
         Parallel.For(0, _shards.Length, options, local =>
         {
@@ -162,6 +203,7 @@ public sealed class ShardedInputHandle<TKey, TWeight>
             var shard = b.Build();
             if (!shard.IsEmpty)
             {
+                Count(shard, kept: true);
                 _shards[local].Push(shard);
             }
         });

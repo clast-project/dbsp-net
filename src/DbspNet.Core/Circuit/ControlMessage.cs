@@ -75,6 +75,8 @@ internal sealed record FailureWords(string Type, string Message, int? Group = nu
 /// <param name="Facts">What a group's process is, or what it compiled.</param>
 /// <param name="Agreed">Of a join: <see cref="GroupIntroduction.Agreed"/>.</param>
 /// <param name="Addresses">Of a join, by group; of a planned, the group's own.</param>
+/// <param name="Input">Of a go: <see cref="TickGo.Input"/>.</param>
+/// <param name="Ran">Of a done: <see cref="TickDone.Report"/>.</param>
 /// <param name="Failure">Of an abort, a failed and a faulted; in a beat and a report, what failed the group earlier.</param>
 internal sealed record ControlMessage(
     [property: JsonRequired] ControlKind Kind,
@@ -89,7 +91,9 @@ internal sealed record ControlMessage(
     DiskWait? Disk = null,
     IReadOnlyList<PlanFact>? Facts = null,
     string? Agreed = null,
-    string?[]? Addresses = null)
+    string?[]? Addresses = null,
+    string? Input = null,
+    TickReport? Ran = null)
 {
     /// <summary>The most that a message may take. A report takes a few hundred bytes for each worker.</summary>
     internal const int MostBytes = 16 << 20;
@@ -97,9 +101,9 @@ internal sealed record ControlMessage(
     /// <summary>What comes before the JSON: its length, and that again with every bit turned (int32 each, little-endian).</summary>
     internal const int PrefixBytes = 8;
 
-    internal static ControlMessage Go(in TickGo go) => new(ControlKind.Go, go.Tick, Clock: go.Clock, Previous: go.Previous.Tick, Values: go.Previous.Values);
+    internal static ControlMessage Go(in TickGo go) => new(ControlKind.Go, go.Tick, Clock: go.Clock, Previous: go.Previous.Tick, Values: go.Previous.Values, Input: go.Input);
 
-    internal static ControlMessage Done(in TickDone done) => new(ControlKind.Done, done.Tick, Values: done.Partials);
+    internal static ControlMessage Done(in TickDone done) => new(ControlKind.Done, done.Tick, Values: done.Partials, Ran: done.Report);
 
     internal static ControlMessage Beat(in GroupHealth health) => new(ControlKind.Beat, Failure: Words(health.Fault), Disk: health.Disk);
 
@@ -111,13 +115,14 @@ internal sealed record ControlMessage(
     /// <summary>A go with the result of the tick before it, which only the first has none of: whoever ran without it would hold other values than its peers, and not know.</summary>
     internal TickGo ToGo()
     {
-        var go = new TickGo(Need(Tick), Need(Clock), new BoundaryResult(Need(Previous), Values));
+        var go = new TickGo(Need(Tick), Need(Clock), new BoundaryResult(Need(Previous), Values), Input);
         return go.Previous.Tick == go.Tick - 1 && (Values is not null || go.Tick == 1)
             ? go
             : throw new InvalidDataException($"told to run tick {go.Tick} {(Values is null ? "without a result" : "with the result of tick " + go.Previous.Tick)}");
     }
 
-    internal TickDone ToDone() => new(Need(Tick), Need(Values));
+    internal TickDone ToDone() =>
+        Ran is null || (Ran.Tables is { } tables && tables.All(t => t?.Table is not null)) ? new(Need(Tick), Need(Values), Ran) : throw Incomplete();
 
     internal static ControlMessage Join(GroupIntroduction introduction) =>
         new(ControlKind.Join, Agreed: introduction.Agreed, Addresses: [.. introduction.Addresses.Select(a => a?.ToString())]);

@@ -1,0 +1,489 @@
+# Mutants over a cluster of processes (scripts/ci/run_mutants.py; docs/design-distributed.md, §6.5, "How a cluster runs as processes"): what a tick's input is checked against, who is named when a
+# process ends, and that nothing is left: no process, and no file.
+
+[[mutant]]
+id      = "input-read-unchecked"
+file    = "src/DbspNet.Core/Circuit/TickReport.cs"
+find    = '''if (own.Read != first.Read)'''
+replace = '''if (own.Read < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "input-split-unchecked"
+file    = "src/DbspNet.Core/Circuit/TickReport.cs"
+find    = '''if (own.Split != first.Split)'''
+replace = '''if (own.Split < 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "input-kept-unchecked"
+file    = "src/DbspNet.Core/Circuit/TickReport.cs"
+find    = '''if (kept != first.Split)'''
+replace = '''if (kept > first.Split)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "input-tables-unchecked"
+file    = "src/DbspNet.Core/Circuit/TickReport.cs"
+find    = '''if (!groups[g]!.Tables.Select(t => t.Table).SequenceEqual(groups[0]!.Tables.Select(t => t.Table)))'''
+replace = '''if (groups[g]!.Tables.Count != groups[0]!.Tables.Count)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "input-silence-accepted"
+file    = "src/DbspNet.Core/Circuit/TickReport.cs"
+find    = '''if (!named && groups.All(g => g is null))'''
+replace = '''if (!named && groups.Any(g => g is null))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "group-fixed-count-unchecked"
+file    = "src/DbspNet.Cluster/GroupProcess.cs"
+find    = '''if (table.Rows is { } rows && read != rows)'''
+replace = '''if (table.Rows is { } rows && read > rows)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupThatReadsSomethingElse"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "group-says-it-kept-all"
+file    = "src/DbspNet.Cluster/GroupProcess.cs"
+find    = '''unchecked(keptNow - kept)));'''
+replace = '''unchecked(splitNow - split)));'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheViews"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "group-counts-from-the-start"
+file    = "src/DbspNet.Cluster/GroupProcess.cs"
+find    = '''unchecked(splitNow - split), unchecked(keptNow - kept)'''
+replace = '''splitNow, unchecked(keptNow - kept)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheViews"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "group-steps-in-its-ingest"
+file    = "src/DbspNet.Cluster/GroupProcess.cs"
+find    = '''Stopwatch.GetElapsedTime(began, ingested).TotalSeconds'''
+replace = '''0'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupThatReadsSlowly"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "group-never-kills-itself"
+file    = "src/DbspNet.Cluster/GroupProcess.cs"
+find    = '''self.Kill(); // not Exit'''
+replace = '''_ = self; // not Exit'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheLauncherKilled"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "group-not-told-by-control"
+file    = "src/DbspNet.Cluster/GroupProcess.cs"
+find    = '''Told = ending.Begin,'''
+replace = '''Told = null,'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupKilledBetweenTicks"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "group-stop-is-failure"
+file    = "src/DbspNet.Cluster/GroupProcess.cs"
+find    = '''return why is null ? 0 : Failed;'''
+replace = '''return Failed;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupThatReadsSlowly"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "secret-prints"
+file    = "src/DbspNet.Cluster/ClusterSecret.cs"
+find    = '''public override string ToString() => "***";'''
+replace = '''public override string ToString() => Convert.ToHexString(_bytes);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheSecret"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "secret-always-the-same"
+file    = "src/DbspNet.Cluster/ClusterSecret.cs"
+find    = '''new(RandomNumberGenerator.GetBytes(Bytes))'''
+replace = '''new(new byte[Bytes])'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheSecret"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "spec-missing-fields-are-null"
+file    = "src/DbspNet.Cluster/GroupSpec.cs"
+find    = '''RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true'''
+replace = '''RespectRequiredConstructorParameters = false'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AProcessThatIsTold"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "spec-error-shows-the-line"
+file    = "src/DbspNet.Cluster/GroupSpec.cs"
+find    = '''is not what starts a group (at'''
+replace = '''is not what starts a group: {line} (at'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheSecret"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "identity-number-only"
+file    = "src/DbspNet.Cluster/ProcessIdentity.cs"
+find    = '''internal bool Runs => Of(Pid) == this;'''
+replace = '''internal bool Runs => Of(Pid) is not null;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AnotherProcess|FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheGuard"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "identity-ended-runs"
+file    = "src/DbspNet.Cluster/ProcessIdentity.cs"
+find    = '''fields[0] is not ("Z" or "X")'''
+replace = '''fields[0] is not "X"'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AStartTime"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "identity-name-with-parenthesis"
+file    = "src/DbspNet.Cluster/ProcessIdentity.cs"
+find    = '''stat.LastIndexOf(')')'''
+replace = '''stat.IndexOf(')')'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AStartTime"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "identity-wrong-field"
+file    = "src/DbspNet.Cluster/ProcessIdentity.cs"
+find    = '''fields[19] : null'''
+replace = '''fields[18] : null'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AStartTime"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "guard-does-not-wait"
+file    = "src/DbspNet.Cluster/ClusterGuard.cs"
+find    = '''if (!Gone(processes, grace))'''
+replace = '''if (!Gone(processes, TimeSpan.Zero))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheLauncherKilled"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "guard-kills-nothing"
+file    = "src/DbspNet.Cluster/ClusterGuard.cs"
+find    = '''processes.ForEach(p => p.Process.Kill());'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheLauncherKilled|FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheGuard"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "guard-leaves-spill"
+file    = "src/DbspNet.Cluster/ClusterGuard.cs"
+find    = '''SpillDirectory.Delete(spill);'''
+replace = '''_ = spill;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheLauncherKilled|FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheGuard"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "guard-takes-anothers-files"
+file    = "src/DbspNet.Cluster/ClusterGuard.cs"
+find    = '''if (ProcessIdentity.Of(process.Pid) is null && Directory.Exists(spill))'''
+replace = '''if (Directory.Exists(spill))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheGuard"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "guard-stays-when-done"
+file    = "src/DbspNet.Cluster/ClusterGuard.cs"
+find    = '''                case LauncherWord.Done:
+                    return 0;'''
+replace = '''                case LauncherWord.Done:
+                    break;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheViews"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "coordinator-waits-for-all"
+file    = "src/DbspNet.Cluster/ClusterCoordinator.cs"
+find    = '''EndAccepting(); // nobody need wait for the others'''
+replace = '''_ = group;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupThatNeverStarts"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "coordinator-not-told"
+file    = "src/DbspNet.Cluster/ClusterCoordinator.cs"
+find    = '''_control.Gone(group, how);'''
+replace = '''_ = how;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupThatNeverStarts"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "coordinator-step-includes-waiting"
+file    = "src/DbspNet.Cluster/ClusterCoordinator.cs"
+find    = '''Groups.Max(g => g.Ingest + g.Step) - Ingest'''
+replace = '''Groups.Max(g => g.Step)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "coordinator-first-ingest"
+file    = "src/DbspNet.Cluster/ClusterCoordinator.cs"
+find    = '''Groups.Max(g => g.Ingest);'''
+replace = '''Groups.Min(g => g.Ingest);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "coordinator-blames-the-first"
+file    = "src/DbspNet.Cluster/ClusterCoordinator.cs"
+find    = '''new GroupFailedException(e.Peer,'''
+replace = '''new GroupFailedException(0,'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupThatNeverStarts"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "launcher-does-not-kill"
+file    = "src/DbspNet.Cluster/ClusterLauncher.cs"
+find    = '''                process.Kill();
+            }
+        }
+
+        var reaped'''
+replace = '''                _ = process;
+            }
+        }
+
+        var reaped'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AStoppedGroup"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "launcher-leaves-spill"
+file    = "src/DbspNet.Cluster/ClusterLauncher.cs"
+find    = '''                SpillDirectory.Delete(spill);'''
+replace = '''                _ = spill;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AStoppedGroup|FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupThatEnds"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "launcher-guard-not-told"
+file    = "src/DbspNet.Cluster/ClusterLauncher.cs"
+find    = '''_guard!.Say(new LauncherLine(LauncherWord.Started, Process: identity, Spill: spill).ToLine());'''
+replace = '''_ = identity;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheLauncherKilled"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "launcher-takes-two-versions"
+file    = "src/DbspNet.Cluster/ClusterLauncher.cs"
+find    = '''.FirstOrDefault(v => v.Count() > 1)'''
+replace = '''.FirstOrDefault(v => v.Count() > 2)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests.TwoTicks"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "output-text-not-escaped"
+file    = "src/DbspNet.Cluster/ClusterOutput.cs"
+find    = '''and not ((byte)'\\' or (byte)'|')'''
+replace = '''and not (byte)'|''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.Lines_"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "output-double-by-value"
+file    = "src/DbspNet.Cluster/ClusterOutput.cs"
+find    = '''BitConverter.DoubleToInt64Bits(d).ToString("x16", CultureInfo.InvariantCulture)'''
+replace = '''(d + 0.0).ToString(CultureInfo.InvariantCulture)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.Lines_"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "control-tells-nobody"
+file    = "src/DbspNet.Core/Circuit/GroupAgent.cs"
+find    = '''Told?.Invoke('''
+replace = '''_ = ('''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupKilledBetweenTicks"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "input-difference-ignored"
+file    = "src/DbspNet.Core/Circuit/ClusterControl.cs"
+find    = '''_members.Select(m => m.Done.Report)], _named) is { } difference)'''
+replace = '''_members.Select(m => m.Done.Report)], _named) is { Length: 0 } difference)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupThatReadsSomethingElse"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "launcher-blames-who-is-not-reaped"
+file    = "src/DbspNet.Cluster/ClusterLauncher.cs"
+find    = '''if (!process.Stopped(limit.Left))'''
+replace = '''if (!process.Stopped(limit.Left) | g == 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupThatDoesNotEnd"
+expect  = "killed"
+timeout = 60
+
+[[mutant]]
+id      = "input-named-silence-accepted"
+file    = "src/DbspNet.Core/Circuit/TickReport.cs"
+find    = '''if (!named && groups'''
+replace = '''if (groups'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "output-name-keeps-case"
+file    = "src/DbspNet.Cluster/ClusterOutput.cs"
+find    = '''b is >= (byte)'a' and'''
+replace = '''b is >= (byte)'A' and <= (byte)'Z' or >= (byte)'a' and'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "guard-partial-line-is-an-error"
+file    = "src/DbspNet.Cluster/ClusterGuard.cs"
+find    = '''when (e is System.Text.Json.JsonException or InvalidDataException)'''
+replace = '''when (e is InvalidDataException)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheGuard"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "guard-leaves-the-launchers-files"
+file    = "src/DbspNet.Cluster/ClusterGuard.cs"
+find    = '''processes.Add(gone);'''
+replace = '''_ = gone;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheLauncherKilled"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "launcher-runs-a-tick-not-fixed"
+file    = "src/DbspNet.Cluster/ClusterLauncher.cs"
+find    = '''if (_ran == Input.Ticks.Count || !ReferenceEquals(Input.Ticks[_ran], input))'''
+replace = '''if (_ran == Input.Ticks.Count || !Input.Ticks.Contains(input))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.ATickThatIsNotTheNext"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "launcher-hides-what-hearing-threw"
+file    = "src/DbspNet.Cluster/ClusterLauncher.cs"
+find    = '''FirstOrDefault(f => f is not null) is { } hearing'''
+replace = '''FirstOrDefault(f => f is null) is { } hearing'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.ATickThatIsNotTheNext"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "group-disposes-twice"
+file    = "src/DbspNet.Cluster/GroupProcess.cs"
+find    = '''        _disposed = true;'''
+replace = '''        _disposed = false;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupThatReadsSlowly"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "input-split-counts-rows"
+file    = "src/DbspNet.Core/Circuit/ShardedInputHandle.cs"
+find    = '''sum = unchecked(sum + Weight(weights[i]));'''
+replace = '''sum = unchecked(sum + 1);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "group-impatient-while-others-connect"
+file    = "src/DbspNet.Cluster/ClusterTimes.cs"
+find    = '''Silence > Connect ? Silence : Connect + Control.Word'''
+replace = '''Silence'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "output-name-too-long"
+file    = "src/DbspNet.Cluster/ClusterOutput.cs"
+find    = '''name.Length <= 150 ?'''
+replace = '''name.Length <= 1500 ?'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "settings-of-code-accepted"
+file    = "src/DbspNet.Cluster/ClusterProgram.cs"
+find    = '''if (configured)'''
+replace = '''if (!configured && configured)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "input-weights-overflow"
+file    = "src/DbspNet.Core/Circuit/ShardedInputHandle.cs"
+find    = '''sum = unchecked(sum + Weight(weight));'''
+replace = '''sum = checked(sum + Weight(weight));'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "input-tables-not-copied"
+file    = "src/DbspNet.Cluster/ClusterInput.cs"
+find    = '''t with { Tables = Array.AsReadOnly(t.Tables.ToArray()) }'''
+replace = '''t'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "settings-not-settled-first"
+file    = "src/DbspNet.Cluster/ClusterProgram.cs"
+find    = '''        DbspNetSettings.Validate();'''
+replace = ''''''
+tests   = "FullyQualifiedName~AWorkloadThatSetsTheSettings_IsRefused"
+expect  = "killed"
+timeout = 120
