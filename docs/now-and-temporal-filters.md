@@ -41,10 +41,13 @@ never advances).
 - **Plan / operator.** The resolver folds qualifying conjuncts into a
   `TemporalFilterPlan` (per-row validity window affine in the time-key);
   `PlanToCircuit` compiles it to `TemporalFilterOp<TRow>`, which integrates the
-  input and each tick recomputes the valid set against the clock and emits the
-  delta against the previously-emitted set — so rows age in/out (including on
-  input-free ticks where only the clock moved). `ISnapshotable`. The typed fast
-  path falls back to structural, as for LATENESS.
+  input and each tick emits the change in the valid set — so rows age in/out
+  (including on input-free ticks where only the clock moved). A tick reads only its
+  input and the rows whose bound the clock crossed (#255): two min-heaps hold, by
+  time key, the rows still to appear and the appeared rows still to disappear. They
+  are rebuilt from the rows and the clock on a restore, so a checkpoint holds only
+  the rows. `dotnet run -- temporal` in `DbspNet.Benchmarks` measures it.
+  `ISnapshotable`. The typed fast path falls back to structural, as for LATENESS.
 - **Correctness oracle.** A temporal filter at logical time `t` is exactly the
   relational filter with `NOW = t`. `BatchPlanEvaluator` gained a `Now` and a
   `TemporalFilterPlan` arm; the random-query oracle drives the circuit advancing
@@ -77,8 +80,7 @@ never advances).
   semantics — rejected with a clear error. See below.
 
 **Deferred follow-ons:** a `CURRENT_TIME` frozen-constant feature (a separate
-design, see below); a spine sibling operator; a per-row transition-time index
-(the operator's per-tick recompute is O(integral size)); and the typed fast path.
+design, see below); a spine sibling operator; and the typed fast path.
 **Done 2026-11-15** (`design-program-temporal.md`): programs, where the runner
 drives the clock from wall time and journals it per tick for replay; filters not
 directly over a scan, for the downstream-GC frontier; the frontier identified by

@@ -107,6 +107,12 @@ if (args.Length > 0 && args[0] == "scalarpar")
     return DbspNet.Benchmarks.ScalarSubqueryParallelBenchmark.Run(args);
 }
 
+// Temporal filters (#255): `dotnet run -- temporal [rows] [reps]`
+if (args.Length > 0 && args[0] == "temporal")
+{
+    return DbspNet.Benchmarks.TemporalFilterBenchmark.Run(args);
+}
+
 // Parallel-scaling sub-command: `dotnet run -- parallel [maxWorkers]`
 if (args.Length > 0 && args[0] == "parallel")
 {
