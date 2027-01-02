@@ -582,11 +582,9 @@ timeout = 60
 id      = "hang-stall-timeout-unbounded"
 file    = "src/DbspNet.Core/Configuration/DbspNetSettings.cs"
 find    = """
-            (s, v) => s with { StallTimeoutSecs = Long(v, min: 1, max: MaxStallTimeoutSecs) }),
-"""
+            (s, v) => s with { StallTimeoutSecs = Long(v, min: 1, max: MaxStallTimeoutSecs) })"""
 replace = """
-            (s, v) => s with { StallTimeoutSecs = Long(v, min: 1, max: long.MaxValue) }),
-"""
+            (s, v) => s with { StallTimeoutSecs = Long(v, min: 1, max: long.MaxValue) })"""
 tests   = "FullyQualifiedName~DbspNet.Tests.Configuration.DbspNetSettingsTests"
 expect  = "killed"
 

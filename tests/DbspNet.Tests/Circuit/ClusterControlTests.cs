@@ -38,6 +38,22 @@ public class ClusterControlTests
 
         public Action? OnAbort { get; set; }
 
+        public Action? OnCompile { get; set; }
+
+        public Action<GroupIntroduction>? OnJoin { get; set; }
+
+        public void Compile()
+        {
+            Heard.Enqueue("compile");
+            OnCompile?.Invoke();
+        }
+
+        public void Join(GroupIntroduction introduction)
+        {
+            Heard.Enqueue("join");
+            OnJoin?.Invoke(introduction);
+        }
+
         public void Go(in TickGo go)
         {
             Heard.Enqueue($"go {go.Tick}");

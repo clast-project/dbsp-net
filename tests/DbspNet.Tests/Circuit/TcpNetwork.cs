@@ -63,8 +63,8 @@ internal sealed class TcpNetwork(int groups) : IDisposable
         return Ends[group] = end;
     }
 
-    /// <summary>Joins the latest end of every group.</summary>
-    public void Connect()
+    /// <summary>Puts the relays of this life in place, before any group connects.</summary>
+    public void Prepare()
     {
         Relay[] earlier;
         lock (_relays)
@@ -80,9 +80,18 @@ internal sealed class TcpNetwork(int groups) : IDisposable
 
         Array.ForEach(earlier, r => r.Dispose()); // not under the lock: it waits for threads that may call CutAll
 
+    }
+
+    /// <summary>Joins one group to the others, which are at it too. To <paramref name="addresses"/>, but where a relay stands between.</summary>
+    public void Connect(int group, IReadOnlyList<IPEndPoint?> addresses, TimeSpan patience) => Ends[group].Connect(
+        [.. addresses.Select((a, to) => _relays.TryGetValue((to, group), out var relay) ? relay.Address : a!)], patience);
+
+    /// <summary>Joins the latest end of every group.</summary>
+    public void Connect()
+    {
+        Prepare();
         var failures = new Exception?[groups];
-        var threads = Enumerable.Range(0, groups).Select(g => new Thread(() => failures[g] = Record.Exception(() => Ends[g].Connect(
-            [.. Ends.Select((e, to) => _relays.TryGetValue((to, g), out var relay) ? relay.Address : e.Address)], HangGuard.Timeout)))).ToList();
+        var threads = Enumerable.Range(0, groups).Select(g => new Thread(() => failures[g] = Record.Exception(() => Connect(g, [.. Ends.Select(e => e.Address)], HangGuard.Timeout)))).ToList();
         threads.ForEach(t => t.Start());
         threads.ForEach(t => t.Join());
         if (failures.FirstOrDefault(f => f is not null) is { } failure)

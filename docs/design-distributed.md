@@ -172,7 +172,9 @@ Investigation: sketch the Phase 4a engine API calls (step, checkpoint, recover, 
 against (a) and (c) before 4a freezes it.
 
 **Built (2026-12-31):** the control side is an object, `ClusterControl` (§6.5, "The control side"), which reaches the groups by direct calls or over TCP. A launcher
-could host it, as in (a), or one of the groups, as in (b). That is still open.
+could host it, as in (a), or one of the groups, as in (b).
+
+**Decided (2027-01-01): (a).** The launcher and the coordinator are two classes that share a process on one host. So no group's crash takes the control side with it, and the launcher, which sees a process exit, can tell it at once.
 
 ### D3. Transport and codec
 
@@ -506,8 +508,10 @@ than fail.
 is named. Covered: W and the placement, the plan and partition fingerprints, the kinds of the step-boundary collectives, the
 exchanges in order with their payload formats, the operators, and the values in force of the thread-static compile switches,
 `MinRows` included. Added when built: the cluster's incarnation, the scale of a decimal (the frames leave it out), the compile options, the arguments of the resolve, and
-the compile overrides of an async context (trace blocks, step spill). A test fails when a new switch is not covered. The binary version and the environment's settings wait
-for step 3: in one real process they cannot differ.
+the compile overrides of an async context (trace blocks, step spill). A test fails when a new switch is not covered.
+
+**The rest, and the comparison over the control connection (2027-01-01; §6.5, "How a cluster starts up"):** the binary version, as the id of every managed module, the runtime, and the settings that can change a row. They are compared
+before anything is compiled, and the plans before any data link opens. Tests fail when a new setting is not said to be compared or exempt, and when a new static that can change is not.
 
 ### D14. Testing
 
@@ -581,7 +585,7 @@ stays offline), and availability (D10(b)/(c)).
    §6.5, "Bounded links and the inbox budget".
 3. **Multiprocess over TCP**, fixed membership, on one host (I7.2), then two machines. The first host's part is approved in four pieces
    (2026-12-31): the transport (**built**, §6.5, "Groups over TCP"); the control side's loop in the engine with its own connections, heartbeats and verdicts (**built**, §6.5, "The control side"); real processes
-   with a launcher; and I7.2. Measure
+   with a launcher, in three parts (the start-up and what is compared, **built**, §6.5, "How a cluster starts up"; the processes, their launcher and its guard; TPC-DI, and a run on Windows); and I7.2. Measure
    against the bars from I0.3 (§0): first the one-host G2 bar (SF10 batch 1, 2 × 6 within 5% of
    1 × 12 on the M4), then ≥1.6× one machine on two machines at 10 GbE, and the G1 bar (SF100
    batch 1 on machines each smaller than the working set). Before the two-machine part, **I3.3
@@ -1679,7 +1683,7 @@ gives no verdict. `DBSPNET_STALL_TIMEOUT_SECS` is what there is for that.
 
 *A failed tick* returns once all groups have stopped, or after 10 s. By then they have all been told.
 
-*What is left out.* Pushes are still direct calls: in the next part each process reads the input itself. So is the comparison of plans, which the next part puts on this connection, before the data links open. The simulation still gives up a tick that
+*What is left out.* Pushes are still direct calls: in the next part each process reads the input itself. The comparison of plans came on this connection with the start-up, below. The simulation still gives up a tick that
 stands still for a minute; that is the harness's, not the control side's.
 
 *What is checked.* `ClusterControlTests`: a process that ends before, in, after and between ticks, also when its data links break first; one that is silent, one that is slow; a control side that ends, is silent, or stands still for an hour; a link that breaks; a disk that hangs in a write and in a read; what is no message, both
@@ -1691,6 +1695,32 @@ listener had given up. Links now connect without the pool (`ClusterDoor.Reach`, 
 Gates, against main (`f1e93066`), on the M4: the default, codec, forced and forced+critical suites pass. The random programs of a cluster pass at `DBSPNET_RANDOM_PROGRAMS=4000` with three seeds, of which over TCP 100 for each family, as before. `w1profile` B/ev is identical on
 all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, gives the same digests, and B/ev within 0.4% (0.2 bytes, on q3). TPC-DI was not run: a circuit without groups runs none of the changed code on a step. The mutants of `control.toml`, `tcp.toml`, `cluster.toml`, `waits.toml` and
 `hang.toml` are killed. The new tests add 3 s to the cluster classes in the default suite, and 75 s to a forced one, nearly all of it for three more runs of the 26-view program.
+
+**How a cluster starts up (2027-01-01).** The first part of step 3's real processes. The control side now brings the groups to their first tick (`ClusterControl.StartUp`), and the simulation starts all its clusters that way, with either control side.
+
+| step | a group says | then | limit |
+|---|---|---|---|
+| 1 | what its process is (`ClusterBuild`) | compared; all are told to compile | 10 s |
+| 2 | what it compiled (`PlanSignature`), and where it listens | compared; all are told the addresses, and a digest of what was agreed | 5 min |
+| 3 | that it is connected, and ready | the first tick may run | 40 s |
+
+- **A difference** ends the start with a `PlanDisagreementException` that names the first one, and the groups: "the processes of the cluster are not alike: setting DBSPNET_SIGNED_INPUTS: False in group 0, True in group 2". Nothing was compiled by then, or no group knows where another is.
+- **A group that fails, ends, is silent or is late** is named as in a tick, and the others are stopped, also in the middle of connecting. The links' own limit is 30 s, shorter than the third step's, so that a link that cannot be made is named as one. Compiling cannot be interrupted: the error does not wait for it, but whoever disposes the group does.
+  An answer after the limit is late, whether or not anybody has looked at the clock since; one that comes before the group was told to go on has failed it too, since it cannot be so.
+- **A group checks the digest** against its own plan before it connects, so it does not rely on the control side alone. It also checks that it compiled for itself and not for another group, which no fact that is compared says. If it was stopped while it compiled, so is the circuit it then has.
+- **What a process is:** the .NET version, the architecture, the culture, the id of every managed module beside the program (a deterministic build's id is a hash of what was compiled in), and 11 settings. The engine and the program that run are named apart. What these refer to and .NET finds elsewhere, such as another shared framework, is compared too; the core framework goes by its version. The modules are read from the files, since two processes need not have loaded the same ones yet, and a process is refused if it has loaded something else than that, if two builds of one module are beside the program, or if it has loaded one that is used from where .NET does not look: then nobody can say what it will run. All this is looked at again when the program has compiled, and must be the same. What is loaded later still is not looked at. So a program in a single file cannot be in a cluster. Of each entry in the settings' registry it is said in the code whether it is compared or may differ, and why. May differ: memory,
+  spilling, time limits, checkpoints and instruments, which change no row. So groups with different memory can run together.
+- **Statics.** The simulation's groups share each static by accident, and real processes do not. `PlanAgreementTests` lists every one in the engine that can change, and each is compared or exempt by its own name, with a reason. None was found that could change a row.
+- **`RangeRankOp`'s sample** was drawn with a seed that .NET makes anew in every process. All groups read the same samples, so it was never wrong, but the ranges fell differently in each run. It is now the 1,024 rows with the smallest hashes: that depends on the rows alone, not on the process, nor on the order they come in, which a spill can change. So two runs hold each row on the same worker and can be compared worker by worker.
+
+*What is left out.* The simulation compiles on the test's thread beforehand, since the compile switches are its thread's. Real processes, the launcher, the secret's way to them and their input are the next part.
+
+*What is checked.* `ClusterStartUpTests`: the order, with either control side; processes and plans that differ; a group that throws or ends while it compiles or connects; one that is late at each step, and one that speaks out of turn; a cluster or a group that is disposed meanwhile. In each, no thread or socket is left.
+`PlanAgreementTests`: every setting, module and static.
+
+Gates, against main (`61565360`), on the M4: the default, codec, forced and forced+critical suites pass. The random programs of a cluster pass at `DBSPNET_RANDOM_PROGRAMS=4000` with three seeds (one run at a time: three at once use up the machine's ports). `w1profile` B/ev is identical on
+all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, gives the same digests, and B/ev within 0.1 bytes. TPC-DI was not run: a circuit without groups runs none of the changed code on a step, but for a range rank's sample. The mutants of `startup.toml` (new, 44),
+`control.toml` and `cluster.toml` are killed. The new tests take about 1.5 s.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into
@@ -2007,7 +2037,7 @@ A note that starts with `check:` marks one of the 96 checks. Line numbers are at
 | `Core/Operators/Stateful/RangeRankOp.cs:263` | S (G) | `_route.Take(src, _worker)` takes ownership of the sender's `List`; each sender's `nets` is folded into `newCounts` (`:250`), so every replica learns every range's count. |
 | `Core/Operators/Stateful/RangeRankOp.cs:285` | G | Every replica narrows all W counts and offsets, so an overflow fails all of them alike (a replica that fails alone hangs the others at the next barrier). Needs all W nets. |
 | `Core/Operators/Stateful/RangeRankOp.cs:322` | S (G) | `Publish(sample)`: the same sample list reference is broadcast to all W destinations (loop `:320`). |
-| `Core/Operators/Stateful/RangeRankOp.cs:340` | G | The reservoir RNG is seeded with `HashCode.Combine(_worker, _rowsAtSplit)`. Worker identity only; any value is correct. |
+| `Core/Operators/Stateful/RangeRankOp.cs:340` | G | The reservoir RNG is seeded with `HashCode.Combine(_worker, _rowsAtSplit)`. Worker identity only; any value is correct. (Since 2027-01-01 the seed is the same in every process.) |
 | `Core/Operators/Stateful/RangeRankOp.cs:379` | S (G) | `ChooseSplitters` peeks every source's sample with `_samples.Read(src, _worker)`; every replica must compute the same splitters. |
 | `Core/Operators/Stateful/RangeRankOp.cs:397` | G | W − 1 weighted quantiles (`next < _workers`, `next * total / _workers`, `:403`): one range per global worker. |
 | `Core/Operators/Stateful/RangeRankOp.cs:424` | G | `RangeOf`: the range index is the owning worker id; with no splitters every row goes to range 0 = **worker 0** (worker-0 designation). |

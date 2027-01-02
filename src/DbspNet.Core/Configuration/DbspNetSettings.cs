@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Collections;
 using System.Globalization;
+using System.Text.Json;
 
 namespace DbspNet.Core.Configuration;
 
@@ -540,113 +541,128 @@ public sealed record DbspNetSettings
     public sealed record Setting(string Name, SettingClass Class, string Default, string Description)
     {
         internal Func<DbspNetSettings, string, DbspNetSettings> Apply { get; init; } = (s, _) => s;
+
+        /// <summary>Reads the value, if the processes of a cluster must have the same (docs/design-distributed.md, D13): one that can change a row, the worker that
+        /// holds it, or the exchanges that are made.</summary>
+        internal Func<DbspNetSettings, object?>? Shared { get; init; }
+
+        /// <summary>Otherwise, why they may differ.</summary>
+        internal string? MayDiffer { get; init; }
+
+        internal Setting Same(Func<DbspNetSettings, object?> read) => this with { Shared = read };
+
+        internal Setting Own(string why) => this with { MayDiffer = why };
     }
+
+    private const string OwnMemory = "how a process holds its memory and files, which changes no row";
+    private const string NoCheckpoints = "checkpoints, which a group of a cluster refuses";
+    private const string OnlyTests = "read by the test assembly only";
 
     /// <summary>Every setting, in documentation order (docs/settings.md lists the same).</summary>
     public static IReadOnlyList<Setting> Registry { get; } =
     [
         // Server and deployment.
         S("WORKERS", "1", "Worker count W; a program whose views don't all shard runs serially (logged). A W recorded in a checkpoint wins.",
-            (s, v) => s with { Workers = Int(v, min: 1) }),
+            (s, v) => s with { Workers = Int(v, min: 1) }).Own("the placement says how many workers there are, and is compared"),
         S("SNAPSHOT_DIR", "unset", "Checkpoint directory; unset is not persistent. A deploy's own SnapshotDir wins.",
-            (s, v) => s with { SnapshotDir = v }),
+            (s, v) => s with { SnapshotDir = v }).Own(NoCheckpoints),
         S("CHECKPOINT_INTERVAL_SECS", "60", "Seconds between snapshots (each batch still journals), or batch (a snapshot per batch) or none.",
-            (s, v) => s with { CheckpointInterval = CheckpointIntervalValue(v) }),
+            (s, v) => s with { CheckpointInterval = CheckpointIntervalValue(v) }).Own(NoCheckpoints),
         S("OUTPUT_MODE", "incremental", "incremental commits each batch's net change; truncate rewrites every output view each batch.",
-            (s, v) => s with { OutputTruncate = Choice(v, ("incremental", false), ("truncate", true)) }),
+            (s, v) => s with { OutputTruncate = Choice(v, ("incremental", false), ("truncate", true)) }).Own("how the server writes an output, which no group does"),
         S("BROADCAST_MAX_ROWS", "1000", "Broadcast dimensions of at most this many rows in parallel joins; 0 or off disables.",
-            (s, v) => s with { BroadcastMaxRows = IsWord(v, "off") ? 0 : Long(v, min: 0) }),
+            (s, v) => s with { BroadcastMaxRows = IsWord(v, "off") ? 0 : Long(v, min: 0) }).Same(s => s.BroadcastMaxRows),
         S("BROADCAST_VIEWS", "unset", "Comma-separated views to broadcast as small dimensions too.",
-            (s, v) => s with { BroadcastViews = List(v) }),
+            (s, v) => s with { BroadcastViews = List(v) }).Same(s => JsonSerializer.Serialize(s.BroadcastViews.Order(StringComparer.Ordinal))),
         S("SUBQUERY_PAIRS", "spread", "spread compares a correlated subquery without an equality on all workers; gather on one.",
-            (s, v) => s with { GatherSubqueryPairs = Choice(v, ("spread", false), ("gather", true)) }),
+            (s, v) => s with { GatherSubqueryPairs = Choice(v, ("spread", false), ("gather", true)) }).Same(s => s.GatherSubqueryPairs),
         S("INPUT_ORDER", "size", "size reads inputs smallest first; spec keeps the spec's order.",
-            (s, v) => s with { InputsBySize = Choice(v, ("size", true), ("spec", false)) }),
+            (s, v) => s with { InputsBySize = Choice(v, ("size", true), ("spec", false)) }).Same(s => s.InputsBySize),
         S("CLOCK_RESOLUTION_USECS", "1000000", "Granularity of the clock NOW() reads, in microseconds.",
-            (s, v) => s with { ClockResolutionMicros = Long(v, min: 1) }),
+            (s, v) => s with { ClockResolutionMicros = Long(v, min: 1) }).Same(s => s.ClockResolutionMicros),
         S("INGEST_VALIDATE", "on", "Reject VARCHAR input that is not valid UTF-8. off passes the bytes through (garbage in, garbage out).",
-            (s, v) => s with { IngestValidate = Bool(v) }),
+            (s, v) => s with { IngestValidate = Bool(v) }).Same(s => s.IngestValidate),
         S("INGEST_ERRORS", "quarantine", "What an ingest row error does: quarantine pushes the batch's good rows and logs each bad row in error_view; reject fails the whole batch. A batch error (a column's Arrow type) always fails the batch.",
-            (s, v) => s with { IngestQuarantine = Choice(v, ("quarantine", true), ("reject", false)) }),
+            (s, v) => s with { IngestQuarantine = Choice(v, ("quarantine", true), ("reject", false)) }).Same(s => s.IngestQuarantine),
         S("SIGNED_INPUTS", "off", "on compiles operators that stay exact when a delete removes a row never inserted (slower); off assumes it never happens, as Feldera does.",
-            (s, v) => s with { SignedInputs = Bool(v) }),
+            (s, v) => s with { SignedInputs = Bool(v) }).Same(s => s.SignedInputs),
         S("STALL_TIMEOUT_SECS", "unset", "Fail a parallel step (W>1) when a worker makes no progress (stays in one operator) for this many seconds (at most 31536000, a year), and abandon its thread; unset never does, as Feldera. A deadlock between workers fails at once either way.",
-            (s, v) => s with { StallTimeoutSecs = Long(v, min: 1, max: MaxStallTimeoutSecs) }),
+            (s, v) => s with { StallTimeoutSecs = Long(v, min: 1, max: MaxStallTimeoutSecs) }).Own("when a process gives up, which changes no row"),
 
         // Memory, spilling and residency.
         S("MEMORY_LIMIT_MIB", "unset", "The limit memory-pressure levels are measured against; unset is the GC's available memory.",
-            (s, v) => s with { MemoryLimitMib = Mib(v, min: 1) }),
+            (s, v) => s with { MemoryLimitMib = Mib(v, min: 1) }).Own(OwnMemory),
         S("PRESSURE", "on", "The memory-pressure monitor: on or off. The test suites also pin a level: low, moderate, high or critical.",
             (s, v) => s with
             {
                 Pressure = Choice(v, ("on", PressureSetting.On), ("off", PressureSetting.Off), ("low", PressureSetting.Low),
                     ("moderate", PressureSetting.Moderate), ("high", PressureSetting.High), ("critical", PressureSetting.Critical)),
-            }),
+            }).Own(OwnMemory),
         S("SPILL", "off", "Spill large unpersisted runs to files mid-batch. Needs DBSPNET_BLOCK_CACHE_MIB.",
-            (s, v) => s with { Spill = Bool(v) }),
+            (s, v) => s with { Spill = Bool(v) }).Own(OwnMemory),
         S("SPILL_MIN_MIB", "10", "The smallest run that spills, in MiB (Feldera's min_spill_size); 0 spills every run.",
-            (s, v) => s with { SpillMinMib = Mib(v, min: 0) }),
+            (s, v) => s with { SpillMinMib = Mib(v, min: 0) }).Own(OwnMemory),
         S("BLOCK_CACHE_MIB", "0", "Budget of the evicting block cache in MiB; 0 is no cache (blocks stay resident).",
-            (s, v) => s with { BlockCacheMib = Mib(v, min: 0) }),
+            (s, v) => s with { BlockCacheMib = Mib(v, min: 0) }).Own(OwnMemory),
         S("BLOCK_SPILL_DIR", "temp dir", "Scratch directory for spilled runs, output-index runs and spilled exchange frames.",
-            (s, v) => s with { BlockSpillDir = v }),
+            (s, v) => s with { BlockSpillDir = v }).Own(OwnMemory),
         S("EXCHANGE_INBOX_MIB", "256", "What one process of a cluster holds in memory of the frames it received and has yet to decode, in MiB; the rest goes to a file. off is unbounded, 0 writes them all. No effect outside a cluster.",
-            (s, v) => s with { ExchangeInboxMib = IsWord(v, "off") ? null : Mib(v, min: 0) }),
+            (s, v) => s with { ExchangeInboxMib = IsWord(v, "off") ? null : Mib(v, min: 0) }).Own(OwnMemory),
         S("STEP_SPILL_ROWS", "off", "Freeze in-step deltas to blocks every this many rows (262144 on TPC-DI); off by default. 0 is the test suites' forced mode.",
-            (s, v) => s with { StepSpillRows = IsWord(v, "off") ? null : Long(v, min: 0) }),
+            (s, v) => s with { StepSpillRows = IsWord(v, "off") ? null : Long(v, min: 0) }).Same(s => s.StepSpillRows),
         S("WINDOW_WRITEBACK_MIB", "1024", "Budget of window stores' write-back caches in MiB; off is unbounded, 0 drops them every step.",
-            (s, v) => s with { WindowWriteBackMib = IsWord(v, "off") ? null : Mib(v, min: 0) }),
+            (s, v) => s with { WindowWriteBackMib = IsWord(v, "off") ? null : Mib(v, min: 0) }).Own(OwnMemory),
         S("STREAM_RELEASE", "on", "Release stream values after their last reader. off is a kill switch (costs memory).",
-            (s, v) => s with { StreamRelease = Bool(v) }),
+            (s, v) => s with { StreamRelease = Bool(v) }).Own(OwnMemory),
         S("TRACE_BLOCKS", "on", "Hold traces as reference-free blocks. off is a kill switch (managed traces; no spilling).",
-            (s, v) => s with { TraceBlocks = Bool(v) }),
+            (s, v) => s with { TraceBlocks = Bool(v) }).Same(s => s.TraceBlocks),
 
         // Persistence.
         S("STATE_LAYOUT", "runs", "On-disk trace layout: runs (incremental checkpoints, lazy restore) or stream. Restore reads either.",
-            (s, v) => s with { StateLayoutRuns = Choice(v, ("runs", true), ("stream", false)) }),
+            (s, v) => s with { StateLayoutRuns = Choice(v, ("runs", true), ("stream", false)) }).Own(NoCheckpoints),
         S("SNAPSHOT_FSYNC", "on", "fsync a checkpoint before it commits; off survives a process crash but not power loss.",
-            (s, v) => s with { SnapshotFsync = Bool(v) }),
+            (s, v) => s with { SnapshotFsync = Bool(v) }).Own(NoCheckpoints),
         S("ACCEPT_STAMP", "unset", "Development only: restore a snapshot another build wrote, whose release stamp is exactly this (the refusal quotes it). Its state holds that build's results. Logged, and recorded in later snapshots; a release build ignores it.",
-            (s, v) => s with { AcceptStamp = v }),
+            (s, v) => s with { AcceptStamp = v }).Own(NoCheckpoints),
         S("CHECKPOINT_GC", "on", "Use the batch GC latency mode during checkpoint and restore. It is process-wide, so an embedding host may turn it off.",
-            (s, v) => s with { CheckpointGc = Bool(v) }),
+            (s, v) => s with { CheckpointGc = Bool(v) }).Own(NoCheckpoints),
         S("RESTORE_PARALLEL", "clamp(cores/2, 1, 8)", "Operators restored at once: restore speed against peak memory.",
-            (s, v) => s with { RestoreParallel = Int(v, min: 1) }),
+            (s, v) => s with { RestoreParallel = Int(v, min: 1) }).Own(NoCheckpoints),
         S("READ_HANDLES", "512", "Read file handles kept open (LRU).",
-            (s, v) => s with { ReadHandles = Int(v, min: 1) }),
+            (s, v) => s with { ReadHandles = Int(v, min: 1) }).Own(NoCheckpoints),
         S("RUN_COMPRESSION", "zstd", "Run-file block codec: zstd, lz4 (faster, larger) or none. Readers decode all three.",
             (s, v) => s with
             {
                 RunCompression = Choice(v, ("zstd", RunCompressionSetting.Zstd), ("lz4", RunCompressionSetting.Lz4), ("none", RunCompressionSetting.None)),
-            }),
+            }).Own(NoCheckpoints),
         S("OUTPUT_NATIVE", "auto", "A view's full write from its blocks builds its batches in native Arrow buffers (on) or managed ones (auto, off). A full write streams one batch at a time, so auto is managed (docs/design-memory-limits.md §7).",
-            (s, v) => s with { OutputNative = Choice<bool?>(v, ("auto", null), ("on", true), ("off", false)) }),
+            (s, v) => s with { OutputNative = Choice<bool?>(v, ("auto", null), ("on", true), ("off", false)) }).Own("how the server writes an output, which no group does"),
 
         // Test knobs.
         T("STEP_SPILL_FORCED_CHUNK", "4096", "Chunk size of the forced step-spill mode (DBSPNET_STEP_SPILL_ROWS=0); the nightly suites use 2.",
-            (s, v) => s with { StepSpillForcedChunk = Int(v, min: 1) }),
+            (s, v) => s with { StepSpillForcedChunk = Int(v, min: 1) }).Same(s => s.StepSpillForcedChunk),
         T("RUN_SPAN_BLOCK_BYTES", "80000", "Largest file block of a giant group's span; the nightly suites use 8192.",
-            (s, v) => s with { RunSpanBlockBytes = Long(v, min: 1) }),
+            (s, v) => s with { RunSpanBlockBytes = Long(v, min: 1) }).Own(OwnMemory),
         T("RUN_SPAN_BLOCK_ENTRIES", "262144", "Most entries of one hash per compacted block; the nightly suites use 16.",
-            (s, v) => s with { RunSpanBlockEntries = Int(v, min: 1) }),
+            (s, v) => s with { RunSpanBlockEntries = Int(v, min: 1) }).Own(OwnMemory),
         T("STEP_SPILL_STATS", "unset", "File the test assembly writes step-spill counts to at exit (the nightly's proof that the forced suite spilled).",
-            (s, v) => s with { StepSpillStats = v }),
+            (s, v) => s with { StepSpillStats = v }).Own(OnlyTests),
         T("EXCHANGE_CODEC_STATS", "unset", "Run every parallel SQL circuit the test assembly compiles with its exchanges encoding and decoding each batch, and append the counts to this file at exit (the nightly's exchange-codec suite).",
-            (s, v) => s with { ExchangeCodecStats = v }),
+            (s, v) => s with { ExchangeCodecStats = v }).Own(OnlyTests),
         T("RANDOM_PROGRAMS", "unset", "Random programs per type family in the random-program oracles (the nightly runs thousands); unset runs the fixed-seed PR subset.",
-            (s, v) => s with { RandomPrograms = Int(v, min: 1) }),
+            (s, v) => s with { RandomPrograms = Int(v, min: 1) }).Own(OnlyTests),
         T("RANDOM_SEED", "unset", "Seed of the first random program (program i has seed + i); a failure prints its seed, and this with DBSPNET_RANDOM_PROGRAMS=1 replays it.",
-            (s, v) => s with { RandomSeed = Long(v, min: 0) }),
+            (s, v) => s with { RandomSeed = Long(v, min: 0) }).Own(OnlyTests),
         T("CRASH_SHARD", "unset", "k/n (1 <= k <= n): run only the crash loops i of each configuration with i mod n = k - 1; the nightly crash-loops job splits its loops across n jobs this way. Unset runs every loop.",
-            (s, v) => s with { CrashShard = Shard(v) }),
+            (s, v) => s with { CrashShard = Shard(v) }).Own(OnlyTests),
         T("CGROUP_TESTS", "off", "on: run the Linux cgroup memory tests (the kernel-kill gate and the deliberate-kill recovery test), which start children in a systemd-run scope with passwordless sudo; PR CI sets it on both arches.",
-            (s, v) => s with { CgroupTests = Bool(v) }),
+            (s, v) => s with { CgroupTests = Bool(v) }).Own(OnlyTests),
         T("CORRUPTION_FLIPS", "unset", "Byte flips per configuration in the checkpoint corruption sweep (the nightly runs thousands); unset runs the PR slice. Flip i of a configuration is seeded by i, so a failure names the flip that replays it.",
-            (s, v) => s with { CorruptionFlips = Int(v, min: 1) }),
+            (s, v) => s with { CorruptionFlips = Int(v, min: 1) }).Own(OnlyTests),
         T("SLT_CORPUS", "unset", "The extracted sqllogictest corpus's test directory, which the nightly sqllogictest gate runs (scripts/sqllogictest/fetch.sh); unset runs only the vendored PR slice.",
-            (s, v) => s with { SltCorpus = v }),
+            (s, v) => s with { SltCorpus = v }).Own(OnlyTests),
         T("SLT_FILES", "unset", "Comma-separated corpus files (relative to DBSPNET_SLT_CORPUS) the nightly sqllogictest gate runs instead of the day's rotation; a failure prints the setting that replays it.",
-            (s, v) => s with { SltFiles = List(v) }),
+            (s, v) => s with { SltFiles = List(v) }).Own(OnlyTests),
 
         // Diagnostics.
         D("PROFILE", "Per-batch phase and per-operator profile on stderr.", (s, v) => s with { Profile = Bool(v) }),
@@ -741,7 +757,7 @@ public sealed record DbspNetSettings
         new(Prefix + name, SettingClass.Test, @default, description) { Apply = apply };
 
     private static Setting D(string name, string description, Func<DbspNetSettings, string, DbspNetSettings> apply) =>
-        new(Prefix + name, SettingClass.Diagnostic, "off", description) { Apply = apply };
+        new(Prefix + name, SettingClass.Diagnostic, "off", description) { Apply = apply, MayDiffer = "an instrument: it measures, and changes no row" };
 
     // ---- Value parsers (each throws FormatException with the accepted forms) --------------
 

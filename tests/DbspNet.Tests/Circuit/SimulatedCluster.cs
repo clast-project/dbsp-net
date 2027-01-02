@@ -609,23 +609,17 @@ internal sealed class SimulatedCluster : IDisposable
             }
 
             Programs = programs;
-            var signatures = programs.Select(p => p.Circuit.Signature()).ToArray();
-            tcp?.Connect();
-            foreach (var p in programs)
-            {
-                p.Circuit.Admit(signatures);
-            }
-
+            tcp?.Prepare();
             Network.Quiet = g => programs[g].Circuit.Progress.All(w => w.State != WorkerState.Running);
             Array.ForEach(_ends, e => e.OnCrash = Died);
 
             // A failed tick is waited for as long as it takes to stop, unless a test says otherwise: under forced spill an operator may take long.
             var times = control.Of(-1);
-            Control = new ClusterControl(placement.Groups, programs[0].Circuit.Boundary.Kinds, times == ControlTimes.Shipped ? times with { Stop = HangGuard.Timeout } : times)
+            Control = new ClusterControl(placement.Groups, kinds: null, times == ControlTimes.Shipped ? times with { Stop = HangGuard.Timeout } : times)
             {
                 Polled = StandsStill,
             };
-            _agents = [.. programs.Select((p, g) => new GroupAgent(p.Circuit, go =>
+            _agents = [.. programs.Select((p, g) => new GroupAgent(Start(p, g, times.Links), (_, go) =>
             {
                 BeforeTick?.Invoke(g);
                 var done = p.RunTick(go);
@@ -641,6 +635,7 @@ internal sealed class SimulatedCluster : IDisposable
                     _agents[g].Start(_direct[g]);
                 }
 
+                Control.StartUp();
                 return;
             }
 
@@ -660,9 +655,12 @@ internal sealed class SimulatedCluster : IDisposable
             {
                 _clients[g].Start(_agents[g]);
             }
+
+            Control.StartUp();
         }
         catch
         {
+            Control?.Dispose();
             Array.ForEach(_clients, c => c.Dispose());
             _server?.Dispose();
             Array.ForEach(_agents, a => a.Dispose());
@@ -670,6 +668,20 @@ internal sealed class SimulatedCluster : IDisposable
             throw;
         }
     }
+
+    // What a real process does before its first tick, but that it compiled already: on the test's thread, whose switches are in force there.
+    private GroupStart Start(ParallelCompiledProgram program, int group, TimeSpan links) => new()
+    {
+        Group = group,
+        Build = () => s_build,
+        Compile = () => program.Circuit,
+        Address = Tcp is null ? null : () => Tcp.Ends[group].Address,
+        Connect = Tcp is null ? null : addresses => Tcp.Connect(group, addresses, links),
+        GiveUp = Tcp is null ? null : () => Tcp.Ends[group].Dispose(),
+    };
+
+    // Of one process: read once.
+    private static readonly IReadOnlyList<PlanFact> s_build = ClusterBuild.Facts();
 
     /// <summary>The control side, as real processes have it.</summary>
     public ClusterControl Control { get; }

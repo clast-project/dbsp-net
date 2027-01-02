@@ -391,8 +391,8 @@ timeout = 60
 [[mutant]]
 id      = "cluster-missing-group"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
-find    = '''if (groups.Count != cluster.Groups)'''
-replace = '''if (groups.Count > cluster.Groups)'''
+find    = '''if (groups != cluster.Groups)'''
+replace = '''if (groups > cluster.Groups)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
 expect  = "killed"
 timeout = 60
@@ -739,8 +739,8 @@ timeout = 60
 # A group runs a plan that the others did not agree on.
 id      = "agree-own-plan-unchecked"
 file    = "src/DbspNet.Core/Circuit/ParallelCircuit.cs"
-find    = '''if (!groups[Shape.Group].Facts.SequenceEqual(Signature().Facts))'''
-replace = '''if (groups[Shape.Group].Facts.Count == 0)'''
+find    = '''if (Signature().Digest() != agreed)'''
+replace = '''if (agreed.Length == 0)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.PlanAgreementTests."
 expect  = "killed"
 timeout = 60

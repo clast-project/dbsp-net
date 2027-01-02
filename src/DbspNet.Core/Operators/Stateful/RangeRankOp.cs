@@ -344,23 +344,27 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
         _samples.Complete([sample.Population]);
     }
 
-    // Up to SampleRows of this worker's inserted rows and its state, uniformly (a reservoir), with the
-    // number of rows they stand for. Need not be deterministic: every replica reads the same samples.
+    // Up to SampleRows of this worker's inserted rows and its state, with the number of rows they stand for: those with the
+    // smallest hashes, which say nothing of where a row sorts. Every replica reads the same samples, so any would do. These depend
+    // on the rows alone, not on their order, which a spill or an exchange can change, nor on the process: so two runs hold each
+    // row on the same worker, and can be compared worker by worker.
     private (List<StructuralRow> Rows, long Population) Sample(ZSet<StructuralRow, Z64> delta)
     {
-        var rng = new Random(HashCode.Combine(_worker, _rowsAtSplit));
-        var sample = new List<StructuralRow>(SampleRows);
+        var last = Comparer<(uint Hash, StructuralRow Row)>.Create((a, b) =>
+            b.Hash.CompareTo(a.Hash) is var byHash && byHash != 0 ? byHash : _order.Compare(b.Row, a.Row));
+        var kept = new PriorityQueue<StructuralRow, (uint Hash, StructuralRow Row)>(SampleRows, last); // the largest comes out first
         long seen = 0;
         void Offer(StructuralRow row)
         {
             seen++;
-            if (sample.Count < SampleRows)
+            var key = (unchecked((uint)row.GetHashCode()), row);
+            if (kept.Count < SampleRows)
             {
-                sample.Add(row);
+                kept.Enqueue(row, key);
             }
-            else if (rng.NextInt64(seen) is var k && k < SampleRows)
+            else
             {
-                sample[(int)k] = row;
+                kept.EnqueueDequeue(row, key);
             }
         }
 
@@ -377,6 +381,8 @@ internal sealed class RangeRankOp : IOperator, ISnapshotable, IIntrospectable, I
             Offer(row);
         }
 
+        var sample = kept.UnorderedItems.Select(k => k.Element).ToList();
+        sample.Sort(_order);
         return (sample, seen);
     }
 

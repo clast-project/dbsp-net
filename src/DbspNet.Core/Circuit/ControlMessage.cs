@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Buffers.Binary;
+using System.Net;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -13,12 +14,17 @@ internal enum ControlKind
     Beat,
 
     // To a group.
+    Compile,
+    Join,
     Go,
     Ask,
     Mark,
     Abort,
 
     // From a group.
+    Built,
+    Planned,
+    Ready,
     Done,
     Failed,
     Faulted,
@@ -66,6 +72,9 @@ internal sealed record FailureWords(string Type, string Message, int? Group = nu
 /// <param name="Previous">The tick that <paramref name="Values"/> are the result of, in a go.</param>
 /// <param name="Values">A go's last boundary, or a done's partials.</param>
 /// <param name="To">The group that a marker is for.</param>
+/// <param name="Facts">What a group's process is, or what it compiled.</param>
+/// <param name="Agreed">Of a join: <see cref="GroupIntroduction.Agreed"/>.</param>
+/// <param name="Addresses">Of a join, by group; of a planned, the group's own.</param>
 /// <param name="Failure">Of an abort, a failed and a faulted; in a beat and a report, what failed the group earlier.</param>
 internal sealed record ControlMessage(
     [property: JsonRequired] ControlKind Kind,
@@ -77,7 +86,10 @@ internal sealed record ControlMessage(
     int? To = null,
     FailureWords? Failure = null,
     GroupReport? Report = null,
-    DiskWait? Disk = null)
+    DiskWait? Disk = null,
+    IReadOnlyList<PlanFact>? Facts = null,
+    string? Agreed = null,
+    string?[]? Addresses = null)
 {
     /// <summary>The most that a message may take. A report takes a few hundred bytes for each worker.</summary>
     internal const int MostBytes = 16 << 20;
@@ -106,6 +118,25 @@ internal sealed record ControlMessage(
     }
 
     internal TickDone ToDone() => new(Need(Tick), Need(Values));
+
+    internal static ControlMessage Join(GroupIntroduction introduction) =>
+        new(ControlKind.Join, Agreed: introduction.Agreed, Addresses: [.. introduction.Addresses.Select(a => a?.ToString())]);
+
+    internal static ControlMessage Planned(PlanSignature plan, IPEndPoint? address) => new(ControlKind.Planned, Facts: plan.Facts, Addresses: [address?.ToString()]);
+
+    internal GroupIntroduction ToIntroduction() => new(Need(Agreed), [.. Need(Addresses).Select(Address)]);
+
+    /// <summary>Where the group that says this listens.</summary>
+    internal IPEndPoint? OwnAddress => Need(Addresses) is [var own] ? Address(own) : throw Incomplete();
+
+    private static IPEndPoint? Address(string? text) =>
+        text is null ? null : IPEndPoint.TryParse(text, out var address) && address.Port != 0 ? address : throw new InvalidDataException("an address that is none");
+
+    internal PlanSignature SignatureOf(int group)
+    {
+        var facts = Need(Facts);
+        return facts.All(f => f.Section is not null && f.Item is not null && f.Value is not null) ? new PlanSignature(group, facts) : throw Incomplete();
+    }
 
     internal GroupHealth Health => new(Failure?.ToException(), Disk);
 

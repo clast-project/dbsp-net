@@ -1,6 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Globalization;
+using System.Net;
 
 namespace DbspNet.Core.Circuit;
 
@@ -27,6 +28,18 @@ internal sealed record ControlTimes
     /// <summary>How long a failed tick waits for the groups to stop, before it says that it failed.</summary>
     internal TimeSpan Stop { get; init; } = TimeSpan.FromSeconds(10);
 
+    /// <summary>How long a group may take to say what it is, once it is connected.</summary>
+    internal TimeSpan Build { get; init; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>How long it may take to compile its program.</summary>
+    internal TimeSpan Compile { get; init; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>How long a group waits for the others to connect to it,</summary>
+    internal TimeSpan Links { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>and how long the control side waits for a group to be ready after that: longer, so that it hears which connection was not made.</summary>
+    internal TimeSpan Ready { get; init; } = TimeSpan.FromSeconds(40);
+
     /// <summary>Tests: the clock that silence and waits are measured by (<see cref="AwakeClock"/>); null: the system's.</summary>
     internal Func<long>? Now { get; init; }
 
@@ -39,9 +52,33 @@ internal sealed record ControlTimes
 /// <param name="Disk">Its oldest disk call that has not returned.</param>
 internal readonly record struct GroupHealth(Exception? Fault, DiskWait? Disk);
 
+/// <summary>What the groups agreed on, and how they reach each other.</summary>
+/// <param name="Agreed">The <see cref="PlanSignature.Digest"/> of what every group compiled.</param>
+/// <param name="Addresses">Where each group listens for the others, by group; null if that is not by address.</param>
+internal sealed record GroupIntroduction(string Agreed, IReadOnlyList<IPEndPoint?> Addresses);
+
+/// <summary>What a group has done before its first tick, in this order.</summary>
+internal enum StartStep
+{
+    /// <summary>It said what its process is (<see cref="ClusterBuild"/>).</summary>
+    Built,
+
+    /// <summary>It compiled, and said what.</summary>
+    Planned,
+
+    /// <summary>It is connected to the others, and can run a tick.</summary>
+    Ready,
+}
+
 /// <summary>What the control side says to one group. From any thread, and never waits.</summary>
 internal interface IGroupLink
 {
+    /// <summary>The processes are alike: compile. It answers with its plan.</summary>
+    void Compile();
+
+    /// <summary>The plans are the same: connect to the others. It answers that it is ready.</summary>
+    void Join(GroupIntroduction introduction);
+
     /// <summary>Run a tick. It answers with done or failed.</summary>
     void Go(in TickGo go);
 
@@ -58,6 +95,15 @@ internal interface IGroupLink
 /// <summary>What a group says to the control side. From any thread, and never waits.</summary>
 internal interface IControlLink
 {
+    /// <summary>What its process is.</summary>
+    void Built(PlanSignature build);
+
+    /// <summary>What it compiled, and where it listens for the others.</summary>
+    void Planned(PlanSignature plan, IPEndPoint? address);
+
+    /// <summary>It can run ticks.</summary>
+    void Ready();
+
     /// <summary>It ran the tick.</summary>
     /// <param name="done">Its partials are read before this returns, or before the next tick (<see cref="TickDone"/>).</param>
     void Done(in TickDone done);
@@ -110,6 +156,8 @@ internal sealed class RemoteFailureException(string type, string message) : Exce
 /// fails, it stops the others and says which it was.
 /// </summary>
 /// <remarks>
+/// <para><b>Before the first tick</b> (<see cref="StartUp"/>) it compares what the processes are, then lets them compile, compares the plans, and only then tells them where the
+/// others are. Whoever fails meanwhile, ends, or takes too long is named as in a tick.</para>
 /// <para><b>What is said to it</b> comes on any thread, and is judged at once, also between two ticks. It does not know how it comes: by direct calls, or over a
 /// connection (<see cref="TcpControlServer"/>).</para>
 /// <para><b>Whom it blames.</b> The first group that gives a reason of its own, whose process ended, that has been silent for too long, or whose disk does not answer. A group that
@@ -122,7 +170,9 @@ internal sealed class ClusterControl : IDisposable
 {
     private readonly object _gate = new(); // for all below; no group is spoken to under it
     private readonly Member[] _members;
-    private readonly BoundaryCombiner _combiner;
+    private BoundaryCombiner? _combiner; // null until the groups have agreed
+    private StartStep? _awaited; // what the groups are to say next, before the first tick
+    private TimeSpan? _opened; // since when; null before the start
     private readonly ControlTimes _times;
     private readonly AwakeClock _awake;
     private IReadOnlyList<IGroupLink> _links = [];
@@ -146,14 +196,22 @@ internal sealed class ClusterControl : IDisposable
 
         public TickDone Done { get; set; }
 
+        public StartStep? Said { get; set; } // its last step before the first tick
+
+        public StartStep Told { get; set; } // the last it may say: one that is ahead of its turn has not done what it says
+
+        public PlanSignature? Signature { get; set; } // what it said of its process, then of its plan
+
+        public IPEndPoint? Address { get; set; }
+
         public GroupReport? Report { get; set; }
     }
 
-    /// <param name="kinds">The step-boundary collectives, which every group has the same.</param>
-    internal ClusterControl(int groups, CollectiveKind[] kinds, ControlTimes? times = null)
+    /// <param name="kinds">The step-boundary collectives, which every group has the same, if the groups can run ticks already. Null: <see cref="StartUp"/> comes first.</param>
+    internal ClusterControl(int groups, CollectiveKind[]? kinds = null, ControlTimes? times = null)
     {
-        _members = [.. Enumerable.Range(0, groups).Select(_ => new Member())];
-        _combiner = new BoundaryCombiner(kinds, groups);
+        _members = [.. Enumerable.Range(0, groups).Select(_ => new Member { Busy = kinds is null })];
+        (_combiner, _awaited) = kinds is null ? (null, StartStep.Built) : (new BoundaryCombiner(kinds, groups), (StartStep?)null);
         _times = times ?? ControlTimes.Shipped;
         _awake = new AwakeClock(_times.MostPerLook, _times.Now);
     }
@@ -204,6 +262,122 @@ internal sealed class ClusterControl : IDisposable
     }
 
     /// <summary>
+    /// Bring the groups to where they can run ticks: compare what their processes are, have them compile, compare their plans, and have them connect to each other, in this order. If that cannot be, every group is told
+    /// to stop, and it throws what the cluster failed with, as <see cref="Tick"/> does. Once, after <see cref="Attach"/>, on the thread that calls that.
+    /// </summary>
+    internal void StartUp()
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_awaited != StartStep.Built || _told)
+            {
+                throw new InvalidOperationException("the cluster has started already");
+            }
+
+            _opened = _awake.Look();
+        }
+
+        try
+        {
+            if (Meet(StartStep.Built))
+            {
+                TellAll(StartStep.Planned, link => link.Compile());
+                if (Meet(StartStep.Planned))
+                {
+                    var introduction = new GroupIntroduction(_members[0].Signature!.Digest(), [.. _members.Select(m => m.Address)]);
+                    TellAll(StartStep.Ready, link => link.Join(introduction));
+                    Meet(StartStep.Ready);
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            lock (_gate)
+            {
+                Fail(e);
+            }
+        }
+
+        Stopped();
+    }
+
+    // Each group is told to go on to this step, and may say from then on that it has.
+    private void TellAll(StartStep step, Action<IGroupLink> say)
+    {
+        for (var g = 0; g < _links.Count; g++)
+        {
+            lock (_gate)
+            {
+                _members[g].Told = step;
+            }
+
+            say(_links[g]);
+        }
+    }
+
+    // Under the gate: whether the step's time is over and a group is missing, which then is the failure. While a link is suspected, that is judged first.
+    private bool Late()
+    {
+        var missing = Array.FindIndex(_members, m => m.Said != _awaited);
+        if (_awaited is not { } step || _opened is not { } opened || _suspicion is not null || missing < 0)
+        {
+            return false;
+        }
+
+        var (limit, late) = step switch
+        {
+            StartStep.Built => (_times.Build, "has not said what it is"),
+            StartStep.Planned => (_times.Compile, "has not compiled its program"),
+            _ => (_times.Ready, "has not connected to the others"),
+        };
+        if (_awake.Look() - opened < limit)
+        {
+            return false;
+        }
+
+        Fail(new GroupFailedException(missing, new TimeoutException(string.Create(CultureInfo.InvariantCulture, $"it {late} within {limit.TotalSeconds:F0} s"))));
+        return true;
+    }
+
+    // Wait until every group has come so far, and compare what they said. False if the cluster has failed, or is no longer wanted.
+    private bool Meet(StartStep step)
+    {
+        lock (_gate)
+        {
+            while (true)
+            {
+                if (_disposed || Judge() || Late())
+                {
+                    return false;
+                }
+
+                if (_suspicion is null && Array.TrueForAll(_members, m => m.Said == step))
+                {
+                    break;
+                }
+
+                Monitor.Wait(_gate, Pause(Poll));
+            }
+
+            if (step != StartStep.Ready && PlanSignature.Difference([.. _members.Select(m => m.Signature!)]) is { } difference)
+            {
+                Fail(step == StartStep.Built ? new PlanDisagreementException("are not alike", difference) : new PlanDisagreementException(difference));
+                return false;
+            }
+
+            if (step == StartStep.Planned)
+            {
+                _combiner = new BoundaryCombiner(_members[0].Signature!.Kinds, _members.Length);
+            }
+
+            _awaited = step == StartStep.Ready ? null : step + 1; // before anyone is told to go on, and can answer
+            _opened = _awake.Look();
+            return true;
+        }
+    }
+
+    /// <summary>
     /// One tick of every group. When it cannot be, every group is told to stop, and it throws what the cluster failed with, once each has stopped or <see cref="ControlTimes.Stop"/> is over. A
     /// later call throws <see cref="DbspPoisonedException"/>. One thread calls it.
     /// </summary>
@@ -218,6 +392,11 @@ internal sealed class ClusterControl : IDisposable
                 throw DbspPoisonedException.After("The cluster", _failure!);
             }
 
+            if (_awaited is not null)
+            {
+                throw new InvalidOperationException("the cluster has not started up");
+            }
+
             // A link that broke since the last tick: the next one has failed, and what remains is why.
             while (_suspicion is not null && !Judge())
             {
@@ -227,7 +406,7 @@ internal sealed class ClusterControl : IDisposable
 
             if (_failure is null)
             {
-                go = new TickGo(++_tick, clock, _combiner.Last);
+                go = new TickGo(++_tick, clock, _combiner!.Last);
                 _asked = false; // what is still to come of a round of the last tick says nothing of this one
                 Array.ForEach(_members, m => m.Busy = true);
             }
@@ -306,7 +485,7 @@ internal sealed class ClusterControl : IDisposable
             {
                 try
                 {
-                    _combiner.Combine([.. _members.Select(m => m.Done)]);
+                    _combiner!.Combine([.. _members.Select(m => m.Done)]);
                 }
                 catch (Exception e)
                 {
@@ -420,12 +599,50 @@ internal sealed class ClusterControl : IDisposable
 
     // ---- what the groups say ----
 
+    /// <summary>See <see cref="IControlLink.Built"/>.</summary>
+    internal void Built(int group, PlanSignature build) => Said(group, StartStep.Built, build, address: null);
+
+    /// <summary>See <see cref="IControlLink.Planned"/>.</summary>
+    internal void Planned(int group, PlanSignature plan, IPEndPoint? address) => Said(group, StartStep.Planned, plan, address);
+
+    /// <summary>See <see cref="IControlLink.Ready"/>.</summary>
+    internal void Ready(int group) => Said(group, StartStep.Ready, signature: null, address: null);
+
+    private void Said(int group, StartStep step, PlanSignature? signature, IPEndPoint? address)
+    {
+        lock (_gate)
+        {
+            var member = _members[group];
+            if (Late()) // also if nobody has looked since: whether it came in time is not for the order of two threads to say
+            {
+                member.Busy &= step != StartStep.Ready;
+            }
+            else if (_awaited != step || member.Told < step || member.Said == step)
+            {
+                Fail(new GroupFailedException(group, new InvalidDataException($"it says {step} out of turn")));
+            }
+            else
+            {
+                (member.Said, member.Signature, member.Address) = (step, signature, address);
+                member.Busy = step != StartStep.Ready;
+                if (step == StartStep.Planned && signature!.UnknownKind is { } unknown)
+                {
+                    Fail(new GroupFailedException(group, new InvalidDataException($"its plan has a step-boundary collective of no known kind, {unknown}")));
+                }
+            }
+
+            Monitor.PulseAll(_gate);
+        }
+
+        Tell();
+    }
+
     /// <summary>See <see cref="IControlLink.Done"/>.</summary>
     internal void Done(int group, in TickDone done)
     {
         lock (_gate)
         {
-            if (done.Tick != _tick)
+            if (done.Tick != _tick || _tick == 0)
             {
                 Fail(new GroupFailedException(group, new InvalidOperationException($"it is done with tick {done.Tick}, where tick {_tick} was the last it was told to run")));
             }

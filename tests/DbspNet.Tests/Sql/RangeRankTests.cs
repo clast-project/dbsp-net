@@ -11,6 +11,7 @@ using DbspNet.Core.Algebra;
 using DbspNet.Core.Circuit;
 using DbspNet.Core.Collections;
 using DbspNet.Core.Operators.Stateful;
+using DbspNet.Core.Operators.Stateful.Blocks;
 using DbspNet.Persistence;
 using DbspNet.Persistence.IO;
 using DbspNet.Sql.Compiler;
@@ -206,6 +207,28 @@ public class RangeRankTests
         var resplits = Ranges(parallel).Select(o => o.Resplits).Distinct().ToList();
         Assert.Single(resplits);
         Assert.True(resplits[0] >= 3, $"{resplits[0]} re-splits");
+    }
+
+    /// <summary>Where the ranges end is the same in every process, and depends on the rows alone: two runs of a program hold each row on the same worker, whatever order its rows come in
+    /// and wherever they are kept. Each worker has more rows than it samples, so which ones it takes decides.</summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void The_ranges_are_the_same_in_every_process(bool reversed, bool spilled)
+    {
+        using var spill = SpillSettings.UseStepSpill(spilled ? 64 : null, 4096);
+        using var p = With(range: true, () =>
+        {
+            Assert.True(SqlProgram.TryCompileParallel(
+                ["CREATE TABLE t (id INT NOT NULL)", "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM t"], new HashSet<string> { "v" }, 3, out var compiled));
+            return compiled!;
+        });
+        var rows = Enumerable.Range(0, 30_000).Select(i => (new object?[] { i * 7919 % 30_011 }, 1L));
+        p.Table("t").Push(reversed ? rows.Reverse() : rows);
+        p.Step();
+        Assert.Equal("10147,20242", string.Join(" ", Assert.Single(Ranges(p).Select(o => string.Join(",", o.Splitters.Select(r => r[0]))).Distinct())));
     }
 
     [Fact]
