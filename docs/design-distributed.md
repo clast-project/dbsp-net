@@ -1812,10 +1812,11 @@ These times are only informative: the bar is I7.2, at SF10. The median step of `
 
 *Not in CI.* The gate's job takes 2.5 minutes, of which batch 1 is 56 s, and the process 11.9 GiB of the runner's 15 (10.4 to 13.0 in other nights). On the M4 `2x2` had a 16% longer step than `4` and needed 15.0 GiB in both processes, against 13.3 in one. So a job of its own would take about 3 minutes, and 12 to 15 GiB: it could run out of memory there. At SF3 it would need a larger runner, or less data, which cannot be generated (SF3 is the smallest).
 
-*What is checked.* `ClusterDeltaProgramTests`, over small Delta tables with commits held back as TPC-DI's are: the input, its order and the circuit are the engine's; the command, with its processes, gives in every layout what the engine writes, and changes no file of the data; a wrong digest is found and its column named; other data is not compared, and that is said; a refused row, a version that is gone and a clock are errors. By hand, in batch 1 of TPC-DI as 2 × 6:
+*What is checked.* `ClusterDeltaProgramTests`, over small Delta tables with commits held back as TPC-DI's are: the input, its order and the circuit are the engine's; the command, with its processes, gives in every layout what the engine writes, and changes no file of the data; a wrong digest is found and its column named; other data is not compared, and that is said; a refused row, a version that is gone and a clock are errors; the process of a layout that is no cluster, which has no guard, ends when its launcher does. By hand, in batch 1 of TPC-DI as 2 × 6:
 a group killed in a tick, and the launcher killed in one. Each time all processes had ended within 0.2 s and no spill file was left.
 
-Gates, against main (`3ae58c81`), on the M4: GATES
+Gates, against main (`3ae58c81`), on the M4: the default, codec, forced and forced+critical suites pass, the last two on the branch before its review, which then changed only the benchmarks and their tests. The gold gate matches at W=4, and `w1profile` B/ev is identical on all ten queries.
+The mutants of `clusterprogram.toml` (new, 24) are killed. The new tests take 8 of 2,390 test-seconds in CI on arm64, measured before the review added five short ones. The cluster's tests pass on Windows, where the job takes about 5 minutes.
 
 **What step 3 still lacks.**
 - **I7.2,** the bar of 5% for 2 × 6 against 1 × 12 on batch 1 at SF10. It needs the SF10 data on the Mac (the command is ready), interleaved runs (on TPC-DI at SF3 the step's noise is ±2.5 s, so at least five per arm), a quiet machine, and a decision on what counts: the step, or ingest as well, since today each process decodes the whole input.
