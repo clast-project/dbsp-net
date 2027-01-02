@@ -382,6 +382,23 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
         AssertNothingLeft(cluster);
     });
 
+    /// <summary>Nor does one that is stopped end when the cluster does. It is the one that is named, though on macOS .NET sees no other end either while it is stopped.</summary>
+    [Fact]
+    public void AGroupThatDoesNotEnd_IsNamedByStop() => Bounded(() =>
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var cluster = Start(Options("0|1|2", new ProcessWorkloads.Arguments(Ticks: 1), Short with { Stop = TimeSpan.FromSeconds(3) }));
+        cluster.Tick(cluster.Input.Ticks[0]);
+        Suspend(cluster.Groups[1].Pid);
+        var e = Assert.Throws<GroupFailedException>(cluster.Stop);
+        Assert.Equal($"group 1 of the cluster failed: its process {cluster.Groups[1].Pid} did not end within 3 s, and was killed", e.Message);
+        AssertNothingLeft(cluster);
+    });
+
     private static void Suspend(int pid)
     {
         Assert.False(OperatingSystem.IsWindows());

@@ -126,7 +126,25 @@ internal sealed class ChildProcess : IDisposable
     /// <summary>After what was said, its standard input ends.</summary>
     internal void CloseInput() => _said.CompleteAdding();
 
+    /// <summary>Wait until it has ended and been reaped.</summary>
     internal bool Ended(TimeSpan patience) => _ended.Wait(patience);
+
+    /// <summary>Wait until it runs no more. Asks the system: on macOS .NET sees no process end as long as another of its children is stopped (<c>waitid</c> gives it that one, over and over).</summary>
+    internal bool Stopped(TimeSpan patience)
+    {
+        var limit = new Deadline(patience);
+        while (Identity is { Runs: true })
+        {
+            if (limit.Over)
+            {
+                return false;
+            }
+
+            Ended(TimeSpan.FromMilliseconds(20));
+        }
+
+        return true;
+    }
 
     internal void Kill()
     {

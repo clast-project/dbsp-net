@@ -251,7 +251,7 @@ internal sealed class ClusterLauncher : IDisposable
         for (var g = 0; g < _groups.Count; g++)
         {
             var process = _groups[g].Process;
-            if (!process.Ended(limit.Left))
+            if (!process.Stopped(limit.Left))
             {
                 problems.Add(new GroupFailedException(g, new TimeoutException(string.Create(
                     CultureInfo.InvariantCulture, $"its process {process.Pid} did not end within {patience.TotalSeconds:F0} s, and was killed"))));

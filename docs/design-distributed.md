@@ -1758,9 +1758,11 @@ A row count that the launcher fixed is checked by each group. This finds a group
 - **A process that ends is known twice:** its control connection closes, and the launcher sees the exit. The first reason stands. If that was the connection, the launcher adds the exit code and the last lines.
 - **Files.** The launcher gives each group its spill directory's parent explicitly, and deletes `dbspnet-spill-<pid>` once the process is reaped. After a launcher's death the guard does both.
 - **The guard never kills another process that got the number.** It knows each by its number and its start time, as the system wrote it down (`/proc/<pid>/stat`, `proc_pidinfo`). .NET's `Process.StartTime` is not used outside Windows, since there it is computed from the clock of now and two processes can see two times. The files of a number that is in use again stay.
+- **macOS, found on the way:** `waitid` reports a stopped child even if only ended ones are asked for, so .NET sees no child end while one is stopped. The launcher therefore asks the system which process still runs before it blames one.
 - **Ctrl+C** goes to every process of a terminal. The groups and the guard ignore it, so what follows is the launcher's decision.
 
 *What is checked.* `ClusterProcessTests`: the 26 views in three layouts and placements, and six random programs, one of which fails, are worker by worker and row by row what one circuit gives, with every batch between processes going through a file. A process killed before, in and after a tick, between two ticks, and while it compiles; one that hangs, one that is stopped (SIGSTOP);
+one that does not end when the cluster stops;
 a program that is not there, ends at once, or never connects; another setting, another build of one library, another plan; a group that reads a row less, or loses one; the launcher killed between ticks, in one, and with a group stopped. After each, no process, no listener and no spill file is left. By hand: a program published as a single file is refused.
 
 *What is left out.* Nothing watches the guard: if it is killed, and the launcher after it, a group that is stopped stays until it is continued, and then ends by itself. The Windows code is written but has not run. Both TPC-DI and the run on Windows are the next part.

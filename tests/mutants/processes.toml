@@ -361,3 +361,12 @@ replace = '''t.Join(limit.Left) || true'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AProcessWhoseOutputIsHeld"
 expect  = "killed"
 timeout = 60
+
+[[mutant]]
+id      = "launcher-blames-who-is-not-reaped"
+file    = "src/DbspNet.Cluster/ClusterLauncher.cs"
+find    = '''if (!process.Stopped(limit.Left))'''
+replace = '''if (!process.Stopped(limit.Left) | g == 0)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupThatDoesNotEnd"
+expect  = "killed"
+timeout = 60
