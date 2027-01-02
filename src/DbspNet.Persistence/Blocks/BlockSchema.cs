@@ -52,12 +52,14 @@ internal enum CellKind : byte
 /// </summary>
 internal sealed class BlockSchema : ITraceBlockFormat
 {
-    private BlockSchema(Schema keySchema, Schema valueSchema, CellKind[] keyKinds, CellKind[] valueKinds)
+    private BlockSchema(
+        Schema keySchema, Schema valueSchema, CellKind[] keyKinds, CellKind[] valueKinds, ArrowIndexedZSetTraceCodec? ordered = null)
     {
-        Id = CodecInterning.Shape(keySchema, valueSchema);
+        Id = CodecInterning.Shape(keySchema, valueSchema) + (ordered is null ? string.Empty : "\u0002ordered");
         KeyKinds = keyKinds;
         ValueKinds = valueKinds;
-        Codec = CodecInterning.IndexedCodec(keySchema, valueSchema);
+        ValueOrder = ordered?.ValueOrder;
+        Codec = ordered ?? CodecInterning.IndexedCodec(keySchema, valueSchema);
         using var ms = new MemoryStream();
         using (var writer = new ArrowStreamWriter(ms, Codec.RunSchema, leaveOpen: true))
         {
@@ -87,6 +89,9 @@ internal sealed class BlockSchema : ITraceBlockFormat
     public int ValueColumns => ValueKinds.Length;
 
     /// <inheritdoc/>
+    public Func<IReadOnlyList<object?>, int>? ValueOrder { get; }
+
+    /// <inheritdoc/>
     public bool Adopts(ITraceBlockFormat other)
     {
         if (ReferenceEquals(this, other))
@@ -94,7 +99,10 @@ internal sealed class BlockSchema : ITraceBlockFormat
             return true;
         }
 
+        // Entries in another order within a key are not this trace's runs.
         if (other is not BlockSchema theirs
+            || ValueOrder is not null
+            || theirs.ValueOrder is not null
             || !KeyKinds.AsSpan().SequenceEqual(theirs.KeyKinds)
             || !ValueKinds.AsSpan().SequenceEqual(theirs.ValueKinds))
         {
@@ -261,6 +269,10 @@ internal sealed class BlockSchema : ITraceBlockFormat
     ITraceBlock ITraceBlockFormat.Encode(StructuralRow[] keys, StructuralRow[] values, long[] weights, int[] hashes, int count) =>
         Encode(keys, values, weights, hashes, count);
 
+    ITraceBlock ITraceBlockFormat.EncodeOrdered(
+        StructuralRow[] keys, StructuralRow[] values, long[] weights, int[] hashes, int[] valueOrders, int count) =>
+        BlockWriter.Write(this, keys, values, weights, hashes, count, valueOrders);
+
     /// <summary>Column index of <c>__weight</c>.</summary>
     internal int WeightColumn => KeyKinds.Length + ValueKinds.Length;
 
@@ -281,6 +293,13 @@ internal sealed class BlockSchema : ITraceBlockFormat
             return keys is null || values is null ? null : new BlockSchema(k, v, keys, values);
         });
     }
+
+    /// <summary>As <see cref="TryCreate"/>, for a trace that keeps a key's entries in the order of
+    /// <paramref name="codec"/>, which reads and writes its blocks. Not interned: an order is its trace's own.</summary>
+    internal static BlockSchema? TryCreateOrdered(ArrowIndexedZSetTraceCodec codec) =>
+        Kinds(codec.KeySchema) is { } keys && Kinds(codec.ValueSchema) is { } values
+            ? new BlockSchema(codec.KeySchema, codec.ValueSchema, keys, values, codec)
+            : null;
 
     private static CellKind[]? Kinds(Schema schema)
     {

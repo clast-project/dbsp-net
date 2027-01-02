@@ -124,7 +124,12 @@ internal static class RunCheckpoint
             session.OnCommit(() =>
             {
                 trace.StartTracking(chain);
-                MaybeCompact(trace, chain, (c, path, ct) => RunCompactor.CompactIndexedAsync(c, codec, path, ct));
+
+                // The compactor does not keep an order within a key: such a chain is only ever rewritten whole.
+                if (codec.ValueOrder is null)
+                {
+                    MaybeCompact(trace, chain, (c, path, ct) => RunCompactor.CompactIndexedAsync(c, codec, path, ct));
+                }
             });
         }
 

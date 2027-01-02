@@ -357,7 +357,7 @@ public class ScalarFilterFoldTests
     [Theory]
     [InlineData("SELECT o.id, o.amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i)", 4)]
     [InlineData("SELECT o.id, o.amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i) OR o.id = 2000", 1000)]
-    [InlineData("SELECT o.id, o.amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i WHERE i.k = o.k)", 1000)]
+    [InlineData("SELECT o.id, o.amt FROM o WHERE o.amt > (SELECT SUM(i.qty) FROM i WHERE i.k = o.k)", 4)]
     public void AMove_EmitsOnlyTheRowsThatChange(string sql, int scanned)
     {
         using var run = new Run(Program(sql), 0);

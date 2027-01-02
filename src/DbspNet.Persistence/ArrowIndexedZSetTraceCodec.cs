@@ -47,8 +47,12 @@ internal sealed class ArrowIndexedZSetTraceCodec
     /// <param name="valueSchema">The value row's columns.</param>
     /// <param name="order">The hash the trace orders its runs by, if not the row's own. It must equal the row's own on
     /// <see cref="Runs.RunFile.FingerprintRow"/>, which every run file records.</param>
-    public ArrowIndexedZSetTraceCodec(SqlSchema keySchema, SqlSchema valueSchema, Func<StructuralRow, int>? order = null)
+    /// <param name="valueOrder">The order the trace keeps a key's entries in
+    /// (<see cref="DbspNet.Core.Operators.Stateful.Blocks.ITraceBlockFormat.ValueOrder"/>), if any: the files keep it too.</param>
+    public ArrowIndexedZSetTraceCodec(
+        SqlSchema keySchema, SqlSchema valueSchema, Func<StructuralRow, int>? order = null, Func<IReadOnlyList<object?>, int>? valueOrder = null)
     {
+        ValueOrder = valueOrder;
         _hash = order ?? (static row => row.GetHashCode());
         ArgumentNullException.ThrowIfNull(keySchema);
         ArgumentNullException.ThrowIfNull(valueSchema);
@@ -67,7 +71,11 @@ internal sealed class ArrowIndexedZSetTraceCodec
 
     Runs.RunFile.Kind Blocks.BlockedTraceCheckpoint.ILayout.Kind => Runs.RunFile.Kind.Indexed;
 
-    Blocks.BlockSchema? Blocks.BlockedTraceCheckpoint.ILayout.Blocks => _blocks ??= Blocks.BlockSchema.TryCreate(_keySchema, _valueSchema);
+    Blocks.BlockSchema? Blocks.BlockedTraceCheckpoint.ILayout.Blocks => _blocks ??=
+        ValueOrder is null ? Blocks.BlockSchema.TryCreate(_keySchema, _valueSchema) : Blocks.BlockSchema.TryCreateOrdered(this);
+
+    /// <inheritdoc/>
+    public Func<IReadOnlyList<object?>, int>? ValueOrder { get; }
 
     private Blocks.BlockSchema? _blocks;
 

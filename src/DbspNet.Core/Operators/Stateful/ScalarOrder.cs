@@ -9,6 +9,8 @@ namespace DbspNet.Core.Operators.Stateful;
 /// scalar (docs/design-scalar-comparison-join.md §10), so that a scalar that moves reads only the rows between the old
 /// and the new threshold. The trace is keyed by a <b>bucket</b> of that value, whose order is also the trace's hash
 /// (<see cref="Hash"/>): merging, spilling and checkpoints are those of any trace.
+/// <para>A correlated scalar's rows keep their key, and the bucket orders the entries <see cref="WithinKey"/>: the trace's blocks
+/// hold it (<see cref="ValueHash"/>) where others hold the value's hash.</para>
 /// </summary>
 /// <param name="bucketOf">The bucket of an outer row. Never raises: a row whose value does is <see cref="Unordered"/>.</param>
 /// <param name="moved">For the old and the new scalar, the bucket ranges (inclusive, ascending, disjoint) that hold every row
@@ -28,7 +30,14 @@ internal sealed class ScalarOrder(Func<IReadOnlyList<object?>, int> bucketOf, Fu
     /// <summary>The highest bucket a value may have.</summary>
     public const int LastValue = int.MaxValue;
 
+    /// <summary>Whether the trace is keyed as the join is, and the buckets order each key's entries; else it is keyed by
+    /// bucket, for a join with one key.</summary>
+    public bool WithinKey { get; init; }
+
     public Func<IReadOnlyList<object?>, int> BucketOf { get; } = bucketOf;
+
+    /// <summary>What a trace ordered <see cref="WithinKey"/> has for a value's hash: it compares (unsigned) as the buckets do.</summary>
+    public int ValueHash(IReadOnlyList<object?> row) => HashOf(BucketOf(row));
 
     public Func<object?, object?, IReadOnlyList<(int First, int Last)>?> Moved { get; } = moved;
 

@@ -132,7 +132,10 @@ internal static class BlockedTraceCheckpoint
                     var blocks = new ITraceBlock[bodies.Count];
                     for (var b = 0; b < blocks.Length; b++)
                     {
-                        blocks[b] = new LazyTraceBlock(schema, ctx.FileSystem, path, bodies[b].Index, bodies[b].Body);
+                        blocks[b] = new LazyTraceBlock(schema, ctx.FileSystem, path, bodies[b].Index, bodies[b].Body)
+                        {
+                            SeedValueHashes = schema.ValueOrder is null ? null : bodies[b].ValueHashes,
+                        };
                     }
 
                     if (trace.Rebind(run, blocks) is { } rebound)
@@ -479,13 +482,14 @@ internal static class BlockedTraceCheckpoint
     {
         var bodies = WriteRunAsync(fs, path, codec, run, CancellationToken.None).AsTask().GetAwaiter().GetResult();
         var schema = codec.Blocks!;
+        var keep = !trace.Compacts || schema.ValueOrder is not null;
         var blocks = new ITraceBlock[bodies.Count];
         for (var b = 0; b < blocks.Length; b++)
         {
             blocks[b] = new LazyTraceBlock(schema, fs, path, bodies[b].Index, bodies[b].Body)
             {
-                KeepValueHashes = !trace.Compacts,
-                SeedValueHashes = trace.Compacts ? null : bodies[b].ValueHashes,
+                KeepValueHashes = keep,
+                SeedValueHashes = keep ? bodies[b].ValueHashes : null,
             };
         }
 
@@ -618,7 +622,7 @@ internal static class BlockedTraceCheckpoint
 
         private StreamedRunFile(ITableFileSystem fs, string path, BlockSchema schema, RunStreamWriter writer, Func<long, RunFileLease> register, bool keepValueHashes)
         {
-            _keepValueHashes = keepValueHashes;
+            _keepValueHashes = keepValueHashes || schema.ValueOrder is not null;
             _fs = fs;
             _path = path;
             _schema = schema;
@@ -914,8 +918,13 @@ internal sealed class LazyTraceBlock : ITraceBlock
 
     /// <summary>Keep the body's value hashes when the cache drops it (docs/design-bounded-memory.md §5.35): a
     /// block-backed delta's spilled run, which a trace adopting it merges by value hash. A reload would
-    /// otherwise decode every value to hash it again. 4 bytes an entry, for a delta's lifetime only.</summary>
-    internal bool KeepValueHashes { get; init; }
+    /// otherwise decode every value to hash it again. 4 bytes an entry, for a delta's lifetime only. Also every block of a
+    /// trace with a <see cref="BlockSchema.ValueOrder"/>, whose probes search them: for as long as it lives.</summary>
+    internal bool KeepValueHashes
+    {
+        get => field || _schema.ValueOrder is not null;
+        init;
+    }
 
     /// <summary>Value hashes known when the block was written though it has no body (a giant group's
     /// chain, written from its parts): kept as <see cref="KeepValueHashes"/> keeps a dropped body's.</summary>
@@ -925,6 +934,9 @@ internal sealed class LazyTraceBlock : ITraceBlock
     }
 
     private int[]? _valueHashes;
+
+    /// <summary>Whether value hashes are held beside the body (tests).</summary>
+    internal bool KeepsValueHashes => Volatile.Read(ref _valueHashes) is not null;
 
     /// <summary>Forget the body (the cache evicted it); the next read loads it again.</summary>
     internal void DropBody()
@@ -955,7 +967,9 @@ internal sealed class LazyTraceBlock : ITraceBlock
 
     bool ITraceBlock.Resident => Volatile.Read(ref _loaded) is not null;
 
-    long ITraceBlock.ResidentBytes => Volatile.Read(ref _loaded) is { } body ? body.ResidentBytes : 0;
+    // A body counts its value hashes, which are the array kept here: counted once.
+    long ITraceBlock.ResidentBytes =>
+        Volatile.Read(ref _loaded) is { } body ? body.ResidentBytes : (Volatile.Read(ref _valueHashes)?.Length ?? 0) * 4L;
 
     // The message's length, not the stored one: a compressed block loads at its full size, and D2 sizes a view's
     // write from this (docs/design-memory-limits.md).
@@ -1164,6 +1178,11 @@ internal sealed class LazyTraceBlock : ITraceBlock
         if (Volatile.Read(ref _valueHashes) is { } hashes)
         {
             block.AdoptValueHashes(hashes);
+        }
+        else if (_schema.ValueOrder is not null)
+        {
+            // Read from a file: computed before the cache has the body, which it may drop at once.
+            Interlocked.CompareExchange(ref _valueHashes, block.ComputedValueHashes, null);
         }
 
         if (Interlocked.CompareExchange(ref _loaded, block, null) is { } other)

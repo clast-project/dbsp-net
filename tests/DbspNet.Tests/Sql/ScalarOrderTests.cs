@@ -134,6 +134,7 @@ public class ScalarOrderTests
             {
                 SameWithAndWithout(Program($"o.amt {op} (SELECT MAX(i.qty) FROM i)", type), type, seed);
                 SameWithAndWithout(Program($"(SELECT MIN(i.qty) FROM i) {op} o.amt", type), type, seed);
+                SameWithAndWithout(Program($"o.amt {op} (SELECT MAX(i.qty) FROM i WHERE i.id % 2 = o.id % 2)", type), type, seed);
             }
         }
     }
@@ -178,7 +179,7 @@ public class ScalarOrderTests
     [InlineData("o.amt > (SELECT MAX(i.qty) FROM i) OR o.id = 1", "BIGINT")]
     [InlineData("o.amt > (SELECT MAX(i.qty) FROM i)", "VARCHAR")]
     [InlineData("12 / o.amt > 2 AND o.amt > (SELECT MAX(i.qty) FROM i)", "BIGINT")]
-    [InlineData("o.amt > (SELECT SUM(i.qty) FROM i WHERE i.id = o.id)", "BIGINT")]
+    [InlineData("o.amt + (SELECT SUM(i.qty) FROM i WHERE i.id = o.id) > 3", "BIGINT")]
     public void WhatHasNoOrder(string where, string type) => Assert.False(IsOrdered(Compile(Program(where, type))));
 
     [Theory]

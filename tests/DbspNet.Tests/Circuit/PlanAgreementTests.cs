@@ -605,7 +605,7 @@ public class PlanAgreementTests
         [
             "StateFootprint: Pushers Skip TopFields EntriesProperty", "StreamRelease.FieldCache", "StreamRelease.MayHold", "StreamRelease.FreeNamespaces", "StreamRelease.AssemblySees",
             "SideView.None", "PlanFingerprint.Properties", "Lexer: Keywords KeywordKinds", "SqlPatternMatch: Cache PosixCache", "ScalarFunctionRegistry.ByName",
-            "ExchangeFormats.Factory", "TraceBlockFormats.Factory", "TypedRowEmitter: _cache _module _defineLock _defined _definedNames", "CodecInterning: Rows Indexed Formats",
+            "ExchangeFormats.Factory", "TraceBlockFormats: Factory OrderedFactory", "TypedRowEmitter: _cache _module _defineLock _defined _definedNames", "CodecInterning: Rows Indexed Formats",
             "ZSetBuilder`2.s_pending", "ExchangeCapture.CellWriter", "ExchangeCensus.CellBytes", "EmittedEqualityCodec: Instance _module",
         ],
         ["a number, or what a test or a diagnostic counts and nothing decides by"] =

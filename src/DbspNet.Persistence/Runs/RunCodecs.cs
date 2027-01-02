@@ -38,6 +38,10 @@ internal interface IIndexedRunCodec
     /// <c>__hash : Int32</c> (the key's order hash).</summary>
     ArrowSchema RunSchema { get; }
 
+    /// <summary>The order (unsigned) a run keeps a key's entries in, which a blocked trace that adopts it relies on; null if
+    /// none.</summary>
+    Func<IReadOnlyList<object?>, int>? ValueOrder => null;
+
     RecordBatch EncodeBlock(StructuralRow[] keys, StructuralRow[] values, long[] weights, int[] hashes, int count);
 
     void DecodeBlock(RecordBatch batch, IndexedZSetBuilder<StructuralRow, StructuralRow, Z64> into);

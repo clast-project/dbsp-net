@@ -4,7 +4,7 @@ namespace DbspNet.Sql.Compiler;
 
 /// <summary>
 /// Whether a filter folded into a scalar subquery's join (<see cref="ScalarFilterFoldMode"/>) keeps the outer rows in the
-/// order of the value it compares with the scalar (<see cref="ScalarComparisonOrder"/>, issue #165). On by default;
+/// order of the value it compares with the scalar (<see cref="ScalarComparisonOrder"/>, issues #165 and #250). On by default;
 /// clearing <see cref="Enabled"/> reads every outer row when the scalar moves (benchmarks and tests compare the two).
 /// </summary>
 internal static class ScalarOrderMode

@@ -216,6 +216,7 @@ internal static class RunFile
     {
         ArgumentNullException.ThrowIfNull(set);
         ArgumentNullException.ThrowIfNull(codec);
+        var valueOrder = codec.ValueOrder;
         var g = set.GroupCount;
         var hashes = new uint[g];
         var keys = new StructuralRow[g];
@@ -248,7 +249,8 @@ internal static class RunFile
                 {
                     var at = order[j];
                     var key = keys[at];
-                    foreach (var (value, weight) in groups[at])
+                    IEnumerable<KeyValuePair<StructuralRow, Z64>> group = groups[at];
+                    foreach (var (value, weight) in valueOrder is null ? group : group.OrderBy(e => (uint)valueOrder(e.Key)))
                     {
                         blockKeys[count] = key;
                         blockValues[count] = value;

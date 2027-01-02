@@ -30,7 +30,8 @@ internal static class ScalarComparisonOrder
     /// scalar and those before it the outer row's. Null if there is none: a conjunct that reads the scalar is no comparison
     /// with it, or two compare it with different values; or one that does not read it may raise, which a row that is not
     /// read would hide.</summary>
-    public static ScalarOrder? Of(IEnumerable<ResolvedExpression> filters, int scalarColumn)
+    /// <param name="withinKey">The scalar is correlated: <see cref="ScalarOrder.WithinKey"/>.</param>
+    public static ScalarOrder? Of(IEnumerable<ResolvedExpression> filters, int scalarColumn, bool withinKey = false)
     {
         var comparisons = new List<Comparison>();
         foreach (var conjunct in filters.SelectMany(Conjuncts))
@@ -63,7 +64,7 @@ internal static class ScalarComparisonOrder
         var outerType = comparisons[0].Outer.Type;
         var thresholds = comparisons
             .Select(c => (c.Operator, Value: ExpressionCompiler.CompileScalar(c.Scalar), c.Scalar.Type)).ToArray();
-        return new ScalarOrder(BucketOf, Moved);
+        return new ScalarOrder(BucketOf, Moved) { WithinKey = withinKey };
 
         int BucketOf(IReadOnlyList<object?> row)
         {
