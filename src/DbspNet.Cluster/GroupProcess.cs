@@ -165,7 +165,7 @@ internal sealed class GroupProcess : IDisposable
             }
 
             var (splitNow, keptNow) = Counts(table.Table);
-            counts.Add(new TableCount(table.Table, read, splitNow - split, keptNow - kept));
+            counts.Add(new TableCount(table.Table, read, unchecked(splitNow - split), unchecked(keptNow - kept)));
         }
 
         var ingested = Stopwatch.GetTimestamp();

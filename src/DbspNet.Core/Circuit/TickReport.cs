@@ -4,7 +4,7 @@ namespace DbspNet.Core.Circuit;
 
 /// <summary>What one group of a cluster did with one table's rows in a tick (docs/design-distributed.md, D9). Every group reads all rows, and keeps those of its own workers.</summary>
 /// <param name="Read">The rows that it read.</param>
-/// <param name="Split">The weights, added up, of the rows that it split over the cluster's workers. Not their number, which depends on whether equal rows were one by then.</param>
+/// <param name="Split">The weights, added up, of the rows that it split over the cluster's workers. Not their number, which depends on whether equal rows were one by then. Wraps around.</param>
 /// <param name="Kept">And of those of them that are its own workers'.</param>
 internal sealed record TableCount(string Table, long Read, long Split, long Kept);
 
@@ -57,7 +57,7 @@ internal sealed record TickReport(IReadOnlyList<TableCount> Tables, double Inges
                     return $"table {first.Table}: group 0 split rows of weight {first.Split}, and group {g} {own.Split}";
                 }
 
-                kept += own.Kept;
+                kept = unchecked(kept + own.Kept); // the sums wrap around
             }
 
             if (kept != first.Split)

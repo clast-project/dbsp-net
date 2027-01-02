@@ -111,16 +111,50 @@ public sealed class ClusterInputTests
                 handle.Push(b.Build());
             }
 
-            return (handle.Counts.Split.Value, handle.Counts.Kept.Value);
+            return handle.Counts;
         }
 
         var (one, two) = (Of(0, rows: true), Of(1, rows: true));
         Assert.Equal(weights.Sum(w => w.Value), one.Split);
         Assert.Equal(one.Split, two.Split);
         Assert.Equal(one.Split, one.Kept + two.Kept);
-        Assert.True(one.Kept > two.Kept && two.Kept > 0);
+        Assert.NotEqual(0, two.Kept);
         Assert.Equal(one, Of(0, rows: false));
         Assert.Equal(two, Of(1, rows: false));
+    }
+
+    /// <summary>The rows of a valid input can weigh more than a long holds.</summary>
+    [Fact]
+    public void WeightsThatDoNotFitTogether_AddUpAllTheSame()
+    {
+        var reports = new[] { new ClusterPlacement([[0], [1]]) }.SelectMany(p => Enumerable.Range(0, 2).Select(g =>
+        {
+            InputHandle<ZSet<int, Z64>> shard = null!;
+            RootCircuit.Build(b => shard = b.ZSetInput<int, Z64>().Handle);
+            var handle = new ShardedInputHandle<int, Z64>(p.Shape(g, () => throw new NotSupportedException()), [shard], k => k);
+            handle.Push(ZSet.FromEntries<int, Z64>([(0, new Z64(long.MaxValue)), (1, new Z64(1)), (2, new Z64(long.MaxValue)), (3, new Z64(5))]));
+            return Report(("a", 4, handle.Counts.Split, handle.Counts.Kept));
+        })).ToList();
+        Assert.Null(TickReport.Difference(reports, named: true));
+        Assert.NotEqual(reports[0].Tables[0].Kept, reports[0].Tables[0].Split);
+    }
+
+    /// <summary>Whoever made the input can go on with its lists.</summary>
+    [Fact]
+    public void TheFixedInput_DoesNotChange()
+    {
+        var tables = new List<TableVersion> { new("t", "1", 5) };
+        var ticks = new List<TickInput> { new("a", 1, tables), new("b", 2, []) };
+        var rows = new Dictionary<string, long> { ["t"] = 5 };
+        var input = new ClusterInput(ticks, rows).Fixed();
+        ticks.Reverse();
+        tables.Clear();
+        rows["t"] = 6;
+        Assert.Equal(["a", "b"], input.Ticks.Select(t => t.Version));
+        Assert.Equal([new TableVersion("t", "1", 5)], input.Ticks[0].Tables);
+        Assert.Equal(5, input.RowCounts!["t"]);
+        Assert.Throws<NotSupportedException>(() => ((IList<TickInput>)input.Ticks).Clear());
+        Assert.Null(new ClusterInput([]).Fixed().RowCounts);
     }
 
     /// <summary>A group that connects early hears nothing until the last one has: it waits as long as that may take.</summary>

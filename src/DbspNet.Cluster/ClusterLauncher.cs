@@ -63,7 +63,7 @@ internal sealed class ClusterLauncher : IDisposable
         var workload = options.Workloads(options.Workload, options.Arguments);
         using (workload as IDisposable)
         {
-            Input = workload.Fix();
+            Input = workload.Fix().Fixed();
         }
 
         if (Input.Ticks.GroupBy(t => t.Version, StringComparer.Ordinal).FirstOrDefault(v => v.Count() > 1) is { } twice)

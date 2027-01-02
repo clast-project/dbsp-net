@@ -58,8 +58,8 @@ timeout = 120
 [[mutant]]
 id      = "group-says-it-kept-all"
 file    = "src/DbspNet.Cluster/GroupProcess.cs"
-find    = '''keptNow - kept));'''
-replace = '''splitNow - split));'''
+find    = '''unchecked(keptNow - kept)));'''
+replace = '''unchecked(splitNow - split)));'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheViews"
 expect  = "killed"
 timeout = 120
@@ -67,8 +67,8 @@ timeout = 120
 [[mutant]]
 id      = "group-counts-from-the-start"
 file    = "src/DbspNet.Cluster/GroupProcess.cs"
-find    = '''splitNow - split, keptNow - kept'''
-replace = '''splitNow, keptNow - kept'''
+find    = '''unchecked(splitNow - split), unchecked(keptNow - kept)'''
+replace = '''splitNow, unchecked(keptNow - kept)'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.TheViews"
 expect  = "killed"
 timeout = 120
@@ -428,8 +428,8 @@ timeout = 120
 [[mutant]]
 id      = "input-split-counts-rows"
 file    = "src/DbspNet.Core/Circuit/ShardedInputHandle.cs"
-find    = '''_split = TWeight.Add(_split, weights[i]);'''
-replace = '''_split = TWeight.Add(_split, TWeight.One);'''
+find    = '''sum = unchecked(sum + Weight(weights[i]));'''
+replace = '''sum = unchecked(sum + 1);'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
 expect  = "killed"
 timeout = 120
@@ -457,6 +457,24 @@ id      = "settings-of-code-accepted"
 file    = "src/DbspNet.Cluster/ClusterProgram.cs"
 find    = '''if (configured)'''
 replace = '''if (!configured && configured)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "input-weights-overflow"
+file    = "src/DbspNet.Core/Circuit/ShardedInputHandle.cs"
+find    = '''sum = unchecked(sum + Weight(weight));'''
+replace = '''sum = checked(sum + Weight(weight));'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "input-tables-not-copied"
+file    = "src/DbspNet.Cluster/ClusterInput.cs"
+find    = '''t with { Tables = Array.AsReadOnly(t.Tables.ToArray()) }'''
+replace = '''t'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
 expect  = "killed"
 timeout = 120

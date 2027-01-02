@@ -8,7 +8,13 @@ namespace DbspNet.Cluster;
 /// <summary>A cluster's whole input, fixed once, in the launcher, before any process starts (docs/design-distributed.md, D9). What a process finds out for itself could differ from what another finds.</summary>
 /// <param name="Ticks">In the order in which they are run.</param>
 /// <param name="RowCounts">The tables' row counts, for the compiler, whose plan can depend on them.</param>
-internal sealed record ClusterInput(IReadOnlyList<TickInput> Ticks, IReadOnlyDictionary<string, long>? RowCounts = null);
+internal sealed record ClusterInput(IReadOnlyList<TickInput> Ticks, IReadOnlyDictionary<string, long>? RowCounts = null)
+{
+    /// <summary>The same, of which nobody else holds a list that can change.</summary>
+    internal ClusterInput Fixed() => new(
+        Array.AsReadOnly(Ticks.Select(t => t with { Tables = Array.AsReadOnly(t.Tables.ToArray()) }).ToArray()),
+        RowCounts is null ? null : new System.Collections.ObjectModel.ReadOnlyDictionary<string, long>(new Dictionary<string, long>(RowCounts)));
+}
 
 /// <summary>The input of one tick.</summary>
 /// <param name="Version">Its name, which the "go" says. Each has another.</param>

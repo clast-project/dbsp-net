@@ -26,9 +26,8 @@ public sealed class ShardedInputHandle<TKey, TWeight>
     private readonly ExecutionShape _shape;
     private readonly InputHandle<ZSet<TKey, TWeight>>[] _shards;
     private readonly Func<TKey, int> _partition;
-    private readonly Lock _counting = new();
-    private TWeight _split = TWeight.Zero; // in a group of a cluster only, as the next
-    private TWeight _kept = TWeight.Zero;
+    private long _split; // in a group of a cluster only, as the next
+    private long _kept;
 
     internal ShardedInputHandle(ExecutionShape shape, InputHandle<ZSet<TKey, TWeight>>[] shards, Func<TKey, int> partition)
     {
@@ -44,17 +43,12 @@ public sealed class ShardedInputHandle<TKey, TWeight>
     internal int LocalWorkers => _shape.LocalWorkers;
 
     /// <summary>Of a group of a cluster, since it started: the weights, added up, of the rows that were split over all workers, and of those that this group's workers were given. Every group splits the same rows
-    /// the same way, so the second sums add up to the first. Weights and not rows, since equal rows may or may not have been made one by then: that depends on how many are pushed at once, and on the group's workers.</summary>
-    internal (TWeight Split, TWeight Kept) Counts
-    {
-        get
-        {
-            lock (_counting)
-            {
-                return (_split, _kept);
-            }
-        }
-    }
+    /// the same way, so the second sums add up to the first. Weights and not rows, since equal rows may or may not have been made one by then: that depends on how many are pushed at once, and on the group's workers.
+    /// The sums wrap around: the rows of a valid input can weigh more than a long holds, and what wraps does so the same way in every group and in any order.</summary>
+    internal (long Split, long Kept) Counts => (Interlocked.Read(ref _split), Interlocked.Read(ref _kept));
+
+    // There is no other weight yet than Z64. Any other would count as nothing.
+    private static long Weight(TWeight weight) => weight is Z64 z ? z.Value : 0;
 
     private void Count(ZSet<TKey, TWeight> delta, bool kept)
     {
@@ -63,23 +57,13 @@ public sealed class ShardedInputHandle<TKey, TWeight>
             return;
         }
 
-        var sum = TWeight.Zero;
+        var sum = 0L;
         foreach (var (_, weight) in delta)
         {
-            sum = TWeight.Add(sum, weight);
+            sum = unchecked(sum + Weight(weight));
         }
 
-        lock (_counting)
-        {
-            if (kept)
-            {
-                _kept = TWeight.Add(_kept, sum);
-            }
-            else
-            {
-                _split = TWeight.Add(_split, sum);
-            }
-        }
+        Interlocked.Add(ref kept ? ref _kept : ref _split, sum);
     }
 
     /// <summary>Throw unless every worker gets its rows: here, or in another group of the cluster, which is given the same push
@@ -194,13 +178,13 @@ public sealed class ShardedInputHandle<TKey, TWeight>
 
         if (_shape.Cluster is not null)
         {
-            lock (_counting)
+            var sum = 0L;
+            for (var i = 0; i < count; i++)
             {
-                for (var i = 0; i < count; i++)
-                {
-                    _split = TWeight.Add(_split, weights[i]);
-                }
+                sum = unchecked(sum + Weight(weights[i]));
             }
+
+            Interlocked.Add(ref _split, sum);
         }
 
         var perBucket = (count / workers) + 1;
