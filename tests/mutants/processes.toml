@@ -419,9 +419,8 @@ timeout = 120
 [[mutant]]
 id      = "group-disposes-twice"
 file    = "src/DbspNet.Cluster/GroupProcess.cs"
-find    = '''        _disposed = true;
-'''
-replace = ''''''
+find    = '''        _disposed = true;'''
+replace = '''        _disposed = false;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupThatReadsSlowly"
 expect  = "killed"
 timeout = 120

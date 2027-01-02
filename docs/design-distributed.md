@@ -1769,7 +1769,7 @@ a program that is not there, ends at once, or never connects; another setting, a
 a number could in theory come round again. Nothing watches the guard: if it is killed, and the launcher after it, a group that is stopped stays until it is continued, and then ends by itself. The Windows code is written but has not run. Both TPC-DI and the run on Windows are the next part.
 
 Gates, against main (`995b7dcc`), on the M4: the default, codec, forced and forced+critical suites pass. `w1profile` B/ev is identical on all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, gives the same digests, and B/ev within 0.8 bytes
-(0.2%). TPC-DI was not run: a circuit without groups runs none of the changed code on a step. The mutants of `processes.toml` (new, 46), `control.toml`, `startup.toml` and `cluster.toml` are killed. The process tests take 50 s by themselves, one after another, and add little to the whole suite with 4 processors (5:56 without, 6:00 with; one run of each), since they mostly wait beside the others.
+(0.2%). TPC-DI was not run: a circuit without groups runs none of the changed code on a step. The mutants of `processes.toml` (new, 46), `control.toml`, `startup.toml` and `cluster.toml` are killed. The process tests take 50 s by themselves, one after another. In CI they are 133 of 4,935 test-seconds on x64 and 71 of 2,275 on arm64 (3%), since they mostly wait beside the others.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into
