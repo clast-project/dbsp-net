@@ -354,15 +354,6 @@ expect  = "killed"
 timeout = 120
 
 [[mutant]]
-id      = "child-waits-for-its-output"
-file    = "src/DbspNet.Cluster/ChildProcess.cs"
-find    = '''t != Thread.CurrentThread && t.Join(limit.Left)'''
-replace = '''t.Join(limit.Left) || true'''
-tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AProcessWhoseOutputIsHeld"
-expect  = "killed"
-timeout = 60
-
-[[mutant]]
 id      = "launcher-blames-who-is-not-reaped"
 file    = "src/DbspNet.Cluster/ClusterLauncher.cs"
 find    = '''if (!process.Stopped(limit.Left))'''

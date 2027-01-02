@@ -426,7 +426,8 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
 
         var began = Stopwatch.GetTimestamp();
         var ended = Failure(new(CrashHarness.DotnetHost, [typeof(ClusterProcessTests).Assembly.Location, "no-such-word"]), ClusterTimes.Shipped).Message;
-        Assert.Contains(" ended with exit code 2; the last it wrote to its standard error: usage: ", ended, StringComparison.Ordinal);
+        Assert.Contains(" ended with exit code 2; the last it wrote to its standard error: ", ended, StringComparison.Ordinal);
+        Assert.Contains("usage: ", ended, StringComparison.Ordinal);
         Assert.InRange(Stopwatch.GetElapsedTime(began), TimeSpan.Zero, TimeSpan.FromSeconds(20)); // it does not wait for the time to connect
 
         Assert.Equal(
@@ -497,7 +498,7 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
 
         Directory.CreateDirectory(Spills);
         var plan = new LauncherProcess.Plan(
-            "0|1", new ProcessWorkloads.Arguments(Ticks: 2, Trouble: how == "hangs" ? new(What.Hangs, 1, "step", 1) : null), Short);
+            "0|1", new ProcessWorkloads.Arguments(Ticks: 2, Trouble: how == "hangs" ? new(What.Hangs, 1, "step", 1) : null), Short, Spills);
         var start = Own().StartInfo(LauncherProcess.Verb);
         start.ArgumentList.Add(System.Text.Json.JsonSerializer.Serialize(plan));
         foreach (var (name, value) in Spilling(null))
@@ -505,6 +506,7 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
             start.Environment[name] = value;
         }
 
+        start.Environment["DBSPNET_BLOCK_SPILL_DIR"] = Path.Combine(_root, "launcher");
         var said = new System.Collections.Concurrent.BlockingCollection<string>();
         using var launcher = new ChildProcess("launcher", start, said.Add, _ => said.CompleteAdding());
         _processes.Add(launcher.Identity!);

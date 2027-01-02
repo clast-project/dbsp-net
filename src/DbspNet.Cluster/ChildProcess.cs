@@ -194,10 +194,15 @@ internal sealed class ChildProcess : IDisposable
     public void Dispose()
     {
         var limit = new Deadline(TimeSpan.FromSeconds(1));
-        if (Array.TrueForAll(_threads, t => t != Thread.CurrentThread && t.Join(limit.Left)))
+        foreach (var thread in _threads)
         {
-            _process.Dispose(); // would hang on a pipe that a thread reads
+            if (thread != Thread.CurrentThread)
+            {
+                thread.Join(limit.Left);
+            }
         }
+
+        _process.Dispose();
     }
 
     public override string ToString() => $"{_name} (process {Pid})";

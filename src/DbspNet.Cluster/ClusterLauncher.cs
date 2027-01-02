@@ -2,6 +2,7 @@
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 using System.Globalization;
 using DbspNet.Core.Circuit;
+using DbspNet.Core.Configuration;
 using DbspNet.Core.IO;
 
 namespace DbspNet.Cluster;
@@ -46,8 +47,6 @@ internal sealed record ClusterOptions
 /// <remarks>One thread starts it, runs its ticks and stops it; any may dispose it. When a start or a tick throws, every process has ended.</remarks>
 internal sealed class ClusterLauncher : IDisposable
 {
-    private const string SpillVariable = "DBSPNET_BLOCK_SPILL_DIR";
-
     private readonly ClusterOptions _options;
     private readonly ClusterTimes _times;
     private readonly ClusterCoordinator _coordinator;
@@ -150,8 +149,8 @@ internal sealed class ClusterLauncher : IDisposable
         }
 
         // Said and not guessed: this process deletes what the group leaves there.
-        var spills = start.Environment.TryGetValue(SpillVariable, out var set) && !string.IsNullOrWhiteSpace(set) ? Path.GetFullPath(set.Trim()) : Path.GetTempPath();
-        start.Environment[SpillVariable] = spills;
+        var spills = start.Environment.TryGetValue(DbspNetSettings.BlockSpillDirVariable, out var set) && !string.IsNullOrWhiteSpace(set) ? Path.GetFullPath(set.Trim()) : Path.GetTempPath();
+        start.Environment[DbspNetSettings.BlockSpillDirVariable] = spills;
         ChildProcess process;
         try
         {

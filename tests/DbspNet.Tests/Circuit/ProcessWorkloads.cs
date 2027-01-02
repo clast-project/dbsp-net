@@ -245,7 +245,8 @@ internal static class LauncherProcess
 {
     internal const string Verb = "cluster-launcher";
 
-    internal sealed record Plan(string Groups, ProcessWorkloads.Arguments Arguments, ClusterTimes Times);
+    /// <param name="Spills">Of the groups. This process and the guard have another, if the settings make them spill.</param>
+    internal sealed record Plan(string Groups, ProcessWorkloads.Arguments Arguments, ClusterTimes Times, string Spills);
 
     /// <summary>Says which processes it started, then each tick it ran, and then waits.</summary>
     internal static int Run(string plan)
@@ -258,6 +259,7 @@ internal static class LauncherProcess
             Workload = ProcessWorkloads.Views,
             Arguments = p.Arguments.ToString(),
             Times = p.Times,
+            Groups = _ => new GroupOptions(new Dictionary<string, string?> { ["DBSPNET_BLOCK_SPILL_DIR"] = p.Spills }),
         });
         Say("processes " + string.Join(" ", cluster.Groups.Append(cluster.Guard).Select(c => c.Pid)));
         foreach (var tick in cluster.Input.Ticks)
