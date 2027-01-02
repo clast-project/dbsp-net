@@ -656,7 +656,7 @@ public class PlanAgreementTests
             "CompileOptions: Default", "CompileSettings: Switches", "ErrorView: Schema", "IngestValidation: Pow10", "SentinelPlan: Instance", "EngineStamp: EngineAssemblies",
             "ParallelSnapshotManifest: JsonOptions", "SnapshotManifest: JsonOptions", "TickJournal: Json", "WalManifest: JsonOptions", "ExchangeRowFormat: EmptyRow",
             "OutputRowIndex: AddressSchema", "JsonExtractStringFunction: JsonOptions", "ErrorRows: Options",
-            "ControlTimes: Shipped", "Stream`1: CountOf", "DdSketchSupport: DoubleIdentity",
+            "ControlTimes: Shipped", "Stream`1: CountOf", "DdSketchSupport: DoubleIdentity", "PlanToCircuit: s_bucketKey",
         ],
     };
 
