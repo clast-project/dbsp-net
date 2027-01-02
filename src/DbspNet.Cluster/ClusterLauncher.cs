@@ -54,10 +54,12 @@ internal sealed class ClusterLauncher : IDisposable
     private readonly Lock _ending = new();
     private ChildProcess? _guard;
     private bool _ended; // under the lock
+    private int _ran; // ticks
 
     private ClusterLauncher(ClusterOptions options)
     {
         (_options, _times) = (options, options.Times);
+        ClusterProgram.RequireSettingsOfTheEnvironment(DbspNetSettings.Configured);
         var workload = options.Workloads(options.Workload, options.Arguments);
         using (workload as IDisposable)
         {
@@ -174,19 +176,27 @@ internal sealed class ClusterLauncher : IDisposable
         {
             _guard!.Say(new LauncherLine(LauncherWord.Started, Process: identity, Spill: spill).ToLine());
         }
+        else if (!process.Ended(_times.Control.Word))
+        {
+            process.Kill(); // nobody could tell later whether it still runs
+            throw new GroupFailedException(group, new InvalidOperationException($"the system does not say when its process {process.Pid} started"));
+        }
 
         process.Say(new GroupSpec(
             group, [.. Enumerable.Range(0, _options.Placement.Groups).Select(g => _options.Placement.WorkersOf(g).ToArray())], _options.Incarnation, _coordinator.Address.ToString(),
             _options.Workload, _options.Arguments, Input, _options.Output is { } output ? Path.GetFullPath(output) : null, _times, Secret).ToLine());
     }
 
-    /// <summary>Have every group read that input, and run a tick over it. It is one of <see cref="Input"/>'s: the groups know no other, and would read theirs under its name.</summary>
+    /// <summary>Have every group read that input, and run a tick over it. It is the next of <see cref="Input"/>: the groups know no other, and the circuit's state is that of all before it.</summary>
     internal ClusterTick Tick(TickInput input)
     {
-        if (!Input.Ticks.Any(t => ReferenceEquals(t, input)))
+        if (_ran == Input.Ticks.Count || !ReferenceEquals(Input.Ticks[_ran], input))
         {
-            throw new ArgumentException($"the tick {input.Version} is not one of the input that was fixed", nameof(input));
+            throw new ArgumentException(
+                $"the tick {input.Version} is not the next of the input that was fixed, which {(_ran == Input.Ticks.Count ? "has no more" : "is " + Input.Ticks[_ran].Version)}", nameof(input));
         }
+
+        _ran++;
 
         try
         {

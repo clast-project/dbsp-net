@@ -7,6 +7,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using DbspNet.Core.Circuit;
+using DbspNet.Core.Configuration;
 using DbspNet.Sql.Compiler;
 
 namespace DbspNet.Cluster;
@@ -52,6 +53,7 @@ internal sealed class GroupProcess : IDisposable
         try
         {
             var spec = GroupSpec.Parse(input.ReadLine() ?? throw new EndOfStreamException("nothing came on the standard input"));
+            ClusterProgram.RequireSettingsOfTheEnvironment(DbspNetSettings.Configured);
             var ending = new Ending(spec);
             new Thread(() => ending.Listen(input)) { IsBackground = true, Name = "DbspCluster-launcher" }.Start();
 
@@ -70,7 +72,7 @@ internal sealed class GroupProcess : IDisposable
     private int Run(Ending ending)
     {
         var (group, times) = (_spec.Group, _spec.Times);
-        using var client = new TcpControlClient(group, _spec.Incarnation, _spec.Secret.Reveal(), times.Control);
+        using var client = new TcpControlClient(group, _spec.Incarnation, _spec.Secret.Reveal(), times.ControlOfGroup);
         client.Connect(_spec.ControlAddress, times.Connect);
         var agent = new GroupAgent(
             new GroupStart

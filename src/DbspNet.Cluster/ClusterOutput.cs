@@ -35,7 +35,8 @@ internal static class ClusterOutput
             }
         }
 
-        return name.ToString();
+        // No longer than a file's name may be, with what else is in it.
+        return name.Length <= 150 ? name.ToString() : "=" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text)));
     }
 
     internal static void Write(ParallelCompiledProgram program, TickInput tick, IReadOnlyList<int> workers, string directory)

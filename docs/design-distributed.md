@@ -1738,11 +1738,12 @@ Step 3c-2. `src/DbspNet.Cluster`, which is not a package and is all internal, ru
 - **`IClusterWorkload`** is what the host has the cluster run: it fixes the input (in the launcher), compiles, reads a table for a tick, and takes the output (in a group). This PR's are in the tests. What it does with the output is its own affair, so a large run can keep digests and not files.
 
 *How a group is started.* The command line has nothing but the word. The first line on its standard input is JSON: the group, the placement, the incarnation, the control side's address, the workload and its arguments, the fixed input, the time limits, and the secret, 32 random bytes of this cluster.
-`ClusterSecret` prints `***`, and a line that cannot be read is not quoted in the error. A test looks for the secret in the arguments, the environment and everything that is written. Each group can have its own environment variables. Limits: 30 s to connect, then those of "How a cluster starts up".
+`ClusterSecret` prints `***`, and a line that cannot be read is not quoted in the error. A test looks for the secret in the arguments, the environment and everything that is written. Each group can have its own environment variables. That is where its settings come from: a launcher or a group whose settings were set in code (`DbspNetSettings.Configure`) is refused, since the others could not know them, nor the launcher where the group's files are. Limits: 30 s to connect, then those of "How a cluster starts up".
 A process that ends meanwhile fails the start at once, with its exit code and the last lines of its standard error.
 
-*A tick.* "Go" carries the version of the input, and "done" a `TickReport`: for each table the rows read, the rows split over the workers and those kept, and the seconds of ingest, step and output. Before the groups' partials are combined, all must have read and split the same numbers, and the kept rows must add up to the split ones.
-A row count that the launcher fixed is checked by each group. This finds a group that read a row more or less, not one that read another row in its place. The cluster's ingest time is the last group's. Its step time is from then until the last group has run the tick: a group that had read early has waited in its step, and that is no time of the step.
+*A tick.* "Go" carries the version of the input, and "done" a `TickReport`: for each table the rows read, the weight of the rows split over the workers and of those kept, and the seconds of ingest, step and output. Before the groups' partials are combined, all must have read the same number and split the same weight, and the kept weights must add up to it. Weights and not rows, since how many equal rows are one by then depends on the group's workers.
+A row count that the launcher fixed is checked by each group. This finds a group that read a row more or less, not one that read another row in its place. The cluster's ingest time is the last group's. Its step time is from then until the last group has run the tick: a group that had read early has waited in its step, and that is no time of the step. Each group's clock starts when the "go" reaches it, so the coordinator also gives the whole tick by its own clock.
+**Ticks run in the order that was fixed,** and the launcher refuses any other.
 
 *How it ends.*
 
@@ -1769,7 +1770,7 @@ a program that is not there, ends at once, or never connects; another setting, a
 a number could in theory come round again. Nothing watches the guard: if it is killed, and the launcher after it, a group that is stopped stays until it is continued, and then ends by itself. The Windows code is written but has not run. Both TPC-DI and the run on Windows are the next part.
 
 Gates, against main (`995b7dcc`), on the M4: the default, codec, forced and forced+critical suites pass. `w1profile` B/ev is identical on all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, gives the same digests, and B/ev within 0.8 bytes
-(0.2%). TPC-DI was not run: a circuit without groups runs none of the changed code on a step. The mutants of `processes.toml` (new, 46), `control.toml`, `startup.toml` and `cluster.toml` are killed. The process tests take 50 s by themselves, one after another. In CI they are 133 of 4,935 test-seconds on x64 and 71 of 2,275 on arm64 (3%), since they mostly wait beside the others.
+(0.2%). TPC-DI was not run: a circuit without groups runs none of the changed code on a step. The mutants of `processes.toml` (new, 50), `control.toml`, `startup.toml` and `cluster.toml` are killed. The process tests take 50 s by themselves, one after another. In CI they are 133 of 4,935 test-seconds on x64 and 71 of 2,275 on arm64 (3%), since they mostly wait beside the others.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into

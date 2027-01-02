@@ -225,7 +225,7 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
             var ran = cluster.Tick(tick);
             Assert.Equal(options.Placement.Groups, ran.Groups.Count);
             Assert.All(ran.Groups, g => Assert.Equal(tick.Tables.Select(t => (t.Table, t.Rows!.Value)), g.Tables.Select(t => (t.Table, t.Read))));
-            Assert.True(ran is { Ingest: > 0, Step: > 0 });
+            Assert.True(ran is { Ingest: > 0, Step: > 0 } && ran.Seconds >= ran.Groups.Max(g => g.Ingest + g.Step + g.Output));
             foreach (var (name, view) in whole.Outputs)
             {
                 for (var w = 0; w < options.Placement.Workers; w++)
@@ -254,7 +254,7 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
     [Theory]
     [InlineData(What.ReadsLess, true, "group 1 of the cluster failed: it read 59 rows of version v0 of table f, which had 60 when the cluster started")]
     [InlineData(What.ReadsLess, false, "the groups did not read the same input for tick 1: table f: group 0 read 60 rows, and group 1 59")]
-    [InlineData(What.LosesRow, true, "the groups did not read the same input for tick 1: table f: group 0 split ")]
+    [InlineData(What.LosesRow, true, "the groups did not read the same input for tick 1: table f: group 0 split rows of weight ")]
     public void AGroupThatReadsSomethingElse_FailsTheTick(What what, bool counted, string why) => Bounded(() =>
     {
         using var cluster = Start(Options("0|1", new ProcessWorkloads.Arguments(Ticks: 1, Counted: counted, Trouble: new(what, 1, "read"))));
@@ -278,13 +278,17 @@ public sealed class ClusterProcessTests(ITestOutputHelper output) : IDisposable
 
     /// <summary>The groups would read theirs, whatever this one says.</summary>
     [Fact]
-    public void ATickThatWasNotFixed_IsRefused_AndOneWhoseOutputCannotBeHeardIsNot() => Bounded(() =>
+    public void ATickThatIsNotTheNext_IsRefused_AndOneWhoseOutputCannotBeHeardIsNot() => Bounded(() =>
     {
-        var options = Options("0|1", new ProcessWorkloads.Arguments(Ticks: 1)) with { Heard = (_, _) => throw new IOException("a test's ear") };
+        var options = Options("0|1", new ProcessWorkloads.Arguments(Ticks: 2)) with { Heard = (_, _) => throw new IOException("a test's ear") };
         var loud = options with { Groups = g => options.Groups!(g) with { Environment = new Dictionary<string, string?>(options.Groups(g).Environment!) { ["DBSPNET_SPILL"] = "on", ["DBSPNET_BLOCK_CACHE_MIB"] = "1" } } }; // says so
         using var cluster = Start(loud);
         Assert.Throws<ArgumentException>(() => cluster.Tick(cluster.Input.Ticks[0] with { Clock = 1 }));
+        Assert.Throws<ArgumentException>(() => cluster.Tick(cluster.Input.Ticks[1]));
         cluster.Tick(cluster.Input.Ticks[0]);
+        Assert.Throws<ArgumentException>(() => cluster.Tick(cluster.Input.Ticks[0]));
+        cluster.Tick(cluster.Input.Ticks[1]);
+        Assert.Throws<ArgumentException>(() => cluster.Tick(cluster.Input.Ticks[1]));
         var e = Assert.Throws<InvalidOperationException>(cluster.Stop);
         Assert.EndsWith("a test's ear", e.Message, StringComparison.Ordinal);
         AssertNothingLeft(cluster);

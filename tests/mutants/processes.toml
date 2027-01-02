@@ -401,9 +401,9 @@ timeout = 120
 [[mutant]]
 id      = "launcher-runs-a-tick-not-fixed"
 file    = "src/DbspNet.Cluster/ClusterLauncher.cs"
-find    = '''if (!Input.Ticks.Any(t => ReferenceEquals(t, input)))'''
-replace = '''if (Input.Ticks.Count == 0)'''
-tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.ATickThatWasNotFixed"
+find    = '''if (_ran == Input.Ticks.Count || !ReferenceEquals(Input.Ticks[_ran], input))'''
+replace = '''if (_ran == Input.Ticks.Count || !Input.Ticks.Contains(input))'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.ATickThatIsNotTheNext"
 expect  = "killed"
 timeout = 120
 
@@ -412,7 +412,7 @@ id      = "launcher-hides-what-hearing-threw"
 file    = "src/DbspNet.Cluster/ClusterLauncher.cs"
 find    = '''FirstOrDefault(f => f is not null) is { } hearing'''
 replace = '''FirstOrDefault(f => f is null) is { } hearing'''
-tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.ATickThatWasNotFixed"
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.ATickThatIsNotTheNext"
 expect  = "killed"
 timeout = 120
 
@@ -422,5 +422,41 @@ file    = "src/DbspNet.Cluster/GroupProcess.cs"
 find    = '''        _disposed = true;'''
 replace = '''        _disposed = false;'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterProcessTests.AGroupThatReadsSlowly"
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "input-split-counts-rows"
+file    = "src/DbspNet.Core/Circuit/ShardedInputHandle.cs"
+find    = '''_split = TWeight.Add(_split, weights[i]);'''
+replace = '''_split = TWeight.Add(_split, TWeight.One);'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "group-impatient-while-others-connect"
+file    = "src/DbspNet.Cluster/ClusterTimes.cs"
+find    = '''Silence > Connect ? Silence : Connect + Control.Word'''
+replace = '''Silence'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "output-name-too-long"
+file    = "src/DbspNet.Cluster/ClusterOutput.cs"
+find    = '''name.Length <= 150 ?'''
+replace = '''name.Length <= 1500 ?'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
+expect  = "killed"
+timeout = 120
+
+[[mutant]]
+id      = "settings-of-code-accepted"
+file    = "src/DbspNet.Cluster/ClusterProgram.cs"
+find    = '''if (configured)'''
+replace = '''if (!configured && configured)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Circuit.ClusterInputTests."
 expect  = "killed"
 timeout = 120

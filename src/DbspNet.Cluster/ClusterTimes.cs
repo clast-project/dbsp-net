@@ -35,5 +35,8 @@ internal sealed record ClusterTimes
     /// <summary>When the guard ends what is left then. Longer, so that a group has time to end by itself.</summary>
     public TimeSpan Guard { get; init; } = TimeSpan.FromSeconds(15);
 
+    /// <summary>The control side says nothing to a group until all have connected, so that much silence is no sign of its end.</summary>
+    internal ControlTimes ControlOfGroup => Control with { Silence = Silence > Connect ? Silence : Connect + Control.Word };
+
     internal ControlTimes Control => ControlTimes.Shipped with { Build = Build, Compile = Compile, Links = Links, Ready = Ready, Silence = Silence };
 }

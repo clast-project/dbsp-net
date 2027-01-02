@@ -26,8 +26,9 @@ public sealed class ShardedInputHandle<TKey, TWeight>
     private readonly ExecutionShape _shape;
     private readonly InputHandle<ZSet<TKey, TWeight>>[] _shards;
     private readonly Func<TKey, int> _partition;
-    private long _split; // in a group of a cluster only, as the next
-    private long _kept;
+    private readonly Lock _counting = new();
+    private TWeight _split = TWeight.Zero; // in a group of a cluster only, as the next
+    private TWeight _kept = TWeight.Zero;
 
     internal ShardedInputHandle(ExecutionShape shape, InputHandle<ZSet<TKey, TWeight>>[] shards, Func<TKey, int> partition)
     {
@@ -42,16 +43,42 @@ public sealed class ShardedInputHandle<TKey, TWeight>
     /// <summary>The workers in this process: how many threads to split a large input over.</summary>
     internal int LocalWorkers => _shape.LocalWorkers;
 
-    /// <summary>Of a group of a cluster, since it started: the rows that were split over all workers, and those of them that this group's workers were given. Equal rows of a small push are one.
-    /// Every group splits the same rows the same way, so the second numbers add up to the first.</summary>
-    internal (long Split, long Kept) Counts => (Interlocked.Read(ref _split), Interlocked.Read(ref _kept));
-
-    private void Count(long split, long kept)
+    /// <summary>Of a group of a cluster, since it started: the weights, added up, of the rows that were split over all workers, and of those that this group's workers were given. Every group splits the same rows
+    /// the same way, so the second sums add up to the first. Weights and not rows, since equal rows may or may not have been made one by then: that depends on how many are pushed at once, and on the group's workers.</summary>
+    internal (TWeight Split, TWeight Kept) Counts
     {
-        if (_shape.Cluster is not null)
+        get
         {
-            Interlocked.Add(ref _split, split);
-            Interlocked.Add(ref _kept, kept);
+            lock (_counting)
+            {
+                return (_split, _kept);
+            }
+        }
+    }
+
+    private void Count(ZSet<TKey, TWeight> delta, bool kept)
+    {
+        if (_shape.Cluster is null)
+        {
+            return;
+        }
+
+        var sum = TWeight.Zero;
+        foreach (var (_, weight) in delta)
+        {
+            sum = TWeight.Add(sum, weight);
+        }
+
+        lock (_counting)
+        {
+            if (kept)
+            {
+                _kept = TWeight.Add(_kept, sum);
+            }
+            else
+            {
+                _split = TWeight.Add(_split, sum);
+            }
         }
     }
 
@@ -82,7 +109,8 @@ public sealed class ShardedInputHandle<TKey, TWeight>
         if (workers == 1)
         {
             _shards[0].Push(delta);
-            Count(delta.Count, delta.Count);
+            Count(delta, kept: false);
+            Count(delta, kept: true);
             return;
         }
 
@@ -104,13 +132,13 @@ public sealed class ShardedInputHandle<TKey, TWeight>
             buckets[j]?.Add(key, weight);
         }
 
-        Count(delta.Count, 0);
+        Count(delta, kept: false);
         for (var i = 0; i < _shards.Length; i++)
         {
             var shard = buckets[_shape.GlobalId(i)]!.Build();
             if (!shard.IsEmpty)
             {
-                Count(0, shard.Count);
+                Count(shard, kept: true);
                 _shards[i].Push(shard);
             }
         }
@@ -164,26 +192,34 @@ public sealed class ShardedInputHandle<TKey, TWeight>
                 }
             });
 
-        Count(count, 0);
+        if (_shape.Cluster is not null)
+        {
+            lock (_counting)
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    _split = TWeight.Add(_split, weights[i]);
+                }
+            }
+        }
+
         var perBucket = (count / workers) + 1;
         Parallel.For(0, _shards.Length, options, local =>
         {
             var j = _shape.GlobalId(local);
             var b = new ZSetBuilder<TKey, TWeight>(perBucket);
-            var kept = 0;
             for (var i = 0; i < count; i++)
             {
                 if (target[i] == j)
                 {
                     b.Add(keys[i], weights[i]);
-                    kept++;
                 }
             }
 
-            Count(0, kept);
             var shard = b.Build();
             if (!shard.IsEmpty)
             {
+                Count(shard, kept: true);
                 _shards[local].Push(shard);
             }
         });

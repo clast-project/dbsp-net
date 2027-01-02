@@ -476,7 +476,7 @@ public sealed class ShardedTableInput
     internal IngestSource? Source { get; set; }
 
     /// <summary>See <see cref="ShardedInputHandle{TKey,TWeight}.Counts"/>.</summary>
-    internal (long Split, long Kept) Counts => _handle.Counts;
+    internal (long Split, long Kept) Counts => _handle.Counts is var (split, kept) ? (split.Value, kept.Value) : default;
 
     public Schema Schema { get; }
 

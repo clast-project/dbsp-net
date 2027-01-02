@@ -180,13 +180,12 @@ internal sealed class ChildProcess : IDisposable
     {
         try
         {
+            using var input = _process.StandardInput; // the process's own Dispose leaves it open
             foreach (var line in _said.GetConsumingEnumerable())
             {
-                _process.StandardInput.Write(line + "\n");
-                _process.StandardInput.Flush();
+                input.Write(line + "\n");
+                input.Flush();
             }
-
-            _process.StandardInput.Close();
         }
         catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException)
         {

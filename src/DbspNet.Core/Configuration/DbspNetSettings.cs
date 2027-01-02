@@ -357,9 +357,13 @@ public sealed record DbspNetSettings
                     "DbspNetSettings were already resolved; Configure must run before the engine is used.");
             }
 
+            Configured |= _current is null;
             _current = settings;
         }
     }
+
+    /// <summary>Whether the settings are those of <see cref="Configure"/>, of which a process that this one starts knows nothing.</summary>
+    internal static bool Configured { get; private set; }
 
     /// <summary>The settings in the process environment.</summary>
     public static DbspNetSettings FromEnvironment() => FromVariables(Environment.GetEnvironmentVariables());

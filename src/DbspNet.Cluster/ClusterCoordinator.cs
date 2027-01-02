@@ -66,8 +66,12 @@ internal sealed class ClusterCoordinator : IDisposable
         _control.StartUp();
     }
 
-    internal ClusterTick Tick(TickInput input) =>
-        new(input, [.. _control.Tick(input.Clock ?? long.MinValue, input.Version).Select(r => r!)]); // a group that does not report has failed the tick, unless none does
+    internal ClusterTick Tick(TickInput input)
+    {
+        var began = System.Diagnostics.Stopwatch.GetTimestamp();
+        var reports = _control.Tick(input.Clock ?? long.MinValue, input.Version); // one that does not report has failed the tick
+        return new(input, [.. reports.Select(r => r!)], System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds);
+    }
 
     /// <summary>A group's process has ended. From any thread.</summary>
     internal void Exited(int group, Exception how)
@@ -102,8 +106,9 @@ internal sealed class ClusterCoordinator : IDisposable
 }
 
 /// <summary>A tick that every group ran.</summary>
-/// <param name="Groups">What each says of it, by group.</param>
-internal sealed record ClusterTick(TickInput Input, IReadOnlyList<TickReport> Groups)
+/// <param name="Groups">What each says of it, by group. Each has its own clock, which starts when the "go" reaches it.</param>
+/// <param name="Seconds">How long it took the control side, from the "go" to the last "done". What this has beyond the last group's own times is how late the "go" and the "done" were, which the next two leave out.</param>
+internal sealed record ClusterTick(TickInput Input, IReadOnlyList<TickReport> Groups, double Seconds)
 {
     /// <summary>How long it took until the last group had read its input, in seconds.</summary>
     internal double Ingest => Groups.Max(g => g.Ingest);

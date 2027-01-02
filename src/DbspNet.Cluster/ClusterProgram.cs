@@ -5,7 +5,7 @@ using System.Reflection;
 
 namespace DbspNet.Cluster;
 
-/// <summary>What a host calls first in its <c>Main</c>, so that it can be started again as a process of a cluster.</summary>
+/// <summary>What a host calls first in its <c>Main</c>, so that it can be started again as a process of a cluster. The settings of a cluster come from the environment.</summary>
 internal static class ClusterProgram
 {
     /// <summary>Whether the process was started as one of a cluster. If so, it has been one, and <paramref name="exitCode"/> is for <c>Main</c> to return.</summary>
@@ -22,6 +22,16 @@ internal static class ClusterProgram
             default:
                 exitCode = 0;
                 return false;
+        }
+    }
+
+    /// <summary>The launcher gives a group its settings in its environment, and deletes the group's files where that says they are. So neither can have settings that only its own code knows.</summary>
+    internal static void RequireSettingsOfTheEnvironment(bool configured)
+    {
+        if (configured)
+        {
+            throw new InvalidOperationException(
+                "the settings of this process come from DbspNetSettings.Configure, and not from its environment, so the other processes of the cluster cannot have them too: set the DBSPNET_ variables, for one group in its options");
         }
     }
 

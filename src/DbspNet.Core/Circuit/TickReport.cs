@@ -4,8 +4,8 @@ namespace DbspNet.Core.Circuit;
 
 /// <summary>What one group of a cluster did with one table's rows in a tick (docs/design-distributed.md, D9). Every group reads all rows, and keeps those of its own workers.</summary>
 /// <param name="Read">The rows that it read.</param>
-/// <param name="Split">The rows that it split over the cluster's workers: fewer, where equal rows were one by then, or one was refused.</param>
-/// <param name="Kept">Those of them that are its own workers'.</param>
+/// <param name="Split">The weights, added up, of the rows that it split over the cluster's workers. Not their number, which depends on whether equal rows were one by then.</param>
+/// <param name="Kept">And of those of them that are its own workers'.</param>
 internal sealed record TableCount(string Table, long Read, long Split, long Kept);
 
 /// <summary>What one group says of a tick that it ran, beside its partials.</summary>
@@ -16,7 +16,7 @@ internal sealed record TableCount(string Table, long Read, long Split, long Kept
 internal sealed record TickReport(IReadOnlyList<TableCount> Tables, double Ingest, double Step, double Output)
 {
     /// <summary>
-    /// Why the groups cannot have run the same input; null if they have. All must have read and split the same numbers of rows, and each row must have been kept by one. Without this, a group that read
+    /// Why the groups cannot have run the same input; null if they have. All must have read the same number of rows and split the same weight, and what they kept must add up to it. Without this, a group that read
     /// something else gives a wrong result, and nobody notices.
     /// </summary>
     /// <param name="groups">By group; null: that one says nothing of its input. All do, or none.</param>
@@ -54,7 +54,7 @@ internal sealed record TickReport(IReadOnlyList<TableCount> Tables, double Inges
 
                 if (own.Split != first.Split)
                 {
-                    return $"table {first.Table}: group 0 split {first.Split} rows, and group {g} {own.Split}";
+                    return $"table {first.Table}: group 0 split rows of weight {first.Split}, and group {g} {own.Split}";
                 }
 
                 kept += own.Kept;
@@ -62,7 +62,7 @@ internal sealed record TickReport(IReadOnlyList<TableCount> Tables, double Inges
 
             if (kept != first.Split)
             {
-                return $"table {first.Table}: of {first.Split} rows the groups together kept {kept}";
+                return $"table {first.Table}: of a weight of {first.Split} the groups together kept {kept}";
             }
         }
 
