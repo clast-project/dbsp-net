@@ -365,13 +365,9 @@ public class ClusterInboxTests(ITestOutputHelper output)
     }
 
     /// <summary>It holds rows, and its directory may be one that everybody can read.</summary>
-    [Fact]
+    [FactNotOnWindows("a file has no such mode there; the directory for temporary files is the user's own")]
     public void TheFile_IsItsOwnersOnly()
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
 
         var directory = Path.Combine(Path.GetTempPath(), "dbspnet-mode-" + Guid.NewGuid().ToString("N"));
         using (var file = new FrameFile(directory, 0))
