@@ -37,6 +37,9 @@ vectors applied, and digests it:
 It also digests the 20 inputs: row counts as each batch becomes visible, and the final contents.
 A regenerated dataset that differs is reported as `INPUT CHANGED`, separately from the outputs.
 
+The same program on a cluster of processes, against the same digests, is `tpcdicluster <dataRoot> [layout ...]`; it runs by hand only
+([design-distributed.md](design-distributed.md) §6.5, "TPC-DI on a cluster, and Windows").
+
 ## Why the gate can be exact
 
 The program reads no clock. On the M4 the digests were identical across repeated runs and at

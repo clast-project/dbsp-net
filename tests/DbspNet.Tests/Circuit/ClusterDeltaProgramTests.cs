@@ -195,8 +195,9 @@ public sealed class ClusterDeltaProgramTests(ITestOutputHelper output) : IDispos
         var totals = expected[1].Views["totals"];
         totals.Columns["mean"] = totals.Columns["mean"] with { Hash = "0123456789abcdef" };
         var wrong = Baseline(expected, factRows: 200);
-        var (exit, said, _) = Command(wrong, ["--batches", "2", "1x2"]);
+        var (exit, said, results) = Command(wrong, ["--batches", "2", "1x2"]);
         Assert.Equal(1, exit);
+        Assert.Equal([1, 2], Assert.Single(results).Batches.Select(b => b.Batch));
         Assert.Contains("batch 2, totals: gold has 5 rows, 1x2 5; columns that differ: mean", said, StringComparison.Ordinal);
         Assert.Contains("1 difference(s)", said, StringComparison.Ordinal);
 

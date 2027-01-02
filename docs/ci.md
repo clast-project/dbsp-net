@@ -19,6 +19,7 @@ Three GitHub Actions workflows gate the repository (docs/design-robustness.md, P
 | | `record-flakes` | nightly on main only: files the failed tests as issues (below) |
 | `mutation.yml` (Sundays 05:23 UTC, manual, PRs that change it or the lists) | `mutants` | the hand-written mutants of the core operators must each be killed (below) |
 | | `file-issues` | on main only: files each surviving mutant as an issue (below) |
+| `cluster-windows.yml` (manual) | `cluster-windows` | the cluster's tests on Windows (below) |
 
 CI builds and tests in **Release**. A plain local `dotnet test` runs **Debug**, where the JIT keeps
 locals alive to the end of their method. A test about object lifetimes has to pass in both
@@ -39,6 +40,13 @@ DBSPNET_EXCHANGE_CODEC_STATS=$PWD/TestResults/codec-stats.txt dotnet test tests/
 
 The file gets the counts by exchange and kind of bucket. Not covered: typed plans, circuits a test builds by hand, and those it
 compiles with an `ExecutionShape` of its own.
+
+## The cluster on Windows
+
+What a cluster does with processes, their start times, kills, its guard, sockets and spill files has code of its own on Windows
+([design-distributed.md](design-distributed.md) §6.5). `cluster-windows.yml`, started by hand, runs the tests whose class begins with
+`Cluster` there, and then looks for a process that they left. It takes about 5 minutes. Nothing else of the suite runs on Windows. Start it after a change to
+`src/DbspNet.Cluster` or to the TCP transport. A test that cannot run there says why: `[FactNotOnWindows("...")]` reports it as skipped.
 
 ## Random programs
 

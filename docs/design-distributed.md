@@ -175,7 +175,7 @@ against (a) and (c) before 4a freezes it.
 could host it, as in (a), or one of the groups, as in (b).
 
 **Decided (2027-01-01): (a).** The launcher and the coordinator are two classes that share a process on one host. So no group's crash takes the control side with it, and the launcher, which sees a process exit, can tell it at once.
-**Built (2027-01-01):** `ClusterCoordinator` and `ClusterLauncher` (§6.5, "How a cluster runs as processes").
+**Built (2027-01-01):** `ClusterCoordinator` and `ClusterLauncher` (§6.5, "How a cluster runs as processes"). With step 3c done (2027-01-02), what is open here is the engine API through it (step 4).
 
 ### D3. Transport and codec
 
@@ -410,6 +410,7 @@ whether (a) is good enough for G1/G2.
 
 **Built for a cluster on one host (2027-01-01; §6.5, "How a cluster runs as processes"):** none of these yet. Every process reads the whole input and keeps its own workers' rows, as the simulation's groups do. The launcher fixes the
 order, the versions and the row counts once, each "go" names the version, and every tick is checked: all must have read the same numbers of rows, and the rows that they kept must add up. Each process writes its own workers' output. Under (a) or (b) the check stays.
+With Delta tables it is the same (2027-01-02; §6.5, "TPC-DI on a cluster, and Windows"): every process reads every file. At SF=3 that is 10 to 15% of batch 1, and it does not get shorter with more processes, since each decodes all of it. **(b) is what a second machine needs first.** For output, (b)'s one transaction does not exist: each process can write a table of its own.
 
 ### D10. Failure handling and recovery
 
@@ -554,6 +555,7 @@ In PRs: (1) wait points, **built**; (2) the codec, in two parts: (2a) the codec 
 starts again on the same network, **built** (§6.5, "The cluster's rule"); (5) bounded links, the bounded inbox and I5.1, **built** (§6.5, "Bounded links and the inbox budget").
 
 **(a) is built too (2027-01-01; §6.5, "How a cluster runs as processes"):** `ClusterProcessTests` runs the 26 views and random programs as real processes and compares them worker by worker with one circuit, kills processes at every stage, and looks for what is left behind.
+They also run on Windows, by hand (`cluster-windows.yml`), and `ClusterDeltaProgramTests` compares a program over Delta tables with the engine that is shipped (2027-01-02; §6.5, "TPC-DI on a cluster, and Windows").
 
 ### D15. Out of scope at first
 
@@ -591,7 +593,7 @@ stays offline), and availability (D10(b)/(c)).
    §6.5, "Bounded links and the inbox budget".
 3. **Multiprocess over TCP**, fixed membership, on one host (I7.2), then two machines. The first host's part is approved in four pieces
    (2026-12-31): the transport (**built**, §6.5, "Groups over TCP"); the control side's loop in the engine with its own connections, heartbeats and verdicts (**built**, §6.5, "The control side"); real processes
-   with a launcher, in three parts (the start-up and what is compared, **built**, §6.5, "How a cluster starts up"; the processes, their launcher and its guard, **built**, §6.5, "How a cluster runs as processes"; TPC-DI, and a run on Windows); and I7.2. Measure
+   with a launcher, in three parts (the start-up and what is compared, **built**, §6.5, "How a cluster starts up"; the processes, their launcher and its guard, **built**, §6.5, "How a cluster runs as processes"; TPC-DI, and a run on Windows, **built**, §6.5, "TPC-DI on a cluster, and Windows"); and I7.2, which is what is left on one host. What that and the two-machine part need is at the end of that last section. Measure
    against the bars from I0.3 (§0): first the one-host G2 bar (SF10 batch 1, 2 × 6 within 5% of
    1 × 12 on the M4), then ≥1.6× one machine on two machines at 10 GbE, and the G1 bar (SF100
    batch 1 on machines each smaller than the working set). Before the two-machine part, **I3.3
@@ -1767,10 +1769,60 @@ one that does not end when the cluster stops;
 a program that is not there, ends at once, or never connects; another setting, another build of one library, another plan; a group that reads a row less, or loses one; the launcher killed between ticks, in one, and with a group stopped. After each, no process, no listener and no spill file is left. By hand: a program published as a single file is refused.
 
 *What is left out.* A group that reads its input or writes its output for ever has no verdict, as a slow one has none ("The control side"): whoever runs the cluster disposes it, and the group is killed. The guard hears of a group just after that has started: if the launcher dies in between, the group ends by itself, unless it is stopped in that moment too. On macOS there is no handle on a process, so between the guard's look at a start time and its kill
-a number could in theory come round again. Nothing watches the guard: if it is killed, and the launcher after it, a group that is stopped stays until it is continued, and then ends by itself. The Windows code is written but has not run. Both TPC-DI and the run on Windows are the next part.
+a number could in theory come round again. Nothing watches the guard: if it is killed, and the launcher after it, a group that is stopped stays until it is continued, and then ends by itself. TPC-DI and the run on Windows are in the next section.
 
 Gates, against main (`995b7dcc`), on the M4: the default, codec, forced and forced+critical suites pass. `w1profile` B/ev is identical on all ten queries. `r3par` at W=4 and 12, on q3, q4, q5, q8, q9, q12, q18, q19 and q20, gives the same digests, and B/ev within 0.8 bytes
 (0.2%). TPC-DI was not run: a circuit without groups runs none of the changed code on a step. The mutants of `processes.toml` (new, 53), `control.toml`, `startup.toml` and `cluster.toml` are killed. The process tests take 50 s by themselves, one after another. In CI they are 133 of 4,935 test-seconds on x64 and 71 of 2,275 on arm64 (3%), since they mostly wait beside the others.
+
+##### TPC-DI on a cluster, and Windows (2027-01-02)
+
+Step 3c-3, the last part of 3c.
+
+*Windows.* `cluster-windows.yml`, started by hand, runs the cluster's tests there. The Windows code of 3c-2 (start times, kills, the guard, the removal of spill files) passed the first time it ran, and `src` did not change for it. What changed is in the tests: four process tests had returned at once on Windows and
+counted as passed, and they now run there (one stops a process with `NtSuspendProcess`, one has `cmd.exe` in place of a shell). One expectation was wrong: when a link is cut, Windows still takes in what was under way, so the send that waits for room can get it, and the next one fails. Everywhere else the waiting one fails.
+One test is skipped, and says why: a file's mode, which Windows does not have.
+
+*The workload.* `DeltaProgramWorkload`, in `DbspNet.Benchmarks`, runs a program over Delta tables, and `tpcdicluster <dataRoot> [layout ...]` runs TPC-DI with it: `2x6`, `1x12`, or `12` for one process that is no cluster, each layout in processes of its own. The launcher reads the tables' logs once and fixes the versions, the order and the row counts. Every process reads every file and keeps its own workers' rows.
+After each batch each group digests its workers' rows of the 16 written views. A digest is a sum over rows, so the groups' digests add up to the view's. Every layout is compared with the first, and with `tpcdi-gold.json` if the data has that file's row counts; else the command says that it did not. So SF10 as 2 × 6 needs another data path and nothing else. The data is only read: the commits of batches 2 and 3, which the gate moves into the log, are shown in their place.
+
+*Compiled and fed as the engine does it.* The options come from the engine's own code: the same row counts, broadcast joins, dialect and NULL order, and the two views that are computed but not written. On the SF3 data at W=12 the circuit has the same 440 operators in the same order as `DbspNetEngine`'s, with the same fingerprint. Each version of a table is a tick of its own, in the engine's order (20, 9 and 9 ticks). What differs from the gate:
+
+| | the gate | the cluster |
+|---|---|---|
+| versions | found when a batch begins | fixed before the first tick |
+| what is digested | the Delta tables, read back | the rows in the workers' views, with their weights; with `--delta`, tables written by each process and read back |
+| output | the changes of a batch | nothing; with `--delta`, each process writes its whole part after every batch |
+| a row that is refused | goes to `error_view` | fails the cluster |
+| a program that reads `NOW()` | runs | is refused, since nobody has fixed its clock |
+
+*Results.* SF3, batches 1 to 3, as `12`, `1x12`, `2x6`: all 48 view digests are the same and are the gold ones, also with `--delta`. On the M4 Pro (14 cores), ServerGC with as many heaps as workers; three runs of each layout in rotating order, medians and ranges, seconds:
+
+| batch 1 | ingest | step | digests | whole | peak RSS by process |
+|---|---|---|---|---|---|
+| `12` | 1.66 (1.50–1.67) | 9.02 (8.94–10.89) | 1.34 (0.47–1.64) | 12.2 (11.0–13.9) | 13.0–13.5 GiB |
+| `1x12` | 1.30 (1.26–1.49) | 9.84 (9.78–9.92) | 0.59 (0.54–0.65) | 11.8 (11.7–11.9) | 11.8–12.5 GiB |
+| `2x6` | 1.67 (1.62–1.73) | 10.30 (10.10–10.74) | 0.88 (0.61–0.95) | 12.9 (12.4–13.3) | 6.6–7.4 GiB each, 13.7–14.1 together |
+
+Batches 2 and 3 have a few hundred rows in 9 ticks each. Their steps are 0.05 to 0.35 s in one process and 0.21 to 0.23 s in `2x6`, about 25 ms a tick.
+
+These times are only informative: the bar is I7.2, at SF10. The median step of `2x6` is 4.7% above that of `1x12`, and its memory 14% above.
+
+*How long reads and writes take, and a limit for one that hangs.* Reading the largest version of a table takes 0.20 to 0.41 s at SF3, and decides a tick's ingest. The digests of a batch take up to 1.6 s. Writing a whole view as a Delta table takes 0.6 s at most in `2x6` and 2.9 s in one process, and all 16 views 2.1 to 6.6 s. By the number of rows, SF10 is 3.3 times that, and SF100 33 times: minutes.
+**Recommended: no limit.** One of fixed length has to be far above the slowest honest read, which grows with the data and the disk, and then it finds little; a read or write that fails throws, and that ends the cluster at once. On local files nothing else has been seen. If input comes from a network one day, the limit should be on silence (no batch of rows for some minutes) and not on the whole read, and it belongs with that reader.
+
+*Not in CI.* The gate's job takes 2.5 minutes, of which batch 1 is 56 s, and the process 11.9 GiB of the runner's 15 (10.4 to 13.0 in other nights). On the M4 `2x2` had a 16% longer step than `4` and needed 15.0 GiB in both processes, against 13.3 in one. So a job of its own would take about 3 minutes, and 12 to 15 GiB: it could run out of memory there. At SF3 it would need a larger runner, or less data, which cannot be generated (SF3 is the smallest).
+
+*What is checked.* `ClusterDeltaProgramTests`, over small Delta tables with commits held back as TPC-DI's are: the input, its order and the circuit are the engine's; the command, with its processes, gives in every layout what the engine writes, and changes no file of the data; a wrong digest is found and its column named; other data is not compared, and that is said; a refused row, a version that is gone and a clock are errors. By hand, in batch 1 of TPC-DI as 2 × 6:
+a group killed in a tick, and the launcher killed in one. Each time all processes had ended within 0.2 s and no spill file was left.
+
+Gates, against main (`3ae58c81`), on the M4: GATES
+
+**What step 3 still lacks.**
+- **I7.2,** the bar of 5% for 2 × 6 against 1 × 12 on batch 1 at SF10. It needs the SF10 data on the Mac (the command is ready), interleaved runs (on TPC-DI at SF3 the step's noise is ±2.5 s, so at least five per arm), a quiet machine, and a decision on what counts: the step, or ingest as well, since today each process decodes the whole input.
+- **Two machines:** I3.3 first. Then addresses other than loopback, which today are refused; a launcher that starts processes on another host, where it cannot see them end, kill them or delete their files, so each host needs a guard of its own; a way to give them the secret, which is a line on standard input now, and TLS if the link needs it; partitioned ingest (D9(b)), or each machine reads and decodes everything; and the same build and the same files on both.
+- **Afterwards:** the engine API (step 4), checkpoint and restore (step 5; a cluster that fails starts from nothing), and NOW() and refused rows in this workload, if it is ever more than a benchmark.
+
+**`exchange-transport-probe.yml`** was to stay until this backend exists. It is not replaced yet: `tpcdicluster` measures a whole run and not the transport and the codec by themselves, and I3.3 plans to use the probe's `exchangecodec` arms, split into a sender and a receiver. So it stays until I3.3 is done, or dropped. Its pull-request trigger costs nothing unless one of its own files changes.
 
 **Harnesses (not listed per site).** `DbspNet.Demo` has none. `DbspNet.Benchmarks` has roughly 120–150
 uses, mostly command-line `workers` arguments passed into `TryCompileParallel`. Two reach into
