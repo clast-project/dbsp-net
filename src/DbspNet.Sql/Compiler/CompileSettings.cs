@@ -42,6 +42,7 @@ internal static class CompileSettings
         new("index fusion", static () => IndexFusionMode.Enabled, "IndexFusionMode._enabled"),
         new("hot key split", static () => HotKeySplitMode.Enabled, "HotKeySplitMode._enabled"),
         new("scalar filter fold", static () => ScalarFilterFoldMode.Enabled, "ScalarFilterFoldMode._enabled"),
+        new("scalar order", static () => ScalarOrderMode.Enabled, "ScalarOrderMode._enabled"),
         new("join projection fold", static () => JoinProjectionFoldMode.Enabled, "JoinProjectionFoldMode._enabled"),
         new("inline single use", static () => InlineSingleUseMode.Enabled, "InlineSingleUseMode._enabled"),
         new("linear aggregates", static () => LinearAggregateMode.Enabled, "LinearAggregateMode._disabled"),

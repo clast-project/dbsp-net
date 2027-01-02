@@ -43,8 +43,13 @@ internal sealed class ArrowIndexedZSetTraceCodec
 
     private ArrowSchema ArrowSchemaWithWeight => _arrowSchemaWithWeight ??= BuildArrowSchema(_keySchema, _valueSchema);
 
-    public ArrowIndexedZSetTraceCodec(SqlSchema keySchema, SqlSchema valueSchema)
+    /// <param name="keySchema">The key's columns.</param>
+    /// <param name="valueSchema">The value row's columns.</param>
+    /// <param name="order">The hash the trace orders its runs by, if not the row's own. It must equal the row's own on
+    /// <see cref="Runs.RunFile.FingerprintRow"/>, which every run file records.</param>
+    public ArrowIndexedZSetTraceCodec(SqlSchema keySchema, SqlSchema valueSchema, Func<StructuralRow, int>? order = null)
     {
+        _hash = order ?? (static row => row.GetHashCode());
         ArgumentNullException.ThrowIfNull(keySchema);
         ArgumentNullException.ThrowIfNull(valueSchema);
         _keySchema = keySchema;
@@ -141,7 +146,9 @@ internal sealed class ArrowIndexedZSetTraceCodec
 
     // The run's order: the row's own cached hash (StructuralRowHash — deterministic across
     // processes, and already computed, so a run write hashes nothing).
-    private static int Hash(StructuralRow row) => row.GetHashCode();
+    private int Hash(StructuralRow row) => _hash(row);
+
+    private readonly Func<StructuralRow, int> _hash;
 
     /// <inheritdoc/>
     public ArrowSchema RunSchema => _runSchema;

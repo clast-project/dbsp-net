@@ -135,6 +135,9 @@ internal static class ScalarSubqueryParallelBenchmark
 
         // The prototypes replace the plain join, and their base is the engine before it had FilteredScalarJoinOp.
         ScalarFilterFoldMode.Enabled = mode != "proto";
+
+        // SCALAR_ORDER=0: a move of the scalar reads every outer row (docs/design-scalar-comparison-join.md section 10).
+        ScalarOrderMode.Enabled = Environment.GetEnvironmentVariable("SCALAR_ORDER") != "0";
         Console.WriteLine($"# scalarpar {mode} ServerGC={System.Runtime.GCSettings.IsServerGC} DATAS={Environment.GetEnvironmentVariable("DOTNET_GCDynamicAdaptationMode") ?? "default"} reps={reps}");
         foreach (var s in shapes)
         {

@@ -3589,3 +3589,48 @@ find    = "if (readsRank || limit is null)"
 replace = "if (readsRank)"
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.PartitionedTopKTests"
 expect  = "killed"
+
+# The order of a scalar comparison (#165). Two ranges that overlap are read once.
+[[mutant]]
+id      = "scalar-order-ranges-overlap"
+file    = "src/DbspNet.Sql/Compiler/ScalarComparisonOrder.cs"
+find    = '''disjoint.Count > 0 && range.First <= disjoint[^1].Last'''
+replace = '''disjoint.Count < 0'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOrderTests"
+expect  = "killed"
+
+# A threshold that is or was NULL moves every row that passes the other.
+[[mutant]]
+id      = "scalar-order-null-threshold-moves-little"
+file    = "src/DbspNet.Sql/Compiler/ScalarComparisonOrder.cs"
+find    = '''var oneIsNull = before is null || after is null;'''
+replace = '''var oneIsNull = false;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOrderTests"
+expect  = "killed"
+
+# A comparison written scalar first is turned round.
+[[mutant]]
+id      = "scalar-order-not-mirrored"
+file    = "src/DbspNet.Sql/Compiler/ScalarComparisonOrder.cs"
+find    = '''new Comparison(mirrored, b.Right, b.Left)'''
+replace = '''new Comparison(b.Operator, b.Right, b.Left)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOrderTests"
+expect  = "killed"
+
+# A predicate beside it that may raise keeps every row read.
+[[mutant]]
+id      = "scalar-order-hides-an-error-beside"
+file    = "src/DbspNet.Sql/Compiler/ScalarComparisonOrder.cs"
+find    = '''if (!ScalarPredicatePushdown.CannotRaise(conjunct))'''
+replace = '''if (conjunct is null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOrderTests"
+expect  = "killed"
+
+# NaN is above every other value.
+[[mutant]]
+id      = "scalar-order-nan-lowest"
+file    = "src/DbspNet.Sql/Compiler/ScalarComparisonOrder.cs"
+find    = '''return ScalarOrder.LastValue - 1;'''
+replace = '''return ScalarOrder.FirstValue + 1;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOrderTests"
+expect  = "killed"

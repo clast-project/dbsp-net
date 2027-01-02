@@ -90,13 +90,14 @@ public class ScalarOuterPredicateTests
         Assert.Equal(1, Conjuncts(Nodes(plan).OfType<ScalarSubqueryJoinPlan>().Single().Input));
     }
 
-    /// <summary>The join keeps the rows that pass, and a scalar that moves reads only those, on each compile path.</summary>
+    /// <summary>The join keeps the rows that pass, and a scalar that moves reads only those, on each compile path. Of an ordered
+    /// outer side (<see cref="ScalarOrder"/>) it reads those between the thresholds: here each of them changes its answer.</summary>
     [Theory]
-    [InlineData($"SELECT o.id FROM o WHERE o.k = 1 AND o.amt >= {Sum}", false)]
-    [InlineData($"SELECT o.id FROM o WHERE o.k = 1 AND o.amt >= {Sum}", true)]
-    [InlineData($"SELECT o.id FROM o WHERE o.k = 1 AND o.amt >= {Correlated}", false)]
-    [InlineData($"SELECT o.id FROM o WHERE o.k = 1 AND o.amt >= {Correlated}", true)]
-    public void OnlyTheRowsThatPassAreStored(string query, bool typed)
+    [InlineData($"SELECT o.id FROM o WHERE o.k = 1 AND o.amt >= {Sum}", false, 10)]
+    [InlineData($"SELECT o.id FROM o WHERE o.k = 1 AND o.amt >= {Sum}", true, 10)]
+    [InlineData($"SELECT o.id FROM o WHERE o.k = 1 AND o.amt >= {Correlated}", false, 100)]
+    [InlineData($"SELECT o.id FROM o WHERE o.k = 1 AND o.amt >= {Correlated}", true, 100)]
+    public void OnlyTheRowsThatPassAreStored(string query, bool typed, int scanned)
     {
         var p = SqlProgram.Compile(Program(query), Output, ArrowSqlSnapshotCodecs.Instance, new CompileOptions { TypeEligibleProgramViews = typed });
         p.Table("o").Push([.. Enumerable.Range(0, 1000).Select(n => (new object?[] { (long)n, (long)(n % 10), (long)n }, 1L))]);
@@ -111,7 +112,7 @@ public class ScalarOuterPredicateTests
         Assert.Equal(40, p.Outputs["v"].CurrentView.Count);
         if (p.Circuit.Operators.OfType<FilteredScalarJoinOp>().SingleOrDefault() is { } fold)
         {
-            Assert.Equal(100, fold.ScannedRows);
+            Assert.Equal(scanned, fold.ScannedRows);
         }
     }
 

@@ -14,13 +14,15 @@ namespace DbspNet.Core.Operators.Stateful;
 /// retracts and re-inserts every outer row of the key, and the filter then drops or cancels nearly all of them.
 /// This operator reads those rows, tests each against the old and the new scalar, and emits only the ones whose
 /// answer differs. A move still reads the key's whole outer side, but builds no row for it; with no filter it need not
-/// read it either.
+/// read it either, and with a <see cref="ScalarOrder"/> it reads only the rows between the old and the new threshold.
 /// <para>It also computes a scalar that may raise (<c>6 / COUNT(e.d)</c>, issue #183) from the key's row of the right side:
 /// only for a key with outer rows, so the others cannot fail the step. Such a join may have nothing above it to run, and
 /// then its projection appends the scalar.</para>
 /// </summary>
 /// <remarks>
-/// <para>State and its files are those of <see cref="IncrementalLeftJoinOp{TKey,TLeft,TRight,TOut,TWeight}"/>.</para>
+/// <para>State and its files are those of <see cref="IncrementalLeftJoinOp{TKey,TLeft,TRight,TOut,TWeight}"/>, but for an
+/// ordered outer side, which is keyed by its bucket. Only an uncorrelated scalar has one: its one join key need not be
+/// stored.</para>
 /// <para><b>One scalar per key.</b> The right side holds at most one row per key, of weight 1. The compiler folds
 /// only where that is certain; a step that finds otherwise fails.</para>
 /// <para><b>Errors.</b> A step must fail only for a pair (outer row, scalar) in its new state, but the scan also meets
@@ -48,6 +50,7 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
     private readonly IGroupTrace<StructuralRow, StructuralRow, Z64> _rightTrace;
     private readonly IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64>? _leftCodec;
     private readonly IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64>? _rightCodec;
+    private readonly ScalarOrder? _order;
     private readonly DeferredResidualErrors<Z64> _errors = new();
     private readonly JoinedRow _row;
     private object? _emptyScalar;
@@ -66,6 +69,8 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
     /// <param name="scalarMayRaise">Whether <paramref name="scalar"/> may raise a data error: it is then asked only for a key
     /// with outer rows.</param>
     /// <param name="empty">The scalar of an outer row whose key has no right row: always the same, so computed once.</param>
+    /// <param name="order">The order <paramref name="leftTrace"/> keeps, for a join whose inputs have one key and a scalar that
+    /// does not raise; null when it is keyed as <paramref name="leftIn"/> is.</param>
     public FilteredScalarJoinOp(
         Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> leftIn,
         Stream<IndexedZSet<StructuralRow, StructuralRow, Z64>> rightIn,
@@ -81,8 +86,10 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
         IGroupTrace<StructuralRow, StructuralRow, Z64> leftTrace,
         IGroupTrace<StructuralRow, StructuralRow, Z64> rightTrace,
         IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64>? leftCodec,
-        IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64>? rightCodec)
+        IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64>? rightCodec,
+        ScalarOrder? order = null)
     {
+        _order = order;
         _leftIn = leftIn;
         _rightIn = rightIn;
         _unkeyed = unkeyed;
@@ -133,7 +140,11 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
             if (!Equals(was, now) && (_filter is not null || _projectsScalar || was is ScalarError || now is ScalarError))
             {
                 var scan = new Scan(this, was, now, builder);
-                if (_leftTrace is BlockedGroupTrace blocked)
+                if (_order is not null)
+                {
+                    ReadMoved(_order, was, now, ref scan);
+                }
+                else if (_leftTrace is BlockedGroupTrace blocked)
                 {
                     blocked.Trace.Probe(key, ref scan);
                 }
@@ -170,8 +181,94 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
         var result = builder.Build();
         _lastOutputSize = result.Count;
         _output.SetCurrent(result);
-        _leftTrace.Integrate(dl);
+        if (_order is null)
+        {
+            _leftTrace.Integrate(dl);
+        }
+        else
+        {
+            IntegrateOrdered(_order, dl);
+        }
+
         _rightTrace.Integrate(dr);
+    }
+
+    private void ReadMoved(ScalarOrder order, object? was, object? now, ref Scan scan)
+    {
+        if (order.Moved(was, now) is not { } ranges)
+        {
+            ReadRange(int.MinValue, int.MaxValue, ref scan);
+            return;
+        }
+
+        ReadRange(ScalarOrder.Unordered, ScalarOrder.Unordered, ref scan);
+        foreach (var (first, last) in ranges)
+        {
+            ReadRange(first, last, ref scan);
+        }
+    }
+
+    private void ReadRange(int first, int last, ref Scan scan)
+    {
+        if (_leftTrace is BlockedGroupTrace blocked)
+        {
+            blocked.Trace.ProbeRange((uint)ScalarOrder.HashOf(first), (uint)ScalarOrder.HashOf(last), ref scan);
+            return;
+        }
+
+        // A managed trace has no order to search, but its buckets tell which groups to read.
+        foreach (var (key, group) in ((ManagedGroupTrace<StructuralRow, StructuralRow, Z64>)_leftTrace).Current)
+        {
+            if ((int)key[0]! is var bucket && bucket >= first && bucket <= last)
+            {
+                foreach (var (row, w) in group)
+                {
+                    scan.Row(row, w);
+                }
+            }
+        }
+    }
+
+    // A change at least this large becomes runs of a blocked trace at once: a level of it would hold a group per bucket.
+    private const int OrderedRunRows = 4096;
+
+    // Rows of a change that is itself in blocks, perhaps spilled, held decoded at a time.
+    private const int OrderedChunkRows = 1 << 18;
+
+    private void IntegrateOrdered(ScalarOrder order, IndexedZSet<StructuralRow, StructuralRow, Z64> delta)
+    {
+        var rows = new List<(uint Hash, StructuralRow Row, long Weight)>();
+        foreach (var (_, group) in delta)
+        {
+            foreach (var (row, w) in group)
+            {
+                rows.Add(((uint)ScalarOrder.HashOf(order.BucketOf(row)), row, w.Value));
+                if (rows.Count >= OrderedChunkRows && delta.External is not null)
+                {
+                    Push(rows);
+                    rows.Clear();
+                }
+            }
+        }
+
+        Push(rows);
+    }
+
+    private void Push(List<(uint Hash, StructuralRow Row, long Weight)> rows)
+    {
+        if (rows.Count >= OrderedRunRows && _leftTrace is BlockedGroupTrace blocked)
+        {
+            blocked.Trace.IntegrateDistinct(rows, ScalarOrder.KeyOf);
+            return;
+        }
+
+        var keyed = new IndexedZSetBuilder<StructuralRow, StructuralRow, Z64>();
+        foreach (var (hash, row, w) in rows)
+        {
+            keyed.Add(ScalarOrder.KeyOf(hash), row, new Z64(w));
+        }
+
+        _leftTrace.Integrate(keyed.Build());
     }
 
     // Whether outer rows of the key are stored, without reading them. Those that cancel across a blocked trace's levels
@@ -412,7 +509,7 @@ internal sealed class FilteredScalarJoinOp : IOperator, ISnapshotable, IIntrospe
     public long GcDroppedTotal => 0;
 
     public string SchemaFingerprint =>
-        $"left={_leftCodec?.SchemaFingerprint ?? ""};right={_rightCodec?.SchemaFingerprint ?? ""}";
+        $"left={_leftCodec?.SchemaFingerprint ?? ""};right={_rightCodec?.SchemaFingerprint ?? ""}{(_order is null ? "" : ";order=float32")}";
 
     public async ValueTask SaveAsync(ISnapshotWriter writer, CancellationToken cancellationToken = default)
     {
