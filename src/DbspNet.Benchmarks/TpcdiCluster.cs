@@ -87,7 +87,16 @@ internal static class TpcdiCluster
         var results = new List<Result>();
         foreach (var layout in layouts)
         {
-            results.Add(Run(layout, arguments, input));
+            try
+            {
+                results.Add(Run(layout, arguments, input));
+            }
+            catch (Exception e)
+            {
+                Console.Error.WriteLine($"tpcdicluster: {layout} failed: {e}");
+                return 1;
+            }
+
             Print(results[^1]);
         }
 

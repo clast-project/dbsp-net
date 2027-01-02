@@ -61,14 +61,16 @@ public sealed class ClusterDeltaProgramTests(ITestOutputHelper output) : IDispos
         [id, id % 7 == 0 ? null : id % 5, id % 11 == 0 ? null : id * 37 % 1000, id % 3 == 0 ? null : "note é " + (id % 4)];
 
     // As TPC-DI's: batch 1 in the log, the rows of later batches there too, and their commits held back.
-    private async Task SeedAsync(int rows = 1500)
+    private async Task SeedAsync(int rows = 1500, object?[]? added = null, string? view = null)
     {
+        // As a loader that knows nothing of NOT NULL writes it.
+        var schema = added is null ? Fact : new SqlSchema([.. Fact.Columns.Select(c => c with { Type = c.Type.WithNullable(true) })]);
         await CreateAsync("batch1/dim", Dim, [.. Enumerable.Range(0, 4).Select(c => new object?[] { c, "label " + c })]);
-        var fact = await CreateAsync("staging/fact", Fact, [.. Enumerable.Range(0, rows).Select(FactRow)]);
+        var fact = await CreateAsync("staging/fact", schema, [.. Enumerable.Range(0, rows).Select(FactRow)]);
         for (var batch = 2; batch <= Batches; batch++)
         {
             using var table = await DeltaTable.OpenAsync(new LocalTableFileSystem(fact));
-            await table.WriteAsync([ArrowTestData.Batch(Fact, [.. Enumerable.Range(batch * 10_000, batch * 10).Select(FactRow)])], DeltaWriteMode.Append, CancellationToken.None);
+            await table.WriteAsync([ArrowTestData.Batch(schema, [.. Enumerable.Range(batch * 10_000, batch * 10).Select(FactRow), .. added is null ? [] : new[] { added }])], DeltaWriteMode.Append, CancellationToken.None);
         }
 
         var pending = Directory.CreateDirectory(Path.Combine(fact, "_pending")).FullName;
@@ -79,8 +81,8 @@ public sealed class ClusterDeltaProgramTests(ITestOutputHelper output) : IDispos
 
         await File.WriteAllTextAsync(SpecPath, JsonSerializer.Serialize(new
         {
-            program = Program,
-            outputs = Written.Append("stored"),
+            program = view is null ? Program : [.. Program, view],
+            outputs = view is null ? Written.Append("stored") : Written.Append("stored").Append("more"),
             inputs = new[] { new { table = "fact", uri = "/data/raw/delta/staging/fact" }, new { table = "dim", uri = "/data/raw/delta/batch1/dim" } },
             output_bindings = Written.Select(v => new { view = v, uri = v }),
         }));
@@ -202,6 +204,41 @@ public sealed class ClusterDeltaProgramTests(ITestOutputHelper output) : IDispos
         Assert.True(exit == 0, said);
         Assert.Contains("NOT compared with ", said, StringComparison.Ordinal);
         Assert.Contains("table fact has 200 rows in batch 1, and 201 there", said, StringComparison.Ordinal);
+    }
+
+    /// <summary>Where the engine would go on, and the processes of a cluster could not do the same: a row that is refused, a version that is gone, and a program that reads the clock.</summary>
+    [Fact]
+    public async Task WhatTheProcessesCouldNotDoTheSame_IsAnError()
+    {
+        await SeedAsync(rows: 20, added: [null, 1, 1, "no id"]);
+        using (var workload = Workload())
+        {
+            var input = workload.Fix();
+            Assert.Equal(21, input.Ticks[2].Tables[0].Rows);
+            using var program = workload.Compile(ExecutionShape.SingleProcess(2), input);
+            Assert.Equal(4, workload.Read(program, input.Ticks[0], input.Ticks[0].Tables[0]));
+            Assert.Equal(20, workload.Read(program, input.Ticks[1], input.Ticks[1].Tables[0]));
+            var refused = Assert.Throws<InvalidDataException>(() => workload.Read(program, input.Ticks[2], input.Ticks[2].Tables[0]));
+            Assert.Contains("rows of version 1 of table fact were refused", refused.Message, StringComparison.Ordinal);
+
+            var gone = new TableVersion("fact", $"{Batches}", null);
+            Assert.Contains("table fact has no version 3", Assert.Throws<InvalidDataException>(() => workload.Read(program, input.Ticks[3], gone)).Message, StringComparison.Ordinal);
+        }
+
+        // And what the command says of a cluster whose process fails.
+        var (exit, said, _) = Command(Baseline([], factRows: 20), ["2x1"]);
+        Assert.Equal(1, exit);
+        Assert.Contains("tpcdicluster: 2x1 failed: ", said, StringComparison.Ordinal);
+        Assert.Contains("rows of version 1 of table fact were refused", said, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AProgramThatReadsTheClock_IsRefused()
+    {
+        await SeedAsync(rows: 20, view: "CREATE VIEW more AS SELECT id FROM fact WHERE TIMESTAMP '2020-01-01 00:00:00' <= NOW()");
+        using var workload = Workload();
+        var input = workload.Fix();
+        Assert.Contains("NOW()", Assert.Throws<NotSupportedException>(() => workload.Compile(ExecutionShape.SingleProcess(2), input)).Message, StringComparison.Ordinal);
     }
 
     private string Contents() => string.Join("\n", Directory.EnumerateFiles(Data, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal)
