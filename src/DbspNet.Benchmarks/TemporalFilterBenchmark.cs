@@ -1,7 +1,7 @@
 // Copyright (c) clast-project. All rights reserved.
 // Licensed under the MIT License. See LICENSE in the project root for license information.
 // What a temporal filter costs (#255): the bulk load, the live heap after it, and ticks that change little
-// (none or 100 rows arrive) or move many rows across a bound.
+// (none or 100 rows arrive), move many rows across a bound, or insert and delete a row once the rest have expired.
 //   dotnet run --project src/DbspNet.Benchmarks -c Release -- temporal [rows] [reps]
 using System.Diagnostics;
 using System.Globalization;
@@ -103,10 +103,25 @@ internal static class TemporalFilterBenchmark
         var cross50 = Ticks(0, n / 2, 1);
         var steady = Ticks(0, 0, 5);
         var liveEnd = LiveBytes() - before;
+        var count = p.Outputs["c"].CurrentView.First().Key[0];
+
+        // Two hours on, every row that can expire has. Then rows come and go, one a tick: each delete may clean up.
+        clock += 2 * Hour;
+        p.AdvanceClock(clock);
+        p.Step();
+        double churn = 0;
+        for (var i = 0; i < 200; i++)
+        {
+            p.Table("t").Push([([next + (i / 2), new Timestamp(clock), 1L], i % 2 == 0 ? 1L : -1L)]);
+            var t = Stopwatch.GetTimestamp();
+            p.Step();
+            churn += Stopwatch.GetElapsedTime(t).TotalMilliseconds / 200;
+        }
+
         if (report)
         {
             Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"{n,9} {filter.Name,-19} {(shuffled ? "shuffled" : "in order"),-8} load {load,7:F0} ms  live {live / 1048576.0,6:F1} MiB  idle {idle,8:F4}  100 rows {small,8:F4}  1% cross {cross1,8:F3}  50% cross {cross50,8:F2}  idle after {steady,8:F4} ms  live after {liveEnd / 1048576.0,6:F1}  n={p.Outputs["c"].CurrentView.First().Key[0]}"));
+                $"{n,9} {filter.Name,-19} {(shuffled ? "shuffled" : "in order"),-8} load {load,7:F0} ms  live {live / 1048576.0,6:F1} MiB  idle {idle,8:F4}  100 rows {small,8:F4}  1% cross {cross1,8:F3}  50% cross {cross50,8:F2}  idle after {steady,8:F4} ms  live after {liveEnd / 1048576.0,6:F1}  churn {churn,7:F4} ms  n={count}"));
         }
 
         GC.KeepAlive(p);

@@ -257,24 +257,33 @@ internal sealed class TemporalFilterOp<TRow> : IOperator, ISnapshotable, IIntros
         }
     }
 
-    /// <summary>Drops the rows of weight 0 from the state and its heaps. It reads every row, so it runs
-    /// only when they outnumber the others: a constant cost for each delete.</summary>
+    /// <summary>Drops the rows of weight 0 from the state and its heaps. It reads every row the heaps
+    /// hold, so it runs only when such rows outnumber the others: a constant cost for each delete.</summary>
     private void DropDeadRows()
     {
         _toAppear = Live(_toAppear);
         _toDisappear = Live(_toDisappear);
-        foreach (var (row, weight) in _accum)
+
+        PriorityQueue<TRow, long> Live(PriorityQueue<TRow, long> heap)
         {
-            if (weight == 0)
+            var live = new List<(TRow, long)>();
+            foreach (var (row, key) in heap.UnorderedItems)
             {
-                _accum.Remove(row); // allowed while enumerating
+                // Found here, where each dead row is once, and not by walking _accum: a Dictionary's
+                // walk also reads the slots of rows long removed, as many as it ever held at once.
+                if (_accum[row] != 0)
+                {
+                    live.Add((row, key));
+                }
+                else
+                {
+                    _accum.Remove(row);
+                    _dead--;
+                }
             }
+
+            return new PriorityQueue<TRow, long>(live);
         }
-
-        _dead = 0;
-
-        PriorityQueue<TRow, long> Live(PriorityQueue<TRow, long> heap) =>
-            new(heap.UnorderedItems.Where(e => _accum[e.Element] != 0));
     }
 
     /// <summary>What a valid row of this weight contributes to the output: only a positive weight does.</summary>
