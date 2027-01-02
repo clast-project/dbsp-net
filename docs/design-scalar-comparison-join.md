@@ -311,8 +311,12 @@ moves of the scalar repay it, serial. A scalar that never moves does not.
 
 ### Correlated scalars: two prototypes, not built (#250, 2027-01-01)
 
-**Recommendation: an order within the key, not a wider hash, and only once someone runs such a query.** Both were put inside
-`FilteredScalarJoinOp`, with the buckets and ranges above, and compared with today's engine:
+**Recommendation: an order within the key, not a wider hash, built before the first release, though it need not be next.** Such a
+query can come at any time, and its author would see only a slow engine. The change affects what a checkpoint holds or how it is
+restored: before the first release an older checkpoint of an affected program can be refused, and after it that
+probably takes a migration step (§5).
+
+Both were put inside `FilteredScalarJoinOp`, with the buckets and ranges above, and compared with today's engine:
 
 - *within-key*: merges can already keep a key's rows in the order of the value hash their block stores. The trace stores the
   bucket there instead, and its freeze always sorts by it. Merges barely change, and no state is added.
@@ -344,7 +348,7 @@ every final view identical. W=12 bulk differences under about 10% mean little.
 
 **Queries of this form.** TPC-DS Q1 (returns above 1.2 times the store's average), Q30 and Q81 (the state's) and Q6 (the item
 category's). Q1 and the core of Q6 compile to this operator. The row above is Q1's aggregate and comparison without its dimension
-joins, on synthetic data. No workload run here is known to depend on it.
+joins, on synthetic data. No workload run here is known to depend on it, which is why it need not be next.
 
 **Checked** as in §3, with `>=`, `<` and `=` added for correlated scalars: serial and at W=1, 2 and 4 against the raw rows, and bugs
 planted in each prototype were caught. The full suite was not run.
