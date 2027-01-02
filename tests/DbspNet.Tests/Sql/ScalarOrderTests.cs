@@ -245,6 +245,37 @@ public class ScalarOrderTests
         Assert.Empty(order.Moved(5L, 6L)!); // both thresholds are 2
     }
 
+    /// <summary>A threshold that comes to raise fails the step for any stored row, even one whose value is NULL; with no row
+    /// left there is nothing to fail for.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AThresholdThatRaises_FailsTheStep(bool blocks)
+    {
+        foreach (var amt in new object?[] { 5L, null })
+        {
+            foreach (var rowGoesToo in new[] { false, true })
+            {
+                using var _ = TraceBlocksMode.Use(join: blocks, freezeEntries: 1, blockEntries: 2);
+                var p = Compile(Program("o.amt > 12 / (SELECT COUNT(*) FROM i)"));
+                Assert.True(IsOrdered(p));
+                p.Table("o").Push([([1L, amt], 1L)]);
+                p.Table("i").Push([([0L, 1L], 1L)]);
+                p.Step();
+                p.Table("i").Push([([0L, 1L], -1L)]);
+                if (rowGoesToo)
+                {
+                    p.Table("o").Push([([1L, amt], -1L)]);
+                    p.Step();
+                }
+                else
+                {
+                    Assert.ThrowsAny<ArithmeticException>(p.Step);
+                }
+            }
+        }
+    }
+
     /// <summary>The runs of a checkpoint and of a re-shard are in the trace's order, and a restored trace finds its rows.</summary>
     [Theory]
     [InlineData(2, 2, true)]
