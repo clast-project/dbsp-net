@@ -95,8 +95,8 @@ public class ScalarOuterPredicateTests
     [Theory]
     [InlineData($"SELECT o.id FROM o WHERE o.k = 1 AND o.amt >= {Sum}", false, 10)]
     [InlineData($"SELECT o.id FROM o WHERE o.k = 1 AND o.amt >= {Sum}", true, 10)]
-    [InlineData($"SELECT o.id FROM o WHERE o.k = 1 AND o.amt >= {Correlated}", false, 100)]
-    [InlineData($"SELECT o.id FROM o WHERE o.k = 1 AND o.amt >= {Correlated}", true, 100)]
+    [InlineData($"SELECT o.id FROM o WHERE o.k = 1 AND o.amt >= {Correlated}", false, 10)]
+    [InlineData($"SELECT o.id FROM o WHERE o.k = 1 AND o.amt >= {Correlated}", true, 10)]
     public void OnlyTheRowsThatPassAreStored(string query, bool typed, int scanned)
     {
         var p = SqlProgram.Compile(Program(query), Output, ArrowSqlSnapshotCodecs.Instance, new CompileOptions { TypeEligibleProgramViews = typed });

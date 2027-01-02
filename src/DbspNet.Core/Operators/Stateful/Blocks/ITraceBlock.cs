@@ -61,7 +61,8 @@ internal interface ITraceBlock
 
     /// <summary>Entry <paramref name="i"/>'s value row hash (<see cref="StructuralRow.GetHashCode"/>
     /// of its decoded value), without decoding it on the step path: written at freeze, computed
-    /// once for a block restored from a file.</summary>
+    /// once for a block restored from a file. In a format with a <see cref="ITraceBlockFormat.ValueOrder"/>, that of
+    /// the value instead.</summary>
     int ValueHash(int i);
 
     /// <summary>Every entry's <see cref="ValueHash"/>, to search them for one.</summary>
@@ -109,6 +110,11 @@ internal interface ITraceBlockFormat
     /// <summary>Columns in a value row.</summary>
     int ValueColumns { get; }
 
+    /// <summary>What a block holds as a value's <see cref="ITraceBlock.ValueHash"/> in place of the row's own hash: a number
+    /// whose unsigned order a key's entries keep in every run (<see cref="BlockedIndexedTrace.ProbeWithin"/>). Equal rows
+    /// have equal numbers, and it never raises. Null for the row's own hash.</summary>
+    Func<IReadOnlyList<object?>, int>? ValueOrder => null;
+
     /// <summary>Writes a trace of this format as a run chain only a block cache reads back
     /// (docs/design-bounded-memory.md §3.7); null if the format cannot.</summary>
     IBlockedTraceCodec? BackingCodec => null;
@@ -126,6 +132,10 @@ internal interface ITraceBlockFormat
     /// <summary>Encode entries <c>[0, count)</c> — ascending unsigned <paramref name="hashes"/>,
     /// each the hash of its key — as one block.</summary>
     ITraceBlock Encode(StructuralRow[] keys, StructuralRow[] values, long[] weights, int[] hashes, int count);
+
+    /// <summary>As <see cref="Encode"/>, given each value's <see cref="ValueOrder"/>, which costs an expression to compute.</summary>
+    ITraceBlock EncodeOrdered(StructuralRow[] keys, StructuralRow[] values, long[] weights, int[] hashes, int[] valueOrders, int count) =>
+        Encode(keys, values, weights, hashes, count);
 
     /// <summary>A block whose entry i has the key of <paramref name="sources"/>[i] at
     /// <paramref name="indexes"/>[i] (blocks whose keys this format's are) and the one BIGINT value

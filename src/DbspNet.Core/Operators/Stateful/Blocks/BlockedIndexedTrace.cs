@@ -138,6 +138,26 @@ internal sealed class BlockedIndexedTrace
 
         /// <summary>The first hash of block <paramref name="b"/>.</summary>
         public uint FirstOf(int b) => _first[b];
+
+        /// <summary>The last block whose first hash is not above <paramref name="hash"/>; −1 if none.</summary>
+        public int LastStarting(uint hash)
+        {
+            int lo = 0, hi = _first.Length;
+            while (lo < hi)
+            {
+                var mid = (lo + hi) >>> 1;
+                if (_first[mid] <= hash)
+                {
+                    lo = mid + 1;
+                }
+                else
+                {
+                    hi = mid;
+                }
+            }
+
+            return lo - 1;
+        }
     }
 
     private readonly ITraceBlockFormat _format;
@@ -178,6 +198,7 @@ internal sealed class BlockedIndexedTrace
         ArgumentNullException.ThrowIfNull(format);
         ArgumentOutOfRangeException.ThrowIfLessThan(blockEntries, 1);
         _format = format;
+        _valueOrder = format.ValueOrder;
         _freezeEntries = freezeEntries;
         _maxManaged = maxManaged;
         _blockEntries = blockEntries;
@@ -187,6 +208,14 @@ internal sealed class BlockedIndexedTrace
 
     // Whether entries are ordered by the row's own hash (so another trace's runs can be adopted).
     private readonly bool _defaultHash;
+
+    // The order a key's entries keep, if not that of their value hashes (ITraceBlockFormat.ValueOrder). Every run is then in
+    // canonical order (§5.24), which ProbeWithin relies on: a freeze sorts whatever CanonicalFreeze says, a merge keeps the
+    // order, and a run file was written by this trace or by a codec with the same order.
+    private readonly Func<IReadOnlyList<object?>, int>? _valueOrder;
+
+    // What a block stores as the value's hash.
+    private uint ValueHashOf(StructuralRow value) => (uint)(_valueOrder is null ? value.GetHashCode() : _valueOrder(value));
 
     /// <summary>
     /// Adopt <paramref name="runs"/> — consolidated Z-set runs of a block-backed delta — as runs of this
@@ -415,7 +444,7 @@ internal sealed class BlockedIndexedTrace
         var index = new int[entries.Count];
         for (var i = 0; i < order.Length; i++)
         {
-            order[i] = ((ulong)entries[i].Hash << 32) | (uint)entries[i].Value.GetHashCode();
+            order[i] = ((ulong)entries[i].Hash << 32) | ValueHashOf(entries[i].Value);
             index[i] = i;
         }
 
@@ -878,7 +907,7 @@ internal sealed class BlockedIndexedTrace
 
                     if (arrival.Count > 1)
                     {
-                        arrival.Sort(static (x, y) => ((uint)x.GetHashCode()).CompareTo((uint)y.GetHashCode())); // §5.24
+                        arrival.Sort((x, y) => ValueHashOf(x).CompareTo(ValueHashOf(y))); // §5.24
                     }
 
                     foreach (var v in arrival)
@@ -961,7 +990,7 @@ internal sealed class BlockedIndexedTrace
     }
 
     /// <summary>Throws unless every run is in canonical order (§5.24): a key's entries together and
-    /// in ascending value hash. Runs restored from an older file need not be; tests call this where that
+    /// in ascending value hash (or the format's <see cref="ITraceBlockFormat.ValueOrder"/>). Runs restored from an older file need not be; tests call this where that
     /// does not happen. Runs built by gathering (<see cref="IntegrateGathered"/>) are, since issue #71's review.</summary>
     internal void CheckValueOrder()
     {
@@ -976,7 +1005,12 @@ internal sealed class BlockedIndexedTrace
                 for (var i = 0; i < block.Count; i++)
                 {
                     var k = block.Key(i);
-                    var vh = (uint)block.Value(i).GetHashCode();
+                    var vh = ValueHashOf(block.Value(i));
+                    if (vh != (uint)block.ValueHash(i))
+                    {
+                        throw new InvalidOperationException($"the stored value hash at {k} {block.Value(i)} is not the value's");
+                    }
+
                     if (hash != block.Hashes[i])
                     {
                         done.Clear();
@@ -1239,6 +1273,166 @@ internal sealed class BlockedIndexedTrace
         }
     }
 
+    // A key with at most this many entries in a run is read whole: a search would cost as much as the caller's own test.
+    private const int WholeGroupEntries = 8;
+
+    /// <summary>As <see cref="Probe"/>, for the entries whose <see cref="ITraceBlockFormat.ValueOrder"/> is in
+    /// <paramref name="ranges"/> (inclusive, ascending, disjoint): each is found by a search in each run, so a large group costs what is
+    /// read of it. More may be visited: the caller decides for each. Only for a format with such an order.</summary>
+    internal void ProbeWithin<TVisitor>(StructuralRow key, List<(uint First, uint Last)> ranges, ref TVisitor visitor)
+        where TVisitor : struct, ITraceVisitor
+    {
+        var projected = _monotoneKey is { } mk ? mk(key) : long.MaxValue;
+        foreach (var level in _managed)
+        {
+            if (projected < level.Floor)
+            {
+                continue;
+            }
+
+            foreach (var (value, weight) in level.Set!.GroupFor(key))
+            {
+                if (IsWithin(ranges, ValueHashOf(value)))
+                {
+                    visitor.Row(value, weight);
+                }
+            }
+        }
+
+        if (_runs.Count == 0)
+        {
+            return;
+        }
+
+        var hash = (uint)_hash(key);
+        foreach (var run in _runs)
+        {
+            if (projected >= run.Floor && run.Find(hash) is var b && b >= 0)
+            {
+                ReadWithin(run, b, hash, key, ranges, ref visitor);
+            }
+        }
+    }
+
+    private static bool IsWithin(List<(uint First, uint Last)> ranges, uint order)
+    {
+        foreach (var (first, last) in ranges)
+        {
+            if (order >= first && order <= last)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // ProbeWithin in one run, whose block b is the first that can hold the key's hash.
+    private static void ReadWithin<TVisitor>(
+        Run run, int b, uint hash, StructuralRow key, List<(uint First, uint Last)> ranges, ref TVisitor visitor)
+        where TVisitor : struct, ITraceVisitor
+    {
+        var blocks = run.Blocks;
+        var head = blocks[b].Body;
+        var from = head.LowerBound(hash);
+        if (from >= head.Count || head.Hashes[from] != hash)
+        {
+            return;
+        }
+
+        // The hash's entries: from entry `from` of block b to before entry `to` of block e.
+        var e = run.LastStarting(hash);
+        var tail = e == b ? head : blocks[e].Body;
+        var to = hash == uint.MaxValue ? tail.Count : tail.LowerBound(hash + 1);
+        var whole = e == b && to - from <= WholeGroupEntries;
+
+        // A key's entries are together, so if the first and the last are this key's, all are. Otherwise keys share the
+        // hash, and each entry is tested.
+        if (whole || !head.KeyEquals(from, key) || !tail.KeyEquals(to - 1, key))
+        {
+            for (var at = b; at <= e; at++)
+            {
+                var block = blocks[at].Body;
+                var end = at == e ? to : block.Count;
+                for (var i = at == b ? from : 0; i < end; i++)
+                {
+                    if (block.KeyEquals(i, key) && (whole || IsWithin(ranges, (uint)block.ValueHash(i))))
+                    {
+                        visitor.Entry(block, i, new Z64(block.Weight(i)));
+                    }
+                }
+            }
+
+            return;
+        }
+
+        var index = from;
+        foreach (var (first, last) in ranges)
+        {
+            // The first block that reaches the range, by its last entry of the key; then the first entry there.
+            var hi = e;
+            var lo = b;
+            while (lo < hi)
+            {
+                var mid = (lo + hi) >>> 1;
+                var body = blocks[mid].Body;
+                if ((uint)body.ValueHash(body.Count - 1) < first)
+                {
+                    lo = mid + 1;
+                }
+                else
+                {
+                    hi = mid;
+                }
+            }
+
+            (b, index) = (lo, lo == b ? index : 0);
+            var block = blocks[b].Body;
+            var end = b == e ? to : block.Count;
+            index = FirstNotBelow(block.ValueHashes, index, end, first);
+            while (true)
+            {
+                var orders = block.ValueHashes;
+                for (; index < end && (uint)orders[index] <= last; index++)
+                {
+                    visitor.Entry(block, index, new Z64(block.Weight(index)));
+                }
+
+                if (index < end)
+                {
+                    break; // the next range starts here or later
+                }
+
+                if (b == e)
+                {
+                    return;
+                }
+
+                block = blocks[++b].Body;
+                index = 0;
+                end = b == e ? to : block.Count;
+            }
+        }
+    }
+
+    private static int FirstNotBelow(ReadOnlySpan<int> orders, int lo, int hi, uint order)
+    {
+        while (lo < hi)
+        {
+            var mid = (lo + hi) >>> 1;
+            if ((uint)orders[mid] < order)
+            {
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid;
+            }
+        }
+
+        return lo;
+    }
+
     /// <summary>Whether a level has an entry of the key: the first one found answers, so a large group costs what a small
     /// one does. A group whose entries cancel across levels has some.</summary>
     public bool HasEntries(StructuralRow key)
@@ -1323,7 +1517,7 @@ internal sealed class BlockedIndexedTrace
             }
         }
 
-        return new BlockedGroupView(key, managed, ranges);
+        return new BlockedGroupView(key, managed, ranges, _valueOrder);
     }
 
     /// <summary>Drop every key whose <paramref name="monotoneKey"/> projection is below
@@ -1844,7 +2038,7 @@ internal sealed class BlockedIndexedTrace
             Array.Sort(hashes, groups, 0, g);
             var run = new RunBuilder(this, stream: true);
             var scratch = new MergeScratch();
-            var canonical = CanonicalFreeze;
+            var canonical = CanonicalFreeze || _valueOrder is not null;
             for (var i = 0; i < g; i++)
             {
                 var key = groups[i].Key;
@@ -1863,11 +2057,11 @@ internal sealed class BlockedIndexedTrace
                 // sum a key several runs hold by value hash (§5.40). One key, so only its values' hashes
                 // are sorted, in reused arrays: Canonical's per-key bookkeeping and a list copy per group
                 // allocated more than these arrays (§5.42).
-                var n = scratch.SortByValueHash(groups[i].Value);
+                var n = scratch.SortByValueHash(groups[i].Value, this);
                 var items = scratch.Items;
                 for (var e = 0; e < n; e++)
                 {
-                    run.Add(hashes[i], key, items[e].Value, items[e].Weight);
+                    run.Add(hashes[i], key, items[e].Value, items[e].Weight, scratch.ValueHashes[e]);
                     entries++;
                 }
             }
@@ -2178,7 +2372,7 @@ internal sealed class BlockedIndexedTrace
     /// costs a workload that never spills: ivm-bench's batch 1 at W=12 took ~1.5 s more of 17 (§5.42),
     /// most of it in the operators that read the frozen groups. On only in bounded-memory mode
     /// (<c>DBSPNET_SPILL</c> or <c>DBSPNET_STEP_SPILL_ROWS</c>); tests scope it with
-    /// <see cref="UseCanonicalFreeze"/>.
+    /// <see cref="UseCanonicalFreeze"/>. A format with a <see cref="ITraceBlockFormat.ValueOrder"/> always has it.
     /// </summary>
     internal static bool CanonicalFreeze =>
         CanonicalFreezeOverride.Value ?? (SpillSettings.Spill || SpillSettings.StepSpillRows is not null);
@@ -2241,7 +2435,7 @@ internal sealed class BlockedIndexedTrace
 
         // One key's values in ascending value hash, into Items[0..n): reused arrays, nothing allocated
         // per group once they have grown. Returns n.
-        public int SortByValueHash(ZSet<StructuralRow, Z64> group)
+        public int SortByValueHash(ZSet<StructuralRow, Z64> group, BlockedIndexedTrace trace)
         {
             var n = group.Count;
             if (ValueHashes.Length < n)
@@ -2255,7 +2449,7 @@ internal sealed class BlockedIndexedTrace
             var sorted = true;
             foreach (var (value, weight) in group)
             {
-                var vh = (uint)value.GetHashCode();
+                var vh = trace.ValueHashOf(value);
                 sorted &= i == 0 || ValueHashes[i - 1] <= vh;
                 ValueHashes[i] = vh;
                 Items[i++] = (value, weight.Value);
@@ -2455,7 +2649,7 @@ internal sealed class BlockedIndexedTrace
                     ord = keys.Count - 1;
                 }
 
-                order[j] = ((ulong)(uint)ord << 32) | (uint)items[j].Value.GetHashCode();
+                order[j] = ((ulong)(uint)ord << 32) | ValueHashOf(items[j].Value);
             }
 
             order.Sort(items);
@@ -2830,7 +3024,7 @@ internal sealed class BlockedIndexedTrace
 
     // A hash's entries in canonical order (§5.24): each key's entries together, keys in first-seen
     // order, and within a key by value hash, which lets a later merge stream a giant group.
-    private static void Canonical(List<(StructuralRow Key, StructuralRow Value, long Weight)> group, MergeScratch scratch)
+    private void Canonical(List<(StructuralRow Key, StructuralRow Value, long Weight)> group, MergeScratch scratch)
     {
         var n = group.Count;
         if (n < 2)
@@ -2861,7 +3055,7 @@ internal sealed class BlockedIndexedTrace
                 }
             }
 
-            order[i] = ((ulong)(uint)ord << 32) | (uint)items[i].Value.GetHashCode();
+            order[i] = ((ulong)(uint)ord << 32) | ValueHashOf(items[i].Value);
         }
 
         order.Sort(items);
@@ -3071,6 +3265,9 @@ internal sealed class BlockedIndexedTrace
         private StructuralRow[] _values = new StructuralRow[64];
         private long[] _weights = new long[64];
         private int[] _hashes = new int[64];
+
+        // Each buffered value's order, for a format that has one.
+        private int[] _orders = trace._valueOrder is null ? [] : new int[64];
         private int _count;
         private long _entries;
 
@@ -3135,7 +3332,8 @@ internal sealed class BlockedIndexedTrace
 
         private static bool NoSpanAlign => !BlockAccess.AlignSpans;
 
-        public void Add(uint hash, StructuralRow key, StructuralRow value, long weight)
+        /// <param name="valueHash">What the block stores as the value's hash, if the caller has computed it.</param>
+        public void Add(uint hash, StructuralRow key, StructuralRow value, long weight, uint? valueHash = null)
         {
             if (_copying)
             {
@@ -3153,6 +3351,15 @@ internal sealed class BlockedIndexedTrace
                 Array.Resize(ref _values, size);
                 Array.Resize(ref _weights, Math.Max(size, _weights.Length));
                 Array.Resize(ref _hashes, Math.Max(size, _hashes.Length));
+                if (trace._valueOrder is not null)
+                {
+                    Array.Resize(ref _orders, size);
+                }
+            }
+
+            if (trace._valueOrder is not null)
+            {
+                _orders[_count] = (int)(valueHash ?? trace.ValueHashOf(value));
             }
 
             _keys[_count] = key;
@@ -3237,10 +3444,12 @@ internal sealed class BlockedIndexedTrace
             {
                 var keys = _keys[n.._count];
                 var values = _values[n.._count];
+                var orders = trace._valueOrder is null ? [] : _orders[n.._count];
                 _count = n;
                 Flush();
                 Array.Copy(keys, _keys, rest);
                 Array.Copy(values, _values, rest);
+                Array.Copy(orders, _orders, orders.Length);
             }
 
             Array.Copy(weights, _weights, rest);
@@ -3268,7 +3477,9 @@ internal sealed class BlockedIndexedTrace
             }
             else
             {
-                block = trace._format.Encode(_keys, _values, _weights, _hashes, _count);
+                block = trace._valueOrder is null
+                    ? trace._format.Encode(_keys, _values, _weights, _hashes, _count)
+                    : trace._format.EncodeOrdered(_keys, _values, _weights, _hashes, _orders, _count);
             }
 
             _flushedBytes += _bytes;

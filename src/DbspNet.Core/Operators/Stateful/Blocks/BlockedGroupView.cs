@@ -23,10 +23,15 @@ internal sealed class BlockedGroupView : IMultiset<StructuralRow, Z64>, ILazyGro
     private readonly StructuralRow _key;
     private readonly List<ZSet<StructuralRow, Z64>> _managed;
     private readonly List<(ITraceBlock Block, int From, int To)> _ranges;
+    private readonly Func<IReadOnlyList<object?>, int>? _valueOrder;
     private ZSet<StructuralRow, Z64>? _decoded;
 
-    internal BlockedGroupView(StructuralRow key, List<ZSet<StructuralRow, Z64>> managed, List<(ITraceBlock Block, int From, int To)> ranges)
+    /// <param name="valueOrder">The blocks' <see cref="ITraceBlockFormat.ValueOrder"/>.</param>
+    internal BlockedGroupView(
+        StructuralRow key, List<ZSet<StructuralRow, Z64>> managed, List<(ITraceBlock Block, int From, int To)> ranges,
+        Func<IReadOnlyList<object?>, int>? valueOrder = null)
     {
+        _valueOrder = valueOrder;
         _key = key;
         _managed = managed;
         _ranges = ranges;
@@ -122,7 +127,7 @@ internal sealed class BlockedGroupView : IMultiset<StructuralRow, Z64>, ILazyGro
             weight += group.WeightOf(key).Value;
         }
 
-        var hash = key.GetHashCode();
+        var hash = _valueOrder is null ? key.GetHashCode() : _valueOrder(key);
         foreach (var (block, from, to) in _ranges)
         {
             // Vectorized: a large group is searched whole for each value that changes.

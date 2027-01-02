@@ -51,4 +51,14 @@ public interface ISqlSnapshotCodecs
         Schema keySchema,
         Schema valueSchema,
         Func<StructuralRow, int> order) => null;
+
+    /// <summary>
+    /// As <see cref="CreateIndexedZSetTraceCodec"/>, for a trace that keeps each key's entries in the (unsigned) order
+    /// <paramref name="valueOrder"/> gives their values: what it writes keeps that order. Null when there is none (the
+    /// default): the compiler then keeps the trace in the usual order.
+    /// </summary>
+    IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64>? CreateValueOrderedIndexedZSetTraceCodec(
+        Schema keySchema,
+        Schema valueSchema,
+        Func<IReadOnlyList<object?>, int> valueOrder) => null;
 }

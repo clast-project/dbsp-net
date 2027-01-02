@@ -228,13 +228,46 @@ internal sealed class TraceBlock : ITraceBlock
     {
         ThreadValueHashComputes++;
         var hashes = new int[Count];
-        for (var i = 0; i < Count; i++)
+        if (Schema.ValueOrder is { } order)
         {
-            hashes[i] = Value(i, aliasStrings: true).GetHashCode();
+            // Only the cells the order reads are decoded.
+            var value = new ValueCells(this);
+            for (var i = 0; i < Count; i++)
+            {
+                value.Index = i;
+                hashes[i] = order(value);
+            }
+        }
+        else
+        {
+            for (var i = 0; i < Count; i++)
+            {
+                hashes[i] = Value(i, aliasStrings: true).GetHashCode();
+            }
         }
 
         Interlocked.CompareExchange(ref _valueHashes, hashes, null);
         return _valueHashes!;
+    }
+
+    // An entry's value, each cell decoded when it is read.
+    private sealed class ValueCells(TraceBlock block) : IReadOnlyList<object?>
+    {
+        public int Index { get; set; }
+
+        public int Count => block.Schema.ValueKinds.Length;
+
+        public object? this[int column] => block.ValueCell(Index, column);
+
+        public IEnumerator<object?> GetEnumerator()
+        {
+            for (var c = 0; c < Count; c++)
+            {
+                yield return this[c];
+            }
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
     /// <inheritdoc/>

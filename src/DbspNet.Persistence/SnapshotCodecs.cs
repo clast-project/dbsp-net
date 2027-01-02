@@ -32,4 +32,8 @@ public sealed class ArrowSqlSnapshotCodecs : ISqlSnapshotCodecs
     public IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64> CreateOrderedIndexedZSetTraceCodec(
         Schema keySchema, Schema valueSchema, Func<StructuralRow, int> order) =>
         new ArrowIndexedZSetTraceCodec(keySchema, valueSchema, order);
+
+    public IIndexedZSetTraceCodec<StructuralRow, StructuralRow, Z64> CreateValueOrderedIndexedZSetTraceCodec(
+        Schema keySchema, Schema valueSchema, Func<IReadOnlyList<object?>, int> valueOrder) =>
+        new ArrowIndexedZSetTraceCodec(keySchema, valueSchema, valueOrder: valueOrder);
 }

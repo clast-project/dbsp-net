@@ -132,7 +132,10 @@ internal static class BlockedTraceCheckpoint
                     var blocks = new ITraceBlock[bodies.Count];
                     for (var b = 0; b < blocks.Length; b++)
                     {
-                        blocks[b] = new LazyTraceBlock(schema, ctx.FileSystem, path, bodies[b].Index, bodies[b].Body);
+                        blocks[b] = new LazyTraceBlock(schema, ctx.FileSystem, path, bodies[b].Index, bodies[b].Body)
+                        {
+                            SeedValueHashes = schema.ValueOrder is null ? null : bodies[b].ValueHashes,
+                        };
                     }
 
                     if (trace.Rebind(run, blocks) is { } rebound)
@@ -479,13 +482,14 @@ internal static class BlockedTraceCheckpoint
     {
         var bodies = WriteRunAsync(fs, path, codec, run, CancellationToken.None).AsTask().GetAwaiter().GetResult();
         var schema = codec.Blocks!;
+        var keep = !trace.Compacts || schema.ValueOrder is not null;
         var blocks = new ITraceBlock[bodies.Count];
         for (var b = 0; b < blocks.Length; b++)
         {
             blocks[b] = new LazyTraceBlock(schema, fs, path, bodies[b].Index, bodies[b].Body)
             {
-                KeepValueHashes = !trace.Compacts,
-                SeedValueHashes = trace.Compacts ? null : bodies[b].ValueHashes,
+                KeepValueHashes = keep,
+                SeedValueHashes = keep ? bodies[b].ValueHashes : null,
             };
         }
 
@@ -618,7 +622,7 @@ internal static class BlockedTraceCheckpoint
 
         private StreamedRunFile(ITableFileSystem fs, string path, BlockSchema schema, RunStreamWriter writer, Func<long, RunFileLease> register, bool keepValueHashes)
         {
-            _keepValueHashes = keepValueHashes;
+            _keepValueHashes = keepValueHashes || schema.ValueOrder is not null;
             _fs = fs;
             _path = path;
             _schema = schema;
@@ -914,8 +918,13 @@ internal sealed class LazyTraceBlock : ITraceBlock
 
     /// <summary>Keep the body's value hashes when the cache drops it (docs/design-bounded-memory.md §5.35): a
     /// block-backed delta's spilled run, which a trace adopting it merges by value hash. A reload would
-    /// otherwise decode every value to hash it again. 4 bytes an entry, for a delta's lifetime only.</summary>
-    internal bool KeepValueHashes { get; init; }
+    /// otherwise decode every value to hash it again. 4 bytes an entry, for a delta's lifetime only. Also every block of a
+    /// trace with a <see cref="BlockSchema.ValueOrder"/>, whose probes search them: for as long as it lives.</summary>
+    internal bool KeepValueHashes
+    {
+        get => field || _schema.ValueOrder is not null;
+        init;
+    }
 
     /// <summary>Value hashes known when the block was written though it has no body (a giant group's
     /// chain, written from its parts): kept as <see cref="KeepValueHashes"/> keeps a dropped body's.</summary>

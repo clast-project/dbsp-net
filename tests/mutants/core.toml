@@ -1154,3 +1154,76 @@ find    = '''_hash = order ?? (static row => row.GetHashCode());'''
 replace = '''_hash = static row => row.GetHashCode();'''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.ScalarOrderTests"
 expect  = "killed"
+
+# Correlated scalars (#250): each key's rows are in the order of the compared value. A freeze sorts them,
+[[mutant]]
+id      = "within-key-order-freeze-unsorted"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = '''CanonicalFreeze || _valueOrder is not null;'''
+replace = '''CanonicalFreeze;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarOrderTests"
+expect  = "killed"
+
+# a merge that sums a hash keeps the order,
+[[mutant]]
+id      = "within-key-order-merge-by-hash"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = '''ValueHashOf(items[j].Value);'''
+replace = '''(uint)items[j].Value.GetHashCode();'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarOrderTests"
+expect  = "killed"
+
+# keys that share a hash are told apart,
+[[mutant]]
+id      = "within-key-order-shared-hash"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = '''if (whole || !head.KeyEquals(from, key) || !tail.KeyEquals(to - 1, key))'''
+replace = '''if (whole)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarOrderTests"
+expect  = "killed"
+
+# a scalar that raises reads every row of its key,
+[[mutant]]
+id      = "within-key-order-error-compared"
+file    = "src/DbspNet.Core/Operators/Stateful/FilteredScalarJoinOp.cs"
+find    = '''_order is not null && was is not ScalarError && now is not ScalarError && _order'''
+replace = '''_order is not null && _order'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarOrderTests"
+expect  = "killed"
+
+# a block read from a file computes the order, not the hash,
+[[mutant]]
+id      = "within-key-order-lost-on-read"
+file    = "src/DbspNet.Persistence/Blocks/TraceBlock.cs"
+find    = '''hashes[i] = order(value);'''
+replace = '''hashes[i] = Value(i, aliasStrings: true).GetHashCode();'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarOrderTests"
+expect  = "killed"
+
+# a run written from a managed trace, or by a re-shard, keeps it,
+[[mutant]]
+id      = "within-key-order-lost-on-write"
+file    = "src/DbspNet.Persistence/Runs/RunFile.cs"
+find    = '''valueOrder is null ? group : group.OrderBy(e => (uint)valueOrder(e.Key))'''
+replace = '''group'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarOrderTests"
+expect  = "killed"
+
+# the background compactor, which does not, leaves such runs alone,
+[[mutant]]
+id      = "within-key-order-compacted"
+file    = "src/DbspNet.Persistence/Runs/RunCheckpoint.cs"
+find    = '''if (codec.ValueOrder is null)'''
+replace = '''if (codec is not null)'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarOrderTests"
+expect  = "killed"
+
+# and runs in another order are not adopted.
+[[mutant]]
+id      = "within-key-order-adopts-any"
+file    = "src/DbspNet.Persistence/Blocks/BlockSchema.cs"
+find    = '''            || ValueOrder is not null
+'''
+replace = ''''''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarOrderTests"
+expect  = "killed"

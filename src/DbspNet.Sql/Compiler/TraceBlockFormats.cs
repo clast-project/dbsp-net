@@ -17,5 +17,12 @@ internal static class TraceBlockFormats
     /// second, or <see langword="null"/>.</summary>
     internal static Func<Schema, Schema, ITraceBlockFormat?>? Factory { get; set; }
 
+    /// <summary>As <see cref="Factory"/>, for blocks with an <see cref="ITraceBlockFormat.ValueOrder"/>.</summary>
+    internal static Func<Schema, Schema, Func<IReadOnlyList<object?>, int>, ITraceBlockFormat?>? OrderedFactory { get; set; }
+
     internal static ITraceBlockFormat? Create(Schema keySchema, Schema valueSchema) => Factory?.Invoke(keySchema, valueSchema);
+
+    /// <summary>The format of a trace that keeps a key's entries in <paramref name="valueOrder"/>.</summary>
+    internal static ITraceBlockFormat? CreateOrdered(Schema keySchema, Schema valueSchema, Func<IReadOnlyList<object?>, int> valueOrder) =>
+        OrderedFactory?.Invoke(keySchema, valueSchema, valueOrder);
 }

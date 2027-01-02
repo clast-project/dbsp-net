@@ -31,7 +31,9 @@ internal static class BlockWriter
     private const int RecordBatchTable = 56;
     private const int NodesVector = 84;      // its uint32 length; elements from 88
 
-    public static TraceBlock Write(BlockSchema schema, StructuralRow[] keys, StructuralRow[] values, long[] weights, int[] hashes, int n)
+    /// <param name="valueOrders">The values' <see cref="BlockSchema.ValueOrder"/>, if known.</param>
+    public static TraceBlock Write(
+        BlockSchema schema, StructuralRow[] keys, StructuralRow[] values, long[] weights, int[] hashes, int n, int[]? valueOrders = null)
     {
         var t = Core.Operators.Stateful.Blocks.BlockTraceProfile.Now();
         var layout = Measure(schema, keys, values, n);
@@ -56,11 +58,12 @@ internal static class BlockWriter
 
         layout.Rebase(layout.BodyStart);
 
-        // Value hashes for group lookups (§3.5): free here, each row caches its hash.
-        var valueHashes = new int[n];
-        for (var i = 0; i < n; i++)
+        // Value hashes for group lookups (§3.5): free here, each row caches its hash. Or the schema's order.
+        var valueHashes = valueOrders is null ? new int[n] : valueOrders[..n];
+        var order = schema.ValueOrder;
+        for (var i = 0; i < n && valueOrders is null; i++)
         {
-            valueHashes[i] = values[i].GetHashCode();
+            valueHashes[i] = order is null ? values[i].GetHashCode() : order(values[i]);
         }
 
         return new TraceBlock(schema, message, n, layout.Validity, layout.ValueAt, layout.DataAt, valueHashes);

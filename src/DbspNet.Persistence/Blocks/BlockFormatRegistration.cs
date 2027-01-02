@@ -19,6 +19,8 @@ internal static class BlockFormatRegistration
     {
         ExchangeFormats.Factory = ExchangeRowFormat.Of;
         TraceBlockFormats.Factory = static (key, value) => BlockSchema.TryCreate(key, value);
+        TraceBlockFormats.OrderedFactory = static (key, value, order) =>
+            BlockSchema.TryCreateOrdered(new ArrowIndexedZSetTraceCodec(key, value, valueOrder: order));
 
         // Mid-batch spilling (docs/design-bounded-memory.md §5.9), opt-in: DBSPNET_SPILL=on.
         if (SpillSettings.Spill)

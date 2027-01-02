@@ -2106,7 +2106,7 @@ public static partial class PlanToCircuit
 
     /// <summary>A scalar subquery's LEFT join with <paramref name="fold"/> inside: the traces, files and placement
     /// of the join <see cref="EmitLeftJoin"/> would emit. Outer rows kept in an order (<see cref="ScalarFold.Order"/>) are
-    /// stored under <paramref name="orderedKey"/>.</summary>
+    /// stored under <paramref name="orderedKey"/>, or under their own key if the order is within it.</summary>
     private static Stream<ZSet<StructuralRow, Z64>> EmitFilteredScalarJoin(
         CircuitBuilder builder,
         CompileContext ctx,
@@ -2134,7 +2134,9 @@ public static partial class PlanToCircuit
 
         static IGroupTrace<StructuralRow, StructuralRow, Z64> Trace(ITraceBlockFormat? format, Func<StructuralRow, int>? hash = null) =>
             format is null ? new ManagedGroupTrace<StructuralRow, StructuralRow, Z64>() : new BlockedGroupTrace(format, hash);
-        var leftTraceFormat = blocks is null || fold.Order is null ? blocks?.Left : TraceBlockFormats.Create(orderedKey!, leftShape.Value);
+        var leftTraceFormat = blocks is null || fold.Order is null ? blocks?.Left
+            : fold.Order.WithinKey ? TraceBlockFormats.CreateOrdered(leftShape.Key, leftShape.Value, fold.Order.ValueHash)
+            : TraceBlockFormats.Create(orderedKey!, leftShape.Value);
         return Recorded(
             builder, ctx,
             () =>
@@ -2143,7 +2145,7 @@ public static partial class PlanToCircuit
                 AttachDeltaFormat(output, fold.OutSchema);
                 builder.AddRawOperator(new FilteredScalarJoinOp(
                     left, right, unkeyed, output, fold.Filter, fold.Project, fold.ReadsScalar, leftShape.Value.Count, scalar, scalarMayRaise,
-                    empty, Trace(leftTraceFormat, fold.Order is null ? null : ScalarOrder.Hash), Trace(blocks?.Right), leftCodec, rightCodec,
+                    empty, Trace(leftTraceFormat, fold.Order is { WithinKey: false } ? ScalarOrder.Hash : null), Trace(blocks?.Right), leftCodec, rightCodec,
                     fold.Order));
                 return output;
             },
@@ -4358,7 +4360,7 @@ public static partial class PlanToCircuit
         Func<IReadOnlyList<object?>, bool>? Filter, Func<IReadOnlyList<object?>, StructuralRow> Project, Schema OutSchema,
         bool ReadsScalar = false)
     {
-        /// <summary>The order to keep the outer rows in, if the filter has one and the scalar is uncorrelated.</summary>
+        /// <summary>The order to keep the outer rows in, if the filter has one.</summary>
         public ScalarOrder? Order { get; init; }
     }
 
@@ -4404,8 +4406,10 @@ public static partial class PlanToCircuit
             row => ApplyMap(map, row, codec),
             map.OutSchema!)
         {
-            Order = inputPlan is ScalarSubqueryJoinPlan && ScalarOrderMode.Enabled
-                ? ScalarComparisonOrder.Of(stages.Take(filters.Length).Select(st => st.Condition!), inputPlan.Schema.Count - 1)
+            Order = ScalarOrderMode.Enabled
+                ? ScalarComparisonOrder.Of(
+                    stages.Take(filters.Length).Select(st => st.Condition!), inputPlan.Schema.Count - 1,
+                    withinKey: inputPlan is CorrelatedScalarSubqueryJoinPlan)
                 : null,
         };
         stages.RemoveRange(0, filters.Length + 1);
@@ -6329,6 +6333,18 @@ public static partial class PlanToCircuit
 
         if (fold is not null)
         {
+            if (fold.Order is { } order && ctx.SnapshotCodecs is { } codecs)
+            {
+                if (codecs.CreateValueOrderedIndexedZSetTraceCodec(keySchema, outerSchema, order.ValueHash) is { } ordered)
+                {
+                    leftCodec = ordered;
+                }
+                else
+                {
+                    fold = fold with { Order = null };
+                }
+            }
+
             var folded = EmitFilteredScalarJoin(
                 builder, ctx, outerIndexed, innerIndexed, nullKeyOuter, fold, scalarOf, scalarMayRaise: plan.Value is not null, empty,
                 leftCodec, rightCodec, keyPlace, keyPlace, (keySchema, outerSchema), (keySchema, plan.Subquery.Schema));
