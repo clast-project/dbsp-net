@@ -366,6 +366,7 @@ public class ClusterInboxTests(ITestOutputHelper output)
 
     /// <summary>It holds rows, and its directory may be one that everybody can read.</summary>
     [FactNotOnWindows("a file has no such mode there; the directory for temporary files is the user's own")]
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
     public void TheFile_IsItsOwnersOnly()
     {
 
