@@ -1227,3 +1227,21 @@ find    = '''            || ValueOrder is not null
 replace = ''''''
 tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarOrderTests"
 expect  = "killed"
+
+# A search loads no block only to compare its order,
+[[mutant]]
+id      = "within-key-order-search-loads-bodies"
+file    = "src/DbspNet.Core/Operators/Stateful/Blocks/BlockedIndexedTrace.cs"
+find    = '''(uint)blocks[mid].ValueHash('''
+replace = '''(uint)blocks[mid].Body.ValueHash('''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarOrderTests"
+expect  = "killed"
+
+# and a restored block's order outlives its first eviction.
+[[mutant]]
+id      = "within-key-order-lost-on-eviction"
+file    = "src/DbspNet.Persistence/Blocks/BlockedTraceCheckpoint.cs"
+find    = '''Interlocked.CompareExchange(ref _valueHashes, block.ComputedValueHashes, null);'''
+replace = '''_ = block;'''
+tests   = "FullyQualifiedName~DbspNet.Tests.Sql.CorrelatedScalarOrderTests"
+expect  = "killed"

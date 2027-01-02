@@ -272,6 +272,15 @@ public class CorrelatedScalarOrderTests
         public void Entry(ITraceBlock block, int index, Z64 weight) => Row(block.Value(index), weight);
     }
 
+    private struct CountOnly : ITraceVisitor
+    {
+        public int Visited;
+
+        public void Row(StructuralRow value, Z64 weight) => Visited++;
+
+        public void Entry(ITraceBlock block, int index, Z64 weight) => Visited++;
+    }
+
     // Random changes, and after each every key's ranges against all that was given. Small blocks by bytes, so that a key's entries
     // span many; with sharedHash, two keys have one hash.
     private static void TraceFindsItsRows(int seed, bool sharedHash, bool copy, bool floor)
@@ -379,6 +388,87 @@ public class CorrelatedScalarOrderTests
         Assert.True(ordered.Adopts(ordered));
         Assert.False(ordered.SameAs(plain));
     }
+
+    private static async Task EvictingAsync(Func<Task> body)
+    {
+        using var layout = StateLayout.Use(true);
+        var (savedBudget, savedSpiller) = (BlockCache.Budget, BlockAccess.Spiller);
+        var dir = Path.Combine(Path.GetTempPath(), "dbspnet-scalarorder-test-" + Guid.NewGuid().ToString("N"));
+        BlockAccess.Spiller = new RunSpiller(dir, 0);
+        BlockCache.Budget = 1; // every admitted body is evicted at once
+        try
+        {
+            await body();
+        }
+        finally
+        {
+            BlockAccess.Spiller = savedSpiller;
+            BlockCache.Budget = savedBudget;
+            BlockCache.Clear();
+            TestDirectory.Delete(dir);
+        }
+    }
+
+    /// <summary>The search reads the orders evicted blocks keep: it loads the key's first and last block and those it visits.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task ASearch_LoadsOnlyTheBlocksItVisits(bool sharedHash) => EvictingAsync(() =>
+    {
+        var trace = new BlockedIndexedTrace(
+            TraceBlockFormats.CreateOrdered(Key, Value, OrderOf)!, freezeEntries: 1, hash: sharedHash ? static _ => 7 : null);
+        var b = new IndexedZSetBuilder<StructuralRow, StructuralRow, Z64>();
+        foreach (var n in Enumerable.Range(0, 60_000))
+        {
+            b.Add(new StructuralRow([1L]), new StructuralRow([(long)n, (long)n]), Z64.One);
+            if (sharedHash && n % 50 == 0)
+            {
+                b.Add(new StructuralRow([2L]), new StructuralRow([(long)n, (long)n]), Z64.One);
+            }
+        }
+
+        trace.Integrate(b.Build());
+        var blocks = Assert.Single(trace.Runs).Blocks;
+        Assert.True(blocks.Length > 30, $"{blocks.Length} blocks");
+        Assert.All(blocks, x => Assert.False(x.Resident));
+        var visitor = new Collect { Rows = [] };
+        var before = BlockCache.Admissions;
+        trace.ProbeWithin(new StructuralRow([1L]), [(1700, 1701)], ref visitor);
+        Assert.Equal(2, visitor.Visited);
+        Assert.InRange(BlockCache.Admissions - before, 1, 4);
+        return Task.CompletedTask;
+    });
+
+    /// <summary>A restored block that is evicted as soon as it is loaded keeps its order: the next move computes none.</summary>
+    [Fact]
+    public Task ARestoredBlock_KeepsItsOrderWhenEvicted() => EvictingAsync(async () =>
+    {
+        using var mode = TraceBlocksMode.Use(join: true, blockEntries: 16);
+        var fs = new InMemoryTableFileSystem();
+        var before = Compile(Above);
+        before.Table("o").Push(TwoGroups);
+        before.Table("i").Push(TwoScalars);
+        before.Step();
+        await Snapshot.WriteAsync(before.Circuit, fs);
+
+        var p = Compile(Above);
+        await Snapshot.ReadAsync(p.Circuit, fs);
+        Assert.All(Left(p.Circuit).Runs, r => Assert.All(r.Blocks, x => Assert.False(Assert.IsType<LazyTraceBlock>(x).KeepsValueHashes)));
+
+        // The trace alone: the program's other restored blocks compute hashes too.
+        var range = (uint)ScalarOrder.HashOf(ScalarOrder.FirstValue);
+        Assert.True(Computes() > 0);
+        Assert.Equal(0, Computes());
+
+        long Computes()
+        {
+            var start = TraceBlock.ThreadValueHashComputes;
+            var visitor = new CountOnly();
+            Left(p.Circuit).ProbeWithin(new StructuralRow([1L]), [(range, uint.MaxValue)], ref visitor);
+            Assert.Equal(1000, visitor.Visited);
+            return TraceBlock.ThreadValueHashComputes - start;
+        }
+    });
 
     /// <summary>Runs written to files and dropped from memory at once keep their order, and an evicted block is not decoded
     /// again to know it.</summary>

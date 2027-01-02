@@ -935,6 +935,9 @@ internal sealed class LazyTraceBlock : ITraceBlock
 
     private int[]? _valueHashes;
 
+    /// <summary>Whether value hashes are held beside the body (tests).</summary>
+    internal bool KeepsValueHashes => Volatile.Read(ref _valueHashes) is not null;
+
     /// <summary>Forget the body (the cache evicted it); the next read loads it again.</summary>
     internal void DropBody()
     {
@@ -1173,6 +1176,11 @@ internal sealed class LazyTraceBlock : ITraceBlock
         if (Volatile.Read(ref _valueHashes) is { } hashes)
         {
             block.AdoptValueHashes(hashes);
+        }
+        else if (_schema.ValueOrder is not null)
+        {
+            // Read from a file: computed before the cache has the body, which it may drop at once.
+            Interlocked.CompareExchange(ref _valueHashes, block.ComputedValueHashes, null);
         }
 
         if (Interlocked.CompareExchange(ref _loaded, block, null) is { } other)

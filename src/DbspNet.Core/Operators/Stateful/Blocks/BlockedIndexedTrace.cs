@@ -1327,7 +1327,8 @@ internal sealed class BlockedIndexedTrace
         return false;
     }
 
-    // ProbeWithin in one run, whose block b is the first that can hold the key's hash.
+    // ProbeWithin in one run, whose block b is the first that can hold the key's hash. The search asks the blocks, not their
+    // bodies, for the orders: an evicted block keeps them, and is loaded only if an entry of it is visited.
     private static void ReadWithin<TVisitor>(
         Run run, int b, uint hash, StructuralRow key, List<(uint First, uint Last)> ranges, ref TVisitor visitor)
         where TVisitor : struct, ITraceVisitor
@@ -1352,13 +1353,14 @@ internal sealed class BlockedIndexedTrace
         {
             for (var at = b; at <= e; at++)
             {
-                var block = blocks[at].Body;
-                var end = at == e ? to : block.Count;
+                var orders = whole ? default : blocks[at].ValueHashes;
+                ITraceBlock? body = null;
+                var end = at == e ? to : blocks[at].Count;
                 for (var i = at == b ? from : 0; i < end; i++)
                 {
-                    if (block.KeyEquals(i, key) && (whole || IsWithin(ranges, (uint)block.ValueHash(i))))
+                    if ((whole || IsWithin(ranges, (uint)orders[i])) && (body ??= blocks[at].Body).KeyEquals(i, key))
                     {
-                        visitor.Entry(block, i, new Z64(block.Weight(i)));
+                        visitor.Entry(body, i, new Z64(body.Weight(i)));
                     }
                 }
             }
@@ -1375,8 +1377,7 @@ internal sealed class BlockedIndexedTrace
             while (lo < hi)
             {
                 var mid = (lo + hi) >>> 1;
-                var body = blocks[mid].Body;
-                if ((uint)body.ValueHash(body.Count - 1) < first)
+                if ((uint)blocks[mid].ValueHash(blocks[mid].Count - 1) < first)
                 {
                     lo = mid + 1;
                 }
@@ -1387,15 +1388,16 @@ internal sealed class BlockedIndexedTrace
             }
 
             (b, index) = (lo, lo == b ? index : 0);
-            var block = blocks[b].Body;
-            var end = b == e ? to : block.Count;
-            index = FirstNotBelow(block.ValueHashes, index, end, first);
+            var end = b == e ? to : blocks[b].Count;
+            index = FirstNotBelow(blocks[b].ValueHashes, index, end, first);
             while (true)
             {
-                var orders = block.ValueHashes;
+                var orders = blocks[b].ValueHashes;
+                ITraceBlock? body = null;
                 for (; index < end && (uint)orders[index] <= last; index++)
                 {
-                    visitor.Entry(block, index, new Z64(block.Weight(index)));
+                    body ??= blocks[b].Body;
+                    visitor.Entry(body, index, new Z64(body.Weight(index)));
                 }
 
                 if (index < end)
@@ -1408,9 +1410,9 @@ internal sealed class BlockedIndexedTrace
                     return;
                 }
 
-                block = blocks[++b].Body;
+                b++;
                 index = 0;
-                end = b == e ? to : block.Count;
+                end = b == e ? to : blocks[b].Count;
             }
         }
     }

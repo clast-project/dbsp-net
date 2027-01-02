@@ -176,6 +176,9 @@ internal sealed class TraceBlock : ITraceBlock
     /// <summary>The value hashes, if known (BlockWriter.Concat carries them over).</summary>
     internal int[]? KnownValueHashes => _valueHashes;
 
+    /// <summary>The value hashes, computed if they are not known.</summary>
+    internal int[] ComputedValueHashes => _valueHashes ?? ComputeValueHashes();
+
     /// <summary>Take value hashes kept from this block's earlier body (a lazy block reloaded, §5.35).</summary>
     internal void AdoptValueHashes(int[] hashes)
     {
