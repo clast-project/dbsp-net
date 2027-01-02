@@ -1019,7 +1019,7 @@ public class ClusterTests
                 cluster.Asked = null;
                 using var frame = Nothing.Encode();
                 cluster.Exchanges[1].Send(0, new GroupMessage(1, 3, 0, 1, 0, 0, Completes: true), frame, default);
-                Assert.True(SpinWait.SpinUntil(() => cluster.Programs[0].Circuit.Fault is not null, HangGuard.Timeout));
+                Assert.True(SpinWait.SpinUntil(() => cluster.Control.Failure is not null, HangGuard.Timeout)); // not only the group: this round may have found the message lost, and the first reason stands
             }
         };
         var e = Record.Exception(cluster.Step);
