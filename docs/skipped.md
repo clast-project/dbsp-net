@@ -951,7 +951,8 @@ reflect that shape, not a backlog.
   `BETWEEN` folds into one window). The resolver folds these into a
   `TemporalFilterPlan`; `PlanToCircuit` compiles it to a time-driven
   `TemporalFilterOp` that emits inserts/retractions as the clock advances with
-  no new input (recompute-and-diff, like TOP-K). `NOW()` outside a sanctioned
+  no new input; a step reads only its input and the rows whose bound the clock
+  crossed, found by time key in two heaps (#255). `NOW()` outside a sanctioned
   predicate is a resolve error. Correctness is the redefined oracle
   (incremental output at the final clock == batch with `NOW` = that clock); the
   clock doubles as a watermark so a windowed (disappear-bounded) filter GCs both
@@ -959,8 +960,7 @@ reflect that shape, not a backlog.
   [`now-and-temporal-filters.md`](now-and-temporal-filters.md). `CURRENT_DATE`
   is **implemented** as a day-granular form of the same clock; `CURRENT_TIME`
   is rejected by design (it wraps at midnight, so it is not monotone).
-  Deferred: spine sibling; a transition-time index (per-tick
-  recompute is O(state)); monotone-expression time-keys / non-direct-scan inputs
+  Deferred: spine sibling; monotone-expression time-keys / non-direct-scan inputs
   for downstream GC; typed fast path; WAL per-tick clock recording.
 - **[P3]** `WATERMARK` (experimental in Feldera).
 - `append_only` table annotation — **landed**, Feldera's spelling:

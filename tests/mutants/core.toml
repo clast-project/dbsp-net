@@ -843,16 +843,81 @@ id      = "temporal-inclusive-disappear-exclusive"
 file    = "src/DbspNet.Core/Operators/Stateful/TemporalFilterOp.cs"
 find    = "_disappearInclusive ? now > upper : now >= upper"
 replace = "_disappearInclusive ? now >= upper : now >= upper"
-count   = 2
 tests   = "FullyQualifiedName~TemporalFilter"
 expect  = "killed"
 
 [[mutant]]
 id      = "temporal-restore-reemits-window"
 file    = "src/DbspNet.Core/Operators/Stateful/TemporalFilterOp.cs"
-find    = "_emitted = ComputeValid(_clock.Value);"
-replace = "_emitted = new();"
-tests   = "FullyQualifiedName~DbspNet.Tests.Persistence.LogicalClockSnapshotTests|FullyQualifiedName~DbspNet.Tests.Persistence.ParallelTemporalCheckpointTests"
+find    = "File(row, key, HasAppeared(now, key));"
+replace = "File(row, key, appeared: false);"
+tests   = "FullyQualifiedName~DbspNet.Tests.Operators.Stateful.TemporalFilterOpTests|FullyQualifiedName~DbspNet.Tests.Persistence.ParallelTemporalCheckpointTests"
+expect  = "killed"
+
+[[mutant]]
+id      = "temporal-appeared-row-never-expires"
+file    = "src/DbspNet.Core/Operators/Stateful/TemporalFilterOp.cs"
+find    = '''
+                _toDisappear.Enqueue(row, key);
+            }
+        }
+    }'''
+replace = '''
+            }
+        }
+    }'''
+tests   = "FullyQualifiedName~TemporalFilter"
+expect  = "killed"
+
+[[mutant]]
+id      = "temporal-sweep-drops-the-rest"
+file    = "src/DbspNet.Core/Operators/Stateful/TemporalFilterOp.cs"
+find    = '''
+                        rest.Add((r, k));
+'''
+replace = ""
+tests   = "FullyQualifiedName~TemporalFilter"
+expect  = "killed"
+
+[[mutant]]
+id      = "temporal-unseen-row-retracted"
+file    = "src/DbspNet.Core/Operators/Stateful/TemporalFilterOp.cs"
+find    = "else if (!appearing)"
+replace = "else"
+tests   = "FullyQualifiedName~TemporalFilter"
+expect  = "killed"
+
+[[mutant]]
+id      = "temporal-dead-rows-kept"
+file    = "src/DbspNet.Core/Operators/Stateful/TemporalFilterOp.cs"
+find    = "if (_dead > _accum.Count - _dead)"
+replace = "if (_dead > _accum.Count)"
+tests   = "FullyQualifiedName~TemporalFilter"
+expect  = "killed"
+
+[[mutant]]
+id      = "temporal-revived-row-still-dead"
+file    = "src/DbspNet.Core/Operators/Stateful/TemporalFilterOp.cs"
+find    = '''
+        else if (old == 0)
+        {
+            _dead--;
+        }
+'''
+replace = ""
+tests   = "FullyQualifiedName~TemporalFilter"
+expect  = "killed"
+
+[[mutant]]
+id      = "temporal-revived-row-filed-twice"
+file    = "src/DbspNet.Core/Operators/Stateful/TemporalFilterOp.cs"
+find    = '''
+        if (!held)
+'''
+replace = '''
+        if (!held || old == 0)
+'''
+tests   = "FullyQualifiedName~TemporalFilter"
 expect  = "killed"
 
 # ---------------------------------------------------------------------------------------------
